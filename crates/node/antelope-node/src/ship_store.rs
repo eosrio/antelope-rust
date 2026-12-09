@@ -55,8 +55,8 @@ use thiserror::Error;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store_spring::{
     DEFAULT_SPRING_RETAINED_DIR, DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL,
-    SpringShipCatalogConfig, SpringShipStore, SpringShipStoreConfig, SpringShipStream,
-    SpringStreamMask, block_num_from_id, parse_segment_filename,
+    SpringReconcileReport, SpringShipCatalogConfig, SpringShipStore, SpringShipStoreConfig,
+    SpringShipStream, SpringStreamMask, block_num_from_id, parse_segment_filename,
 };
 use crate::tail_recovery::{
     TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
@@ -522,6 +522,12 @@ pub struct ShipStoreStats {
     pub truncated_tail_bytes: u64,
     /// `true` if any index file was missing or out of sync on open and was rebuilt.
     pub index_rebuilt: bool,
+    /// Highest block held by any single stream catalog (`0` when empty).
+    ///
+    /// Equals `last_block_num` except for the `Spring` format after a crash or failed append
+    /// left one catalog ahead of the others; `last_block_num` is then the common tip
+    /// (PRR-082). Diagnostics only.
+    pub max_catalog_last_block_num: u32,
 }
 
 /// Alias for [`ShipStoreStats`].
@@ -1346,6 +1352,10 @@ impl NativeV1ShipStore {
             index_bytes: self.block_count * (INDEX_ENTRY_BYTES as u64),
             truncated_tail_bytes: self.truncated_tail_bytes,
             index_rebuilt: self.index_rebuilt,
+            max_catalog_last_block_num: match self.last_block_num() {
+                Some(n) => n,
+                None => 0,
+            },
         }
     }
 
@@ -2666,6 +2676,7 @@ impl ShipHistoryBackend for NativeV2ShipStore {
             index_bytes,
             truncated_tail_bytes: zs.truncated_tail_bytes,
             index_rebuilt: zs.rebuilt_index_count > 0,
+            max_catalog_last_block_num: zs.last_block_num,
         }
     }
 
@@ -2946,6 +2957,7 @@ impl ShipHistoryBackend for SpringShipBackend {
                 index_bytes: 0,
                 truncated_tail_bytes: 0,
                 index_rebuilt: false,
+                max_catalog_last_block_num: 0,
             };
         };
         let st = inner.stats();
@@ -2985,6 +2997,7 @@ impl ShipHistoryBackend for SpringShipBackend {
             index_bytes: st.total_index_bytes,
             truncated_tail_bytes,
             index_rebuilt,
+            max_catalog_last_block_num: inner.max_catalog_tip().unwrap_or(0),
         }
     }
 
@@ -3271,7 +3284,9 @@ impl HybridShipStore {
                 spring_dir.display()
             ))
         })?;
-        let spring_last = spring.last_block_num().ok_or_else(|| {
+        // The read-only Spring side is never appended to, so its default cutoff stays the
+        // highest block of any catalog (the pre-PRR-082 meaning of `last_block_num`).
+        let spring_last = spring.max_catalog_tip().ok_or_else(|| {
             ShipStoreError::InvalidConfig(format!(
                 "Hybrid `spring_dir` {} contains no SHiP blocks",
                 spring_dir.display()
@@ -3545,6 +3560,7 @@ impl ShipHistoryBackend for HybridShipStore {
                 .saturating_add(native_st.index_bytes),
             truncated_tail_bytes: spring_truncated.saturating_add(native_st.truncated_tail_bytes),
             index_rebuilt: spring_rebuilt || native_st.index_rebuilt,
+            max_catalog_last_block_num: last_block_num,
         }
     }
 
@@ -4106,6 +4122,25 @@ impl ShipDiskStore {
     /// Durably flushes all active log/index/WAL files to disk.
     pub fn sync_all(&self) -> Result<(), ShipStoreError> {
         self.backend().sync_all()
+    }
+
+    /// Brings the per-stream catalogs back to one common tip on open (PRR-082).
+    ///
+    /// Only the `Spring` format keeps one log per stream, so only it can be left with catalogs
+    /// at different tips by a crash between catalog appends; see
+    /// [`SpringShipStore::reconcile_catalog_tips`] for the rules and the meaning of `floor`
+    /// (the committed chain state head). `NativeV1`, `NativeV2` and `Hybrid` (whose read-only
+    /// Spring side is never appended to) have a single writable tip and return an empty report.
+    pub fn reconcile_streams(
+        &mut self,
+        floor: u32,
+    ) -> Result<SpringReconcileReport, ShipStoreError> {
+        match &mut self.backend {
+            ShipBackend::Spring(b) => Ok(b.inner_mut()?.reconcile_catalog_tips(floor)?),
+            ShipBackend::NativeV1(_) | ShipBackend::NativeV2(_) | ShipBackend::Hybrid(_) => {
+                Ok(SpringReconcileReport::default())
+            }
+        }
     }
 
     /// Looks up the canonical `block_id` for `block_num` in `O(1)` time without reading payload

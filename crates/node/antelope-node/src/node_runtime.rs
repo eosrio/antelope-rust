@@ -7126,9 +7126,10 @@ fn verify_initial_hybrid_ship_cutoff_le_lib(
                 store_deltas: true,
                 store_finality_data: true,
             };
+            // Same tip `HybridShipStore::open` uses for its default cutoff.
             SpringShipStore::open_ro(spring_dir, scfg)
                 .ok()
-                .and_then(|spring_ro| spring_ro.last_block_num())
+                .and_then(|spring_ro| spring_ro.max_catalog_tip())
         };
         let mut spring_last = probe_last(primary_retained.clone());
         if spring_last.is_none()
@@ -7532,10 +7533,26 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     &ship_opts,
                     initial_committed_lib,
                 )?;
-                let disk_store = ShipDiskStore::open_with_options(ship_dir, ship_opts)
+                let mut disk_store = ShipDiskStore::open_with_options(ship_dir, ship_opts)
                     .with_context(|| {
                         format!("failed opening SHiP disk store at {}", ship_dir.display())
                     })?;
+                // PRR-082: a crash between Spring catalog appends can leave the per-stream
+                // catalogs at different tips. Trim catalogs that are ahead back to the common
+                // tip (replay regenerates those blocks), or refuse to start when the common
+                // tip is below committed state. `--reset-from-snapshot` clears the archive
+                // below, so it needs no reconcile.
+                if !config.reset_from_snapshot {
+                    disk_store
+                        .reconcile_streams(base_head.block_num)
+                        .with_context(|| {
+                            format!(
+                                "SHiP disk archive at {} cannot be reconciled with committed chain state #{}; pass --reset-from-snapshot (this clears the SHiP history), remove the lagging catalog's files so that stream restarts empty at the next block, or point --ship-dir at a fresh directory",
+                                ship_dir.display(),
+                                base_head.block_num,
+                            )
+                        })?;
+                }
                 ship_hybrid_cutoff = disk_store.hybrid_cutoff().map(|m| m.cutoff_block);
                 if resumed_checkpoint.is_none()
                     && let Some(cutoff) = ship_hybrid_cutoff
@@ -7933,9 +7950,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 
         let initial_head = ctx.ctrl.head();
         if let Some(archive) = ctx.ship_archive.as_ref() {
+            // PRR-082: compare the highest catalog tip, so a Spring catalog that is ahead of
+            // the replayed head is trimmed even when the common tip is not.
             if archive
                 .disk_stats()
-                .is_some_and(|st| st.last_block_num > initial_head.block_num)
+                .is_some_and(|st| st.max_catalog_last_block_num > initial_head.block_num)
             {
                 let _ = archive.truncate_from(initial_head.block_num.saturating_add(1));
             }

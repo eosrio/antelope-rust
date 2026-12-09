@@ -376,6 +376,22 @@ pub enum SpringShipError {
     /// Invalid configuration parameter (e.g. compression level > 9).
     #[error("invalid Spring SHiP storage configuration: {0}")]
     InvalidConfig(String),
+    /// The catalogs end at different blocks and the lowest tip is below the block the caller
+    /// needs (the committed chain state head). The missing blocks of the lagging catalog cannot
+    /// be regenerated without state at that tip, so nothing was changed.
+    #[error(
+        "Spring SHiP catalogs end at different blocks ({tips}); the common tip #{common_tip} is below the required block #{floor}, so the lagging catalog cannot be rebuilt from the current chain state"
+    )]
+    CatalogTipsBelowFloor {
+        /// Each open catalog with its tip, e.g. `trace_history=110, chain_state_history=105`.
+        tips: String,
+        /// Lowest tip across open non-empty catalogs.
+        common_tip: u32,
+        /// Highest tip across open non-empty catalogs.
+        max_tip: u32,
+        /// Lowest block the caller must keep (committed chain state head).
+        floor: u32,
+    },
 }
 
 impl From<SpringShipError> for ShipStoreError {
@@ -398,6 +414,7 @@ impl From<SpringShipError> for ShipStoreError {
                 io::ErrorKind::WouldBlock,
                 format!("directory lock already held: {}", path.display()),
             )),
+            err @ SpringShipError::CatalogTipsBelowFloor { .. } => Self::Corrupt(err.to_string()),
         }
     }
 }
@@ -571,6 +588,35 @@ pub struct SpringShipStoreStats {
     /// Current number of open sealed-segment file handles in the shared LRU pool.
     pub open_segment_handles: usize,
 }
+
+/// One catalog trimmed by [`SpringShipStore::reconcile_catalog_tips`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpringCatalogTrim {
+    /// Catalog that was ahead of the common tip.
+    pub stream: SpringShipStream,
+    /// Tip of that catalog before the trim.
+    pub previous_tip: u32,
+    /// Number of blocks removed from it.
+    pub removed_blocks: u64,
+}
+
+/// Outcome of [`SpringShipStore::reconcile_catalog_tips`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpringReconcileReport {
+    /// Lowest tip across open non-empty catalogs, after the reconcile.
+    pub common_tip: Option<u32>,
+    /// Highest tip across open non-empty catalogs, before the reconcile.
+    pub max_tip_before: Option<u32>,
+    /// Catalogs trimmed back to `common_tip` (empty when the tips already matched).
+    pub trimmed: Vec<SpringCatalogTrim>,
+}
+
+/// Every Spring SHiP stream, in the order the store appends them.
+const SPRING_SHIP_STREAMS: [SpringShipStream; 3] = [
+    SpringShipStream::TraceHistory,
+    SpringShipStream::ChainStateHistory,
+    SpringShipStream::FinalityDataHistory,
+];
 
 // ============================================================================
 // Reusable Catalog Primitives (Self-Contained for Wave 1; Wave 2 Can Unify
@@ -1094,6 +1140,9 @@ pub struct SpringShipCatalog {
     truncated_tail_bytes: u64,
     /// `true` if any active or sealed `.index` was rebuilt during startup recovery.
     index_rebuilt: bool,
+    /// Test-only failpoint: the next append of this block number fails before writing.
+    #[cfg(test)]
+    fail_append_at: Option<u32>,
 }
 
 impl SpringShipCatalog {
@@ -1216,6 +1265,8 @@ impl SpringShipCatalog {
             active_fallback_offsets: active.fallback_offsets,
             truncated_tail_bytes: active.truncated_tail_bytes,
             index_rebuilt,
+            #[cfg(test)]
+            fail_append_at: None,
         };
 
         if !read_only {
@@ -1386,6 +1437,16 @@ impl SpringShipCatalog {
     ) -> Result<(), SpringShipError> {
         self.ensure_writable()?;
         validate_block_id(block_num, &block_id)?;
+        #[cfg(test)]
+        if self
+            .fail_append_at
+            .take_if(|&mut bn| bn == block_num)
+            .is_some()
+        {
+            return Err(SpringShipError::Io(io::Error::other(
+                "injected Spring SHiP catalog append failure",
+            )));
+        }
 
         if let Some(last) = self.last_block_num() {
             let expected = last.checked_add(1).ok_or_else(|| {
@@ -3545,7 +3606,8 @@ impl SpringShipStore {
         }
     }
 
-    /// Returns the current head [`BlockPosition`] derived from the highest catalog tip.
+    /// Returns the current head [`BlockPosition`]: the common tip, i.e. the highest block every
+    /// open non-empty catalog holds (PRR-082).
     #[must_use]
     pub const fn head(&self) -> BlockPosition {
         self.head
@@ -3565,12 +3627,43 @@ impl SpringShipStore {
             .min()
     }
 
-    /// Returns the maximum stored block number across open non-empty catalogs.
+    /// Returns the common tip: the lowest last block across open non-empty catalogs (PRR-082).
+    ///
+    /// Only enabled streams have an open catalog, so a disabled stream never counts. An enabled
+    /// catalog that is still empty (for example a newly enabled stream) is excluded until it
+    /// holds data. Every block `<=` the common tip is present in every catalog that has data, so
+    /// this is the highest block the store can serve completely and the block the next append
+    /// must follow. Use [`Self::max_catalog_tip`] for the highest tip of any catalog.
     #[must_use]
     pub fn last_block_num(&self) -> Option<u32> {
         self.all_catalogs()
             .filter_map(SpringShipCatalog::last_block_num)
+            .min()
+    }
+
+    /// Returns the highest last block across open non-empty catalogs.
+    ///
+    /// It differs from [`Self::last_block_num`] only when a crash or failed append left one
+    /// catalog ahead of the others. Rewind decisions use it so that catalogs that are ahead are
+    /// trimmed before the next append.
+    #[must_use]
+    pub fn max_catalog_tip(&self) -> Option<u32> {
+        self.all_catalogs()
+            .filter_map(SpringShipCatalog::last_block_num)
             .max()
+    }
+
+    /// Returns each stream with its own catalog tip (`None` when the stream is disabled or its
+    /// catalog is empty).
+    #[must_use]
+    pub fn catalog_tips(&self) -> [(SpringShipStream, Option<u32>); 3] {
+        SPRING_SHIP_STREAMS.map(|stream| {
+            (
+                stream,
+                self.catalog(stream)
+                    .and_then(SpringShipCatalog::last_block_num),
+            )
+        })
     }
 
     /// Returns the minimum visible `begin_block` across open non-empty catalogs (`0` when empty).
@@ -3583,13 +3676,11 @@ impl SpringShipStore {
             .unwrap_or(0)
     }
 
-    /// Returns the maximum visible `end_block` across open non-empty catalogs (`0` when empty).
+    /// Returns the exclusive end of the common range, `common tip + 1` (`0` when empty).
     #[must_use]
     pub fn end_block(&self) -> u32 {
-        self.all_catalogs()
-            .map(SpringShipCatalog::end_block)
-            .max()
-            .unwrap_or(0)
+        self.last_block_num()
+            .map_or(0, |last| last.saturating_add(1))
     }
 
     /// Returns `(trace_begin_block, trace_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
@@ -3770,8 +3861,10 @@ impl SpringShipStore {
     ) -> Result<bool, SpringShipError> {
         self.validate_record(record, true)?;
 
+        // Decide the rewind on the highest catalog tip, so a catalog left ahead of the common
+        // tip by an interrupted append is trimmed before this block is written (PRR-082).
         let rewound = self
-            .last_block_num()
+            .max_catalog_tip()
             .is_some_and(|last| record.block_num <= last);
         if rewound {
             self.truncate_from(record.block_num)?;
@@ -3847,7 +3940,131 @@ impl SpringShipStore {
         Ok(())
     }
 
+    /// Brings every open catalog back to the common tip after a crash or failed append left
+    /// some catalogs ahead of others (PRR-082).
+    ///
+    /// `floor` is the lowest block the caller must keep, normally the committed chain state
+    /// head: blocks above it are regenerated by replay, blocks at or below it are not.
+    ///
+    /// - When the tips already match (or the store is empty) nothing changes.
+    /// - When the common tip is `>= floor`, every catalog that is ahead is truncated to the
+    ///   common tip, with a WARN naming the catalog and the removed blocks. All catalogs are
+    ///   validated before any of them is changed.
+    /// - When the common tip is `< floor`, returns [`SpringShipError::CatalogTipsBelowFloor`]
+    ///   naming every catalog tip and changes nothing: the lagging catalog's missing blocks
+    ///   cannot be rebuilt from the current chain state.
+    ///
+    /// Spring never reconciles its logs on open; it fails the next append with "skips over
+    /// block" instead. This performs the same check at startup, where it can be acted on.
+    pub fn reconcile_catalog_tips(
+        &mut self,
+        floor: u32,
+    ) -> Result<SpringReconcileReport, SpringShipError> {
+        let common = self.last_block_num();
+        let max = self.max_catalog_tip();
+        let mut report = SpringReconcileReport {
+            common_tip: common,
+            max_tip_before: max,
+            trimmed: Vec::new(),
+        };
+        let (Some(common), Some(max)) = (common, max) else {
+            return Ok(report);
+        };
+        if common == max {
+            return Ok(report);
+        }
+        if common < floor {
+            return Err(SpringShipError::CatalogTipsBelowFloor {
+                tips: self.describe_catalog_tips(),
+                common_tip: common,
+                max_tip: max,
+                floor,
+            });
+        }
+        let from = common.saturating_add(1);
+        self.validate_truncate_from(from)?;
+        for stream in SPRING_SHIP_STREAMS {
+            let Some(cat) = self.catalog_mut(stream) else {
+                continue;
+            };
+            let Some(previous_tip) = cat.last_block_num().filter(|&tip| tip > common) else {
+                continue;
+            };
+            let removed_blocks = cat.truncate_from(from)?;
+            tracing::warn!(
+                stream = stream.name(),
+                previous_tip,
+                common_tip = common,
+                removed_blocks,
+                "Spring SHiP catalog was ahead of the other catalogs; trimmed it to the common tip (replay regenerates the removed blocks)"
+            );
+            report.trimmed.push(SpringCatalogTrim {
+                stream,
+                previous_tip,
+                removed_blocks,
+            });
+        }
+        self.refresh_head()?;
+        if self.last_irreversible.block_num >= from {
+            self.last_irreversible = BlockPosition::default();
+        }
+        report.common_tip = self.last_block_num();
+        Ok(report)
+    }
+
     // ---- Internal helpers ----
+
+    fn catalog_mut(&mut self, stream: SpringShipStream) -> Option<&mut SpringShipCatalog> {
+        match stream {
+            SpringShipStream::TraceHistory => self.traces.as_mut(),
+            SpringShipStream::ChainStateHistory => self.deltas.as_mut(),
+            SpringShipStream::FinalityDataHistory => self.finality.as_mut(),
+        }
+    }
+
+    /// Formats every open catalog with its tip, e.g. `trace_history=110, chain_state_history=105`.
+    fn describe_catalog_tips(&self) -> String {
+        self.all_catalogs()
+            .map(|cat| match cat.last_block_num() {
+                Some(tip) => format!("{}={tip}", cat.stream().name()),
+                None => format!("{}=empty", cat.stream().name()),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Undoes a partial append of `block_num`: truncates `block_num` from every catalog whose
+    /// tip changed during the attempt. Best effort; a failure is logged at ERROR and left to
+    /// the open-time reconcile.
+    fn rollback_partial_append(
+        &mut self,
+        block_num: u32,
+        attempted: &[(SpringShipStream, Option<u32>)],
+    ) {
+        for &(stream, tip_before) in attempted {
+            let Some(cat) = self.catalog_mut(stream) else {
+                continue;
+            };
+            if cat.last_block_num() == tip_before {
+                continue;
+            }
+            if let Err(err) = cat.truncate_from(block_num) {
+                tracing::error!(
+                    stream = stream.name(),
+                    block_num,
+                    error = %err,
+                    "failed to roll back a partial Spring SHiP append; the catalogs disagree until the next open reconciles them"
+                );
+            }
+        }
+        if let Err(err) = self.refresh_head() {
+            tracing::error!(
+                block_num,
+                error = %err,
+                "failed to refresh the Spring SHiP head after rolling back a partial append"
+            );
+        }
+    }
 
     fn all_catalogs(&self) -> impl Iterator<Item = &SpringShipCatalog> {
         [
@@ -3911,7 +4128,7 @@ impl SpringShipStore {
         check_stream(self.finality.as_ref(), record.finality_data.as_deref())?;
         if allow_rewind
             && self
-                .last_block_num()
+                .max_catalog_tip()
                 .is_some_and(|last| record.block_num <= last)
         {
             self.validate_truncate_from(record.block_num)?;
@@ -3919,24 +4136,41 @@ impl SpringShipStore {
         Ok(())
     }
 
+    /// Appends `record` to every open catalog that has a payload for it.
+    ///
+    /// If a later catalog fails, the catalogs already appended are rolled back to their
+    /// previous tip so the store never keeps a block in only some catalogs (PRR-082).
     fn append_inner(
         &mut self,
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
         sync_override: Option<bool>,
     ) -> Result<(), SpringShipError> {
-        if let (Some(cat), Some(bytes)) = (self.traces.as_mut(), record.traces.as_deref()) {
+        let mut attempted: Vec<(SpringShipStream, Option<u32>)> = Vec::with_capacity(3);
+        for stream in SPRING_SHIP_STREAMS {
+            let payload = match stream {
+                SpringShipStream::TraceHistory => record.traces.as_deref(),
+                SpringShipStream::ChainStateHistory => record.deltas.as_deref(),
+                SpringShipStream::FinalityDataHistory => record.finality_data.as_deref(),
+            };
+            let Some(cat) = self.catalog_mut(stream) else {
+                continue;
+            };
+            let Some(bytes) = payload else {
+                tracing::debug!(
+                    stream = stream.name(),
+                    block_num = record.block_num,
+                    "Spring SHiP record has no payload for an enabled catalog; skipping that catalog"
+                );
+                continue;
+            };
+            attempted.push((stream, cat.last_block_num()));
             let sync = sync_override.unwrap_or(cat.sync_on_append);
-            cat.append_with_sync(record.block_num, record.block_id, bytes, sync)?;
-        }
-        if let (Some(cat), Some(bytes)) = (self.deltas.as_mut(), record.deltas.as_deref()) {
-            let sync = sync_override.unwrap_or(cat.sync_on_append);
-            cat.append_with_sync(record.block_num, record.block_id, bytes, sync)?;
-        }
-        if let (Some(cat), Some(bytes)) = (self.finality.as_mut(), record.finality_data.as_deref())
-        {
-            let sync = sync_override.unwrap_or(cat.sync_on_append);
-            cat.append_with_sync(record.block_num, record.block_id, bytes, sync)?;
+            let appended = cat.append_with_sync(record.block_num, record.block_id, bytes, sync);
+            if let Err(err) = appended {
+                self.rollback_partial_append(record.block_num, &attempted);
+                return Err(err);
+            }
         }
 
         self.last_irreversible = last_irreversible;
@@ -5988,5 +6222,310 @@ mod tail_recovery_tests {
             .map(|c| u64::from_le_bytes(*c))
             .collect();
         assert_eq!(rebuilt, offsets);
+    }
+}
+
+/// PRR-082: catalogs at different tips (common tip reporting, open-time reconcile with a
+/// floor, append rollback, and self-heal on replay).
+#[cfg(test)]
+mod prr082_catalog_tip_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn id(block_num: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [salt; 32];
+        bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn record(
+        block_num: u32,
+        salt: u8,
+        traces: bool,
+        deltas: bool,
+        finality: bool,
+    ) -> ShipBlockRecord {
+        ShipBlockRecord {
+            block_num,
+            block_id: id(block_num, salt),
+            prev_block_id: (block_num > 1).then(|| id(block_num - 1, salt)),
+            raw_block: None,
+            traces: traces.then(|| format!("traces-{block_num}-{salt}").into_bytes()),
+            deltas: deltas.then(|| format!("deltas-{block_num}-{salt}").into_bytes()),
+            finality_data: finality.then(|| format!("finality-{block_num}-{salt}").into_bytes()),
+        }
+    }
+
+    fn full(block_num: u32, salt: u8) -> ShipBlockRecord {
+        record(block_num, salt, true, true, true)
+    }
+
+    fn lib() -> BlockPosition {
+        BlockPosition::default()
+    }
+
+    fn cfg(stride: u32) -> SpringShipStoreConfig {
+        SpringShipStoreConfig {
+            catalog: SpringShipCatalogConfig {
+                stride,
+                sync_on_append: false,
+                ..Default::default()
+            },
+            store_traces: true,
+            store_deltas: true,
+            store_finality_data: true,
+        }
+    }
+
+    /// Every catalog holds `1..=common`; traces alone also holds `common+1..=traces_tip`.
+    fn seed(dir: &Path, stride: u32, common: u32, traces_tip: u32) {
+        let mut store = SpringShipStore::open_rw(dir, cfg(stride)).expect("open_rw");
+        for bn in 1..=common {
+            store
+                .append_with_lib(&full(bn, 0x11), lib())
+                .expect("append");
+        }
+        for bn in common + 1..=traces_tip {
+            store
+                .append_with_lib(&record(bn, 0x11, true, false, false), lib())
+                .expect("append traces only");
+        }
+    }
+
+    /// Relative path -> bytes for every catalog file (the lock file is excluded).
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.extension().is_some_and(|e| e == "log" || e == "index") {
+                    let rel = path.strip_prefix(root).expect("prefix").to_path_buf();
+                    out.insert(rel, fs::read(&path).expect("read"));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn trace_files(tree: &BTreeMap<PathBuf, Vec<u8>>) -> BTreeMap<PathBuf, Vec<u8>> {
+        tree.iter()
+            .filter(|(p, _)| p.to_string_lossy().contains("trace_history"))
+            .map(|(p, b)| (p.clone(), b.clone()))
+            .collect()
+    }
+
+    fn tips(store: &SpringShipStore) -> [Option<u32>; 3] {
+        store.catalog_tips().map(|(_, tip)| tip)
+    }
+
+    #[test]
+    fn spring_store_reports_common_tip_after_partial_append() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        seed(tmp.path(), 0, 10, 11);
+        for store in [
+            SpringShipStore::open_ro(tmp.path(), cfg(0)).expect("open_ro"),
+            SpringShipStore::open_rw(tmp.path(), cfg(0)).expect("open_rw"),
+        ] {
+            assert_eq!(tips(&store), [Some(11), Some(10), Some(10)]);
+            assert_eq!(store.last_block_num(), Some(10), "common tip");
+            assert_eq!(store.max_catalog_tip(), Some(11));
+            assert_eq!(
+                store.head(),
+                BlockPosition {
+                    block_num: 10,
+                    block_id: id(10, 0x11),
+                }
+            );
+            assert_eq!(store.end_block(), 11);
+            // Per-stream ranges keep each catalog's own extent.
+            assert_eq!(store.trace_block_range(), (1, 12));
+            assert_eq!(store.delta_block_range(), (1, 11));
+        }
+    }
+
+    #[test]
+    fn spring_empty_enabled_catalog_does_not_hold_back_common_tip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(0)).expect("open_rw");
+        for bn in 1..=5 {
+            store
+                .append_with_lib(&record(bn, 0x22, true, true, false), lib())
+                .expect("append without finality");
+        }
+        assert_eq!(tips(&store), [Some(5), Some(5), None]);
+        assert_eq!(store.last_block_num(), Some(5));
+        assert_eq!(store.head().block_num, 5);
+        let report = store.reconcile_catalog_tips(5).expect("reconcile");
+        assert!(report.trimmed.is_empty());
+    }
+
+    #[test]
+    fn spring_reconcile_truncates_ahead_catalogs_on_open() {
+        // Stride 5 so the trim also un-rotates the sealed `6-10` traces segment.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        seed(tmp.path(), 5, 8, 11);
+        let reference = tempfile::tempdir().expect("reference tempdir");
+        seed(reference.path(), 5, 8, 8);
+
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(5)).expect("reopen");
+        assert_eq!(tips(&store), [Some(11), Some(8), Some(8)]);
+        let report = store.reconcile_catalog_tips(8).expect("reconcile");
+        assert_eq!(report.common_tip, Some(8));
+        assert_eq!(report.max_tip_before, Some(11));
+        assert_eq!(
+            report.trimmed,
+            vec![SpringCatalogTrim {
+                stream: SpringShipStream::TraceHistory,
+                previous_tip: 11,
+                removed_blocks: 3,
+            }]
+        );
+        assert_eq!(tips(&store), [Some(8), Some(8), Some(8)]);
+        assert_eq!(store.max_catalog_tip(), Some(8));
+        assert_eq!(store.head().block_num, 8);
+        drop(store);
+
+        assert_eq!(
+            trace_files(&tree(tmp.path())),
+            trace_files(&tree(reference.path())),
+            "trimmed traces catalog must equal one that only ever held 1..=8"
+        );
+
+        // A second reconcile is a no-op and the next block appends to every catalog.
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(5)).expect("reopen again");
+        assert!(
+            store
+                .reconcile_catalog_tips(8)
+                .expect("noop")
+                .trimmed
+                .is_empty()
+        );
+        store
+            .append_with_lib(&full(9, 0x11), lib())
+            .expect("append 9");
+        assert_eq!(tips(&store), [Some(9), Some(9), Some(9)]);
+    }
+
+    #[test]
+    fn spring_reconcile_refuses_when_common_tip_below_floor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        seed(tmp.path(), 5, 8, 11);
+        let before = tree(tmp.path());
+
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(5)).expect("reopen");
+        let err = store
+            .reconcile_catalog_tips(9)
+            .expect_err("common tip 8 is below floor 9");
+        match &err {
+            SpringShipError::CatalogTipsBelowFloor {
+                tips,
+                common_tip,
+                max_tip,
+                floor,
+            } => {
+                assert_eq!((*common_tip, *max_tip, *floor), (8, 11, 9));
+                assert!(tips.contains("trace_history=11"), "{tips}");
+                assert!(tips.contains("chain_state_history=8"), "{tips}");
+                assert!(tips.contains("finality_data_history=8"), "{tips}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        let msg = ShipStoreError::from(err).to_string();
+        assert!(
+            msg.contains("trace_history=11") && msg.contains("#9"),
+            "{msg}"
+        );
+        assert_eq!(tips(&store), [Some(11), Some(8), Some(8)]);
+        drop(store);
+        assert_eq!(
+            tree(tmp.path()),
+            before,
+            "a refused reconcile must not touch any file"
+        );
+    }
+
+    #[test]
+    fn spring_append_rolls_back_partial_on_second_catalog_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        seed(tmp.path(), 0, 10, 10);
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(0)).expect("open_rw");
+
+        store.deltas.as_mut().expect("deltas").fail_append_at = Some(11);
+        store
+            .append_with_lib(&full(11, 0x11), lib())
+            .expect_err("injected deltas failure");
+        assert_eq!(
+            tips(&store),
+            [Some(10), Some(10), Some(10)],
+            "traces must be rolled back to 10"
+        );
+        assert_eq!(store.head().block_num, 10);
+
+        // Third catalog fails: both earlier catalogs are rolled back.
+        store.finality.as_mut().expect("finality").fail_append_at = Some(11);
+        store
+            .append_with_lib(&full(11, 0x11), lib())
+            .expect_err("injected finality failure");
+        assert_eq!(tips(&store), [Some(10), Some(10), Some(10)]);
+
+        // The retry appends cleanly everywhere.
+        store
+            .append_with_lib(&full(11, 0x11), lib())
+            .expect("retry 11");
+        assert_eq!(tips(&store), [Some(11), Some(11), Some(11)]);
+        let rec = store.get_block(11).expect("read").expect("present");
+        assert!(rec.traces.is_some() && rec.deltas.is_some() && rec.finality_data.is_some());
+        drop(store);
+
+        let reopened = SpringShipStore::open_ro(tmp.path(), cfg(0)).expect("open_ro");
+        assert_eq!(tips(&reopened), [Some(11), Some(11), Some(11)]);
+    }
+
+    #[test]
+    fn spring_append_failure_on_empty_first_catalog_rolls_back_to_empty() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(0)).expect("open_rw");
+        store.deltas.as_mut().expect("deltas").fail_append_at = Some(1);
+        store
+            .append_with_lib(&full(1, 0x33), lib())
+            .expect_err("injected deltas failure");
+        assert_eq!(tips(&store), [None, None, None]);
+        assert_eq!(store.last_block_num(), None);
+        store
+            .append_with_lib(&full(1, 0x33), lib())
+            .expect("retry 1");
+        assert_eq!(tips(&store), [Some(1), Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn spring_replay_of_partially_appended_block_self_heals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        seed(tmp.path(), 0, 10, 11);
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg(0)).expect("open_rw");
+
+        // The lagging catalogs cannot skip block 11 (Spring "skips over block").
+        let err = store
+            .replace_or_append_with_lib(&full(12, 0x11), lib())
+            .expect_err("block 12 skips block 11 on the lagging catalogs");
+        assert!(
+            matches!(err, SpringShipError::NonContiguous { .. }),
+            "{err:?}"
+        );
+        assert_eq!(tips(&store), [Some(11), Some(10), Some(10)]);
+
+        // Replaying block 11 (here on a different fork) rewinds the catalog that is ahead first.
+        let rewound = store
+            .replace_or_append_with_lib(&full(11, 0x44), lib())
+            .expect("replay 11");
+        assert!(rewound);
+        assert_eq!(tips(&store), [Some(11), Some(11), Some(11)]);
+        let rec = store.get_block(11).expect("read").expect("present");
+        assert_eq!(rec.block_id, id(11, 0x44));
+        assert_eq!(rec.traces.as_deref(), Some(&b"traces-11-68"[..]));
+        assert_eq!(rec.deltas.as_deref(), Some(&b"deltas-11-68"[..]));
+        assert_eq!(store.head().block_id, id(11, 0x44));
     }
 }

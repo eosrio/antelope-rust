@@ -2433,3 +2433,223 @@ fn format_auto_detection_and_mismatch_fail_fast_across_all_formats() {
         })
     ));
 }
+
+// =============================================================================
+// PRR-082: Spring catalogs at different tips at node startup
+// =============================================================================
+
+mod prr082_node_startup {
+    use super::*;
+    use antelope_chain::ExecutionTier;
+    use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
+    use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
+    use antelope_node::replay::ReplayBackendKind;
+    use antelope_node::ship_store_spring::{
+        SpringShipCatalogConfig, SpringShipStore, SpringShipStoreConfig,
+    };
+    use antelope_primitives::{ChainSpec, FcDecode, SignedBlock};
+
+    /// Committed head of the minimal Telos testnet snapshot fixture.
+    const BASE: u32 = 458_494_128;
+
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    }
+
+    fn fixture() -> (ChainSpec, PathBuf, Vec<u8>) {
+        let root = workspace_root();
+        let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
+            .expect("load telos-testnet spec");
+        let fixtures = root.join("crates/core/antelope-chain/tests/fixtures");
+        let blocks: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fixtures.join("telos_testnet_blocks_458494129_458494130.json"))
+                .expect("read golden blocks"),
+        )
+        .expect("parse golden blocks");
+        let raw_129 = hex::decode(blocks["block_458494129_hex"].as_str().expect("hex"))
+            .expect("decode block 458494129");
+        (
+            spec,
+            fixtures.join("telos_testnet_458494128_minimal.bin.gz"),
+            raw_129,
+        )
+    }
+
+    fn node_config(
+        spec: &ChainSpec,
+        snapshot: &Path,
+        data_dir: PathBuf,
+        ship_dir: PathBuf,
+    ) -> NodeRuntimeConfig {
+        NodeRuntimeConfig {
+            chain_id: spec.network.chain_id,
+            spec: spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some(snapshot.display().to_string()),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir,
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: Some(loopback_ephemeral()),
+            ship_dir: Some(ship_dir),
+            monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
+            finality_data_history: true,
+            ship_retain_blocks: 0,
+            snapshot_dir: None,
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+            p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
+        }
+    }
+
+    /// Spring `state-history/` with `trace_history` up to `traces_tip` and
+    /// `chain_state_history` up to `deltas_tip` (finality data stream not written yet).
+    /// `ids` overrides the block id of specific blocks.
+    fn seed_spring(
+        dir: &Path,
+        first: u32,
+        deltas_tip: u32,
+        traces_tip: u32,
+        ids: &[(u32, Checksum256)],
+    ) {
+        let mut store = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                streams: ShipStreamMask {
+                    raw_block: false,
+                    traces: true,
+                    deltas: true,
+                    finality_data: false,
+                },
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring SHiP store");
+        for bn in first..=traces_tip {
+            let mut rec = make_record(bn, 0x82, 0x82, false);
+            if let Some((_, id)) = ids.iter().find(|(n, _)| *n == bn) {
+                rec.block_id = *id;
+            }
+            if bn > deltas_tip {
+                rec.deltas = None;
+            }
+            store.append(&rec).expect("seed append");
+        }
+    }
+
+    fn spring_tips(dir: &Path) -> [Option<u32>; 3] {
+        let store = SpringShipStore::open_ro(
+            dir,
+            SpringShipStoreConfig {
+                catalog: SpringShipCatalogConfig::default(),
+                store_traces: true,
+                store_deltas: true,
+                store_finality_data: true,
+            },
+        )
+        .expect("open Spring SHiP store read-only");
+        store.catalog_tips().map(|(_, tip)| tip)
+    }
+
+    #[tokio::test]
+    async fn prr082_node_startup_with_lagging_catalog() {
+        let (spec, snapshot, raw_129) = fixture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. `chain_state_history` stops at BASE-3 while `trace_history` reached BASE+2: the
+        //    deltas for BASE-2..=BASE cannot be rebuilt from committed state, so startup must
+        //    refuse with every catalog tip named and leave the files alone. Before PRR-082 the
+        //    node started on the highest tip and then wedged on the first append.
+        let lagging_dir = tmp.path().join("ship-lagging");
+        seed_spring(&lagging_dir, BASE - 8, BASE - 3, BASE + 2, &[]);
+        let cfg = node_config(
+            &spec,
+            &snapshot,
+            tmp.path().join("node-a"),
+            lagging_dir.clone(),
+        );
+        let err = match NodeRuntime::start(cfg.clone()).await {
+            Ok(_) => panic!("a Spring SHiP catalog lagging committed state must fail startup"),
+            Err(err) => format!("{err:#}"),
+        };
+        for needle in [
+            format!("trace_history={}", BASE + 2),
+            format!("chain_state_history={}", BASE - 3),
+            format!("#{BASE}"),
+            "--reset-from-snapshot".to_owned(),
+        ] {
+            assert!(err.contains(&needle), "missing {needle:?} in: {err}");
+        }
+        assert_eq!(
+            spring_tips(&lagging_dir),
+            [Some(BASE + 2), Some(BASE - 3), None],
+            "a refused reconcile must not trim any catalog"
+        );
+
+        // `--reset-from-snapshot` clears the archive and starts.
+        let mut reset_cfg = cfg;
+        reset_cfg.data_dir = tmp.path().join("node-a-reset");
+        reset_cfg.reset_from_snapshot = true;
+        let reset = NodeRuntime::start(reset_cfg)
+            .await
+            .expect("--reset-from-snapshot recovers a lagging Spring catalog");
+        reset.wait_stopped().await.expect("reset node shutdown");
+
+        // 2. Every catalog holds committed state but `trace_history` is ahead: startup trims
+        //    it to the common tip and the next block appends to every catalog.
+        let prev_id = SignedBlock::from_fc_bytes(&raw_129)
+            .expect("decode block 458494129")
+            .signed_header
+            .header
+            .previous;
+        let ahead_dir = tmp.path().join("ship-ahead");
+        seed_spring(&ahead_dir, BASE - 8, BASE, BASE + 2, &[(BASE, prev_id)]);
+        let node = NodeRuntime::start(node_config(
+            &spec,
+            &snapshot,
+            tmp.path().join("node-b"),
+            ahead_dir.clone(),
+        ))
+        .await
+        .expect("catalogs ahead of committed state are trimmed on open");
+        let archive = node.ship_archive().expect("ship archive");
+        let st = archive.disk_stats().expect("disk stats");
+        assert_eq!(st.last_block_num, BASE);
+        assert_eq!(st.max_catalog_last_block_num, BASE);
+        assert_eq!(archive.status_v1().base.head.block_num, BASE);
+
+        node.apply_raw_block(raw_129)
+            .await
+            .expect("apply the block after the reconciled tip");
+        let st = archive.disk_stats().expect("disk stats");
+        assert_eq!(st.last_block_num, BASE + 1);
+        assert_eq!(st.max_catalog_last_block_num, BASE + 1);
+        let rec = archive.get_block(BASE + 1).expect("block after the tip");
+        assert!(rec.traces.is_some_and(|t| !t.is_empty()));
+        assert!(rec.deltas.is_some_and(|d| !d.is_empty()));
+        assert!(rec.finality_data.is_some_and(|f| !f.is_empty()));
+        node.wait_stopped().await.expect("node shutdown");
+        assert_eq!(
+            spring_tips(&ahead_dir),
+            [Some(BASE + 1), Some(BASE + 1), Some(BASE + 1)]
+        );
+    }
+}
