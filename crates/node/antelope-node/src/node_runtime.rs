@@ -3046,6 +3046,7 @@ impl DeepEventSink for NodeDeepEventSink {
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
+                ..
             } => {
                 if let Some(archive) = self.deep_archive.as_ref() {
                     archive.push(DeepStreamEvent::BlockReverted {
@@ -3089,6 +3090,19 @@ impl DeepEventSink for NodeDeepEventSink {
                         lib_block_id,
                         state_commitment,
                     });
+                }
+            }
+            other => {
+                // `DeepBlockEvent` is `#[non_exhaustive]`: a variant added by a newer core is
+                // not mirrored to the deep archive or WormDB until this sink learns it.
+                // Warn once so the gap is visible without logging every block.
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        event = ?other,
+                        "unhandled deep block event; not forwarded to the deep archive or WormDB"
+                    );
                 }
             }
         }
@@ -7323,6 +7337,10 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     // and the commit below runs only after the block log is fsynced, never past its durable tip.
     // `state_ahead_of_block_log` cannot happen under that ordering; it stays as a defensive
     // trigger that makes the block log durable at once should it ever occur.
+    debug_assert!(
+        ctx.ctrl.defer_lib_commit(),
+        "PRR-054: the chain writer must run with deferred finalized-state commits"
+    );
     let lib_commit_due = deferred_lib_commit_due(ctx, lib_num, produced_locally);
     let state_ahead_of_block_log =
         ctx.ctrl.committed_lib_block_num() > ctx.provider.block_log_durable_tip();

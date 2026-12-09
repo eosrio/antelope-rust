@@ -56,19 +56,22 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum blocks requested in a single `sync_request_message` batch.
 pub const DEFAULT_SYNC_BATCH_SIZE: u32 = 250;
 
-/// Most `header_extensions` entries a P2P `signed_block` may carry (PRR-050).
+/// Most `header_extensions` entries a P2P `signed_block` may carry (PRR-050): the codec's
+/// [`antelope_primitives::MAX_HEADER_EXTENSIONS`], so P2P accepts exactly what the block log and
+/// SHiP decoders accept.
 ///
 /// Spring only accepts known header extension IDs in strictly ascending order with unique IDs
 /// (`block_header.cpp` `validate_and_extract_header_extensions`), so a valid header carries at
 /// most a handful. Anything larger is provably invalid and is rejected while decoding, before
 /// a vector of up to 1M empty extensions is allocated.
-pub const MAX_P2P_HEADER_EXTENSIONS: usize = 16;
+pub const MAX_P2P_HEADER_EXTENSIONS: usize = antelope_primitives::MAX_HEADER_EXTENSIONS;
 
-/// Most `block_extensions` entries a P2P `signed_block` may carry (PRR-050).
+/// Most `block_extensions` entries a P2P `signed_block` may carry (PRR-050): the codec's
+/// [`antelope_primitives::MAX_BLOCK_EXTENSIONS`].
 ///
 /// Spring rejects unknown block extension IDs and repeats of unique ones (`block.cpp`
 /// `validate_and_extract_extensions`; today only IDs `2` and `3` exist).
-pub const MAX_P2P_BLOCK_EXTENSIONS: usize = 16;
+pub const MAX_P2P_BLOCK_EXTENSIONS: usize = antelope_primitives::MAX_BLOCK_EXTENSIONS;
 
 /// Errors raised by the Antelope P2P transport or wire codec.
 #[derive(Debug, Error)]

@@ -34,7 +34,8 @@ use std::cell::Cell;
 use std::thread::JoinHandle;
 
 pub use antelope_chain::{
-    DEFAULT_EXECUTION_THREAD_STACK_BYTES, required_execution_thread_stack_bytes,
+    DEFAULT_EXECUTION_THREAD_STACK_BYTES, MAX_NATIVE_WASM_STACK_BYTES,
+    current_thread_stack_remaining_bytes, required_execution_thread_stack_bytes,
 };
 use antelope_state::{ChainState, FinalizedBackend};
 use antelope_wasm_frontend::WasmConfig;
@@ -50,9 +51,14 @@ pub const VAULTA_MAX_CALL_DEPTH: u32 = 1_024;
 /// arbitrarily high, and the unclamped Winch requirement grows with it (about 21 GiB at one
 /// million frames), which would make the OS refuse to create the writer thread and stop the
 /// node from starting. Core refuses native execution above its own native WASM stack cap
-/// (64 MiB plus host headroom) anyway, so a larger reservation buys nothing.
+/// ([`MAX_NATIVE_WASM_STACK_BYTES`] plus host headroom) anyway, so a larger reservation buys
+/// nothing.
 pub const MAX_EXECUTION_THREAD_STACK_BYTES: usize = 256 * MIB;
 const _: () = assert!(DEFAULT_EXECUTION_THREAD_STACK_BYTES <= MAX_EXECUTION_THREAD_STACK_BYTES);
+// The clamp must leave room for the largest native WASM stack core accepts plus the host and
+// apply-path frames around it, or a valid configuration could be forced onto the interpreter.
+const _: () =
+    assert!(MAX_NATIVE_WASM_STACK_BYTES.saturating_mul(2) <= MAX_EXECUTION_THREAD_STACK_BYTES);
 
 thread_local! {
     /// OS stack size this thread was created with, when it was created as an execution thread.
@@ -122,8 +128,9 @@ fn mark_current_thread_execution_stack(stack_bytes: usize) {
     EXECUTION_STACK_BYTES.with(|cell| cell.set(Some(stack_bytes)));
 }
 
-/// Explains why the calling thread cannot run `wasm_cfg` natively: it is not an execution thread,
-/// or its stack is below the native Winch requirement. `None` when it can.
+/// Explains why the calling thread cannot run `wasm_cfg` natively: its stack is below the
+/// native Winch requirement, or it is not an execution thread and its remaining stack cannot be
+/// shown to be enough. `None` when it can.
 #[must_use]
 pub fn current_thread_stack_shortfall(wasm_cfg: &WasmConfig) -> Option<String> {
     let required = required_execution_thread_stack_bytes(wasm_cfg);
@@ -135,12 +142,25 @@ pub fn current_thread_stack_shortfall(wasm_cfg: &WasmConfig) -> Option<String> {
              the slower wasmi interpreter fallback",
             wasm_cfg.max_call_depth, wasm_cfg.max_func_local_bytes,
         )),
-        None => Some(format!(
-            "blocks are applied on a thread not created by exec_stack, so its stack may be below \
-             the {required} B native WASM execution needs for wasm_config (max_call_depth={}, \
-             max_func_local_bytes={}); run it on exec_stack::spawn_execution_thread",
-            wasm_cfg.max_call_depth, wasm_cfg.max_func_local_bytes,
-        )),
+        // Not an execution thread: measure what is actually left on it where the platform can.
+        None => match current_thread_stack_remaining_bytes() {
+            Some(remaining) if remaining >= required => None,
+            Some(remaining) => Some(format!(
+                "blocks are applied on a thread not created by exec_stack with only about \
+                 {remaining} B of stack left, below the {required} B native WASM execution needs \
+                 for wasm_config (max_call_depth={}, max_func_local_bytes={}); contracts will run \
+                 on the slower wasmi interpreter fallback. Run it on \
+                 exec_stack::spawn_execution_thread",
+                wasm_cfg.max_call_depth, wasm_cfg.max_func_local_bytes,
+            )),
+            None => Some(format!(
+                "blocks are applied on a thread not created by exec_stack, so its stack may be \
+                 below the {required} B native WASM execution needs for wasm_config \
+                 (max_call_depth={}, max_func_local_bytes={}); run it on \
+                 exec_stack::spawn_execution_thread",
+                wasm_cfg.max_call_depth, wasm_cfg.max_func_local_bytes,
+            )),
+        },
     }
 }
 
@@ -263,7 +283,6 @@ impl ExecutionStackMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antelope_wasm_wasmtime::current_thread_stack_remaining_bytes;
     use anyhow::bail;
 
     fn wasm_cfg_with_call_depth(max_call_depth: u32) -> WasmConfig {
@@ -419,6 +438,23 @@ mod tests {
         )
         .expect("thread");
         assert_eq!(ok, None);
+
+        // A plain thread with plenty of stack is judged by what is actually left on it.
+        let big_plain = std::thread::Builder::new()
+            .stack_size(baseline_execution_thread_stack_bytes() + 8 * MIB)
+            .spawn(move || current_thread_stack_shortfall(&vaulta))
+            .expect("spawn")
+            .join()
+            .expect("join");
+        if current_thread_stack_remaining_bytes().is_some() {
+            assert_eq!(big_plain, None);
+        } else {
+            assert!(
+                big_plain
+                    .expect("unprobed thread")
+                    .contains("spawn_execution_thread")
+            );
+        }
     }
 
     #[test]
