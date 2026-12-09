@@ -1,0 +1,5375 @@
+//! Byte-exact, zero-`unsafe`, multi-segment Spring `state_history_log` (`state-history/`)
+//! drop-in storage module ([`SpringShipCatalog`] and [`SpringShipStore`]).
+//!
+//! Mirrors `AntelopeIO/spring@e6a99f68b` (`libraries/state_history/include/eosio/state_history/{log.hpp,log_config.hpp,log_catalog.hpp}`):
+//!
+//! # On-Disk Layout
+//! - **Three independent catalogs** under `state-history/`:
+//!   - `trace_history` (`trace_history.log` / `trace_history.index`)
+//!   - `chain_state_history` (`chain_state_history.log` / `chain_state_history.index`)
+//!   - `finality_data_history` (`finality_data_history.log` / `finality_data_history.index`)
+//!   - Spring does **not** store `signed_block` (`raw_block`) in `state-history/`.
+//! - **No file header:** Entry 0 begins at byte offset `0`.
+//! - **48-byte `log_header`:**
+//!   - `[0..8]`: `u64 LE magic = 0xC35D_5000_0000_0000 | (version as u64) | ((features as u64) << 16)`
+//!     with `version == 0` and `features bit 0` (`0x0001` -> `0xC35D_5000_0001_0000`) =
+//!     `ship_feature_pruned_log` (entry 0 only).
+//!   - `[8..40]`: `32B block_id` (`u32::from_be_bytes(block_id[0..4])` is `block_num`).
+//!   - `[40..48]`: `u64 LE payload_size` (includes the payload sub-header).
+//! - **3 Payload Sub-Header Generations at `pos + 48` (keyed by leading `u32 LE tag`):**
+//!   1. **Leap 4.0+ / Spring (`tag == 1`):** `[52..60] u64 LE uncompressed_size`,
+//!      `[60..48 + payload_size]` RFC 1950 zlib stream (`len = payload_size - 12`).
+//!   2. **Leap 3.x (`tag == 0`):** `[52..48 + payload_size]` RFC 1950 zlib stream
+//!      (`len = payload_size - 4`).
+//!   3. **EOSIO 2.0 legacy (`tag > 1`):** `tag == compressed_size`,
+//!      `[52..48 + payload_size]` RFC 1950 zlib stream (`len = payload_size - 4`).
+//! - **Trailing Entry Pointer:** Every entry ends with `[u64 LE entry_start_offset]`
+//!   enabling backward scans and index rebuilds without decompressing payloads.
+//! - **Pruned Logs (Read-Only):** Entry 0 sets `ship_feature_pruned_log`, bytes
+//!   `[48..pos(begin_block))` may be sparse hole-punched zeros, and the final 4 bytes
+//!   of the `.log` file store `u32 LE num_blocks_in_log`.
+//! - **8-byte Fixed `.index` Entries:** `[u64 LE entry_start_offset]` at
+//!   `(block_num - index_begin_block) * 8`.
+//! - **Multi-Segment Stride Catalog:** Rotates after appending `bn` when `bn % stride == 0`
+//!   into `<retained_dir>/<stream>-<start>-<end>.log/.index` (inclusive), closing active
+//!   handles before rename for Windows safety, evicting oldest segments to `archive_dir`
+//!   (with cross-filesystem `EXDEV` copy+sync+rename+unlink fallback) or unlinking when
+//!   exceeding `max_retained_files`, and bounding open sealed-segment FDs via an LRU pool.
+
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use antelope_primitives::Checksum256;
+use flate2::Compression;
+use flate2::bufread::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use thiserror::Error;
+
+use crate::ship_server::{BlockPosition, ShipBlockRecord};
+use crate::ship_store::ShipStoreError;
+
+/// Base 64-bit Spring SHiP log magic (`"ship"_n.to_uint64_t()`).
+pub const SHIP_MAGIC_BASE: u64 = 0xC35D_5000_0000_0000;
+
+/// Mask isolating the upper 32-bit `"ship"` name prefix of a Spring SHiP log magic.
+pub const SHIP_MAGIC_PREFIX_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+
+/// Required Spring SHiP `log_header` format version (`0`).
+pub const SHIP_MAGIC_VERSION: u16 = 0;
+
+/// Feature bit 0 (`0x0001`): marks a pruned Spring SHiP log (valid on Entry 0 only).
+pub const SHIP_FEATURE_PRUNED_LOG: u16 = 0x0001;
+
+/// Fixed byte length of a Spring `state_history_log_header`.
+pub const SPRING_LOG_HEADER_BYTES: usize = 48;
+
+/// Fixed byte length of a Spring `.index` entry (`u64 LE` log offset).
+pub const SPRING_INDEX_ENTRY_BYTES: usize = 8;
+
+/// Byte length of the trailing `u64 LE entry_start_offset` appended to every log entry.
+pub const SPRING_ENTRY_TRAILER_BYTES: usize = 8;
+
+/// Byte length of the trailing `u32 LE num_blocks_in_log` at EOF of a pruned Spring log.
+pub const SPRING_PRUNED_FILE_TRAILER_BYTES: usize = 4;
+
+/// Payload sub-header `u32 LE` tag for Leap 3.x zlib entries (no uncompressed length field).
+pub const SPRING_PAYLOAD_TAG_LEAP3: u32 = 0;
+
+/// Payload sub-header `u32 LE` tag for Leap 4.0+ / Spring zlib entries (`tag=1` + `u64` uncompressed size).
+pub const SPRING_PAYLOAD_TAG_SPRING: u32 = 1;
+
+/// Default Spring SHiP stride size in blocks (`1_000_000`).
+pub const DEFAULT_SPRING_STRIDE: u32 = 1_000_000;
+
+/// Default relative directory name for rotated Spring SHiP segments (`"retained"`).
+pub const DEFAULT_SPRING_RETAINED_DIR: &str = "retained";
+
+/// Default RFC 1950 zlib compression level (`1`: fast ~5x smaller than Spring L0, 100% Spring-readable).
+pub const DEFAULT_SPRING_ZLIB_LEVEL: u8 = 1;
+
+/// Maximum valid RFC 1950 zlib compression level (`9`).
+pub const MAX_SPRING_ZLIB_LEVEL: u8 = 9;
+
+/// Default maximum number of sealed-segment file handles cached in the LRU FD pool.
+pub const DEFAULT_MAX_OPEN_SEGMENT_HANDLES: usize = 8;
+
+/// Hard upper bound on uncompressed bytes for a single SHiP stream record (`256 MiB`).
+pub const MAX_SHIP_RECORD_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// Hard upper bound on on-disk `payload_size` (allows 256 MiB uncompressed + level-0 zlib framing overhead).
+const MAX_ON_DISK_PAYLOAD_BYTES: u64 = (MAX_SHIP_RECORD_PAYLOAD_BYTES as u64) + 64 * 1024;
+
+/// Exclusive OS writer lock filename created in writable directories.
+pub const LOCK_FILENAME: &str = ".antelope.lock";
+
+/// Streaming copy buffer size (`64 KiB`) used during cross-FS archival fallback.
+const CROSS_FS_COPY_BUF_BYTES: usize = 64 * 1024;
+
+/// Temporary filename marker used for atomic staging during cross-FS moves and index rebuilds.
+const TEMP_FILE_MARKER: &str = ".antelope.tmp.";
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Composes a Spring `state_history_log` 64-bit magic (`0xC35D_5000_0000_0000 | version | (features << 16)`).
+#[must_use]
+pub const fn ship_magic(version: u16, features: u16) -> u64 {
+    SHIP_MAGIC_BASE | (version as u64) | ((features as u64) << 16)
+}
+
+/// Returns `true` if `magic` carries the Spring `"ship"` 32-bit prefix (`0xC35D_5000`).
+#[must_use]
+pub const fn is_ship_magic(magic: u64) -> bool {
+    (magic & SHIP_MAGIC_PREFIX_MASK) == SHIP_MAGIC_BASE
+}
+
+/// Extracts the 16-bit format version from a Spring SHiP log magic.
+#[must_use]
+pub const fn ship_magic_version(magic: u64) -> u16 {
+    (magic & 0xFFFF) as u16
+}
+
+/// Extracts the 16-bit feature bitmask from a Spring SHiP log magic.
+#[must_use]
+pub const fn ship_magic_features(magic: u64) -> u16 {
+    ((magic >> 16) & 0xFFFF) as u16
+}
+
+/// Extracts the canonical Antelope block number from `block_id[0..4]` (big-endian).
+#[must_use]
+#[inline]
+pub const fn block_num_from_id(block_id: &Checksum256) -> u32 {
+    let bytes = block_id.as_bytes();
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Identifies one of the three independent Spring `state-history/` log catalogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpringShipStream {
+    /// Transaction & action trace history (`trace_history`).
+    TraceHistory,
+    /// Table delta history (`chain_state_history`).
+    ChainStateHistory,
+    /// Savanna finality data history (`finality_data_history`).
+    FinalityDataHistory,
+}
+
+impl SpringShipStream {
+    /// Returns the exact Spring catalog file prefix (`trace_history`, `chain_state_history`,
+    /// or `finality_data_history`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TraceHistory => "trace_history",
+            Self::ChainStateHistory => "chain_state_history",
+            Self::FinalityDataHistory => "finality_data_history",
+        }
+    }
+
+    /// Returns the active log filename (`<stream>.log`).
+    #[must_use]
+    pub fn active_log_filename(self) -> String {
+        format!("{}.log", self.name())
+    }
+
+    /// Returns the active index filename (`<stream>.index`).
+    #[must_use]
+    pub fn active_index_filename(self) -> String {
+        format!("{}.index", self.name())
+    }
+}
+
+/// Bitmask selecting which Spring SHiP streams to read in [`SpringShipStore::get_block_streams`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpringStreamMask(u8);
+
+impl SpringStreamMask {
+    /// Empty mask (metadata / block-ID lookup only; decompresses zero payloads).
+    pub const NONE: Self = Self(0);
+    /// Fetch `trace_history`.
+    pub const TRACES: Self = Self(1 << 0);
+    /// Fetch `chain_state_history`.
+    pub const DELTAS: Self = Self(1 << 1);
+    /// Fetch `finality_data_history`.
+    pub const FINALITY_DATA: Self = Self(1 << 2);
+    /// Fetch all three Spring SHiP streams.
+    pub const ALL: Self = Self((1 << 0) | (1 << 1) | (1 << 2));
+
+    /// Combines two stream masks via bitwise OR.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` when no streams are selected.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Identifies the payload sub-header generation decoded from a Spring SHiP log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpringPayloadGeneration {
+    /// Empty zero-byte payload (`payload_size == 0`).
+    Empty,
+    /// EOSIO 2.0 legacy (`tag > 1`, where `tag == compressed_size` followed by zlib bytes).
+    Eosio2Legacy,
+    /// Leap 3.x (`tag == 0` followed by zlib bytes; uncompressed length unknown upfront).
+    Leap3,
+    /// Leap 4.0+ / Spring (`tag == 1`, `u64 LE uncompressed_size`, followed by zlib bytes).
+    SpringLeap4,
+}
+
+/// Decoded 48-byte Spring `state_history_log_header`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpringLogHeader {
+    /// Raw 64-bit magic (`0xC35D_5000_0000_0000 | version | (features << 16)`).
+    pub magic: u64,
+    /// Canonical 32-byte block ID (`block_id[0..4]` big-endian is `block_num`).
+    pub block_id: Checksum256,
+    /// Payload byte length including the leading sub-header (`tag` + optional `uncompressed_size`).
+    pub payload_size: u64,
+}
+
+impl SpringLogHeader {
+    /// Encodes this 48-byte header in little-endian Spring wire order.
+    #[must_use]
+    pub fn encode(self) -> [u8; SPRING_LOG_HEADER_BYTES] {
+        let mut buf = [0u8; SPRING_LOG_HEADER_BYTES];
+        buf[0..8].copy_from_slice(&self.magic.to_le_bytes());
+        buf[8..40].copy_from_slice(self.block_id.as_bytes());
+        buf[40..48].copy_from_slice(&self.payload_size.to_le_bytes());
+        buf
+    }
+
+    /// Decodes a 48-byte Spring `log_header` from raw bytes without validating semantics.
+    #[must_use]
+    pub fn decode(buf: &[u8; SPRING_LOG_HEADER_BYTES]) -> Self {
+        let magic = u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes"));
+        let block_id_bytes: [u8; 32] = buf[8..40].try_into().expect("32 bytes");
+        let payload_size = u64::from_le_bytes(buf[40..48].try_into().expect("8 bytes"));
+        Self {
+            magic,
+            block_id: Checksum256::from_bytes(block_id_bytes),
+            payload_size,
+        }
+    }
+
+    /// Validates magic prefix, `version == 0`, and known feature flags (without checking
+    /// `block_num` or `payload_size`). Useful for Entry 0 pruned-log preamble markers where
+    /// the original block 0 entry may have been pruned away.
+    pub fn validate_magic(&self, allow_pruned_feature: bool) -> Result<(), SpringShipError> {
+        if !is_ship_magic(self.magic) {
+            return Err(SpringShipError::Corrupt(format!(
+                "invalid Spring SHiP magic 0x{:016x} (expected prefix 0x{:016x})",
+                self.magic, SHIP_MAGIC_BASE
+            )));
+        }
+        let version = ship_magic_version(self.magic);
+        if version != SHIP_MAGIC_VERSION {
+            return Err(SpringShipError::Corrupt(format!(
+                "unsupported Spring SHiP log version {version} (expected {SHIP_MAGIC_VERSION})"
+            )));
+        }
+        let features = ship_magic_features(self.magic);
+        if (features & !SHIP_FEATURE_PRUNED_LOG) != 0 {
+            return Err(SpringShipError::Corrupt(format!(
+                "unsupported Spring SHiP log feature bits 0x{features:04x}"
+            )));
+        }
+        if (features & SHIP_FEATURE_PRUNED_LOG) != 0 && !allow_pruned_feature {
+            return Err(SpringShipError::Corrupt(
+                "ship_feature_pruned_log flag is only valid on entry 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates magic prefix, `version == 0`, known feature flags, and `block_num >= 1`.
+    ///
+    /// `allow_pruned_feature` must be `true` only when reading Entry 0 (offset `0`).
+    pub fn validate(&self, allow_pruned_feature: bool) -> Result<u32, SpringShipError> {
+        self.validate_magic(allow_pruned_feature)?;
+        if self.payload_size > MAX_ON_DISK_PAYLOAD_BYTES {
+            return Err(SpringShipError::Corrupt(format!(
+                "Spring SHiP payload_size {} exceeds ceiling {MAX_ON_DISK_PAYLOAD_BYTES}",
+                self.payload_size
+            )));
+        }
+        let bn = block_num_from_id(&self.block_id);
+        if bn == 0 {
+            return Err(SpringShipError::Corrupt(
+                "Spring SHiP header has block_num == 0".into(),
+            ));
+        }
+        Ok(bn)
+    }
+
+    /// Returns `true` if `ship_feature_pruned_log` (bit 0) is set in `magic`.
+    #[must_use]
+    pub const fn is_pruned(self) -> bool {
+        (ship_magic_features(self.magic) & SHIP_FEATURE_PRUNED_LOG) != 0
+    }
+
+    /// Returns the total byte length of this entry on disk (`48 + payload_size + 8`), or `None` on overflow.
+    #[must_use]
+    pub const fn total_entry_bytes(self) -> Option<u64> {
+        match (SPRING_LOG_HEADER_BYTES as u64).checked_add(self.payload_size) {
+            Some(v) => v.checked_add(SPRING_ENTRY_TRAILER_BYTES as u64),
+            None => None,
+        }
+    }
+}
+
+/// Errors raised by [`SpringShipCatalog`] and [`SpringShipStore`].
+#[derive(Debug, Error)]
+pub enum SpringShipError {
+    /// Filesystem I/O failure.
+    #[error("Spring SHiP storage I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// On-disk format violation, corrupt zlib/CRC/magic, or decompression bomb.
+    #[error("corrupt Spring SHiP storage data: {0}")]
+    Corrupt(String),
+    /// Attempted to append a non-contiguous block number.
+    #[error(
+        "non-contiguous Spring SHiP append on {stream}: expected block {expected}, got {actual}"
+    )]
+    NonContiguous {
+        /// Catalog stream name.
+        stream: &'static str,
+        /// Expected next sequential block number.
+        expected: u32,
+        /// Supplied block number.
+        actual: u32,
+    },
+    /// Block ID mismatch across catalogs or against supplied block number.
+    #[error(
+        "Spring SHiP block ID mismatch at block {block_num}: expected {expected}, got {actual}"
+    )]
+    BlockIdMismatch {
+        /// Block number where mismatch occurred.
+        block_num: u32,
+        /// Expected canonical block ID.
+        expected: Checksum256,
+        /// Observed block ID.
+        actual: Checksum256,
+    },
+    /// Attempted a mutating operation on a read-only or pruned Spring SHiP store.
+    #[error("Spring SHiP store is read-only: {0}")]
+    ReadOnly(&'static str),
+    /// Directory is exclusively locked by another writer process (`.antelope.lock`).
+    #[error("Spring SHiP directory lock is already held: {0}")]
+    Locked(PathBuf),
+    /// Invalid configuration parameter (e.g. compression level > 9).
+    #[error("invalid Spring SHiP storage configuration: {0}")]
+    InvalidConfig(String),
+}
+
+impl From<SpringShipError> for ShipStoreError {
+    fn from(err: SpringShipError) -> Self {
+        match err {
+            SpringShipError::Io(e) => Self::Io(e),
+            SpringShipError::Corrupt(msg) | SpringShipError::InvalidConfig(msg) => {
+                Self::Corrupt(msg)
+            }
+            SpringShipError::NonContiguous {
+                expected, actual, ..
+            } => Self::NonContiguous { expected, actual },
+            SpringShipError::BlockIdMismatch {
+                expected, actual, ..
+            } => Self::BlockIdMismatch { expected, actual },
+            SpringShipError::ReadOnly(msg) => {
+                Self::Io(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+            }
+            SpringShipError::Locked(path) => Self::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("directory lock already held: {}", path.display()),
+            )),
+        }
+    }
+}
+
+/// Configuration for a single [`SpringShipCatalog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpringShipCatalogConfig {
+    /// Directory for rotated `<stream>-<start>-<end>.log/.index` segments.
+    /// Relative paths are resolved against the catalog base directory; an empty path
+    /// stores rotated segments directly in the base directory. Default: `"retained"`.
+    pub retained_dir: PathBuf,
+    /// Optional cold archive directory for evicted segments (`None` or empty path => O(1) unlink).
+    /// Relative paths are resolved against the catalog base directory.
+    pub archive_dir: Option<PathBuf>,
+    /// Stride boundary in blocks: rotates after appending `bn` when `bn % stride == 0`.
+    /// `0` disables rotation (single active log). Default: `1_000_000`.
+    pub stride: u32,
+    /// Maximum sealed segments kept in `retained_dir` (`None` = unlimited; `Some(0)` evicts
+    /// every rotated segment immediately).
+    pub max_retained_files: Option<usize>,
+    /// Optional sliding block retention window (`None` or `Some(0)` = unlimited).
+    /// Sealed segments strictly older than the retention window are evicted in O(1).
+    pub retain_blocks: Option<u32>,
+    /// RFC 1950 zlib compression level (`0..=9`; `0` = verbatim Spring stored blocks,
+    /// `1` = fast ~5x smaller default).
+    pub compression_level: u8,
+    /// Whether every append calls `sync_data()` on active `.log` and `.index` (default: `true`).
+    pub sync_on_append: bool,
+    /// Maximum open file descriptors retained in the sealed-segment LRU cache (default: `8`).
+    pub max_open_segment_handles: usize,
+}
+
+impl Default for SpringShipCatalogConfig {
+    fn default() -> Self {
+        Self {
+            retained_dir: PathBuf::from(DEFAULT_SPRING_RETAINED_DIR),
+            archive_dir: None,
+            stride: DEFAULT_SPRING_STRIDE,
+            max_retained_files: None,
+            retain_blocks: None,
+            compression_level: DEFAULT_SPRING_ZLIB_LEVEL,
+            sync_on_append: true,
+            max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
+        }
+    }
+}
+
+impl SpringShipCatalogConfig {
+    fn validate(&self) -> Result<(), SpringShipError> {
+        if self.compression_level > MAX_SPRING_ZLIB_LEVEL {
+            return Err(SpringShipError::InvalidConfig(format!(
+                "compression_level {} exceeds maximum {MAX_SPRING_ZLIB_LEVEL}",
+                self.compression_level
+            )));
+        }
+        if self.max_open_segment_handles == 0 {
+            return Err(SpringShipError::InvalidConfig(
+                "max_open_segment_handles must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_retained_dir(&self, base_dir: &Path) -> PathBuf {
+        resolve_dir(base_dir, &self.retained_dir)
+    }
+
+    fn resolve_archive_dir(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.archive_dir.as_ref().and_then(|p| {
+            if p.as_os_str().is_empty() {
+                None
+            } else {
+                Some(resolve_dir(base_dir, p))
+            }
+        })
+    }
+}
+
+/// Configuration for the 3-catalog [`SpringShipStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpringShipStoreConfig {
+    /// Shared catalog stride, retention, archival, and zlib settings.
+    pub catalog: SpringShipCatalogConfig,
+    /// Enable `trace_history` catalog (default: `true`).
+    pub store_traces: bool,
+    /// Enable `chain_state_history` catalog (default: `true`).
+    pub store_deltas: bool,
+    /// Enable `finality_data_history` catalog (default: `true`).
+    pub store_finality_data: bool,
+}
+
+impl Default for SpringShipStoreConfig {
+    fn default() -> Self {
+        Self {
+            catalog: SpringShipCatalogConfig::default(),
+            store_traces: true,
+            store_deltas: true,
+            store_finality_data: true,
+        }
+    }
+}
+
+/// Metadata describing one sealed `<stream>-<start>-<end>.log/.index` segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedSegmentMeta {
+    /// Inclusive first readable block number in this segment.
+    pub start_block: u32,
+    /// Inclusive last readable block number in this segment.
+    pub end_block: u32,
+    /// Path to `<stream>-<start>-<end>.log`.
+    pub log_path: PathBuf,
+    /// Path to `<stream>-<start>-<end>.index`.
+    pub index_path: PathBuf,
+    /// Byte length of the `.log` file.
+    pub log_bytes: u64,
+    /// Byte length of the `.index` file (`0` if an RO segment uses an in-memory fallback index).
+    pub index_bytes: u64,
+    /// `true` if this segment carries `ship_feature_pruned_log` on Entry 0.
+    pub is_pruned: bool,
+    /// Block number corresponding to `.index` slot `0`.
+    pub index_begin_block: u32,
+    /// In-memory offset fallback used only in RO mode when a sealed `.index` is absent.
+    fallback_offsets: Option<Arc<[u64]>>,
+}
+
+/// Summary metrics reported by [`SpringShipCatalog::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpringCatalogStats {
+    /// First physical block number across sealed + active segments (`0` when empty).
+    pub first_block_num: u32,
+    /// Inclusive first visible block number (`0` when empty).
+    pub begin_block_num: u32,
+    /// Exclusive one-past-last visible block number (`0` when empty).
+    pub end_block_num: u32,
+    /// Highest stored block number (`0` when empty).
+    pub last_block_num: u32,
+    /// Total physical blocks stored across sealed + active segments.
+    pub total_block_count: u64,
+    /// Number of sealed segments currently retained.
+    pub sealed_segment_count: usize,
+    /// Total `.log` bytes across active + all sealed segments.
+    pub log_bytes: u64,
+    /// Total `.index` bytes across active + all sealed segments.
+    pub index_bytes: u64,
+    /// Active `.log` bytes truncated during crash recovery on open (`0` if clean).
+    pub truncated_tail_bytes: u64,
+    /// `true` if any active or sealed `.index` file was rebuilt on open.
+    pub index_rebuilt: bool,
+    /// `true` if this catalog contains a pruned log or was opened read-only.
+    pub is_pruned: bool,
+}
+
+/// Aggregate summary metrics reported by [`SpringShipStore::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpringShipStoreStats {
+    /// Per-stream stats for `trace_history`, if open.
+    pub trace: Option<SpringCatalogStats>,
+    /// Per-stream stats for `chain_state_history`, if open.
+    pub delta: Option<SpringCatalogStats>,
+    /// Per-stream stats for `finality_data_history`, if open.
+    pub finality: Option<SpringCatalogStats>,
+    /// Combined `.log` bytes across all open catalogs (active + sealed).
+    pub total_log_bytes: u64,
+    /// Combined `.index` bytes across all open catalogs (active + sealed).
+    pub total_index_bytes: u64,
+    /// Current number of open sealed-segment file handles in the shared LRU pool.
+    pub open_segment_handles: usize,
+}
+
+// ============================================================================
+// Reusable Catalog Primitives (Self-Contained for Wave 1; Wave 2 Can Unify
+// Directly With `segment_catalog.rs`)
+// ============================================================================
+
+/// Exclusive OS lock guard on `<dir>/.antelope.lock` via `std::fs::File::try_lock()`.
+#[derive(Debug)]
+struct DirectoryLock {
+    _file: File,
+    _path: PathBuf,
+}
+
+impl DirectoryLock {
+    fn acquire(dir: &Path) -> Result<Self, SpringShipError> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                _file: file,
+                _path: path,
+            }),
+            Err(fs::TryLockError::WouldBlock) => Err(SpringShipError::Locked(path)),
+            Err(fs::TryLockError::Error(err)) => Err(SpringShipError::Io(err)),
+        }
+    }
+}
+
+/// Bounded LRU cache of read-only sealed-segment file handles (`<= max_handles`).
+///
+/// Handles never escape the pool mutex, guaranteeing synchronous OS handle closure
+/// on [`Self::evict_path`] before any Windows `rename` or `remove_file`.
+#[derive(Debug)]
+struct SegmentFdPool {
+    max_handles: usize,
+    /// Ordered from least-recently-used (front) to most-recently-used (back).
+    entries: VecDeque<(PathBuf, File)>,
+}
+
+impl SegmentFdPool {
+    fn new(max_handles: usize) -> Self {
+        let cap = max_handles.max(1);
+        Self {
+            max_handles: cap,
+            entries: VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn open_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn evict_path(&mut self, path: &Path) {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == path) {
+            let _ = self.entries.remove(pos);
+        }
+    }
+
+    fn evict_segment(&mut self, seg: &SealedSegmentMeta) {
+        self.evict_path(&seg.log_path);
+        self.evict_path(&seg.index_path);
+    }
+
+    fn read_exact_at(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), SpringShipError> {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == path) {
+            let entry = self.entries.remove(pos).expect("valid index");
+            self.entries.push_back(entry);
+        } else {
+            if self.entries.len() >= self.max_handles {
+                let _ = self.entries.pop_front();
+            }
+            let file = File::open(path)?;
+            self.entries.push_back((path.to_path_buf(), file));
+        }
+
+        let (_, file) = self.entries.back_mut().expect("just inserted");
+        read_exact_at_mut(file, offset, buf)
+    }
+}
+
+fn resolve_dir(base_dir: &Path, candidate: &Path) -> PathBuf {
+    if candidate.as_os_str().is_empty() {
+        base_dir.to_path_buf()
+    } else if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base_dir.join(candidate)
+    }
+}
+
+fn open_rw_file(path: &Path) -> Result<File, SpringShipError> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+fn read_exact_at_mut(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), SpringShipError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+fn read_exact_at_shared(
+    file: &File,
+    #[cfg(not(unix))] lock: &Mutex<()>,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), SpringShipError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), SpringShipError> {
+    let dir_file = File::open(dir)?;
+    dir_file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), SpringShipError> {
+    Ok(())
+}
+
+fn unique_temp_path(dst: &Path) -> Result<PathBuf, SpringShipError> {
+    let parent = dst.parent().ok_or_else(|| {
+        SpringShipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination has no parent directory: {}", dst.display()),
+        ))
+    })?;
+    let base_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("segment");
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    Ok(parent.join(format!("{base_name}{TEMP_FILE_MARKER}{pid}.{seq}")))
+}
+
+fn is_cross_device_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(18) // EXDEV
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Moves `src` to `dst` atomically via `fs::rename`, falling back on `EXDEV` /
+/// `CrossesDevices` to copy-to-`<dst_dir>/.tmp` -> `sync_all()` -> atomic `rename()`
+/// -> `remove_file(src)`.
+fn move_file_with_cross_fs_fallback(src: &Path, dst: &Path) -> Result<(), SpringShipError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => {
+            if let Some(parent) = dst.parent() {
+                sync_dir(parent)?;
+            }
+            if let Some(src_parent) = src.parent()
+                && dst.parent() != Some(src_parent)
+            {
+                sync_dir(src_parent)?;
+            }
+            Ok(())
+        }
+        Err(err) if is_cross_device_error(&err) => move_file_cross_fs_copy(src, dst),
+        Err(err) => Err(SpringShipError::Io(err)),
+    }
+}
+
+/// Cross-filesystem safe move: stream-copy `src` -> `<dst_dir>/<name>.antelope.tmp.*`
+/// -> `sync_all()` -> atomic `rename()` -> `remove_file(src)`.
+fn move_file_cross_fs_copy(src: &Path, dst: &Path) -> Result<(), SpringShipError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = unique_temp_path(dst)?;
+    let copy_res = (|| -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut buf = vec![0u8; CROSS_FS_COPY_BUF_BYTES];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.sync_all()?;
+        drop(writer);
+        drop(reader);
+        fs::rename(&tmp_path, dst)?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SpringShipError::Io(err));
+    }
+
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent)?;
+    }
+    fs::remove_file(src)?;
+    if let Some(src_parent) = src.parent()
+        && dst.parent() != Some(src_parent)
+    {
+        sync_dir(src_parent)?;
+    }
+    Ok(())
+}
+
+fn cleanup_stale_temp_files(dir: &Path) -> Result<(), SpringShipError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SpringShipError::Io(err)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.contains(TEMP_FILE_MARKER)
+        {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(SpringShipError::Io(err)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), SpringShipError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SpringShipError::Io(err)),
+    }
+}
+
+/// Parses `<prefix>-<start>-<end>.<ext>` with strict ASCII decimal digits and `1 <= start <= end`.
+#[must_use]
+pub fn parse_segment_filename(prefix: &str, filename: &str, ext: &str) -> Option<(u32, u32)> {
+    let rest = filename.strip_prefix(prefix)?.strip_prefix('-')?;
+    let body = rest.strip_suffix(ext)?.strip_suffix('.')?;
+    let (start_s, end_s) = body.split_once('-')?;
+    if start_s.is_empty()
+        || end_s.is_empty()
+        || !start_s.bytes().all(|b| b.is_ascii_digit())
+        || !end_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let start: u32 = start_s.parse().ok()?;
+    let end: u32 = end_s.parse().ok()?;
+    if start == 0 || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn format_segment_filename(prefix: &str, start: u32, end: u32, ext: &str) -> String {
+    format!("{prefix}-{start}-{end}.{ext}")
+}
+
+// ============================================================================
+// Payload Sub-Header Codec (All 3 Spring / Leap / EOSIO Generations)
+// ============================================================================
+
+/// Encodes `raw_payload` in canonical Leap 4.0+ / Spring payload format:
+/// `[u32 LE tag=1][u64 LE uncompressed_size][RFC 1950 zlib stream]`.
+pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, SpringShipError> {
+    if level > MAX_SPRING_ZLIB_LEVEL {
+        return Err(SpringShipError::InvalidConfig(format!(
+            "zlib compression level {level} exceeds maximum {MAX_SPRING_ZLIB_LEVEL}"
+        )));
+    }
+    if raw_payload.len() > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+        return Err(SpringShipError::Corrupt(format!(
+            "uncompressed SHiP payload {} bytes exceeds ceiling {MAX_SHIP_RECORD_PAYLOAD_BYTES}",
+            raw_payload.len()
+        )));
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(level)));
+    encoder.write_all(raw_payload)?;
+    let compressed = encoder.finish()?;
+
+    let mut framed = Vec::with_capacity(12 + compressed.len());
+    framed.extend_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
+    framed.extend_from_slice(&(raw_payload.len() as u64).to_le_bytes());
+    framed.extend_from_slice(&compressed);
+    Ok(framed)
+}
+
+/// Decodes any of the 3 Spring / Leap / EOSIO payload sub-header generations with strict
+/// `Read::take(limit + 1)` decompression-bomb protection, returning `(generation, raw_bytes)`.
+pub fn decode_spring_payload(
+    framed_payload: &[u8],
+    block_num: u32,
+) -> Result<(SpringPayloadGeneration, Vec<u8>), SpringShipError> {
+    decode_spring_payload_with_limit(framed_payload, block_num, MAX_SHIP_RECORD_PAYLOAD_BYTES)
+}
+
+fn decode_spring_payload_with_limit(
+    framed_payload: &[u8],
+    block_num: u32,
+    max_uncompressed: usize,
+) -> Result<(SpringPayloadGeneration, Vec<u8>), SpringShipError> {
+    if framed_payload.is_empty() {
+        return Ok((SpringPayloadGeneration::Empty, Vec::new()));
+    }
+    if framed_payload.len() < 4 {
+        return Err(SpringShipError::Corrupt(format!(
+            "truncated Spring SHiP payload sub-header ({} bytes) at block {block_num}",
+            framed_payload.len()
+        )));
+    }
+    let tag = u32::from_le_bytes(framed_payload[0..4].try_into().expect("4 bytes"));
+    match tag {
+        SPRING_PAYLOAD_TAG_SPRING => {
+            if framed_payload.len() < 12 {
+                return Err(SpringShipError::Corrupt(format!(
+                    "truncated Spring/Leap 4 payload sub-header ({} bytes) at block {block_num}",
+                    framed_payload.len()
+                )));
+            }
+            let uncompressed_u64 =
+                u64::from_le_bytes(framed_payload[4..12].try_into().expect("8 bytes"));
+            if uncompressed_u64 > max_uncompressed as u64 {
+                return Err(SpringShipError::Corrupt(format!(
+                    "declared uncompressed payload {uncompressed_u64} bytes exceeds ceiling {max_uncompressed} at block {block_num}"
+                )));
+            }
+            let expected_len = usize::try_from(uncompressed_u64).map_err(|_| {
+                SpringShipError::Corrupt(format!(
+                    "uncompressed payload length overflow at block {block_num}"
+                ))
+            })?;
+            let zlib_bytes = &framed_payload[12..];
+            let out =
+                zlib_inflate_bounded(zlib_bytes, Some(expected_len), max_uncompressed, block_num)?;
+            Ok((SpringPayloadGeneration::SpringLeap4, out))
+        }
+        SPRING_PAYLOAD_TAG_LEAP3 => {
+            let zlib_bytes = &framed_payload[4..];
+            let out = zlib_inflate_bounded(zlib_bytes, None, max_uncompressed, block_num)?;
+            Ok((SpringPayloadGeneration::Leap3, out))
+        }
+        compressed_len_tag => {
+            let zlib_bytes = &framed_payload[4..];
+            if u64::from(compressed_len_tag) != zlib_bytes.len() as u64 {
+                return Err(SpringShipError::Corrupt(format!(
+                    "EOSIO 2.0 payload compressed_size tag {compressed_len_tag} != remaining {} bytes at block {block_num}",
+                    zlib_bytes.len()
+                )));
+            }
+            let out = zlib_inflate_bounded(zlib_bytes, None, max_uncompressed, block_num)?;
+            Ok((SpringPayloadGeneration::Eosio2Legacy, out))
+        }
+    }
+}
+
+fn zlib_inflate_bounded(
+    compressed: &[u8],
+    expected_len: Option<usize>,
+    max_uncompressed: usize,
+    block_num: u32,
+) -> Result<Vec<u8>, SpringShipError> {
+    if compressed.is_empty() {
+        return Err(SpringShipError::Corrupt(format!(
+            "empty zlib stream in Spring SHiP entry at block {block_num}"
+        )));
+    }
+    let effective_cap = match expected_len {
+        Some(expected) if expected <= max_uncompressed => expected,
+        Some(expected) => {
+            return Err(SpringShipError::Corrupt(format!(
+                "expected uncompressed size {expected} exceeds ceiling {max_uncompressed} at block {block_num}"
+            )));
+        }
+        None => max_uncompressed,
+    };
+    let take_limit = u64::try_from(effective_cap)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            SpringShipError::Corrupt(format!("zlib take limit overflow at block {block_num}"))
+        })?;
+
+    let decoder = ZlibDecoder::new(compressed);
+    let mut limited = decoder.take(take_limit);
+    let initial_cap = expected_len.unwrap_or(4096).min(64 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    limited.read_to_end(&mut out).map_err(|err| {
+        SpringShipError::Corrupt(format!(
+            "zlib decompression failed at block {block_num}: {err}"
+        ))
+    })?;
+
+    if out.len() > effective_cap {
+        return Err(SpringShipError::Corrupt(format!(
+            "zlib decompression bomb rejected at block {block_num}: output exceeded {effective_cap} byte limit"
+        )));
+    }
+    if let Some(expected) = expected_len
+        && out.len() != expected
+    {
+        return Err(SpringShipError::Corrupt(format!(
+            "zlib decompressed length mismatch at block {block_num}: expected {expected}, got {}",
+            out.len()
+        )));
+    }
+    let inner = limited.into_inner();
+    if inner.total_in() != compressed.len() as u64 {
+        return Err(SpringShipError::Corrupt(format!(
+            "trailing bytes after zlib stream at block {block_num}: consumed {} of {} bytes",
+            inner.total_in(),
+            compressed.len()
+        )));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Single-Stream Spring SHiP Catalog (`trace_history` / `chain_state_history` /
+// `finality_data_history`)
+// ============================================================================
+
+/// Manages one Spring `state_history_log` catalog (`<stream>.log`/`.index` +
+/// `<retained_dir>/<stream>-<start>-<end>.log/.index`).
+#[derive(Debug)]
+pub struct SpringShipCatalog {
+    stream: SpringShipStream,
+    dir: PathBuf,
+    retained_dir: PathBuf,
+    archive_dir: Option<PathBuf>,
+    stride: u32,
+    max_retained_files: Option<usize>,
+    retain_blocks: Option<u32>,
+    compression_level: u8,
+    sync_on_append: bool,
+    read_only: bool,
+    _dir_lock: Option<DirectoryLock>,
+    fd_pool: Arc<Mutex<SegmentFdPool>>,
+    /// Sorted, strictly contiguous sealed segments.
+    sealed: Vec<SealedSegmentMeta>,
+    /// Active `<stream>.log` handle (`None` when closed transiently during rotation or empty RO).
+    active_log: Option<File>,
+    /// Active `<stream>.index` handle (`None` when closed transiently during rotation or RO without index).
+    active_index: Option<File>,
+    #[cfg(not(unix))]
+    active_read_lock: Mutex<()>,
+    /// Inclusive first readable block in active log (`0` when active is empty).
+    active_begin: u32,
+    /// Exclusive one-past-last block in active log (`0` when active is empty).
+    active_end: u32,
+    /// Block number corresponding to active `.index` slot 0 (`0` when active is empty).
+    active_index_begin: u32,
+    /// Byte length of active `.log` file.
+    active_log_bytes: u64,
+    /// Byte length of active `.index` file.
+    active_index_bytes: u64,
+    /// `true` if the active log carries `ship_feature_pruned_log` (RO only).
+    active_pruned: bool,
+    /// In-memory offset fallback used only in RO mode when active `.index` is missing.
+    active_fallback_offsets: Option<Vec<u64>>,
+    /// Bytes truncated from a torn active tail during startup recovery.
+    truncated_tail_bytes: u64,
+    /// `true` if any active or sealed `.index` was rebuilt during startup recovery.
+    index_rebuilt: bool,
+}
+
+impl SpringShipCatalog {
+    /// Opens or creates a writable Spring SHiP catalog, acquiring `<dir>/.antelope.lock`.
+    pub fn open_rw(
+        dir: impl AsRef<Path>,
+        stream: SpringShipStream,
+        config: SpringShipCatalogConfig,
+    ) -> Result<Self, SpringShipError> {
+        config.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        let lock = DirectoryLock::acquire(&dir)?;
+        let fd_pool = Arc::new(Mutex::new(SegmentFdPool::new(
+            config.max_open_segment_handles,
+        )));
+        Self::open_internal(dir, stream, config, false, Some(lock), fd_pool)
+    }
+
+    /// Opens an existing Spring SHiP catalog strictly read-only (never writes files or lock files;
+    /// supports pruned Spring logs and all 3 payload sub-header generations).
+    pub fn open_ro(
+        dir: impl AsRef<Path>,
+        stream: SpringShipStream,
+        config: SpringShipCatalogConfig,
+    ) -> Result<Self, SpringShipError> {
+        config.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        let fd_pool = Arc::new(Mutex::new(SegmentFdPool::new(
+            config.max_open_segment_handles,
+        )));
+        Self::open_internal(dir, stream, config, true, None, fd_pool)
+    }
+
+    fn open_internal(
+        dir: PathBuf,
+        stream: SpringShipStream,
+        config: SpringShipCatalogConfig,
+        read_only: bool,
+        dir_lock: Option<DirectoryLock>,
+        fd_pool: Arc<Mutex<SegmentFdPool>>,
+    ) -> Result<Self, SpringShipError> {
+        let retained_dir = config.resolve_retained_dir(&dir);
+        let archive_dir = config.resolve_archive_dir(&dir);
+        let retain_blocks = config.retain_blocks.filter(|&n| n > 0);
+
+        if !read_only {
+            fs::create_dir_all(&dir)?;
+            cleanup_stale_temp_files(&dir)?;
+            if retained_dir != dir {
+                cleanup_stale_temp_files(&retained_dir)?;
+            }
+            if let Some(arch) = archive_dir.as_deref()
+                && arch != dir
+                && arch != retained_dir
+            {
+                cleanup_stale_temp_files(arch)?;
+            }
+        }
+
+        let mut index_rebuilt = false;
+        let sealed =
+            scan_and_verify_sealed_segments(&retained_dir, stream, read_only, &mut index_rebuilt)?;
+
+        let active_log_path = dir.join(stream.active_log_filename());
+        let active_index_path = dir.join(stream.active_index_filename());
+
+        let active = open_and_recover_active_log(
+            &active_log_path,
+            &active_index_path,
+            stream,
+            read_only,
+            &mut index_rebuilt,
+        )?;
+
+        // Verify strict contiguity between the newest sealed segment and active log.
+        if let Some(last_sealed) = sealed.last()
+            && active.begin > 0
+        {
+            let expected_active_begin = last_sealed.end_block.checked_add(1).ok_or_else(|| {
+                SpringShipError::Corrupt(format!(
+                    "{}: sealed segment end_block overflow",
+                    stream.name()
+                ))
+            })?;
+            if active.begin != expected_active_begin {
+                return Err(SpringShipError::Corrupt(format!(
+                    "{}: discontinuity between sealed end {} and active begin {}",
+                    stream.name(),
+                    last_sealed.end_block,
+                    active.begin
+                )));
+            }
+        }
+
+        let mut catalog = Self {
+            stream,
+            dir,
+            retained_dir,
+            archive_dir,
+            stride: config.stride,
+            max_retained_files: config.max_retained_files,
+            retain_blocks,
+            compression_level: config.compression_level,
+            sync_on_append: config.sync_on_append,
+            read_only,
+            _dir_lock: dir_lock,
+            fd_pool,
+            sealed,
+            active_log: active.log_file,
+            active_index: active.index_file,
+            #[cfg(not(unix))]
+            active_read_lock: Mutex::new(()),
+            active_begin: active.begin,
+            active_end: active.end,
+            active_index_begin: active.index_begin,
+            active_log_bytes: active.log_bytes,
+            active_index_bytes: active.index_bytes,
+            active_pruned: active.is_pruned,
+            active_fallback_offsets: active.fallback_offsets,
+            truncated_tail_bytes: active.truncated_tail_bytes,
+            index_rebuilt,
+        };
+
+        if !read_only {
+            catalog.enforce_retention_eviction()?;
+        }
+
+        Ok(catalog)
+    }
+
+    /// Returns which Spring SHiP stream this catalog manages.
+    #[must_use]
+    pub const fn stream(&self) -> SpringShipStream {
+        self.stream
+    }
+
+    /// Returns the base directory containing active `<stream>.log/.index`.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the directory containing rotated `<stream>-<start>-<end>.log/.index` segments.
+    #[must_use]
+    pub fn retained_dir(&self) -> &Path {
+        &self.retained_dir
+    }
+
+    /// Returns the optional cold archive directory for evicted segments.
+    #[must_use]
+    pub fn archive_dir(&self) -> Option<&Path> {
+        self.archive_dir.as_deref()
+    }
+
+    /// Returns `true` if this catalog was opened strictly read-only.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns `true` if the active log or any sealed segment is a pruned Spring log.
+    #[must_use]
+    pub fn is_pruned(&self) -> bool {
+        self.active_pruned || self.sealed.iter().any(|s| s.is_pruned)
+    }
+
+    /// Returns metadata for all sealed segments currently retained, sorted ascending.
+    #[must_use]
+    pub fn sealed_segments(&self) -> &[SealedSegmentMeta] {
+        &self.sealed
+    }
+
+    /// Returns the current count of open sealed-segment file handles in the LRU pool.
+    #[must_use]
+    pub fn open_segment_fd_count(&self) -> usize {
+        self.fd_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open_count()
+    }
+
+    /// Returns the first physical block number stored across sealed + active segments, or `None` if empty.
+    #[must_use]
+    pub fn first_block_num(&self) -> Option<u32> {
+        if let Some(first_sealed) = self.sealed.first() {
+            Some(first_sealed.start_block)
+        } else if self.active_begin > 0 && self.active_end > self.active_begin {
+            Some(self.active_begin)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the highest stored block number across sealed + active segments, or `None` if empty.
+    #[must_use]
+    pub fn last_block_num(&self) -> Option<u32> {
+        if self.active_begin > 0 && self.active_end > self.active_begin {
+            Some(self.active_end - 1)
+        } else {
+            self.sealed.last().map(|s| s.end_block)
+        }
+    }
+
+    /// Returns the inclusive first block number visible inside the active retention window (`0` when empty).
+    #[must_use]
+    pub fn begin_block(&self) -> u32 {
+        let (Some(first), Some(last)) = (self.first_block_num(), self.last_block_num()) else {
+            return 0;
+        };
+        match self.retain_blocks {
+            Some(retain) if retain > 0 => {
+                let window_start = last.saturating_sub(retain - 1);
+                first.max(window_start)
+            }
+            _ => first,
+        }
+    }
+
+    /// Returns the exclusive one-past-last block number (`0` when empty).
+    #[must_use]
+    pub fn end_block(&self) -> u32 {
+        match self.last_block_num() {
+            Some(last) => last.saturating_add(1),
+            None => 0,
+        }
+    }
+
+    /// Returns the half-open visible block range `(begin_block, end_block)` (or `(0, 0)` when empty).
+    #[must_use]
+    pub fn block_range(&self) -> (u32, u32) {
+        let begin = self.begin_block();
+        let end = self.end_block();
+        if begin == 0 || end <= begin {
+            (0, 0)
+        } else {
+            (begin, end)
+        }
+    }
+
+    /// Returns summary metrics including block window, byte totals, and recovery counters.
+    #[must_use]
+    pub fn stats(&self) -> SpringCatalogStats {
+        let first = self.first_block_num().unwrap_or(0);
+        let last = self.last_block_num().unwrap_or(0);
+        let total_block_count = if first == 0 || last < first {
+            0
+        } else {
+            u64::from(last - first) + 1
+        };
+        let sealed_log_bytes: u64 = self.sealed.iter().map(|s| s.log_bytes).sum();
+        let sealed_index_bytes: u64 = self.sealed.iter().map(|s| s.index_bytes).sum();
+        SpringCatalogStats {
+            first_block_num: first,
+            begin_block_num: self.begin_block(),
+            end_block_num: self.end_block(),
+            last_block_num: last,
+            total_block_count,
+            sealed_segment_count: self.sealed.len(),
+            log_bytes: self.active_log_bytes.saturating_add(sealed_log_bytes),
+            index_bytes: self.active_index_bytes.saturating_add(sealed_index_bytes),
+            truncated_tail_bytes: self.truncated_tail_bytes,
+            index_rebuilt: self.index_rebuilt,
+            is_pruned: self.is_pruned(),
+        }
+    }
+
+    /// Appends one contiguous block entry using the catalog's configured `sync_on_append` policy.
+    pub fn append(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        raw_payload: &[u8],
+    ) -> Result<(), SpringShipError> {
+        self.append_with_sync(block_num, block_id, raw_payload, self.sync_on_append)
+    }
+
+    /// Appends one contiguous block entry with explicit durability `sync` control.
+    ///
+    /// Writes canonical Leap 4.0+ / Spring format (`tag=1` + `u64 LE uncompressed_size` +
+    /// RFC 1950 zlib stream + trailing `u64 LE entry_start_offset`) in a single buffered write,
+    /// updates the 8-byte `.index`, and triggers Windows-safe stride rotation when
+    /// `stride > 0 && block_num % stride == 0`.
+    pub fn append_with_sync(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        raw_payload: &[u8],
+        sync: bool,
+    ) -> Result<(), SpringShipError> {
+        self.ensure_writable()?;
+        validate_block_id(block_num, &block_id)?;
+
+        if let Some(last) = self.last_block_num() {
+            let expected = last.checked_add(1).ok_or_else(|| {
+                SpringShipError::Corrupt(format!("{}: block_num overflow", self.stream.name()))
+            })?;
+            if block_num != expected {
+                return Err(SpringShipError::NonContiguous {
+                    stream: self.stream.name(),
+                    expected,
+                    actual: block_num,
+                });
+            }
+        }
+
+        let framed_payload = encode_spring_payload(raw_payload, self.compression_level)?;
+        let payload_size = framed_payload.len() as u64;
+        if payload_size > MAX_ON_DISK_PAYLOAD_BYTES {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: encoded payload_size {payload_size} exceeds ceiling {MAX_ON_DISK_PAYLOAD_BYTES}",
+                self.stream.name()
+            )));
+        }
+
+        let entry_start_offset = self.active_log_bytes;
+        let header = SpringLogHeader {
+            magic: ship_magic(SHIP_MAGIC_VERSION, 0),
+            block_id,
+            payload_size,
+        };
+        let total_entry_len =
+            SPRING_LOG_HEADER_BYTES + framed_payload.len() + SPRING_ENTRY_TRAILER_BYTES;
+        let mut record_buf = Vec::with_capacity(total_entry_len);
+        record_buf.extend_from_slice(&header.encode());
+        record_buf.extend_from_slice(&framed_payload);
+        record_buf.extend_from_slice(&entry_start_offset.to_le_bytes());
+
+        // Single buffered write to `.log`, optional sync_data, then 8B `.index` write.
+        {
+            let log_file = self.active_log_mut()?;
+            log_file.seek(SeekFrom::Start(entry_start_offset))?;
+            log_file.write_all(&record_buf)?;
+            if sync {
+                log_file.sync_data()?;
+            }
+        }
+
+        let idx_slot = if self.active_begin == 0 {
+            0u64
+        } else {
+            u64::from(block_num - self.active_index_begin)
+        };
+        let idx_offset = idx_slot * (SPRING_INDEX_ENTRY_BYTES as u64);
+        {
+            let index_file = self.active_index_mut()?;
+            index_file.seek(SeekFrom::Start(idx_offset))?;
+            index_file.write_all(&entry_start_offset.to_le_bytes())?;
+            if sync {
+                index_file.sync_data()?;
+            }
+        }
+
+        if self.active_begin == 0 {
+            self.active_begin = block_num;
+            self.active_index_begin = block_num;
+        }
+        self.active_end = block_num.saturating_add(1);
+        self.active_log_bytes = entry_start_offset + (total_entry_len as u64);
+        self.active_index_bytes = idx_offset + (SPRING_INDEX_ENTRY_BYTES as u64);
+
+        if self.stride > 0 && block_num.is_multiple_of(self.stride) {
+            self.rotate_active_segment()?;
+        }
+        self.enforce_retention_eviction()?;
+        Ok(())
+    }
+
+    /// Validates inputs first, rewinds any suffix `>= block_num` if `block_num <= last_block_num`,
+    /// and appends the new entry. Returns `Ok(true)` if a fork rewind occurred.
+    pub fn replace_or_append(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        raw_payload: &[u8],
+        sync: bool,
+    ) -> Result<bool, SpringShipError> {
+        self.ensure_writable()?;
+        validate_block_id(block_num, &block_id)?;
+        if raw_payload.len() > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+            return Err(SpringShipError::Corrupt(format!(
+                "uncompressed SHiP payload {} bytes exceeds ceiling {MAX_SHIP_RECORD_PAYLOAD_BYTES}",
+                raw_payload.len()
+            )));
+        }
+
+        let rewound = if let Some(last) = self.last_block_num() {
+            if block_num <= last {
+                self.truncate_from(block_num)?;
+                true
+            } else {
+                let expected = last.checked_add(1).ok_or_else(|| {
+                    SpringShipError::Corrupt(format!("{}: block_num overflow", self.stream.name()))
+                })?;
+                if block_num != expected {
+                    return Err(SpringShipError::NonContiguous {
+                        stream: self.stream.name(),
+                        expected,
+                        actual: block_num,
+                    });
+                }
+                false
+            }
+        } else {
+            false
+        };
+
+        self.append_with_sync(block_num, block_id, raw_payload, sync)?;
+        Ok(rewound)
+    }
+
+    /// Fork-safely removes all stored blocks `>= from_block_num`, un-rotating and/or deleting
+    /// rolled segments above the fork point when the rewind crosses a stride boundary.
+    ///
+    /// Physically truncates active `.log` when entries are strictly monotonic, falling back to
+    /// Spring's `.index`-only resize when encountering non-monotonic third-party fork layouts.
+    /// Returns the number of physical blocks removed.
+    pub fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, SpringShipError> {
+        self.ensure_writable()?;
+        let Some(last) = self.last_block_num() else {
+            return Ok(0);
+        };
+        if from_block_num > last {
+            return Ok(0);
+        }
+
+        let first = self.first_block_num().expect("non-empty catalog");
+        if from_block_num <= first {
+            let removed = u64::from(last - first) + 1;
+            self.truncate_all()?;
+            return Ok(removed);
+        }
+
+        let removed = u64::from(last - from_block_num) + 1;
+
+        // Case A: Rewind stays strictly inside the active segment (`active_begin < from <= last`).
+        if self.active_begin > 0 && from_block_num > self.active_begin {
+            self.truncate_active_from(from_block_num)?;
+            return Ok(removed);
+        }
+
+        // Case B: Rewind drops the entire active segment (and possibly one or more sealed segments).
+        if self.active_begin > 0 {
+            self.reset_active_empty()?;
+        }
+
+        // Remove sealed segments starting strictly at or above `from_block_num` in reverse order
+        // (highest first) so any mid-rewind crash keeps surviving sealed segments contiguous.
+        while let Some(tail) = self.sealed.last() {
+            if tail.start_block >= from_block_num {
+                let seg = self.sealed.pop().expect("checked");
+                self.evict_and_delete_sealed(&seg)?;
+            } else {
+                break;
+            }
+        }
+
+        // If `from_block_num` lands strictly inside the new newest sealed segment, un-rotate it
+        // back to the active log (Windows-safe close/evict before rename) and truncate its tail.
+        if let Some(seg) = self.sealed.pop_if(|tail| from_block_num <= tail.end_block) {
+            self.unrotate_segment_to_active(seg)?;
+            self.truncate_active_from(from_block_num)?;
+        }
+
+        Ok(removed)
+    }
+
+    /// Durably flushes active `.log` and `.index` to disk.
+    pub fn sync_all(&self) -> Result<(), SpringShipError> {
+        if let Some(log) = self.active_log.as_ref() {
+            log.sync_data()?;
+        }
+        if let Some(idx) = self.active_index.as_ref() {
+            idx.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Looks up the canonical 32-byte `block_id` for `block_num` in `O(1)` time without
+    /// reading or decompressing the payload.
+    pub fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, SpringShipError> {
+        self.get_block_id_inner(block_num, true)
+    }
+
+    fn get_block_id_physical(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<Checksum256>, SpringShipError> {
+        self.get_block_id_inner(block_num, false)
+    }
+
+    fn get_block_id_inner(
+        &self,
+        block_num: u32,
+        honor_retention: bool,
+    ) -> Result<Option<Checksum256>, SpringShipError> {
+        let Some(loc) = self.locate_block_inner(block_num, honor_retention)? else {
+            return Ok(None);
+        };
+        let hdr = self.read_header_at(&loc)?;
+        let actual_bn = hdr.validate(loc.offset == 0)?;
+        if actual_bn != block_num {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: header block_num {actual_bn} != requested {block_num}",
+                self.stream.name()
+            )));
+        }
+        Ok(Some(hdr.block_id))
+    }
+
+    /// Reads, validates, and decompresses the entry for `block_num` in `O(1)` time,
+    /// returning `(block_id, raw_uncompressed_payload)`.
+    pub fn get_entry(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(Checksum256, Vec<u8>)>, SpringShipError> {
+        let Some((id, _gen, payload)) = self.get_entry_with_generation(block_num)? else {
+            return Ok(None);
+        };
+        Ok(Some((id, payload)))
+    }
+
+    /// Same as [`Self::get_entry`], additionally returning the detected [`SpringPayloadGeneration`].
+    pub fn get_entry_with_generation(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(Checksum256, SpringPayloadGeneration, Vec<u8>)>, SpringShipError> {
+        let Some(loc) = self.locate_block(block_num)? else {
+            return Ok(None);
+        };
+        let hdr = self.read_header_at(&loc)?;
+        let actual_bn = hdr.validate(loc.offset == 0)?;
+        if actual_bn != block_num {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: header block_num {actual_bn} != requested {block_num}",
+                self.stream.name()
+            )));
+        }
+        let total = hdr.total_entry_bytes().ok_or_else(|| {
+            SpringShipError::Corrupt(format!(
+                "{}: entry length overflow at block {block_num}",
+                self.stream.name()
+            ))
+        })?;
+        let end = loc.offset.checked_add(total).ok_or_else(|| {
+            SpringShipError::Corrupt(format!(
+                "{}: entry end offset overflow at block {block_num}",
+                self.stream.name()
+            ))
+        })?;
+        if end > loc.effective_log_end {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: entry at block {block_num} extends past log end ({end} > {})",
+                self.stream.name(),
+                loc.effective_log_end
+            )));
+        }
+
+        let payload_len = usize::try_from(hdr.payload_size).map_err(|_| {
+            SpringShipError::Corrupt(format!(
+                "{}: payload_size exceeds usize at block {block_num}",
+                self.stream.name()
+            ))
+        })?;
+        let mut framed_and_trailer = vec![0u8; payload_len + SPRING_ENTRY_TRAILER_BYTES];
+        self.read_bytes_at(
+            &loc,
+            loc.offset + (SPRING_LOG_HEADER_BYTES as u64),
+            &mut framed_and_trailer,
+        )?;
+
+        let trailing_pos = u64::from_le_bytes(
+            framed_and_trailer[payload_len..]
+                .try_into()
+                .expect("8 bytes"),
+        );
+        if trailing_pos != loc.offset {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: trailing offset {trailing_pos} != entry start {} at block {block_num}",
+                self.stream.name(),
+                loc.offset
+            )));
+        }
+
+        let (generation, raw) =
+            decode_spring_payload(&framed_and_trailer[..payload_len], block_num)?;
+        Ok(Some((hdr.block_id, generation, raw)))
+    }
+
+    // ---- Internal helpers ----
+
+    fn ensure_writable(&self) -> Result<(), SpringShipError> {
+        if self.read_only || self.active_pruned {
+            return Err(SpringShipError::ReadOnly(
+                "cannot mutate a read-only or pruned Spring SHiP catalog",
+            ));
+        }
+        Ok(())
+    }
+
+    fn active_log_ref(&self) -> Result<&File, SpringShipError> {
+        self.active_log.as_ref().ok_or_else(|| {
+            SpringShipError::Io(io::Error::other("active Spring SHiP log file is closed"))
+        })
+    }
+
+    fn active_log_mut(&mut self) -> Result<&mut File, SpringShipError> {
+        self.active_log.as_mut().ok_or_else(|| {
+            SpringShipError::Io(io::Error::other("active Spring SHiP log file is closed"))
+        })
+    }
+
+    fn active_index_ref(&self) -> Result<&File, SpringShipError> {
+        self.active_index.as_ref().ok_or_else(|| {
+            SpringShipError::Io(io::Error::other("active Spring SHiP index file is closed"))
+        })
+    }
+
+    fn active_index_mut(&mut self) -> Result<&mut File, SpringShipError> {
+        self.active_index.as_mut().ok_or_else(|| {
+            SpringShipError::Io(io::Error::other("active Spring SHiP index file is closed"))
+        })
+    }
+
+    fn read_active_index_slot(&self, block_num: u32) -> Result<u64, SpringShipError> {
+        if block_num < self.active_begin || block_num >= self.active_end {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: block {block_num} out of active bounds [{}, {})",
+                self.stream.name(),
+                self.active_begin,
+                self.active_end
+            )));
+        }
+        if let Some(offsets) = self.active_fallback_offsets.as_ref() {
+            let idx = (block_num - self.active_begin) as usize;
+            return offsets.get(idx).copied().ok_or_else(|| {
+                SpringShipError::Corrupt(format!(
+                    "{}: fallback index out of bounds at block {block_num}",
+                    self.stream.name()
+                ))
+            });
+        }
+        let slot = u64::from(block_num - self.active_index_begin);
+        let mut buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
+        read_exact_at_shared(
+            self.active_index_ref()?,
+            #[cfg(not(unix))]
+            &self.active_read_lock,
+            slot * (SPRING_INDEX_ENTRY_BYTES as u64),
+            &mut buf,
+        )?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn locate_block(&self, block_num: u32) -> Result<Option<BlockLocation<'_>>, SpringShipError> {
+        self.locate_block_inner(block_num, true)
+    }
+
+    fn locate_block_inner(
+        &self,
+        block_num: u32,
+        honor_retention: bool,
+    ) -> Result<Option<BlockLocation<'_>>, SpringShipError> {
+        let begin = if honor_retention {
+            self.begin_block()
+        } else {
+            self.first_block_num().unwrap_or(0)
+        };
+        let end = self.end_block();
+        if begin == 0 || block_num < begin || block_num >= end {
+            return Ok(None);
+        }
+
+        if self.active_begin > 0 && block_num >= self.active_begin && block_num < self.active_end {
+            let offset = self.read_active_index_slot(block_num)?;
+            let effective_end = if self.active_pruned {
+                self.active_log_bytes
+                    .saturating_sub(SPRING_PRUNED_FILE_TRAILER_BYTES as u64)
+            } else {
+                self.active_log_bytes
+            };
+            return Ok(Some(BlockLocation {
+                source: BlockSource::Active,
+                offset,
+                effective_log_end: effective_end,
+            }));
+        }
+
+        // O(log S) binary search across sealed segments.
+        let idx = self
+            .sealed
+            .binary_search_by(|seg| {
+                if block_num < seg.start_block {
+                    std::cmp::Ordering::Greater
+                } else if block_num > seg.end_block {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok();
+        let Some(seg_idx) = idx else {
+            return Ok(None);
+        };
+        let seg = &self.sealed[seg_idx];
+        let offset = if let Some(fallback) = seg.fallback_offsets.as_ref() {
+            let rel = (block_num - seg.start_block) as usize;
+            *fallback.get(rel).ok_or_else(|| {
+                SpringShipError::Corrupt(format!(
+                    "{}: sealed fallback index out of bounds at block {block_num}",
+                    self.stream.name()
+                ))
+            })?
+        } else {
+            let slot = u64::from(block_num - seg.index_begin_block);
+            let mut buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
+            let mut pool = self
+                .fd_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.read_exact_at(
+                &seg.index_path,
+                slot * (SPRING_INDEX_ENTRY_BYTES as u64),
+                &mut buf,
+            )?;
+            u64::from_le_bytes(buf)
+        };
+        let effective_end = if seg.is_pruned {
+            seg.log_bytes
+                .saturating_sub(SPRING_PRUNED_FILE_TRAILER_BYTES as u64)
+        } else {
+            seg.log_bytes
+        };
+        Ok(Some(BlockLocation {
+            source: BlockSource::Sealed(&seg.log_path),
+            offset,
+            effective_log_end: effective_end,
+        }))
+    }
+
+    fn read_header_at(&self, loc: &BlockLocation<'_>) -> Result<SpringLogHeader, SpringShipError> {
+        if loc
+            .offset
+            .checked_add(SPRING_LOG_HEADER_BYTES as u64)
+            .is_none_or(|end| end > loc.effective_log_end)
+        {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: index offset {} points past log end {}",
+                self.stream.name(),
+                loc.offset,
+                loc.effective_log_end
+            )));
+        }
+        let mut hdr_buf = [0u8; SPRING_LOG_HEADER_BYTES];
+        self.read_bytes_at(loc, loc.offset, &mut hdr_buf)?;
+        Ok(SpringLogHeader::decode(&hdr_buf))
+    }
+
+    fn read_bytes_at(
+        &self,
+        loc: &BlockLocation<'_>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), SpringShipError> {
+        match loc.source {
+            BlockSource::Active => read_exact_at_shared(
+                self.active_log_ref()?,
+                #[cfg(not(unix))]
+                &self.active_read_lock,
+                offset,
+                buf,
+            ),
+            BlockSource::Sealed(path) => {
+                let mut pool = self
+                    .fd_pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pool.read_exact_at(path, offset, buf)
+            }
+        }
+    }
+
+    /// Windows-safe stride rotation: `sync_all()` + close active handles BEFORE `rename()`,
+    /// rename `.log` first then `.index`, reopen fresh empty active files.
+    fn rotate_active_segment(&mut self) -> Result<(), SpringShipError> {
+        if self.active_begin == 0 || self.active_end <= self.active_begin {
+            return Ok(());
+        }
+        let start = self.active_begin;
+        let end = self.active_end - 1;
+        let log_bytes = self.active_log_bytes;
+        let index_bytes = self.active_index_bytes;
+        let index_begin_block = self.active_index_begin;
+
+        fs::create_dir_all(&self.retained_dir)?;
+
+        // Durable flush before closing handles.
+        if let Some(log) = self.active_log.as_ref() {
+            log.sync_all()?;
+        }
+        if let Some(idx) = self.active_index.as_ref() {
+            idx.sync_all()?;
+        }
+
+        // CRITICAL (Windows): drop active handles BEFORE renaming.
+        self.active_log = None;
+        self.active_index = None;
+
+        let active_log_path = self.dir.join(self.stream.active_log_filename());
+        let active_index_path = self.dir.join(self.stream.active_index_filename());
+        let dst_log_path = self.retained_dir.join(format_segment_filename(
+            self.stream.name(),
+            start,
+            end,
+            "log",
+        ));
+        let dst_index_path = self.retained_dir.join(format_segment_filename(
+            self.stream.name(),
+            start,
+            end,
+            "index",
+        ));
+
+        // Crash-safe rename order: `.log` first, then `.index`.
+        move_file_with_cross_fs_fallback(&active_log_path, &dst_log_path)?;
+        move_file_with_cross_fs_fallback(&active_index_path, &dst_index_path)?;
+
+        // Open fresh empty active handles.
+        let new_log = open_rw_file(&active_log_path)?;
+        let new_index = open_rw_file(&active_index_path)?;
+        self.active_log = Some(new_log);
+        self.active_index = Some(new_index);
+        self.active_begin = 0;
+        self.active_end = 0;
+        self.active_index_begin = 0;
+        self.active_log_bytes = 0;
+        self.active_index_bytes = 0;
+        self.active_fallback_offsets = None;
+
+        self.sealed.push(SealedSegmentMeta {
+            start_block: start,
+            end_block: end,
+            log_path: dst_log_path,
+            index_path: dst_index_path,
+            log_bytes,
+            index_bytes,
+            is_pruned: false,
+            index_begin_block,
+            fallback_offsets: None,
+        });
+        Ok(())
+    }
+
+    fn enforce_retention_eviction(&mut self) -> Result<(), SpringShipError> {
+        // 1. Evict oldest sealed segments exceeding `max_retained_files`.
+        if let Some(max_files) = self.max_retained_files {
+            while self.sealed.len() > max_files {
+                let oldest = self.sealed.remove(0);
+                self.evict_sealed_segment(&oldest)?;
+            }
+        }
+        // 2. O(1) eviction of sealed segments completely older than `retain_blocks`.
+        if self.retain_blocks.is_some() {
+            let visible_begin = self.begin_block();
+            while let Some(oldest) = self.sealed.first() {
+                if visible_begin > 0 && oldest.end_block < visible_begin {
+                    let seg = self.sealed.remove(0);
+                    self.evict_sealed_segment(&seg)?;
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn evict_sealed_segment(&self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
+        {
+            let mut pool = self
+                .fd_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.evict_segment(seg);
+        }
+        if let Some(arch_dir) = self.archive_dir.as_deref() {
+            fs::create_dir_all(arch_dir)?;
+            let dst_log = arch_dir.join(format_segment_filename(
+                self.stream.name(),
+                seg.start_block,
+                seg.end_block,
+                "log",
+            ));
+            let dst_index = arch_dir.join(format_segment_filename(
+                self.stream.name(),
+                seg.start_block,
+                seg.end_block,
+                "index",
+            ));
+            move_file_with_cross_fs_fallback(&seg.log_path, &dst_log)?;
+            if seg.index_path.exists() {
+                move_file_with_cross_fs_fallback(&seg.index_path, &dst_index)?;
+            }
+        } else {
+            remove_file_if_exists(&seg.log_path)?;
+            remove_file_if_exists(&seg.index_path)?;
+            sync_dir(&self.retained_dir)?;
+        }
+        Ok(())
+    }
+
+    fn evict_and_delete_sealed(&self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
+        {
+            let mut pool = self
+                .fd_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.evict_segment(seg);
+        }
+        remove_file_if_exists(&seg.log_path)?;
+        remove_file_if_exists(&seg.index_path)?;
+        sync_dir(&self.retained_dir)?;
+        Ok(())
+    }
+
+    fn unrotate_segment_to_active(
+        &mut self,
+        seg: SealedSegmentMeta,
+    ) -> Result<(), SpringShipError> {
+        if seg.is_pruned {
+            return Err(SpringShipError::ReadOnly(
+                "cannot un-rotate a pruned sealed segment into writable active log",
+            ));
+        }
+        {
+            let mut pool = self
+                .fd_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.evict_segment(&seg);
+        }
+
+        // Close active handles before replacing them on Windows.
+        self.active_log = None;
+        self.active_index = None;
+
+        let active_log_path = self.dir.join(self.stream.active_log_filename());
+        let active_index_path = self.dir.join(self.stream.active_index_filename());
+        remove_file_if_exists(&active_log_path)?;
+        remove_file_if_exists(&active_index_path)?;
+
+        move_file_with_cross_fs_fallback(&seg.log_path, &active_log_path)?;
+        move_file_with_cross_fs_fallback(&seg.index_path, &active_index_path)?;
+
+        self.active_log = Some(open_rw_file(&active_log_path)?);
+        self.active_index = Some(open_rw_file(&active_index_path)?);
+        self.active_begin = seg.start_block;
+        self.active_end = seg.end_block.saturating_add(1);
+        self.active_index_begin = seg.index_begin_block;
+        self.active_log_bytes = seg.log_bytes;
+        self.active_index_bytes = seg.index_bytes;
+        self.active_pruned = false;
+        self.active_fallback_offsets = None;
+        Ok(())
+    }
+
+    fn reset_active_empty(&mut self) -> Result<(), SpringShipError> {
+        {
+            let log = self.active_log_mut()?;
+            log.set_len(0)?;
+            log.sync_all()?;
+        }
+        {
+            let idx = self.active_index_mut()?;
+            idx.set_len(0)?;
+            idx.sync_all()?;
+        }
+        self.active_begin = 0;
+        self.active_end = 0;
+        self.active_index_begin = 0;
+        self.active_log_bytes = 0;
+        self.active_index_bytes = 0;
+        self.active_fallback_offsets = None;
+        Ok(())
+    }
+
+    fn truncate_all(&mut self) -> Result<(), SpringShipError> {
+        self.reset_active_empty()?;
+        while let Some(seg) = self.sealed.pop() {
+            self.evict_and_delete_sealed(&seg)?;
+        }
+        Ok(())
+    }
+
+    fn truncate_active_from(&mut self, from_block_num: u32) -> Result<(), SpringShipError> {
+        debug_assert!(from_block_num > self.active_begin && from_block_num < self.active_end);
+        let new_last = from_block_num - 1;
+        let keep_slots = u64::from(from_block_num - self.active_index_begin);
+        let new_index_bytes = keep_slots * (SPRING_INDEX_ENTRY_BYTES as u64);
+
+        let new_last_pos = self.read_active_index_slot(new_last)?;
+        let cut_pos = self.read_active_index_slot(from_block_num)?;
+        let tip_loc = BlockLocation {
+            source: BlockSource::Active,
+            offset: new_last_pos,
+            effective_log_end: self.active_log_bytes,
+        };
+        let tip_hdr = self.read_header_at(&tip_loc)?;
+        let tip_bn = tip_hdr.validate(new_last_pos == 0)?;
+        if tip_bn != new_last {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: surviving tip mismatch on truncate: header block {tip_bn} != expected {new_last}",
+                self.stream.name()
+            )));
+        }
+        let tip_total = tip_hdr.total_entry_bytes().ok_or_else(|| {
+            SpringShipError::Corrupt(format!("{}: tip entry length overflow", self.stream.name()))
+        })?;
+        let new_last_end = new_last_pos.checked_add(tip_total).ok_or_else(|| {
+            SpringShipError::Corrupt(format!("{}: tip end offset overflow", self.stream.name()))
+        })?;
+
+        // Check whether kept entries are strictly monotonic below `new_last_end` so physical
+        // log truncation cannot erase any kept block (fallback: Spring index-only resize).
+        let mut can_truncate_log = new_last_end <= cut_pos && new_last_end <= self.active_log_bytes;
+        if can_truncate_log && new_last > self.active_begin {
+            let prev_pos = self.read_active_index_slot(new_last - 1)?;
+            let first_pos = self.read_active_index_slot(self.active_begin)?;
+            if prev_pos >= new_last_pos || first_pos >= new_last_end {
+                can_truncate_log = false;
+            }
+        }
+
+        if can_truncate_log {
+            // Crash-safe order: truncate `.log` first, then `.index`.
+            {
+                let log = self.active_log_mut()?;
+                log.set_len(new_last_end)?;
+                log.sync_all()?;
+            }
+            {
+                let idx = self.active_index_mut()?;
+                idx.set_len(new_index_bytes)?;
+                idx.sync_all()?;
+            }
+            self.active_log_bytes = new_last_end;
+        } else {
+            // Non-monotonic Spring fork log fallback: resize `.index` only; dead fork bytes remain.
+            let idx = self.active_index_mut()?;
+            idx.set_len(new_index_bytes)?;
+            idx.sync_all()?;
+        }
+
+        self.active_end = from_block_num;
+        self.active_index_bytes = new_index_bytes;
+        Ok(())
+    }
+}
+
+enum BlockSource<'a> {
+    Active,
+    Sealed(&'a Path),
+}
+
+struct BlockLocation<'a> {
+    source: BlockSource<'a>,
+    offset: u64,
+    effective_log_end: u64,
+}
+
+struct ActiveOpenState {
+    log_file: Option<File>,
+    index_file: Option<File>,
+    begin: u32,
+    end: u32,
+    index_begin: u32,
+    log_bytes: u64,
+    index_bytes: u64,
+    is_pruned: bool,
+    fallback_offsets: Option<Vec<u64>>,
+    truncated_tail_bytes: u64,
+}
+
+impl ActiveOpenState {
+    fn empty(log_file: Option<File>, index_file: Option<File>, truncated_tail_bytes: u64) -> Self {
+        Self {
+            log_file,
+            index_file,
+            begin: 0,
+            end: 0,
+            index_begin: 0,
+            log_bytes: 0,
+            index_bytes: 0,
+            is_pruned: false,
+            fallback_offsets: None,
+            truncated_tail_bytes,
+        }
+    }
+}
+
+// ============================================================================
+// O(1) Startup Verification, Torn-Tail Truncation, & Backward-Pointer Rebuild
+// ============================================================================
+
+fn scan_and_verify_sealed_segments(
+    retained_dir: &Path,
+    stream: SpringShipStream,
+    read_only: bool,
+    index_rebuilt: &mut bool,
+) -> Result<Vec<SealedSegmentMeta>, SpringShipError> {
+    let entries = match fs::read_dir(retained_dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(SpringShipError::Io(err)),
+    };
+
+    let mut discovered: Vec<(u32, u32, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some((start, end)) = parse_segment_filename(stream.name(), &name, "log") {
+            discovered.push((start, end, entry.path()));
+        }
+    }
+    discovered.sort_by_key(|&(start, end, _)| (start, end));
+
+    let mut segments = Vec::with_capacity(discovered.len());
+    for (start, end, log_path) in discovered {
+        if let Some(prev) = segments.last() {
+            let prev: &SealedSegmentMeta = prev;
+            if start <= prev.end_block {
+                return Err(SpringShipError::Corrupt(format!(
+                    "{}: overlapping sealed segments {}-{} and {start}-{end}",
+                    stream.name(),
+                    prev.start_block,
+                    prev.end_block
+                )));
+            }
+            let expected_start = prev.end_block.checked_add(1).ok_or_else(|| {
+                SpringShipError::Corrupt(format!(
+                    "{}: sealed segment block_num overflow",
+                    stream.name()
+                ))
+            })?;
+            if start != expected_start {
+                return Err(SpringShipError::Corrupt(format!(
+                    "{}: gap between sealed segments {}-{} and {start}-{end}",
+                    stream.name(),
+                    prev.start_block,
+                    prev.end_block
+                )));
+            }
+        }
+
+        let index_path =
+            retained_dir.join(format_segment_filename(stream.name(), start, end, "index"));
+        let meta = verify_sealed_segment_o1(
+            &log_path,
+            &index_path,
+            stream,
+            start,
+            end,
+            read_only,
+            index_rebuilt,
+        )?;
+        segments.push(meta);
+    }
+
+    Ok(segments)
+}
+
+fn verify_sealed_segment_o1(
+    log_path: &Path,
+    index_path: &Path,
+    stream: SpringShipStream,
+    expected_start: u32,
+    expected_end: u32,
+    read_only: bool,
+    index_rebuilt: &mut bool,
+) -> Result<SealedSegmentMeta, SpringShipError> {
+    let mut log_file = File::open(log_path)?;
+    let log_bytes = log_file.metadata()?.len();
+    if log_bytes < (SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64 {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: sealed segment {} is truncated ({log_bytes} bytes)",
+            stream.name(),
+            log_path.display()
+        )));
+    }
+
+    let hdr0 = read_header_from_file(&mut log_file, 0)?;
+    hdr0.validate_magic(true)?;
+    let is_pruned = hdr0.is_pruned();
+
+    let (actual_begin, actual_end, last_pos, effective_end) = if is_pruned {
+        let info = inspect_pruned_log_o1(&mut log_file, log_bytes, stream)?;
+        if info.begin == 0 || info.end <= info.begin {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: sealed pruned segment {} is empty",
+                stream.name(),
+                log_path.display()
+            )));
+        }
+        (info.begin, info.end - 1, info.last_pos, info.effective_end)
+    } else {
+        let hdr0_bn = hdr0.validate(true)?;
+        let (last_pos, last_hdr, last_bn) =
+            read_and_validate_tail_header(&mut log_file, log_bytes, stream)?;
+        let _ = last_hdr;
+        (hdr0_bn, last_bn, last_pos, log_bytes)
+    };
+
+    if actual_begin != expected_start || actual_end != expected_end {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: sealed segment {} range mismatch: filename {expected_start}-{expected_end} != content {actual_begin}-{actual_end}",
+            stream.name(),
+            log_path.display()
+        )));
+    }
+
+    let expected_count = u64::from(expected_end - expected_start) + 1;
+    let mut index_bytes = 0u64;
+    let mut index_begin_block = expected_start;
+    let mut fallback_offsets: Option<Arc<[u64]>> = None;
+
+    let idx_ok = match File::open(index_path) {
+        Ok(mut idx_file) => {
+            let idx_len = idx_file.metadata()?.len();
+            if let Some(idx_begin) = validate_index_o1(
+                &mut log_file,
+                effective_end,
+                &mut idx_file,
+                idx_len,
+                expected_start,
+                expected_end,
+                last_pos,
+                is_pruned,
+            )? {
+                index_bytes = idx_len;
+                index_begin_block = idx_begin;
+                true
+            } else {
+                false
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(SpringShipError::Io(err)),
+    };
+
+    if !idx_ok {
+        let offsets = rebuild_offsets_backward(
+            &mut log_file,
+            effective_end,
+            expected_start,
+            expected_end,
+            stream,
+        )?;
+        debug_assert_eq!(offsets.len() as u64, expected_count);
+        if read_only || is_pruned {
+            fallback_offsets = Some(Arc::from(offsets.into_boxed_slice()));
+            index_bytes = 0;
+            index_begin_block = expected_start;
+        } else {
+            write_index_file_atomic(index_path, &offsets)?;
+            index_bytes = (offsets.len() as u64) * (SPRING_INDEX_ENTRY_BYTES as u64);
+            index_begin_block = expected_start;
+            *index_rebuilt = true;
+        }
+    }
+
+    Ok(SealedSegmentMeta {
+        start_block: expected_start,
+        end_block: expected_end,
+        log_path: log_path.to_path_buf(),
+        index_path: index_path.to_path_buf(),
+        log_bytes,
+        index_bytes,
+        is_pruned,
+        index_begin_block,
+        fallback_offsets,
+    })
+}
+
+fn open_and_recover_active_log(
+    log_path: &Path,
+    index_path: &Path,
+    stream: SpringShipStream,
+    read_only: bool,
+    index_rebuilt: &mut bool,
+) -> Result<ActiveOpenState, SpringShipError> {
+    let (mut log_file, mut index_file_opt) = if read_only {
+        let log_file = match File::open(log_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(ActiveOpenState::empty(None, None, 0));
+            }
+            Err(err) => return Err(SpringShipError::Io(err)),
+        };
+        let index_file = match File::open(index_path) {
+            Ok(f) => Some(f),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(SpringShipError::Io(err)),
+        };
+        (log_file, index_file)
+    } else {
+        (open_rw_file(log_path)?, Some(open_rw_file(index_path)?))
+    };
+
+    let orig_log_len = log_file.metadata()?.len();
+    let orig_idx_len = match index_file_opt.as_ref() {
+        Some(f) => f.metadata()?.len(),
+        None => 0,
+    };
+
+    if orig_log_len == 0 {
+        if !read_only && orig_idx_len > 0 {
+            let idx = index_file_opt.as_mut().expect("rw index");
+            idx.set_len(0)?;
+            idx.sync_all()?;
+            *index_rebuilt = true;
+        }
+        return Ok(ActiveOpenState::empty(Some(log_file), index_file_opt, 0));
+    }
+
+    if orig_log_len < SPRING_LOG_HEADER_BYTES as u64 {
+        if read_only {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: truncated active log ({orig_log_len} bytes)",
+                stream.name()
+            )));
+        }
+        log_file.set_len(0)?;
+        log_file.sync_all()?;
+        let idx = index_file_opt.as_mut().expect("rw index");
+        if orig_idx_len > 0 {
+            idx.set_len(0)?;
+            idx.sync_all()?;
+            *index_rebuilt = true;
+        }
+        return Ok(ActiveOpenState::empty(
+            Some(log_file),
+            index_file_opt,
+            orig_log_len,
+        ));
+    }
+
+    // Validate Entry 0 magic immediately (fail fast on wrong format such as native ANTSHIPL).
+    let hdr0 = read_header_from_file(&mut log_file, 0)?;
+    hdr0.validate_magic(true)?;
+
+    if hdr0.is_pruned() {
+        if !read_only {
+            return Err(SpringShipError::ReadOnly(
+                "pruned Spring SHiP log must be opened read-only",
+            ));
+        }
+        let info = inspect_pruned_log_o1(&mut log_file, orig_log_len, stream)?;
+        if info.begin == 0 || info.end <= info.begin {
+            return Ok(ActiveOpenState {
+                log_file: Some(log_file),
+                index_file: index_file_opt,
+                begin: 0,
+                end: 0,
+                index_begin: 0,
+                log_bytes: orig_log_len,
+                index_bytes: orig_idx_len,
+                is_pruned: true,
+                fallback_offsets: None,
+                truncated_tail_bytes: 0,
+            });
+        }
+        let last_bn = info.end - 1;
+        // Verify tail payload Adler-32 in O(1).
+        verify_entry_payload_at(
+            &mut log_file,
+            info.last_pos,
+            info.effective_end,
+            last_bn,
+            stream,
+        )?;
+
+        let mut valid_idx_begin = None;
+        if let Some(idx_file) = index_file_opt.as_mut() {
+            valid_idx_begin = validate_index_o1(
+                &mut log_file,
+                info.effective_end,
+                idx_file,
+                orig_idx_len,
+                info.begin,
+                last_bn,
+                info.last_pos,
+                true,
+            )?;
+        }
+
+        return if let Some(idx_begin) = valid_idx_begin {
+            Ok(ActiveOpenState {
+                log_file: Some(log_file),
+                index_file: index_file_opt,
+                begin: info.begin,
+                end: info.end,
+                index_begin: idx_begin,
+                log_bytes: orig_log_len,
+                index_bytes: orig_idx_len,
+                is_pruned: true,
+                fallback_offsets: None,
+                truncated_tail_bytes: 0,
+            })
+        } else {
+            let offsets = rebuild_offsets_backward(
+                &mut log_file,
+                info.effective_end,
+                info.begin,
+                last_bn,
+                stream,
+            )?;
+            Ok(ActiveOpenState {
+                log_file: Some(log_file),
+                index_file: None,
+                begin: info.begin,
+                end: info.end,
+                index_begin: info.begin,
+                log_bytes: orig_log_len,
+                index_bytes: 0,
+                is_pruned: true,
+                fallback_offsets: Some(offsets),
+                truncated_tail_bytes: 0,
+            })
+        };
+    }
+
+    // Normal (non-pruned) active log: O(1) tail verification first!
+    let hdr0_bn = hdr0.validate(true)?;
+    let clean_tail = try_validate_clean_tail_o1(&mut log_file, orig_log_len, hdr0_bn, stream)?;
+
+    if let Some((last_pos, last_bn)) = clean_tail {
+        // Tail entry is intact and its zlib Adler-32 verified in O(1).
+        let mut idx_ok = false;
+        let mut idx_begin = hdr0_bn;
+        if let Some(idx_file) = index_file_opt.as_mut()
+            && let Some(b) = validate_index_o1(
+                &mut log_file,
+                orig_log_len,
+                idx_file,
+                orig_idx_len,
+                hdr0_bn,
+                last_bn,
+                last_pos,
+                false,
+            )?
+        {
+            idx_ok = true;
+            idx_begin = b;
+        }
+
+        if idx_ok {
+            return Ok(ActiveOpenState {
+                log_file: Some(log_file),
+                index_file: index_file_opt,
+                begin: hdr0_bn,
+                end: last_bn.saturating_add(1),
+                index_begin: idx_begin,
+                log_bytes: orig_log_len,
+                index_bytes: orig_idx_len,
+                is_pruned: false,
+                fallback_offsets: None,
+                truncated_tail_bytes: 0,
+            });
+        }
+
+        // Index missing or out of sync: rebuild via backward u64 jump pointers without
+        // decompressing any payloads!
+        let offsets =
+            rebuild_offsets_backward(&mut log_file, orig_log_len, hdr0_bn, last_bn, stream)?;
+        if read_only {
+            return Ok(ActiveOpenState {
+                log_file: Some(log_file),
+                index_file: None,
+                begin: hdr0_bn,
+                end: last_bn.saturating_add(1),
+                index_begin: hdr0_bn,
+                log_bytes: orig_log_len,
+                index_bytes: 0,
+                is_pruned: false,
+                fallback_offsets: Some(offsets),
+                truncated_tail_bytes: 0,
+            });
+        }
+        let idx = index_file_opt.as_mut().expect("rw index");
+        write_offsets_into_open_index(idx, &offsets)?;
+        *index_rebuilt = true;
+        return Ok(ActiveOpenState {
+            log_file: Some(log_file),
+            index_file: index_file_opt,
+            begin: hdr0_bn,
+            end: last_bn.saturating_add(1),
+            index_begin: hdr0_bn,
+            log_bytes: orig_log_len,
+            index_bytes: (offsets.len() as u64) * (SPRING_INDEX_ENTRY_BYTES as u64),
+            is_pruned: false,
+            fallback_offsets: None,
+            truncated_tail_bytes: 0,
+        });
+    }
+
+    // Torn or corrupt tail detected!
+    if read_only {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: active log has a torn or corrupt tail (cannot auto-truncate in read-only mode)",
+            stream.name()
+        )));
+    }
+
+    // Fast O(1) torn-tail recovery via `index.last()` (never bricks boot!).
+    let idx = index_file_opt.as_mut().expect("rw index");
+    if let Some((valid_end, last_bn, keep_slots)) = try_recover_torn_tail_from_index(
+        &mut log_file,
+        orig_log_len,
+        idx,
+        orig_idx_len,
+        hdr0_bn,
+        stream,
+    )? {
+        let truncated_tail_bytes = orig_log_len - valid_end;
+        log_file.set_len(valid_end)?;
+        log_file.sync_all()?;
+
+        let new_idx_bytes = keep_slots * (SPRING_INDEX_ENTRY_BYTES as u64);
+        if orig_idx_len != new_idx_bytes {
+            idx.set_len(new_idx_bytes)?;
+            idx.sync_all()?;
+            *index_rebuilt = true;
+        }
+
+        return Ok(ActiveOpenState {
+            log_file: Some(log_file),
+            index_file: index_file_opt,
+            begin: hdr0_bn,
+            end: last_bn.saturating_add(1),
+            index_begin: hdr0_bn,
+            log_bytes: valid_end,
+            index_bytes: new_idx_bytes,
+            is_pruned: false,
+            fallback_offsets: None,
+            truncated_tail_bytes,
+        });
+    }
+
+    // Fallback when BOTH tail is torn AND `.index` is missing/corrupt:
+    // header-only forward scan (verifying Adler-32 only on the final surviving tip).
+    let (valid_end, last_bn_opt, offsets) =
+        recover_torn_log_forward(&mut log_file, orig_log_len, hdr0_bn, stream)?;
+    let truncated_tail_bytes = orig_log_len - valid_end;
+    log_file.set_len(valid_end)?;
+    log_file.sync_all()?;
+
+    write_offsets_into_open_index(idx, &offsets)?;
+    *index_rebuilt = true;
+
+    match last_bn_opt {
+        Some(last_bn) => Ok(ActiveOpenState {
+            log_file: Some(log_file),
+            index_file: index_file_opt,
+            begin: hdr0_bn,
+            end: last_bn.saturating_add(1),
+            index_begin: hdr0_bn,
+            log_bytes: valid_end,
+            index_bytes: (offsets.len() as u64) * (SPRING_INDEX_ENTRY_BYTES as u64),
+            is_pruned: false,
+            fallback_offsets: None,
+            truncated_tail_bytes,
+        }),
+        None => Ok(ActiveOpenState::empty(
+            Some(log_file),
+            index_file_opt,
+            truncated_tail_bytes,
+        )),
+    }
+}
+
+struct PrunedLogInfo {
+    begin: u32,
+    end: u32,
+    last_pos: u64,
+    effective_end: u64,
+}
+
+fn inspect_pruned_log_o1(
+    log_file: &mut File,
+    log_len: u64,
+    stream: SpringShipStream,
+) -> Result<PrunedLogInfo, SpringShipError> {
+    let min_pruned_len = (SPRING_LOG_HEADER_BYTES + SPRING_PRUNED_FILE_TRAILER_BYTES) as u64;
+    if log_len < min_pruned_len {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: pruned log truncated ({log_len} bytes)",
+            stream.name()
+        )));
+    }
+    let mut count_buf = [0u8; SPRING_PRUNED_FILE_TRAILER_BYTES];
+    read_exact_at_mut(
+        log_file,
+        log_len - (SPRING_PRUNED_FILE_TRAILER_BYTES as u64),
+        &mut count_buf,
+    )?;
+    let num_blocks = u32::from_le_bytes(count_buf);
+    let effective_end = log_len - (SPRING_PRUNED_FILE_TRAILER_BYTES as u64);
+
+    if num_blocks == 0 {
+        return Ok(PrunedLogInfo {
+            begin: 0,
+            end: 0,
+            last_pos: 0,
+            effective_end,
+        });
+    }
+
+    let (last_pos, _last_hdr, last_bn) =
+        read_and_validate_tail_header(log_file, effective_end, stream)?;
+    let end = last_bn.checked_add(1).ok_or_else(|| {
+        SpringShipError::Corrupt(format!("{}: pruned log block_num overflow", stream.name()))
+    })?;
+    let begin = end.checked_sub(num_blocks).ok_or_else(|| {
+        SpringShipError::Corrupt(format!(
+            "{}: pruned log num_blocks_in_log ({num_blocks}) exceeds end_block ({end})",
+            stream.name()
+        ))
+    })?;
+    if begin == 0 {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: pruned log computes invalid begin_block == 0 (end={end}, num_blocks={num_blocks})",
+            stream.name()
+        )));
+    }
+
+    Ok(PrunedLogInfo {
+        begin,
+        end,
+        last_pos,
+        effective_end,
+    })
+}
+
+fn read_header_from_file(file: &mut File, offset: u64) -> Result<SpringLogHeader, SpringShipError> {
+    let mut buf = [0u8; SPRING_LOG_HEADER_BYTES];
+    read_exact_at_mut(file, offset, &mut buf)?;
+    Ok(SpringLogHeader::decode(&buf))
+}
+
+fn read_and_validate_tail_header(
+    log_file: &mut File,
+    effective_end: u64,
+    stream: SpringShipStream,
+) -> Result<(u64, SpringLogHeader, u32), SpringShipError> {
+    if effective_end < (SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64 {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: log too small ({effective_end} bytes) for a valid tail entry",
+            stream.name()
+        )));
+    }
+    let mut pos_buf = [0u8; SPRING_ENTRY_TRAILER_BYTES];
+    read_exact_at_mut(
+        log_file,
+        effective_end - (SPRING_ENTRY_TRAILER_BYTES as u64),
+        &mut pos_buf,
+    )?;
+    let last_pos = u64::from_le_bytes(pos_buf);
+    if last_pos
+        .checked_add((SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64)
+        .is_none_or(|min_end| min_end > effective_end)
+    {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: invalid tail start offset {last_pos} for log length {effective_end}",
+            stream.name()
+        )));
+    }
+    let hdr = read_header_from_file(log_file, last_pos)?;
+    let bn = hdr.validate(last_pos == 0)?;
+    let expected_end = hdr
+        .total_entry_bytes()
+        .and_then(|total| last_pos.checked_add(total));
+    if expected_end != Some(effective_end) {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: tail entry length mismatch at offset {last_pos} (expected end {effective_end}, got {expected_end:?})",
+            stream.name()
+        )));
+    }
+    Ok((last_pos, hdr, bn))
+}
+
+fn verify_entry_payload_at(
+    log_file: &mut File,
+    offset: u64,
+    effective_end: u64,
+    expected_bn: u32,
+    stream: SpringShipStream,
+) -> Result<u64, SpringShipError> {
+    let hdr = read_header_from_file(log_file, offset)?;
+    let actual_bn = hdr.validate(offset == 0)?;
+    if actual_bn != expected_bn {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: entry block_num {actual_bn} != expected {expected_bn}",
+            stream.name()
+        )));
+    }
+    let total = hdr.total_entry_bytes().ok_or_else(|| {
+        SpringShipError::Corrupt(format!(
+            "{}: entry length overflow at block {expected_bn}",
+            stream.name()
+        ))
+    })?;
+    let entry_end = offset.checked_add(total).ok_or_else(|| {
+        SpringShipError::Corrupt(format!(
+            "{}: entry end overflow at block {expected_bn}",
+            stream.name()
+        ))
+    })?;
+    if entry_end > effective_end {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: entry at block {expected_bn} exceeds log end ({entry_end} > {effective_end})",
+            stream.name()
+        )));
+    }
+    let payload_len = usize::try_from(hdr.payload_size).map_err(|_| {
+        SpringShipError::Corrupt(format!(
+            "{}: payload_size exceeds usize at block {expected_bn}",
+            stream.name()
+        ))
+    })?;
+    let mut body = vec![0u8; payload_len + SPRING_ENTRY_TRAILER_BYTES];
+    read_exact_at_mut(
+        log_file,
+        offset + (SPRING_LOG_HEADER_BYTES as u64),
+        &mut body,
+    )?;
+    let trailing = u64::from_le_bytes(body[payload_len..].try_into().expect("8 bytes"));
+    if trailing != offset {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: trailing offset {trailing} != {offset} at block {expected_bn}",
+            stream.name()
+        )));
+    }
+    let _ = decode_spring_payload(&body[..payload_len], expected_bn)?;
+    Ok(entry_end)
+}
+
+fn try_validate_clean_tail_o1(
+    log_file: &mut File,
+    log_len: u64,
+    hdr0_bn: u32,
+    stream: SpringShipStream,
+) -> Result<Option<(u64, u32)>, SpringShipError> {
+    let Ok((last_pos, _hdr, last_bn)) = read_and_validate_tail_header(log_file, log_len, stream)
+    else {
+        return Ok(None);
+    };
+    if last_bn < hdr0_bn {
+        return Ok(None);
+    }
+    // Verify the single tail entry's zlib stream + Adler-32 in O(1).
+    if verify_entry_payload_at(log_file, last_pos, log_len, last_bn, stream).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((last_pos, last_bn)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_index_o1(
+    log_file: &mut File,
+    effective_end: u64,
+    idx_file: &mut File,
+    idx_len: u64,
+    begin_bn: u32,
+    last_bn: u32,
+    last_pos: u64,
+    is_pruned: bool,
+) -> Result<Option<u32>, SpringShipError> {
+    if idx_len == 0 || !idx_len.is_multiple_of(SPRING_INDEX_ENTRY_BYTES as u64) {
+        return Ok(None);
+    }
+    let idx_entries = idx_len / (SPRING_INDEX_ENTRY_BYTES as u64);
+    let visible_count = u64::from(last_bn - begin_bn) + 1;
+
+    if is_pruned {
+        if idx_entries < visible_count {
+            return Ok(None);
+        }
+    } else if idx_entries != visible_count {
+        return Ok(None);
+    }
+
+    let end_bn = last_bn.saturating_add(1);
+    let Ok(idx_entries_u32) = u32::try_from(idx_entries) else {
+        return Ok(None);
+    };
+    let Some(idx_begin) = end_bn.checked_sub(idx_entries_u32) else {
+        return Ok(None);
+    };
+    if idx_begin == 0 || idx_begin > begin_bn {
+        return Ok(None);
+    }
+
+    // Check tail slot equals `last_pos`.
+    let tail_slot = idx_entries - 1;
+    let mut tail_buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
+    if read_exact_at_mut(
+        idx_file,
+        tail_slot * (SPRING_INDEX_ENTRY_BYTES as u64),
+        &mut tail_buf,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    if u64::from_le_bytes(tail_buf) != last_pos {
+        return Ok(None);
+    }
+
+    // Check first visible slot points to a valid header matching `begin_bn`.
+    let head_slot = u64::from(begin_bn - idx_begin);
+    let mut head_buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
+    if read_exact_at_mut(
+        idx_file,
+        head_slot * (SPRING_INDEX_ENTRY_BYTES as u64),
+        &mut head_buf,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    let head_pos = u64::from_le_bytes(head_buf);
+    if head_pos
+        .checked_add((SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64)
+        .is_none_or(|min_end| min_end > effective_end)
+    {
+        return Ok(None);
+    }
+    let Ok(head_hdr) = read_header_from_file(log_file, head_pos) else {
+        return Ok(None);
+    };
+    let Ok(head_bn) = head_hdr.validate(head_pos == 0) else {
+        return Ok(None);
+    };
+    if head_bn != begin_bn {
+        return Ok(None);
+    }
+    Ok(Some(idx_begin))
+}
+
+/// Rebuilds `.index` offsets in ascending order `[begin_bn..=last_bn]` by walking trailing
+/// `u64 LE` jump pointers backward from `effective_end` without decompressing any payloads.
+///
+/// Automatically skips dead fork entries left by Spring's non-truncating fork rewinds.
+fn rebuild_offsets_backward(
+    log_file: &mut File,
+    effective_end: u64,
+    begin_bn: u32,
+    last_bn: u32,
+    stream: SpringShipStream,
+) -> Result<Vec<u64>, SpringShipError> {
+    if last_bn < begin_bn {
+        return Err(SpringShipError::Corrupt(format!(
+            "{}: invalid range {begin_bn}..={last_bn} during backward index rebuild",
+            stream.name()
+        )));
+    }
+    let expected_count = (last_bn - begin_bn) as usize + 1;
+    let mut rev_offsets = Vec::with_capacity(expected_count.min(65_536));
+    let mut cursor = effective_end;
+    let mut next_expected = Some(last_bn);
+
+    while let Some(target_bn) = next_expected {
+        if cursor < (SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64 {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: backward index rebuild hit start of log before block {target_bn}",
+                stream.name()
+            )));
+        }
+        let mut pos_buf = [0u8; SPRING_ENTRY_TRAILER_BYTES];
+        read_exact_at_mut(
+            log_file,
+            cursor - (SPRING_ENTRY_TRAILER_BYTES as u64),
+            &mut pos_buf,
+        )?;
+        let entry_pos = u64::from_le_bytes(pos_buf);
+        if entry_pos >= cursor {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: backward pointer {entry_pos} >= cursor {cursor}",
+                stream.name()
+            )));
+        }
+        let hdr = read_header_from_file(log_file, entry_pos)?;
+        let bn = hdr.validate(entry_pos == 0)?;
+        let expected_end = hdr
+            .total_entry_bytes()
+            .and_then(|total| entry_pos.checked_add(total));
+        if expected_end != Some(cursor) {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: entry framing mismatch during backward rebuild at offset {entry_pos}",
+                stream.name()
+            )));
+        }
+
+        if bn == target_bn {
+            rev_offsets.push(entry_pos);
+            if target_bn == begin_bn {
+                next_expected = None;
+            } else {
+                next_expected = Some(target_bn - 1);
+            }
+        } else if bn > target_bn {
+            // Abandoned Spring fork entry: skip and continue walking backward.
+        } else {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: missing block {target_bn} during backward index rebuild (saw block {bn})",
+                stream.name()
+            )));
+        }
+        cursor = entry_pos;
+    }
+
+    rev_offsets.reverse();
+    debug_assert_eq!(rev_offsets.len(), expected_count);
+    Ok(rev_offsets)
+}
+
+fn try_recover_torn_tail_from_index(
+    log_file: &mut File,
+    log_len: u64,
+    idx_file: &mut File,
+    idx_len: u64,
+    hdr0_bn: u32,
+    stream: SpringShipStream,
+) -> Result<Option<(u64, u32, u64)>, SpringShipError> {
+    let complete_slots = idx_len / (SPRING_INDEX_ENTRY_BYTES as u64);
+    if complete_slots == 0 {
+        return Ok(None);
+    }
+
+    // O(1) sanity check on slot 0 so a completely corrupt index falls back to forward recovery.
+    let mut head_buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
+    if read_exact_at_mut(idx_file, 0, &mut head_buf).is_err() {
+        return Ok(None);
+    }
+    let head_pos = u64::from_le_bytes(head_buf);
+    if head_pos
+        .checked_add((SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64)
+        .is_none_or(|min_end| min_end > log_len)
+    {
+        return Ok(None);
+    }
+    let Ok(head_hdr) = read_header_from_file(log_file, head_pos) else {
+        return Ok(None);
+    };
+    if head_hdr.validate(head_pos == 0).ok() != Some(hdr0_bn) {
+        return Ok(None);
+    }
+
+    // Walk backward from the last complete `.index` slot (O(1) on normal single-entry crash).
+    let mut slot = complete_slots;
+    while slot > 0 {
+        slot -= 1;
+        let mut buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
+        if read_exact_at_mut(idx_file, slot * (SPRING_INDEX_ENTRY_BYTES as u64), &mut buf).is_err()
+        {
+            continue;
+        }
+        let cand_pos = u64::from_le_bytes(buf);
+        let Ok(slot_u32) = u32::try_from(slot) else {
+            continue;
+        };
+        let Some(expected_bn) = hdr0_bn.checked_add(slot_u32) else {
+            continue;
+        };
+        if cand_pos
+            .checked_add((SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64)
+            .is_none_or(|min_end| min_end > log_len)
+        {
+            continue;
+        }
+        if let Ok(cand_end) =
+            verify_entry_payload_at(log_file, cand_pos, log_len, expected_bn, stream)
+        {
+            return Ok(Some((cand_end, expected_bn, slot + 1)));
+        }
+    }
+    Ok(None)
+}
+
+fn recover_torn_log_forward(
+    log_file: &mut File,
+    log_len: u64,
+    hdr0_bn: u32,
+    stream: SpringShipStream,
+) -> Result<(u64, Option<u32>, Vec<u64>), SpringShipError> {
+    // Collect valid framed entries by reading headers + trailing pointers only (no decompression).
+    let mut entries: Vec<(u64, u64, u32)> = Vec::new();
+    let mut cursor = 0u64;
+
+    while cursor < log_len {
+        let remaining = log_len - cursor;
+        if remaining < (SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64 {
+            break;
+        }
+        let Ok(hdr) = read_header_from_file(log_file, cursor) else {
+            break;
+        };
+        let Ok(bn) = hdr.validate(cursor == 0) else {
+            break;
+        };
+        let Some(entry_end) = hdr
+            .total_entry_bytes()
+            .and_then(|total| cursor.checked_add(total))
+        else {
+            break;
+        };
+        if entry_end > log_len {
+            break;
+        }
+        let mut trailer_buf = [0u8; SPRING_ENTRY_TRAILER_BYTES];
+        if read_exact_at_mut(
+            log_file,
+            entry_end - (SPRING_ENTRY_TRAILER_BYTES as u64),
+            &mut trailer_buf,
+        )
+        .is_err()
+        {
+            break;
+        }
+        if u64::from_le_bytes(trailer_buf) != cursor {
+            break;
+        }
+        if bn < hdr0_bn {
+            break;
+        }
+        // Check contiguity: either first entry == hdr0_bn, next sequential, or Spring fork rewind <= prev_bn.
+        if let Some(&(_, _, prev_bn)) = entries.last() {
+            if bn > prev_bn.saturating_add(1) {
+                break;
+            }
+        } else if bn != hdr0_bn {
+            break;
+        }
+
+        entries.push((cursor, entry_end, bn));
+        cursor = entry_end;
+    }
+
+    // Verify the final surviving tip's zlib stream + Adler-32; step back if torn.
+    while let Some(&(pos, end, bn)) = entries.last() {
+        if verify_entry_payload_at(log_file, pos, end, bn, stream).is_ok() {
+            let offsets = rebuild_offsets_backward(log_file, end, hdr0_bn, bn, stream)?;
+            return Ok((end, Some(bn), offsets));
+        }
+        entries.pop();
+    }
+
+    Ok((0, None, Vec::new()))
+}
+
+fn write_offsets_into_open_index(
+    idx_file: &mut File,
+    offsets: &[u64],
+) -> Result<(), SpringShipError> {
+    idx_file.set_len(0)?;
+    idx_file.seek(SeekFrom::Start(0))?;
+    if !offsets.is_empty() {
+        let mut buf = Vec::with_capacity(offsets.len() * SPRING_INDEX_ENTRY_BYTES);
+        for &off in offsets {
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        idx_file.write_all(&buf)?;
+    }
+    idx_file.sync_all()?;
+    Ok(())
+}
+
+fn write_index_file_atomic(index_path: &Path, offsets: &[u64]) -> Result<(), SpringShipError> {
+    let tmp_path = unique_temp_path(index_path)?;
+    let write_res = (|| -> io::Result<()> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        for &off in offsets {
+            writer.write_all(&off.to_le_bytes())?;
+        }
+        let file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, index_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SpringShipError::Io(err));
+    }
+    if let Some(parent) = index_path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn validate_block_id(block_num: u32, block_id: &Checksum256) -> Result<(), SpringShipError> {
+    if block_num == 0 {
+        return Err(SpringShipError::Corrupt(
+            "Spring SHiP block_num must be >= 1".into(),
+        ));
+    }
+    let id_bn = block_num_from_id(block_id);
+    if id_bn != block_num {
+        let mut expected_bytes = *block_id.as_bytes();
+        expected_bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+        return Err(SpringShipError::BlockIdMismatch {
+            block_num,
+            expected: Checksum256::from_bytes(expected_bytes),
+            actual: *block_id,
+        });
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Multi-Catalog Spring `state-history/` Store
+// ============================================================================
+
+/// Drop-in Spring `state-history/` store managing the three independent SHiP catalogs
+/// (`trace_history`, `chain_state_history`, `finality_data_history`) with a single shared
+/// `.antelope.lock` and a shared bounded LRU sealed-segment FD pool.
+///
+/// Matches Spring `state_history_plugin`: does **not** store `signed_block` (`raw_block`);
+/// callers resolve `raw_block` from `blocks.log` / fork-DB when `fetch_block == true`.
+#[derive(Debug)]
+pub struct SpringShipStore {
+    dir: PathBuf,
+    read_only: bool,
+    _dir_lock: Option<DirectoryLock>,
+    fd_pool: Arc<Mutex<SegmentFdPool>>,
+    traces: Option<SpringShipCatalog>,
+    deltas: Option<SpringShipCatalog>,
+    finality: Option<SpringShipCatalog>,
+    head: BlockPosition,
+    last_irreversible: BlockPosition,
+}
+
+impl SpringShipStore {
+    /// Opens or creates a writable Spring `state-history/` directory, acquiring `<dir>/.antelope.lock`.
+    pub fn open_rw(
+        dir: impl AsRef<Path>,
+        config: SpringShipStoreConfig,
+    ) -> Result<Self, SpringShipError> {
+        config.catalog.validate()?;
+        if !config.store_traces && !config.store_deltas && !config.store_finality_data {
+            return Err(SpringShipError::InvalidConfig(
+                "at least one Spring SHiP stream must be enabled for writable open".into(),
+            ));
+        }
+
+        let dir = dir.as_ref().to_path_buf();
+        let dir_lock = DirectoryLock::acquire(&dir)?;
+        let fd_pool = Arc::new(Mutex::new(SegmentFdPool::new(
+            config.catalog.max_open_segment_handles,
+        )));
+
+        let traces = if config.store_traces {
+            Some(SpringShipCatalog::open_internal(
+                dir.clone(),
+                SpringShipStream::TraceHistory,
+                config.catalog.clone(),
+                false,
+                None,
+                Arc::clone(&fd_pool),
+            )?)
+        } else {
+            None
+        };
+        let deltas = if config.store_deltas {
+            Some(SpringShipCatalog::open_internal(
+                dir.clone(),
+                SpringShipStream::ChainStateHistory,
+                config.catalog.clone(),
+                false,
+                None,
+                Arc::clone(&fd_pool),
+            )?)
+        } else {
+            None
+        };
+        let finality = if config.store_finality_data {
+            Some(SpringShipCatalog::open_internal(
+                dir.clone(),
+                SpringShipStream::FinalityDataHistory,
+                config.catalog,
+                false,
+                None,
+                Arc::clone(&fd_pool),
+            )?)
+        } else {
+            None
+        };
+
+        let mut store = Self {
+            dir,
+            read_only: false,
+            _dir_lock: Some(dir_lock),
+            fd_pool,
+            traces,
+            deltas,
+            finality,
+            head: BlockPosition::default(),
+            last_irreversible: BlockPosition::default(),
+        };
+        store.refresh_head()?;
+        Ok(store)
+    }
+
+    /// Opens an existing Spring `state-history/` directory strictly read-only (never writes files
+    /// or lock files; auto-opens whichever enabled catalogs have data on disk; supports pruned logs).
+    pub fn open_ro(
+        dir: impl AsRef<Path>,
+        config: SpringShipStoreConfig,
+    ) -> Result<Self, SpringShipError> {
+        config.catalog.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        let retained_dir = config.catalog.resolve_retained_dir(&dir);
+        let fd_pool = Arc::new(Mutex::new(SegmentFdPool::new(
+            config.catalog.max_open_segment_handles,
+        )));
+
+        let traces = if config.store_traces
+            && stream_exists_on_disk(&dir, &retained_dir, SpringShipStream::TraceHistory)?
+        {
+            Some(SpringShipCatalog::open_internal(
+                dir.clone(),
+                SpringShipStream::TraceHistory,
+                config.catalog.clone(),
+                true,
+                None,
+                Arc::clone(&fd_pool),
+            )?)
+        } else {
+            None
+        };
+        let deltas = if config.store_deltas
+            && stream_exists_on_disk(&dir, &retained_dir, SpringShipStream::ChainStateHistory)?
+        {
+            Some(SpringShipCatalog::open_internal(
+                dir.clone(),
+                SpringShipStream::ChainStateHistory,
+                config.catalog.clone(),
+                true,
+                None,
+                Arc::clone(&fd_pool),
+            )?)
+        } else {
+            None
+        };
+        let finality = if config.store_finality_data
+            && stream_exists_on_disk(&dir, &retained_dir, SpringShipStream::FinalityDataHistory)?
+        {
+            Some(SpringShipCatalog::open_internal(
+                dir.clone(),
+                SpringShipStream::FinalityDataHistory,
+                config.catalog,
+                true,
+                None,
+                Arc::clone(&fd_pool),
+            )?)
+        } else {
+            None
+        };
+
+        let mut store = Self {
+            dir,
+            read_only: true,
+            _dir_lock: None,
+            fd_pool,
+            traces,
+            deltas,
+            finality,
+            head: BlockPosition::default(),
+            last_irreversible: BlockPosition::default(),
+        };
+        store.refresh_head()?;
+        Ok(store)
+    }
+
+    /// Returns the base `state-history/` directory path.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns `true` if opened strictly read-only.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns a reference to one of the three underlying Spring catalogs, if open.
+    #[must_use]
+    pub const fn catalog(&self, stream: SpringShipStream) -> Option<&SpringShipCatalog> {
+        match stream {
+            SpringShipStream::TraceHistory => self.traces.as_ref(),
+            SpringShipStream::ChainStateHistory => self.deltas.as_ref(),
+            SpringShipStream::FinalityDataHistory => self.finality.as_ref(),
+        }
+    }
+
+    /// Returns the current head [`BlockPosition`] derived from the highest catalog tip.
+    #[must_use]
+    pub const fn head(&self) -> BlockPosition {
+        self.head
+    }
+
+    /// Returns the last-irreversible [`BlockPosition`] tracked in memory across appends.
+    #[must_use]
+    pub const fn last_irreversible(&self) -> BlockPosition {
+        self.last_irreversible
+    }
+
+    /// Returns the minimum physical first block number across open non-empty catalogs.
+    #[must_use]
+    pub fn first_block_num(&self) -> Option<u32> {
+        self.all_catalogs()
+            .filter_map(SpringShipCatalog::first_block_num)
+            .min()
+    }
+
+    /// Returns the maximum stored block number across open non-empty catalogs.
+    #[must_use]
+    pub fn last_block_num(&self) -> Option<u32> {
+        self.all_catalogs()
+            .filter_map(SpringShipCatalog::last_block_num)
+            .max()
+    }
+
+    /// Returns the minimum visible `begin_block` across open non-empty catalogs (`0` when empty).
+    #[must_use]
+    pub fn begin_block(&self) -> u32 {
+        self.all_catalogs()
+            .map(SpringShipCatalog::begin_block)
+            .filter(|&b| b > 0)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Returns the maximum visible `end_block` across open non-empty catalogs (`0` when empty).
+    #[must_use]
+    pub fn end_block(&self) -> u32 {
+        self.all_catalogs()
+            .map(SpringShipCatalog::end_block)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns `(trace_begin_block, trace_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    #[must_use]
+    pub fn trace_block_range(&self) -> (u32, u32) {
+        self.traces
+            .as_ref()
+            .map_or((0, 0), SpringShipCatalog::block_range)
+    }
+
+    /// Returns `(chain_state_begin_block, chain_state_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    #[must_use]
+    pub fn delta_block_range(&self) -> (u32, u32) {
+        self.deltas
+            .as_ref()
+            .map_or((0, 0), SpringShipCatalog::block_range)
+    }
+
+    /// Returns `(finality_data_begin_block, finality_data_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    #[must_use]
+    pub fn finality_data_block_range(&self) -> (u32, u32) {
+        self.finality
+            .as_ref()
+            .map_or((0, 0), SpringShipCatalog::block_range)
+    }
+
+    /// Returns aggregate metrics across all open Spring SHiP catalogs.
+    #[must_use]
+    pub fn stats(&self) -> SpringShipStoreStats {
+        let trace = self.traces.as_ref().map(SpringShipCatalog::stats);
+        let delta = self.deltas.as_ref().map(SpringShipCatalog::stats);
+        let finality = self.finality.as_ref().map(SpringShipCatalog::stats);
+        let total_log_bytes = [trace, delta, finality]
+            .into_iter()
+            .flatten()
+            .map(|s| s.log_bytes)
+            .sum();
+        let total_index_bytes = [trace, delta, finality]
+            .into_iter()
+            .flatten()
+            .map(|s| s.index_bytes)
+            .sum();
+        let open_segment_handles = self
+            .fd_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open_count();
+        SpringShipStoreStats {
+            trace,
+            delta,
+            finality,
+            total_log_bytes,
+            total_index_bytes,
+            open_segment_handles,
+        }
+    }
+
+    /// Resolves the canonical `block_id` for `block_num` in `O(1)` time without decompressing
+    /// any payloads.
+    pub fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, SpringShipError> {
+        for cat in self.all_catalogs() {
+            if let Some(id) = cat.get_block_id(block_num)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves `prev_block_id` for `block_num` by looking up `block_num - 1` in `O(1)` time.
+    ///
+    /// When `block_num == begin_block`, also checks whether `block_num - 1` is still physically
+    /// present in an active or retained segment so boundary `have_positions` reconciliation succeeds.
+    pub fn get_prev_block_id(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<Checksum256>, SpringShipError> {
+        if block_num <= 1 {
+            return Ok(None);
+        }
+        let begin = self.begin_block();
+        let end = self.end_block();
+        if begin == 0 || block_num < begin || block_num >= end {
+            return Ok(None);
+        }
+        let prev = block_num - 1;
+        for cat in self.all_catalogs() {
+            if let Some(id) = cat.get_block_id_physical(prev)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads only the streams requested in `mask` for `block_num` without touching or
+    /// decompressing unselected catalogs.
+    ///
+    /// Always sets `raw_block: None` because Spring `state-history/` does not store `signed_block`.
+    pub fn get_block_streams(
+        &self,
+        block_num: u32,
+        mask: SpringStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, SpringShipError> {
+        let mut block_id: Option<Checksum256> = None;
+        let mut traces = None;
+        let mut deltas = None;
+        let mut finality_data = None;
+
+        let mut merge_id = |id: Checksum256| -> Result<(), SpringShipError> {
+            if let Some(prev) = block_id {
+                if prev != id {
+                    return Err(SpringShipError::BlockIdMismatch {
+                        block_num,
+                        expected: prev,
+                        actual: id,
+                    });
+                }
+            } else {
+                block_id = Some(id);
+            }
+            Ok(())
+        };
+
+        if mask.contains(SpringStreamMask::TRACES)
+            && let Some(cat) = self.traces.as_ref()
+            && let Some((id, bytes)) = cat.get_entry(block_num)?
+        {
+            merge_id(id)?;
+            traces = Some(bytes);
+        }
+        if mask.contains(SpringStreamMask::DELTAS)
+            && let Some(cat) = self.deltas.as_ref()
+            && let Some((id, bytes)) = cat.get_entry(block_num)?
+        {
+            merge_id(id)?;
+            deltas = Some(bytes);
+        }
+        if mask.contains(SpringStreamMask::FINALITY_DATA)
+            && let Some(cat) = self.finality.as_ref()
+            && let Some((id, bytes)) = cat.get_entry(block_num)?
+        {
+            merge_id(id)?;
+            finality_data = Some(bytes);
+        }
+
+        let Some(block_id) = (match block_id {
+            Some(id) => Some(id),
+            None => self.get_block_id(block_num)?,
+        }) else {
+            return Ok(None);
+        };
+
+        let prev_block_id = self.get_prev_block_id(block_num)?;
+        Ok(Some(ShipBlockRecord {
+            block_num,
+            block_id,
+            prev_block_id,
+            raw_block: None,
+            traces,
+            deltas,
+            finality_data,
+        }))
+    }
+
+    /// Reads all available streams (`trace_history`, `chain_state_history`, `finality_data_history`)
+    /// for `block_num`.
+    pub fn get_block(&self, block_num: u32) -> Result<Option<ShipBlockRecord>, SpringShipError> {
+        self.get_block_streams(block_num, SpringStreamMask::ALL)
+    }
+
+    /// Validates `record` strictly before mutation, rewinds any suffix `>= record.block_num`
+    /// across all open catalogs on fork switch, and appends `record` to enabled catalogs.
+    ///
+    /// Returns `Ok(true)` if a fork rewind occurred.
+    pub fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, SpringShipError> {
+        self.validate_record(record, true)?;
+
+        let rewound = self
+            .last_block_num()
+            .is_some_and(|last| record.block_num <= last);
+        if rewound {
+            self.truncate_from(record.block_num)?;
+        }
+
+        self.append_inner(record, last_irreversible, None)?;
+        Ok(rewound)
+    }
+
+    /// Appends a contiguous [`ShipBlockRecord`] using each catalog's configured `sync_on_append` policy.
+    pub fn append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<(), SpringShipError> {
+        self.validate_record(record, false)?;
+        self.append_inner(record, last_irreversible, None)
+    }
+
+    /// Appends a contiguous [`ShipBlockRecord`] with explicit durability `sync` control.
+    pub fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), SpringShipError> {
+        self.validate_record(record, false)?;
+        self.append_inner(record, last_irreversible, Some(sync))
+    }
+
+    /// Fork-safely truncates all open catalogs from `from_block_num` onward (including
+    /// un-rotating / removing rolled segments above the fork point) and refreshes `head`.
+    ///
+    /// Returns the maximum number of blocks removed from any catalog.
+    pub fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, SpringShipError> {
+        if self.read_only {
+            return Err(SpringShipError::ReadOnly(
+                "cannot truncate a read-only Spring SHiP store",
+            ));
+        }
+        let mut max_removed = 0u64;
+        if let Some(cat) = self.traces.as_mut() {
+            max_removed = max_removed.max(cat.truncate_from(from_block_num)?);
+        }
+        if let Some(cat) = self.deltas.as_mut() {
+            max_removed = max_removed.max(cat.truncate_from(from_block_num)?);
+        }
+        if let Some(cat) = self.finality.as_mut() {
+            max_removed = max_removed.max(cat.truncate_from(from_block_num)?);
+        }
+        self.refresh_head()?;
+        if self.last_irreversible.block_num >= from_block_num {
+            self.last_irreversible = BlockPosition::default();
+        }
+        Ok(max_removed)
+    }
+
+    /// Durably flushes all open catalogs to disk.
+    pub fn sync_all(&self) -> Result<(), SpringShipError> {
+        for cat in self.all_catalogs() {
+            cat.sync_all()?;
+        }
+        Ok(())
+    }
+
+    // ---- Internal helpers ----
+
+    fn all_catalogs(&self) -> impl Iterator<Item = &SpringShipCatalog> {
+        [
+            self.traces.as_ref(),
+            self.deltas.as_ref(),
+            self.finality.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn validate_record(
+        &self,
+        record: &ShipBlockRecord,
+        allow_rewind: bool,
+    ) -> Result<(), SpringShipError> {
+        if self.read_only {
+            return Err(SpringShipError::ReadOnly(
+                "cannot append to a read-only Spring SHiP store",
+            ));
+        }
+        validate_block_id(record.block_num, &record.block_id)?;
+
+        let check_stream = |cat_opt: Option<&SpringShipCatalog>,
+                            payload: Option<&[u8]>|
+         -> Result<(), SpringShipError> {
+            let Some(cat) = cat_opt else {
+                return Ok(());
+            };
+            if let Some(bytes) = payload {
+                if bytes.len() > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+                    return Err(SpringShipError::Corrupt(format!(
+                        "{}: payload {} bytes exceeds ceiling {MAX_SHIP_RECORD_PAYLOAD_BYTES}",
+                        cat.stream().name(),
+                        bytes.len()
+                    )));
+                }
+                if let Some(last) = cat.last_block_num() {
+                    let expected = last.checked_add(1).ok_or_else(|| {
+                        SpringShipError::Corrupt(format!(
+                            "{}: block_num overflow",
+                            cat.stream().name()
+                        ))
+                    })?;
+                    if record.block_num > expected
+                        || (!allow_rewind && record.block_num != expected)
+                    {
+                        return Err(SpringShipError::NonContiguous {
+                            stream: cat.stream().name(),
+                            expected,
+                            actual: record.block_num,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        check_stream(self.traces.as_ref(), record.traces.as_deref())?;
+        check_stream(self.deltas.as_ref(), record.deltas.as_deref())?;
+        check_stream(self.finality.as_ref(), record.finality_data.as_deref())?;
+        Ok(())
+    }
+
+    fn append_inner(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync_override: Option<bool>,
+    ) -> Result<(), SpringShipError> {
+        if let (Some(cat), Some(bytes)) = (self.traces.as_mut(), record.traces.as_deref()) {
+            let sync = sync_override.unwrap_or(cat.sync_on_append);
+            cat.append_with_sync(record.block_num, record.block_id, bytes, sync)?;
+        }
+        if let (Some(cat), Some(bytes)) = (self.deltas.as_mut(), record.deltas.as_deref()) {
+            let sync = sync_override.unwrap_or(cat.sync_on_append);
+            cat.append_with_sync(record.block_num, record.block_id, bytes, sync)?;
+        }
+        if let (Some(cat), Some(bytes)) = (self.finality.as_mut(), record.finality_data.as_deref())
+        {
+            let sync = sync_override.unwrap_or(cat.sync_on_append);
+            cat.append_with_sync(record.block_num, record.block_id, bytes, sync)?;
+        }
+
+        self.last_irreversible = last_irreversible;
+        self.refresh_head()?;
+        Ok(())
+    }
+
+    fn refresh_head(&mut self) -> Result<(), SpringShipError> {
+        let Some(last_bn) = self.last_block_num() else {
+            self.head = BlockPosition::default();
+            return Ok(());
+        };
+        let Some(block_id) = self.get_block_id(last_bn)? else {
+            self.head = BlockPosition::default();
+            return Ok(());
+        };
+        self.head = BlockPosition {
+            block_num: last_bn,
+            block_id,
+        };
+        Ok(())
+    }
+}
+
+fn stream_exists_on_disk(
+    dir: &Path,
+    retained_dir: &Path,
+    stream: SpringShipStream,
+) -> Result<bool, SpringShipError> {
+    let active_log = dir.join(stream.active_log_filename());
+    if active_log.exists() {
+        return Ok(true);
+    }
+    let entries = match fs::read_dir(retained_dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(SpringShipError::Io(err)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && parse_segment_filename(stream.name(), name, "log").is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_block_id(block_num: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [salt; 32];
+        bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn zlib_compress(raw: &[u8], level: u32) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(level));
+        enc.write_all(raw).expect("zlib write");
+        enc.finish().expect("zlib finish")
+    }
+
+    /// Writes a single raw Spring SHiP log entry (`48B header + framed_payload + 8B start_offset`)
+    /// directly into `log_buf` and returns its start offset.
+    fn push_raw_spring_entry(
+        log_buf: &mut Vec<u8>,
+        magic: u64,
+        block_id: Checksum256,
+        framed_payload: &[u8],
+    ) -> u64 {
+        let start_offset = log_buf.len() as u64;
+        let hdr = SpringLogHeader {
+            magic,
+            block_id,
+            payload_size: framed_payload.len() as u64,
+        };
+        log_buf.extend_from_slice(&hdr.encode());
+        log_buf.extend_from_slice(framed_payload);
+        log_buf.extend_from_slice(&start_offset.to_le_bytes());
+        start_offset
+    }
+
+    fn encode_index(offsets: &[u64]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(offsets.len() * SPRING_INDEX_ENTRY_BYTES);
+        for &off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_ship_record(block_num: u32, salt: u8, include_finality: bool) -> ShipBlockRecord {
+        ShipBlockRecord {
+            block_num,
+            block_id: fake_block_id(block_num, salt),
+            prev_block_id: (block_num > 1).then(|| fake_block_id(block_num - 1, salt)),
+            raw_block: Some(format!("raw-signed-block-{block_num}-{salt}").into_bytes()),
+            traces: Some(format!("traces-payload-{block_num}-{salt}").into_bytes()),
+            deltas: Some(format!("deltas-payload-{block_num}-{salt}").into_bytes()),
+            finality_data: include_finality
+                .then(|| format!("finality-payload-{block_num}-{salt}").into_bytes()),
+        }
+    }
+
+    #[test]
+    fn spring_exact_byte_layout_header_payload_trailer_and_index() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SpringShipCatalogConfig {
+            stride: 0,
+            compression_level: 0, // verbatim Spring level 0 stored blocks
+            ..Default::default()
+        };
+
+        let id1 = fake_block_id(42, 0xAA);
+        let id2 = fake_block_id(43, 0xBB);
+        let p1 = b"first-block-traces-payload";
+        let p2 = b"second-block-traces-payload-longer";
+
+        {
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg.clone())
+                    .expect("open_rw");
+            cat.append(42, id1, p1).expect("append 42");
+            cat.append(43, id2, p2).expect("append 43");
+        }
+
+        let log_bytes = fs::read(tmp.path().join("trace_history.log")).expect("read log");
+        let idx_bytes = fs::read(tmp.path().join("trace_history.index")).expect("read index");
+
+        // No file header: entry 0 begins at byte offset 0.
+        assert_eq!(idx_bytes.len(), 16);
+        let off0 = u64::from_le_bytes(idx_bytes[0..8].try_into().unwrap());
+        let off1 = u64::from_le_bytes(idx_bytes[8..16].try_into().unwrap());
+        assert_eq!(off0, 0);
+
+        // Exact LE magic bytes: [ver_lo=0, ver_hi=0, feat_lo=0, feat_hi=0, 00, 50, 5D, C3].
+        assert_eq!(
+            &log_bytes[0..8],
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x5D, 0xC3]
+        );
+        assert_eq!(
+            u64::from_le_bytes(log_bytes[0..8].try_into().unwrap()),
+            0xC35D_5000_0000_0000
+        );
+        assert_eq!(&log_bytes[8..40], id1.as_bytes());
+        let payload_size_0 = u64::from_le_bytes(log_bytes[40..48].try_into().unwrap());
+        assert!(payload_size_0 >= 12);
+
+        // Leap 4+/Spring sub-header at [48..60]: tag=1, u64 LE uncompressed_size.
+        assert_eq!(
+            u32::from_le_bytes(log_bytes[48..52].try_into().unwrap()),
+            SPRING_PAYLOAD_TAG_SPRING
+        );
+        assert_eq!(
+            u64::from_le_bytes(log_bytes[52..60].try_into().unwrap()),
+            p1.len() as u64
+        );
+
+        // Trailing u64 LE entry_start_offset immediately after payload.
+        let trailer0_off = 48 + (payload_size_0 as usize);
+        let trailer0 = u64::from_le_bytes(
+            log_bytes[trailer0_off..trailer0_off + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(trailer0, 0);
+        assert_eq!(off1, (trailer0_off + 8) as u64);
+
+        // Entry 1 begins immediately at `off1` and ends with trailing `off1`.
+        let o1 = off1 as usize;
+        assert_eq!(&log_bytes[o1 + 8..o1 + 40], id2.as_bytes());
+        let payload_size_1 = u64::from_le_bytes(log_bytes[o1 + 40..o1 + 48].try_into().unwrap());
+        let trailer1_off = o1 + 48 + (payload_size_1 as usize);
+        assert_eq!(trailer1_off + 8, log_bytes.len());
+        let trailer1 = u64::from_le_bytes(
+            log_bytes[trailer1_off..trailer1_off + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(trailer1, off1);
+
+        // Reopen cleanly and verify O(1) lookup.
+        let cat = SpringShipCatalog::open_ro(tmp.path(), SpringShipStream::TraceHistory, cfg)
+            .expect("open_ro");
+        assert_eq!(cat.block_range(), (42, 44));
+        assert_eq!(cat.get_entry(42).unwrap(), Some((id1, p1.to_vec())));
+        assert_eq!(cat.get_entry(43).unwrap(), Some((id2, p2.to_vec())));
+        assert_eq!(cat.get_entry(41).unwrap(), None);
+        assert_eq!(cat.get_entry(44).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_wrong_magic_nonzero_version_and_unknown_features() {
+        // Native ANTSHIPL header fails fast on startup.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut fake_native = vec![0u8; 64];
+        fake_native[0..8].copy_from_slice(b"ANTSHIPL");
+        fs::write(tmp.path().join("trace_history.log"), &fake_native).expect("write");
+
+        let err = SpringShipCatalog::open_ro(
+            tmp.path(),
+            SpringShipStream::TraceHistory,
+            SpringShipCatalogConfig::default(),
+        )
+        .expect_err("must reject native magic");
+        assert!(matches!(err, SpringShipError::Corrupt(_)));
+
+        // Version = 1 must be rejected (`version` MUST be 0).
+        let hdr_v1 = SpringLogHeader {
+            magic: ship_magic(1, 0),
+            block_id: fake_block_id(1, 0x11),
+            payload_size: 16,
+        };
+        assert!(matches!(
+            hdr_v1.validate(true),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // Unknown feature bit (bit 1 = 0x0002) must be rejected.
+        let hdr_feat = SpringLogHeader {
+            magic: ship_magic(0, 0x0002),
+            block_id: fake_block_id(1, 0x11),
+            payload_size: 16,
+        };
+        assert!(matches!(
+            hdr_feat.validate(true),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // Pruned bit on entry > 0 must be rejected.
+        let hdr_pruned = SpringLogHeader {
+            magic: ship_magic(0, SHIP_FEATURE_PRUNED_LOG),
+            block_id: fake_block_id(2, 0x22),
+            payload_size: 16,
+        };
+        assert!(hdr_pruned.validate(true).is_ok());
+        assert!(matches!(
+            hdr_pruned.validate(false),
+            Err(SpringShipError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn reads_all_three_payload_generations_eosio2_leap3_and_spring_leap4() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut log_buf = Vec::new();
+        let mut offsets = Vec::new();
+        let normal_magic = ship_magic(SHIP_MAGIC_VERSION, 0);
+
+        // Block 100: EOSIO 2.0 legacy (`tag = compressed_size > 1`, zlib bytes immediately after tag).
+        let p100 = b"eosio-2.0-legacy-state-history-payload-repeated-repeated";
+        let z100 = zlib_compress(p100, 6);
+        assert!(z100.len() > 1);
+        let mut f100 = Vec::with_capacity(4 + z100.len());
+        f100.extend_from_slice(&(z100.len() as u32).to_le_bytes());
+        f100.extend_from_slice(&z100);
+        let id100 = fake_block_id(100, 0x01);
+        offsets.push(push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id100,
+            &f100,
+        ));
+
+        // Block 101: Leap 3.x (`tag == 0`, zlib bytes immediately after tag).
+        let p101 = b"leap-3.x-payload-without-uncompressed-size-header";
+        let z101 = zlib_compress(p101, 4);
+        let mut f101 = Vec::with_capacity(4 + z101.len());
+        f101.extend_from_slice(&SPRING_PAYLOAD_TAG_LEAP3.to_le_bytes());
+        f101.extend_from_slice(&z101);
+        let id101 = fake_block_id(101, 0x02);
+        offsets.push(push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id101,
+            &f101,
+        ));
+
+        // Block 102: Leap 4.0+/Spring (`tag == 1`, u64 LE uncompressed_size, zlib level 0 stored blocks).
+        let p102 = b"spring-leap-4-level-0-stored-zlib-stream-payload";
+        let f102 = encode_spring_payload(p102, 0).expect("encode L0");
+        let id102 = fake_block_id(102, 0x03);
+        offsets.push(push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id102,
+            &f102,
+        ));
+
+        // Block 103: Leap 4.0+/Spring (`tag == 1`, zlib level 9 best compression).
+        let p103 = b"spring-leap-4-level-9-compressed-stream-aaaaaaaaaaaaaaaaaaaaaaaa";
+        let f103 = encode_spring_payload(p103, 9).expect("encode L9");
+        let id103 = fake_block_id(103, 0x04);
+        offsets.push(push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id103,
+            &f103,
+        ));
+
+        // Block 104: Empty zero-byte payload (`payload_size == 0`).
+        let id104 = fake_block_id(104, 0x05);
+        offsets.push(push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id104,
+            &[],
+        ));
+
+        fs::write(tmp.path().join("chain_state_history.log"), &log_buf).expect("write log");
+        fs::write(
+            tmp.path().join("chain_state_history.index"),
+            encode_index(&offsets),
+        )
+        .expect("write idx");
+
+        let cat = SpringShipCatalog::open_ro(
+            tmp.path(),
+            SpringShipStream::ChainStateHistory,
+            SpringShipCatalogConfig::default(),
+        )
+        .expect("open_ro");
+        assert_eq!(cat.block_range(), (100, 105));
+
+        assert_eq!(
+            cat.get_entry_with_generation(100).unwrap(),
+            Some((id100, SpringPayloadGeneration::Eosio2Legacy, p100.to_vec()))
+        );
+        assert_eq!(
+            cat.get_entry_with_generation(101).unwrap(),
+            Some((id101, SpringPayloadGeneration::Leap3, p101.to_vec()))
+        );
+        assert_eq!(
+            cat.get_entry_with_generation(102).unwrap(),
+            Some((id102, SpringPayloadGeneration::SpringLeap4, p102.to_vec()))
+        );
+        assert_eq!(
+            cat.get_entry_with_generation(103).unwrap(),
+            Some((id103, SpringPayloadGeneration::SpringLeap4, p103.to_vec()))
+        );
+        assert_eq!(
+            cat.get_entry_with_generation(104).unwrap(),
+            Some((id104, SpringPayloadGeneration::Empty, Vec::new()))
+        );
+
+        // Corrupt EOSIO 2.0 tag mismatch, truncated sub-header, and trailing garbage rejected.
+        let mut bad_eosio2 = f100.clone();
+        bad_eosio2[0..4].copy_from_slice(&((z100.len() as u32) + 5).to_le_bytes());
+        assert!(matches!(
+            decode_spring_payload(&bad_eosio2, 100),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_spring_payload(&[1, 0, 0], 100),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_spring_payload(&[1, 0, 0, 0, 5, 0, 0], 100),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        let mut trailing_garbage = f102.clone();
+        trailing_garbage.push(0xFF);
+        assert!(matches!(
+            decode_spring_payload(&trailing_garbage, 102),
+            Err(SpringShipError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn zlib_levels_0_through_9_roundtrip_and_shrinkage() {
+        let repetitive: Vec<u8> = b"{\"account\":\"eosio.token\",\"name\":\"transfer\",\"data\":\"00112233445566778899aabbccddeeff\"}"
+            .repeat(128);
+        let mut l0_size = 0usize;
+
+        for level in 0u8..=9u8 {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let cfg = SpringShipCatalogConfig {
+                stride: 0,
+                compression_level: level,
+                ..Default::default()
+            };
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg.clone())
+                    .expect("open_rw");
+
+            let id1 = fake_block_id(1, level);
+            let id2 = fake_block_id(2, level);
+            cat.append(1, id1, &repetitive).expect("append repetitive");
+            cat.append(2, id2, &[]).expect("append empty");
+
+            let log_len = cat.stats().log_bytes as usize;
+            if level == 0 {
+                l0_size = log_len;
+                assert!(l0_size > repetitive.len());
+            } else {
+                // Any compressed level 1..=9 should massively shrink repetitive SHiP data.
+                assert!(
+                    log_len * 5 < l0_size,
+                    "level {level} log_len={log_len} not >5x smaller than L0={l0_size}"
+                );
+            }
+
+            assert_eq!(cat.get_entry(1).unwrap(), Some((id1, repetitive.clone())));
+            assert_eq!(cat.get_entry(2).unwrap(), Some((id2, Vec::new())));
+            drop(cat);
+
+            let reopened =
+                SpringShipCatalog::open_ro(tmp.path(), SpringShipStream::TraceHistory, cfg)
+                    .expect("reopen");
+            assert_eq!(
+                reopened.get_entry(1).unwrap(),
+                Some((id1, repetitive.clone()))
+            );
+            assert_eq!(reopened.get_entry(2).unwrap(), Some((id2, Vec::new())));
+        }
+
+        // Level > 9 rejected cleanly by config validation and encoder.
+        let bad_cfg = SpringShipCatalogConfig {
+            compression_level: 10,
+            ..Default::default()
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(
+            SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, bad_cfg),
+            Err(SpringShipError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            encode_spring_payload(b"abc", 10),
+            Err(SpringShipError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn pruned_ro_log_handles_hole_punched_region_full_trimmed_and_missing_index() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let normal_magic = ship_magic(SHIP_MAGIC_VERSION, 0);
+        let pruned_magic = ship_magic(SHIP_MAGIC_VERSION, SHIP_FEATURE_PRUNED_LOG);
+
+        // Build 20 blocks [1..=20], then simulate Spring pruning to retain last 5 blocks [16..=20]:
+        // - Entry 0 magic sets `ship_feature_pruned_log`
+        // - Bytes `[48..pos(16))` are zeroed (sparse hole punch)
+        // - Trailing `u32 LE num_blocks_in_log = 5` at EOF
+        let mut log_buf = Vec::new();
+        let mut offsets = Vec::new();
+        let mut expected = Vec::new();
+        for bn in 1u32..=20 {
+            let id = fake_block_id(bn, 0x33);
+            let payload = format!("pruned-stream-block-{bn}-payload").into_bytes();
+            let framed = encode_spring_payload(&payload, 1).expect("encode");
+            let off = push_raw_spring_entry(&mut log_buf, normal_magic, id, &framed);
+            offsets.push(off);
+            expected.push((bn, id, payload));
+        }
+
+        // Mark Entry 0 as pruned and punch sparse zero hole over `[48..pos(16))`.
+        log_buf[0..8].copy_from_slice(&pruned_magic.to_le_bytes());
+        let first_retained_off = offsets[15] as usize;
+        assert!(first_retained_off > SPRING_LOG_HEADER_BYTES);
+        log_buf[SPRING_LOG_HEADER_BYTES..first_retained_off].fill(0);
+        log_buf.extend_from_slice(&5u32.to_le_bytes());
+
+        let log_path = tmp.path().join("trace_history.log");
+        let idx_path = tmp.path().join("trace_history.index");
+        fs::write(&log_path, &log_buf).expect("write pruned log");
+        fs::write(&idx_path, encode_index(&offsets)).expect("write full 20-entry index");
+
+        // (a) Full original 20-entry `.index` (`_index_begin_block = 1`, `begin_block = 16`).
+        {
+            let cat = SpringShipCatalog::open_ro(
+                tmp.path(),
+                SpringShipStream::TraceHistory,
+                SpringShipCatalogConfig::default(),
+            )
+            .expect("open pruned RO with full index");
+            assert!(cat.is_pruned());
+            assert!(cat.is_read_only());
+            assert_eq!(cat.block_range(), (16, 21));
+            for bn in 1u32..=15 {
+                assert_eq!(cat.get_entry(bn).unwrap(), None);
+                assert_eq!(cat.get_block_id(bn).unwrap(), None);
+            }
+            for &(bn, id, ref payload) in &expected[15..] {
+                assert_eq!(cat.get_block_id(bn).unwrap(), Some(id));
+                assert_eq!(cat.get_entry(bn).unwrap(), Some((id, payload.clone())));
+            }
+        }
+
+        // Opening a pruned log in RW mode must fail fast with ReadOnly.
+        assert!(matches!(
+            SpringShipCatalog::open_rw(
+                tmp.path(),
+                SpringShipStream::TraceHistory,
+                SpringShipCatalogConfig::default(),
+            ),
+            Err(SpringShipError::ReadOnly(_))
+        ));
+
+        // (b) Trimmed 5-entry `.index` (`_index_begin_block = 16`).
+        fs::write(&idx_path, encode_index(&offsets[15..])).expect("write trimmed index");
+        {
+            let cat = SpringShipCatalog::open_ro(
+                tmp.path(),
+                SpringShipStream::TraceHistory,
+                SpringShipCatalogConfig::default(),
+            )
+            .expect("open pruned RO with trimmed index");
+            assert_eq!(cat.block_range(), (16, 21));
+            assert_eq!(
+                cat.get_entry(16).unwrap(),
+                Some((expected[15].1, expected[15].2.clone()))
+            );
+            assert_eq!(
+                cat.get_entry(20).unwrap(),
+                Some((expected[19].1, expected[19].2.clone()))
+            );
+        }
+
+        // (c) Missing `.index` in RO mode -> backward-pointer in-memory fallback without mutating dir!
+        fs::remove_file(&idx_path).expect("remove index");
+        {
+            let cat = SpringShipCatalog::open_ro(
+                tmp.path(),
+                SpringShipStream::TraceHistory,
+                SpringShipCatalogConfig::default(),
+            )
+            .expect("open pruned RO without index");
+            assert_eq!(cat.block_range(), (16, 21));
+            assert!(!idx_path.exists(), "RO open must not create index file");
+            for &(bn, id, ref payload) in &expected[15..] {
+                assert_eq!(cat.get_entry(bn).unwrap(), Some((id, payload.clone())));
+            }
+        }
+
+        // (d) Zeroed Entry 0 preamble (`header0[8..48] == 0`) still opens RO cleanly.
+        log_buf[8..SPRING_LOG_HEADER_BYTES].fill(0);
+        fs::write(&log_path, &log_buf).expect("write zero-preamble pruned log");
+        {
+            let cat = SpringShipCatalog::open_ro(
+                tmp.path(),
+                SpringShipStream::TraceHistory,
+                SpringShipCatalogConfig::default(),
+            )
+            .expect("open zero-preamble pruned RO");
+            assert_eq!(cat.block_range(), (16, 21));
+            assert_eq!(
+                cat.get_entry(18).unwrap(),
+                Some((expected[17].1, expected[17].2.clone()))
+            );
+        }
+
+        // (e) Single-block pruned log where `pos(begin) == 0` (`num_blocks_in_log = 1`).
+        let tmp_single = tempfile::tempdir().expect("tempdir");
+        let mut single_log = Vec::new();
+        let id50 = fake_block_id(50, 0x55);
+        let p50 = b"single-entry-pruned-at-offset-0";
+        let f50 = encode_spring_payload(p50, 1).expect("encode");
+        let off50 = push_raw_spring_entry(&mut single_log, pruned_magic, id50, &f50);
+        assert_eq!(off50, 0);
+        single_log.extend_from_slice(&1u32.to_le_bytes());
+        fs::write(tmp_single.path().join("trace_history.log"), &single_log).expect("write");
+        fs::write(
+            tmp_single.path().join("trace_history.index"),
+            encode_index(&[0]),
+        )
+        .expect("write");
+        let single_cat = SpringShipCatalog::open_ro(
+            tmp_single.path(),
+            SpringShipStream::TraceHistory,
+            SpringShipCatalogConfig::default(),
+        )
+        .expect("open single pruned");
+        assert_eq!(single_cat.block_range(), (50, 51));
+        assert_eq!(
+            single_cat.get_entry(50).unwrap(),
+            Some((id50, p50.to_vec()))
+        );
+    }
+
+    #[test]
+    fn stride_rotation_eviction_archival_cross_fs_and_lru_fd_cap() {
+        // 1. Stride rotation + archival to `archive_dir`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SpringShipCatalogConfig {
+            retained_dir: PathBuf::from("retained"),
+            archive_dir: Some(PathBuf::from("archive")),
+            stride: 5,
+            max_retained_files: Some(2),
+            retain_blocks: None,
+            compression_level: 1,
+            sync_on_append: false,
+            max_open_segment_handles: 8,
+        };
+
+        {
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg.clone())
+                    .expect("open_rw");
+            for bn in 1u32..=27 {
+                cat.append(
+                    bn,
+                    fake_block_id(bn, 0x77),
+                    format!("block-{bn}-trace").as_bytes(),
+                )
+                .expect("append");
+            }
+            assert_eq!(cat.sealed_segments().len(), 2);
+            assert_eq!(cat.sealed_segments()[0].start_block, 16);
+            assert_eq!(cat.sealed_segments()[0].end_block, 20);
+            assert_eq!(cat.sealed_segments()[1].start_block, 21);
+            assert_eq!(cat.sealed_segments()[1].end_block, 25);
+            assert_eq!(cat.block_range(), (16, 28));
+
+            // Evicted segments 1-5, 6-10, 11-15 must be archived cleanly.
+            for (s, e) in [(1, 5), (6, 10), (11, 15)] {
+                assert!(
+                    tmp.path()
+                        .join("archive")
+                        .join(format!("trace_history-{s}-{e}.log"))
+                        .exists()
+                );
+                assert!(
+                    tmp.path()
+                        .join("archive")
+                        .join(format!("trace_history-{s}-{e}.index"))
+                        .exists()
+                );
+                assert!(
+                    !tmp.path()
+                        .join("retained")
+                        .join(format!("trace_history-{s}-{e}.log"))
+                        .exists()
+                );
+            }
+
+            // Evicted blocks return None; retained + active blocks match byte-for-byte.
+            for bn in 1u32..=15 {
+                assert_eq!(cat.get_entry(bn).unwrap(), None);
+            }
+            for bn in 16u32..=27 {
+                assert_eq!(
+                    cat.get_entry(bn).unwrap(),
+                    Some((
+                        fake_block_id(bn, 0x77),
+                        format!("block-{bn}-trace").into_bytes()
+                    ))
+                );
+            }
+        }
+
+        // Reopen fresh and confirm O(1) reload preserves exact state.
+        {
+            let cat = SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg)
+                .expect("reopen");
+            assert_eq!(cat.block_range(), (16, 28));
+            assert!(!cat.stats().index_rebuilt);
+            assert_eq!(cat.stats().truncated_tail_bytes, 0);
+            for bn in 16u32..=27 {
+                assert_eq!(
+                    cat.get_entry(bn).unwrap(),
+                    Some((
+                        fake_block_id(bn, 0x77),
+                        format!("block-{bn}-trace").into_bytes()
+                    ))
+                );
+            }
+        }
+
+        // 2. Eviction without `archive_dir` unlinks expired segments in O(1).
+        let tmp_unlink = tempfile::tempdir().expect("tempdir");
+        let cfg_unlink = SpringShipCatalogConfig {
+            retained_dir: PathBuf::from("retained"),
+            archive_dir: None,
+            stride: 4,
+            max_retained_files: Some(1),
+            sync_on_append: false,
+            ..Default::default()
+        };
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                tmp_unlink.path(),
+                SpringShipStream::FinalityDataHistory,
+                cfg_unlink,
+            )
+            .expect("open_rw");
+            for bn in 1u32..=10 {
+                cat.append(bn, fake_block_id(bn, 0x44), b"fin")
+                    .expect("append");
+            }
+            assert_eq!(cat.sealed_segments().len(), 1);
+            assert_eq!(cat.block_range(), (5, 11));
+            assert!(
+                !tmp_unlink
+                    .path()
+                    .join("retained")
+                    .join("finality_data_history-1-4.log")
+                    .exists()
+            );
+            assert!(
+                tmp_unlink
+                    .path()
+                    .join("retained")
+                    .join("finality_data_history-5-8.log")
+                    .exists()
+            );
+        }
+
+        // 3. Direct test of cross-filesystem copy -> sync -> atomic rename -> unlink fallback.
+        let tmp_xfs = tempfile::tempdir().expect("tempdir");
+        let src = tmp_xfs.path().join("src.log");
+        let dst = tmp_xfs.path().join("cold").join("dst.log");
+        let payload = vec![0x5Au8; 150_000]; // spans multiple 64 KiB copy chunks
+        fs::write(&src, &payload).expect("write src");
+        move_file_cross_fs_copy(&src, &dst).expect("cross-fs move");
+        assert!(!src.exists(), "source must be unlinked after sync+rename");
+        assert_eq!(fs::read(&dst).expect("read dst"), payload);
+        for entry in fs::read_dir(tmp_xfs.path().join("cold")).expect("read_dir") {
+            let name = entry.expect("entry").file_name();
+            assert!(!name.to_string_lossy().contains(TEMP_FILE_MARKER));
+        }
+
+        // 4. LRU open-FD pool strictly capped at 8 handles across 20 sealed segments.
+        let tmp_lru = tempfile::tempdir().expect("tempdir");
+        let cfg_lru = SpringShipCatalogConfig {
+            stride: 2,
+            max_retained_files: None,
+            max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
+            sync_on_append: false,
+            ..Default::default()
+        };
+        let mut cat_lru = SpringShipCatalog::open_rw(
+            tmp_lru.path(),
+            SpringShipStream::ChainStateHistory,
+            cfg_lru,
+        )
+        .expect("open_rw");
+        for bn in 1u32..=40 {
+            cat_lru
+                .append(bn, fake_block_id(bn, 0x99), format!("d-{bn}").as_bytes())
+                .expect("append");
+        }
+        assert_eq!(cat_lru.sealed_segments().len(), 20);
+        for bn in 1u32..=40 {
+            let entry = cat_lru.get_entry(bn).expect("get").expect("present");
+            assert_eq!(entry.1, format!("d-{bn}").into_bytes());
+            assert!(
+                cat_lru.open_segment_fd_count() <= DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
+                "LRU open FD count {} exceeded cap {DEFAULT_MAX_OPEN_SEGMENT_HANDLES}",
+                cat_lru.open_segment_fd_count()
+            );
+        }
+    }
+
+    #[test]
+    fn fork_rewind_within_active_at_boundary_and_across_multiple_segments() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SpringShipCatalogConfig {
+            stride: 5,
+            sync_on_append: false,
+            ..Default::default()
+        };
+
+        let mut cat =
+            SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg.clone())
+                .expect("open_rw");
+
+        for bn in 1u32..=27 {
+            cat.append(
+                bn,
+                fake_block_id(bn, 0x0A),
+                format!("forkA-{bn}").as_bytes(),
+            )
+            .expect("append forkA");
+        }
+        assert_eq!(cat.sealed_segments().len(), 5);
+        assert_eq!(cat.block_range(), (1, 28));
+
+        // Rewind within active segment (drop block 27).
+        assert_eq!(cat.truncate_from(27).expect("truncate 27"), 1);
+        assert_eq!(cat.block_range(), (1, 27));
+        assert_eq!(cat.get_entry(27).unwrap(), None);
+        assert_eq!(
+            cat.get_entry(26).unwrap(),
+            Some((fake_block_id(26, 0x0A), b"forkA-26".to_vec()))
+        );
+
+        // Rewind to exact active/sealed boundary (drop block 26; 21-25 remains sealed).
+        assert_eq!(cat.truncate_from(26).expect("truncate 26"), 1);
+        assert_eq!(cat.block_range(), (1, 26));
+        assert_eq!(cat.sealed_segments().len(), 5);
+
+        // Rewind across multiple sealed segments into middle of `11-15` (truncate from 13):
+        // deletes `21-25` and `16-20`, un-rotates `11-15` back into active, truncates to `11..13`.
+        assert_eq!(cat.truncate_from(13).expect("truncate 13"), 13);
+        assert_eq!(cat.block_range(), (1, 13));
+        assert_eq!(cat.sealed_segments().len(), 2); // `1-5`, `6-10`
+        assert!(
+            !tmp.path()
+                .join("retained")
+                .join("trace_history-11-15.log")
+                .exists()
+        );
+        assert!(
+            !tmp.path()
+                .join("retained")
+                .join("trace_history-16-20.log")
+                .exists()
+        );
+        assert!(
+            !tmp.path()
+                .join("retained")
+                .join("trace_history-21-25.log")
+                .exists()
+        );
+
+        // Append Fork B blocks 13..=22 and verify clean re-rotation at blocks 15 and 20!
+        for bn in 13u32..=22 {
+            cat.append(
+                bn,
+                fake_block_id(bn, 0x0B),
+                format!("forkB-{bn}").as_bytes(),
+            )
+            .expect("append forkB");
+        }
+        assert_eq!(cat.sealed_segments().len(), 4);
+        assert_eq!(cat.block_range(), (1, 23));
+        drop(cat);
+
+        // Reopen and verify blocks 1..=12 are Fork A and 13..=22 are Fork B.
+        let mut reopened =
+            SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg)
+                .expect("reopen");
+        assert_eq!(reopened.block_range(), (1, 23));
+        for bn in 1u32..=12 {
+            assert_eq!(
+                reopened.get_entry(bn).unwrap(),
+                Some((fake_block_id(bn, 0x0A), format!("forkA-{bn}").into_bytes()))
+            );
+        }
+        for bn in 13u32..=22 {
+            assert_eq!(
+                reopened.get_entry(bn).unwrap(),
+                Some((fake_block_id(bn, 0x0B), format!("forkB-{bn}").into_bytes()))
+            );
+        }
+
+        // Truncate everything (`from <= first`).
+        assert_eq!(reopened.truncate_from(1).expect("truncate all"), 22);
+        assert_eq!(reopened.block_range(), (0, 0));
+        assert!(reopened.sealed_segments().is_empty());
+    }
+
+    #[test]
+    fn spring_non_truncating_fork_log_backward_rebuild_and_truncate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let normal_magic = ship_magic(SHIP_MAGIC_VERSION, 0);
+
+        // Simulate Spring's non-truncating fork log: `[1][2A][3A][4A][2B][3B]`.
+        let mut log_buf = Vec::new();
+        let id1 = fake_block_id(1, 0x01);
+        let id2a = fake_block_id(2, 0xAA);
+        let id3a = fake_block_id(3, 0xAA);
+        let id4a = fake_block_id(4, 0xAA);
+        let id2b = fake_block_id(2, 0xBB);
+        let id3b = fake_block_id(3, 0xBB);
+
+        let off1 = push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id1,
+            &encode_spring_payload(b"blk-1", 1).unwrap(),
+        );
+        let _off2a = push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id2a,
+            &encode_spring_payload(b"dead-2a", 1).unwrap(),
+        );
+        let _off3a = push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id3a,
+            &encode_spring_payload(b"dead-3a", 1).unwrap(),
+        );
+        let _off4a = push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id4a,
+            &encode_spring_payload(b"dead-4a", 1).unwrap(),
+        );
+        let off2b = push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id2b,
+            &encode_spring_payload(b"live-2b", 1).unwrap(),
+        );
+        let off3b = push_raw_spring_entry(
+            &mut log_buf,
+            normal_magic,
+            id3b,
+            &encode_spring_payload(b"live-3b", 1).unwrap(),
+        );
+
+        let log_path = tmp.path().join("trace_history.log");
+        let idx_path = tmp.path().join("trace_history.index");
+        fs::write(&log_path, &log_buf).expect("write spring fork log");
+
+        // Open WITHOUT `.index`: backward-pointer rebuild MUST skip dead 4A/3A/2A without
+        // decompressing payloads and reconstruct `[off1, off2b, off3b]`.
+        let cfg = SpringShipCatalogConfig {
+            stride: 0,
+            ..Default::default()
+        };
+        let mut cat =
+            SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg.clone())
+                .expect("rebuild fork index");
+        assert!(cat.stats().index_rebuilt);
+        assert_eq!(cat.block_range(), (1, 4));
+        assert_eq!(
+            fs::read(&idx_path).unwrap(),
+            encode_index(&[off1, off2b, off3b])
+        );
+        assert_eq!(cat.get_entry(1).unwrap(), Some((id1, b"blk-1".to_vec())));
+        assert_eq!(cat.get_entry(2).unwrap(), Some((id2b, b"live-2b".to_vec())));
+        assert_eq!(cat.get_entry(3).unwrap(), Some((id3b, b"live-3b".to_vec())));
+
+        // Truncate from block 2: physically reclaims dead fork bytes too (`off1 + len(1)`).
+        assert_eq!(cat.truncate_from(2).expect("truncate 2"), 2);
+        assert_eq!(cat.block_range(), (1, 2));
+        assert_eq!(cat.get_entry(1).unwrap(), Some((id1, b"blk-1".to_vec())));
+        drop(cat);
+
+        // Reopen cleanly with zero rebuild needed.
+        let reopened = SpringShipCatalog::open_ro(tmp.path(), SpringShipStream::TraceHistory, cfg)
+            .expect("reopen clean");
+        assert_eq!(reopened.block_range(), (1, 2));
+        assert_eq!(
+            reopened.get_entry(1).unwrap(),
+            Some((id1, b"blk-1".to_vec()))
+        );
+    }
+
+    #[test]
+    fn crash_recovery_torn_tail_missing_index_orphan_rotation_and_corrupt_tail() {
+        let cfg = SpringShipCatalogConfig {
+            stride: 0,
+            sync_on_append: false,
+            ..Default::default()
+        };
+
+        // Case A: Torn tail bytes appended to `.log` + partial 5-byte torn `.index` entry ->
+        // O(1) recovery via `index.last()`.
+        let tmp_a = tempfile::tempdir().expect("tempdir");
+        let clean_log_len;
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                tmp_a.path(),
+                SpringShipStream::TraceHistory,
+                cfg.clone(),
+            )
+            .expect("open_rw");
+            for bn in 1u32..=10 {
+                cat.append(bn, fake_block_id(bn, 0x12), format!("rec-{bn}").as_bytes())
+                    .expect("append");
+            }
+            clean_log_len = cat.stats().log_bytes;
+        }
+        let log_path = tmp_a.path().join("trace_history.log");
+        let idx_path = tmp_a.path().join("trace_history.index");
+        let clean_idx_bytes = fs::read(&idx_path).expect("read clean idx");
+
+        // Append torn bytes to both `.log` (37 bytes) and `.index` (5 partial bytes).
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(&[0xDE; 37]).unwrap();
+            let mut idx_f = OpenOptions::new().append(true).open(&idx_path).unwrap();
+            idx_f.write_all(&[0xAD; 5]).unwrap();
+        }
+
+        // RO open on torn tail must fail fast without modifying disk.
+        assert!(matches!(
+            SpringShipCatalog::open_ro(tmp_a.path(), SpringShipStream::TraceHistory, cfg.clone()),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // RW open auto-truncates the 37 torn log bytes + 5 partial index bytes in O(1).
+        {
+            let cat = SpringShipCatalog::open_rw(
+                tmp_a.path(),
+                SpringShipStream::TraceHistory,
+                cfg.clone(),
+            )
+            .expect("recover torn tail");
+            assert_eq!(cat.stats().truncated_tail_bytes, 37);
+            assert_eq!(cat.stats().log_bytes, clean_log_len);
+            assert_eq!(cat.block_range(), (1, 11));
+            assert_eq!(
+                cat.get_entry(10).unwrap(),
+                Some((fake_block_id(10, 0x12), b"rec-10".to_vec()))
+            );
+        }
+
+        // Case B: Bit-flip inside block 10's zlib payload (corrupt Adler-32, same file length) ->
+        // O(1) tail Adler-32 check rejects block 10 and truncates cleanly to block 9!
+        {
+            let mut raw = fs::read(&log_path).unwrap();
+            let flip_idx = raw.len() - SPRING_ENTRY_TRAILER_BYTES - 2; // inside zlib Adler-32
+            raw[flip_idx] ^= 0xFF;
+            fs::write(&log_path, &raw).unwrap();
+        }
+        {
+            let cat = SpringShipCatalog::open_rw(
+                tmp_a.path(),
+                SpringShipStream::TraceHistory,
+                cfg.clone(),
+            )
+            .expect("recover corrupt tail Adler-32");
+            assert!(cat.stats().truncated_tail_bytes > 0);
+            assert_eq!(cat.block_range(), (1, 10));
+            assert_eq!(
+                cat.get_entry(9).unwrap(),
+                Some((fake_block_id(9, 0x12), b"rec-9".to_vec()))
+            );
+        }
+
+        // Case C: Missing `.index` with clean `.log` -> exact backward-pointer rebuild.
+        let tmp_c = tempfile::tempdir().expect("tempdir");
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                tmp_c.path(),
+                SpringShipStream::TraceHistory,
+                cfg.clone(),
+            )
+            .expect("open_rw");
+            for bn in 1u32..=10 {
+                cat.append(bn, fake_block_id(bn, 0x12), format!("rec-{bn}").as_bytes())
+                    .expect("append");
+            }
+        }
+        let idx_c = tmp_c.path().join("trace_history.index");
+        fs::remove_file(&idx_c).expect("delete index");
+        {
+            let cat = SpringShipCatalog::open_rw(
+                tmp_c.path(),
+                SpringShipStream::TraceHistory,
+                cfg.clone(),
+            )
+            .expect("rebuild index");
+            assert!(cat.stats().index_rebuilt);
+            assert_eq!(cat.stats().truncated_tail_bytes, 0);
+            assert_eq!(cat.block_range(), (1, 11));
+            assert_eq!(fs::read(&idx_c).unwrap(), clean_idx_bytes);
+        }
+
+        // Case D: BOTH torn tail AND deleted `.index` -> forward header-skip recovery!
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(tmp_c.path().join("trace_history.log"))
+                .unwrap();
+            f.write_all(&[0xAB; 53]).unwrap();
+            fs::remove_file(&idx_c).unwrap();
+        }
+        {
+            let cat = SpringShipCatalog::open_rw(tmp_c.path(), SpringShipStream::TraceHistory, cfg)
+                .expect("recover torn + missing idx");
+            assert!(cat.stats().index_rebuilt);
+            assert_eq!(cat.stats().truncated_tail_bytes, 53);
+            assert_eq!(cat.block_range(), (1, 11));
+            assert_eq!(
+                cat.get_entry(10).unwrap(),
+                Some((fake_block_id(10, 0x12), b"rec-10".to_vec()))
+            );
+        }
+
+        // Case E: Mid-rotation crash (rotated `.log` present without `.index`, active `.log` empty
+        // while stale active `.index` still sits in base dir).
+        let tmp_e = tempfile::tempdir().expect("tempdir");
+        let cfg_rot = SpringShipCatalogConfig {
+            stride: 5,
+            sync_on_append: false,
+            ..Default::default()
+        };
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                tmp_e.path(),
+                SpringShipStream::TraceHistory,
+                cfg_rot.clone(),
+            )
+            .expect("open_rw");
+            for bn in 1u32..=5 {
+                cat.append(bn, fake_block_id(bn, 0x55), format!("r-{bn}").as_bytes())
+                    .expect("append");
+            }
+        }
+        let rot_idx = tmp_e
+            .path()
+            .join("retained")
+            .join("trace_history-1-5.index");
+        let active_idx = tmp_e.path().join("trace_history.index");
+        // Move rotated index back to active index to simulate crash right between the 2 renames.
+        fs::rename(&rot_idx, &active_idx).expect("simulate mid-rotation crash");
+        assert!(!rot_idx.exists());
+        assert_eq!(fs::metadata(&active_idx).unwrap().len(), 40);
+
+        {
+            let cat =
+                SpringShipCatalog::open_rw(tmp_e.path(), SpringShipStream::TraceHistory, cfg_rot)
+                    .expect("recover mid-rotation crash");
+            assert!(cat.stats().index_rebuilt);
+            assert!(rot_idx.exists(), "orphan rotated .log must rebuild .index");
+            assert_eq!(
+                fs::metadata(&active_idx).unwrap().len(),
+                0,
+                "stale active .index must be reset to 0"
+            );
+            assert_eq!(cat.block_range(), (1, 6));
+            for bn in 1u32..=5 {
+                assert_eq!(
+                    cat.get_entry(bn).unwrap(),
+                    Some((fake_block_id(bn, 0x55), format!("r-{bn}").into_bytes()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decompression_bomb_rejection_all_generations() {
+        // 1. Leap 4+/Spring (`tag == 1`) declaring uncompressed_size > ceiling (rejected pre-inflate).
+        let mut fake_huge_hdr = Vec::new();
+        fake_huge_hdr.extend_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
+        fake_huge_hdr
+            .extend_from_slice(&((MAX_SHIP_RECORD_PAYLOAD_BYTES as u64) + 1).to_le_bytes());
+        fake_huge_hdr.extend_from_slice(&zlib_compress(b"tiny", 1));
+        assert!(matches!(
+            decode_spring_payload(&fake_huge_hdr, 1),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // 2. Leap 4+/Spring (`tag == 1`) forging small declared uncompressed_size (16B) while
+        // zlib stream inflates to 4096 bytes (`Read::take(17)` catches immediately).
+        let bomb_4k = zlib_compress(&vec![0u8; 4096], 9);
+        let mut forged_small = Vec::new();
+        forged_small.extend_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
+        forged_small.extend_from_slice(&16u64.to_le_bytes());
+        forged_small.extend_from_slice(&bomb_4k);
+        assert!(matches!(
+            decode_spring_payload(&forged_small, 2),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // 3. Leap 4+/Spring (`tag == 1`) forging larger declared uncompressed_size than actual output.
+        let mut forged_large = Vec::new();
+        forged_large.extend_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
+        forged_large.extend_from_slice(&8192u64.to_le_bytes());
+        forged_large.extend_from_slice(&bomb_4k);
+        assert!(matches!(
+            decode_spring_payload(&forged_large, 3),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // 4. Leap 3 (`tag == 0`) & EOSIO 2.0 (`tag > 1`) bombs caught by bounded limit.
+        let mut leap3_bomb = Vec::new();
+        leap3_bomb.extend_from_slice(&SPRING_PAYLOAD_TAG_LEAP3.to_le_bytes());
+        leap3_bomb.extend_from_slice(&bomb_4k);
+        assert!(matches!(
+            decode_spring_payload_with_limit(&leap3_bomb, 4, 1024),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        let mut eosio2_bomb = Vec::new();
+        eosio2_bomb.extend_from_slice(&(bomb_4k.len() as u32).to_le_bytes());
+        eosio2_bomb.extend_from_slice(&bomb_4k);
+        assert!(matches!(
+            decode_spring_payload_with_limit(&eosio2_bomb, 5, 1024),
+            Err(SpringShipError::Corrupt(_))
+        ));
+
+        // 5. Real end-to-end > 256 MiB zlib bomb (streams 256 MiB + 4 KiB zeros into ~260 KiB
+        // compressed payload with `tag == 0` Leap 3 framing) written to disk and rejected cleanly!
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let zero_chunk = [0u8; 64 * 1024];
+        let total_chunks = (MAX_SHIP_RECORD_PAYLOAD_BYTES / zero_chunk.len()) + 1;
+        for _ in 0..total_chunks {
+            encoder.write_all(&zero_chunk).expect("write bomb chunk");
+        }
+        let real_bomb_zlib = encoder.finish().expect("finish bomb");
+        assert!(
+            real_bomb_zlib.len() < 2 * 1024 * 1024,
+            "compressed 256MiB+ bomb should be small on disk"
+        );
+
+        let mut leap3_real_bomb = Vec::with_capacity(4 + real_bomb_zlib.len());
+        leap3_real_bomb.extend_from_slice(&SPRING_PAYLOAD_TAG_LEAP3.to_le_bytes());
+        leap3_real_bomb.extend_from_slice(&real_bomb_zlib);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut log_buf = Vec::new();
+        let off0 = push_raw_spring_entry(
+            &mut log_buf,
+            ship_magic(SHIP_MAGIC_VERSION, 0),
+            fake_block_id(1, 0x01),
+            &encode_spring_payload(b"good-block-1", 1).unwrap(),
+        );
+        let off1 = push_raw_spring_entry(
+            &mut log_buf,
+            ship_magic(SHIP_MAGIC_VERSION, 0),
+            fake_block_id(2, 0x02),
+            &leap3_real_bomb,
+        );
+        let off2 = push_raw_spring_entry(
+            &mut log_buf,
+            ship_magic(SHIP_MAGIC_VERSION, 0),
+            fake_block_id(3, 0x03),
+            &encode_spring_payload(b"good-block-3", 1).unwrap(),
+        );
+        fs::write(tmp.path().join("trace_history.log"), &log_buf).expect("write bomb log");
+        fs::write(
+            tmp.path().join("trace_history.index"),
+            encode_index(&[off0, off1, off2]),
+        )
+        .expect("write bomb idx");
+
+        // O(1) open validates only tail (block 3), then reading block 2 rejects the >256 MiB bomb!
+        let cat = SpringShipCatalog::open_ro(
+            tmp.path(),
+            SpringShipStream::TraceHistory,
+            SpringShipCatalogConfig::default(),
+        )
+        .expect("open_ro");
+        assert_eq!(
+            cat.get_entry(1).unwrap(),
+            Some((fake_block_id(1, 0x01), b"good-block-1".to_vec()))
+        );
+        assert!(matches!(
+            cat.get_entry(2),
+            Err(SpringShipError::Corrupt(msg)) if msg.contains("bomb")
+        ));
+        assert_eq!(
+            cat.get_entry(3).unwrap(),
+            Some((fake_block_id(3, 0x03), b"good-block-3".to_vec()))
+        );
+    }
+
+    #[test]
+    fn directory_lock_prevents_concurrent_writers_allows_ro() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // RO open on non-existent / empty directory does not create `.antelope.lock`.
+        let ro_empty = SpringShipStore::open_ro(tmp.path(), SpringShipStoreConfig::default())
+            .expect("open_ro empty");
+        assert!(!tmp.path().join(LOCK_FILENAME).exists());
+        drop(ro_empty);
+
+        // First RW writer acquires `.antelope.lock`.
+        let store1 = SpringShipStore::open_rw(tmp.path(), SpringShipStoreConfig::default())
+            .expect("first open_rw");
+        assert!(tmp.path().join(LOCK_FILENAME).exists());
+
+        // Second RW writer on same directory is rejected immediately with `Locked`.
+        let err = SpringShipStore::open_rw(tmp.path(), SpringShipStoreConfig::default())
+            .expect_err("second open_rw must fail");
+        assert!(matches!(err, SpringShipError::Locked(_)));
+
+        // Standalone catalog RW open in same directory is also blocked by `.antelope.lock`.
+        let cat_err = SpringShipCatalog::open_rw(
+            tmp.path(),
+            SpringShipStream::TraceHistory,
+            SpringShipCatalogConfig::default(),
+        )
+        .expect_err("concurrent catalog open_rw must fail");
+        assert!(matches!(cat_err, SpringShipError::Locked(_)));
+
+        // RO open succeeds concurrently.
+        let _ro = SpringShipStore::open_ro(tmp.path(), SpringShipStoreConfig::default())
+            .expect("concurrent open_ro allowed");
+
+        // Dropping first writer releases OS lock so another RW open succeeds.
+        drop(store1);
+        let _store2 = SpringShipStore::open_rw(tmp.path(), SpringShipStoreConfig::default())
+            .expect("open_rw after release");
+    }
+
+    #[test]
+    fn spring_ship_store_three_catalogs_selective_mask_savanna_activation_and_fork_rewind() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SpringShipStoreConfig {
+            catalog: SpringShipCatalogConfig {
+                stride: 5,
+                sync_on_append: false,
+                ..Default::default()
+            },
+            store_traces: true,
+            store_deltas: true,
+            store_finality_data: true,
+        };
+
+        {
+            let mut store = SpringShipStore::open_rw(tmp.path(), cfg.clone()).expect("open_rw");
+
+            // Blocks 1..=7 pre-Savanna (no finality_data); blocks 8..=12 Savanna (with finality_data).
+            for bn in 1u32..=12 {
+                let rec = make_ship_record(bn, 0x11, bn >= 8);
+                let lib = BlockPosition {
+                    block_num: bn.saturating_sub(2),
+                    block_id: if bn > 2 {
+                        fake_block_id(bn - 2, 0x11)
+                    } else {
+                        Checksum256::default()
+                    },
+                };
+                store.append_with_lib(&rec, lib).expect("append");
+            }
+
+            assert_eq!(store.trace_block_range(), (1, 13));
+            assert_eq!(store.delta_block_range(), (1, 13));
+            assert_eq!(store.finality_data_block_range(), (8, 13));
+            assert_eq!(store.begin_block(), 1);
+            assert_eq!(store.end_block(), 13);
+            assert_eq!(
+                store.head(),
+                BlockPosition {
+                    block_num: 12,
+                    block_id: fake_block_id(12, 0x11),
+                }
+            );
+
+            // Spring does NOT store signed_block (`raw_block` is always `None`).
+            let b5 = store.get_block(5).unwrap().expect("block 5");
+            assert_eq!(b5.raw_block, None);
+            assert_eq!(b5.prev_block_id, Some(fake_block_id(4, 0x11)));
+            assert_eq!(b5.traces, Some(b"traces-payload-5-17".to_vec()));
+            assert_eq!(b5.deltas, Some(b"deltas-payload-5-17".to_vec()));
+            assert_eq!(b5.finality_data, None);
+
+            let b10 = store.get_block(10).unwrap().expect("block 10");
+            assert_eq!(b10.raw_block, None);
+            assert_eq!(b10.finality_data, Some(b"finality-payload-10-17".to_vec()));
+
+            // Selective stream mask: TRACES only returns traces (deltas/finality None).
+            let b10_traces = store
+                .get_block_streams(10, SpringStreamMask::TRACES)
+                .unwrap()
+                .expect("block 10 traces");
+            assert_eq!(b10_traces.traces, Some(b"traces-payload-10-17".to_vec()));
+            assert_eq!(b10_traces.deltas, None);
+            assert_eq!(b10_traces.finality_data, None);
+
+            // Empty mask returns metadata only without touching payloads.
+            let b10_meta = store
+                .get_block_streams(10, SpringStreamMask::NONE)
+                .unwrap()
+                .expect("block 10 meta");
+            assert_eq!(b10_meta.block_id, fake_block_id(10, 0x11));
+            assert_eq!(b10_meta.traces, None);
+            assert_eq!(b10_meta.deltas, None);
+            assert_eq!(b10_meta.finality_data, None);
+
+            // Strict validation BEFORE truncation: invalid records must NOT mutate store!
+            let bad_bn0 = ShipBlockRecord {
+                block_num: 0,
+                block_id: Checksum256::default(),
+                prev_block_id: None,
+                raw_block: None,
+                traces: Some(b"bad".to_vec()),
+                deltas: None,
+                finality_data: None,
+            };
+            assert!(
+                store
+                    .replace_or_append_with_lib(&bad_bn0, BlockPosition::default())
+                    .is_err()
+            );
+
+            let bad_id = ShipBlockRecord {
+                block_num: 10,
+                block_id: fake_block_id(99, 0x11), // block_id[0..4] != 10
+                prev_block_id: None,
+                raw_block: None,
+                traces: Some(b"bad".to_vec()),
+                deltas: None,
+                finality_data: None,
+            };
+            assert!(matches!(
+                store.replace_or_append_with_lib(&bad_id, BlockPosition::default()),
+                Err(SpringShipError::BlockIdMismatch { .. })
+            ));
+
+            let bad_gap = make_ship_record(20, 0x11, true);
+            assert!(matches!(
+                store.replace_or_append_with_lib(&bad_gap, BlockPosition::default()),
+                Err(SpringShipError::NonContiguous { .. })
+            ));
+            assert_eq!(store.end_block(), 13, "failed validation must not mutate");
+
+            // Fork rewind back to block 6 (crosses stride boundary 10 AND drops Savanna finality
+            // catalog completely back to empty!).
+            let fork_b6 = make_ship_record(6, 0x22, false);
+            assert!(
+                store
+                    .replace_or_append_with_lib(&fork_b6, BlockPosition::default())
+                    .expect("fork rewind to 6")
+            );
+            assert_eq!(store.trace_block_range(), (1, 7));
+            assert_eq!(store.delta_block_range(), (1, 7));
+            assert_eq!(store.finality_data_block_range(), (0, 0));
+            assert_eq!(store.head().block_num, 6);
+            assert_eq!(store.head().block_id, fake_block_id(6, 0x22));
+        }
+
+        // Verify selective mask genuinely skips corrupt/unselected catalog payloads:
+        // corrupt block 3 in `retained/chain_state_history-1-5.log` while reading ONLY `TRACES`!
+        {
+            let sealed_delta = tmp
+                .path()
+                .join("retained")
+                .join("chain_state_history-1-5.log");
+            let mut raw = fs::read(&sealed_delta).unwrap();
+            // Flip a byte inside block 3's payload (in the middle of sealed segment `1-5`)
+            // so O(1) open passes and `DELTAS` read fails, while `TRACES`-only read succeeds!
+            let idx = fs::read(
+                tmp.path()
+                    .join("retained")
+                    .join("chain_state_history-1-5.index"),
+            )
+            .unwrap();
+            let off3 = u64::from_le_bytes(idx[16..24].try_into().unwrap()) as usize;
+            raw[off3 + SPRING_LOG_HEADER_BYTES + 14] ^= 0xFF;
+            fs::write(&sealed_delta, &raw).unwrap();
+
+            let ro = SpringShipStore::open_ro(tmp.path(), cfg).expect("open_ro");
+            let t3 = ro
+                .get_block_streams(3, SpringStreamMask::TRACES)
+                .expect("TRACES-only read must never touch chain_state_history payload")
+                .expect("block 3");
+            assert_eq!(t3.traces, Some(b"traces-payload-3-17".to_vec()));
+            assert_eq!(t3.deltas, None);
+
+            assert!(
+                ro.get_block_streams(3, SpringStreamMask::DELTAS).is_err(),
+                "reading corrupted DELTAS must detect zlib corruption"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_filename_parser_ro_autodiscovery_and_cross_catalog_id_mismatch() {
+        // Strict filename parser checks.
+        assert_eq!(
+            parse_segment_filename("trace_history", "trace_history-1-1000000.log", "log"),
+            Some((1, 1_000_000))
+        );
+        assert_eq!(
+            parse_segment_filename(
+                "finality_data_history",
+                "finality_data_history-400000001-401000000.index",
+                "index"
+            ),
+            Some((400_000_001, 401_000_000))
+        );
+        assert_eq!(
+            parse_segment_filename("trace_history", "trace_history-0-10.log", "log"),
+            None
+        );
+        assert_eq!(
+            parse_segment_filename("trace_history", "trace_history-11-10.log", "log"),
+            None
+        );
+        assert_eq!(
+            parse_segment_filename("trace_history", "trace_history-1-10.index", "log"),
+            None
+        );
+        assert_eq!(
+            parse_segment_filename("trace_history", "trace_history.log", "log"),
+            None
+        );
+        assert_eq!(
+            parse_segment_filename("trace_history", "trace_history-+1-10.log", "log"),
+            None
+        );
+        assert_eq!(
+            parse_segment_filename("chain_state_history", "trace_history-1-10.log", "log"),
+            None
+        );
+
+        // RO auto-discovery when only `trace_history` exists on disk.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                tmp.path(),
+                SpringShipStream::TraceHistory,
+                SpringShipCatalogConfig {
+                    stride: 0,
+                    ..Default::default()
+                },
+            )
+            .expect("open_rw");
+            cat.append(1, fake_block_id(1, 0xAA), b"trace-only")
+                .expect("append");
+        }
+        fs::remove_file(tmp.path().join(LOCK_FILENAME)).expect("remove lock");
+
+        let mut ro_store = SpringShipStore::open_ro(tmp.path(), SpringShipStoreConfig::default())
+            .expect("open_ro");
+        assert!(!tmp.path().join(LOCK_FILENAME).exists());
+        assert!(ro_store.catalog(SpringShipStream::TraceHistory).is_some());
+        assert!(
+            ro_store
+                .catalog(SpringShipStream::ChainStateHistory)
+                .is_none()
+        );
+        assert!(
+            ro_store
+                .catalog(SpringShipStream::FinalityDataHistory)
+                .is_none()
+        );
+        let rec = ro_store.get_block(1).unwrap().expect("block 1");
+        assert_eq!(rec.traces, Some(b"trace-only".to_vec()));
+        assert_eq!(rec.deltas, None);
+        assert_eq!(rec.finality_data, None);
+        assert!(matches!(
+            ro_store.truncate_from(1),
+            Err(SpringShipError::ReadOnly(_))
+        ));
+
+        // Cross-catalog block_id mismatch detection when two catalogs disagree on block 1.
+        {
+            let mut delta_cat = SpringShipCatalog::open_rw(
+                tmp.path(),
+                SpringShipStream::ChainStateHistory,
+                SpringShipCatalogConfig {
+                    stride: 0,
+                    ..Default::default()
+                },
+            )
+            .expect("open_rw delta");
+            delta_cat
+                .append(1, fake_block_id(1, 0xBB), b"mismatched-fork-delta")
+                .expect("append");
+        }
+        let ro_mismatch = SpringShipStore::open_ro(tmp.path(), SpringShipStoreConfig::default())
+            .expect("open_ro mismatch");
+        assert!(matches!(
+            ro_mismatch.get_block(1),
+            Err(SpringShipError::BlockIdMismatch { block_num: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn retain_blocks_evicts_expired_sealed_segments_and_resolves_prev_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SpringShipStoreConfig {
+            catalog: SpringShipCatalogConfig {
+                stride: 5,
+                retain_blocks: Some(7),
+                sync_on_append: false,
+                ..Default::default()
+            },
+            store_traces: true,
+            store_deltas: false,
+            store_finality_data: false,
+        };
+
+        let mut store = SpringShipStore::open_rw(tmp.path(), cfg).expect("open_rw");
+        for bn in 1u32..=14 {
+            let rec = make_ship_record(bn, 0x66, false);
+            store
+                .append_with_lib(&rec, BlockPosition::default())
+                .expect("append");
+        }
+        // Last = 14, retain_blocks = 7 -> visible begin = 8, end = 15.
+        // Sealed segment `1-5` has end 5 < 8 -> evicted in O(1)!
+        // Sealed segment `6-10` is retained because 10 >= 8.
+        assert_eq!(store.begin_block(), 8);
+        assert_eq!(store.end_block(), 15);
+        assert!(
+            !tmp.path()
+                .join("retained")
+                .join("trace_history-1-5.log")
+                .exists()
+        );
+        assert!(
+            tmp.path()
+                .join("retained")
+                .join("trace_history-6-10.log")
+                .exists()
+        );
+
+        // Block 7 is hidden by `retain_blocks`, yet still physically in `6-10`, so
+        // `get_block(8)` resolves `prev_block_id = id(7)` for SHiP `have_positions`!
+        assert_eq!(store.get_block(7).unwrap(), None);
+        let b8 = store.get_block(8).unwrap().expect("block 8");
+        assert_eq!(b8.prev_block_id, Some(fake_block_id(7, 0x66)));
+
+        // ShipStoreError conversion works cleanly.
+        let converted: ShipStoreError = SpringShipError::ReadOnly("ro").into();
+        assert!(matches!(converted, ShipStoreError::Io(_)));
+    }
+}
