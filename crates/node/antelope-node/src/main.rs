@@ -1085,6 +1085,11 @@ pub struct RunNodeArgs {
     #[arg(long, default_value_t = false)]
     pub no_ship_trace_history: bool,
 
+    /// Spring `trace-history-debug-mode`: write measured elapsed times, action console output,
+    /// full exception text and uncapped error codes into SHiP traces.
+    #[arg(long, default_value_t = false)]
+    pub trace_history_debug_mode: bool,
+
     /// Disable SHiP chain state table delta capture and serialization on the hot path.
     #[arg(long, default_value_t = false)]
     pub no_ship_chain_state_history: bool,
@@ -1305,6 +1310,7 @@ impl RunNodeArgs {
             ship_archive_dir: self.ship_archive_dir,
             ship_zlib_level: self.ship_zlib_level,
             ship_trace_history: self.no_ship_trace_history.then_some(false),
+            ship_trace_history_debug_mode: self.trace_history_debug_mode.then_some(true),
             ship_chain_state_history: self.no_ship_chain_state_history.then_some(false),
             ship_spring_dir: self.ship_spring_dir,
             ship_spring_retained_dir: self.ship_spring_retained_dir,
@@ -1395,6 +1401,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
             .field("ship_hybrid_cutoff_block", &self.ship_hybrid_cutoff_block)
             .field("no_ship_trace_history", &self.no_ship_trace_history)
+            .field("trace_history_debug_mode", &self.trace_history_debug_mode)
             .field(
                 "no_ship_chain_state_history",
                 &self.no_ship_chain_state_history,
@@ -4011,6 +4018,7 @@ finality_data_history = false
             "legacy/state-history",
             "--no-ship-trace-history",
             "--no-ship-chain-state-history",
+            "--trace-history-debug-mode",
         ])
         .expect("all storage run flags must parse");
         match run_cli.command {
@@ -4044,6 +4052,8 @@ finality_data_history = false
                 assert_eq!(sc.ship_format, ShipStorageFormat::Hybrid);
                 assert!(!sc.ship_trace_history);
                 assert!(!sc.ship_chain_state_history);
+                assert!(resolved.ship_trace_history_debug_mode);
+                assert!(sc.ship_trace_history_debug_mode);
             }
             _ => panic!("expected Run subcommand"),
         }

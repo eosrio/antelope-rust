@@ -506,6 +506,9 @@ pub struct ShipConfigSection {
     pub zlib_level: Option<u32>,
     /// Capture and serve SHiP transaction/action traces (default: `true`).
     pub trace_history: Option<bool>,
+    /// Spring `trace-history-debug-mode`: write measured `elapsed` times, action console
+    /// output, full exception text and uncapped error codes into SHiP traces (default: `false`).
+    pub trace_history_debug_mode: Option<bool>,
     /// Capture and serve SHiP chain state table deltas (default: `true`).
     pub chain_state_history: Option<bool>,
     /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: `true`).
@@ -553,6 +556,8 @@ pub struct NodeStorageConfig {
     pub ship_zlib_level: u32,
     /// Capture and serve SHiP transaction/action traces (default `true`).
     pub ship_trace_history: bool,
+    /// Spring `trace-history-debug-mode` for SHiP traces (default `false`).
+    pub ship_trace_history_debug_mode: bool,
     /// Capture and serve SHiP chain state table deltas (default `true`).
     pub ship_chain_state_history: bool,
     /// Existing Spring `state-history/` directory mounted strictly read-only (`Hybrid` only).
@@ -590,6 +595,7 @@ impl Default for NodeStorageConfig {
             ship_archive_dir: None,
             ship_zlib_level: DEFAULT_SHIP_ZLIB_LEVEL,
             ship_trace_history: true,
+            ship_trace_history_debug_mode: false,
             ship_chain_state_history: true,
             ship_spring_dir: None,
             ship_spring_retained_dir: None,
@@ -1014,6 +1020,7 @@ pub struct RunCliOverrides {
     pub ship_archive_dir: Option<PathBuf>,
     pub ship_zlib_level: Option<u32>,
     pub ship_trace_history: Option<bool>,
+    pub ship_trace_history_debug_mode: Option<bool>,
     pub ship_chain_state_history: Option<bool>,
     pub ship_spring_dir: Option<PathBuf>,
     pub ship_spring_retained_dir: Option<PathBuf>,
@@ -1096,6 +1103,10 @@ impl fmt::Debug for RunCliOverrides {
             .field("ship_archive_dir", &self.ship_archive_dir)
             .field("ship_zlib_level", &self.ship_zlib_level)
             .field("ship_trace_history", &self.ship_trace_history)
+            .field(
+                "ship_trace_history_debug_mode",
+                &self.ship_trace_history_debug_mode,
+            )
             .field("ship_chain_state_history", &self.ship_chain_state_history)
             .field("ship_spring_dir", &self.ship_spring_dir)
             .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
@@ -1186,6 +1197,7 @@ pub struct ResolvedRunOptions {
     pub ship_archive_dir: Option<PathBuf>,
     pub ship_zlib_level: u32,
     pub ship_trace_history: bool,
+    pub ship_trace_history_debug_mode: bool,
     pub ship_chain_state_history: bool,
     pub ship_spring_dir: Option<PathBuf>,
     pub ship_spring_retained_dir: Option<PathBuf>,
@@ -1256,6 +1268,7 @@ impl ResolvedRunOptions {
             ship_archive_dir: self.ship_archive_dir.clone(),
             ship_zlib_level: self.ship_zlib_level,
             ship_trace_history: self.ship_trace_history,
+            ship_trace_history_debug_mode: self.ship_trace_history_debug_mode,
             ship_chain_state_history: self.ship_chain_state_history,
             ship_spring_dir: self.ship_spring_dir.clone(),
             ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
@@ -1308,6 +1321,10 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("ship_archive_dir", &self.ship_archive_dir)
             .field("ship_zlib_level", &self.ship_zlib_level)
             .field("ship_trace_history", &self.ship_trace_history)
+            .field(
+                "ship_trace_history_debug_mode",
+                &self.ship_trace_history_debug_mode,
+            )
             .field("ship_chain_state_history", &self.ship_chain_state_history)
             .field("ship_spring_dir", &self.ship_spring_dir)
             .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
@@ -1516,6 +1533,10 @@ pub fn resolve_run_options(
         .ship_trace_history
         .or(cfg.ship.trace_history)
         .unwrap_or(true);
+    let ship_trace_history_debug_mode = cli
+        .ship_trace_history_debug_mode
+        .or(cfg.ship.trace_history_debug_mode)
+        .unwrap_or(false);
     let ship_chain_state_history = cli
         .ship_chain_state_history
         .or(cfg.ship.chain_state_history)
@@ -1728,6 +1749,7 @@ pub fn resolve_run_options(
         ship_archive_dir,
         ship_zlib_level,
         ship_trace_history,
+        ship_trace_history_debug_mode,
         ship_chain_state_history,
         ship_spring_dir,
         ship_spring_retained_dir,
@@ -3836,5 +3858,43 @@ hybrid_cutoff_block = 420000000
             NodeConfigFile::from_toml_str("[ship]\nunknown_ship_key = 123\n").is_err(),
             "[ship] must enforce deny_unknown_fields"
         );
+    }
+
+    #[test]
+    fn prr059_trace_history_debug_mode_defaults_off_and_resolves_from_toml_and_cli() {
+        let base = "[chain]
+spec = \"specs/alcor-testnet.toml\"
+";
+        let defaults = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base).expect("parses TOML")),
+            RunCliOverrides::default(),
+        )
+        .expect("defaults resolve");
+        assert!(!defaults.ship_trace_history_debug_mode);
+        assert!(!defaults.storage_config().ship_trace_history_debug_mode);
+        assert!(!NodeStorageConfig::default().ship_trace_history_debug_mode);
+
+        let toml_on = format!(
+            "{base}[ship]
+trace_history_debug_mode = true
+"
+        );
+        let from_toml = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(&toml_on).expect("parses TOML")),
+            RunCliOverrides::default(),
+        )
+        .expect("TOML resolves");
+        assert!(from_toml.ship_trace_history_debug_mode);
+        assert!(from_toml.storage_config().ship_trace_history_debug_mode);
+
+        let from_cli = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base).expect("parses TOML")),
+            RunCliOverrides {
+                ship_trace_history_debug_mode: Some(true),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI resolves");
+        assert!(from_cli.ship_trace_history_debug_mode);
     }
 }

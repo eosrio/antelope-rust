@@ -26,9 +26,9 @@ use antelope_chain::{
     ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
     DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
     PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
-    ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
-    SavannaChainController, ShipBlockDeltas, SpeculativeTrxOptions, TableRowsRawResult,
-    TableRowsRequest, TransactionTrace, speculative_advance_header_state,
+    ProducersQueryRequest, ProducersQueryResult, ProtocolFeature, QueryBudget, RawCodeAndAbi,
+    SavannaChainController, ShipBlockDeltas, ShipTraceExtras, SpeculativeTrxOptions,
+    TableRowsRawResult, TableRowsRequest, TransactionTrace, speculative_advance_header_state,
 };
 use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
 use antelope_finality::{
@@ -128,7 +128,7 @@ use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, ShipArchive,
     ShipBlockLookup, ShipBlockRecord, ShipServer, ShipServerConfig, ShipServerHandle,
-    ShipWriteBarrier, pack_ship_traces,
+    ShipWriteBarrier,
 };
 use crate::ship_store::{
     HYBRID_CUTOFF_FILENAME as SHIP_HYBRID_CUTOFF_FILENAME, ShipDiskStore, ShipDiskStoreOptions,
@@ -138,6 +138,7 @@ use crate::ship_store_spring::{
     DEFAULT_SPRING_RETAINED_DIR, MAX_SPRING_ZLIB_LEVEL, SpringShipCatalogConfig, SpringShipStore,
     SpringShipStoreConfig,
 };
+use crate::ship_traces::{ShipBlockTraceInputs, pack_block_ship_traces};
 use crate::snapshot_import_marker::{
     SnapshotImportMarker, ensure_no_incomplete_snapshot_load, ensure_no_interrupted_snapshot_import,
 };
@@ -6158,13 +6159,104 @@ struct ShipWriterJob {
     block_num: u32,
     block_id: Checksum256,
     prev_block_id: Checksum256,
+    /// Raw `signed_block`; always present when traces are enabled (the partial transactions
+    /// come from it) and persisted only when [`ShipWriterOptions::store_raw_block`] is set.
     raw_block: Option<Arc<[u8]>>,
+    /// Block timestamp in microseconds (rebuilds a pre-`NO_DUPLICATE_DEFERRED_ID` onblock).
+    block_time_us: i64,
+    /// `NO_DUPLICATE_DEFERRED_ID` active for this block (the post-block feature set, which is
+    /// the set the onblock transaction was built with).
+    no_dup_deferred_id_active: bool,
     onblock_trace: Option<TransactionTrace>,
+    onblock_trace_extras: Option<ShipTraceExtras>,
     transaction_traces: Vec<TransactionTrace>,
+    ship_trace_extras: Vec<ShipTraceExtras>,
     ship_deltas: Option<ShipBlockDeltas>,
     finality_data: Option<BlockFinalityData>,
     head: BlockPosition,
     last_irreversible: BlockPosition,
+}
+
+/// Static configuration of the `antelope-ship-writer` thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShipWriterOptions {
+    enable_traces: bool,
+    enable_deltas: bool,
+    enable_finality_data: bool,
+    /// Persist `raw_block` in the SHiP record (false for the Spring format, which never stores
+    /// `signed_block` and serves blocks from the block log).
+    store_raw_block: bool,
+    /// Spring `trace-history-debug-mode`.
+    trace_debug_mode: bool,
+}
+
+/// Serializes one [`ShipWriterJob`] into its [`ShipBlockRecord`].
+///
+/// Any error is fatal for the SHiP writer (Spring `state_history_plugin.cpp:150-165` quits on a
+/// state-history write failure): an entry must never be persisted with traces, deltas or
+/// finality data silently missing.
+fn build_ship_writer_record(
+    job: &ShipWriterJob,
+    opts: &ShipWriterOptions,
+) -> std::result::Result<ShipBlockRecord, String> {
+    let block_num = job.block_num;
+    let traces = if opts.enable_traces {
+        let raw = job.raw_block.as_deref().ok_or_else(|| {
+            format!("SHiP traces for block #{block_num}: raw signed block not supplied")
+        })?;
+        let block = SignedBlock::from_fc_bytes(raw)
+            .map_err(|e| format!("SHiP traces for block #{block_num}: decode signed block: {e}"))?;
+        if block.block_num() != block_num {
+            return Err(format!(
+                "SHiP traces for block #{block_num}: raw signed block is block #{}",
+                block.block_num()
+            ));
+        }
+        let inputs = ShipBlockTraceInputs {
+            block: &block,
+            block_time_us: job.block_time_us,
+            prev_block_id: &job.prev_block_id,
+            no_dup_deferred_id_active: job.no_dup_deferred_id_active,
+            onblock: job.onblock_trace.as_ref(),
+            onblock_extras: job.onblock_trace_extras.as_ref(),
+            traces: &job.transaction_traces,
+            extras: Some(&job.ship_trace_extras),
+            deltas: job.ship_deltas.as_ref(),
+        };
+        Some(
+            pack_block_ship_traces(&inputs, opts.trace_debug_mode)
+                .map_err(|e| format!("SHiP traces for block #{block_num}: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let deltas = match (opts.enable_deltas, job.ship_deltas.as_ref()) {
+        (true, Some(d)) => Some(
+            d.to_ship_bytes()
+                .map_err(|e| format!("SHiP deltas for block #{block_num}: {e}"))?,
+        ),
+        _ => None,
+    };
+    let finality_data = match (opts.enable_finality_data, job.finality_data.as_ref()) {
+        (true, Some(fd)) => Some(
+            fd.to_ship_finality_data_bytes()
+                .map_err(|e| format!("SHiP finality_data for block #{block_num}: {e}"))?,
+        ),
+        _ => None,
+    };
+    Ok(ShipBlockRecord {
+        block_num,
+        block_id: job.block_id,
+        prev_block_id: Some(job.prev_block_id),
+        raw_block: if opts.store_raw_block {
+            job.raw_block.as_deref().map(<[u8]>::to_vec)
+        } else {
+            None
+        },
+        traces,
+        deltas,
+        finality_data,
+    })
 }
 
 /// Dedicated bounded (`SHIP_WRITER_CHANNEL_CAPACITY = 128`), strictly-ordered background
@@ -6180,9 +6272,7 @@ impl ShipWriterHandle {
     fn spawn(
         archive: ShipArchive,
         barrier: Arc<ShipWriteBarrier>,
-        enable_traces: bool,
-        enable_deltas: bool,
-        enable_finality_data: bool,
+        opts: ShipWriterOptions,
         critical_failure: Arc<CriticalFailureSlot>,
     ) -> Result<Self> {
         let (tx, rx) = std_mpsc::sync_channel::<ShipWriterJob>(SHIP_WRITER_CHANNEL_CAPACITY);
@@ -6199,40 +6289,26 @@ impl ShipWriterHandle {
                 }
                 thread_barrier.register_writer_thread();
                 let _close_guard = CloseBarrierOnExit(Arc::clone(&thread_barrier));
+                let loop_failure = Arc::clone(&thread_failure);
                 run_supervised_critical("antelope-ship-writer", &thread_failure, move || {
                     while let Ok(job) = rx.recv() {
-                        let traces_bytes = if enable_traces {
-                            pack_ship_traces(
-                                job.onblock_trace.as_ref(),
-                                &job.transaction_traces,
-                                false,
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let deltas_bytes = if enable_deltas {
-                            job.ship_deltas.and_then(|d| d.to_ship_bytes().ok())
-                        } else {
-                            None
-                        };
-                        let finality_bytes = if enable_finality_data {
-                            job.finality_data
-                                .and_then(|fd| fd.to_ship_finality_data_bytes().ok())
-                        } else {
-                            None
-                        };
-                        let record = ShipBlockRecord {
-                            block_num: job.block_num,
-                            block_id: job.block_id,
-                            prev_block_id: Some(job.prev_block_id),
-                            raw_block: job.raw_block.map(|b| b.to_vec()),
-                            traces: traces_bytes,
-                            deltas: deltas_bytes,
-                            finality_data: finality_bytes,
-                        };
-                        archive.record_block_from_writer(record, job.head, job.last_irreversible);
-                        thread_barrier.mark_completed(job.seq);
+                        match build_ship_writer_record(&job, &opts) {
+                            Ok(record) => {
+                                archive.record_block_from_writer(
+                                    record,
+                                    job.head,
+                                    job.last_irreversible,
+                                );
+                                thread_barrier.mark_completed(job.seq);
+                            }
+                            Err(message) => {
+                                // Fail closed (PRR-059): stop the SHiP writer and surface a
+                                // critical failure so the node stops, instead of persisting
+                                // an entry with missing traces, deltas or finality data.
+                                loop_failure.record("antelope-ship-writer", message);
+                                break;
+                            }
+                        }
                     }
                 });
             })
@@ -6279,6 +6355,210 @@ impl Drop for ShipWriterHandle {
     }
 }
 
+#[cfg(test)]
+mod prr059_ship_writer_tests {
+    use super::*;
+    use antelope_primitives::{
+        Action, BlockHeader, CompressionType, PermissionLevel, SignedBlockHeader,
+        SignedTransaction, TransactionHeader, TransactionReceipt, TransactionReceiptHeader,
+        TransactionStatus, VarUint32, WireSignature,
+    };
+
+    fn id_for_num(num: u32, fill: u8) -> Checksum256 {
+        let mut bytes = [fill; 32];
+        bytes[..4].copy_from_slice(&num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn signed_packed_trx(nonce: u8) -> (PackedTransaction, Checksum256) {
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_700_000_000,
+                ref_block_num: 1,
+                ref_block_prefix: 2,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_raw(1),
+                name: Name::from_raw(2),
+                authorization: vec![PermissionLevel {
+                    actor: Name::from_raw(3),
+                    permission: Name::from_raw(4),
+                }],
+                data: vec![nonce],
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let id = trx.id().expect("trx id");
+        let stx = SignedTransaction {
+            transaction: trx,
+            signatures: vec![WireSignature::K1([0x5C; 65])],
+            context_free_data: Vec::new(),
+        };
+        let packed = PackedTransaction::from_signed_transaction(&stx, CompressionType::None)
+            .expect("pack trx");
+        (packed, id)
+    }
+
+    /// Block `block_num` carrying one signed input transaction, plus the trace core would emit.
+    fn block_job(block_num: u32, with_trace: bool) -> ShipWriterJob {
+        let (packed, trx_id) = signed_packed_trx(block_num as u8);
+        let receipt = TransactionReceiptHeader {
+            status: TransactionStatus::Executed,
+            cpu_usage_us: 100,
+            net_usage_words: VarUint32(12),
+        };
+        let prev = id_for_num(block_num - 1, 0x77);
+        let block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader {
+                    previous: prev,
+                    ..BlockHeader::default()
+                },
+                producer_signature: WireSignature::K1([0u8; 65]),
+            },
+            transactions: vec![TransactionReceipt {
+                header: receipt,
+                trx: TransactionReceiptTrx::Packed(Box::new(packed)),
+            }],
+            block_extensions: Vec::new(),
+        };
+        let block_id = block.block_id().expect("block id");
+        let raw = block.to_fc_bytes().expect("encode block");
+        let (traces, extras) = if with_trace {
+            (
+                vec![TransactionTrace {
+                    id: trx_id,
+                    block_num,
+                    block_time: BlockSlot(0),
+                    receipt: Some(receipt),
+                    net_usage: 96,
+                    scheduled: false,
+                    action_traces: Vec::new(),
+                }],
+                vec![ShipTraceExtras::default()],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        ShipWriterJob {
+            seq: 0,
+            block_num,
+            block_id,
+            prev_block_id: prev,
+            raw_block: Some(Arc::from(raw.as_slice())),
+            block_time_us: 0,
+            no_dup_deferred_id_active: true,
+            onblock_trace: None,
+            onblock_trace_extras: None,
+            transaction_traces: traces,
+            ship_trace_extras: extras,
+            ship_deltas: None,
+            finality_data: None,
+            head: BlockPosition {
+                block_num,
+                block_id,
+            },
+            last_irreversible: BlockPosition {
+                block_num: block_num - 1,
+                block_id: prev,
+            },
+        }
+    }
+
+    const OPTS: ShipWriterOptions = ShipWriterOptions {
+        enable_traces: true,
+        enable_deltas: true,
+        enable_finality_data: true,
+        store_raw_block: false,
+        trace_debug_mode: false,
+    };
+
+    #[test]
+    fn ship_writer_record_carries_signed_partial_without_storing_raw_block() {
+        let job = block_job(10, true);
+        let record = build_ship_writer_record(&job, &OPTS).expect("record");
+        assert_eq!(
+            record.raw_block, None,
+            "Spring format never stores signed_block"
+        );
+        let traces = record.traces.expect("traces");
+        let mut sig = vec![0x01, 0x00]; // 1 signature, K1
+        sig.extend_from_slice(&[0x5C; 65]);
+        sig.push(0x00); // no context-free data
+        assert!(
+            traces.ends_with(&sig),
+            "trace must end with the partial carrying the block's signature"
+        );
+
+        let stored = build_ship_writer_record(
+            &job,
+            &ShipWriterOptions {
+                store_raw_block: true,
+                ..OPTS
+            },
+        )
+        .expect("record");
+        assert_eq!(stored.raw_block.as_deref(), job.raw_block.as_deref());
+    }
+
+    #[test]
+    fn ship_writer_requires_raw_block_and_matching_traces() {
+        let mut job = block_job(10, true);
+        job.raw_block = None;
+        assert!(build_ship_writer_record(&job, &OPTS).is_err());
+        let no_traces = ShipWriterOptions {
+            enable_traces: false,
+            ..OPTS
+        };
+        assert!(build_ship_writer_record(&job, &no_traces).is_ok());
+        assert!(build_ship_writer_record(&block_job(11, false), &OPTS).is_err());
+    }
+
+    #[test]
+    fn ship_writer_pack_error_records_critical_failure() {
+        let archive = ShipArchive::new(Checksum256::from_bytes([0x42; 32]), 16, true, true, true);
+        archive.set_initial_head(
+            BlockPosition {
+                block_num: 9,
+                block_id: id_for_num(9, 0x77),
+            },
+            BlockPosition {
+                block_num: 9,
+                block_id: id_for_num(9, 0x77),
+            },
+        );
+        let barrier = ShipWriteBarrier::new();
+        let archive = archive.with_write_barrier(Arc::clone(&barrier));
+        let failure = CriticalFailureSlot::new();
+        let writer = ShipWriterHandle::spawn(archive.clone(), barrier, OPTS, Arc::clone(&failure))
+            .expect("spawn writer");
+        writer.enqueue(block_job(10, true));
+        // Block 11 carries a receipt without a trace: Spring's "missing trace for transaction".
+        writer.enqueue(block_job(11, false));
+        writer.shutdown_and_join();
+
+        let recorded = failure.get().expect("critical failure recorded");
+        assert_eq!(recorded.thread, "antelope-ship-writer");
+        assert!(
+            recorded.message.contains("block #11"),
+            "{}",
+            recorded.message
+        );
+        assert!(
+            archive.get_block(10).and_then(|r| r.traces).is_some(),
+            "block #10 is persisted with traces"
+        );
+        assert!(
+            archive.get_block(11).is_none(),
+            "no SHiP entry may be persisted for a block whose traces failed to serialize"
+        );
+    }
+}
+
 /// Computes the bounded hot RAM tip cache capacity when `[ship].dir` is enabled on disk:
 /// `DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY` (`64`) for unlimited retention (`0`), or
 /// `ship_retain_blocks.min(DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY)` when finite.
@@ -6294,7 +6574,9 @@ const fn ship_disk_hot_ram_capacity(ship_retain_blocks: usize) -> usize {
 
 struct ShipSideEffectPayload {
     onblock_trace: Option<TransactionTrace>,
+    onblock_trace_extras: Option<ShipTraceExtras>,
     transaction_traces: Vec<TransactionTrace>,
+    ship_trace_extras: Vec<ShipTraceExtras>,
     ship_deltas: Option<ShipBlockDeltas>,
     finality_data: Option<BlockFinalityData>,
 }
@@ -6370,8 +6652,18 @@ impl SideEffectDetailed {
             } else {
                 None
             },
+            onblock_trace_extras: if need_traces {
+                detailed.onblock_trace_extras
+            } else {
+                None
+            },
             transaction_traces: if need_traces {
                 detailed.transaction_traces
+            } else {
+                Vec::new()
+            },
+            ship_trace_extras: if need_traces {
+                detailed.ship_trace_extras
             } else {
                 Vec::new()
             },
@@ -6415,8 +6707,18 @@ impl SideEffectDetailed {
             } else {
                 None
             },
+            onblock_trace_extras: if need_traces {
+                detailed.onblock_trace_extras.clone()
+            } else {
+                None
+            },
             transaction_traces: if need_traces {
                 detailed.transaction_traces.clone()
+            } else {
+                Vec::new()
+            },
+            ship_trace_extras: if need_traces {
+                detailed.ship_trace_extras.clone()
             } else {
                 Vec::new()
             },
@@ -7321,9 +7623,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let writer = ShipWriterHandle::spawn(
                 archive.clone(),
                 barrier,
-                storage_cfg.ship_trace_history,
-                storage_cfg.ship_chain_state_history,
-                config.finality_data_history,
+                ShipWriterOptions {
+                    enable_traces: storage_cfg.ship_trace_history,
+                    enable_deltas: storage_cfg.ship_chain_state_history,
+                    enable_finality_data: config.finality_data_history,
+                    store_raw_block: ship_store_raw_block,
+                    trace_debug_mode: storage_cfg.ship_trace_history_debug_mode,
+                },
                 Arc::clone(&critical_failure),
             )?;
             (Some(archive), Some(writer))
@@ -9066,8 +9372,11 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         head_block_num: block_num,
         head_block_id: block_id,
     };
-    let ship_raw_block =
-        (ctx.ship_writer.is_some() && ctx.ship_store_raw_block).then(|| Arc::clone(&raw_shared));
+    // The SHiP writer needs the signed block whenever it packs traces (PRR-059: the partial
+    // transactions come from the block's receipts), not only when it stores `raw_block`.
+    let ship_raw_block = (ctx.ship_writer.is_some()
+        && (ctx.ship_store_raw_block || ctx.ship_trace_history))
+        .then(|| Arc::clone(&raw_shared));
     ctx.provider
         .record_applied_block(block_num, block_id, raw_shared, new_head_info);
     ctx.provider.record_light_proof(
@@ -9099,8 +9408,20 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             block_id,
             prev_block_id: prev_id,
             raw_block: ship_raw_block,
+            // The block was applied with this conversion, so it cannot fail here; a wrong value
+            // would only make the writer's onblock ID check fail closed.
+            block_time_us: ctx
+                .timing
+                .slot_to_timestamp_us(header_timestamp)
+                .unwrap_or_default(),
+            no_dup_deferred_id_active: ctx
+                .ctrl
+                .features()
+                .is_activated(ProtocolFeature::NoDuplicateDeferredId),
             onblock_trace: payload.onblock_trace,
+            onblock_trace_extras: payload.onblock_trace_extras,
             transaction_traces: payload.transaction_traces,
+            ship_trace_extras: payload.ship_trace_extras,
             ship_deltas: payload.ship_deltas,
             finality_data: payload.finality_data,
             head: BlockPosition {

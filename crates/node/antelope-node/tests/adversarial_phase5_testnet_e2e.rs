@@ -679,6 +679,43 @@ fn packed_tx_to_push_json(packed: &PackedTransaction) -> Value {
     })
 }
 
+/// Decodes a SHiP `traces` payload with the Spring SHiP ABI, checks that the onblock trace and
+/// every block transaction trace carry Spring's `partial_transaction_v0` (PRR-059), and returns
+/// how many input transaction partials carried signatures.
+fn assert_ship_trace_partials(traces: &[u8], raw_block: &[u8]) -> usize {
+    let abieos = rs_abieos::Abieos::new();
+    abieos
+        .set_abi_json("eosio", SHIP_ABI_JSON)
+        .expect("load Spring SHiP ABI");
+    let json = abieos
+        .bin_to_json("eosio", "transaction_trace[]", traces)
+        .expect("SHiP traces must decode with the Spring SHiP ABI");
+    let decoded: Value = serde_json::from_str(&json).expect("traces JSON");
+    let decoded = decoded.as_array().expect("transaction_trace[]");
+    let block = <antelope_primitives::SignedBlock as antelope_primitives::FcDecode>::from_fc_bytes(
+        raw_block,
+    )
+    .expect("signed block");
+    assert_eq!(decoded.len(), block.transactions.len() + 1, "{json}");
+    let mut signed = 0usize;
+    for (idx, trace) in decoded.iter().enumerate() {
+        let partial = &trace[1]["partial"];
+        assert_eq!(partial[0], "partial_transaction_v0", "{json}");
+        if idx == 0 {
+            assert_eq!(partial[1]["signatures"], json!([]), "onblock partial");
+        } else if let antelope_primitives::TransactionReceiptTrx::Packed(packed) =
+            &block.transactions[idx - 1].trx
+        {
+            let sigs = partial[1]["signatures"].as_array().expect("signatures");
+            assert_eq!(sigs.len(), packed.signatures.len(), "{json}");
+            if !sigs.is_empty() {
+                signed += 1;
+            }
+        }
+    }
+    signed
+}
+
 async fn wait_for_head(
     handle: &NodeRuntimeHandle,
     expected_num: u32,
@@ -1136,6 +1173,7 @@ async fn four_node_loopback_p2p_savanna_testnet_e2e_rotation_gossip_lib_and_ship
 
     let mut ship_received = 0u32;
     let mut ship_saw_non_empty_traces = false;
+    let mut ship_signed_partials = 0usize;
     for expected_bn in (genesis.genesis_block_num + 1)..=last_block_num {
         match ship_ws.recv_result().await.expect("recv SHiP GetBlocksV1") {
             ShipResult::GetBlocksV1(res) => {
@@ -1165,6 +1203,10 @@ async fn four_node_loopback_p2p_savanna_testnet_e2e_rotation_gossip_lib_and_ship
                 );
                 if res.base.traces.as_ref().is_some_and(|tr| !tr.is_empty()) {
                     ship_saw_non_empty_traces = true;
+                    ship_signed_partials += assert_ship_trace_partials(
+                        res.base.traces.as_deref().unwrap_or_default(),
+                        res.base.block.as_deref().unwrap_or_default(),
+                    );
                 }
                 ship_received += 1;
             }
@@ -1175,6 +1217,10 @@ async fn four_node_loopback_p2p_savanna_testnet_e2e_rotation_gossip_lib_and_ship
     assert!(
         ship_saw_non_empty_traces,
         "SHiP v1 must stream non-empty traces for produced blocks"
+    );
+    assert!(
+        ship_signed_partials > 0,
+        "the included user transaction's SHiP trace must carry its signed partial"
     );
 
     ship_ws.close().await.unwrap();

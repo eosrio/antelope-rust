@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use antelope_chain::TransactionTrace;
 use antelope_primitives::{Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -30,6 +29,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::ship_store::{ShipDiskStore, ShipStoreError, ShipStoreStats, ShipStreamMask};
+pub use crate::ship_traces::{PartialTransactionV0, ShipTraceInput, pack_ship_traces};
 use crate::zstd_segment::ZstdReadMetrics;
 
 /// Default maximum accepted incoming client WebSocket frame/message size (`4 MiB`).
@@ -1363,131 +1363,6 @@ impl ShipResult {
         }
         Ok(res)
     }
-}
-
-/// Serializes block execution traces (`onblock_trace` + block `transaction_traces`) into
-/// exact Spring `state_history/serialization.hpp:558-708` `transaction_trace_v0` /
-/// `action_trace_v1` binary wire bytes.
-pub fn pack_ship_traces(
-    onblock_trace: Option<&TransactionTrace>,
-    traces: &[TransactionTrace],
-    debug_mode: bool,
-) -> Result<Vec<u8>, ShipError> {
-    let total_count = usize::from(onblock_trace.is_some()) + traces.len();
-    let count_u32 =
-        u32::try_from(total_count).map_err(|_| CodecError::ArrayTooLarge { len: total_count })?;
-    let mut w = FcWriter::new();
-    w.write_varuint32(count_u32);
-    if let Some(ob) = onblock_trace {
-        encode_ship_transaction_trace(&mut w, ob, debug_mode)?;
-    }
-    for tr in traces {
-        encode_ship_transaction_trace(&mut w, tr, debug_mode)?;
-    }
-    Ok(w.into_bytes())
-}
-
-fn encode_ship_transaction_trace(
-    w: &mut FcWriter,
-    trace: &TransactionTrace,
-    debug_mode: bool,
-) -> Result<(), ShipError> {
-    // `transaction_trace` variant tag `0` = `transaction_trace_v0`.
-    w.write_varuint32(0);
-    trace.id.fc_encode(w)?;
-    if let Some(rcpt) = &trace.receipt {
-        rcpt.status.fc_encode(w)?;
-        rcpt.cpu_usage_us.fc_encode(w)?;
-        w.write_varuint32(rcpt.net_usage_words.0);
-    } else {
-        // Spring default fallback status = hard_fail (2), 0 cpu, 0 net words.
-        2u8.fc_encode(w)?;
-        0u32.fc_encode(w)?;
-        w.write_varuint32(0);
-    }
-    // `elapsed`: deterministic `0` when `!debug_mode` (`serialization.hpp:655`).
-    0i64.fc_encode(w)?;
-    trace.net_usage.fc_encode(w)?;
-    trace.scheduled.fc_encode(w)?;
-
-    let act_len =
-        u32::try_from(trace.action_traces.len()).map_err(|_| CodecError::ArrayTooLarge {
-            len: trace.action_traces.len(),
-        })?;
-    w.write_varuint32(act_len);
-    for act in &trace.action_traces {
-        // `action_trace` variant tag `1` = `action_trace_v1` (`serialization.hpp:606`).
-        w.write_varuint32(1);
-        w.write_varuint32(act.action_ordinal);
-        w.write_varuint32(act.creator_action_ordinal);
-        match &act.receipt {
-            None => false.fc_encode(w)?,
-            Some(r) => {
-                true.fc_encode(w)?;
-                // `action_receipt` variant tag `0` = `action_receipt_v0`.
-                w.write_varuint32(0);
-                r.receiver.fc_encode(w)?;
-                r.act_digest.fc_encode(w)?;
-                r.global_sequence.fc_encode(w)?;
-                r.recv_sequence.fc_encode(w)?;
-                let auth_len = u32::try_from(r.auth_sequence.len()).map_err(|_| {
-                    CodecError::ArrayTooLarge {
-                        len: r.auth_sequence.len(),
-                    }
-                })?;
-                w.write_varuint32(auth_len);
-                for (acct, seq) in &r.auth_sequence {
-                    acct.fc_encode(w)?;
-                    seq.fc_encode(w)?;
-                }
-                w.write_varuint32(r.code_sequence.0);
-                w.write_varuint32(r.abi_sequence.0);
-            }
-        }
-        act.receiver.fc_encode(w)?;
-        act.act.account.fc_encode(w)?;
-        act.act.name.fc_encode(w)?;
-        let authz_len =
-            u32::try_from(act.act.authorization.len()).map_err(|_| CodecError::ArrayTooLarge {
-                len: act.act.authorization.len(),
-            })?;
-        w.write_varuint32(authz_len);
-        for perm in &act.act.authorization {
-            perm.actor.fc_encode(w)?;
-            perm.permission.fc_encode(w)?;
-        }
-        w.write_bytes(&act.act.data)?;
-        act.context_free.fc_encode(w)?;
-        0i64.fc_encode(w)?;
-        if debug_mode {
-            w.write_str(&act.console)?;
-        } else {
-            w.write_str("")?;
-        }
-        let ram_len =
-            u32::try_from(act.account_ram_deltas.len()).map_err(|_| CodecError::ArrayTooLarge {
-                len: act.account_ram_deltas.len(),
-            })?;
-        w.write_varuint32(ram_len);
-        for (acct, delta) in &act.account_ram_deltas {
-            acct.fc_encode(w)?;
-            delta.fc_encode(w)?;
-        }
-        // `except: Option<String>` = None
-        false.fc_encode(w)?;
-        // `error_code: Option<u64>` = None
-        false.fc_encode(w)?;
-        // `return_value: bytes`
-        w.write_bytes(&act.return_value)?;
-    }
-
-    // `account_ram_delta`, `except`, `error_code`, `failed_dtrx_trace`, `partial` = None
-    false.fc_encode(w)?;
-    false.fc_encode(w)?;
-    false.fc_encode(w)?;
-    false.fc_encode(w)?;
-    false.fc_encode(w)?;
-    Ok(())
 }
 
 /// Complete per-block SHiP archive entry stored inside [`ShipArchive`].
@@ -3513,7 +3388,7 @@ impl ShipWsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antelope_chain::ActionTrace;
+    use antelope_chain::{ActionTrace, TransactionTrace};
     use antelope_primitives::{
         Action, ActionReceipt, BlockSlot, Name, PermissionLevel, TransactionReceiptHeader,
         TransactionStatus, VarUint32,
@@ -3732,7 +3607,8 @@ mod tests {
             }],
         };
 
-        let packed = pack_ship_traces(None, &[trace], false).expect("pack traces");
+        let packed =
+            pack_ship_traces(None, &[ShipTraceInput::new(&trace)], false).expect("pack traces");
         let mut r = FcReader::new(&packed);
         assert_eq!(r.read_varuint32().unwrap(), 1); // 1 transaction trace
         assert_eq!(r.read_varuint32().unwrap(), 0); // transaction_trace_v0
@@ -3749,6 +3625,61 @@ mod tests {
         assert_eq!(r.read_varuint32().unwrap(), 0); // creator_action_ordinal
         assert!(bool::fc_decode(&mut r).unwrap()); // has receipt
         assert_eq!(r.read_varuint32().unwrap(), 0); // action_receipt_v0
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("eosio.token").unwrap()
+        );
+        assert_eq!(Checksum256::fc_decode(&mut r).unwrap(), test_id(0x77));
+        assert_eq!(u64::fc_decode(&mut r).unwrap(), 99); // global_sequence
+        assert_eq!(u64::fc_decode(&mut r).unwrap(), 12); // recv_sequence
+        assert_eq!(r.read_varuint32().unwrap(), 1); // auth_sequence len
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("eosio").unwrap()
+        );
+        assert_eq!(u64::fc_decode(&mut r).unwrap(), 7);
+        assert_eq!(r.read_varuint32().unwrap(), 1); // code_sequence
+        assert_eq!(r.read_varuint32().unwrap(), 2); // abi_sequence
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("eosio.token").unwrap()
+        ); // receiver
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("eosio.token").unwrap()
+        ); // act.account
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("transfer").unwrap()
+        ); // act.name
+        assert_eq!(r.read_varuint32().unwrap(), 1); // authorization len
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("alice").unwrap()
+        );
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("active").unwrap()
+        );
+        assert_eq!(r.read_bytes().unwrap(), &[0x01, 0x02]); // act.data
+        assert!(!bool::fc_decode(&mut r).unwrap()); // context_free
+        assert_eq!(i64::fc_decode(&mut r).unwrap(), 0); // elapsed=0 in non-debug mode
+        assert_eq!(r.read_string().unwrap(), ""); // console stripped in non-debug mode
+        assert_eq!(r.read_varuint32().unwrap(), 1); // account_ram_deltas len
+        assert_eq!(
+            Name::fc_decode(&mut r).unwrap(),
+            Name::from_str("alice").unwrap()
+        );
+        assert_eq!(i64::fc_decode(&mut r).unwrap(), -128);
+        assert!(!bool::fc_decode(&mut r).unwrap()); // action except
+        assert!(!bool::fc_decode(&mut r).unwrap()); // action error_code
+        assert_eq!(r.read_bytes().unwrap(), &[0xAB, 0xCD]); // return_value
+        assert!(!bool::fc_decode(&mut r).unwrap()); // account_ram_delta
+        assert!(!bool::fc_decode(&mut r).unwrap()); // except
+        assert!(!bool::fc_decode(&mut r).unwrap()); // error_code
+        assert!(!bool::fc_decode(&mut r).unwrap()); // failed_dtrx_trace
+        assert!(!bool::fc_decode(&mut r).unwrap()); // partial (none supplied)
+        assert_eq!(r.remaining(), 0, "no trailing bytes after the last trace");
     }
 
     #[tokio::test]

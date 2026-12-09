@@ -502,6 +502,9 @@ pub struct MonitorSnapshot {
     /// on Prometheus `/metrics` when that mode is on.
     #[serde(skip_serializing)]
     pub read_view: Option<crate::read_view::ReadViewStatsSnapshot>,
+    /// Scheduled-transaction SHiP traces written without a `partial_transaction` (PRR-059).
+    #[serde(skip_serializing)]
+    pub ship_trace_partial_unavailable_total: u64,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -1947,6 +1950,8 @@ impl TelemetryHub {
             api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
             account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
             read_view: g.read_view.as_ref().map(|m| m.snapshot()),
+            ship_trace_partial_unavailable_total:
+                crate::ship_traces::ship_trace_partial_unavailable_total(),
             peers,
             top_actions,
             timeseries,
@@ -2665,6 +2670,20 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_storage_bytes{{component=\"fork_db\"}} {}",
         s.storage.fork_db_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_ship_trace_partial_unavailable_total SHiP traces of scheduled transactions written without a partial_transaction because the deferred transaction body was unavailable."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_ship_trace_partial_unavailable_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_ship_trace_partial_unavailable_total {}",
+        s.ship_trace_partial_unavailable_total
     );
 
     let _ = writeln!(

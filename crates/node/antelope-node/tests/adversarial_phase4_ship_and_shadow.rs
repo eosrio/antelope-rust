@@ -39,10 +39,13 @@ use antelope_node::shadow::{
     cross_check_currency_balance_against_rpc, cross_check_table_rows_against_rpc, run_shadow,
 };
 use antelope_node::ship_server::{
-    BlockPosition, GetBlocksRequestV0, GetBlocksRequestV1, ShipArchive, ShipBlockRecord,
-    ShipRequest, ShipResult, ShipServer, ShipServerConfig, compute_websocket_accept,
+    BlockPosition, GetBlocksRequestV0, GetBlocksRequestV1, SHIP_ABI_JSON, ShipArchive,
+    ShipBlockRecord, ShipRequest, ShipResult, ShipServer, ShipServerConfig,
+    compute_websocket_accept,
 };
-use antelope_primitives::{ChainSpec, Checksum256, FcDecode, SignedBlock as PrimSignedBlock};
+use antelope_primitives::{
+    ChainSpec, Checksum256, FcDecode, SignedBlock as PrimSignedBlock, TransactionReceiptTrx,
+};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{ChainState, ReversibleLimits, SnapshotInput};
 use serde_json::{Value, json};
@@ -340,6 +343,60 @@ fn block_num_and_id(raw: &[u8]) -> (u32, Checksum256) {
         sb.signed_header.header.block_num(),
         sb.signed_header.header.block_id().unwrap(),
     )
+}
+
+/// Decodes a SHiP `traces` payload with the Spring SHiP ABI and checks the PRR-059 contract:
+/// onblock first, exactly one trace per block transaction, and every trace carrying Spring's
+/// `partial_transaction_v0` whose signatures are the block's own.
+fn assert_ship_traces_carry_spring_partials(traces: &[u8], raw_block: &[u8]) {
+    let abieos = rs_abieos::Abieos::new();
+    abieos
+        .set_abi_json("eosio", SHIP_ABI_JSON)
+        .expect("load Spring SHiP ABI");
+    let json = abieos
+        .bin_to_json("eosio", "transaction_trace[]", traces)
+        .expect("SHiP traces must decode with the Spring SHiP ABI");
+    let decoded: Value = serde_json::from_str(&json).expect("traces JSON");
+    let decoded = decoded.as_array().expect("transaction_trace[]");
+    let block = PrimSignedBlock::from_fc_bytes(raw_block).expect("signed block");
+    assert_eq!(
+        decoded.len(),
+        block.transactions.len() + 1,
+        "onblock trace plus one trace per block transaction"
+    );
+
+    let onblock_partial = &decoded[0][1]["partial"];
+    assert_eq!(onblock_partial[0], "partial_transaction_v0", "{json}");
+    assert_eq!(onblock_partial[1]["signatures"], json!([]));
+    assert_eq!(onblock_partial[1]["context_free_data"], json!([]));
+
+    let mut packed_seen = 0usize;
+    for (receipt, trace) in block.transactions.iter().zip(&decoded[1..]) {
+        let partial = &trace[1]["partial"];
+        assert_eq!(partial[0], "partial_transaction_v0", "{json}");
+        if let TransactionReceiptTrx::Packed(packed) = &receipt.trx {
+            packed_seen += 1;
+            let trx = packed.unpack_transaction().expect("unpack trx");
+            let sigs = partial[1]["signatures"].as_array().expect("signatures");
+            assert!(
+                !sigs.is_empty(),
+                "input transaction partial must carry signatures"
+            );
+            assert_eq!(sigs.len(), packed.signatures.len());
+            assert_eq!(
+                partial[1]["ref_block_num"].as_u64(),
+                Some(u64::from(trx.header.ref_block_num))
+            );
+            assert_eq!(
+                partial[1]["ref_block_prefix"].as_u64(),
+                Some(u64::from(trx.header.ref_block_prefix))
+            );
+        }
+    }
+    assert!(
+        packed_seen > 0,
+        "fixture block must carry an input transaction"
+    );
 }
 
 fn loopback_ephemeral() -> SocketAddr {
@@ -803,6 +860,10 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
                 assert!(
                     !r1.base.traces.as_ref().expect("traces present").is_empty(),
                     "block #458494129 SHiP traces must be non-empty"
+                );
+                assert_ship_traces_carry_spring_partials(
+                    r1.base.traces.as_deref().expect("traces present"),
+                    &raw_129,
                 );
                 assert!(
                     !r1.base.deltas.as_ref().expect("deltas present").is_empty(),
