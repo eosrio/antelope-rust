@@ -3153,6 +3153,82 @@ async fn scan_does_not_block_events_or_shutdown() {
     server.shutdown().await.expect("shutdown");
 }
 
+/// Connects and runs the ADEP handshake; `None` when the server closes the connection instead
+/// (no free `max_clients` slot).
+async fn try_handshake(addr: std::net::SocketAddr) -> Option<TcpStream> {
+    let mut stream = TcpStream::connect(addr).await.ok()?;
+    stream.write_all(&ADEP_HANDSHAKE_V1).await.ok()?;
+    let mut hello = [0u8; 6];
+    match tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut hello)).await {
+        Ok(Ok(_)) if hello == ADEP_HANDSHAKE_V1 => Some(stream),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn disconnect_during_scan_holds_client_slot_and_byte_budget_until_the_scan_finishes() {
+    let state = Arc::new(GatedStateSource::new(default_status(10, 10)));
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    push_main_chain(&archive, 10..=10, 10);
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.max_clients = 1;
+    let page_bytes = cfg.effective_scan_page_max_bytes();
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, Arc::clone(&archive))
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+
+    // A subscribes (so the server keeps writing to it) and starts a scan that blocks.
+    let mut a = raw_connect(addr).await;
+    mock_write_frame(&mut a, MSG_SUBSCRIBE_DELTAS, &raw_subscribe_req(11, 100)).await;
+    assert_eq!(raw_read_timely(&mut a).await.expect("ok").0, MSG_OK);
+    mock_write_frame(
+        &mut a,
+        MSG_SCAN_PREFIX,
+        &raw_scan_prefix_req(StorageSlot::KeyValue as u8, SLOW_SCAN_PREFIX, None, 10),
+    )
+    .await;
+    let gated = Arc::clone(&state);
+    wait_until("the scan to start", || gated.entered() == 1).await;
+    assert!(server.stats_snapshot().buffered_bytes >= page_bytes);
+
+    // A disconnects; the events pushed next fail to write and end A's session while its scan
+    // is still blocked. Before the fix the session detached the scan, released its page
+    // reservation and gave the only client slot to the next connection, so a client could
+    // stack blocking scans without bound by reconnecting.
+    drop(a);
+    for n in 11..=20u32 {
+        push_main_chain(&archive, n..=n, 10);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            try_handshake(addr).await.is_none(),
+            "a connection beyond max_clients was admitted while the scan still runs (block {n})"
+        );
+        let snap = server.stats_snapshot();
+        assert_eq!(snap.active_clients, 1, "block {n}");
+        assert!(
+            snap.buffered_bytes >= page_bytes,
+            "the scan's byte reservation was released before the scan finished (block {n}): {}",
+            snap.buffered_bytes
+        );
+    }
+
+    // Once the scan finishes, the slot and the reservation are released.
+    state.open_gate();
+    let stats = server.stats();
+    wait_until("the slot and budget to be released", || {
+        let snap = stats.snapshot();
+        snap.active_clients == 0 && snap.buffered_bytes == 0
+    })
+    .await;
+    let mut c = DeepApiClient::connect(addr, None)
+        .await
+        .expect("the slot is free after the scan");
+    assert_eq!(c.ping(b"alive").await.expect("ping"), b"alive");
+    drop(c);
+    server.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn global_budget_wait_is_live_across_connections_and_times_out_busy() {
     let state = Arc::new(GatedStateSource::new(default_status(10, 10)));

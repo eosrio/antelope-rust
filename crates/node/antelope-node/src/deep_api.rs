@@ -1580,7 +1580,9 @@ pub struct DeepApiConfig {
     pub auth_token: Option<String>,
     /// Hard maximum frame payload length in bytes (default `16 MiB`).
     pub max_frame_bytes: usize,
-    /// Maximum simultaneous connected clients enforced via [`Semaphore`] (default `64`).
+    /// Maximum simultaneous connected clients enforced via [`Semaphore`] (default `64`). A
+    /// slot stays taken after its client disconnects until that client's in-flight scan has
+    /// finished, so running blocking scans never exceed this bound either.
     pub max_clients: usize,
     /// Handshake and write I/O timeout (default `15 s`).
     pub io_timeout: Duration,
@@ -3961,9 +3963,6 @@ async fn handle_deep_connection(
         }
     };
 
-    // Dropping an in-flight scan detaches its blocking task (bounded by one page) and releases
-    // its byte reservation.
-    drop(inflight_scan);
     let flush_timeout = config.io_timeout.min(Duration::from_secs(2));
     if let Some((code, msg)) = fatal_error_to_send {
         let _ = tokio::time::timeout(flush_timeout, out_tx.send(OutFrame::error(code, &msg))).await;
@@ -3974,6 +3973,20 @@ async fn handle_deep_connection(
         .is_err()
     {
         writer_task.abort();
+    }
+    // The socket is closed (writer done, reader dropped) before waiting on the scan, so the
+    // peer sees the disconnect promptly.
+    drop(frame_reader);
+    // A blocking scan cannot be cancelled, so the session does not return while one is still
+    // running: its byte reservation stays charged and the caller keeps holding this
+    // connection's `max_clients` permit until the scan has really finished (it is bounded by
+    // one page). Detaching it instead would let a client that connects, starts a scan and
+    // disconnects in a loop stack unbounded blocking scans beyond `max_clients`.
+    if let Some(InflightScan { handle, charge }) = inflight_scan.take() {
+        if let Err(err) = handle.await {
+            debug!(error = %err, "deep_api in-flight scan failed after session end");
+        }
+        drop(charge);
     }
     session_result
 }
