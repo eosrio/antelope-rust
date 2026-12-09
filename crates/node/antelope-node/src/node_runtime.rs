@@ -2944,20 +2944,14 @@ impl NodeRuntime {
                 .collect(),
             finalizer_keys_count,
         });
-        let blocks_extra_dirs: Vec<PathBuf> = storage_cfg
-            .blocks_spring_dir
-            .iter()
-            .chain(storage_cfg.blocks_spring_retained_dir.iter())
-            .filter(|p| !p.as_os_str().is_empty())
-            .cloned()
-            .collect();
-        let ship_extra_dirs: Vec<PathBuf> = storage_cfg
-            .ship_spring_dir
-            .iter()
-            .chain(storage_cfg.ship_spring_retained_dir.iter())
-            .filter(|p| !p.as_os_str().is_empty())
-            .cloned()
-            .collect();
+        let blocks_extra_dirs = resolve_telemetry_extra_dirs(
+            storage_cfg.blocks_spring_dir.as_deref(),
+            storage_cfg.blocks_spring_retained_dir.as_deref(),
+        );
+        let ship_extra_dirs = resolve_telemetry_extra_dirs(
+            storage_cfg.ship_spring_dir.as_deref(),
+            storage_cfg.ship_spring_retained_dir.as_deref(),
+        );
         telemetry.set_storage_dirs(config.ship_dir.clone(), blocks_extra_dirs, ship_extra_dirs);
 
         let deep_archive: Option<Arc<DeepDeltaArchive>> = config
@@ -4183,6 +4177,49 @@ fn verify_initial_hybrid_blocks_cutoff_le_lib(
     Ok(())
 }
 
+fn resolve_telemetry_extra_dirs(
+    spring_dir: Option<&Path>,
+    spring_retained_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let active_spring = spring_dir.filter(|p| !p.as_os_str().is_empty());
+    if let Some(sp) = active_spring {
+        dirs.push(sp.to_path_buf());
+    }
+    if let Some(ret) = spring_retained_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if ret.is_absolute() {
+            dirs.push(ret.to_path_buf());
+        } else if let Some(sp) = active_spring {
+            dirs.push(sp.join(ret));
+        }
+        // When `spring_retained_dir` is relative and `spring_dir` is unset (e.g. resuming an
+        // existing Hybrid store via `hybrid_cutoff.toml`), never pass an unresolved CWD-relative
+        // path; `monitor.rs` resolves `spring_retained_dir` against `hybrid_cutoff.toml`'s
+        // `spring_dir`.
+    }
+    dirs
+}
+
+fn has_rotated_spring_ship_segments_in_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_file()
+            && e.file_name().to_str().is_some_and(|name| {
+                [
+                    "trace_history",
+                    "chain_state_history",
+                    "finality_data_history",
+                ]
+                .into_iter()
+                .any(|prefix| {
+                    crate::segment_catalog::parse_segment_filename(name, prefix, "log").is_some()
+                })
+            })
+    })
+}
+
 fn verify_initial_hybrid_ship_cutoff_le_lib(
     ship_dir: &Path,
     opts: &ShipDiskStoreOptions,
@@ -4204,24 +4241,47 @@ fn verify_initial_hybrid_ship_cutoff_le_lib(
         && !spring_dir.as_os_str().is_empty()
         && spring_dir.is_dir()
     {
-        let retained_dir = opts
+        let explicit_retained = opts
             .spring_retained_dir
             .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_SPRING_RETAINED_DIR));
-        let scfg = SpringShipStoreConfig {
-            catalog: SpringShipCatalogConfig {
-                retained_dir,
-                retain_blocks: None,
-                ..SpringShipCatalogConfig::default()
-            },
-            store_traces: true,
-            store_deltas: true,
-            store_finality_data: true,
+            .filter(|p| !p.as_os_str().is_empty());
+        let primary_retained = match explicit_retained.clone() {
+            Some(ret) => ret,
+            // Match `HybridShipStore::open` (`resolve_spring_retained_dir_opt`): when rotated
+            // `<stream>-*-*.log` segments sit directly in `spring_dir` root (and not in
+            // `spring_dir/retained/`), probe `spring_dir` root (`PathBuf::new()`).
+            None if has_rotated_spring_ship_segments_in_dir(spring_dir)
+                && !has_rotated_spring_ship_segments_in_dir(
+                    &spring_dir.join(DEFAULT_SPRING_RETAINED_DIR),
+                ) =>
+            {
+                PathBuf::new()
+            }
+            None => PathBuf::from(DEFAULT_SPRING_RETAINED_DIR),
         };
-        if let Ok(spring_ro) = SpringShipStore::open_ro(spring_dir, scfg)
-            && let Some(spring_last) = spring_ro.last_block_num()
+        let probe_last = |retained_dir: PathBuf| -> Option<u32> {
+            let scfg = SpringShipStoreConfig {
+                catalog: SpringShipCatalogConfig {
+                    retained_dir,
+                    retain_blocks: None,
+                    ..SpringShipCatalogConfig::default()
+                },
+                store_traces: true,
+                store_deltas: true,
+                store_finality_data: true,
+            };
+            SpringShipStore::open_ro(spring_dir, scfg)
+                .ok()
+                .and_then(|spring_ro| spring_ro.last_block_num())
+        };
+        let mut spring_last = probe_last(primary_retained.clone());
+        if spring_last.is_none()
+            && explicit_retained.is_none()
+            && !primary_retained.as_os_str().is_empty()
         {
+            spring_last = probe_last(PathBuf::new());
+        }
+        if let Some(spring_last) = spring_last {
             anyhow::ensure!(
                 spring_last <= committed_lib,
                 "Hybrid SHiP Spring source {} ends at block #{spring_last} which is ahead of committed LIB #{committed_lib}; set [ship].hybrid_cutoff_block <= {committed_lib} or advance LIB first",
@@ -9107,6 +9167,104 @@ mod tests {
             "failing Hybrid SHiP guard must not persist hybrid_cutoff.toml"
         );
 
+        // 3a-ii. Frozen rotated Spring SHiP segments sitting directly in `spring_dir` root
+        //        (no active `.log`, no `retained/` subdir, `spring_retained_dir = None`) ahead of
+        //        committed LIB must also reject before persisting `hybrid_cutoff.toml`.
+        let root_rotated_spring_ship = tmp.path().join("root-rotated-spring-ship");
+        {
+            let mut ship = ShipDiskStore::open_with_options(
+                &root_rotated_spring_ship,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 2,
+                    retained_dir: Some(PathBuf::new()),
+                    zlib_level: 1,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("seed root-rotated spring ship");
+            for (bn, bid, prev) in [
+                (458_494_129u32, id129, id128),
+                (458_494_130u32, id130, id129),
+                (
+                    458_494_131u32,
+                    Checksum256::from_bytes({
+                        let mut b = [0x31u8; 32];
+                        b[0..4].copy_from_slice(&458_494_131u32.to_be_bytes());
+                        b
+                    }),
+                    id130,
+                ),
+            ] {
+                let pos = BlockPosition {
+                    block_num: bn,
+                    block_id: bid,
+                };
+                ship.replace_or_append_with_lib(
+                    &ShipBlockRecord {
+                        block_num: bn,
+                        block_id: bid,
+                        prev_block_id: Some(prev),
+                        raw_block: None,
+                        traces: Some(vec![0x00]),
+                        deltas: Some(vec![0x00]),
+                        finality_data: Some(vec![0x01]),
+                    },
+                    pos,
+                )
+                .expect("append root-rotated spring ship block");
+            }
+            ship.sync_all().expect("sync root-rotated spring ship");
+        }
+        // Strip active `.log`/`.index` files so ONLY frozen rotated `<stream>-*-*.log` files
+        // remain directly in `spring_dir` root (and no `retained/` subdirectory exists).
+        for prefix in [
+            "trace_history",
+            "chain_state_history",
+            "finality_data_history",
+        ] {
+            let _ = fs::remove_file(root_rotated_spring_ship.join(format!("{prefix}.log")));
+            let _ = fs::remove_file(root_rotated_spring_ship.join(format!("{prefix}.index")));
+        }
+        assert!(
+            !root_rotated_spring_ship
+                .join(DEFAULT_SPRING_RETAINED_DIR)
+                .exists()
+        );
+        assert!(has_rotated_spring_ship_segments_in_dir(
+            &root_rotated_spring_ship
+        ));
+        let bad_root_hybrid_ship_dir = tmp.path().join("hybrid-bad-root-ship");
+        let err_root_ship = match NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-hybrid-bad-root-ship",
+                Some(bad_root_hybrid_ship_dir.clone()),
+                true,
+                Some(snap_path.display().to_string()),
+            ),
+            NodeStorageConfig {
+                ship_format: ShipStorageFormat::Hybrid,
+                ship_spring_dir: Some(root_rotated_spring_ship),
+                ship_spring_retained_dir: None,
+                ..NodeStorageConfig::default()
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("Hybrid SHiP root-rotated cutoff > committed LIB must fail fast"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err_root_ship:#}").contains("ahead of committed LIB"),
+            "unexpected Hybrid SHiP root-rotated cutoff error: {err_root_ship:#}"
+        );
+        assert!(
+            !bad_root_hybrid_ship_dir
+                .join(SHIP_HYBRID_CUTOFF_FILENAME)
+                .exists(),
+            "failing Hybrid SHiP root-rotated guard must not persist hybrid_cutoff.toml"
+        );
+
         // 3b. Valid Hybrid boot (`cutoff == committed_lib == 458,494,128`): RO Spring #458,494,128
         //     + RW NativeV2 #458,494,129..=#458,494,130 streamed seamlessly over SHiP WebSocket.
         let valid_spring_blocks = tmp.path().join("valid-spring-blocks");
@@ -9231,5 +9389,131 @@ mod tests {
             .await
             .expect("stop Hybrid runtime");
         assert!(hybrid_ship_dir.join(SHIP_HYBRID_CUTOFF_FILENAME).is_file());
+    }
+
+    #[test]
+    fn resolve_telemetry_extra_dirs_resolves_relative_spring_retained_against_spring_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("node");
+        let blocks_dir = data_dir.join("blocks");
+        let ship_dir = data_dir.join("ship");
+        let spring_blocks_dir = tmp.path().join("spring-blocks");
+        let spring_blocks_sibling_ret = tmp.path().join("spring-blocks-retained");
+        let spring_ship_dir = tmp.path().join("spring-ship");
+        let spring_ship_nested_ret = spring_ship_dir.join("retained");
+        let abs_ret = tmp.path().join("abs-retained");
+
+        fs::create_dir_all(&blocks_dir).unwrap();
+        fs::create_dir_all(&ship_dir).unwrap();
+        fs::create_dir_all(&spring_blocks_dir).unwrap();
+        fs::create_dir_all(&spring_blocks_sibling_ret).unwrap();
+        fs::create_dir_all(&spring_ship_nested_ret).unwrap();
+        fs::create_dir_all(&abs_ret).unwrap();
+
+        // 1. Direct unit checks for relative (`retained`, `../...`), absolute, and unset `spring_dir`.
+        assert_eq!(
+            resolve_telemetry_extra_dirs(
+                Some(&spring_blocks_dir),
+                Some(Path::new("../spring-blocks-retained")),
+            ),
+            vec![
+                spring_blocks_dir.clone(),
+                spring_blocks_dir.join("../spring-blocks-retained"),
+            ]
+        );
+        assert_eq!(
+            resolve_telemetry_extra_dirs(Some(&spring_ship_dir), Some(Path::new("retained"))),
+            vec![spring_ship_dir.clone(), spring_ship_dir.join("retained")]
+        );
+        assert_eq!(
+            resolve_telemetry_extra_dirs(Some(&spring_blocks_dir), Some(&abs_ret)),
+            vec![spring_blocks_dir.clone(), abs_ret]
+        );
+        assert!(
+            resolve_telemetry_extra_dirs(None, Some(Path::new("retained"))).is_empty(),
+            "relative spring_retained_dir without spring_dir must never leak CWD-relative path"
+        );
+
+        // 2. End-to-end TelemetryHub byte accounting with sibling `../spring-blocks-retained`
+        //    and nested `retained` (deduplicated against `spring_ship_dir` recursion).
+        fs::write(blocks_dir.join("blocks_active.zblk"), vec![0x11; 100]).unwrap();
+        fs::write(spring_blocks_dir.join("blocks.log"), vec![0x22; 200]).unwrap();
+        fs::write(
+            spring_blocks_sibling_ret.join("blocks-1-10.log"),
+            vec![0x33; 300],
+        )
+        .unwrap();
+        fs::write(
+            spring_blocks_sibling_ret.join("blocks-1-10.index"),
+            vec![0x44; 40],
+        )
+        .unwrap();
+
+        fs::write(ship_dir.join("ship_active.zseg"), vec![0x55; 500]).unwrap();
+        fs::write(
+            spring_ship_nested_ret.join("trace_history-1-10.log"),
+            vec![0x66; 600],
+        )
+        .unwrap();
+        fs::write(
+            spring_ship_nested_ret.join("trace_history-1-10.index"),
+            vec![0x77; 70],
+        )
+        .unwrap();
+
+        let telemetry = TelemetryHub::new(TelemetryInit {
+            network: "test-net".to_owned(),
+            chain_id: Checksum256::ZERO,
+            backend: "mdbx",
+            engine: "wasmi",
+            timing: antelope_primitives::TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            },
+            boot_mode_label: "snapshot".to_owned(),
+            data_dir: data_dir.clone(),
+            state_path: None,
+            blocks_dir,
+            fork_db_path: data_dir.join("fork_db.dat"),
+            configured_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: None,
+            p2p_listen: None,
+            monitor_listen: None,
+            deep_api_listen: None,
+            wormdb_endpoint: None,
+            producer_names: Vec::new(),
+            finalizer_keys_count: 0,
+        });
+        telemetry.set_storage_dirs(
+            Some(ship_dir),
+            resolve_telemetry_extra_dirs(
+                Some(&spring_blocks_dir),
+                Some(Path::new("../spring-blocks-retained")),
+            ),
+            resolve_telemetry_extra_dirs(Some(&spring_ship_dir), Some(Path::new("retained"))),
+        );
+        telemetry.sample_1hz_tick();
+
+        let snap = telemetry.snapshot(0, 0, 0);
+        assert_eq!(
+            snap.storage.block_log_bytes,
+            100 + 200 + 300,
+            "sibling ../spring-blocks-retained .log must be counted"
+        );
+        assert_eq!(
+            snap.storage.block_index_bytes, 40,
+            "sibling ../spring-blocks-retained .index must be counted"
+        );
+        assert_eq!(
+            snap.storage.ship_log_bytes,
+            500 + 600,
+            "nested spring_ship/retained .log must be counted once without double counting"
+        );
+        assert_eq!(
+            snap.storage.ship_index_bytes, 70,
+            "nested spring_ship/retained .index must be counted once"
+        );
     }
 }
