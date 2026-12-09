@@ -24,3 +24,4 @@ pub mod shadow;
 pub mod ship_server;
 pub mod ship_store;
 pub mod wormwire;
+pub mod zstd_segment;

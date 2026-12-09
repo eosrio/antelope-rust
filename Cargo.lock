@@ -214,6 +214,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",

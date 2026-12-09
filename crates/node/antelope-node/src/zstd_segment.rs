@@ -1,0 +1,6571 @@
+//! Disk-optimal, zero-`unsafe`, seekable columnar Zstd stride-segment storage engine
+//! (`ANTBLKZ2` for signed blocks, `ANTSHPZ2` for multi-stream SHiP history).
+//!
+//! # Architecture & On-Disk Formats (Zero `unsafe`)
+//!
+//! This module implements the `native` v2 storage format specified for multi-TB Antelope
+//! block and State History (`SHiP`) archives:
+//!
+//! 1. **Hot Reversible / Unsealed Tail (`blocks_tip.wal` / `ship_tip.wal`):**
+//!    - 32-byte file header:
+//!      - `[0..8]`: magic `"ANTTIPW2"`
+//!      - `[8..12]`: `u32 LE version = 2`
+//!      - `[12..16]`: `u32 LE kind` (`1 = Blocks`, `2 = Ship`)
+//!      - `[16..20]`: `u32 LE flags` (`TIP_WAL_FLAG_REWIND = 1` while a cross-chunk rewind is in-flight)
+//!      - `[20..24]`: `u32 LE first_block_num` (`0` when empty)
+//!      - `[24..28]`: `u32 LE rewind_target_bn` (`0` when idle; `truncate_from` cut block when rewinding)
+//!      - `[28..32]`: `u32 LE header_crc32` (IEEE 802.3 CRC-32 over `[0..28]`)
+//!    - Contiguous records (128-byte fixed header + raw `[raw_block][traces][deltas][finality_data]`
+//!      + 4-byte trailing IEEE 802.3 CRC-32 covering header + payload).
+//!    - Keeps live single-block appends crash-safe and immediately readable before `frame_blocks`
+//!      (default `64`) irreversible blocks accumulate to seal a columnar Zstd chunk.
+//!
+//! 2. **Immutable Columnar Zstd Stride Segments:**
+//!    - Active pair: `<dir>/blocks_active.zblk` + `blocks_active.zidx` (or `ship_active.zseg` + `ship_active.zidx`).
+//!    - Rotated sealed pairs: `<retained_dir>/blocks-<start>-<end>.zblk` + `.zidx`
+//!      (or `<retained_dir>/ship-<start>-<end>.zseg` + `.zidx`).
+//!    - **32-byte File Header:**
+//!      - `[0..8]`: magic `"ANTBLKZ2"` (Blocks) or `"ANTSHPZ2"` (SHiP)
+//!      - `[8..12]`: `u32 LE version = 2`
+//!      - `[12..16]`: `u32 LE flags` (stream mask in bits `0..4` + `ZSEG_FLAG_SEALED = 1 << 16`)
+//!      - `[16..20]`: `u32 LE first_block_num` (`0` while active and empty)
+//!      - `[20..24]`: `u32 LE frame_blocks` (power of 2 in `1..=1024`, default `64`)
+//!      - `[24..28]`: `u32 LE codec = 1` (RFC 8878 Zstandard)
+//!      - `[28..32]`: `u32 LE header_crc32` (IEEE 802.3 CRC-32 over `[0..28]`)
+//!    - **Columnar Chunk Frame** (groups `frame_blocks` consecutive blocks; only the final chunk
+//!      of a sealed segment at a non-aligned stride boundary may hold `< frame_blocks` blocks):
+//!      - **32-byte Chunk Header:**
+//!        - `[0..4]`: magic `"CHNK"`
+//!        - `[4..8]`: `u32 LE first_bn` (`>= 1`)
+//!        - `[8..10]`: `u16 LE block_count` (`1..=frame_blocks`)
+//!        - `[10..12]`: `u16 LE stream_mask` (`RAW_BLOCK | TRACES | DELTAS | FINALITY_DATA`)
+//!        - `[12..16]`: `u32 LE meta_comp_len` (`> 0`)
+//!        - `[16..20]`: `u32 LE raw_comp_len` (`> 0` iff `RAW_BLOCK` set)
+//!        - `[20..24]`: `u32 LE trace_comp_len` (`> 0` iff `TRACES` set)
+//!        - `[24..28]`: `u32 LE delta_comp_len` (`> 0` iff `DELTAS` set)
+//!        - `[28..32]`: `u32 LE finality_comp_len` (`> 0` iff `FINALITY_DATA` set)
+//!      - **Payload:** Up to 5 independent standard RFC 8878 Zstd frames in fixed order:
+//!        `[meta_zstd][raw_zstd][trace_zstd][delta_zstd][finality_zstd]`.
+//!        Selective consumers (e.g. `fetch_traces=true, fetch_deltas=false`) seek directly to and
+//!        decompress ONLY `meta_zstd` and the requested stream frames.
+//!      - **8-byte Chunk Trailer:**
+//!        - `[0..4]`: `u32 LE chunk_crc32` (IEEE 802.3 CRC-32 over 32B chunk header + all Zstd frames)
+//!        - `[4..8]`: `u32 LE chunk_total_bytes` (`32 + sum(comp_lens) + 8`)
+//!    - **32-byte Sealed Segment Footer** (appended on stride rotation / explicit seal):
+//!      - `[0..8]`: `u64 LE total_chunks`
+//!      - `[8..12]`: `u32 LE last_bn`
+//!      - `[12..16]`: `u32 LE stream_mask` (union of all stream bits present in the segment)
+//!      - `[16..24]`: `u64 LE embedded_idx_off` (`0` when `.zidx` is external)
+//!      - `[24..28]`: `u32 LE footer_crc32` (IEEE 802.3 CRC-32 over `[0..24]`)
+//!      - `[28..32]`: magic `"ENDZ"`
+//!    - **16-byte `.zidx` Chunk Index Entry** at `((bn - seg_first_bn) / frame_blocks) * 16`:
+//!      - `[0..8]`: `u64 LE chunk_offset`
+//!      - `[8..12]`: `u32 LE chunk_total_bytes`
+//!      - `[12..14]`: `u16 LE block_count`
+//!      - `[14..16]`: `u16 LE stream_mask`
+//!
+//! # Safety & Recovery Invariants
+//! - Single-writer lock via `<dir>/.antelope.lock` using `std::fs::File::try_lock()`.
+//! - `O(1)` sealed-segment startup validation (reads only 32B header + 32B footer + `.zidx` size).
+//! - `O(1)` active-segment tail check via `.zidx` last entry + tail chunk CRC, plus tiny `tip.wal`.
+//! - Windows-safe rotation & replacement: always `sync_all()` and close active handles before `rename()`.
+//! - Cross-filesystem archival fallback (`EXDEV` / `CrossesDevices`) via temp-copy + `sync_all()` + atomic `rename()` + `unlink()`.
+//! - Bounded open segment FD LRU pool (default 8) and bounded stream-aware decoded-chunk LRU cache
+//!   (default 8 chunks / 32 MiB) so sequential reads decompress each 64-block chunk once.
+//! - Strict decompression-bomb defense via `Read::take(limit + 1)`, bounded Zstd window size,
+//!   exact length checks, trailing-byte rejection, and xxHash64 Zstd content-checksum verification.
+
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use antelope_finality::crc32_ieee;
+use antelope_primitives::Checksum256;
+use ruzstd::decoding::StreamingDecoder;
+use ruzstd::encoding::{CompressionLevel, FrameCompressor};
+use thiserror::Error;
+
+use crate::ship_server::{BlockPosition, ShipBlockRecord};
+
+/// 8-byte file header magic for `native` v2 block segments (`.zblk`).
+pub const BLOCK_ZSEG_MAGIC: [u8; 8] = *b"ANTBLKZ2";
+
+/// 8-byte file header magic for `native` v2 SHiP multi-stream segments (`.zseg`).
+pub const SHIP_ZSEG_MAGIC: [u8; 8] = *b"ANTSHPZ2";
+
+/// 8-byte file header magic for the hot unsealed/reversible tail WAL (`*_tip.wal`).
+pub const TIP_WAL_MAGIC: [u8; 8] = *b"ANTTIPW2";
+
+/// 4-byte chunk header magic (`"CHNK"`).
+pub const CHUNK_MAGIC: [u8; 4] = *b"CHNK";
+
+/// 4-byte sealed segment footer magic (`"ENDZ"`).
+pub const FOOTER_MAGIC: [u8; 4] = *b"ENDZ";
+
+/// Current on-disk format version for `ANTBLKZ2`, `ANTSHPZ2`, and `ANTTIPW2`.
+pub const ZSEG_FORMAT_VERSION: u32 = 2;
+
+/// Codec identifier for standard RFC 8878 Zstandard frames.
+pub const ZSEG_CODEC_ZSTD: u32 = 1;
+
+/// Segment header flag indicating the segment has been sealed with a 32-byte footer.
+pub const ZSEG_FLAG_SEALED: u32 = 1 << 16;
+
+/// Exact file header size in bytes (`32`).
+pub const ZSEG_FILE_HEADER_BYTES: usize = 32;
+
+/// Exact chunk header size in bytes (`32`).
+pub const ZSEG_CHUNK_HEADER_BYTES: usize = 32;
+
+/// Exact chunk trailer size in bytes (`8`).
+pub const ZSEG_CHUNK_TRAILER_BYTES: usize = 8;
+
+/// Exact sealed footer size in bytes (`32`).
+pub const ZSEG_FOOTER_BYTES: usize = 32;
+
+/// Exact `.zidx` chunk index entry size in bytes (`16`).
+pub const ZIDX_ENTRY_BYTES: usize = 16;
+
+/// Default number of blocks grouped into each columnar Zstd chunk (`64`).
+pub const DEFAULT_FRAME_BLOCKS: u32 = 64;
+
+/// Maximum supported `frame_blocks` value (`1024`, must be power of 2).
+pub const MAX_FRAME_BLOCKS: u32 = 1_024;
+
+/// Default stride length in blocks (`1_000_000`).
+pub const DEFAULT_STRIDE: u32 = 1_000_000;
+
+/// Default maximum open sealed segment FD handles retained in the LRU pool.
+pub const DEFAULT_MAX_OPEN_SEGMENTS: usize = 8;
+
+/// Default maximum decoded chunks retained in the per-store LRU cache.
+pub const DEFAULT_CHUNK_CACHE_ENTRIES: usize = 8;
+
+/// Default strict RAM byte budget for the decoded-chunk LRU cache (`32 MiB`).
+pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default hard upper bound on decompressed bytes for a single block stream (`64 MiB`).
+pub const MAX_ZSTD_BLOCK_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default hard upper bound on decompressed bytes for a single SHiP stream (`256 MiB`).
+pub const MAX_ZSTD_SHIP_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+const LOCK_FILENAME: &str = ".antelope.lock";
+
+const TIP_WAL_HEADER_BYTES: usize = 32;
+const TIP_RECORD_HEADER_BYTES: usize = 128;
+const TIP_RECORD_TRAILER_BYTES: usize = 4;
+const TIP_WAL_FLAG_REWIND: u32 = 1 << 0;
+
+const BLOCK_META_HEADER_BYTES: usize = 4;
+const BLOCK_META_ENTRY_BYTES: usize = 36;
+const BLOCK_META_KIND_TAG: u16 = 1;
+
+const SHIP_META_HEADER_BYTES: usize = 4;
+const SHIP_META_ENTRY_BYTES: usize = 120;
+const SHIP_META_KIND_TAG: u16 = 2;
+
+const REC_FLAG_HAS_PREV_BLOCK_ID: u16 = 1 << 0;
+const REC_FLAG_HAS_RAW_BLOCK: u16 = 1 << 1;
+const REC_FLAG_HAS_TRACES: u16 = 1 << 2;
+const REC_FLAG_HAS_DELTAS: u16 = 1 << 3;
+const REC_FLAG_HAS_FINALITY_DATA: u16 = 1 << 4;
+const ALL_REC_FLAGS: u16 = REC_FLAG_HAS_PREV_BLOCK_ID
+    | REC_FLAG_HAS_RAW_BLOCK
+    | REC_FLAG_HAS_TRACES
+    | REC_FLAG_HAS_DELTAS
+    | REC_FLAG_HAS_FINALITY_DATA;
+
+const MAX_CHUNK_COMPRESSED_BYTES: u64 = (MAX_ZSTD_SHIP_PAYLOAD_BYTES as u64) + 1024 * 1024;
+const MAX_ZSTD_DECODER_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_ZSTD_DECODER_WINDOW_BYTES: u64 = 128 * 1024;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Errors raised by [`ZstdSegmentStore`] and low-level Zstd segment helpers.
+#[derive(Debug, Error)]
+pub enum ZstdSegmentError {
+    /// Filesystem I/O failure.
+    #[error("Zstd segment I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// On-disk header, chunk, footer, CRC-32, index, WAL, or Zstd frame corruption.
+    #[error("corrupt Zstd segment data: {0}")]
+    Corrupt(String),
+    /// Directory is locked by another writer process.
+    #[error("Zstd segment directory is already locked by another writer: {0}")]
+    Locked(PathBuf),
+    /// Invalid configuration parameter.
+    #[error("invalid Zstd segment configuration: {0}")]
+    InvalidConfig(String),
+    /// Attempted to append a non-contiguous block number.
+    #[error("non-contiguous block append: expected block {expected}, got {actual}")]
+    NonContiguous {
+        /// Expected next sequential block number.
+        expected: u32,
+        /// Supplied block number.
+        actual: u32,
+    },
+    /// Stored block ID did not match expected block ID.
+    #[error("block ID mismatch: expected {expected}, got {actual}")]
+    BlockIdMismatch {
+        /// Expected block ID.
+        expected: Checksum256,
+        /// Observed block ID.
+        actual: Checksum256,
+    },
+    /// Attempted to mutate a store opened in read-only mode.
+    #[error("Zstd segment store is opened read-only")]
+    ReadOnly,
+}
+
+/// Segment kind selecting between `ANTBLKZ2` block segments and `ANTSHPZ2` SHiP segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SegmentKind {
+    /// Signed-block segment (`ANTBLKZ2`, `.zblk` / `.zidx`, `blocks_tip.wal`).
+    Blocks,
+    /// Multi-stream SHiP segment (`ANTSHPZ2`, `.zseg` / `.zidx`, `ship_tip.wal`).
+    Ship,
+}
+
+impl SegmentKind {
+    /// Returns the 8-byte file header magic for this segment kind.
+    #[must_use]
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::Blocks => BLOCK_ZSEG_MAGIC,
+            Self::Ship => SHIP_ZSEG_MAGIC,
+        }
+    }
+
+    /// Returns the numeric kind tag used in `tip.wal` headers.
+    #[must_use]
+    const fn wal_kind_tag(self) -> u32 {
+        match self {
+            Self::Blocks => 1,
+            Self::Ship => 2,
+        }
+    }
+
+    /// Returns the filename prefix (`"blocks"` or `"ship"`).
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Blocks => "blocks",
+            Self::Ship => "ship",
+        }
+    }
+
+    /// Returns the segment data file extension (`"zblk"` or `"zseg"`).
+    #[must_use]
+    pub const fn data_ext(self) -> &'static str {
+        match self {
+            Self::Blocks => "zblk",
+            Self::Ship => "zseg",
+        }
+    }
+
+    #[must_use]
+    fn active_data_filename(self) -> String {
+        format!("{}_active.{}", self.prefix(), self.data_ext())
+    }
+
+    #[must_use]
+    fn active_index_filename(self) -> String {
+        format!("{}_active.zidx", self.prefix())
+    }
+
+    #[must_use]
+    fn tip_wal_filename(self) -> String {
+        format!("{}_tip.wal", self.prefix())
+    }
+
+    #[must_use]
+    fn rotated_data_filename(self, first_bn: u32, last_bn: u32) -> String {
+        format!("{}-{first_bn}-{last_bn}.{}", self.prefix(), self.data_ext())
+    }
+
+    #[must_use]
+    fn rotated_index_filename(self, first_bn: u32, last_bn: u32) -> String {
+        format!("{}-{first_bn}-{last_bn}.zidx", self.prefix())
+    }
+}
+
+/// Bitmask of columnar payload streams stored inside a chunk or requested by a reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct StreamMask(u16);
+
+impl StreamMask {
+    /// Empty mask (metadata only; no payload streams decompressed).
+    pub const NONE: Self = Self(0);
+    /// Raw `fc::raw`-encoded `signed_block` stream (`raw_zstd`).
+    pub const RAW_BLOCK: Self = Self(1 << 0);
+    /// Spring SHiP `transaction_trace[]` stream (`trace_zstd`).
+    pub const TRACES: Self = Self(1 << 1);
+    /// Spring SHiP `table_delta[]` stream (`delta_zstd`).
+    pub const DELTAS: Self = Self(1 << 2);
+    /// Spring SHiP `finality_data_t` stream (`finality_zstd`).
+    pub const FINALITY_DATA: Self = Self(1 << 3);
+    /// All four payload streams.
+    pub const ALL: Self =
+        Self(Self::RAW_BLOCK.0 | Self::TRACES.0 | Self::DELTAS.0 | Self::FINALITY_DATA.0);
+    /// Standard SHiP streams without duplicate `raw_block` (`TRACES | DELTAS | FINALITY_DATA`).
+    pub const SHIP_DEFAULT: Self = Self(Self::TRACES.0 | Self::DELTAS.0 | Self::FINALITY_DATA.0);
+
+    /// Constructs a [`StreamMask`] from raw `u16` bits, rejecting unknown bits.
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        if (bits & !Self::ALL.0) != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    /// Constructs a [`StreamMask`] from individual boolean flags.
+    #[must_use]
+    pub const fn from_flags(
+        raw_block: bool,
+        traces: bool,
+        deltas: bool,
+        finality_data: bool,
+    ) -> Self {
+        let mut bits = 0u16;
+        if raw_block {
+            bits |= Self::RAW_BLOCK.0;
+        }
+        if traces {
+            bits |= Self::TRACES.0;
+        }
+        if deltas {
+            bits |= Self::DELTAS.0;
+        }
+        if finality_data {
+            bits |= Self::FINALITY_DATA.0;
+        }
+        Self(bits)
+    }
+
+    /// Returns the raw `u16` bitmask.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Returns `true` if `self` contains all bits in `other`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if `self` shares at least one bit with `other`.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns the bitwise intersection of `self` and `other`.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+/// Configuration for [`ZstdSegmentStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZstdSegmentConfig {
+    /// Segment kind (`Blocks` = `ANTBLKZ2` or `Ship` = `ANTSHPZ2`).
+    pub kind: SegmentKind,
+    /// Optional directory for rotated sealed segments (relative to store `dir` or absolute).
+    /// When `None`, defaults to `dir` for `Blocks` and `dir/retained` for `Ship`.
+    pub retained_dir: Option<PathBuf>,
+    /// Optional cold archival directory for evicted segments (`None` => `O(1)` `remove_file()`).
+    pub archive_dir: Option<PathBuf>,
+    /// Rotate sealed segment after appending `bn` when `bn % stride == 0` (`0` = unsegmented).
+    pub stride: u32,
+    /// Maximum number of sealed rotated segments retained (`None` = unlimited).
+    pub max_retained_files: Option<usize>,
+    /// Sliding block retention window (`None` or `Some(0)` = unlimited).
+    pub retain_blocks: Option<u32>,
+    /// Number of blocks packed into each columnar Zstd chunk (power of 2 in `1..=1024`, default `64`).
+    pub frame_blocks: u32,
+    /// Zstd compression level (`0..=19`, default `3`; `0` = uncompressed RFC 8878 frame,
+    /// `1..=19` = `ruzstd` `CompressionLevel::Fastest`).
+    pub compression_level: u8,
+    /// Enabled payload streams (blocks always force `RAW_BLOCK`).
+    pub enabled_streams: StreamMask,
+    /// Whether appends call `sync_data()` immediately (default `true`).
+    pub sync_on_append: bool,
+    /// Maximum open sealed segment FD handles retained in the LRU cache (default `8`).
+    pub max_open_segments: usize,
+    /// Maximum decoded chunks retained in the LRU cache (default `8`).
+    pub chunk_cache_entries: usize,
+    /// Maximum decoded bytes retained across the chunk LRU cache (default `32 MiB`).
+    pub chunk_cache_bytes: usize,
+    /// Hard decompression cap per stream frame (default `64 MiB` for Blocks, `256 MiB` for SHiP).
+    pub max_decompressed_stream_bytes: usize,
+    /// Open strictly read-only without acquiring `.antelope.lock` or modifying files.
+    pub read_only: bool,
+}
+
+impl ZstdSegmentConfig {
+    /// Default configuration for `ANTBLKZ2` block stride segments.
+    #[must_use]
+    pub fn blocks_default() -> Self {
+        Self {
+            kind: SegmentKind::Blocks,
+            retained_dir: None,
+            archive_dir: None,
+            stride: DEFAULT_STRIDE,
+            max_retained_files: None,
+            retain_blocks: None,
+            frame_blocks: DEFAULT_FRAME_BLOCKS,
+            compression_level: 3,
+            enabled_streams: StreamMask::RAW_BLOCK,
+            sync_on_append: true,
+            max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
+            chunk_cache_entries: DEFAULT_CHUNK_CACHE_ENTRIES,
+            chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
+            max_decompressed_stream_bytes: MAX_ZSTD_BLOCK_PAYLOAD_BYTES,
+            read_only: false,
+        }
+    }
+
+    /// Default configuration for `ANTSHPZ2` multi-stream SHiP stride segments
+    /// (`store_raw_block = false` by default to eliminate duplicate block storage).
+    #[must_use]
+    pub fn ship_default() -> Self {
+        Self {
+            kind: SegmentKind::Ship,
+            retained_dir: Some(PathBuf::from("retained")),
+            archive_dir: None,
+            stride: DEFAULT_STRIDE,
+            max_retained_files: None,
+            retain_blocks: None,
+            frame_blocks: DEFAULT_FRAME_BLOCKS,
+            compression_level: 3,
+            enabled_streams: StreamMask::SHIP_DEFAULT,
+            sync_on_append: true,
+            max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
+            chunk_cache_entries: DEFAULT_CHUNK_CACHE_ENTRIES,
+            chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
+            max_decompressed_stream_bytes: MAX_ZSTD_SHIP_PAYLOAD_BYTES,
+            read_only: false,
+        }
+    }
+
+    /// Validates configuration invariants.
+    pub fn validate(&self) -> Result<(), ZstdSegmentError> {
+        if self.frame_blocks == 0
+            || self.frame_blocks > MAX_FRAME_BLOCKS
+            || !self.frame_blocks.is_power_of_two()
+        {
+            return Err(ZstdSegmentError::InvalidConfig(format!(
+                "frame_blocks must be a power of 2 in 1..={MAX_FRAME_BLOCKS}, got {}",
+                self.frame_blocks
+            )));
+        }
+        if self.compression_level > 19 {
+            return Err(ZstdSegmentError::InvalidConfig(format!(
+                "compression_level must be in 0..=19, got {}",
+                self.compression_level
+            )));
+        }
+        if self.max_open_segments == 0 {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "max_open_segments must be >= 1".into(),
+            ));
+        }
+        if self.max_decompressed_stream_bytes == 0 {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "max_decompressed_stream_bytes must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes effective stride after applying the `retain_blocks` auto-clamp rule:
+    /// when `retain_blocks` is set smaller than `stride`, clamps
+    /// `effective_stride = min(stride, max(retain_blocks / 4, frame_blocks))`
+    /// so disk usage stays bounded within `~1.25x retain_blocks` via `O(1)` segment eviction.
+    #[must_use]
+    pub fn effective_stride(&self) -> u32 {
+        let retain = self.retain_blocks.filter(|&r| r > 0);
+        match (self.stride, retain) {
+            (0, None) => 0,
+            (0, Some(r)) => (r / 4).max(self.frame_blocks),
+            (s, None) => s,
+            (s, Some(r)) if r < s => s.min((r / 4).max(self.frame_blocks)),
+            (s, Some(_)) => s,
+        }
+    }
+
+    #[must_use]
+    fn resolved_retained_dir(&self, base_dir: &Path) -> PathBuf {
+        match &self.retained_dir {
+            None => base_dir.to_path_buf(),
+            Some(p) if p.as_os_str().is_empty() => base_dir.to_path_buf(),
+            Some(p) if p.is_absolute() => p.clone(),
+            Some(p) => base_dir.join(p),
+        }
+    }
+
+    #[must_use]
+    fn resolved_archive_dir(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.archive_dir.as_ref().and_then(|p| {
+            if p.as_os_str().is_empty() {
+                None
+            } else if p.is_absolute() {
+                Some(p.clone())
+            } else {
+                Some(base_dir.join(p))
+            }
+        })
+    }
+
+    #[must_use]
+    const fn effective_streams(&self) -> StreamMask {
+        match self.kind {
+            SegmentKind::Blocks => StreamMask::RAW_BLOCK,
+            SegmentKind::Ship => self.enabled_streams,
+        }
+    }
+}
+
+/// Summary metrics reported by [`ZstdSegmentStore::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZstdSegmentStats {
+    /// First physical block number stored (`0` when empty).
+    pub first_block_num: u32,
+    /// Inclusive first block number visible within the active retention window (`0` when empty).
+    pub begin_block_num: u32,
+    /// Exclusive one-past-last block number visible within the active retention window (`0` when empty).
+    pub end_block_num: u32,
+    /// Highest block number stored (`0` when empty).
+    pub last_block_num: u32,
+    /// Number of sealed rotated segments in `retained_dir`.
+    pub sealed_segment_count: usize,
+    /// Number of committed columnar chunks in the active segment.
+    pub active_chunk_count: u64,
+    /// Number of unsealed/reversible blocks currently residing in `tip.wal`.
+    pub tip_block_count: u64,
+    /// Total physical blocks across sealed segments, active chunks, and `tip.wal`.
+    pub total_block_count: u64,
+    /// Number of blocks currently visible inside `[begin_block_num, end_block_num)`.
+    pub retained_block_count: u64,
+    /// Total bytes occupied by sealed rotated segments (`.zblk`/`.zseg` + `.zidx`).
+    pub sealed_bytes: u64,
+    /// Current active segment data file size in bytes.
+    pub active_zseg_bytes: u64,
+    /// Current active segment `.zidx` file size in bytes.
+    pub active_zidx_bytes: u64,
+    /// Current `tip.wal` file size in bytes.
+    pub tip_wal_bytes: u64,
+    /// Total on-disk bytes across all files managed by this store.
+    pub total_bytes: u64,
+    /// Bytes truncated during crash recovery on open (`0` if clean).
+    pub truncated_tail_bytes: u64,
+    /// Number of `.zidx` files automatically rebuilt on open (`0` if clean).
+    pub rebuilt_index_count: usize,
+}
+
+/// Read-path cache & selective decompression counters reported by [`ZstdSegmentStore::read_metrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZstdReadMetrics {
+    /// Number of chunk lookups served directly from the decoded-chunk LRU cache.
+    pub chunk_cache_hits: u64,
+    /// Number of chunk lookups that missed the decoded-chunk LRU cache.
+    pub chunk_cache_misses: u64,
+    /// Number of `meta_zstd` frames decompressed.
+    pub meta_frames_decompressed: u64,
+    /// Number of `raw_zstd` frames decompressed.
+    pub raw_frames_decompressed: u64,
+    /// Number of `trace_zstd` frames decompressed.
+    pub trace_frames_decompressed: u64,
+    /// Number of `delta_zstd` frames decompressed.
+    pub delta_frames_decompressed: u64,
+    /// Number of `finality_zstd` frames decompressed.
+    pub finality_frames_decompressed: u64,
+}
+
+/// Summary returned by [`verify_sealed_segment`] after `O(1)` 32B header + 32B footer verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedSegmentSummary {
+    /// Segment kind (`Blocks` or `Ship`).
+    pub kind: SegmentKind,
+    /// First block number stored in the segment.
+    pub first_block_num: u32,
+    /// Last block number stored in the segment.
+    pub last_block_num: u32,
+    /// Configured `frame_blocks` recorded in the 32-byte header.
+    pub frame_blocks: u32,
+    /// Total number of chunks recorded in the 32-byte sealed footer.
+    pub total_chunks: u64,
+    /// Union of stream masks present in the segment.
+    pub stream_mask: StreamMask,
+    /// Total segment file length in bytes.
+    pub file_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct AtomicReadMetrics {
+    chunk_cache_hits: AtomicU64,
+    chunk_cache_misses: AtomicU64,
+    meta_frames_decompressed: AtomicU64,
+    raw_frames_decompressed: AtomicU64,
+    trace_frames_decompressed: AtomicU64,
+    delta_frames_decompressed: AtomicU64,
+    finality_frames_decompressed: AtomicU64,
+}
+
+impl AtomicReadMetrics {
+    fn snapshot(&self) -> ZstdReadMetrics {
+        ZstdReadMetrics {
+            chunk_cache_hits: self.chunk_cache_hits.load(Ordering::Relaxed),
+            chunk_cache_misses: self.chunk_cache_misses.load(Ordering::Relaxed),
+            meta_frames_decompressed: self.meta_frames_decompressed.load(Ordering::Relaxed),
+            raw_frames_decompressed: self.raw_frames_decompressed.load(Ordering::Relaxed),
+            trace_frames_decompressed: self.trace_frames_decompressed.load(Ordering::Relaxed),
+            delta_frames_decompressed: self.delta_frames_decompressed.load(Ordering::Relaxed),
+            finality_frames_decompressed: self.finality_frames_decompressed.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.chunk_cache_hits.store(0, Ordering::Relaxed);
+        self.chunk_cache_misses.store(0, Ordering::Relaxed);
+        self.meta_frames_decompressed.store(0, Ordering::Relaxed);
+        self.raw_frames_decompressed.store(0, Ordering::Relaxed);
+        self.trace_frames_decompressed.store(0, Ordering::Relaxed);
+        self.delta_frames_decompressed.store(0, Ordering::Relaxed);
+        self.finality_frames_decompressed
+            .store(0, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level RFC 8878 Zstandard compression & bomb-guarded decompression
+// ---------------------------------------------------------------------------
+
+/// Compresses `input` into a single standard RFC 8878 Zstandard frame using pure-Rust `ruzstd`.
+///
+/// Level `0` emits a valid uncompressed RFC 8878 frame (`CompressionLevel::Uncompressed`);
+/// levels `1..=19` use `CompressionLevel::Fastest` (MIT pure-Rust, zero `unsafe`).
+/// With `ruzstd`'s default `hash` feature enabled, every frame carries an xxHash64 content
+/// checksum verified on decode.
+#[must_use]
+pub fn zstd_compress_frame(input: &[u8], level: u8) -> Vec<u8> {
+    let zstd_level = if level == 0 {
+        CompressionLevel::Uncompressed
+    } else {
+        CompressionLevel::Fastest
+    };
+    let mut output = Vec::with_capacity((input.len() / 2).max(64));
+    let mut compressor = FrameCompressor::new(zstd_level);
+    compressor.set_source(input);
+    compressor.set_drain(&mut output);
+    compressor.compress();
+    output
+}
+
+/// Decompresses a single RFC 8878 Zstandard frame with strict decompression-bomb protection.
+///
+/// Enforces:
+/// - Non-empty input frame.
+/// - Bounded Zstd window allocation (`<= 64 MiB`).
+/// - Strict `Read::take(cap + 1)` bound so malicious bombs abort immediately without OOM.
+/// - Exact output length verification when `expected_len` is supplied.
+/// - Complete frame termination (`is_finished()`) and zero trailing garbage bytes.
+/// - Zstd content checksum verification whenever the frame carries a content checksum.
+pub fn zstd_decompress_frame_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, ZstdSegmentError> {
+    if compressed.is_empty() {
+        return Err(ZstdSegmentError::Corrupt("empty Zstd frame slice".into()));
+    }
+    if let Some(exp) = expected_len
+        && exp > max_bytes
+    {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "expected Zstd decompressed length {exp} exceeds hard limit {max_bytes}"
+        )));
+    }
+    let cap = expected_len.map_or(max_bytes, |exp| exp.min(max_bytes));
+    let max_window =
+        (cap as u64).clamp(MIN_ZSTD_DECODER_WINDOW_BYTES, MAX_ZSTD_DECODER_WINDOW_BYTES);
+
+    let decoder = StreamingDecoder::new_with_max_window_size(compressed, max_window)
+        .map_err(|err| ZstdSegmentError::Corrupt(format!("invalid Zstd frame header: {err}")))?;
+    let limit = (cap as u64).saturating_add(1);
+    let mut limited = decoder.take(limit);
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|err| ZstdSegmentError::Corrupt(format!("Zstd frame decode failed: {err}")))?;
+
+    if out.len() > cap {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "Zstd decompression bomb rejected: output exceeded limit of {cap} bytes"
+        )));
+    }
+    if let Some(exp) = expected_len
+        && out.len() != exp
+    {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "Zstd decompressed payload length mismatch: expected {exp}, got {}",
+            out.len()
+        )));
+    }
+
+    let inner = limited.into_inner();
+    if !inner.decoder.is_finished() {
+        return Err(ZstdSegmentError::Corrupt(
+            "truncated Zstd frame (decoder did not reach end-of-frame)".into(),
+        ));
+    }
+    if !inner.get_ref().is_empty() {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "trailing {} unconsumed byte(s) after Zstd frame",
+            inner.get_ref().len()
+        )));
+    }
+    if let Some(stored_checksum) = inner.decoder.get_checksum_from_data() {
+        let computed = inner.decoder.get_calculated_checksum().ok_or_else(|| {
+            ZstdSegmentError::Corrupt("missing calculated Zstd content checksum".into())
+        })?;
+        if stored_checksum != computed {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "Zstd content checksum mismatch: stored 0x{stored_checksum:08x}, computed 0x{computed:08x}"
+            )));
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// On-disk binary headers, footers, index entries, and metadata codecs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileHeader {
+    kind: SegmentKind,
+    flags: u32,
+    first_block_num: u32,
+    frame_blocks: u32,
+    codec: u32,
+}
+
+impl FileHeader {
+    fn encode(self) -> [u8; ZSEG_FILE_HEADER_BYTES] {
+        let mut buf = [0u8; ZSEG_FILE_HEADER_BYTES];
+        buf[0..8].copy_from_slice(&self.kind.magic());
+        buf[8..12].copy_from_slice(&ZSEG_FORMAT_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.first_block_num.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.frame_blocks.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.codec.to_le_bytes());
+        let crc = crc32_ieee(&buf[0..28]);
+        buf[28..32].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    fn decode(buf: &[u8; ZSEG_FILE_HEADER_BYTES]) -> Result<Self, ZstdSegmentError> {
+        let kind = if buf[0..8] == BLOCK_ZSEG_MAGIC {
+            SegmentKind::Blocks
+        } else if buf[0..8] == SHIP_ZSEG_MAGIC {
+            SegmentKind::Ship
+        } else {
+            return Err(ZstdSegmentError::Corrupt(
+                "invalid Zstd segment file magic header".into(),
+            ));
+        };
+        let stored_crc = u32::from_le_bytes(buf[28..32].try_into().expect("4 bytes"));
+        let computed_crc = crc32_ieee(&buf[0..28]);
+        if stored_crc != computed_crc {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "segment header CRC-32 mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
+            )));
+        }
+        let version = u32::from_le_bytes(buf[8..12].try_into().expect("4 bytes"));
+        if version != ZSEG_FORMAT_VERSION {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unsupported Zstd segment version {version}"
+            )));
+        }
+        let flags = u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes"));
+        let allowed_flags = u32::from(StreamMask::ALL.bits()) | ZSEG_FLAG_SEALED;
+        if (flags & !allowed_flags) != 0 {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unknown Zstd segment header flags 0x{flags:08x}"
+            )));
+        }
+        let first_block_num = u32::from_le_bytes(buf[16..20].try_into().expect("4 bytes"));
+        let frame_blocks = u32::from_le_bytes(buf[20..24].try_into().expect("4 bytes"));
+        if frame_blocks == 0 || frame_blocks > MAX_FRAME_BLOCKS || !frame_blocks.is_power_of_two() {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "invalid frame_blocks {frame_blocks} in segment header"
+            )));
+        }
+        let codec = u32::from_le_bytes(buf[24..28].try_into().expect("4 bytes"));
+        if codec != ZSEG_CODEC_ZSTD {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unsupported Zstd segment codec {codec}"
+            )));
+        }
+        Ok(Self {
+            kind,
+            flags,
+            first_block_num,
+            frame_blocks,
+            codec,
+        })
+    }
+
+    const fn is_sealed(self) -> bool {
+        (self.flags & ZSEG_FLAG_SEALED) != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkHeader {
+    first_bn: u32,
+    block_count: u16,
+    stream_mask: StreamMask,
+    meta_comp_len: u32,
+    raw_comp_len: u32,
+    trace_comp_len: u32,
+    delta_comp_len: u32,
+    finality_comp_len: u32,
+}
+
+impl ChunkHeader {
+    fn encode(self) -> [u8; ZSEG_CHUNK_HEADER_BYTES] {
+        let mut buf = [0u8; ZSEG_CHUNK_HEADER_BYTES];
+        buf[0..4].copy_from_slice(&CHUNK_MAGIC);
+        buf[4..8].copy_from_slice(&self.first_bn.to_le_bytes());
+        buf[8..10].copy_from_slice(&self.block_count.to_le_bytes());
+        buf[10..12].copy_from_slice(&self.stream_mask.bits().to_le_bytes());
+        buf[12..16].copy_from_slice(&self.meta_comp_len.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.raw_comp_len.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.trace_comp_len.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.delta_comp_len.to_le_bytes());
+        buf[28..32].copy_from_slice(&self.finality_comp_len.to_le_bytes());
+        buf
+    }
+
+    fn decode(
+        buf: &[u8; ZSEG_CHUNK_HEADER_BYTES],
+        frame_blocks: u32,
+    ) -> Result<Self, ZstdSegmentError> {
+        if buf[0..4] != CHUNK_MAGIC {
+            return Err(ZstdSegmentError::Corrupt(
+                "invalid chunk magic header".into(),
+            ));
+        }
+        let first_bn = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
+        let block_count = u16::from_le_bytes(buf[8..10].try_into().expect("2 bytes"));
+        let mask_raw = u16::from_le_bytes(buf[10..12].try_into().expect("2 bytes"));
+        let Some(stream_mask) = StreamMask::from_bits(mask_raw) else {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unknown stream_mask bits 0x{mask_raw:04x} in chunk header"
+            )));
+        };
+        if first_bn == 0 || block_count == 0 || u32::from(block_count) > frame_blocks {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "invalid chunk block range first_bn={first_bn}, block_count={block_count}, frame_blocks={frame_blocks}"
+            )));
+        }
+        let meta_comp_len = u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes"));
+        let raw_comp_len = u32::from_le_bytes(buf[16..20].try_into().expect("4 bytes"));
+        let trace_comp_len = u32::from_le_bytes(buf[20..24].try_into().expect("4 bytes"));
+        let delta_comp_len = u32::from_le_bytes(buf[24..28].try_into().expect("4 bytes"));
+        let finality_comp_len = u32::from_le_bytes(buf[28..32].try_into().expect("4 bytes"));
+
+        if meta_comp_len == 0 {
+            return Err(ZstdSegmentError::Corrupt(
+                "chunk header has zero meta_comp_len".into(),
+            ));
+        }
+        let checks = [
+            (StreamMask::RAW_BLOCK, raw_comp_len, "raw"),
+            (StreamMask::TRACES, trace_comp_len, "trace"),
+            (StreamMask::DELTAS, delta_comp_len, "delta"),
+            (StreamMask::FINALITY_DATA, finality_comp_len, "finality"),
+        ];
+        for (bit, len, name) in checks {
+            if stream_mask.contains(bit) != (len > 0) {
+                return Err(ZstdSegmentError::Corrupt(format!(
+                    "chunk header stream_mask/length mismatch for {name}: mask={}, len={len}",
+                    stream_mask.contains(bit)
+                )));
+            }
+        }
+
+        let hdr = Self {
+            first_bn,
+            block_count,
+            stream_mask,
+            meta_comp_len,
+            raw_comp_len,
+            trace_comp_len,
+            delta_comp_len,
+            finality_comp_len,
+        };
+        let _ = hdr.total_bytes()?;
+        Ok(hdr)
+    }
+
+    fn total_bytes(self) -> Result<u32, ZstdSegmentError> {
+        let sum = (ZSEG_CHUNK_HEADER_BYTES as u64)
+            + u64::from(self.meta_comp_len)
+            + u64::from(self.raw_comp_len)
+            + u64::from(self.trace_comp_len)
+            + u64::from(self.delta_comp_len)
+            + u64::from(self.finality_comp_len)
+            + (ZSEG_CHUNK_TRAILER_BYTES as u64);
+        if sum > MAX_CHUNK_COMPRESSED_BYTES || sum > u64::from(u32::MAX) {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "chunk total byte size {sum} exceeds maximum {MAX_CHUNK_COMPRESSED_BYTES}"
+            )));
+        }
+        Ok(sum as u32)
+    }
+
+    const fn meta_offset(self, chunk_offset: u64) -> u64 {
+        chunk_offset + (ZSEG_CHUNK_HEADER_BYTES as u64)
+    }
+
+    const fn raw_offset(self, chunk_offset: u64) -> u64 {
+        self.meta_offset(chunk_offset) + (self.meta_comp_len as u64)
+    }
+
+    const fn trace_offset(self, chunk_offset: u64) -> u64 {
+        self.raw_offset(chunk_offset) + (self.raw_comp_len as u64)
+    }
+
+    const fn delta_offset(self, chunk_offset: u64) -> u64 {
+        self.trace_offset(chunk_offset) + (self.trace_comp_len as u64)
+    }
+
+    const fn finality_offset(self, chunk_offset: u64) -> u64 {
+        self.delta_offset(chunk_offset) + (self.delta_comp_len as u64)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SealedFooter {
+    total_chunks: u64,
+    last_bn: u32,
+    stream_mask: StreamMask,
+    embedded_idx_off: u64,
+}
+
+impl SealedFooter {
+    fn encode(self) -> [u8; ZSEG_FOOTER_BYTES] {
+        let mut buf = [0u8; ZSEG_FOOTER_BYTES];
+        buf[0..8].copy_from_slice(&self.total_chunks.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.last_bn.to_le_bytes());
+        buf[12..16].copy_from_slice(&u32::from(self.stream_mask.bits()).to_le_bytes());
+        buf[16..24].copy_from_slice(&self.embedded_idx_off.to_le_bytes());
+        let crc = crc32_ieee(&buf[0..24]);
+        buf[24..28].copy_from_slice(&crc.to_le_bytes());
+        buf[28..32].copy_from_slice(&FOOTER_MAGIC);
+        buf
+    }
+
+    fn decode(buf: &[u8; ZSEG_FOOTER_BYTES]) -> Result<Self, ZstdSegmentError> {
+        if buf[28..32] != FOOTER_MAGIC {
+            return Err(ZstdSegmentError::Corrupt(
+                "invalid sealed segment footer magic (expected ENDZ)".into(),
+            ));
+        }
+        let stored_crc = u32::from_le_bytes(buf[24..28].try_into().expect("4 bytes"));
+        let computed_crc = crc32_ieee(&buf[0..24]);
+        if stored_crc != computed_crc {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "sealed segment footer CRC-32 mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
+            )));
+        }
+        let total_chunks = u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes"));
+        let last_bn = u32::from_le_bytes(buf[8..12].try_into().expect("4 bytes"));
+        let mask_u32 = u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes"));
+        let mask_u16 = u16::try_from(mask_u32).map_err(|_| {
+            ZstdSegmentError::Corrupt(format!("invalid footer stream_mask 0x{mask_u32:08x}"))
+        })?;
+        let Some(stream_mask) = StreamMask::from_bits(mask_u16) else {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unknown footer stream_mask bits 0x{mask_u16:04x}"
+            )));
+        };
+        let embedded_idx_off = u64::from_le_bytes(buf[16..24].try_into().expect("8 bytes"));
+        Ok(Self {
+            total_chunks,
+            last_bn,
+            stream_mask,
+            embedded_idx_off,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZidxEntry {
+    chunk_offset: u64,
+    chunk_total_bytes: u32,
+    block_count: u16,
+    stream_mask: StreamMask,
+}
+
+impl ZidxEntry {
+    fn encode(self) -> [u8; ZIDX_ENTRY_BYTES] {
+        let mut buf = [0u8; ZIDX_ENTRY_BYTES];
+        buf[0..8].copy_from_slice(&self.chunk_offset.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.chunk_total_bytes.to_le_bytes());
+        buf[12..14].copy_from_slice(&self.block_count.to_le_bytes());
+        buf[14..16].copy_from_slice(&self.stream_mask.bits().to_le_bytes());
+        buf
+    }
+
+    fn decode(buf: &[u8; ZIDX_ENTRY_BYTES], frame_blocks: u32) -> Result<Self, ZstdSegmentError> {
+        let chunk_offset = u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes"));
+        let chunk_total_bytes = u32::from_le_bytes(buf[8..12].try_into().expect("4 bytes"));
+        let block_count = u16::from_le_bytes(buf[12..14].try_into().expect("2 bytes"));
+        let mask_raw = u16::from_le_bytes(buf[14..16].try_into().expect("2 bytes"));
+        let Some(stream_mask) = StreamMask::from_bits(mask_raw) else {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "invalid stream_mask 0x{mask_raw:04x} in .zidx entry"
+            )));
+        };
+        if chunk_offset < ZSEG_FILE_HEADER_BYTES as u64
+            || (chunk_total_bytes as usize) < ZSEG_CHUNK_HEADER_BYTES + ZSEG_CHUNK_TRAILER_BYTES
+            || block_count == 0
+            || u32::from(block_count) > frame_blocks
+        {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "invalid .zidx entry offset={chunk_offset} len={chunk_total_bytes} count={block_count}"
+            )));
+        }
+        Ok(Self {
+            chunk_offset,
+            chunk_total_bytes,
+            block_count,
+            stream_mask,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TipWalHeader {
+    kind: SegmentKind,
+    flags: u32,
+    first_block_num: u32,
+    rewind_target_bn: u32,
+}
+
+impl TipWalHeader {
+    fn encode(self) -> [u8; TIP_WAL_HEADER_BYTES] {
+        let mut buf = [0u8; TIP_WAL_HEADER_BYTES];
+        buf[0..8].copy_from_slice(&TIP_WAL_MAGIC);
+        buf[8..12].copy_from_slice(&ZSEG_FORMAT_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.kind.wal_kind_tag().to_le_bytes());
+        buf[16..20].copy_from_slice(&self.flags.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.first_block_num.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.rewind_target_bn.to_le_bytes());
+        let crc = crc32_ieee(&buf[0..28]);
+        buf[28..32].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    fn decode(
+        buf: &[u8; TIP_WAL_HEADER_BYTES],
+        expected_kind: SegmentKind,
+    ) -> Result<Self, ZstdSegmentError> {
+        if buf[0..8] != TIP_WAL_MAGIC {
+            return Err(ZstdSegmentError::Corrupt(
+                "invalid tip.wal magic header".into(),
+            ));
+        }
+        let stored_crc = u32::from_le_bytes(buf[28..32].try_into().expect("4 bytes"));
+        let computed_crc = crc32_ieee(&buf[0..28]);
+        if stored_crc != computed_crc {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "tip.wal header CRC-32 mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
+            )));
+        }
+        let version = u32::from_le_bytes(buf[8..12].try_into().expect("4 bytes"));
+        if version != ZSEG_FORMAT_VERSION {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unsupported tip.wal version {version}"
+            )));
+        }
+        let kind_tag = u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes"));
+        if kind_tag != expected_kind.wal_kind_tag() {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "tip.wal kind mismatch: expected {}, got {kind_tag}",
+                expected_kind.wal_kind_tag()
+            )));
+        }
+        let flags = u32::from_le_bytes(buf[16..20].try_into().expect("4 bytes"));
+        if (flags & !TIP_WAL_FLAG_REWIND) != 0 {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "unknown tip.wal flags 0x{flags:08x}"
+            )));
+        }
+        let first_block_num = u32::from_le_bytes(buf[20..24].try_into().expect("4 bytes"));
+        let rewind_target_bn = u32::from_le_bytes(buf[24..28].try_into().expect("4 bytes"));
+        Ok(Self {
+            kind: expected_kind,
+            flags,
+            first_block_num,
+            rewind_target_bn,
+        })
+    }
+}
+
+/// Unified internal block/SHiP record stored in `tip.wal` and packed into columnar chunks.
+#[derive(Debug, Clone)]
+struct StoredRecord {
+    block_num: u32,
+    block_id: Checksum256,
+    prev_block_id: Option<Checksum256>,
+    last_irreversible: BlockPosition,
+    raw_block: Option<Vec<u8>>,
+    traces: Option<Vec<u8>>,
+    deltas: Option<Vec<u8>>,
+    finality_data: Option<Vec<u8>>,
+}
+
+impl StoredRecord {
+    fn from_block(block_num: u32, block_id: Checksum256, raw_block: &[u8]) -> Self {
+        Self {
+            block_num,
+            block_id,
+            prev_block_id: None,
+            last_irreversible: BlockPosition {
+                block_num,
+                block_id,
+            },
+            raw_block: Some(raw_block.to_vec()),
+            traces: None,
+            deltas: None,
+            finality_data: None,
+        }
+    }
+
+    fn from_ship(
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        enabled_streams: StreamMask,
+    ) -> Self {
+        Self {
+            block_num: record.block_num,
+            block_id: record.block_id,
+            prev_block_id: record.prev_block_id,
+            last_irreversible,
+            raw_block: if enabled_streams.contains(StreamMask::RAW_BLOCK) {
+                record.raw_block.clone()
+            } else {
+                None
+            },
+            traces: if enabled_streams.contains(StreamMask::TRACES) {
+                record.traces.clone()
+            } else {
+                None
+            },
+            deltas: if enabled_streams.contains(StreamMask::DELTAS) {
+                record.deltas.clone()
+            } else {
+                None
+            },
+            finality_data: if enabled_streams.contains(StreamMask::FINALITY_DATA) {
+                record.finality_data.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    fn record_flags(&self) -> u16 {
+        let mut flags = 0u16;
+        if self.prev_block_id.is_some() {
+            flags |= REC_FLAG_HAS_PREV_BLOCK_ID;
+        }
+        if self.raw_block.is_some() {
+            flags |= REC_FLAG_HAS_RAW_BLOCK;
+        }
+        if self.traces.is_some() {
+            flags |= REC_FLAG_HAS_TRACES;
+        }
+        if self.deltas.is_some() {
+            flags |= REC_FLAG_HAS_DELTAS;
+        }
+        if self.finality_data.is_some() {
+            flags |= REC_FLAG_HAS_FINALITY_DATA;
+        }
+        flags
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockMetaEntry {
+    rec_flags: u16,
+    block_id: Checksum256,
+    prev_block_id: Checksum256,
+    last_irreversible: BlockPosition,
+    raw_len: u32,
+    traces_len: u32,
+    deltas_len: u32,
+    finality_len: u32,
+    raw_offset: usize,
+    traces_offset: usize,
+    deltas_offset: usize,
+    finality_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+struct DecodedChunkMeta {
+    entries: Vec<BlockMetaEntry>,
+    total_raw_bytes: usize,
+    total_traces_bytes: usize,
+    total_deltas_bytes: usize,
+    total_finality_bytes: usize,
+}
+
+impl DecodedChunkMeta {
+    fn decode(
+        kind: SegmentKind,
+        bytes: &[u8],
+        expected_count: u16,
+        stream_mask: StreamMask,
+    ) -> Result<Self, ZstdSegmentError> {
+        let count = usize::from(expected_count);
+        match kind {
+            SegmentKind::Blocks => {
+                let expected_len = BLOCK_META_HEADER_BYTES + count * BLOCK_META_ENTRY_BYTES;
+                if bytes.len() != expected_len {
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "block chunk metadata size mismatch: expected {expected_len}, got {}",
+                        bytes.len()
+                    )));
+                }
+                let encoded_count = u16::from_le_bytes(bytes[0..2].try_into().expect("2 bytes"));
+                let kind_tag = u16::from_le_bytes(bytes[2..4].try_into().expect("2 bytes"));
+                if encoded_count != expected_count || kind_tag != BLOCK_META_KIND_TAG {
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "block chunk metadata header mismatch: count={encoded_count} (expected {expected_count}), tag={kind_tag}"
+                    )));
+                }
+                let mut entries = Vec::with_capacity(count);
+                let mut raw_offset = 0usize;
+                for i in 0..count {
+                    let base = BLOCK_META_HEADER_BYTES + i * BLOCK_META_ENTRY_BYTES;
+                    let block_id = Checksum256::from_bytes(
+                        bytes[base..base + 32].try_into().expect("32 bytes"),
+                    );
+                    let raw_len = u32::from_le_bytes(
+                        bytes[base + 32..base + 36].try_into().expect("4 bytes"),
+                    );
+                    let next_raw = raw_offset.checked_add(raw_len as usize).ok_or_else(|| {
+                        ZstdSegmentError::Corrupt("raw_block length overflow".into())
+                    })?;
+                    entries.push(BlockMetaEntry {
+                        rec_flags: REC_FLAG_HAS_RAW_BLOCK,
+                        block_id,
+                        prev_block_id: Checksum256::ZERO,
+                        last_irreversible: BlockPosition::default(),
+                        raw_len,
+                        traces_len: 0,
+                        deltas_len: 0,
+                        finality_len: 0,
+                        raw_offset,
+                        traces_offset: 0,
+                        deltas_offset: 0,
+                        finality_offset: 0,
+                    });
+                    raw_offset = next_raw;
+                }
+                if !stream_mask.contains(StreamMask::RAW_BLOCK) {
+                    return Err(ZstdSegmentError::Corrupt(
+                        "block chunk missing RAW_BLOCK stream_mask bit".into(),
+                    ));
+                }
+                Ok(Self {
+                    entries,
+                    total_raw_bytes: raw_offset,
+                    total_traces_bytes: 0,
+                    total_deltas_bytes: 0,
+                    total_finality_bytes: 0,
+                })
+            }
+            SegmentKind::Ship => {
+                let expected_len = SHIP_META_HEADER_BYTES + count * SHIP_META_ENTRY_BYTES;
+                if bytes.len() != expected_len {
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "SHiP chunk metadata size mismatch: expected {expected_len}, got {}",
+                        bytes.len()
+                    )));
+                }
+                let encoded_count = u16::from_le_bytes(bytes[0..2].try_into().expect("2 bytes"));
+                let kind_tag = u16::from_le_bytes(bytes[2..4].try_into().expect("2 bytes"));
+                if encoded_count != expected_count || kind_tag != SHIP_META_KIND_TAG {
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "SHiP chunk metadata header mismatch: count={encoded_count} (expected {expected_count}), tag={kind_tag}"
+                    )));
+                }
+                let mut entries = Vec::with_capacity(count);
+                let mut raw_offset = 0usize;
+                let mut traces_offset = 0usize;
+                let mut deltas_offset = 0usize;
+                let mut finality_offset = 0usize;
+                for i in 0..count {
+                    let base = SHIP_META_HEADER_BYTES + i * SHIP_META_ENTRY_BYTES;
+                    let rec_flags =
+                        u16::from_le_bytes(bytes[base..base + 2].try_into().expect("2 bytes"));
+                    let reserved =
+                        u16::from_le_bytes(bytes[base + 2..base + 4].try_into().expect("2 bytes"));
+                    if (rec_flags & !ALL_REC_FLAGS) != 0 || reserved != 0 {
+                        return Err(ZstdSegmentError::Corrupt(format!(
+                            "invalid SHiP meta flags 0x{rec_flags:04x} reserved=0x{reserved:04x}"
+                        )));
+                    }
+                    let block_id = Checksum256::from_bytes(
+                        bytes[base + 4..base + 36].try_into().expect("32 bytes"),
+                    );
+                    let prev_block_id = Checksum256::from_bytes(
+                        bytes[base + 36..base + 68].try_into().expect("32 bytes"),
+                    );
+                    let lib_bn = u32::from_le_bytes(
+                        bytes[base + 68..base + 72].try_into().expect("4 bytes"),
+                    );
+                    let lib_id = Checksum256::from_bytes(
+                        bytes[base + 72..base + 104].try_into().expect("32 bytes"),
+                    );
+                    let raw_len = u32::from_le_bytes(
+                        bytes[base + 104..base + 108].try_into().expect("4 bytes"),
+                    );
+                    let traces_len = u32::from_le_bytes(
+                        bytes[base + 108..base + 112].try_into().expect("4 bytes"),
+                    );
+                    let deltas_len = u32::from_le_bytes(
+                        bytes[base + 112..base + 116].try_into().expect("4 bytes"),
+                    );
+                    let finality_len = u32::from_le_bytes(
+                        bytes[base + 116..base + 120].try_into().expect("4 bytes"),
+                    );
+
+                    if ((rec_flags & REC_FLAG_HAS_RAW_BLOCK) == 0 && raw_len != 0)
+                        || ((rec_flags & REC_FLAG_HAS_TRACES) == 0 && traces_len != 0)
+                        || ((rec_flags & REC_FLAG_HAS_DELTAS) == 0 && deltas_len != 0)
+                        || ((rec_flags & REC_FLAG_HAS_FINALITY_DATA) == 0 && finality_len != 0)
+                    {
+                        return Err(ZstdSegmentError::Corrupt(
+                            "non-zero stream length for absent SHiP stream in chunk metadata"
+                                .into(),
+                        ));
+                    }
+                    if ((rec_flags & REC_FLAG_HAS_RAW_BLOCK) != 0
+                        && !stream_mask.contains(StreamMask::RAW_BLOCK))
+                        || ((rec_flags & REC_FLAG_HAS_TRACES) != 0
+                            && !stream_mask.contains(StreamMask::TRACES))
+                        || ((rec_flags & REC_FLAG_HAS_DELTAS) != 0
+                            && !stream_mask.contains(StreamMask::DELTAS))
+                        || ((rec_flags & REC_FLAG_HAS_FINALITY_DATA) != 0
+                            && !stream_mask.contains(StreamMask::FINALITY_DATA))
+                    {
+                        return Err(ZstdSegmentError::Corrupt(
+                            "SHiP record stream flag set without matching chunk stream_mask bit"
+                                .into(),
+                        ));
+                    }
+
+                    let next_raw = raw_offset.checked_add(raw_len as usize).ok_or_else(|| {
+                        ZstdSegmentError::Corrupt("raw_block length overflow".into())
+                    })?;
+                    let next_traces =
+                        traces_offset
+                            .checked_add(traces_len as usize)
+                            .ok_or_else(|| {
+                                ZstdSegmentError::Corrupt("traces length overflow".into())
+                            })?;
+                    let next_deltas =
+                        deltas_offset
+                            .checked_add(deltas_len as usize)
+                            .ok_or_else(|| {
+                                ZstdSegmentError::Corrupt("deltas length overflow".into())
+                            })?;
+                    let next_finality = finality_offset
+                        .checked_add(finality_len as usize)
+                        .ok_or_else(|| {
+                            ZstdSegmentError::Corrupt("finality length overflow".into())
+                        })?;
+
+                    entries.push(BlockMetaEntry {
+                        rec_flags,
+                        block_id,
+                        prev_block_id,
+                        last_irreversible: BlockPosition {
+                            block_num: lib_bn,
+                            block_id: lib_id,
+                        },
+                        raw_len,
+                        traces_len,
+                        deltas_len,
+                        finality_len,
+                        raw_offset,
+                        traces_offset,
+                        deltas_offset,
+                        finality_offset,
+                    });
+                    raw_offset = next_raw;
+                    traces_offset = next_traces;
+                    deltas_offset = next_deltas;
+                    finality_offset = next_finality;
+                }
+                Ok(Self {
+                    entries,
+                    total_raw_bytes: raw_offset,
+                    total_traces_bytes: traces_offset,
+                    total_deltas_bytes: deltas_offset,
+                    total_finality_bytes: finality_offset,
+                })
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.entries.len() * std::mem::size_of::<BlockMetaEntry>()
+    }
+}
+
+fn expected_meta_uncompressed_len(kind: SegmentKind, block_count: u16) -> usize {
+    let count = usize::from(block_count);
+    match kind {
+        SegmentKind::Blocks => BLOCK_META_HEADER_BYTES + count * BLOCK_META_ENTRY_BYTES,
+        SegmentKind::Ship => SHIP_META_HEADER_BYTES + count * SHIP_META_ENTRY_BYTES,
+    }
+}
+
+/// Packs `records` (`1..=frame_blocks`) into a complete serialized columnar Zstd chunk
+/// (`[32B header][meta_zstd][raw_zstd][trace_zstd][delta_zstd][finality_zstd][8B trailer]`).
+fn encode_chunk_frame(
+    kind: SegmentKind,
+    records: &[StoredRecord],
+    compression_level: u8,
+) -> Result<(ChunkHeader, Vec<u8>), ZstdSegmentError> {
+    if records.is_empty() || records.len() > MAX_FRAME_BLOCKS as usize {
+        return Err(ZstdSegmentError::InvalidConfig(format!(
+            "chunk record count {} out of range 1..={MAX_FRAME_BLOCKS}",
+            records.len()
+        )));
+    }
+    let first_bn = records[0].block_num;
+    let block_count = records.len() as u16;
+    let mut stream_mask = StreamMask::NONE;
+
+    let mut raw_buf = Vec::new();
+    let mut trace_buf = Vec::new();
+    let mut delta_buf = Vec::new();
+    let mut finality_buf = Vec::new();
+
+    let mut meta_plain = Vec::with_capacity(expected_meta_uncompressed_len(kind, block_count));
+    meta_plain.extend_from_slice(&block_count.to_le_bytes());
+    match kind {
+        SegmentKind::Blocks => {
+            meta_plain.extend_from_slice(&BLOCK_META_KIND_TAG.to_le_bytes());
+            stream_mask = StreamMask::RAW_BLOCK;
+            for (idx, rec) in records.iter().enumerate() {
+                let expected_bn = first_bn.saturating_add(idx as u32);
+                if rec.block_num != expected_bn {
+                    return Err(ZstdSegmentError::NonContiguous {
+                        expected: expected_bn,
+                        actual: rec.block_num,
+                    });
+                }
+                let raw = rec.raw_block.as_deref().unwrap_or(&[]);
+                let raw_len = u32::try_from(raw.len()).map_err(|_| {
+                    ZstdSegmentError::Corrupt("raw_block length exceeds u32::MAX".into())
+                })?;
+                meta_plain.extend_from_slice(rec.block_id.as_bytes());
+                meta_plain.extend_from_slice(&raw_len.to_le_bytes());
+                raw_buf.extend_from_slice(raw);
+            }
+        }
+        SegmentKind::Ship => {
+            meta_plain.extend_from_slice(&SHIP_META_KIND_TAG.to_le_bytes());
+            for (idx, rec) in records.iter().enumerate() {
+                let expected_bn = first_bn.saturating_add(idx as u32);
+                if rec.block_num != expected_bn {
+                    return Err(ZstdSegmentError::NonContiguous {
+                        expected: expected_bn,
+                        actual: rec.block_num,
+                    });
+                }
+                let rec_flags = rec.record_flags();
+                let raw_len = match &rec.raw_block {
+                    Some(b) => {
+                        stream_mask = stream_mask.union(StreamMask::RAW_BLOCK);
+                        raw_buf.extend_from_slice(b);
+                        u32::try_from(b.len()).map_err(|_| {
+                            ZstdSegmentError::Corrupt("raw_block length exceeds u32::MAX".into())
+                        })?
+                    }
+                    None => 0,
+                };
+                let traces_len = match &rec.traces {
+                    Some(b) => {
+                        stream_mask = stream_mask.union(StreamMask::TRACES);
+                        trace_buf.extend_from_slice(b);
+                        u32::try_from(b.len()).map_err(|_| {
+                            ZstdSegmentError::Corrupt("traces length exceeds u32::MAX".into())
+                        })?
+                    }
+                    None => 0,
+                };
+                let deltas_len = match &rec.deltas {
+                    Some(b) => {
+                        stream_mask = stream_mask.union(StreamMask::DELTAS);
+                        delta_buf.extend_from_slice(b);
+                        u32::try_from(b.len()).map_err(|_| {
+                            ZstdSegmentError::Corrupt("deltas length exceeds u32::MAX".into())
+                        })?
+                    }
+                    None => 0,
+                };
+                let finality_len = match &rec.finality_data {
+                    Some(b) => {
+                        stream_mask = stream_mask.union(StreamMask::FINALITY_DATA);
+                        finality_buf.extend_from_slice(b);
+                        u32::try_from(b.len()).map_err(|_| {
+                            ZstdSegmentError::Corrupt("finality length exceeds u32::MAX".into())
+                        })?
+                    }
+                    None => 0,
+                };
+
+                meta_plain.extend_from_slice(&rec_flags.to_le_bytes());
+                meta_plain.extend_from_slice(&0u16.to_le_bytes());
+                meta_plain.extend_from_slice(rec.block_id.as_bytes());
+                meta_plain
+                    .extend_from_slice(rec.prev_block_id.unwrap_or(Checksum256::ZERO).as_bytes());
+                meta_plain.extend_from_slice(&rec.last_irreversible.block_num.to_le_bytes());
+                meta_plain.extend_from_slice(rec.last_irreversible.block_id.as_bytes());
+                meta_plain.extend_from_slice(&raw_len.to_le_bytes());
+                meta_plain.extend_from_slice(&traces_len.to_le_bytes());
+                meta_plain.extend_from_slice(&deltas_len.to_le_bytes());
+                meta_plain.extend_from_slice(&finality_len.to_le_bytes());
+            }
+        }
+    }
+
+    let meta_zstd = zstd_compress_frame(&meta_plain, compression_level);
+    let raw_zstd = if stream_mask.contains(StreamMask::RAW_BLOCK) {
+        zstd_compress_frame(&raw_buf, compression_level)
+    } else {
+        Vec::new()
+    };
+    let trace_zstd = if stream_mask.contains(StreamMask::TRACES) {
+        zstd_compress_frame(&trace_buf, compression_level)
+    } else {
+        Vec::new()
+    };
+    let delta_zstd = if stream_mask.contains(StreamMask::DELTAS) {
+        zstd_compress_frame(&delta_buf, compression_level)
+    } else {
+        Vec::new()
+    };
+    let finality_zstd = if stream_mask.contains(StreamMask::FINALITY_DATA) {
+        zstd_compress_frame(&finality_buf, compression_level)
+    } else {
+        Vec::new()
+    };
+
+    let header = ChunkHeader {
+        first_bn,
+        block_count,
+        stream_mask,
+        meta_comp_len: u32::try_from(meta_zstd.len()).map_err(|_| {
+            ZstdSegmentError::Corrupt("compressed meta frame exceeds u32::MAX".into())
+        })?,
+        raw_comp_len: u32::try_from(raw_zstd.len()).map_err(|_| {
+            ZstdSegmentError::Corrupt("compressed raw_block frame exceeds u32::MAX".into())
+        })?,
+        trace_comp_len: u32::try_from(trace_zstd.len()).map_err(|_| {
+            ZstdSegmentError::Corrupt("compressed traces frame exceeds u32::MAX".into())
+        })?,
+        delta_comp_len: u32::try_from(delta_zstd.len()).map_err(|_| {
+            ZstdSegmentError::Corrupt("compressed deltas frame exceeds u32::MAX".into())
+        })?,
+        finality_comp_len: u32::try_from(finality_zstd.len()).map_err(|_| {
+            ZstdSegmentError::Corrupt("compressed finality frame exceeds u32::MAX".into())
+        })?,
+    };
+    let total_bytes = header.total_bytes()?;
+
+    let mut frame = Vec::with_capacity(total_bytes as usize);
+    frame.extend_from_slice(&header.encode());
+    frame.extend_from_slice(&meta_zstd);
+    frame.extend_from_slice(&raw_zstd);
+    frame.extend_from_slice(&trace_zstd);
+    frame.extend_from_slice(&delta_zstd);
+    frame.extend_from_slice(&finality_zstd);
+
+    let chunk_crc = crc32_ieee(&frame);
+    frame.extend_from_slice(&chunk_crc.to_le_bytes());
+    frame.extend_from_slice(&total_bytes.to_le_bytes());
+    debug_assert_eq!(frame.len(), total_bytes as usize);
+
+    Ok((header, frame))
+}
+
+// ---------------------------------------------------------------------------
+// Tip WAL record encoding & in-memory index entry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct TipEntry {
+    file_offset: u64,
+    record_len: u32,
+    block_num: u32,
+    rec_flags: u16,
+    block_id: Checksum256,
+    prev_block_id: Checksum256,
+    last_irreversible: BlockPosition,
+    raw_len: u32,
+    traces_len: u32,
+    deltas_len: u32,
+    finality_len: u32,
+}
+
+impl TipEntry {
+    const fn has_flag(self, flag: u16) -> bool {
+        (self.rec_flags & flag) != 0
+    }
+}
+
+fn encode_tip_record(rec: &StoredRecord) -> Result<(Vec<u8>, TipEntry), ZstdSegmentError> {
+    let rec_flags = rec.record_flags();
+    let raw = rec.raw_block.as_deref().unwrap_or(&[]);
+    let traces = rec.traces.as_deref().unwrap_or(&[]);
+    let deltas = rec.deltas.as_deref().unwrap_or(&[]);
+    let finality = rec.finality_data.as_deref().unwrap_or(&[]);
+
+    let payload_len = raw
+        .len()
+        .checked_add(traces.len())
+        .and_then(|n| n.checked_add(deltas.len()))
+        .and_then(|n| n.checked_add(finality.len()))
+        .ok_or_else(|| ZstdSegmentError::Corrupt("tip record payload overflow".into()))?;
+    if payload_len > MAX_ZSTD_SHIP_PAYLOAD_BYTES {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "tip record payload {payload_len} exceeds limit {MAX_ZSTD_SHIP_PAYLOAD_BYTES}"
+        )));
+    }
+    let total_len = TIP_RECORD_HEADER_BYTES + payload_len + TIP_RECORD_TRAILER_BYTES;
+    let record_len = u32::try_from(total_len).map_err(|_| {
+        ZstdSegmentError::Corrupt("tip record total length exceeds u32::MAX".into())
+    })?;
+
+    let mut hdr = [0u8; TIP_RECORD_HEADER_BYTES];
+    hdr[0..4].copy_from_slice(&rec.block_num.to_le_bytes());
+    hdr[4..8].copy_from_slice(&u32::from(rec_flags).to_le_bytes());
+    hdr[8..40].copy_from_slice(rec.block_id.as_bytes());
+    hdr[40..72].copy_from_slice(rec.prev_block_id.unwrap_or(Checksum256::ZERO).as_bytes());
+    hdr[72..76].copy_from_slice(&rec.last_irreversible.block_num.to_le_bytes());
+    hdr[76..108].copy_from_slice(rec.last_irreversible.block_id.as_bytes());
+    hdr[108..112].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+    hdr[112..116].copy_from_slice(&(traces.len() as u32).to_le_bytes());
+    hdr[116..120].copy_from_slice(&(deltas.len() as u32).to_le_bytes());
+    hdr[120..124].copy_from_slice(&(finality.len() as u32).to_le_bytes());
+    hdr[124..128].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(raw);
+    out.extend_from_slice(traces);
+    out.extend_from_slice(deltas);
+    out.extend_from_slice(finality);
+    let crc = crc32_ieee(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+
+    let entry = TipEntry {
+        file_offset: 0,
+        record_len,
+        block_num: rec.block_num,
+        rec_flags,
+        block_id: rec.block_id,
+        prev_block_id: rec.prev_block_id.unwrap_or(Checksum256::ZERO),
+        last_irreversible: rec.last_irreversible,
+        raw_len: raw.len() as u32,
+        traces_len: traces.len() as u32,
+        deltas_len: deltas.len() as u32,
+        finality_len: finality.len() as u32,
+    };
+    Ok((out, entry))
+}
+
+// ---------------------------------------------------------------------------
+// Bounded LRU Caches (Open Segment FDs + Stream-Aware Decoded Chunks)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct OpenSegmentHandles {
+    data: Arc<File>,
+    zidx: Arc<File>,
+}
+
+#[derive(Debug)]
+struct SegmentFdCache {
+    max_entries: usize,
+    entries: VecDeque<(u32, OpenSegmentHandles)>,
+}
+
+impl SegmentFdCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: VecDeque::with_capacity(max_entries.max(1)),
+        }
+    }
+
+    fn get(&mut self, first_bn: u32) -> Option<OpenSegmentHandles> {
+        let pos = self.entries.iter().position(|(k, _)| *k == first_bn)?;
+        let item = self.entries.remove(pos)?;
+        let cloned = item.1.clone();
+        self.entries.push_back(item);
+        Some(cloned)
+    }
+
+    fn insert(&mut self, first_bn: u32, handles: OpenSegmentHandles) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == first_bn) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((first_bn, handles));
+    }
+
+    fn remove(&mut self, first_bn: u32) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == first_bn) {
+            self.entries.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ChunkCacheKey {
+    segment_first_bn: u32,
+    chunk_idx: u64,
+}
+
+#[derive(Debug)]
+struct DecodedChunkEntry {
+    key: ChunkCacheKey,
+    chunk_offset: u64,
+    header: ChunkHeader,
+    meta: DecodedChunkMeta,
+    raw_stream: Option<Vec<u8>>,
+    trace_stream: Option<Vec<u8>>,
+    delta_stream: Option<Vec<u8>>,
+    finality_stream: Option<Vec<u8>>,
+    approx_bytes: usize,
+}
+
+impl DecodedChunkEntry {
+    fn recompute_bytes(&mut self) {
+        self.approx_bytes = self.meta.approx_bytes()
+            + self.raw_stream.as_ref().map_or(0, Vec::len)
+            + self.trace_stream.as_ref().map_or(0, Vec::len)
+            + self.delta_stream.as_ref().map_or(0, Vec::len)
+            + self.finality_stream.as_ref().map_or(0, Vec::len);
+    }
+
+    fn has_streams(&self, required: StreamMask) -> bool {
+        let needed = required.intersection(self.header.stream_mask);
+        (!needed.contains(StreamMask::RAW_BLOCK) || self.raw_stream.is_some())
+            && (!needed.contains(StreamMask::TRACES) || self.trace_stream.is_some())
+            && (!needed.contains(StreamMask::DELTAS) || self.delta_stream.is_some())
+            && (!needed.contains(StreamMask::FINALITY_DATA) || self.finality_stream.is_some())
+    }
+
+    fn extract_block_id(&self, slot: usize) -> Result<Checksum256, ZstdSegmentError> {
+        let entry =
+            self.meta.entries.get(slot).ok_or_else(|| {
+                ZstdSegmentError::Corrupt(format!("chunk slot {slot} out of bounds"))
+            })?;
+        Ok(entry.block_id)
+    }
+
+    fn extract_prev_block_id(&self, slot: usize) -> Result<Option<Checksum256>, ZstdSegmentError> {
+        let entry =
+            self.meta.entries.get(slot).ok_or_else(|| {
+                ZstdSegmentError::Corrupt(format!("chunk slot {slot} out of bounds"))
+            })?;
+        if (entry.rec_flags & REC_FLAG_HAS_PREV_BLOCK_ID) != 0 {
+            Ok(Some(entry.prev_block_id))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn extract_raw_block(&self, slot: usize) -> Result<Option<Vec<u8>>, ZstdSegmentError> {
+        let entry =
+            self.meta.entries.get(slot).ok_or_else(|| {
+                ZstdSegmentError::Corrupt(format!("chunk slot {slot} out of bounds"))
+            })?;
+        if (entry.rec_flags & REC_FLAG_HAS_RAW_BLOCK) == 0 {
+            return Ok(None);
+        }
+        let buf = self.raw_stream.as_ref().ok_or_else(|| {
+            ZstdSegmentError::Corrupt("raw_block stream not decoded in cached chunk".into())
+        })?;
+        let end = entry.raw_offset + entry.raw_len as usize;
+        Ok(Some(buf[entry.raw_offset..end].to_vec()))
+    }
+
+    fn extract_ship_record(
+        &self,
+        block_num: u32,
+        slot: usize,
+        mask: StreamMask,
+    ) -> Result<(ShipBlockRecord, BlockPosition), ZstdSegmentError> {
+        let entry =
+            self.meta.entries.get(slot).ok_or_else(|| {
+                ZstdSegmentError::Corrupt(format!("chunk slot {slot} out of bounds"))
+            })?;
+        let prev_block_id = if (entry.rec_flags & REC_FLAG_HAS_PREV_BLOCK_ID) != 0 {
+            Some(entry.prev_block_id)
+        } else {
+            None
+        };
+        let raw_block = if mask.contains(StreamMask::RAW_BLOCK)
+            && (entry.rec_flags & REC_FLAG_HAS_RAW_BLOCK) != 0
+        {
+            let buf = self.raw_stream.as_ref().ok_or_else(|| {
+                ZstdSegmentError::Corrupt("raw_block stream missing in cached chunk".into())
+            })?;
+            Some(buf[entry.raw_offset..entry.raw_offset + entry.raw_len as usize].to_vec())
+        } else {
+            None
+        };
+        let traces = if mask.contains(StreamMask::TRACES)
+            && (entry.rec_flags & REC_FLAG_HAS_TRACES) != 0
+        {
+            let buf = self.trace_stream.as_ref().ok_or_else(|| {
+                ZstdSegmentError::Corrupt("traces stream missing in cached chunk".into())
+            })?;
+            Some(buf[entry.traces_offset..entry.traces_offset + entry.traces_len as usize].to_vec())
+        } else {
+            None
+        };
+        let deltas = if mask.contains(StreamMask::DELTAS)
+            && (entry.rec_flags & REC_FLAG_HAS_DELTAS) != 0
+        {
+            let buf = self.delta_stream.as_ref().ok_or_else(|| {
+                ZstdSegmentError::Corrupt("deltas stream missing in cached chunk".into())
+            })?;
+            Some(buf[entry.deltas_offset..entry.deltas_offset + entry.deltas_len as usize].to_vec())
+        } else {
+            None
+        };
+        let finality_data = if mask.contains(StreamMask::FINALITY_DATA)
+            && (entry.rec_flags & REC_FLAG_HAS_FINALITY_DATA) != 0
+        {
+            let buf = self.finality_stream.as_ref().ok_or_else(|| {
+                ZstdSegmentError::Corrupt("finality stream missing in cached chunk".into())
+            })?;
+            Some(
+                buf[entry.finality_offset..entry.finality_offset + entry.finality_len as usize]
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
+
+        Ok((
+            ShipBlockRecord {
+                block_num,
+                block_id: entry.block_id,
+                prev_block_id,
+                raw_block,
+                traces,
+                deltas,
+                finality_data,
+            },
+            entry.last_irreversible,
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct ChunkLruCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: VecDeque<DecodedChunkEntry>,
+}
+
+impl ChunkLruCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            entries: VecDeque::with_capacity(max_entries),
+        }
+    }
+
+    fn take(&mut self, key: ChunkCacheKey) -> Option<DecodedChunkEntry> {
+        let pos = self.entries.iter().position(|e| e.key == key)?;
+        let entry = self.entries.remove(pos)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes);
+        Some(entry)
+    }
+
+    fn put(&mut self, entry: DecodedChunkEntry) {
+        if self.max_entries == 0 || self.max_bytes == 0 || entry.approx_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == entry.key)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry.approx_bytes) > self.max_bytes
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.approx_bytes);
+        self.entries.push_back(entry);
+    }
+
+    fn invalidate_segment(&mut self, segment_first_bn: u32) {
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].key.segment_first_bn == segment_first_bn {
+                if let Some(removed) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog metadata for sealed segments
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct SealedSegmentMeta {
+    first_block_num: u32,
+    last_block_num: u32,
+    total_chunks: u64,
+    stream_mask: StreamMask,
+    data_path: PathBuf,
+    zidx_path: PathBuf,
+    data_bytes: u64,
+    zidx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StreamRanges {
+    trace: Option<(u32, u32)>,
+    delta: Option<(u32, u32)>,
+    finality: Option<(u32, u32)>,
+}
+
+// ---------------------------------------------------------------------------
+// Public O(1) sealed-segment verifier
+// ---------------------------------------------------------------------------
+
+/// Verifies a sealed `.zblk` or `.zseg` segment in `O(1)` time by validating only its 32-byte
+/// header CRC-32 and 32-byte trailing `"ENDZ"` footer CRC-32.
+pub fn verify_sealed_segment(
+    path: impl AsRef<Path>,
+) -> Result<SealedSegmentSummary, ZstdSegmentError> {
+    let mut file = File::open(path.as_ref())?;
+    let file_bytes = file.metadata()?.len();
+    let min_bytes = (ZSEG_FILE_HEADER_BYTES + ZSEG_FOOTER_BYTES) as u64;
+    if file_bytes < min_bytes {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "sealed segment too short ({file_bytes} bytes < {min_bytes})"
+        )));
+    }
+    let mut hdr_buf = [0u8; ZSEG_FILE_HEADER_BYTES];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut hdr_buf)?;
+    let hdr = FileHeader::decode(&hdr_buf)?;
+    if !hdr.is_sealed() {
+        return Err(ZstdSegmentError::Corrupt(
+            "segment header is missing ZSEG_FLAG_SEALED bit".into(),
+        ));
+    }
+    if hdr.first_block_num == 0 {
+        return Err(ZstdSegmentError::Corrupt(
+            "sealed segment header has first_block_num == 0".into(),
+        ));
+    }
+
+    let mut ftr_buf = [0u8; ZSEG_FOOTER_BYTES];
+    file.seek(SeekFrom::Start(file_bytes - ZSEG_FOOTER_BYTES as u64))?;
+    file.read_exact(&mut ftr_buf)?;
+    let ftr = SealedFooter::decode(&ftr_buf)?;
+    if ftr.total_chunks == 0 || ftr.last_bn < hdr.first_block_num {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "sealed segment footer inconsistent: total_chunks={}, first_bn={}, last_bn={}",
+            ftr.total_chunks, hdr.first_block_num, ftr.last_bn
+        )));
+    }
+    let total_blocks = u64::from(ftr.last_bn - hdr.first_block_num) + 1;
+    let expected_chunks = total_blocks.div_ceil(u64::from(hdr.frame_blocks));
+    if ftr.total_chunks != expected_chunks {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "sealed segment chunk count mismatch: footer has {}, expected {expected_chunks}",
+            ftr.total_chunks
+        )));
+    }
+
+    Ok(SealedSegmentSummary {
+        kind: hdr.kind,
+        first_block_num: hdr.first_block_num,
+        last_block_num: ftr.last_bn,
+        frame_blocks: hdr.frame_blocks,
+        total_chunks: ftr.total_chunks,
+        stream_mask: ftr.stream_mask,
+        file_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ZstdSegmentStore
+// ---------------------------------------------------------------------------
+
+/// Multi-segment columnar Zstd storage engine supporting both `ANTBLKZ2` block logs and
+/// `ANTSHPZ2` multi-stream SHiP archives with crash-safe `tip.wal`, `O(1)` sealed-segment
+/// validation, fork-safe `truncate_from`, bounded LRU caches, and strict bomb defense.
+#[derive(Debug)]
+pub struct ZstdSegmentStore {
+    dir: PathBuf,
+    retained_dir: PathBuf,
+    archive_dir: Option<PathBuf>,
+    config: ZstdSegmentConfig,
+    effective_stride: u32,
+    _writer_lock: Option<File>,
+    sealed_segments: Vec<SealedSegmentMeta>,
+
+    active_data_path: PathBuf,
+    active_zidx_path: PathBuf,
+    tip_wal_path: PathBuf,
+
+    active_data_file: Option<File>,
+    active_zidx_file: Option<File>,
+    tip_wal_file: Option<File>,
+
+    active_first_block_num: u32,
+    active_last_block_num: u32,
+    active_chunk_count: u64,
+    active_stream_mask: StreamMask,
+    active_zseg_bytes: u64,
+    active_zidx_bytes: u64,
+
+    tip_entries: Vec<TipEntry>,
+    tip_wal_bytes: u64,
+
+    head: BlockPosition,
+    last_irreversible: BlockPosition,
+    stream_ranges: StreamRanges,
+    truncated_tail_bytes: u64,
+    rebuilt_index_count: usize,
+
+    fd_cache: Mutex<SegmentFdCache>,
+    chunk_cache: Mutex<ChunkLruCache>,
+    #[cfg(not(unix))]
+    io_lock: Mutex<()>,
+    metrics: AtomicReadMetrics,
+}
+
+impl ZstdSegmentStore {
+    /// Opens an existing `native` v2 Zstd segment directory or creates a new one.
+    ///
+    /// Acquires an exclusive single-writer OS lock on `<dir>/.antelope.lock` (unless
+    /// `config.read_only` is set), validates all sealed segments in `O(1)`, checks only the
+    /// active segment tail and `tip.wal`, truncates any torn/corrupt tail left by a crash,
+    /// and automatically rebuilds missing or out-of-sync `.zidx` files.
+    pub fn open(
+        dir: impl AsRef<Path>,
+        config: ZstdSegmentConfig,
+    ) -> Result<Self, ZstdSegmentError> {
+        config.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        let retained_dir = config.resolved_retained_dir(&dir);
+        let archive_dir = config.resolved_archive_dir(&dir);
+        let effective_stride = config.effective_stride();
+
+        if !config.read_only {
+            fs::create_dir_all(&dir)?;
+            fs::create_dir_all(&retained_dir)?;
+            if let Some(arch) = &archive_dir {
+                fs::create_dir_all(arch)?;
+            }
+        }
+
+        let writer_lock = if config.read_only {
+            None
+        } else {
+            Some(acquire_dir_lock(&dir)?)
+        };
+
+        if !config.read_only {
+            cleanup_stale_tmp_files(&dir);
+            if retained_dir != dir {
+                cleanup_stale_tmp_files(&retained_dir);
+            }
+            if let Some(arch) = &archive_dir {
+                cleanup_stale_tmp_files(arch);
+            }
+        }
+
+        let active_data_path = dir.join(config.kind.active_data_filename());
+        let active_zidx_path = dir.join(config.kind.active_index_filename());
+        let tip_wal_path = dir.join(config.kind.tip_wal_filename());
+
+        let mut truncated_tail_bytes = 0u64;
+        let mut rebuilt_index_count = 0usize;
+
+        // 1. Discover & O(1)-validate all sealed segments in `retained_dir`.
+        let mut sealed_segments =
+            discover_sealed_segments(&retained_dir, &config, &mut rebuilt_index_count)?;
+
+        // 2. Recover active segment (finishing an interrupted rotation if a valid sealed footer
+        //    already sits at EOF of `active_data_path`).
+        let mut active_state = recover_active_segment(
+            &active_data_path,
+            &active_zidx_path,
+            &retained_dir,
+            &config,
+            &mut sealed_segments,
+            &mut truncated_tail_bytes,
+            &mut rebuilt_index_count,
+        )?;
+
+        // Validate strict contiguity between newest sealed segment and active segment.
+        if let Some(last_sealed) = sealed_segments.last()
+            && active_state.chunk_count > 0
+            && active_state.first_block_num != last_sealed.last_block_num.saturating_add(1)
+        {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment first_block_num {} is not contiguous after sealed segment ending at {}",
+                active_state.first_block_num, last_sealed.last_block_num
+            )));
+        }
+
+        // 3. Recover `tip.wal` (truncating any torn tail) and reconcile in-flight flush/rewind.
+        let mut tip_state = recover_tip_wal(&tip_wal_path, &config, &mut truncated_tail_bytes)?;
+
+        let mut store = Self {
+            dir,
+            retained_dir,
+            archive_dir,
+            effective_stride,
+            _writer_lock: writer_lock,
+            sealed_segments,
+            active_data_path,
+            active_zidx_path,
+            tip_wal_path,
+            active_data_file: active_state.data_file.take(),
+            active_zidx_file: active_state.zidx_file.take(),
+            tip_wal_file: tip_state.file.take(),
+            active_first_block_num: active_state.first_block_num,
+            active_last_block_num: active_state.last_block_num,
+            active_chunk_count: active_state.chunk_count,
+            active_stream_mask: active_state.stream_mask,
+            active_zseg_bytes: active_state.zseg_bytes,
+            active_zidx_bytes: active_state.zidx_bytes,
+            tip_entries: tip_state.entries,
+            tip_wal_bytes: tip_state.wal_bytes,
+            head: BlockPosition::default(),
+            last_irreversible: BlockPosition::default(),
+            stream_ranges: StreamRanges::default(),
+            truncated_tail_bytes,
+            rebuilt_index_count,
+            fd_cache: Mutex::new(SegmentFdCache::new(config.max_open_segments)),
+            chunk_cache: Mutex::new(ChunkLruCache::new(
+                config.chunk_cache_entries,
+                config.chunk_cache_bytes,
+            )),
+            #[cfg(not(unix))]
+            io_lock: Mutex::new(()),
+            metrics: AtomicReadMetrics::default(),
+            config,
+        };
+
+        // Reconcile any interrupted cross-chunk rewind or interrupted chunk flush.
+        if (tip_state.header_flags & TIP_WAL_FLAG_REWIND) != 0 {
+            if store.config.read_only {
+                return Err(ZstdSegmentError::Corrupt(
+                    "tip.wal has unfinished rewind flag in read-only mode".into(),
+                ));
+            }
+            let target_bn = if let Some(first_tip) = store.tip_entries.first() {
+                first_tip.block_num
+            } else {
+                tip_state.rewind_target_bn
+            };
+            store.finish_interrupted_rewind(target_bn)?;
+        } else if let Some(active_end) = store.committed_last_block_num()
+            && !store.tip_entries.is_empty()
+        {
+            // If a normal chunk flush crashed after syncing `active.zseg` but before trimming
+            // `tip.wal`, drop already-committed prefix blocks from `tip.wal`.
+            let first_tip_bn = store.tip_entries[0].block_num;
+            if first_tip_bn <= active_end {
+                if !store.config.read_only {
+                    let surviving: Vec<StoredRecord> = store
+                        .read_all_tip_records()?
+                        .into_iter()
+                        .filter(|r| r.block_num > active_end)
+                        .collect();
+                    store.rewrite_tip_wal(&surviving, 0, 0, true)?;
+                } else {
+                    store.tip_entries.retain(|e| e.block_num > active_end);
+                }
+            }
+        }
+
+        // If a crash occurred right after committing a stride-boundary or partial final chunk
+        // and before appending the sealed footer + rotating, finish rotating now so non-final
+        // chunks in the active segment ALWAYS maintain `block_count == frame_blocks`.
+        if !store.config.read_only && store.active_chunk_count > 0 {
+            let last_zidx = store.read_active_zidx_entry(store.active_chunk_count - 1)?;
+            let at_stride_boundary = store.effective_stride > 0
+                && store
+                    .active_last_block_num
+                    .is_multiple_of(store.effective_stride);
+            let partial_tail_chunk = u32::from(last_zidx.block_count) < store.config.frame_blocks;
+            if at_stride_boundary || partial_tail_chunk {
+                store.rotate_active_segment()?;
+            }
+        }
+
+        // Verify contiguity of `tip.wal` after committed segments.
+        if let (Some(committed_end), Some(first_tip)) =
+            (store.committed_last_block_num(), store.tip_entries.first())
+            && first_tip.block_num != committed_end.saturating_add(1)
+        {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "tip.wal first_block_num {} is not contiguous after committed last block {committed_end}",
+                first_tip.block_num
+            )));
+        }
+
+        // Reconstruct `head`, `last_irreversible`, and exact per-stream block ranges in O(1).
+        store.refresh_tip_positions()?;
+        if !store.config.read_only {
+            store.enforce_retention()?;
+        }
+        store.recompute_stream_ranges()?;
+
+        Ok(store)
+    }
+
+    /// Opens an existing `native` v2 Zstd segment directory strictly read-only.
+    pub fn open_read_only(
+        dir: impl AsRef<Path>,
+        mut config: ZstdSegmentConfig,
+    ) -> Result<Self, ZstdSegmentError> {
+        config.read_only = true;
+        Self::open(dir, config)
+    }
+
+    /// Returns the root directory of this segment store.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the store's active configuration.
+    #[must_use]
+    pub const fn config(&self) -> &ZstdSegmentConfig {
+        &self.config
+    }
+
+    /// Returns the current head block position (`0` / zero hash when empty).
+    #[must_use]
+    pub const fn head(&self) -> BlockPosition {
+        self.head
+    }
+
+    /// Returns the last irreversible block position recorded at the tip (`0` / zero hash when empty).
+    #[must_use]
+    pub const fn last_irreversible(&self) -> BlockPosition {
+        self.last_irreversible
+    }
+
+    /// Returns the lowest physical block number stored (`None` when empty).
+    #[must_use]
+    pub fn first_block_num(&self) -> Option<u32> {
+        if let Some(seg) = self.sealed_segments.first() {
+            Some(seg.first_block_num)
+        } else if self.active_chunk_count > 0 {
+            Some(self.active_first_block_num)
+        } else {
+            self.tip_entries.first().map(|e| e.block_num)
+        }
+    }
+
+    /// Returns the highest block number stored (`None` when empty).
+    #[must_use]
+    pub fn last_block_num(&self) -> Option<u32> {
+        if let Some(tip) = self.tip_entries.last() {
+            Some(tip.block_num)
+        } else {
+            self.committed_last_block_num()
+        }
+    }
+
+    #[must_use]
+    fn committed_last_block_num(&self) -> Option<u32> {
+        if self.active_chunk_count > 0 {
+            Some(self.active_last_block_num)
+        } else {
+            self.sealed_segments.last().map(|s| s.last_block_num)
+        }
+    }
+
+    /// Returns the inclusive first block number visible within the active retention window
+    /// (`0` when empty).
+    #[must_use]
+    pub fn begin_block(&self) -> u32 {
+        let (Some(first), Some(last)) = (self.first_block_num(), self.last_block_num()) else {
+            return 0;
+        };
+        let total = u64::from(last - first) + 1;
+        match self.config.retain_blocks.filter(|&r| r > 0) {
+            Some(retain) if total > u64::from(retain) => {
+                let win_start = u64::from(last) + 1 - u64::from(retain);
+                (win_start as u32).max(first)
+            }
+            _ => first,
+        }
+    }
+
+    /// Returns the exclusive one-past-last block number visible within the active retention
+    /// window (`0` when empty).
+    #[must_use]
+    pub fn end_block(&self) -> u32 {
+        match self.last_block_num() {
+            Some(last) => last.saturating_add(1),
+            None => 0,
+        }
+    }
+
+    /// Returns the half-open `(begin, end)` block range containing traces (`(0, 0)` when none).
+    #[must_use]
+    pub fn trace_block_range(&self) -> (u32, u32) {
+        self.stream_ranges
+            .trace
+            .map_or((0, 0), |(first, last)| (first, last.saturating_add(1)))
+    }
+
+    /// Returns the half-open `(begin, end)` block range containing table deltas (`(0, 0)` when none).
+    #[must_use]
+    pub fn delta_block_range(&self) -> (u32, u32) {
+        self.stream_ranges
+            .delta
+            .map_or((0, 0), |(first, last)| (first, last.saturating_add(1)))
+    }
+
+    /// Returns the half-open `(begin, end)` block range containing finality data (`(0, 0)` when none).
+    #[must_use]
+    pub fn finality_data_block_range(&self) -> (u32, u32) {
+        self.stream_ranges
+            .finality
+            .map_or((0, 0), |(first, last)| (first, last.saturating_add(1)))
+    }
+
+    /// Returns a snapshot of storage statistics across all segments and `tip.wal`.
+    #[must_use]
+    pub fn stats(&self) -> ZstdSegmentStats {
+        let first_block_num = self.first_block_num().unwrap_or(0);
+        let last_block_num = self.last_block_num().unwrap_or(0);
+        let begin_block_num = self.begin_block();
+        let end_block_num = self.end_block();
+        let total_block_count = if first_block_num == 0 {
+            0
+        } else {
+            u64::from(last_block_num - first_block_num) + 1
+        };
+        let retained_block_count = if begin_block_num == 0 || end_block_num <= begin_block_num {
+            0
+        } else {
+            u64::from(end_block_num - begin_block_num)
+        };
+        let sealed_bytes: u64 = self
+            .sealed_segments
+            .iter()
+            .map(|s| s.data_bytes.saturating_add(s.zidx_bytes))
+            .sum();
+        let total_bytes = sealed_bytes
+            .saturating_add(self.active_zseg_bytes)
+            .saturating_add(self.active_zidx_bytes)
+            .saturating_add(self.tip_wal_bytes);
+
+        ZstdSegmentStats {
+            first_block_num,
+            begin_block_num,
+            end_block_num,
+            last_block_num,
+            sealed_segment_count: self.sealed_segments.len(),
+            active_chunk_count: self.active_chunk_count,
+            tip_block_count: self.tip_entries.len() as u64,
+            total_block_count,
+            retained_block_count,
+            sealed_bytes,
+            active_zseg_bytes: self.active_zseg_bytes,
+            active_zidx_bytes: self.active_zidx_bytes,
+            tip_wal_bytes: self.tip_wal_bytes,
+            total_bytes,
+            truncated_tail_bytes: self.truncated_tail_bytes,
+            rebuilt_index_count: self.rebuilt_index_count,
+        }
+    }
+
+    /// Returns a snapshot of read-path LRU cache & per-stream decompression counters.
+    #[must_use]
+    pub fn read_metrics(&self) -> ZstdReadMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// Resets read-path cache & decompression counters to zero.
+    pub fn reset_read_metrics(&self) {
+        self.metrics.reset();
+    }
+
+    // -----------------------------------------------------------------------
+    // Write / Append / Flush / Seal / Truncate API
+    // -----------------------------------------------------------------------
+
+    /// Appends one signed block to an `ANTBLKZ2` block segment store.
+    ///
+    /// Writes crash-safely to `blocks_tip.wal` (immediately readable), automatically seals a
+    /// `frame_blocks` (64-block) Zstd chunk once enough contiguous blocks accumulate, and rotates
+    /// the segment when a stride boundary is crossed.
+    pub fn append_block(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        raw_block: &[u8],
+        sync: bool,
+    ) -> Result<(), ZstdSegmentError> {
+        if self.config.kind != SegmentKind::Blocks {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "append_block requires SegmentKind::Blocks".into(),
+            ));
+        }
+        let rec = StoredRecord::from_block(block_num, block_id, raw_block);
+        self.append_internal(&rec, block_num, sync)
+    }
+
+    /// Appends one SHiP block record to an `ANTSHPZ2` multi-stream store.
+    ///
+    /// Blocks above `last_irreversible.block_num` remain in `ship_tip.wal` so fork rewinds never
+    /// rewrite sealed chunks. Once `frame_blocks` (or a stride boundary) of irreversible blocks
+    /// (`<= last_irreversible.block_num`) accumulate at the front of `ship_tip.wal`, they are
+    /// compressed into an immutable columnar Zstd chunk automatically.
+    pub fn append_ship_record(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ZstdSegmentError> {
+        if self.config.kind != SegmentKind::Ship {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "append_ship_record requires SegmentKind::Ship".into(),
+            ));
+        }
+        let rec =
+            StoredRecord::from_ship(record, last_irreversible, self.config.effective_streams());
+        self.append_internal(&rec, last_irreversible.block_num, sync)
+    }
+
+    /// Fork-aware SHiP append: if `record.block_num <= last_block_num()`, cleanly rewinds from
+    /// `record.block_num` first via [`Self::truncate_from`] and then appends the new fork block.
+    pub fn replace_or_append_ship_record(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ZstdSegmentError> {
+        if self.config.kind != SegmentKind::Ship {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "replace_or_append_ship_record requires SegmentKind::Ship".into(),
+            ));
+        }
+        if record.block_num == 0 {
+            return Err(ZstdSegmentError::NonContiguous {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        if let Some(last) = self.last_block_num()
+            && record.block_num <= last
+        {
+            self.truncate_from(record.block_num)?;
+        }
+        self.append_ship_record(record, last_irreversible, sync)
+    }
+
+    /// Flushes any ready irreversible chunks in `tip.wal` with block numbers `<= up_to_block_num`.
+    /// Returns the number of columnar Zstd chunks sealed into the active segment.
+    pub fn flush_irreversible(&mut self, up_to_block_num: u32) -> Result<usize, ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        self.flush_ready_chunks(up_to_block_num, true)
+    }
+
+    /// Flushes all remaining blocks in `tip.wal` (even if `< frame_blocks`), appends the 32-byte
+    /// sealed footer, marks `ZSEG_FLAG_SEALED`, and rotates the active segment into `retained_dir`.
+    ///
+    /// Returns `true` if a non-empty segment was sealed and rotated, or `false` if the active
+    /// segment and `tip.wal` were both empty.
+    pub fn seal_active_segment(&mut self) -> Result<bool, ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        if !self.tip_entries.is_empty() {
+            let max_bn = self.tip_entries.last().map_or(0, |e| e.block_num);
+            // First flush all full chunks / stride-bounded chunks cleanly.
+            self.flush_ready_chunks(max_bn, true)?;
+            // If a final partial tail remains in `tip.wal`, flush it as the segment's final chunk.
+            if !self.tip_entries.is_empty() {
+                let remaining = self.read_all_tip_records()?;
+                self.commit_chunk(&remaining, true)?;
+                self.rewrite_tip_wal(&[], 0, 0, true)?;
+            }
+        }
+        if self.active_chunk_count == 0 {
+            return Ok(false);
+        }
+        self.rotate_active_segment()?;
+        self.enforce_retention()?;
+        self.recompute_stream_ranges()?;
+        Ok(true)
+    }
+
+    /// Fork-safe truncation removing all blocks with `block_num >= cut_block_num`.
+    ///
+    /// - If `cut_block_num` lies inside `tip.wal`, truncates `tip.wal` in place in `O(1)`.
+    /// - If `cut_block_num` crosses back into an active segment chunk, crash-safely moves the
+    ///   surviving prefix `[chunk.first_bn .. cut_block_num)` into `tip.wal` (using
+    ///   `TIP_WAL_FLAG_REWIND` so a crash mid-truncate recovers cleanly), truncates `active.zseg`
+    ///   and `active.zidx`, and invalidates stale cached chunks.
+    /// - If `cut_block_num` crosses back into previously rotated sealed segments, drops or
+    ///   unrotates affected segments cleanly.
+    ///
+    /// Returns the number of blocks removed.
+    pub fn truncate_from(&mut self, cut_block_num: u32) -> Result<u64, ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        let Some(last) = self.last_block_num() else {
+            return Ok(0);
+        };
+        if cut_block_num == 0 || cut_block_num > last {
+            return Ok(0);
+        }
+        let Some(first) = self.first_block_num() else {
+            return Ok(0);
+        };
+        let effective_cut = cut_block_num.max(first);
+        let removed = u64::from(last - effective_cut) + 1;
+
+        // Fast path: rewind stays entirely within `tip.wal`.
+        if let Some(first_tip) = self.tip_entries.first()
+            && effective_cut >= first_tip.block_num
+        {
+            let keep_count = (effective_cut - first_tip.block_num) as usize;
+            if keep_count == 0 {
+                self.rewrite_tip_wal(&[], 0, 0, true)?;
+            } else {
+                let cut_offset = self.tip_entries[keep_count].file_offset;
+                self.tip_entries.truncate(keep_count);
+                let wal = self.ensure_tip_wal_open()?;
+                wal.set_len(cut_offset)?;
+                wal.sync_data()?;
+                self.tip_wal_bytes = cut_offset;
+            }
+            self.refresh_tip_positions()?;
+            self.recompute_stream_ranges()?;
+            return Ok(removed);
+        }
+
+        // Cross-chunk / cross-segment rewind: clear caches first so no stale entries or FDs remain.
+        self.clear_all_caches();
+
+        // If `effective_cut` falls inside or before a sealed rotated segment, drop active + newer
+        // sealed segments and unrotate the containing sealed segment back to active.
+        if self
+            .sealed_segments
+            .last()
+            .is_some_and(|last_sealed| effective_cut <= last_sealed.last_block_num)
+        {
+            self.reset_active_segment_empty()?;
+            self.rewrite_tip_wal(&[], 0, 0, true)?;
+
+            while let Some(seg) = self
+                .sealed_segments
+                .pop_if(|seg| seg.first_block_num >= effective_cut)
+            {
+                remove_file_if_exists(&seg.data_path)?;
+                remove_file_if_exists(&seg.zidx_path)?;
+            }
+
+            if let Some(seg) = self
+                .sealed_segments
+                .pop_if(|seg| seg.last_block_num >= effective_cut)
+            {
+                self.unrotate_sealed_segment_to_active(seg)?;
+            }
+        }
+
+        // Now `effective_cut` is either strictly above all remaining segments or inside `active`.
+        if self.active_chunk_count > 0 && effective_cut <= self.active_last_block_num {
+            if effective_cut <= self.active_first_block_num {
+                self.rewrite_tip_wal(&[], 0, 0, true)?;
+                self.reset_active_segment_empty()?;
+            } else {
+                let frame_blocks = self.config.frame_blocks;
+                let chunk_idx =
+                    u64::from((effective_cut - self.active_first_block_num) / frame_blocks);
+                let chunk_first_bn = self
+                    .active_first_block_num
+                    .saturating_add((chunk_idx as u32) * frame_blocks);
+                let zidx_entry = self.read_active_zidx_entry(chunk_idx)?;
+
+                // Decode surviving prefix `[chunk_first_bn .. effective_cut)` into `tip.wal` with
+                // `TIP_WAL_FLAG_REWIND` BEFORE truncating `active.zseg` so crashes are atomic!
+                let mut surviving = Vec::new();
+                if effective_cut > chunk_first_bn {
+                    surviving = self.decode_chunk_prefix_records(
+                        self.active_first_block_num,
+                        chunk_idx,
+                        zidx_entry,
+                        (effective_cut - chunk_first_bn) as usize,
+                    )?;
+                }
+                self.rewrite_tip_wal(&surviving, TIP_WAL_FLAG_REWIND, effective_cut, true)?;
+                self.truncate_active_chunks_from(chunk_idx, zidx_entry.chunk_offset)?;
+                self.clear_tip_wal_rewind_flag()?;
+            }
+        } else {
+            // Cut landed cleanly right at the end of a sealed segment (or emptied the store).
+            self.rewrite_tip_wal(&[], 0, 0, true)?;
+        }
+
+        self.clear_all_caches();
+        self.refresh_tip_positions()?;
+        self.recompute_stream_ranges()?;
+        Ok(removed)
+    }
+
+    /// Durably syncs all active files (`active.zseg`, `active.zidx`, and `tip.wal`).
+    pub fn sync_all(&mut self) -> Result<(), ZstdSegmentError> {
+        if self.config.read_only {
+            return Ok(());
+        }
+        if let Some(f) = &self.active_data_file {
+            f.sync_all()?;
+        }
+        if let Some(f) = &self.active_zidx_file {
+            f.sync_all()?;
+        }
+        if let Some(f) = &self.tip_wal_file {
+            f.sync_all()?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Read API (all `&self`, bounded LRU caches, selective stream decode)
+    // -----------------------------------------------------------------------
+
+    /// Returns the stored 32-byte `block_id` for `block_num` in `O(1)` without decompressing
+    /// any payload streams (decodes only `meta_zstd` on chunk cache miss).
+    pub fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ZstdSegmentError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if let Some(entry) = self.find_tip_entry(block_num) {
+            return Ok(Some(entry.block_id));
+        }
+        let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
+            return Ok(None);
+        };
+        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
+        let id = entry.extract_block_id(slot)?;
+        entry.recompute_bytes();
+        self.put_cached_chunk(entry);
+        Ok(Some(id))
+    }
+
+    /// Returns the stored 32-byte `prev_block_id` for `block_num` in `O(1)` without decompressing
+    /// any payload streams.
+    pub fn get_prev_block_id(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<Checksum256>, ZstdSegmentError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if let Some(entry) = self.find_tip_entry(block_num) {
+            return Ok(entry
+                .has_flag(REC_FLAG_HAS_PREV_BLOCK_ID)
+                .then_some(entry.prev_block_id));
+        }
+        let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
+            return Ok(None);
+        };
+        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
+        let prev = entry.extract_prev_block_id(slot)?;
+        entry.recompute_bytes();
+        self.put_cached_chunk(entry);
+        Ok(prev)
+    }
+
+    /// Returns the raw signed-block bytes for `block_num`, or `None` if absent/outside retention.
+    pub fn get_raw_block_by_num(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<Vec<u8>>, ZstdSegmentError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if let Some(entry) = self.find_tip_entry(block_num) {
+            if !entry.has_flag(REC_FLAG_HAS_RAW_BLOCK) {
+                return Ok(None);
+            }
+            let rec = self.read_tip_record(entry)?;
+            return Ok(rec.raw_block);
+        }
+        let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
+            return Ok(None);
+        };
+        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::RAW_BLOCK)?;
+        let raw = entry.extract_raw_block(slot)?;
+        entry.recompute_bytes();
+        self.put_cached_chunk(entry);
+        Ok(raw)
+    }
+
+    /// Returns the raw signed-block bytes for `block_id` in `O(1)` with **zero RAM `HashMap`**:
+    /// extracts `block_num` from `block_id[0..4]` big-endian, verifies `stored_id == block_id`
+    /// via metadata-only lookup, and only decompresses `raw_zstd` on exact ID match.
+    pub fn get_raw_block_by_id(
+        &self,
+        block_id: Checksum256,
+    ) -> Result<Option<Vec<u8>>, ZstdSegmentError> {
+        let block_num = u32::from_be_bytes(block_id.as_bytes()[0..4].try_into().expect("4 bytes"));
+        if block_num == 0 || !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        let Some(stored_id) = self.get_block_id(block_num)? else {
+            return Ok(None);
+        };
+        if stored_id != block_id {
+            return Ok(None);
+        }
+        self.get_raw_block_by_num(block_num)
+    }
+
+    /// Reads all stored streams for `block_num` as a [`ShipBlockRecord`].
+    pub fn get_ship_block(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<ShipBlockRecord>, ZstdSegmentError> {
+        self.get_ship_block_streams(block_num, StreamMask::ALL)
+    }
+
+    /// Reads ONLY the streams requested in `mask` for `block_num` as a [`ShipBlockRecord`].
+    ///
+    /// Unrequested stream Zstd frames are **never read or decompressed**.
+    pub fn get_ship_block_streams(
+        &self,
+        block_num: u32,
+        mask: StreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ZstdSegmentError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if let Some(entry) = self.find_tip_entry(block_num) {
+            let rec = self.read_tip_record(entry)?;
+            return Ok(Some(ShipBlockRecord {
+                block_num: rec.block_num,
+                block_id: rec.block_id,
+                prev_block_id: rec.prev_block_id,
+                raw_block: if mask.contains(StreamMask::RAW_BLOCK) {
+                    rec.raw_block
+                } else {
+                    None
+                },
+                traces: if mask.contains(StreamMask::TRACES) {
+                    rec.traces
+                } else {
+                    None
+                },
+                deltas: if mask.contains(StreamMask::DELTAS) {
+                    rec.deltas
+                } else {
+                    None
+                },
+                finality_data: if mask.contains(StreamMask::FINALITY_DATA) {
+                    rec.finality_data
+                } else {
+                    None
+                },
+            }));
+        }
+
+        let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
+            return Ok(None);
+        };
+        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, mask)?;
+        let (record, _lib) = entry.extract_ship_record(block_num, slot, mask)?;
+        entry.recompute_bytes();
+        self.put_cached_chunk(entry);
+        Ok(Some(record))
+    }
+
+    /// Explicitly verifies the full chunk IEEE CRC-32 trailer (covering 32B chunk header + all
+    /// compressed frames) for the committed chunk containing `block_num`.
+    ///
+    /// Returns `Ok(false)` if `block_num` is not present or still resides in `tip.wal` (whose
+    /// records are verified individually via record CRC-32).
+    pub fn verify_chunk_crc_at(&self, block_num: u32) -> Result<bool, ZstdSegmentError> {
+        let Some((seg_loc, chunk_idx, _slot)) = self.locate_committed_block(block_num) else {
+            return Ok(false);
+        };
+        let (data_file, zidx_file) = self.open_segment_files(seg_loc)?;
+        let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+        let mut raw_chunk = vec![0u8; zidx.chunk_total_bytes as usize];
+        self.read_exact_at_file(&data_file, zidx.chunk_offset, &mut raw_chunk)?;
+        verify_chunk_bytes(&raw_chunk, self.config.frame_blocks, zidx)?;
+        Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal write / flush / rotation / retention helpers
+    // -----------------------------------------------------------------------
+
+    fn append_internal(
+        &mut self,
+        rec: &StoredRecord,
+        flush_up_to_bn: u32,
+        sync: bool,
+    ) -> Result<(), ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        if rec.block_num == 0 {
+            return Err(ZstdSegmentError::NonContiguous {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        if let Some(last) = self.last_block_num() {
+            let expected = last.saturating_add(1);
+            if rec.block_num != expected {
+                return Err(ZstdSegmentError::NonContiguous {
+                    expected,
+                    actual: rec.block_num,
+                });
+            }
+        }
+
+        let (encoded, mut entry) = encode_tip_record(rec)?;
+        let do_sync = sync && self.config.sync_on_append;
+
+        if self.tip_entries.is_empty() {
+            let hdr = TipWalHeader {
+                kind: self.config.kind,
+                flags: 0,
+                first_block_num: rec.block_num,
+                rewind_target_bn: 0,
+            };
+            let wal = self.ensure_tip_wal_open()?;
+            wal.seek(SeekFrom::Start(0))?;
+            wal.write_all(&hdr.encode())?;
+            wal.set_len(TIP_WAL_HEADER_BYTES as u64)?;
+            self.tip_wal_bytes = TIP_WAL_HEADER_BYTES as u64;
+        }
+
+        let offset = self.tip_wal_bytes;
+        entry.file_offset = offset;
+        {
+            let wal = self.ensure_tip_wal_open()?;
+            wal.seek(SeekFrom::Start(offset))?;
+            wal.write_all(&encoded)?;
+            if do_sync {
+                wal.sync_data()?;
+            }
+        }
+        self.tip_wal_bytes = offset.saturating_add(encoded.len() as u64);
+        self.tip_entries.push(entry);
+
+        // Update head, LIB, and stream ranges incrementally.
+        self.head = BlockPosition {
+            block_num: rec.block_num,
+            block_id: rec.block_id,
+        };
+        self.last_irreversible = rec.last_irreversible;
+        self.extend_stream_ranges_for_entry(entry);
+
+        // Seal any complete irreversible chunks (or stride-boundary final chunks) from `tip.wal`.
+        let effective_flush_bn = flush_up_to_bn.min(rec.block_num);
+        if effective_flush_bn > 0 {
+            self.flush_ready_chunks(effective_flush_bn, do_sync)?;
+        }
+
+        // Enforce retention if `retain_blocks` window advanced past an old sealed segment.
+        self.enforce_retention()?;
+        if self.config.retain_blocks.filter(|&r| r > 0).is_some() {
+            self.recompute_stream_ranges()?;
+        }
+
+        Ok(())
+    }
+
+    fn flush_ready_chunks(
+        &mut self,
+        up_to_block_num: u32,
+        sync: bool,
+    ) -> Result<usize, ZstdSegmentError> {
+        let mut flushed = 0usize;
+        let frame_blocks = self.config.frame_blocks;
+        let stride = self.effective_stride;
+
+        while let Some(first_tip) = self.tip_entries.first() {
+            let tip_first_bn = first_tip.block_num;
+            if tip_first_bn > up_to_block_num {
+                break;
+            }
+            let tip_last_bn = self
+                .tip_entries
+                .last()
+                .map_or(tip_first_bn, |e| e.block_num);
+            let avail_irrev = (tip_last_bn.min(up_to_block_num) - tip_first_bn) + 1;
+
+            let (chunk_target, triggers_rotate) = if stride > 0 {
+                let rem_to_stride = stride - ((tip_first_bn - 1) % stride);
+                if rem_to_stride <= frame_blocks {
+                    (rem_to_stride, true)
+                } else {
+                    (frame_blocks, false)
+                }
+            } else {
+                (frame_blocks, false)
+            };
+
+            if avail_irrev < chunk_target {
+                break;
+            }
+
+            let all_tip = self.read_all_tip_records()?;
+            let split = chunk_target as usize;
+            let to_seal = &all_tip[..split];
+            let leftover = &all_tip[split..];
+
+            self.commit_chunk(to_seal, sync)?;
+            self.rewrite_tip_wal(leftover, 0, 0, sync)?;
+            flushed += 1;
+
+            if triggers_rotate {
+                self.rotate_active_segment()?;
+                self.enforce_retention()?;
+            }
+        }
+
+        Ok(flushed)
+    }
+
+    fn commit_chunk(
+        &mut self,
+        records: &[StoredRecord],
+        sync: bool,
+    ) -> Result<(), ZstdSegmentError> {
+        let (chunk_hdr, chunk_bytes) =
+            encode_chunk_frame(self.config.kind, records, self.config.compression_level)?;
+        let chunk_total_bytes = chunk_hdr.total_bytes()?;
+
+        let is_first_chunk = self.active_chunk_count == 0;
+        let new_first_bn = if is_first_chunk {
+            chunk_hdr.first_bn
+        } else {
+            self.active_first_block_num
+        };
+        let new_stream_mask = self.active_stream_mask.union(chunk_hdr.stream_mask);
+        let update_file_header = is_first_chunk || new_stream_mask != self.active_stream_mask;
+        let file_hdr = FileHeader {
+            kind: self.config.kind,
+            flags: u32::from(new_stream_mask.bits()),
+            first_block_num: new_first_bn,
+            frame_blocks: self.config.frame_blocks,
+            codec: ZSEG_CODEC_ZSTD,
+        };
+        let chunk_offset = self.active_zseg_bytes;
+
+        {
+            let data_file = self.ensure_active_data_open()?;
+            if update_file_header {
+                data_file.seek(SeekFrom::Start(0))?;
+                data_file.write_all(&file_hdr.encode())?;
+            }
+            data_file.seek(SeekFrom::Start(chunk_offset))?;
+            data_file.write_all(&chunk_bytes)?;
+            if sync {
+                data_file.sync_data()?;
+            }
+        }
+
+        let zidx_entry = ZidxEntry {
+            chunk_offset,
+            chunk_total_bytes,
+            block_count: chunk_hdr.block_count,
+            stream_mask: chunk_hdr.stream_mask,
+        };
+        let zidx_offset = self.active_chunk_count * (ZIDX_ENTRY_BYTES as u64);
+        {
+            let zidx_file = self.ensure_active_zidx_open()?;
+            zidx_file.seek(SeekFrom::Start(zidx_offset))?;
+            zidx_file.write_all(&zidx_entry.encode())?;
+            if sync {
+                zidx_file.sync_data()?;
+            }
+        }
+
+        self.active_first_block_num = new_first_bn;
+        self.active_last_block_num = chunk_hdr.first_bn + u32::from(chunk_hdr.block_count) - 1;
+        self.active_chunk_count += 1;
+        self.active_stream_mask = new_stream_mask;
+        self.active_zseg_bytes = chunk_offset.saturating_add(chunk_bytes.len() as u64);
+        self.active_zidx_bytes = self.active_chunk_count * (ZIDX_ENTRY_BYTES as u64);
+        Ok(())
+    }
+
+    fn rotate_active_segment(&mut self) -> Result<(), ZstdSegmentError> {
+        if self.active_chunk_count == 0 {
+            return Ok(());
+        }
+        let first_bn = self.active_first_block_num;
+        let last_bn = self.active_last_block_num;
+        let total_chunks = self.active_chunk_count;
+        let stream_mask = self.active_stream_mask;
+
+        // 1. Append 32-byte sealed footer, sync, then flip ZSEG_FLAG_SEALED in 32-byte header.
+        let footer = SealedFooter {
+            total_chunks,
+            last_bn,
+            stream_mask,
+            embedded_idx_off: 0,
+        };
+        let sealed_hdr = FileHeader {
+            kind: self.config.kind,
+            flags: u32::from(stream_mask.bits()) | ZSEG_FLAG_SEALED,
+            first_block_num: first_bn,
+            frame_blocks: self.config.frame_blocks,
+            codec: ZSEG_CODEC_ZSTD,
+        };
+        let active_zseg_bytes = self.active_zseg_bytes;
+        let final_data_bytes = {
+            let data_file = self.ensure_active_data_open()?;
+            data_file.seek(SeekFrom::Start(active_zseg_bytes))?;
+            data_file.write_all(&footer.encode())?;
+            data_file.sync_data()?;
+            data_file.seek(SeekFrom::Start(0))?;
+            data_file.write_all(&sealed_hdr.encode())?;
+            data_file.sync_all()?;
+            active_zseg_bytes + (ZSEG_FOOTER_BYTES as u64)
+        };
+        let final_zidx_bytes = self.active_zidx_bytes;
+        {
+            let zidx_file = self.ensure_active_zidx_open()?;
+            zidx_file.sync_all()?;
+        };
+
+        // 2. Close active handles BEFORE rename() (mandatory for Windows safety!).
+        self.active_data_file = None;
+        self.active_zidx_file = None;
+        self.clear_all_caches();
+
+        // 3. Rename data file first, then `.zidx`, and fsync parent dir on Unix.
+        fs::create_dir_all(&self.retained_dir)?;
+        let dst_data = self
+            .retained_dir
+            .join(self.config.kind.rotated_data_filename(first_bn, last_bn));
+        let dst_zidx = self
+            .retained_dir
+            .join(self.config.kind.rotated_index_filename(first_bn, last_bn));
+
+        move_file_cross_fs_safe(&self.active_data_path, &dst_data)?;
+        move_file_cross_fs_safe(&self.active_zidx_path, &dst_zidx)?;
+        sync_parent_dir(&self.retained_dir)?;
+        if self.retained_dir != self.dir {
+            sync_parent_dir(&self.dir)?;
+        }
+
+        self.sealed_segments.push(SealedSegmentMeta {
+            first_block_num: first_bn,
+            last_block_num: last_bn,
+            total_chunks,
+            stream_mask,
+            data_path: dst_data,
+            zidx_path: dst_zidx,
+            data_bytes: final_data_bytes,
+            zidx_bytes: final_zidx_bytes,
+        });
+
+        // 4. Reinitialize fresh empty active segment.
+        self.reset_active_segment_empty()?;
+        Ok(())
+    }
+
+    fn unrotate_sealed_segment_to_active(
+        &mut self,
+        seg: SealedSegmentMeta,
+    ) -> Result<(), ZstdSegmentError> {
+        self.active_data_file = None;
+        self.active_zidx_file = None;
+        self.clear_all_caches();
+
+        // Strip 32-byte footer and clear ZSEG_FLAG_SEALED before moving back to active paths.
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&seg.data_path)?;
+            let len = f.metadata()?.len();
+            if len < (ZSEG_FILE_HEADER_BYTES + ZSEG_FOOTER_BYTES) as u64 {
+                return Err(ZstdSegmentError::Corrupt(
+                    "cannot unrotate truncated sealed segment".into(),
+                ));
+            }
+            let unsealed_hdr = FileHeader {
+                kind: self.config.kind,
+                flags: u32::from(seg.stream_mask.bits()),
+                first_block_num: seg.first_block_num,
+                frame_blocks: self.config.frame_blocks,
+                codec: ZSEG_CODEC_ZSTD,
+            };
+            f.set_len(len - ZSEG_FOOTER_BYTES as u64)?;
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&unsealed_hdr.encode())?;
+            f.sync_all()?;
+        }
+
+        remove_file_if_exists(&self.active_data_path)?;
+        remove_file_if_exists(&self.active_zidx_path)?;
+        move_file_cross_fs_safe(&seg.data_path, &self.active_data_path)?;
+        move_file_cross_fs_safe(&seg.zidx_path, &self.active_zidx_path)?;
+        sync_parent_dir(&self.dir)?;
+
+        let data_file = open_rw_file(&self.active_data_path)?;
+        let zidx_file = open_rw_file(&self.active_zidx_path)?;
+        let data_len = data_file.metadata()?.len();
+        let zidx_len = zidx_file.metadata()?.len();
+
+        self.active_data_file = Some(data_file);
+        self.active_zidx_file = Some(zidx_file);
+        self.active_first_block_num = seg.first_block_num;
+        self.active_last_block_num = seg.last_block_num;
+        self.active_chunk_count = seg.total_chunks;
+        self.active_stream_mask = seg.stream_mask;
+        self.active_zseg_bytes = data_len;
+        self.active_zidx_bytes = zidx_len;
+        Ok(())
+    }
+
+    fn reset_active_segment_empty(&mut self) -> Result<(), ZstdSegmentError> {
+        self.active_data_file = None;
+        self.active_zidx_file = None;
+
+        let mut data_file = open_rw_file(&self.active_data_path)?;
+        let hdr = FileHeader {
+            kind: self.config.kind,
+            flags: u32::from(self.config.effective_streams().bits()),
+            first_block_num: 0,
+            frame_blocks: self.config.frame_blocks,
+            codec: ZSEG_CODEC_ZSTD,
+        };
+        data_file.set_len(0)?;
+        data_file.seek(SeekFrom::Start(0))?;
+        data_file.write_all(&hdr.encode())?;
+        data_file.sync_all()?;
+
+        let zidx_file = open_rw_file(&self.active_zidx_path)?;
+        zidx_file.set_len(0)?;
+        zidx_file.sync_all()?;
+
+        self.active_data_file = Some(data_file);
+        self.active_zidx_file = Some(zidx_file);
+        self.active_first_block_num = 0;
+        self.active_last_block_num = 0;
+        self.active_chunk_count = 0;
+        self.active_stream_mask = StreamMask::NONE;
+        self.active_zseg_bytes = ZSEG_FILE_HEADER_BYTES as u64;
+        self.active_zidx_bytes = 0;
+        Ok(())
+    }
+
+    fn truncate_active_chunks_from(
+        &mut self,
+        keep_chunks: u64,
+        cut_data_offset: u64,
+    ) -> Result<(), ZstdSegmentError> {
+        if keep_chunks == 0 {
+            return self.reset_active_segment_empty();
+        }
+        let zidx_cut = keep_chunks * (ZIDX_ENTRY_BYTES as u64);
+        let last_entry = self.read_active_zidx_entry(keep_chunks - 1)?;
+        let new_last_bn = self.active_first_block_num
+            + ((keep_chunks as u32) - 1) * self.config.frame_blocks
+            + u32::from(last_entry.block_count)
+            - 1;
+
+        {
+            let data_file = self.ensure_active_data_open()?;
+            data_file.set_len(cut_data_offset)?;
+            data_file.sync_all()?;
+        }
+        {
+            let zidx_file = self.ensure_active_zidx_open()?;
+            zidx_file.set_len(zidx_cut)?;
+            zidx_file.sync_all()?;
+        }
+        self.active_chunk_count = keep_chunks;
+        self.active_last_block_num = new_last_bn;
+        self.active_zseg_bytes = cut_data_offset;
+        self.active_zidx_bytes = zidx_cut;
+        // Recompute active_stream_mask union from surviving `.zidx` entries.
+        let mut mask = StreamMask::NONE;
+        for i in 0..keep_chunks {
+            mask = mask.union(self.read_active_zidx_entry(i)?.stream_mask);
+        }
+        self.active_stream_mask = mask;
+        Ok(())
+    }
+
+    fn finish_interrupted_rewind(&mut self, target_bn: u32) -> Result<(), ZstdSegmentError> {
+        if self.active_chunk_count > 0 && target_bn <= self.active_last_block_num {
+            if target_bn <= self.active_first_block_num {
+                self.reset_active_segment_empty()?;
+            } else {
+                let frame_blocks = self.config.frame_blocks;
+                let keep_chunks =
+                    u64::from((target_bn - self.active_first_block_num) / frame_blocks);
+                let zidx_entry = self.read_active_zidx_entry(keep_chunks)?;
+                self.truncate_active_chunks_from(keep_chunks, zidx_entry.chunk_offset)?;
+            }
+        }
+        self.clear_tip_wal_rewind_flag()?;
+        Ok(())
+    }
+
+    fn rewrite_tip_wal(
+        &mut self,
+        records: &[StoredRecord],
+        flags: u32,
+        rewind_target_bn: u32,
+        sync: bool,
+    ) -> Result<(), ZstdSegmentError> {
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            self.config.kind.tip_wal_filename(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = self.dir.join(tmp_name);
+        let first_bn = records.first().map_or(0, |r| r.block_num);
+        let hdr = TipWalHeader {
+            kind: self.config.kind,
+            flags,
+            first_block_num: first_bn,
+            rewind_target_bn,
+        };
+
+        let mut new_entries = Vec::with_capacity(records.len());
+        let mut cursor = TIP_WAL_HEADER_BYTES as u64;
+        {
+            let mut tmp_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            tmp_file.write_all(&hdr.encode())?;
+            for rec in records {
+                let (encoded, mut entry) = encode_tip_record(rec)?;
+                entry.file_offset = cursor;
+                tmp_file.write_all(&encoded)?;
+                cursor = cursor.saturating_add(encoded.len() as u64);
+                new_entries.push(entry);
+            }
+            if sync {
+                tmp_file.sync_all()?;
+            }
+        }
+
+        // Close active `tip.wal` handle before rename (Windows-safe!).
+        self.tip_wal_file = None;
+        fs::rename(&tmp_path, &self.tip_wal_path)?;
+        if sync {
+            sync_parent_dir(&self.dir)?;
+        }
+        self.tip_wal_file = Some(open_rw_file(&self.tip_wal_path)?);
+        self.tip_entries = new_entries;
+        self.tip_wal_bytes = cursor;
+        Ok(())
+    }
+
+    fn clear_tip_wal_rewind_flag(&mut self) -> Result<(), ZstdSegmentError> {
+        let first_bn = self.tip_entries.first().map_or(0, |e| e.block_num);
+        let hdr = TipWalHeader {
+            kind: self.config.kind,
+            flags: 0,
+            first_block_num: first_bn,
+            rewind_target_bn: 0,
+        };
+        let wal = self.ensure_tip_wal_open()?;
+        wal.seek(SeekFrom::Start(0))?;
+        wal.write_all(&hdr.encode())?;
+        wal.sync_data()?;
+        Ok(())
+    }
+
+    fn enforce_retention(&mut self) -> Result<(), ZstdSegmentError> {
+        if self.config.read_only || self.sealed_segments.is_empty() {
+            return Ok(());
+        }
+        let begin = self.begin_block();
+        let max_files = self.config.max_retained_files;
+
+        while let Some(oldest) = self.sealed_segments.first() {
+            let expired_by_blocks = begin > 0 && oldest.last_block_num < begin;
+            let expired_by_count = max_files.is_some_and(|max| self.sealed_segments.len() > max);
+            if !expired_by_blocks && !expired_by_count {
+                break;
+            }
+            let evicted = self.sealed_segments.remove(0);
+            self.evict_segment_from_caches(evicted.first_block_num);
+            if let Some(arch_dir) = &self.archive_dir {
+                fs::create_dir_all(arch_dir)?;
+                let dst_data = arch_dir.join(
+                    self.config
+                        .kind
+                        .rotated_data_filename(evicted.first_block_num, evicted.last_block_num),
+                );
+                let dst_zidx = arch_dir.join(
+                    self.config
+                        .kind
+                        .rotated_index_filename(evicted.first_block_num, evicted.last_block_num),
+                );
+                move_file_cross_fs_safe(&evicted.data_path, &dst_data)?;
+                move_file_cross_fs_safe(&evicted.zidx_path, &dst_zidx)?;
+                sync_parent_dir(arch_dir)?;
+            } else {
+                // Unlink data segment first so an interrupted eviction never leaves an orphan
+                // data file without `.zidx`.
+                remove_file_if_exists(&evicted.data_path)?;
+                remove_file_if_exists(&evicted.zidx_path)?;
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal read, cache, and range-tracking helpers
+    // -----------------------------------------------------------------------
+
+    fn is_visible_block(&self, block_num: u32) -> bool {
+        let begin = self.begin_block();
+        let end = self.end_block();
+        begin > 0 && block_num >= begin && block_num < end
+    }
+
+    fn find_tip_entry(&self, block_num: u32) -> Option<TipEntry> {
+        let first = self.tip_entries.first()?;
+        if block_num < first.block_num {
+            return None;
+        }
+        let idx = (block_num - first.block_num) as usize;
+        self.tip_entries.get(idx).copied()
+    }
+
+    fn read_tip_record(&self, entry: TipEntry) -> Result<StoredRecord, ZstdSegmentError> {
+        let file = self
+            .tip_wal_file
+            .as_ref()
+            .ok_or_else(|| ZstdSegmentError::Corrupt("tip.wal handle is not open".into()))?;
+        let mut raw = vec![0u8; entry.record_len as usize];
+        self.read_exact_at_file(file, entry.file_offset, &mut raw)?;
+        decode_and_verify_tip_record(&raw, entry.block_num)
+    }
+
+    fn read_all_tip_records(&self) -> Result<Vec<StoredRecord>, ZstdSegmentError> {
+        let mut out = Vec::with_capacity(self.tip_entries.len());
+        for &entry in &self.tip_entries {
+            out.push(self.read_tip_record(entry)?);
+        }
+        Ok(out)
+    }
+
+    /// Locates a committed block across sealed segments and active segment in O(log S + 1).
+    fn locate_committed_block(&self, block_num: u32) -> Option<(SegmentLocation, u64, usize)> {
+        if self.active_chunk_count > 0
+            && block_num >= self.active_first_block_num
+            && block_num <= self.active_last_block_num
+        {
+            let rel = block_num - self.active_first_block_num;
+            let chunk_idx = u64::from(rel / self.config.frame_blocks);
+            let slot = (rel % self.config.frame_blocks) as usize;
+            return Some((
+                SegmentLocation::Active(self.active_first_block_num),
+                chunk_idx,
+                slot,
+            ));
+        }
+
+        let seg_idx = self
+            .sealed_segments
+            .binary_search_by(|seg| {
+                if block_num < seg.first_block_num {
+                    std::cmp::Ordering::Greater
+                } else if block_num > seg.last_block_num {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()?;
+        let seg = &self.sealed_segments[seg_idx];
+        let rel = block_num - seg.first_block_num;
+        let chunk_idx = u64::from(rel / self.config.frame_blocks);
+        let slot = (rel % self.config.frame_blocks) as usize;
+        Some((
+            SegmentLocation::Sealed {
+                index: seg_idx,
+                first_bn: seg.first_block_num,
+            },
+            chunk_idx,
+            slot,
+        ))
+    }
+
+    fn load_chunk_with_streams(
+        &self,
+        loc: SegmentLocation,
+        chunk_idx: u64,
+        requested_mask: StreamMask,
+    ) -> Result<DecodedChunkEntry, ZstdSegmentError> {
+        let key = ChunkCacheKey {
+            segment_first_bn: loc.first_bn(),
+            chunk_idx,
+        };
+
+        let cached = {
+            let mut cache = self
+                .chunk_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.take(key)
+        };
+
+        let mut entry = if let Some(entry) = cached {
+            self.metrics
+                .chunk_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            if entry.has_streams(requested_mask) {
+                return Ok(entry);
+            }
+            entry
+        } else {
+            self.metrics
+                .chunk_cache_misses
+                .fetch_add(1, Ordering::Relaxed);
+            let (data_file, zidx_file) = self.open_segment_files(loc)?;
+            let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+            let mut hdr_buf = [0u8; ZSEG_CHUNK_HEADER_BYTES];
+            self.read_exact_at_file(&data_file, zidx.chunk_offset, &mut hdr_buf)?;
+            let header = ChunkHeader::decode(&hdr_buf, self.config.frame_blocks)?;
+            if header.total_bytes()? != zidx.chunk_total_bytes
+                || header.block_count != zidx.block_count
+                || header.stream_mask != zidx.stream_mask
+            {
+                return Err(ZstdSegmentError::Corrupt(format!(
+                    "chunk header at offset {} disagrees with .zidx entry",
+                    zidx.chunk_offset
+                )));
+            }
+
+            let mut meta_comp = vec![0u8; header.meta_comp_len as usize];
+            self.read_exact_at_file(
+                &data_file,
+                header.meta_offset(zidx.chunk_offset),
+                &mut meta_comp,
+            )?;
+            let expected_meta_len =
+                expected_meta_uncompressed_len(self.config.kind, header.block_count);
+            let meta_plain = zstd_decompress_frame_bounded(
+                &meta_comp,
+                self.config.max_decompressed_stream_bytes,
+                Some(expected_meta_len),
+            )?;
+            self.metrics
+                .meta_frames_decompressed
+                .fetch_add(1, Ordering::Relaxed);
+            let meta = DecodedChunkMeta::decode(
+                self.config.kind,
+                &meta_plain,
+                header.block_count,
+                header.stream_mask,
+            )?;
+
+            DecodedChunkEntry {
+                key,
+                chunk_offset: zidx.chunk_offset,
+                header,
+                meta,
+                raw_stream: None,
+                trace_stream: None,
+                delta_stream: None,
+                finality_stream: None,
+                approx_bytes: 0,
+            }
+        };
+
+        // Selectively read & decompress ONLY the newly requested stream frames!
+        let needed = requested_mask.intersection(entry.header.stream_mask);
+        if needed.bits() != 0 && !entry.has_streams(needed) {
+            let (data_file, _zidx_file) = self.open_segment_files(loc)?;
+            let max_bytes = self.config.max_decompressed_stream_bytes;
+
+            if needed.contains(StreamMask::RAW_BLOCK) && entry.raw_stream.is_none() {
+                let mut comp = vec![0u8; entry.header.raw_comp_len as usize];
+                self.read_exact_at_file(
+                    &data_file,
+                    entry.header.raw_offset(entry.chunk_offset),
+                    &mut comp,
+                )?;
+                let plain = zstd_decompress_frame_bounded(
+                    &comp,
+                    max_bytes,
+                    Some(entry.meta.total_raw_bytes),
+                )?;
+                self.metrics
+                    .raw_frames_decompressed
+                    .fetch_add(1, Ordering::Relaxed);
+                entry.raw_stream = Some(plain);
+            }
+
+            if needed.contains(StreamMask::TRACES) && entry.trace_stream.is_none() {
+                let mut comp = vec![0u8; entry.header.trace_comp_len as usize];
+                self.read_exact_at_file(
+                    &data_file,
+                    entry.header.trace_offset(entry.chunk_offset),
+                    &mut comp,
+                )?;
+                let plain = zstd_decompress_frame_bounded(
+                    &comp,
+                    max_bytes,
+                    Some(entry.meta.total_traces_bytes),
+                )?;
+                self.metrics
+                    .trace_frames_decompressed
+                    .fetch_add(1, Ordering::Relaxed);
+                entry.trace_stream = Some(plain);
+            }
+
+            if needed.contains(StreamMask::DELTAS) && entry.delta_stream.is_none() {
+                let mut comp = vec![0u8; entry.header.delta_comp_len as usize];
+                self.read_exact_at_file(
+                    &data_file,
+                    entry.header.delta_offset(entry.chunk_offset),
+                    &mut comp,
+                )?;
+                let plain = zstd_decompress_frame_bounded(
+                    &comp,
+                    max_bytes,
+                    Some(entry.meta.total_deltas_bytes),
+                )?;
+                self.metrics
+                    .delta_frames_decompressed
+                    .fetch_add(1, Ordering::Relaxed);
+                entry.delta_stream = Some(plain);
+            }
+
+            if needed.contains(StreamMask::FINALITY_DATA) && entry.finality_stream.is_none() {
+                let mut comp = vec![0u8; entry.header.finality_comp_len as usize];
+                self.read_exact_at_file(
+                    &data_file,
+                    entry.header.finality_offset(entry.chunk_offset),
+                    &mut comp,
+                )?;
+                let plain = zstd_decompress_frame_bounded(
+                    &comp,
+                    max_bytes,
+                    Some(entry.meta.total_finality_bytes),
+                )?;
+                self.metrics
+                    .finality_frames_decompressed
+                    .fetch_add(1, Ordering::Relaxed);
+                entry.finality_stream = Some(plain);
+            }
+        }
+
+        Ok(entry)
+    }
+
+    fn decode_chunk_prefix_records(
+        &self,
+        segment_first_bn: u32,
+        chunk_idx: u64,
+        _zidx: ZidxEntry,
+        keep_len: usize,
+    ) -> Result<Vec<StoredRecord>, ZstdSegmentError> {
+        let loc = SegmentLocation::Active(segment_first_bn);
+        let entry = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::ALL)?;
+        let mut out = Vec::with_capacity(keep_len);
+        for slot in 0..keep_len {
+            let bn = entry.header.first_bn + (slot as u32);
+            let (ship, lib) = entry.extract_ship_record(bn, slot, StreamMask::ALL)?;
+            let last_irreversible = if self.config.kind == SegmentKind::Blocks {
+                BlockPosition {
+                    block_num: ship.block_num,
+                    block_id: ship.block_id,
+                }
+            } else {
+                lib
+            };
+            out.push(StoredRecord {
+                block_num: ship.block_num,
+                block_id: ship.block_id,
+                prev_block_id: ship.prev_block_id,
+                last_irreversible,
+                raw_block: ship.raw_block,
+                traces: ship.traces,
+                deltas: ship.deltas,
+                finality_data: ship.finality_data,
+            });
+        }
+        Ok(out)
+    }
+
+    fn put_cached_chunk(&self, entry: DecodedChunkEntry) {
+        let mut cache = self
+            .chunk_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.put(entry);
+    }
+
+    fn evict_segment_from_caches(&self, segment_first_bn: u32) {
+        {
+            let mut fds = self
+                .fd_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fds.remove(segment_first_bn);
+        }
+        {
+            let mut chunks = self
+                .chunk_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            chunks.invalidate_segment(segment_first_bn);
+        }
+    }
+
+    fn clear_all_caches(&self) {
+        {
+            let mut fds = self
+                .fd_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fds.clear();
+        }
+        {
+            let mut chunks = self
+                .chunk_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            chunks.clear();
+        }
+    }
+
+    fn open_segment_files(
+        &self,
+        loc: SegmentLocation,
+    ) -> Result<(SegmentFileRef<'_>, SegmentFileRef<'_>), ZstdSegmentError> {
+        match loc {
+            SegmentLocation::Active(_) => {
+                let data = self.active_data_file.as_ref().ok_or_else(|| {
+                    ZstdSegmentError::Corrupt("active data segment handle is not open".into())
+                })?;
+                let zidx = self.active_zidx_file.as_ref().ok_or_else(|| {
+                    ZstdSegmentError::Corrupt("active .zidx handle is not open".into())
+                })?;
+                Ok((
+                    SegmentFileRef::Borrowed(data),
+                    SegmentFileRef::Borrowed(zidx),
+                ))
+            }
+            SegmentLocation::Sealed { index, first_bn } => {
+                let cached = {
+                    let mut fds = self
+                        .fd_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    fds.get(first_bn)
+                };
+                if let Some(handles) = cached {
+                    return Ok((
+                        SegmentFileRef::Owned(handles.data),
+                        SegmentFileRef::Owned(handles.zidx),
+                    ));
+                }
+                let seg = &self.sealed_segments[index];
+                let data = Arc::new(File::open(&seg.data_path)?);
+                let zidx = Arc::new(File::open(&seg.zidx_path)?);
+                let handles = OpenSegmentHandles {
+                    data: Arc::clone(&data),
+                    zidx: Arc::clone(&zidx),
+                };
+                {
+                    let mut fds = self
+                        .fd_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    fds.insert(first_bn, handles);
+                }
+                Ok((SegmentFileRef::Owned(data), SegmentFileRef::Owned(zidx)))
+            }
+        }
+    }
+
+    fn read_zidx_entry(
+        &self,
+        zidx_file: &File,
+        chunk_idx: u64,
+    ) -> Result<ZidxEntry, ZstdSegmentError> {
+        let mut buf = [0u8; ZIDX_ENTRY_BYTES];
+        let offset = chunk_idx
+            .checked_mul(ZIDX_ENTRY_BYTES as u64)
+            .ok_or_else(|| ZstdSegmentError::Corrupt(".zidx offset overflow".into()))?;
+        self.read_exact_at_file(zidx_file, offset, &mut buf)?;
+        ZidxEntry::decode(&buf, self.config.frame_blocks)
+    }
+
+    fn read_active_zidx_entry(&self, chunk_idx: u64) -> Result<ZidxEntry, ZstdSegmentError> {
+        let zidx = self
+            .active_zidx_file
+            .as_ref()
+            .ok_or_else(|| ZstdSegmentError::Corrupt("active .zidx handle is not open".into()))?;
+        self.read_zidx_entry(zidx, chunk_idx)
+    }
+
+    fn read_exact_at_file(
+        &self,
+        file: &File,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), ZstdSegmentError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            file.read_exact_at(buf, offset)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut reader = file;
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(buf)?;
+            Ok(())
+        }
+    }
+
+    fn ensure_active_data_open(&mut self) -> Result<&mut File, ZstdSegmentError> {
+        if self.active_data_file.is_none() {
+            self.active_data_file = Some(open_rw_file(&self.active_data_path)?);
+        }
+        Ok(self.active_data_file.as_mut().expect("opened"))
+    }
+
+    fn ensure_active_zidx_open(&mut self) -> Result<&mut File, ZstdSegmentError> {
+        if self.active_zidx_file.is_none() {
+            self.active_zidx_file = Some(open_rw_file(&self.active_zidx_path)?);
+        }
+        Ok(self.active_zidx_file.as_mut().expect("opened"))
+    }
+
+    fn ensure_tip_wal_open(&mut self) -> Result<&mut File, ZstdSegmentError> {
+        if self.tip_wal_file.is_none() {
+            self.tip_wal_file = Some(open_rw_file(&self.tip_wal_path)?);
+        }
+        Ok(self.tip_wal_file.as_mut().expect("opened"))
+    }
+
+    fn refresh_tip_positions(&mut self) -> Result<(), ZstdSegmentError> {
+        if let Some(tip) = self.tip_entries.last() {
+            self.head = BlockPosition {
+                block_num: tip.block_num,
+                block_id: tip.block_id,
+            };
+            self.last_irreversible = if self.config.kind == SegmentKind::Blocks {
+                self.head
+            } else {
+                tip.last_irreversible
+            };
+            return Ok(());
+        }
+        let Some(last_bn) = self.committed_last_block_num() else {
+            self.head = BlockPosition::default();
+            self.last_irreversible = BlockPosition::default();
+            return Ok(());
+        };
+        let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(last_bn) else {
+            self.head = BlockPosition::default();
+            self.last_irreversible = BlockPosition::default();
+            return Ok(());
+        };
+        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
+        let meta = entry.meta.entries[slot];
+        self.head = BlockPosition {
+            block_num: last_bn,
+            block_id: meta.block_id,
+        };
+        self.last_irreversible = if self.config.kind == SegmentKind::Blocks {
+            self.head
+        } else {
+            meta.last_irreversible
+        };
+        entry.recompute_bytes();
+        self.put_cached_chunk(entry);
+        Ok(())
+    }
+
+    fn extend_stream_ranges_for_entry(&mut self, entry: TipEntry) {
+        let bn = entry.block_num;
+        if entry.has_flag(REC_FLAG_HAS_TRACES) {
+            extend_range(&mut self.stream_ranges.trace, bn);
+        }
+        if entry.has_flag(REC_FLAG_HAS_DELTAS) {
+            extend_range(&mut self.stream_ranges.delta, bn);
+        }
+        if entry.has_flag(REC_FLAG_HAS_FINALITY_DATA) {
+            extend_range(&mut self.stream_ranges.finality, bn);
+        }
+    }
+
+    /// Recomputes exact per-stream `(first, last)` ranges within `[begin_block, end_block)` in
+    /// `O(1)` by inspecting only boundary segment `.zidx` flags and boundary `meta_zstd` chunks.
+    fn recompute_stream_ranges(&mut self) -> Result<(), ZstdSegmentError> {
+        if self.config.kind == SegmentKind::Blocks {
+            self.stream_ranges = StreamRanges::default();
+            return Ok(());
+        }
+        let begin = self.begin_block();
+        let Some(last) = self.last_block_num() else {
+            self.stream_ranges = StreamRanges::default();
+            return Ok(());
+        };
+        if begin == 0 || last < begin {
+            self.stream_ranges = StreamRanges::default();
+            return Ok(());
+        }
+        self.stream_ranges = StreamRanges {
+            trace: self.find_stream_range(StreamMask::TRACES, REC_FLAG_HAS_TRACES, begin, last)?,
+            delta: self.find_stream_range(StreamMask::DELTAS, REC_FLAG_HAS_DELTAS, begin, last)?,
+            finality: self.find_stream_range(
+                StreamMask::FINALITY_DATA,
+                REC_FLAG_HAS_FINALITY_DATA,
+                begin,
+                last,
+            )?,
+        };
+        Ok(())
+    }
+
+    fn find_stream_range(
+        &self,
+        stream_bit: StreamMask,
+        rec_flag: u16,
+        begin: u32,
+        last: u32,
+    ) -> Result<Option<(u32, u32)>, ZstdSegmentError> {
+        let Some(first_bn) =
+            self.find_first_block_with_stream(stream_bit, rec_flag, begin, last)?
+        else {
+            return Ok(None);
+        };
+        let last_bn = self
+            .find_last_block_with_stream(stream_bit, rec_flag, first_bn, last)?
+            .unwrap_or(first_bn);
+        Ok(Some((first_bn, last_bn)))
+    }
+
+    fn find_first_block_with_stream(
+        &self,
+        stream_bit: StreamMask,
+        rec_flag: u16,
+        begin: u32,
+        last: u32,
+    ) -> Result<Option<u32>, ZstdSegmentError> {
+        let frame_blocks = self.config.frame_blocks;
+
+        // 1. Sealed segments overlapping [begin, last].
+        for (idx, seg) in self.sealed_segments.iter().enumerate() {
+            if seg.last_block_num < begin || !seg.stream_mask.contains(stream_bit) {
+                continue;
+            }
+            if seg.first_block_num > last {
+                break;
+            }
+            let loc = SegmentLocation::Sealed {
+                index: idx,
+                first_bn: seg.first_block_num,
+            };
+            let start_bn = begin.max(seg.first_block_num);
+            let start_chunk = u64::from((start_bn - seg.first_block_num) / frame_blocks);
+            if let Some(found) = self.scan_segment_forward_for_stream(
+                loc,
+                seg.first_block_num,
+                seg.total_chunks,
+                start_chunk,
+                begin,
+                last,
+                stream_bit,
+                rec_flag,
+            )? {
+                return Ok(Some(found));
+            }
+        }
+
+        // 2. Active segment.
+        if self.active_chunk_count > 0
+            && self.active_last_block_num >= begin
+            && self.active_first_block_num <= last
+            && self.active_stream_mask.contains(stream_bit)
+        {
+            let loc = SegmentLocation::Active(self.active_first_block_num);
+            let start_bn = begin.max(self.active_first_block_num);
+            let start_chunk = u64::from((start_bn - self.active_first_block_num) / frame_blocks);
+            if let Some(found) = self.scan_segment_forward_for_stream(
+                loc,
+                self.active_first_block_num,
+                self.active_chunk_count,
+                start_chunk,
+                begin,
+                last,
+                stream_bit,
+                rec_flag,
+            )? {
+                return Ok(Some(found));
+            }
+        }
+
+        // 3. `tip.wal` (in-memory index).
+        for entry in &self.tip_entries {
+            if entry.block_num >= begin && entry.block_num <= last && entry.has_flag(rec_flag) {
+                return Ok(Some(entry.block_num));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn find_last_block_with_stream(
+        &self,
+        stream_bit: StreamMask,
+        rec_flag: u16,
+        min_bn: u32,
+        last: u32,
+    ) -> Result<Option<u32>, ZstdSegmentError> {
+        // 1. `tip.wal` backwards.
+        for entry in self.tip_entries.iter().rev() {
+            if entry.block_num < min_bn {
+                break;
+            }
+            if entry.block_num <= last && entry.has_flag(rec_flag) {
+                return Ok(Some(entry.block_num));
+            }
+        }
+
+        // 2. Active segment backwards.
+        if self.active_chunk_count > 0
+            && self.active_last_block_num >= min_bn
+            && self.active_stream_mask.contains(stream_bit)
+        {
+            let loc = SegmentLocation::Active(self.active_first_block_num);
+            if let Some(found) = self.scan_segment_backward_for_stream(
+                loc,
+                self.active_first_block_num,
+                self.active_chunk_count,
+                min_bn,
+                last,
+                stream_bit,
+                rec_flag,
+            )? {
+                return Ok(Some(found));
+            }
+        }
+
+        // 3. Sealed segments backwards.
+        for (idx, seg) in self.sealed_segments.iter().enumerate().rev() {
+            if seg.last_block_num < min_bn {
+                break;
+            }
+            if !seg.stream_mask.contains(stream_bit) {
+                continue;
+            }
+            let loc = SegmentLocation::Sealed {
+                index: idx,
+                first_bn: seg.first_block_num,
+            };
+            if let Some(found) = self.scan_segment_backward_for_stream(
+                loc,
+                seg.first_block_num,
+                seg.total_chunks,
+                min_bn,
+                last,
+                stream_bit,
+                rec_flag,
+            )? {
+                return Ok(Some(found));
+            }
+        }
+
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_segment_forward_for_stream(
+        &self,
+        loc: SegmentLocation,
+        seg_first_bn: u32,
+        total_chunks: u64,
+        start_chunk: u64,
+        min_bn: u32,
+        max_bn: u32,
+        stream_bit: StreamMask,
+        rec_flag: u16,
+    ) -> Result<Option<u32>, ZstdSegmentError> {
+        let (_data_file, zidx_file) = self.open_segment_files(loc)?;
+        let frame_blocks = self.config.frame_blocks;
+        for chunk_idx in start_chunk..total_chunks {
+            let chunk_first_bn = seg_first_bn + (chunk_idx as u32) * frame_blocks;
+            if chunk_first_bn > max_bn {
+                break;
+            }
+            let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+            if !zidx.stream_mask.contains(stream_bit) {
+                continue;
+            }
+            let mut chunk = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::NONE)?;
+            let mut found = None;
+            for (slot, meta) in chunk.meta.entries.iter().enumerate() {
+                let bn = chunk.header.first_bn + (slot as u32);
+                if bn >= min_bn && bn <= max_bn && (meta.rec_flags & rec_flag) != 0 {
+                    found = Some(bn);
+                    break;
+                }
+            }
+            chunk.recompute_bytes();
+            self.put_cached_chunk(chunk);
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_segment_backward_for_stream(
+        &self,
+        loc: SegmentLocation,
+        seg_first_bn: u32,
+        total_chunks: u64,
+        min_bn: u32,
+        max_bn: u32,
+        stream_bit: StreamMask,
+        rec_flag: u16,
+    ) -> Result<Option<u32>, ZstdSegmentError> {
+        let (_data_file, zidx_file) = self.open_segment_files(loc)?;
+        let frame_blocks = self.config.frame_blocks;
+        for chunk_idx in (0..total_chunks).rev() {
+            let chunk_first_bn = seg_first_bn + (chunk_idx as u32) * frame_blocks;
+            let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+            let chunk_last_bn = chunk_first_bn + u32::from(zidx.block_count) - 1;
+            if chunk_last_bn < min_bn {
+                break;
+            }
+            if !zidx.stream_mask.contains(stream_bit) {
+                continue;
+            }
+            let mut chunk = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::NONE)?;
+            let mut found = None;
+            for (slot, meta) in chunk.meta.entries.iter().enumerate().rev() {
+                let bn = chunk.header.first_bn + (slot as u32);
+                if bn >= min_bn && bn <= max_bn && (meta.rec_flags & rec_flag) != 0 {
+                    found = Some(bn);
+                    break;
+                }
+            }
+            chunk.recompute_bytes();
+            self.put_cached_chunk(chunk);
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SegmentLocation {
+    Active(u32),
+    Sealed { index: usize, first_bn: u32 },
+}
+
+impl SegmentLocation {
+    const fn first_bn(self) -> u32 {
+        match self {
+            Self::Active(bn) | Self::Sealed { first_bn: bn, .. } => bn,
+        }
+    }
+}
+
+enum SegmentFileRef<'a> {
+    Borrowed(&'a File),
+    Owned(Arc<File>),
+}
+
+impl std::ops::Deref for SegmentFileRef<'_> {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::Owned(f) => f,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup discovery, O(1) validation, crash recovery & filesystem helpers
+// ---------------------------------------------------------------------------
+
+struct RecoveredActiveState {
+    data_file: Option<File>,
+    zidx_file: Option<File>,
+    first_block_num: u32,
+    last_block_num: u32,
+    chunk_count: u64,
+    stream_mask: StreamMask,
+    zseg_bytes: u64,
+    zidx_bytes: u64,
+}
+
+struct RecoveredTipState {
+    file: Option<File>,
+    entries: Vec<TipEntry>,
+    wal_bytes: u64,
+    header_flags: u32,
+    rewind_target_bn: u32,
+}
+
+fn acquire_dir_lock(dir: &Path) -> Result<File, ZstdSegmentError> {
+    let lock_path = dir.join(LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ZstdSegmentError::Locked(lock_path)),
+        Err(std::fs::TryLockError::Error(err)) => Err(ZstdSegmentError::Io(err)),
+    }
+}
+
+fn open_rw_file(path: &Path) -> Result<File, ZstdSegmentError> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+fn cleanup_stale_tmp_files(dir: &Path) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && (name.ends_with(".tmp") || name.starts_with(".tmp."))
+            && path.is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), ZstdSegmentError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ZstdSegmentError::Io(err)),
+    }
+}
+
+/// Moves `src` to `dst`, falling back to temp-copy -> `sync_all()` -> atomic `rename()` ->
+/// `remove_file()` when `src` and `dst` reside on different filesystems (`EXDEV` / `CrossesDevices`).
+fn move_file_cross_fs_safe(src: &Path, dst: &Path) -> Result<(), ZstdSegmentError> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            let tmp_name = format!(
+                ".tmp.move.{}.tmp",
+                TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let tmp_path = parent.join(tmp_name);
+            {
+                let mut reader = File::open(src)?;
+                let mut writer = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp_path)?;
+                io::copy(&mut reader, &mut writer)?;
+                writer.sync_all()?;
+            }
+            fs::rename(&tmp_path, dst)?;
+            sync_parent_dir(parent)?;
+            fs::remove_file(src)?;
+            Ok(())
+        }
+        Err(err) => Err(ZstdSegmentError::Io(err)),
+    }
+}
+
+fn is_cross_device_error(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::CrossesDevices {
+        return true;
+    }
+    // Windows ERROR_NOT_SAME_DEVICE = 17; Unix EXDEV = 18 (Linux/macOS).
+    matches!(err.raw_os_error(), Some(17 | 18))
+}
+
+fn sync_parent_dir(dir: &Path) -> Result<(), ZstdSegmentError> {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn parse_rotated_filename(name: &str, prefix: &str, ext: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix(prefix)?.strip_prefix('-')?;
+    let body = rest.strip_suffix(ext)?.strip_suffix('.')?;
+    let (start_s, end_s) = body.split_once('-')?;
+    if start_s.is_empty() || end_s.is_empty() || end_s.contains('-') {
+        return None;
+    }
+    let start: u32 = start_s.parse().ok()?;
+    let end: u32 = end_s.parse().ok()?;
+    if start == 0 || end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn discover_sealed_segments(
+    retained_dir: &Path,
+    config: &ZstdSegmentConfig,
+    rebuilt_index_count: &mut usize,
+) -> Result<Vec<SealedSegmentMeta>, ZstdSegmentError> {
+    if !retained_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let prefix = config.kind.prefix();
+    let ext = config.kind.data_ext();
+
+    let mut discovered: Vec<(u32, u32, PathBuf)> = Vec::new();
+    let mut orphan_zidx: Vec<(u32, u32, PathBuf)> = Vec::new();
+
+    for entry in fs::read_dir(retained_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((start, end)) = parse_rotated_filename(name, prefix, ext) {
+            discovered.push((start, end, path));
+        } else if let Some((start, end)) = parse_rotated_filename(name, prefix, "zidx") {
+            orphan_zidx.push((start, end, path));
+        }
+    }
+
+    // Clean up any `.zidx` whose paired data segment was already deleted.
+    if !config.read_only {
+        for (start, end, zidx_path) in orphan_zidx {
+            let has_data = discovered.iter().any(|(s, e, _)| *s == start && *e == end);
+            if !has_data {
+                let _ = fs::remove_file(zidx_path);
+            }
+        }
+    }
+
+    discovered.sort_by_key(|(start, _, _)| *start);
+
+    let mut segments = Vec::with_capacity(discovered.len());
+    for (start, end, data_path) in discovered {
+        let summary = verify_sealed_segment(&data_path)?;
+        if summary.kind != config.kind {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "sealed segment {} kind mismatch: expected {:?}, got {:?}",
+                data_path.display(),
+                config.kind,
+                summary.kind
+            )));
+        }
+        if summary.frame_blocks != config.frame_blocks {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "sealed segment {} frame_blocks mismatch: header has {}, config has {}",
+                data_path.display(),
+                summary.frame_blocks,
+                config.frame_blocks
+            )));
+        }
+        if summary.first_block_num != start || summary.last_block_num != end {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "sealed segment {} filename range ({start}..={end}) disagrees with header/footer ({}..={})",
+                data_path.display(),
+                summary.first_block_num,
+                summary.last_block_num
+            )));
+        }
+
+        let zidx_path = retained_dir.join(config.kind.rotated_index_filename(start, end));
+        let expected_zidx_bytes = summary.total_chunks * (ZIDX_ENTRY_BYTES as u64);
+        let zidx_ok = fs::metadata(&zidx_path)
+            .map(|m| m.is_file() && m.len() == expected_zidx_bytes)
+            .unwrap_or(false);
+
+        if !zidx_ok {
+            if config.read_only {
+                return Err(ZstdSegmentError::Corrupt(format!(
+                    "sealed segment {} is missing or has invalid .zidx in read-only mode",
+                    data_path.display()
+                )));
+            }
+            rebuild_sealed_zidx(&data_path, &zidx_path, summary)?;
+            *rebuilt_index_count += 1;
+        }
+
+        segments.push(SealedSegmentMeta {
+            first_block_num: summary.first_block_num,
+            last_block_num: summary.last_block_num,
+            total_chunks: summary.total_chunks,
+            stream_mask: summary.stream_mask,
+            data_path,
+            zidx_path,
+            data_bytes: summary.file_bytes,
+            zidx_bytes: expected_zidx_bytes,
+        });
+    }
+
+    // Verify strict contiguity across sealed segments.
+    for pair in segments.windows(2) {
+        let prev = &pair[0];
+        let next = &pair[1];
+        if next.first_block_num != prev.last_block_num.saturating_add(1) {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "non-contiguous sealed segments: [{}..={}] followed by [{}..={}]",
+                prev.first_block_num,
+                prev.last_block_num,
+                next.first_block_num,
+                next.last_block_num
+            )));
+        }
+    }
+
+    Ok(segments)
+}
+
+fn rebuild_sealed_zidx(
+    data_path: &Path,
+    zidx_path: &Path,
+    summary: SealedSegmentSummary,
+) -> Result<(), ZstdSegmentError> {
+    let mut data_file = File::open(data_path)?;
+    let data_end = summary.file_bytes - (ZSEG_FOOTER_BYTES as u64);
+    let mut cursor = ZSEG_FILE_HEADER_BYTES as u64;
+    let mut expected_bn = summary.first_block_num;
+    let mut entries = Vec::with_capacity(summary.total_chunks as usize);
+
+    while cursor < data_end {
+        let (hdr, chunk_total_bytes) =
+            verify_chunk_at_offset(&mut data_file, cursor, data_end, summary.frame_blocks)?;
+        if hdr.first_bn != expected_bn {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "sealed segment {} non-contiguous chunk during .zidx rebuild: expected {expected_bn}, got {}",
+                data_path.display(),
+                hdr.first_bn
+            )));
+        }
+        entries.push(ZidxEntry {
+            chunk_offset: cursor,
+            chunk_total_bytes,
+            block_count: hdr.block_count,
+            stream_mask: hdr.stream_mask,
+        });
+        expected_bn = expected_bn.saturating_add(u32::from(hdr.block_count));
+        cursor = cursor.saturating_add(u64::from(chunk_total_bytes));
+    }
+
+    if entries.len() as u64 != summary.total_chunks
+        || expected_bn != summary.last_block_num.saturating_add(1)
+    {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "sealed segment {} chunk count/end mismatch during .zidx rebuild",
+            data_path.display()
+        )));
+    }
+
+    let parent = zidx_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(
+        ".tmp.zidx.{}.tmp",
+        TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        for entry in &entries {
+            out.write_all(&entry.encode())?;
+        }
+        out.sync_all()?;
+    }
+    fs::rename(&tmp_path, zidx_path)?;
+    sync_parent_dir(parent)?;
+    Ok(())
+}
+
+fn recover_active_segment(
+    active_data_path: &Path,
+    active_zidx_path: &Path,
+    retained_dir: &Path,
+    config: &ZstdSegmentConfig,
+    sealed_segments: &mut Vec<SealedSegmentMeta>,
+    truncated_tail_bytes: &mut u64,
+    rebuilt_index_count: &mut usize,
+) -> Result<RecoveredActiveState, ZstdSegmentError> {
+    if config.read_only && !active_data_path.exists() {
+        return Ok(RecoveredActiveState {
+            data_file: None,
+            zidx_file: None,
+            first_block_num: 0,
+            last_block_num: 0,
+            chunk_count: 0,
+            stream_mask: StreamMask::NONE,
+            zseg_bytes: 0,
+            zidx_bytes: 0,
+        });
+    }
+
+    let mut data_file = if config.read_only {
+        File::open(active_data_path)?
+    } else {
+        open_rw_file(active_data_path)?
+    };
+    let mut zidx_file = if config.read_only {
+        if active_zidx_path.exists() {
+            Some(File::open(active_zidx_path)?)
+        } else {
+            None
+        }
+    } else {
+        Some(open_rw_file(active_zidx_path)?)
+    };
+
+    let orig_data_len = data_file.metadata()?.len();
+    if orig_data_len == 0 || orig_data_len < ZSEG_FILE_HEADER_BYTES as u64 {
+        if orig_data_len > 0 {
+            if config.read_only {
+                return Err(ZstdSegmentError::Corrupt(
+                    "torn active segment header in read-only mode".into(),
+                ));
+            }
+            *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_data_len);
+        }
+        if !config.read_only {
+            let hdr = FileHeader {
+                kind: config.kind,
+                flags: u32::from(config.effective_streams().bits()),
+                first_block_num: 0,
+                frame_blocks: config.frame_blocks,
+                codec: ZSEG_CODEC_ZSTD,
+            };
+            data_file.set_len(0)?;
+            data_file.seek(SeekFrom::Start(0))?;
+            data_file.write_all(&hdr.encode())?;
+            data_file.sync_all()?;
+            if let Some(zf) = &zidx_file {
+                zf.set_len(0)?;
+                zf.sync_all()?;
+            }
+        }
+        return Ok(RecoveredActiveState {
+            data_file: Some(data_file),
+            zidx_file,
+            first_block_num: 0,
+            last_block_num: 0,
+            chunk_count: 0,
+            stream_mask: StreamMask::NONE,
+            zseg_bytes: if config.read_only {
+                orig_data_len
+            } else {
+                ZSEG_FILE_HEADER_BYTES as u64
+            },
+            zidx_bytes: 0,
+        });
+    }
+
+    let mut hdr_buf = [0u8; ZSEG_FILE_HEADER_BYTES];
+    data_file.seek(SeekFrom::Start(0))?;
+    data_file.read_exact(&mut hdr_buf)?;
+    let hdr = FileHeader::decode(&hdr_buf)?;
+    if hdr.kind != config.kind {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "active segment magic mismatch: expected {:?}, got {:?}",
+            config.kind, hdr.kind
+        )));
+    }
+    if hdr.frame_blocks != config.frame_blocks {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "active segment frame_blocks {} disagrees with config {}",
+            hdr.frame_blocks, config.frame_blocks
+        )));
+    }
+
+    // Check if an interrupted rotation left a sealed footer at EOF of `active_data_path`.
+    if orig_data_len >= (ZSEG_FILE_HEADER_BYTES + ZSEG_FOOTER_BYTES) as u64 {
+        let mut ftr_buf = [0u8; ZSEG_FOOTER_BYTES];
+        data_file.seek(SeekFrom::Start(orig_data_len - ZSEG_FOOTER_BYTES as u64))?;
+        data_file.read_exact(&mut ftr_buf)?;
+        if let Ok(footer) = SealedFooter::decode(&ftr_buf)
+            && footer.total_chunks > 0
+            && hdr.first_block_num > 0
+            && footer.last_bn >= hdr.first_block_num
+            && !config.read_only
+        {
+            // Ensure ZSEG_FLAG_SEALED is written in header, close handles, complete rotation!
+            if !hdr.is_sealed() {
+                let sealed_hdr = FileHeader {
+                    flags: u32::from(footer.stream_mask.bits()) | ZSEG_FLAG_SEALED,
+                    ..hdr
+                };
+                data_file.seek(SeekFrom::Start(0))?;
+                data_file.write_all(&sealed_hdr.encode())?;
+                data_file.sync_all()?;
+            }
+            drop(data_file);
+            drop(zidx_file);
+
+            fs::create_dir_all(retained_dir)?;
+            let dst_data = retained_dir.join(
+                config
+                    .kind
+                    .rotated_data_filename(hdr.first_block_num, footer.last_bn),
+            );
+            let dst_zidx = retained_dir.join(
+                config
+                    .kind
+                    .rotated_index_filename(hdr.first_block_num, footer.last_bn),
+            );
+            move_file_cross_fs_safe(active_data_path, &dst_data)?;
+            if active_zidx_path.exists() {
+                move_file_cross_fs_safe(active_zidx_path, &dst_zidx)?;
+            }
+            let summary = verify_sealed_segment(&dst_data)?;
+            let expected_zidx_bytes = summary.total_chunks * (ZIDX_ENTRY_BYTES as u64);
+            let zidx_ok = fs::metadata(&dst_zidx)
+                .map(|m| m.is_file() && m.len() == expected_zidx_bytes)
+                .unwrap_or(false);
+            if !zidx_ok {
+                rebuild_sealed_zidx(&dst_data, &dst_zidx, summary)?;
+                *rebuilt_index_count += 1;
+            }
+            sealed_segments.push(SealedSegmentMeta {
+                first_block_num: summary.first_block_num,
+                last_block_num: summary.last_block_num,
+                total_chunks: summary.total_chunks,
+                stream_mask: summary.stream_mask,
+                data_path: dst_data,
+                zidx_path: dst_zidx,
+                data_bytes: summary.file_bytes,
+                zidx_bytes: expected_zidx_bytes,
+            });
+            // Recurse once to initialize fresh empty active files.
+            return recover_active_segment(
+                active_data_path,
+                active_zidx_path,
+                retained_dir,
+                config,
+                sealed_segments,
+                truncated_tail_bytes,
+                rebuilt_index_count,
+            );
+        }
+    }
+
+    // Fast O(1) active tail check when `.zidx` is present and aligned.
+    let orig_zidx_len = match &zidx_file {
+        Some(zf) => zf.metadata()?.len(),
+        None => 0,
+    };
+
+    if orig_data_len == ZSEG_FILE_HEADER_BYTES as u64 && orig_zidx_len == 0 {
+        return Ok(RecoveredActiveState {
+            data_file: Some(data_file),
+            zidx_file,
+            first_block_num: 0,
+            last_block_num: 0,
+            chunk_count: 0,
+            stream_mask: StreamMask::NONE,
+            zseg_bytes: orig_data_len,
+            zidx_bytes: 0,
+        });
+    }
+
+    let mut fast_path_ok = false;
+    let mut valid_chunks = 0u64;
+    let mut valid_data_end = ZSEG_FILE_HEADER_BYTES as u64;
+    let mut first_bn = hdr.first_block_num;
+    let mut last_bn = 0u32;
+    let mut stream_mask =
+        StreamMask::from_bits((hdr.flags & 0xFFFF) as u16).unwrap_or(StreamMask::NONE);
+
+    if let Some(zf) = &mut zidx_file
+        && orig_zidx_len > 0
+        && orig_zidx_len.is_multiple_of(ZIDX_ENTRY_BYTES as u64)
+        && first_bn > 0
+    {
+        let num_idx = orig_zidx_len / (ZIDX_ENTRY_BYTES as u64);
+        let mut last_idx_buf = [0u8; ZIDX_ENTRY_BYTES];
+        zf.seek(SeekFrom::Start((num_idx - 1) * (ZIDX_ENTRY_BYTES as u64)))?;
+        zf.read_exact(&mut last_idx_buf)?;
+        if let Ok(last_entry) = ZidxEntry::decode(&last_idx_buf, config.frame_blocks)
+            && let Ok((tail_hdr, tail_total)) = verify_chunk_at_offset(
+                &mut data_file,
+                last_entry.chunk_offset,
+                orig_data_len,
+                config.frame_blocks,
+            )
+        {
+            let expected_tail_first_bn =
+                first_bn.saturating_add(((num_idx - 1) as u32) * config.frame_blocks);
+            if tail_hdr.first_bn == expected_tail_first_bn
+                && tail_total == last_entry.chunk_total_bytes
+                && tail_hdr.block_count == last_entry.block_count
+                && tail_hdr.stream_mask == last_entry.stream_mask
+            {
+                fast_path_ok = true;
+                valid_chunks = num_idx;
+                valid_data_end = last_entry
+                    .chunk_offset
+                    .saturating_add(u64::from(last_entry.chunk_total_bytes));
+                last_bn = tail_hdr.first_bn + u32::from(tail_hdr.block_count) - 1;
+
+                // Check if any extra complete chunks were written after `.zidx` before crash.
+                let mut extra_entries = Vec::new();
+                while valid_data_end < orig_data_len {
+                    let expected_next_bn = last_bn.saturating_add(1);
+                    match verify_chunk_at_offset(
+                        &mut data_file,
+                        valid_data_end,
+                        orig_data_len,
+                        config.frame_blocks,
+                    ) {
+                        Ok((next_hdr, next_total)) if next_hdr.first_bn == expected_next_bn => {
+                            extra_entries.push(ZidxEntry {
+                                chunk_offset: valid_data_end,
+                                chunk_total_bytes: next_total,
+                                block_count: next_hdr.block_count,
+                                stream_mask: next_hdr.stream_mask,
+                            });
+                            stream_mask = stream_mask.union(next_hdr.stream_mask);
+                            last_bn = next_hdr.first_bn + u32::from(next_hdr.block_count) - 1;
+                            valid_data_end = valid_data_end.saturating_add(u64::from(next_total));
+                            valid_chunks += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if !extra_entries.is_empty() {
+                    if config.read_only {
+                        return Err(ZstdSegmentError::Corrupt(
+                            "active .zidx lags behind active segment in read-only mode".into(),
+                        ));
+                    }
+                    zf.seek(SeekFrom::End(0))?;
+                    for e in &extra_entries {
+                        zf.write_all(&e.encode())?;
+                    }
+                    zf.sync_all()?;
+                    *rebuilt_index_count += 1;
+                }
+            }
+        }
+    }
+
+    if !fast_path_ok {
+        // Fallback: walk active segment chunks from byte 32, stop at first torn/corrupt chunk,
+        // and rebuild `.zidx`.
+        let mut cursor = ZSEG_FILE_HEADER_BYTES as u64;
+        let mut rebuilt = Vec::new();
+        let mut scan_first_bn = 0u32;
+        let mut scan_last_bn = 0u32;
+        let mut scan_mask = StreamMask::NONE;
+
+        while cursor < orig_data_len {
+            let Ok((ch_hdr, ch_total)) =
+                verify_chunk_at_offset(&mut data_file, cursor, orig_data_len, config.frame_blocks)
+            else {
+                break;
+            };
+            if rebuilt.is_empty() {
+                if hdr.first_block_num != 0 && ch_hdr.first_bn != hdr.first_block_num {
+                    break;
+                }
+                scan_first_bn = ch_hdr.first_bn;
+            } else {
+                let expected = scan_last_bn.saturating_add(1);
+                if ch_hdr.first_bn != expected {
+                    break;
+                }
+            }
+            rebuilt.push(ZidxEntry {
+                chunk_offset: cursor,
+                chunk_total_bytes: ch_total,
+                block_count: ch_hdr.block_count,
+                stream_mask: ch_hdr.stream_mask,
+            });
+            scan_last_bn = ch_hdr.first_bn + u32::from(ch_hdr.block_count) - 1;
+            scan_mask = scan_mask.union(ch_hdr.stream_mask);
+            cursor = cursor.saturating_add(u64::from(ch_total));
+        }
+
+        if config.read_only
+            && (cursor < orig_data_len
+                || rebuilt.len() as u64 * ZIDX_ENTRY_BYTES as u64 != orig_zidx_len)
+        {
+            return Err(ZstdSegmentError::Corrupt(
+                "active segment needs recovery/index rebuild in read-only mode".into(),
+            ));
+        }
+
+        first_bn = scan_first_bn;
+        last_bn = scan_last_bn;
+        valid_chunks = rebuilt.len() as u64;
+        valid_data_end = cursor;
+        stream_mask = scan_mask;
+
+        if let Some(zf) = &mut zidx_file {
+            zf.set_len(0)?;
+            zf.seek(SeekFrom::Start(0))?;
+            for e in &rebuilt {
+                zf.write_all(&e.encode())?;
+            }
+            zf.sync_all()?;
+            *rebuilt_index_count += 1;
+        }
+    }
+
+    if valid_data_end < orig_data_len {
+        if config.read_only {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment has {} torn trailing bytes in read-only mode",
+                orig_data_len - valid_data_end
+            )));
+        }
+        *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_data_len - valid_data_end);
+        data_file.set_len(valid_data_end)?;
+        if valid_chunks == 0 {
+            let empty_hdr = FileHeader {
+                kind: config.kind,
+                flags: u32::from(config.effective_streams().bits()),
+                first_block_num: 0,
+                frame_blocks: config.frame_blocks,
+                codec: ZSEG_CODEC_ZSTD,
+            };
+            data_file.seek(SeekFrom::Start(0))?;
+            data_file.write_all(&empty_hdr.encode())?;
+        }
+        data_file.sync_all()?;
+    }
+
+    Ok(RecoveredActiveState {
+        data_file: Some(data_file),
+        zidx_file,
+        first_block_num: first_bn,
+        last_block_num: last_bn,
+        chunk_count: valid_chunks,
+        stream_mask,
+        zseg_bytes: valid_data_end,
+        zidx_bytes: valid_chunks * (ZIDX_ENTRY_BYTES as u64),
+    })
+}
+
+fn verify_chunk_at_offset(
+    file: &mut File,
+    offset: u64,
+    file_end: u64,
+    frame_blocks: u32,
+) -> Result<(ChunkHeader, u32), ZstdSegmentError> {
+    let min_chunk = (ZSEG_CHUNK_HEADER_BYTES + ZSEG_CHUNK_TRAILER_BYTES) as u64;
+    if offset.saturating_add(min_chunk) > file_end {
+        return Err(ZstdSegmentError::Corrupt(
+            "truncated chunk header at end of segment".into(),
+        ));
+    }
+    let mut hdr_buf = [0u8; ZSEG_CHUNK_HEADER_BYTES];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut hdr_buf)?;
+    let hdr = ChunkHeader::decode(&hdr_buf, frame_blocks)?;
+    let total_bytes = hdr.total_bytes()?;
+    if offset.saturating_add(u64::from(total_bytes)) > file_end {
+        return Err(ZstdSegmentError::Corrupt(
+            "truncated chunk payload at end of segment".into(),
+        ));
+    }
+    let mut full = vec![0u8; total_bytes as usize];
+    full[..ZSEG_CHUNK_HEADER_BYTES].copy_from_slice(&hdr_buf);
+    file.read_exact(&mut full[ZSEG_CHUNK_HEADER_BYTES..])?;
+
+    let zidx_synth = ZidxEntry {
+        chunk_offset: offset,
+        chunk_total_bytes: total_bytes,
+        block_count: hdr.block_count,
+        stream_mask: hdr.stream_mask,
+    };
+    verify_chunk_bytes(&full, frame_blocks, zidx_synth)?;
+    Ok((hdr, total_bytes))
+}
+
+fn verify_chunk_bytes(
+    raw_chunk: &[u8],
+    frame_blocks: u32,
+    expected: ZidxEntry,
+) -> Result<ChunkHeader, ZstdSegmentError> {
+    if raw_chunk.len() < ZSEG_CHUNK_HEADER_BYTES + ZSEG_CHUNK_TRAILER_BYTES
+        || raw_chunk.len() != expected.chunk_total_bytes as usize
+    {
+        return Err(ZstdSegmentError::Corrupt(
+            "chunk byte length mismatch".into(),
+        ));
+    }
+    let hdr_buf: &[u8; ZSEG_CHUNK_HEADER_BYTES] = raw_chunk[..ZSEG_CHUNK_HEADER_BYTES]
+        .try_into()
+        .expect("32 bytes");
+    let hdr = ChunkHeader::decode(hdr_buf, frame_blocks)?;
+    let total_bytes = hdr.total_bytes()?;
+    if total_bytes != expected.chunk_total_bytes
+        || hdr.block_count != expected.block_count
+        || hdr.stream_mask != expected.stream_mask
+    {
+        return Err(ZstdSegmentError::Corrupt(
+            "chunk header metadata disagrees with .zidx entry".into(),
+        ));
+    }
+    let trailer_start = raw_chunk.len() - ZSEG_CHUNK_TRAILER_BYTES;
+    let stored_crc = u32::from_le_bytes(
+        raw_chunk[trailer_start..trailer_start + 4]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    let stored_total = u32::from_le_bytes(
+        raw_chunk[trailer_start + 4..trailer_start + 8]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    if stored_total != total_bytes {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "chunk trailer length mismatch: header {total_bytes}, trailer {stored_total}"
+        )));
+    }
+    let computed_crc = crc32_ieee(&raw_chunk[..trailer_start]);
+    if stored_crc != computed_crc {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "chunk CRC-32 mismatch at block {}: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}",
+            hdr.first_bn
+        )));
+    }
+    Ok(hdr)
+}
+
+fn recover_tip_wal(
+    tip_wal_path: &Path,
+    config: &ZstdSegmentConfig,
+    truncated_tail_bytes: &mut u64,
+) -> Result<RecoveredTipState, ZstdSegmentError> {
+    if config.read_only && !tip_wal_path.exists() {
+        return Ok(RecoveredTipState {
+            file: None,
+            entries: Vec::new(),
+            wal_bytes: 0,
+            header_flags: 0,
+            rewind_target_bn: 0,
+        });
+    }
+
+    let mut file = if config.read_only {
+        File::open(tip_wal_path)?
+    } else {
+        open_rw_file(tip_wal_path)?
+    };
+    let orig_len = file.metadata()?.len();
+
+    if orig_len == 0 || orig_len < TIP_WAL_HEADER_BYTES as u64 {
+        if orig_len > 0 {
+            if config.read_only {
+                return Err(ZstdSegmentError::Corrupt(
+                    "torn tip.wal header in read-only mode".into(),
+                ));
+            }
+            *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_len);
+        }
+        if !config.read_only {
+            let hdr = TipWalHeader {
+                kind: config.kind,
+                flags: 0,
+                first_block_num: 0,
+                rewind_target_bn: 0,
+            };
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&hdr.encode())?;
+            file.sync_all()?;
+        }
+        return Ok(RecoveredTipState {
+            file: Some(file),
+            entries: Vec::new(),
+            wal_bytes: if config.read_only {
+                orig_len
+            } else {
+                TIP_WAL_HEADER_BYTES as u64
+            },
+            header_flags: 0,
+            rewind_target_bn: 0,
+        });
+    }
+
+    let mut hdr_buf = [0u8; TIP_WAL_HEADER_BYTES];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut hdr_buf)?;
+    let hdr = TipWalHeader::decode(&hdr_buf, config.kind)?;
+
+    let mut entries: Vec<TipEntry> = Vec::new();
+    let mut cursor = TIP_WAL_HEADER_BYTES as u64;
+    let min_rec = (TIP_RECORD_HEADER_BYTES + TIP_RECORD_TRAILER_BYTES) as u64;
+
+    while cursor < orig_len {
+        if cursor.saturating_add(min_rec) > orig_len {
+            break;
+        }
+        file.seek(SeekFrom::Start(cursor))?;
+        let mut rec_hdr = [0u8; TIP_RECORD_HEADER_BYTES];
+        if file.read_exact(&mut rec_hdr).is_err() {
+            break;
+        }
+        let Some(parsed) = parse_tip_record_header(&rec_hdr) else {
+            break;
+        };
+        let payload_len = u64::from(parsed.raw_len)
+            + u64::from(parsed.traces_len)
+            + u64::from(parsed.deltas_len)
+            + u64::from(parsed.finality_len);
+        if payload_len > MAX_ZSTD_SHIP_PAYLOAD_BYTES as u64 {
+            break;
+        }
+        let rec_total =
+            (TIP_RECORD_HEADER_BYTES as u64) + payload_len + (TIP_RECORD_TRAILER_BYTES as u64);
+        if cursor.saturating_add(rec_total) > orig_len {
+            break;
+        }
+
+        if entries.is_empty() {
+            if hdr.first_block_num != 0 && parsed.block_num != hdr.first_block_num {
+                break;
+            }
+        } else {
+            let expected = entries
+                .last()
+                .expect("non-empty")
+                .block_num
+                .saturating_add(1);
+            if parsed.block_num != expected {
+                break;
+            }
+        }
+
+        let mut full = vec![0u8; rec_total as usize];
+        full[..TIP_RECORD_HEADER_BYTES].copy_from_slice(&rec_hdr);
+        if file
+            .read_exact(&mut full[TIP_RECORD_HEADER_BYTES..])
+            .is_err()
+        {
+            break;
+        }
+        let crc_pos = full.len() - TIP_RECORD_TRAILER_BYTES;
+        let stored_crc = u32::from_le_bytes(full[crc_pos..].try_into().expect("4 bytes"));
+        if crc32_ieee(&full[..crc_pos]) != stored_crc {
+            break;
+        }
+
+        entries.push(TipEntry {
+            file_offset: cursor,
+            record_len: rec_total as u32,
+            ..parsed
+        });
+        cursor = cursor.saturating_add(rec_total);
+    }
+
+    if cursor < orig_len {
+        if config.read_only {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "tip.wal has {} torn trailing bytes in read-only mode",
+                orig_len - cursor
+            )));
+        }
+        *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_len - cursor);
+        file.set_len(cursor)?;
+        if entries.is_empty() && hdr.flags == 0 {
+            let clean_hdr = TipWalHeader {
+                kind: config.kind,
+                flags: 0,
+                first_block_num: 0,
+                rewind_target_bn: 0,
+            };
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&clean_hdr.encode())?;
+        }
+        file.sync_all()?;
+    }
+
+    Ok(RecoveredTipState {
+        file: Some(file),
+        entries,
+        wal_bytes: cursor,
+        header_flags: hdr.flags,
+        rewind_target_bn: hdr.rewind_target_bn,
+    })
+}
+
+fn parse_tip_record_header(hdr: &[u8; TIP_RECORD_HEADER_BYTES]) -> Option<TipEntry> {
+    let block_num = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
+    let flags_u32 = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
+    let rec_flags = u16::try_from(flags_u32).ok()?;
+    if block_num == 0 || (rec_flags & !ALL_REC_FLAGS) != 0 {
+        return None;
+    }
+    let block_id = Checksum256::from_bytes(hdr[8..40].try_into().expect("32 bytes"));
+    let prev_block_id = Checksum256::from_bytes(hdr[40..72].try_into().expect("32 bytes"));
+    let lib_bn = u32::from_le_bytes(hdr[72..76].try_into().expect("4 bytes"));
+    let lib_id = Checksum256::from_bytes(hdr[76..108].try_into().expect("32 bytes"));
+    let raw_len = u32::from_le_bytes(hdr[108..112].try_into().expect("4 bytes"));
+    let traces_len = u32::from_le_bytes(hdr[112..116].try_into().expect("4 bytes"));
+    let deltas_len = u32::from_le_bytes(hdr[116..120].try_into().expect("4 bytes"));
+    let finality_len = u32::from_le_bytes(hdr[120..124].try_into().expect("4 bytes"));
+    let reserved = u32::from_le_bytes(hdr[124..128].try_into().expect("4 bytes"));
+    if reserved != 0 {
+        return None;
+    }
+    if ((rec_flags & REC_FLAG_HAS_RAW_BLOCK) == 0 && raw_len != 0)
+        || ((rec_flags & REC_FLAG_HAS_TRACES) == 0 && traces_len != 0)
+        || ((rec_flags & REC_FLAG_HAS_DELTAS) == 0 && deltas_len != 0)
+        || ((rec_flags & REC_FLAG_HAS_FINALITY_DATA) == 0 && finality_len != 0)
+    {
+        return None;
+    }
+    Some(TipEntry {
+        file_offset: 0,
+        record_len: 0,
+        block_num,
+        rec_flags,
+        block_id,
+        prev_block_id,
+        last_irreversible: BlockPosition {
+            block_num: lib_bn,
+            block_id: lib_id,
+        },
+        raw_len,
+        traces_len,
+        deltas_len,
+        finality_len,
+    })
+}
+
+fn decode_and_verify_tip_record(
+    raw: &[u8],
+    expected_block_num: u32,
+) -> Result<StoredRecord, ZstdSegmentError> {
+    if raw.len() < TIP_RECORD_HEADER_BYTES + TIP_RECORD_TRAILER_BYTES {
+        return Err(ZstdSegmentError::Corrupt("tip.wal record too short".into()));
+    }
+    let crc_pos = raw.len() - TIP_RECORD_TRAILER_BYTES;
+    let stored_crc = u32::from_le_bytes(raw[crc_pos..].try_into().expect("4 bytes"));
+    let computed_crc = crc32_ieee(&raw[..crc_pos]);
+    if stored_crc != computed_crc {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "tip.wal record CRC-32 mismatch at block {expected_block_num}"
+        )));
+    }
+    let hdr_buf: &[u8; TIP_RECORD_HEADER_BYTES] = raw[..TIP_RECORD_HEADER_BYTES]
+        .try_into()
+        .expect("128 bytes");
+    let parsed = parse_tip_record_header(hdr_buf).ok_or_else(|| {
+        ZstdSegmentError::Corrupt(format!(
+            "invalid tip.wal record header at block {expected_block_num}"
+        ))
+    })?;
+    if parsed.block_num != expected_block_num {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "tip.wal block_num mismatch: expected {expected_block_num}, got {}",
+            parsed.block_num
+        )));
+    }
+    let payload = &raw[TIP_RECORD_HEADER_BYTES..crc_pos];
+    let expected_payload_len = (parsed.raw_len as usize)
+        + (parsed.traces_len as usize)
+        + (parsed.deltas_len as usize)
+        + (parsed.finality_len as usize);
+    if payload.len() != expected_payload_len {
+        return Err(ZstdSegmentError::Corrupt(format!(
+            "tip.wal payload length mismatch at block {expected_block_num}"
+        )));
+    }
+    let mut off = 0usize;
+    let raw_block = if parsed.has_flag(REC_FLAG_HAS_RAW_BLOCK) {
+        let end = off + parsed.raw_len as usize;
+        let slice = payload[off..end].to_vec();
+        off = end;
+        Some(slice)
+    } else {
+        None
+    };
+    let traces = if parsed.has_flag(REC_FLAG_HAS_TRACES) {
+        let end = off + parsed.traces_len as usize;
+        let slice = payload[off..end].to_vec();
+        off = end;
+        Some(slice)
+    } else {
+        None
+    };
+    let deltas = if parsed.has_flag(REC_FLAG_HAS_DELTAS) {
+        let end = off + parsed.deltas_len as usize;
+        let slice = payload[off..end].to_vec();
+        off = end;
+        Some(slice)
+    } else {
+        None
+    };
+    let finality_data = if parsed.has_flag(REC_FLAG_HAS_FINALITY_DATA) {
+        let end = off + parsed.finality_len as usize;
+        let slice = payload[off..end].to_vec();
+        Some(slice)
+    } else {
+        None
+    };
+
+    Ok(StoredRecord {
+        block_num: parsed.block_num,
+        block_id: parsed.block_id,
+        prev_block_id: parsed
+            .has_flag(REC_FLAG_HAS_PREV_BLOCK_ID)
+            .then_some(parsed.prev_block_id),
+        last_irreversible: parsed.last_irreversible,
+        raw_block,
+        traces,
+        deltas,
+        finality_data,
+    })
+}
+
+fn extend_range(range: &mut Option<(u32, u32)>, block_num: u32) {
+    match range {
+        Some((first, last)) => {
+            if block_num < *first {
+                *first = block_num;
+            }
+            if block_num > *last {
+                *last = block_num;
+            }
+        }
+        None => *range = Some((block_num, block_num)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    /// Constructs a canonical Antelope-shaped 32-byte `block_id` whose first 4 bytes are
+    /// `block_num` in big-endian (matching Antelope's `block_id[0..4] == BE(block_num)` rule).
+    fn fake_block_id(block_num: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+        for (i, slot) in bytes[4..].iter_mut().enumerate() {
+            *slot = ((block_num as u8)
+                .wrapping_mul(31)
+                .wrapping_add(salt.wrapping_mul(17))
+                .wrapping_add((i as u8).wrapping_mul(13)))
+                ^ 0xA5;
+        }
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn make_block_payload(block_num: u32, salt: u8) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(512);
+        raw.extend_from_slice(&block_num.to_le_bytes());
+        raw.extend_from_slice(fake_block_id(block_num, salt).as_bytes());
+        raw.extend_from_slice(b"eosio.prods::producer_schedule_header_v2|savanna_qc_header|");
+        for i in 0..8u8 {
+            raw.extend_from_slice(b"eosio.token:transfer:{\"from\":\"waxworker111\",\"to\":\"market.wax\",\"quantity\":\"12.50000000 WAX\",\"memo\":\"order#");
+            raw.extend_from_slice(&(block_num.wrapping_add(u32::from(i))).to_le_bytes());
+            raw.push(salt);
+            raw.extend_from_slice(b"\"}");
+        }
+        raw
+    }
+
+    /// Generates realistic, repetitive Antelope SHiP `ShipBlockRecord` payloads combining
+    /// repetitive ABI/JSON/table-delta/finality structures with per-block varying hashes,
+    /// block numbers, transaction IDs, nonces, and amounts.
+    fn make_realistic_ship_record(block_num: u32, salt: u8) -> ShipBlockRecord {
+        let block_id = fake_block_id(block_num, salt);
+        let prev_block_id = if block_num > 1 {
+            Some(fake_block_id(block_num - 1, salt))
+        } else {
+            None
+        };
+        let raw_block = make_block_payload(block_num, salt);
+
+        let mut traces = Vec::with_capacity(4096);
+        traces.extend_from_slice(b"ship_traces_v1|onblock|producer=eosriobrazil|");
+        traces.extend_from_slice(&block_num.to_le_bytes());
+        for tx_idx in 0..6u32 {
+            // Mix realistic per-tx high-entropy 32-byte tx_id bytes with repetitive ABI/trace fields.
+            let tx_id = fake_block_id(block_num.wrapping_mul(17).wrapping_add(tx_idx), salt ^ 0x5A);
+            traces.extend_from_slice(b"|tx_trace_v0{id:");
+            traces.extend_from_slice(tx_id.as_bytes());
+            traces.extend_from_slice(
+                b",status:executed,cpu_usage_us:245,net_usage_words:16,\
+                  act:{account:\"eosio.token\",name:\"transfer\",\
+                  auth:[{actor:\"atomicmarket\",permission:\"active\"}],\
+                  data:{\"from\":\"atomicmarket\",\"to\":\"eosio.ramfee\",\
+                  \"quantity\":\"0.0250 WAX\",\"memo\":\"AtomicMarket sale fee\"},\
+                  receiver:\"eosio.token\",abi_sequence:14,code_sequence:9,\
+                  console:\"\",global_seq:",
+            );
+            let gseq = u64::from(block_num) * 100 + u64::from(tx_idx);
+            traces.extend_from_slice(&gseq.to_le_bytes());
+            traces.push(salt);
+            traces.extend_from_slice(b"}");
+        }
+
+        let mut deltas = Vec::with_capacity(4096);
+        deltas.extend_from_slice(b"ship_deltas_v0|table_count=19|");
+        for table in [
+            "account_metadata",
+            "global_property",
+            "block_info",
+            "contract_row:eosio.token:accounts",
+            "contract_row:atomicassets:assets",
+            "contract_row:atomicmarket:sales",
+            "resource_usage",
+        ] {
+            deltas.extend_from_slice(b"table_delta_v0{name:\"");
+            deltas.extend_from_slice(table.as_bytes());
+            deltas.extend_from_slice(
+                b"\",rows:[{present:1,scope:\"waxmarket111\",payer:\"atomicmarket\",\
+                  primary_key:1099511627776,ram_bytes:32768,cpu_weight:5000000,\
+                  net_weight:1000000,last_update_block:",
+            );
+            deltas.extend_from_slice(&block_num.to_le_bytes());
+            deltas.push(salt);
+            deltas.extend_from_slice(b"}]}");
+        }
+
+        let mut finality_data = Vec::with_capacity(1024);
+        finality_data.extend_from_slice(
+            b"savanna_finality_data_v1{major_version:1,minor_version:0,\
+              active_finalizer_policy_gen:42,pending_finalizer_policy_gen:42,\
+              qc_claim_block_num:",
+        );
+        finality_data.extend_from_slice(&block_num.saturating_sub(2).to_le_bytes());
+        finality_data.extend_from_slice(
+            b",finalizer_bitmask:0x001FFFFF,policy_digest:\
+              8e4c9f01a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d,\
+              block_digest:",
+        );
+        finality_data.extend_from_slice(block_id.as_bytes());
+        finality_data.extend_from_slice(b"}");
+
+        ShipBlockRecord {
+            block_num,
+            block_id,
+            prev_block_id,
+            raw_block: Some(raw_block),
+            traces: Some(traces),
+            deltas: Some(deltas),
+            finality_data: Some(finality_data),
+        }
+    }
+
+    #[test]
+    fn binary_header_chunk_footer_and_zidx_sizes_match_spec() {
+        assert_eq!(ZSEG_FILE_HEADER_BYTES, 32);
+        assert_eq!(ZSEG_CHUNK_HEADER_BYTES, 32);
+        assert_eq!(ZSEG_CHUNK_TRAILER_BYTES, 8);
+        assert_eq!(ZSEG_FOOTER_BYTES, 32);
+        assert_eq!(ZIDX_ENTRY_BYTES, 16);
+
+        let fhdr = FileHeader {
+            kind: SegmentKind::Ship,
+            flags: u32::from(StreamMask::SHIP_DEFAULT.bits()) | ZSEG_FLAG_SEALED,
+            first_block_num: 100_001,
+            frame_blocks: 64,
+            codec: ZSEG_CODEC_ZSTD,
+        };
+        let encoded_hdr = fhdr.encode();
+        assert_eq!(&encoded_hdr[0..8], b"ANTSHPZ2");
+        assert_eq!(FileHeader::decode(&encoded_hdr).unwrap(), fhdr);
+
+        // Corrupting any byte in the 32B header fails CRC-32.
+        let mut bad_hdr = encoded_hdr;
+        bad_hdr[17] ^= 0x01;
+        assert!(matches!(
+            FileHeader::decode(&bad_hdr),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+
+        let ftr = SealedFooter {
+            total_chunks: 15_625,
+            last_bn: 1_000_000,
+            stream_mask: StreamMask::SHIP_DEFAULT,
+            embedded_idx_off: 0,
+        };
+        let encoded_ftr = ftr.encode();
+        assert_eq!(&encoded_ftr[28..32], b"ENDZ");
+        assert_eq!(SealedFooter::decode(&encoded_ftr).unwrap(), ftr);
+
+        let mut bad_ftr = encoded_ftr;
+        bad_ftr[10] ^= 0x80;
+        assert!(matches!(
+            SealedFooter::decode(&bad_ftr),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+
+        let zidx = ZidxEntry {
+            chunk_offset: 32,
+            chunk_total_bytes: 12_345,
+            block_count: 64,
+            stream_mask: StreamMask::ALL,
+        };
+        let encoded_zidx = zidx.encode();
+        assert_eq!(ZidxEntry::decode(&encoded_zidx, 64).unwrap(), zidx);
+    }
+
+    #[test]
+    fn blocks_segment_random_sequential_snapshot_forward_and_by_id_lookup() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 16;
+        cfg.stride = 50; // intentionally not a multiple of frame_blocks (tests partial final chunk!)
+        cfg.sync_on_append = false;
+
+        // Snapshot-forward start at block 37 (neither frame-aligned nor stride-aligned).
+        // First stride boundary is 50 (14 blocks: [37..=50]),
+        // second is 100 (50 blocks: 16+16+16+2),
+        // third is 150 (50 blocks: 16+16+16+2),
+        // plus active chunks [151..=182] (2 chunks) and live tip [183..=191] (9 blocks in tip.wal).
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 37u32..=191 {
+                let id = fake_block_id(bn, 0x11);
+                let payload = make_block_payload(bn, 0x11);
+                store.append_block(bn, id, &payload, false).unwrap();
+                // Immediately readable even while unsealed in `blocks_tip.wal`!
+                assert_eq!(store.get_block_id(bn).unwrap(), Some(id));
+                assert_eq!(store.get_raw_block_by_num(bn).unwrap(), Some(payload));
+            }
+            let st = store.stats();
+            assert_eq!(st.first_block_num, 37);
+            assert_eq!(st.last_block_num, 191);
+            assert_eq!(st.sealed_segment_count, 3);
+            assert_eq!(st.active_chunk_count, 2);
+            assert_eq!(st.tip_block_count, 9);
+            assert_eq!(st.total_block_count, 155);
+            store.sync_all().unwrap();
+        }
+
+        // Verify sealed files on disk via O(1) header+footer verifier.
+        for (start, end) in [(37, 50), (51, 100), (101, 150)] {
+            let p = tmp.path().join(format!("blocks-{start}-{end}.zblk"));
+            let summary = verify_sealed_segment(&p).unwrap();
+            assert_eq!(summary.kind, SegmentKind::Blocks);
+            assert_eq!(summary.first_block_num, start);
+            assert_eq!(summary.last_block_num, end);
+            assert_eq!(summary.frame_blocks, 16);
+        }
+
+        // Reopen and verify every single block sequentially AND via random access + by-ID O(1).
+        let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.first_block_num(), Some(37));
+        assert_eq!(reopened.last_block_num(), Some(191));
+        assert_eq!(reopened.head().block_num, 191);
+        assert_eq!(reopened.last_irreversible().block_num, 191);
+
+        // Sequential scan across all 3 sealed segments + active segment + tip.wal.
+        for bn in 37u32..=191 {
+            let expected_id = fake_block_id(bn, 0x11);
+            let expected_raw = make_block_payload(bn, 0x11);
+            assert_eq!(reopened.get_block_id(bn).unwrap(), Some(expected_id));
+            assert_eq!(
+                reopened.get_raw_block_by_num(bn).unwrap(),
+                Some(expected_raw.clone())
+            );
+            assert_eq!(
+                reopened.get_raw_block_by_id(expected_id).unwrap(),
+                Some(expected_raw)
+            );
+            // Wrong hash with same leading BE block_num must return None without decompressing raw!
+            let wrong_id = fake_block_id(bn, 0x99);
+            assert_eq!(reopened.get_raw_block_by_id(wrong_id).unwrap(), None);
+        }
+        assert_eq!(reopened.get_raw_block_by_num(36).unwrap(), None);
+        assert_eq!(reopened.get_raw_block_by_num(192).unwrap(), None);
+        assert_eq!(
+            reopened.get_raw_block_by_id(Checksum256::ZERO).unwrap(),
+            None
+        );
+
+        // Random access jumps across segments.
+        for bn in [191u32, 37, 100, 151, 50, 183, 73, 149, 150, 51, 182] {
+            assert_eq!(
+                reopened.get_raw_block_by_num(bn).unwrap(),
+                Some(make_block_payload(bn, 0x11))
+            );
+            if bn <= 182 {
+                assert!(reopened.verify_chunk_crc_at(bn).unwrap());
+            } else {
+                assert!(!reopened.verify_chunk_crc_at(bn).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn ship_selective_columnar_streams_lru_single_decompression_and_sparse_ranges() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::ALL;
+        cfg.frame_blocks = 64;
+        cfg.stride = 128;
+        cfg.chunk_cache_entries = 4;
+        cfg.sync_on_append = false;
+
+        let make_sparse_record = |bn: u32| -> ShipBlockRecord {
+            let mut rec = make_realistic_ship_record(bn, 0x22);
+            // Sparse streams & empty `Some(vec![])` vs `None` distinction:
+            // - traces present on all blocks; block 5 has `Some(vec![])` (empty present!)
+            // - deltas present only for bn >= 10 and even blocks
+            // - finality_data present only for bn >= 70
+            if bn == 5 {
+                rec.traces = Some(Vec::new());
+            }
+            if bn < 10 || !bn.is_multiple_of(2) {
+                rec.deltas = None;
+            }
+            if bn < 70 {
+                rec.finality_data = None;
+            }
+            rec
+        };
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=210 {
+                let rec = make_sparse_record(bn);
+                // Keep 10 reversible blocks behind head (`lib = bn - 10`).
+                let lib_bn = bn.saturating_sub(10);
+                let lib = if lib_bn > 0 {
+                    BlockPosition {
+                        block_num: lib_bn,
+                        block_id: fake_block_id(lib_bn, 0x22),
+                    }
+                } else {
+                    BlockPosition::default()
+                };
+                store.append_ship_record(&rec, lib, false).unwrap();
+            }
+            // Blocks 1..=128 rotated as sealed segment 0 (2 chunks of 64),
+            // blocks 129..=192 sealed as chunk 0 of active segment,
+            // blocks 193..=210 (18 blocks: 8 irreversible + 10 reversible) sit in `ship_tip.wal`.
+            let st = store.stats();
+            assert_eq!(st.sealed_segment_count, 1);
+            assert_eq!(st.active_chunk_count, 1);
+            assert_eq!(st.tip_block_count, 18);
+            assert_eq!(store.trace_block_range(), (1, 211));
+            assert_eq!(store.delta_block_range(), (10, 211));
+            assert_eq!(store.finality_data_block_range(), (70, 211));
+            store.sync_all().unwrap();
+        }
+
+        // Reopen cold and prove selective decompression + LRU cache hit rate!
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(store.trace_block_range(), (1, 211));
+        assert_eq!(store.delta_block_range(), (10, 211));
+        assert_eq!(store.finality_data_block_range(), (70, 211));
+
+        // Clear cache and reset metrics before measuring chunk [65..=128].
+        store.clear_all_caches();
+        store.reset_read_metrics();
+
+        // Read all 64 blocks [65..=128] requesting ONLY TRACES!
+        for bn in 65u32..=128 {
+            let got = store
+                .get_ship_block_streams(bn, StreamMask::TRACES)
+                .unwrap()
+                .expect("block exists");
+            let expected = make_sparse_record(bn);
+            assert_eq!(got.block_id, expected.block_id);
+            assert_eq!(got.prev_block_id, expected.prev_block_id);
+            assert_eq!(got.traces, expected.traces);
+            assert_eq!(got.raw_block, None);
+            assert_eq!(got.deltas, None);
+            assert_eq!(got.finality_data, None);
+        }
+        let m1 = store.read_metrics();
+        assert_eq!(m1.chunk_cache_misses, 1, "chunk decoded once on miss");
+        assert_eq!(
+            m1.chunk_cache_hits, 63,
+            "remaining 63 blocks served from LRU"
+        );
+        assert_eq!(m1.meta_frames_decompressed, 1);
+        assert_eq!(m1.trace_frames_decompressed, 1);
+        assert_eq!(
+            m1.raw_frames_decompressed, 0,
+            "raw_block MUST NOT decompress"
+        );
+        assert_eq!(
+            m1.delta_frames_decompressed, 0,
+            "deltas MUST NOT decompress"
+        );
+        assert_eq!(
+            m1.finality_frames_decompressed, 0,
+            "finality MUST NOT decompress"
+        );
+
+        // Now request ONLY DELTAS on block 80 (same chunk already in LRU cache!).
+        let delta_80 = store
+            .get_ship_block_streams(80, StreamMask::DELTAS)
+            .unwrap()
+            .expect("block 80");
+        assert_eq!(delta_80.deltas, make_sparse_record(80).deltas);
+        assert_eq!(delta_80.traces, None);
+        let m2 = store.read_metrics();
+        assert_eq!(m2.meta_frames_decompressed, 1, "meta reused from LRU");
+        assert_eq!(
+            m2.trace_frames_decompressed, 1,
+            "traces not re-decompressed"
+        );
+        assert_eq!(m2.delta_frames_decompressed, 1, "only deltas inflated");
+        assert_eq!(m2.raw_frames_decompressed, 0);
+        assert_eq!(m2.finality_frames_decompressed, 0);
+
+        // Verify empty `Some(vec![])` vs `None` distinction on block 5.
+        let b5 = store.get_ship_block(5).unwrap().expect("block 5");
+        assert_eq!(b5.traces, Some(Vec::new()));
+        assert_eq!(b5.deltas, None);
+        assert_eq!(b5.finality_data, None);
+
+        // Verify full record equality across all 210 blocks (sealed + active + tip.wal).
+        for bn in 1u32..=210 {
+            assert_eq!(
+                store.get_ship_block(bn).unwrap(),
+                Some(make_sparse_record(bn))
+            );
+        }
+    }
+
+    #[test]
+    fn lru_chunk_cache_respects_entry_and_byte_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 8;
+        cfg.stride = 0; // unsegmented
+        cfg.chunk_cache_entries = 2; // tiny entry bound
+        cfg.chunk_cache_bytes = 64 * 1024;
+        cfg.sync_on_append = false;
+
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        for bn in 1u32..=40 {
+            store
+                .append_block(
+                    bn,
+                    fake_block_id(bn, 0x33),
+                    &make_block_payload(bn, 0x33),
+                    false,
+                )
+                .unwrap();
+        }
+        store.clear_all_caches();
+        store.reset_read_metrics();
+
+        // Touch chunks 0, 1, 2 (exceeding max_entries = 2 -> evicts chunk 0).
+        let _ = store.get_raw_block_by_num(1).unwrap().unwrap(); // chunk 0 miss
+        let _ = store.get_raw_block_by_num(9).unwrap().unwrap(); // chunk 1 miss
+        let _ = store.get_raw_block_by_num(17).unwrap().unwrap(); // chunk 2 miss (evicts 0)
+        // Chunk 2 & 1 should still hit; chunk 0 should miss again.
+        let _ = store.get_raw_block_by_num(18).unwrap().unwrap(); // chunk 2 hit
+        let _ = store.get_raw_block_by_num(10).unwrap().unwrap(); // chunk 1 hit
+        let _ = store.get_raw_block_by_num(2).unwrap().unwrap(); // chunk 0 miss (was evicted!)
+
+        let m = store.read_metrics();
+        assert_eq!(m.chunk_cache_hits, 2);
+        assert_eq!(m.chunk_cache_misses, 4);
+
+        let cache = store.chunk_cache.lock().unwrap();
+        assert!(cache.entries.len() <= 2);
+        assert!(cache.total_bytes <= 64 * 1024);
+    }
+
+    #[test]
+    fn fork_rewind_across_tip_chunk_and_sealed_stride_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::ALL;
+        cfg.frame_blocks = 16;
+        cfg.stride = 32; // sealed segments at 32 and 64
+        cfg.sync_on_append = false;
+
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        // Append blocks 1..=90 with lib = bn (so 1..=32 sealed, 33..=64 sealed,
+        // 65..=80 active chunk 0, 81..=90 in tip.wal).
+        for bn in 1u32..=90 {
+            let rec = make_realistic_ship_record(bn, 0x01);
+            let lib = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            store.append_ship_record(&rec, lib, false).unwrap();
+        }
+        assert_eq!(store.stats().sealed_segment_count, 2);
+        assert_eq!(store.stats().active_chunk_count, 1);
+        assert_eq!(store.stats().tip_block_count, 10);
+
+        // Warm LRU cache with blocks from chunk [65..=80] and segment [33..=64] to verify
+        // invalidation on rewind!
+        let old_75 = store.get_ship_block(75).unwrap().unwrap();
+        assert_eq!(old_75.block_id, fake_block_id(75, 0x01));
+
+        // 1. Rewind inside `tip.wal` only (90 -> 85).
+        assert_eq!(store.truncate_from(86).unwrap(), 5);
+        assert_eq!(store.last_block_num(), Some(85));
+        assert_eq!(store.stats().active_chunk_count, 1);
+        assert_eq!(store.stats().tip_block_count, 5);
+        assert_eq!(store.get_ship_block(86).unwrap(), None);
+        assert_eq!(
+            store.get_ship_block(85).unwrap(),
+            Some(make_realistic_ship_record(85, 0x01))
+        );
+
+        // 2. Rewind across active chunk boundary (cut at 72 inside active chunk [65..=80]).
+        //    Blocks [65..=71] must move crash-safely into `tip.wal`, active chunks -> 0.
+        assert_eq!(store.truncate_from(72).unwrap(), 14);
+        assert_eq!(store.last_block_num(), Some(71));
+        assert_eq!(store.stats().active_chunk_count, 0);
+        assert_eq!(store.stats().tip_block_count, 7);
+        assert_eq!(store.get_ship_block(72).unwrap(), None);
+        for bn in 65u32..=71 {
+            assert_eq!(
+                store.get_ship_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x01))
+            );
+        }
+
+        // Write a new fork (salt 0x02) from 72..=85 using `replace_or_append_ship_record`.
+        for bn in 72u32..=85 {
+            let rec = make_realistic_ship_record(bn, 0x02);
+            let lib = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            store
+                .replace_or_append_ship_record(&rec, lib, false)
+                .unwrap();
+        }
+        // Chunk [65..=80] re-sealed with mixed fork (65..=71 old salt 0x01, 72..=80 new salt 0x02)!
+        assert_eq!(store.stats().active_chunk_count, 1);
+        assert_eq!(store.stats().tip_block_count, 5);
+        assert_eq!(
+            store.get_ship_block(75).unwrap().unwrap().block_id,
+            fake_block_id(75, 0x02),
+            "stale LRU cache entry must be invalidated after rewind"
+        );
+
+        // 3. Rewind across a sealed stride boundary (cut at 45 inside sealed segment [33..=64]!).
+        assert_eq!(store.truncate_from(45).unwrap(), 41);
+        assert_eq!(store.last_block_num(), Some(44));
+        assert_eq!(store.stats().sealed_segment_count, 1); // only [1..=32] remains sealed
+        assert_eq!(store.stats().active_chunk_count, 0); // [33..=44] moved to tip.wal
+        assert_eq!(store.stats().tip_block_count, 12);
+
+        // Append new fork (salt 0x03) from 45..=70 across the stride boundary 64 again!
+        for bn in 45u32..=70 {
+            let rec = make_realistic_ship_record(bn, 0x03);
+            let lib = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            store.append_ship_record(&rec, lib, false).unwrap();
+        }
+        store.sync_all().unwrap();
+        drop(store);
+
+        // Reopen and verify all 70 blocks match their exact fork histories!
+        let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.last_block_num(), Some(70));
+        assert_eq!(reopened.stats().sealed_segment_count, 2);
+        for bn in 1u32..=44 {
+            assert_eq!(
+                reopened.get_ship_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x01))
+            );
+        }
+        for bn in 45u32..=70 {
+            assert_eq!(
+                reopened.get_ship_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x03))
+            );
+        }
+    }
+
+    #[test]
+    fn crash_recovery_torn_tip_torn_active_missing_zidx_and_interrupted_ops() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::ALL;
+        cfg.frame_blocks = 16;
+        cfg.stride = 32;
+        cfg.sync_on_append = false;
+
+        // Build 1 sealed segment [1..=32], 1 active chunk [33..=48], and 6 tip blocks [49..=54].
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=54 {
+                let rec = make_realistic_ship_record(bn, 0x44);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                store.append_ship_record(&rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // Inject 3 simultaneous crash defects:
+        // (a) Append 73 torn garbage bytes to `ship_tip.wal`.
+        let tip_path = tmp.path().join("ship_tip.wal");
+        {
+            let mut f = OpenOptions::new().append(true).open(&tip_path).unwrap();
+            f.write_all(&[0xDEu8; 73]).unwrap();
+        }
+        // (b) Append 51 torn partial-chunk bytes to `ship_active.zseg`.
+        let active_data_path = tmp.path().join("ship_active.zseg");
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&active_data_path)
+                .unwrap();
+            f.write_all(&[0xABu8; 51]).unwrap();
+        }
+        // (c) Delete BOTH sealed `.zidx` AND active `.zidx` to force automatic rebuild!
+        let sealed_zidx_path = tmp.path().join("retained").join("ship-1-32.zidx");
+        let active_zidx_path = tmp.path().join("ship_active.zidx");
+        fs::remove_file(&sealed_zidx_path).unwrap();
+        fs::remove_file(&active_zidx_path).unwrap();
+
+        // Reopen: must recover cleanly with zero block loss!
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        let st = store.stats();
+        assert_eq!(st.truncated_tail_bytes, 73 + 51);
+        assert_eq!(st.rebuilt_index_count, 2);
+        assert_eq!(st.first_block_num, 1);
+        assert_eq!(st.last_block_num, 54);
+        assert!(sealed_zidx_path.exists());
+        assert!(active_zidx_path.exists());
+
+        for bn in 1u32..=54 {
+            assert_eq!(
+                store.get_ship_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x44))
+            );
+        }
+
+        // Now simulate interrupted cross-chunk rewind: write `TIP_WAL_FLAG_REWIND` with
+        // surviving blocks [33..=40] while `ship_active.zseg` still contains chunk [33..=48]!
+        let surviving: Vec<StoredRecord> = (33u32..=40)
+            .map(|bn| {
+                let rec = make_realistic_ship_record(bn, 0x44);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                StoredRecord::from_ship(&rec, lib, StreamMask::ALL)
+            })
+            .collect();
+        store
+            .rewrite_tip_wal(&surviving, TIP_WAL_FLAG_REWIND, 41, true)
+            .unwrap();
+        drop(store);
+
+        let recovered = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(recovered.last_block_num(), Some(40));
+        assert_eq!(recovered.stats().active_chunk_count, 0);
+        assert_eq!(recovered.stats().tip_block_count, 8);
+        for bn in 1u32..=40 {
+            assert_eq!(
+                recovered.get_ship_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x44))
+            );
+        }
+        assert_eq!(recovered.get_ship_block(41).unwrap(), None);
+    }
+
+    #[test]
+    fn retention_eviction_archival_effective_stride_and_dir_lock() {
+        // Verify `effective_stride()` auto-clamping per #477 Section 4.
+        let mut clamp_cfg = ZstdSegmentConfig::ship_default();
+        clamp_cfg.stride = 1_000_000;
+        clamp_cfg.frame_blocks = 64;
+        clamp_cfg.retain_blocks = Some(1_000);
+        assert_eq!(clamp_cfg.effective_stride(), 250); // min(1_000_000, max(1000/4, 64))
+        clamp_cfg.retain_blocks = Some(100);
+        assert_eq!(clamp_cfg.effective_stride(), 64); // clamped floor = frame_blocks
+
+        // Test cold `archive_dir` archival on eviction + single-writer `.antelope.lock`.
+        let tmp = TempDir::new().unwrap();
+        let archive_dir = tmp.path().join("cold_archive");
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 8;
+        cfg.stride = 16;
+        cfg.max_retained_files = Some(2);
+        cfg.archive_dir = Some(archive_dir.clone());
+        cfg.sync_on_append = false;
+
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+
+        // Second writable open MUST fail with `Locked`; read-only open MUST succeed!
+        assert!(matches!(
+            ZstdSegmentStore::open(tmp.path(), cfg.clone()),
+            Err(ZstdSegmentError::Locked(_))
+        ));
+        let ro = ZstdSegmentStore::open_read_only(tmp.path(), cfg.clone()).unwrap();
+        assert_eq!(ro.last_block_num(), None);
+        drop(ro);
+
+        // Append 64 blocks -> rotates 4 segments: [1..=16], [17..=32], [33..=48], [49..=64].
+        // With `max_retained_files = Some(2)`, oldest 2 segments must move to `cold_archive`!
+        for bn in 1u32..=64 {
+            store
+                .append_block(
+                    bn,
+                    fake_block_id(bn, 0x55),
+                    &make_block_payload(bn, 0x55),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.stats().sealed_segment_count, 2);
+        assert_eq!(store.first_block_num(), Some(33));
+        assert_eq!(store.last_block_num(), Some(64));
+        assert!(archive_dir.join("blocks-1-16.zblk").exists());
+        assert!(archive_dir.join("blocks-1-16.zidx").exists());
+        assert!(archive_dir.join("blocks-17-32.zblk").exists());
+        assert!(archive_dir.join("blocks-17-32.zidx").exists());
+        assert!(!tmp.path().join("blocks-1-16.zblk").exists());
+        assert!(tmp.path().join("blocks-33-48.zblk").exists());
+        assert!(tmp.path().join("blocks-49-64.zblk").exists());
+    }
+
+    #[test]
+    fn decompression_bomb_and_corrupt_frame_defense() {
+        // 1. Classic decompression bomb: 2 MiB of zeros compresses into a tiny Zstd frame.
+        let huge_zeros = vec![0u8; 2 * 1024 * 1024];
+        let bomb_frame = zstd_compress_frame(&huge_zeros, 3);
+        assert!(
+            bomb_frame.len() < 4096,
+            "bomb frame should be tiny, got {} bytes",
+            bomb_frame.len()
+        );
+
+        // Bounded decompression with 4 KiB cap must reject immediately without OOM.
+        let err = zstd_decompress_frame_bounded(&bomb_frame, 4096, None).unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::Corrupt(ref msg) if msg.contains("bomb")),
+            "expected bomb error, got: {err:?}"
+        );
+
+        // 2. Exact length mismatch (too small and too large).
+        let small = zstd_compress_frame(b"hello antelope zstd segment", 3);
+        assert!(matches!(
+            zstd_decompress_frame_bounded(&small, 1024, Some(10)),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+        assert!(matches!(
+            zstd_decompress_frame_bounded(&small, 1024, Some(100)),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+
+        // 3. Truncated Zstd frame.
+        let truncated = &small[..small.len() - 5];
+        assert!(matches!(
+            zstd_decompress_frame_bounded(truncated, 1024, None),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+
+        // 4. Trailing garbage bytes after valid Zstd frame.
+        let mut trailing = small.clone();
+        trailing.push(0xFF);
+        assert!(matches!(
+            zstd_decompress_frame_bounded(&trailing, 1024, None),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+
+        // 5. Corrupted Zstd frame payload (bit flip inside content checksum / stream).
+        let mut flipped_cksum = small.clone();
+        let last_idx = flipped_cksum.len() - 1;
+        flipped_cksum[last_idx] ^= 0x01;
+        assert!(matches!(
+            zstd_decompress_frame_bounded(&flipped_cksum, 1024, None),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+
+        // 6. On-disk corruption inside a sealed chunk: flipping a byte in `trace_zstd` must be
+        //    caught BOTH by selective stream read (Zstd xxHash64 checksum) AND by chunk CRC-32!
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::SHIP_DEFAULT;
+        cfg.frame_blocks = 8;
+        cfg.stride = 8;
+        cfg.sync_on_append = false;
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=8 {
+                let rec = make_realistic_ship_record(bn, 0x77);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                store.append_ship_record(&rec, lib, false).unwrap();
+            }
+        }
+
+        // Flip the last byte of `trace_zstd` inside `retained/ship-1-8.zseg` (its xxHash64 checksum).
+        let seg_path = tmp.path().join("retained").join("ship-1-8.zseg");
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&seg_path)
+                .unwrap();
+            let mut ch_buf = [0u8; ZSEG_CHUNK_HEADER_BYTES];
+            f.seek(SeekFrom::Start(ZSEG_FILE_HEADER_BYTES as u64))
+                .unwrap();
+            f.read_exact(&mut ch_buf).unwrap();
+            let ch = ChunkHeader::decode(&ch_buf, 8).unwrap();
+            let flip_off =
+                ch.trace_offset(ZSEG_FILE_HEADER_BYTES as u64) + u64::from(ch.trace_comp_len) - 1;
+            let mut byte = [0u8; 1];
+            f.seek(SeekFrom::Start(flip_off)).unwrap();
+            f.read_exact(&mut byte).unwrap();
+            byte[0] ^= 0xFF;
+            f.seek(SeekFrom::Start(flip_off)).unwrap();
+            f.write_all(&byte).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        // Chunk CRC-32 catches the tamper.
+        assert!(matches!(
+            store.verify_chunk_crc_at(1),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+        // Selective trace read catches the tamper via Zstd content checksum!
+        assert!(matches!(
+            store.get_ship_block_streams(1, StreamMask::TRACES),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+        // Uncorrupted delta stream in the same chunk STILL reads cleanly!
+        assert!(
+            store
+                .get_ship_block_streams(1, StreamMask::DELTAS)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn o1_startup_latency_across_many_sealed_segments() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.stride = 4;
+        cfg.sync_on_append = false;
+
+        // Create 50 sealed segments (200 blocks total).
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=200 {
+                store
+                    .append_block(
+                        bn,
+                        fake_block_id(bn, 0x88),
+                        &make_block_payload(bn, 0x88),
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.stats().sealed_segment_count, 50);
+        }
+
+        // Open and verify all 50 sealed segments in O(1) per segment.
+        let t0 = Instant::now();
+        let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(reopened.stats().sealed_segment_count, 50);
+        assert_eq!(reopened.first_block_num(), Some(1));
+        assert_eq!(reopened.last_block_num(), Some(200));
+        // Spot-check first and last segment reads.
+        assert_eq!(
+            reopened.get_raw_block_by_num(1).unwrap(),
+            Some(make_block_payload(1, 0x88))
+        );
+        assert_eq!(
+            reopened.get_raw_block_by_num(200).unwrap(),
+            Some(make_block_payload(200, 0x88))
+        );
+        eprintln!(
+            "[zstd_segment] O(1) startup across 50 sealed segments took {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn real_shape_compression_ratio_benchmark_64block_columnar_zstd_vs_raw_and_single_block_zlib() {
+        const NUM_BLOCKS: u32 = 256; // 4 full 64-block columnar Zstd chunks
+        let records: Vec<ShipBlockRecord> = (1..=NUM_BLOCKS)
+            .map(|bn| make_realistic_ship_record(bn, 0xAB))
+            .collect();
+
+        // 1. Measure raw uncompressed size (SHiP streams: traces + deltas + finality_data, matching
+        //    Spring L0 stored-zlib baseline without duplicate raw_block) and single-block zlib fast.
+        let mut raw_ship_bytes: u64 = 0;
+        let mut single_block_zlib_bytes: u64 = 0;
+        let mut raw_blk_bytes: u64 = 0;
+        let mut single_block_blk_zlib_bytes: u64 = 0;
+
+        for rec in &records {
+            let traces = rec.traces.as_deref().unwrap_or(&[]);
+            let deltas = rec.deltas.as_deref().unwrap_or(&[]);
+            let finality = rec.finality_data.as_deref().unwrap_or(&[]);
+            let blk = rec.raw_block.as_deref().unwrap_or(&[]);
+
+            raw_ship_bytes += (traces.len() + deltas.len() + finality.len()) as u64;
+            raw_blk_bytes += blk.len() as u64;
+
+            // Single-block zlib fast (matching v1 ship_store.rs + 128B hdr + 4B crc + 80B idx)
+            let mut ship_concat = Vec::with_capacity(traces.len() + deltas.len() + finality.len());
+            ship_concat.extend_from_slice(traces);
+            ship_concat.extend_from_slice(deltas);
+            ship_concat.extend_from_slice(finality);
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&ship_concat).unwrap();
+            let comp = enc.finish().unwrap();
+            single_block_zlib_bytes += (128 + comp.len() + 4 + 80) as u64;
+
+            // Single-block zlib fast for blocks
+            let mut enc_b = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc_b.write_all(blk).unwrap();
+            let comp_b = enc_b.finish().unwrap();
+            single_block_blk_zlib_bytes += (40 + comp_b.len() + 4 + 44) as u64;
+        }
+
+        // 2. Write all 256 blocks to `ANTSHPZ2` (64-block columnar Zstd, default SHIP_DEFAULT).
+        let ship_tmp = TempDir::new().unwrap();
+        let mut ship_cfg = ZstdSegmentConfig::ship_default();
+        ship_cfg.frame_blocks = 64;
+        ship_cfg.stride = NUM_BLOCKS;
+        ship_cfg.sync_on_append = false;
+        let mut ship_store = ZstdSegmentStore::open(ship_tmp.path(), ship_cfg).unwrap();
+        for rec in &records {
+            let lib = BlockPosition {
+                block_num: rec.block_num,
+                block_id: rec.block_id,
+            };
+            ship_store.append_ship_record(rec, lib, false).unwrap();
+        }
+        let ship_stats = ship_store.stats();
+        assert_eq!(ship_stats.sealed_segment_count, 1);
+        assert_eq!(ship_stats.tip_block_count, 0);
+        let zstd_ship_bytes = ship_stats.sealed_bytes;
+
+        // 3. Write all 256 blocks to `ANTBLKZ2` (64-block Zstd).
+        let blk_tmp = TempDir::new().unwrap();
+        let mut blk_cfg = ZstdSegmentConfig::blocks_default();
+        blk_cfg.frame_blocks = 64;
+        blk_cfg.stride = NUM_BLOCKS;
+        blk_cfg.sync_on_append = false;
+        let mut blk_store = ZstdSegmentStore::open(blk_tmp.path(), blk_cfg).unwrap();
+        for rec in &records {
+            blk_store
+                .append_block(
+                    rec.block_num,
+                    rec.block_id,
+                    rec.raw_block.as_deref().unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        let blk_stats = blk_store.stats();
+        assert_eq!(blk_stats.sealed_segment_count, 1);
+        let zstd_blk_bytes = blk_stats.sealed_bytes;
+
+        let ship_vs_raw = (raw_ship_bytes as f64) / (zstd_ship_bytes as f64);
+        let ship_vs_zlib = (single_block_zlib_bytes as f64) / (zstd_ship_bytes as f64);
+        let blk_vs_raw = (raw_blk_bytes as f64) / (zstd_blk_bytes as f64);
+        let blk_vs_zlib = (single_block_blk_zlib_bytes as f64) / (zstd_blk_bytes as f64);
+
+        eprintln!(
+            "[zstd_segment bench: {NUM_BLOCKS} realistic SHiP blocks (64-block columnar Zstd)]\n\
+             SHiP streams (traces+deltas+finality):\n\
+               Uncompressed / Spring L0 : {raw_ship_bytes} B\n\
+               Single-block zlib fast   : {single_block_zlib_bytes} B ({:.2}x vs raw)\n\
+               ANTSHPZ2 64-blk Zstd+idx : {zstd_ship_bytes} B ({ship_vs_raw:.2}x vs raw, {ship_vs_zlib:.2}x vs single-block zlib)\n\
+             Blocks (signed_block):\n\
+               Uncompressed             : {raw_blk_bytes} B\n\
+               Single-block zlib fast   : {single_block_blk_zlib_bytes} B ({:.2}x vs raw)\n\
+               ANTBLKZ2 64-blk Zstd+idx : {zstd_blk_bytes} B ({blk_vs_raw:.2}x vs raw, {blk_vs_zlib:.2}x vs single-block zlib)",
+            (raw_ship_bytes as f64) / (single_block_zlib_bytes as f64),
+            (raw_blk_bytes as f64) / (single_block_blk_zlib_bytes as f64),
+        );
+
+        // Prove substantial cross-block shrinkage over BOTH uncompressed AND single-block zlib!
+        assert!(
+            ship_vs_raw >= 5.0,
+            "expected >= 5x SHiP shrinkage vs uncompressed, got {ship_vs_raw:.2}x"
+        );
+        assert!(
+            ship_vs_zlib >= 1.5,
+            "expected >= 1.5x SHiP shrinkage vs single-block zlib, got {ship_vs_zlib:.2}x"
+        );
+        assert!(
+            blk_vs_raw >= 4.0,
+            "expected >= 4x block shrinkage vs uncompressed, got {blk_vs_raw:.2}x"
+        );
+        assert!(
+            blk_vs_zlib >= 1.5,
+            "expected >= 1.5x block shrinkage vs single-block zlib, got {blk_vs_zlib:.2}x"
+        );
+    }
+
+    #[test]
+    fn interrupted_rotation_and_interrupted_flush_recovery() {
+        // Case A: Crash right after writing sealed 32-byte footer to active segment BEFORE rename.
+        {
+            let tmp = TempDir::new().unwrap();
+            let mut cfg = ZstdSegmentConfig::blocks_default();
+            cfg.frame_blocks = 8;
+            cfg.stride = 16;
+            cfg.sync_on_append = false;
+
+            {
+                let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+                for bn in 1u32..=8 {
+                    store
+                        .append_block(
+                            bn,
+                            fake_block_id(bn, 0x61),
+                            &make_block_payload(bn, 0x61),
+                            false,
+                        )
+                        .unwrap();
+                }
+                assert_eq!(store.stats().active_chunk_count, 1);
+                // Simulate crash right after appending sealed footer to `blocks_active.zblk`!
+                let footer = SealedFooter {
+                    total_chunks: 1,
+                    last_bn: 8,
+                    stream_mask: StreamMask::RAW_BLOCK,
+                    embedded_idx_off: 0,
+                };
+                let f = store.active_data_file.as_mut().unwrap();
+                f.seek(SeekFrom::End(0)).unwrap();
+                f.write_all(&footer.encode()).unwrap();
+                f.sync_all().unwrap();
+            }
+
+            let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            assert_eq!(reopened.stats().sealed_segment_count, 1);
+            assert_eq!(reopened.stats().active_chunk_count, 0);
+            assert!(tmp.path().join("blocks-1-8.zblk").exists());
+            for bn in 1u32..=8 {
+                assert_eq!(
+                    reopened.get_raw_block_by_num(bn).unwrap(),
+                    Some(make_block_payload(bn, 0x61))
+                );
+            }
+        }
+
+        // Case B: Crash right after committing chunk [1..=8] BEFORE trimming `tip.wal` ([1..=11]).
+        {
+            let tmp = TempDir::new().unwrap();
+            let mut cfg = ZstdSegmentConfig::blocks_default();
+            cfg.frame_blocks = 8;
+            cfg.stride = 64;
+            cfg.sync_on_append = false;
+
+            {
+                let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+                for bn in 1u32..=11 {
+                    store
+                        .append_block(
+                            bn,
+                            fake_block_id(bn, 0x62),
+                            &make_block_payload(bn, 0x62),
+                            false,
+                        )
+                        .unwrap();
+                }
+                // Re-populate `tip.wal` with [1..=11] to simulate crash before tip trim.
+                let full_tip: Vec<StoredRecord> = (1u32..=11)
+                    .map(|bn| {
+                        StoredRecord::from_block(
+                            bn,
+                            fake_block_id(bn, 0x62),
+                            &make_block_payload(bn, 0x62),
+                        )
+                    })
+                    .collect();
+                store.rewrite_tip_wal(&full_tip, 0, 0, true).unwrap();
+            }
+
+            let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            assert_eq!(reopened.stats().active_chunk_count, 1);
+            assert_eq!(reopened.stats().tip_block_count, 3); // deduplicated to [9..=11]!
+            assert_eq!(reopened.first_block_num(), Some(1));
+            assert_eq!(reopened.last_block_num(), Some(11));
+            for bn in 1u32..=11 {
+                assert_eq!(
+                    reopened.get_raw_block_by_num(bn).unwrap(),
+                    Some(make_block_payload(bn, 0x62))
+                );
+            }
+        }
+
+        // Case C: Crash right after committing a stride-boundary partial chunk [9..=12] BEFORE
+        //         appending sealed footer + rotating (`stride = 12`, `frame_blocks = 8`).
+        {
+            let tmp = TempDir::new().unwrap();
+            let mut cfg = ZstdSegmentConfig::blocks_default();
+            cfg.frame_blocks = 8;
+            cfg.stride = 12;
+            cfg.sync_on_append = false;
+
+            {
+                let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+                for bn in 1u32..=8 {
+                    store
+                        .append_block(
+                            bn,
+                            fake_block_id(bn, 0x63),
+                            &make_block_payload(bn, 0x63),
+                            false,
+                        )
+                        .unwrap();
+                }
+                let partial: Vec<StoredRecord> = (9u32..=12)
+                    .map(|bn| {
+                        StoredRecord::from_block(
+                            bn,
+                            fake_block_id(bn, 0x63),
+                            &make_block_payload(bn, 0x63),
+                        )
+                    })
+                    .collect();
+                store.commit_chunk(&partial, true).unwrap();
+            }
+
+            let mut reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            assert_eq!(reopened.stats().sealed_segment_count, 1);
+            assert_eq!(reopened.stats().active_chunk_count, 0);
+            assert!(tmp.path().join("blocks-1-12.zblk").exists());
+            // Subsequent appends start cleanly on a fresh active segment!
+            reopened
+                .append_block(
+                    13,
+                    fake_block_id(13, 0x63),
+                    &make_block_payload(13, 0x63),
+                    false,
+                )
+                .unwrap();
+            for bn in 1u32..=13 {
+                assert_eq!(
+                    reopened.get_raw_block_by_num(bn).unwrap(),
+                    Some(make_block_payload(bn, 0x63))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn on_disk_chunk_decompression_bomb_rejected_without_oom() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::TRACES;
+        cfg.frame_blocks = 4;
+        cfg.stride = 4;
+        cfg.max_decompressed_stream_bytes = 4096;
+        cfg.sync_on_append = false;
+
+        // Craft an on-disk sealed segment whose `trace_zstd` frame inflates to 2 MiB of zeros
+        // while `meta_zstd` claims each block has 16 bytes (total 64 bytes), WITH valid chunk CRC!
+        let records: Vec<StoredRecord> = (1u32..=4)
+            .map(|bn| {
+                let mut rec = make_realistic_ship_record(bn, 0x91);
+                rec.raw_block = None;
+                rec.deltas = None;
+                rec.finality_data = None;
+                rec.traces = Some(vec![0xAA; 16]);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                StoredRecord::from_ship(&rec, lib, StreamMask::TRACES)
+            })
+            .collect();
+
+        // Build genuine `meta_zstd` for 4x16B traces, paired with a 2 MiB zero bomb as `trace_zstd`.
+        let (orig_hdr, orig_chunk) = encode_chunk_frame(SegmentKind::Ship, &records, 3).unwrap();
+        let meta_start = ZSEG_CHUNK_HEADER_BYTES;
+        let meta_end = meta_start + (orig_hdr.meta_comp_len as usize);
+        let meta_zstd = &orig_chunk[meta_start..meta_end];
+        let bomb_trace_zstd = zstd_compress_frame(&vec![0u8; 2 * 1024 * 1024], 3);
+
+        let bomb_hdr = ChunkHeader {
+            first_bn: 1,
+            block_count: 4,
+            stream_mask: StreamMask::TRACES,
+            meta_comp_len: meta_zstd.len() as u32,
+            raw_comp_len: 0,
+            trace_comp_len: bomb_trace_zstd.len() as u32,
+            delta_comp_len: 0,
+            finality_comp_len: 0,
+        };
+        let total_bytes = bomb_hdr.total_bytes().unwrap();
+        let mut chunk_buf = Vec::with_capacity(total_bytes as usize);
+        chunk_buf.extend_from_slice(&bomb_hdr.encode());
+        chunk_buf.extend_from_slice(meta_zstd);
+        chunk_buf.extend_from_slice(&bomb_trace_zstd);
+        let chunk_crc = crc32_ieee(&chunk_buf);
+        chunk_buf.extend_from_slice(&chunk_crc.to_le_bytes());
+        chunk_buf.extend_from_slice(&total_bytes.to_le_bytes());
+
+        let ret_dir = tmp.path().join("retained");
+        fs::create_dir_all(&ret_dir).unwrap();
+        let seg_path = ret_dir.join("ship-1-4.zseg");
+        let zidx_path = ret_dir.join("ship-1-4.zidx");
+        {
+            let mut f = File::create(&seg_path).unwrap();
+            let fhdr = FileHeader {
+                kind: SegmentKind::Ship,
+                flags: u32::from(StreamMask::TRACES.bits()) | ZSEG_FLAG_SEALED,
+                first_block_num: 1,
+                frame_blocks: 4,
+                codec: ZSEG_CODEC_ZSTD,
+            };
+            let fftr = SealedFooter {
+                total_chunks: 1,
+                last_bn: 4,
+                stream_mask: StreamMask::TRACES,
+                embedded_idx_off: 0,
+            };
+            f.write_all(&fhdr.encode()).unwrap();
+            f.write_all(&chunk_buf).unwrap();
+            f.write_all(&fftr.encode()).unwrap();
+            f.sync_all().unwrap();
+        }
+        {
+            let mut zf = File::create(&zidx_path).unwrap();
+            let zidx = ZidxEntry {
+                chunk_offset: ZSEG_FILE_HEADER_BYTES as u64,
+                chunk_total_bytes: total_bytes,
+                block_count: 4,
+                stream_mask: StreamMask::TRACES,
+            };
+            zf.write_all(&zidx.encode()).unwrap();
+            zf.sync_all().unwrap();
+        }
+
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        // Chunk CRC is valid (maliciously crafted chunk!), yet reading traces MUST abort on bomb!
+        assert!(store.verify_chunk_crc_at(1).unwrap());
+        let err = store
+            .get_ship_block_streams(1, StreamMask::TRACES)
+            .unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::Corrupt(ref msg) if msg.contains("bomb")),
+            "expected decompression bomb error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_mode_level0_uncompressed_seal_active_and_retain_blocks_unlink() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::SHIP_DEFAULT; // store_raw_block = false!
+        cfg.frame_blocks = 8;
+        cfg.stride = 32;
+        cfg.compression_level = 0; // RFC 8878 uncompressed Zstd frames
+        cfg.retain_blocks = Some(24); // retain_blocks < stride => effective_stride = min(32, max(6, 8)) = 8
+        cfg.sync_on_append = false;
+        assert_eq!(cfg.effective_stride(), 8);
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=36 {
+                let rec = make_realistic_ship_record(bn, 0xC1);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                store.append_ship_record(&rec, lib, false).unwrap();
+            }
+            // Explicit seal of partial active tail [33..=36] (4 blocks).
+            assert!(store.seal_active_segment().unwrap());
+            assert!(!store.seal_active_segment().unwrap()); // empty now -> false
+
+            // Visible window is [13..=36]; expired segment [1..=8] must be O(1) unlinked!
+            assert_eq!(store.begin_block(), 13);
+            assert_eq!(store.end_block(), 37);
+            assert!(!tmp.path().join("retained").join("ship-1-8.zseg").exists());
+            assert!(tmp.path().join("retained").join("ship-9-16.zseg").exists());
+            assert!(tmp.path().join("retained").join("ship-33-36.zseg").exists());
+            // `store_raw_block = false` must omit raw_block completely.
+            let b35 = store.get_ship_block(35).unwrap().unwrap();
+            assert_eq!(b35.raw_block, None);
+            assert!(b35.traces.is_some());
+            assert!(b35.deltas.is_some());
+            assert!(b35.finality_data.is_some());
+        }
+
+        // Open strictly read-only and verify reads succeed while mutations fail with `ReadOnly`.
+        let mut ro = ZstdSegmentStore::open_read_only(tmp.path(), cfg.clone()).unwrap();
+        assert_eq!(ro.begin_block(), 13);
+        assert_eq!(ro.end_block(), 37);
+        assert_eq!(ro.get_ship_block(12).unwrap(), None); // outside retention window
+        assert!(ro.get_ship_block(13).unwrap().is_some());
+        assert!(ro.get_ship_block(36).unwrap().is_some());
+        assert!(matches!(
+            ro.truncate_from(30),
+            Err(ZstdSegmentError::ReadOnly)
+        ));
+        assert!(matches!(
+            ro.seal_active_segment(),
+            Err(ZstdSegmentError::ReadOnly)
+        ));
+        assert!(matches!(
+            ro.flush_irreversible(36),
+            Err(ZstdSegmentError::ReadOnly)
+        ));
+        drop(ro);
+
+        // Corrupt a sealed segment footer -> startup MUST fail fast with `Corrupt`!
+        let bad_seg = tmp.path().join("retained").join("ship-33-36.zseg");
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&bad_seg)
+                .unwrap();
+            let len = f.metadata().unwrap().len();
+            f.seek(SeekFrom::Start(len - 6)).unwrap();
+            f.write_all(&[0x00, 0x00]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(matches!(
+            ZstdSegmentStore::open(tmp.path(), cfg),
+            Err(ZstdSegmentError::Corrupt(_))
+        ));
+    }
+}
