@@ -1,0 +1,288 @@
+# Multi-TB Storage, Spring Compatibility & Runtime Efficiency
+
+`antelope-node` ships a zero-`unsafe`, multi-TB storage architecture for both block logs (`[blocks]`) and State History (`[ship]`), paired with deep RAM and CPU optimizations across the WASM VM and consensus writer loop. Operators can start fresh with ultra-compact 64-block columnar Zstandard stride segments (`native-v2`), mount existing `AntelopeIO/spring` multi-TB directories directly (`spring`), migrate without copying a single terabyte (`hybrid`), or convert archives offline with cryptographic SHA-256 verification (`repack`).
+
+---
+
+## Storage Modes at a Glance
+
+Both `[blocks].format` and `[ship].format` accept `"auto"` (default), `"native-v2"`, `"spring"`, `"hybrid"`, or `"native-v1"`.
+
+| Mode | Blocks Layout | SHiP Layout | Typical Compression | Best For |
+| --- | --- | --- | --- | --- |
+| **`native-v2`** | `ANTBLKZ2` 64-block columnar Zstd stride `.zblk`/`.zidx` + `blocks_tip.wal` | `ANTSHPZ2` 64-block columnar Zstd stride `.zseg`/`.zidx` + `ship_tip.wal` | **~11–12×** blocks and **~21–30×** SHiP vs. uncompressed (**~4–6×** vs. single-block zlib) | New full nodes, archival/SHiP nodes, minimum NVMe footprint and fast selective queries |
+| **`spring`** | Drop-in `AntelopeIO/spring` `blocks.log` (`v1`/`v2`/`v3` + pruned RO, `v3` RW) & 8B `.index` | 3 independent catalogs (`trace_history`, `chain_state_history`, `finality_data_history`), RFC 1950 zlib `0..=9` | `1×` blocks; **~5–8×** SHiP at `zlib_level = 1` vs. Spring L0 (100% `nodeos`-readable) | Instant two-way interoperability and zero-copy rollback with Spring `nodeos` |
+| **`hybrid`** | Strictly RO Spring `<= cutoff_block` + RW `native-v2` `> cutoff_block` (`hybrid_cutoff.toml`) | Strictly RO Spring `state-history/` `<= cutoff_block` + RW `native-v2` `> cutoff_block` | Existing Spring history untouched; **~11–30×** smaller new growth | Zero-downtime, zero-copy migration from multi-TB Spring archives with instant rollback to cutoff |
+| **`native-v1`** | Monolithic `blocks.log` (`ANTBLKLG`) + 44B `blocks.index` (CRC-32, zero-RAM `id` lookup) | Monolithic `ship_history.log` (`ANTSHIPL`) + 80B `ship_history.index` (per-block zlib + atomic compaction) | **~3–5×** SHiP (single-block zlib) | Small rolling retention windows and seamless reopening of pre-v2 `antelope-rust` data directories |
+
+### Startup Format Detection (`format = "auto"`)
+
+When `format = "auto"` (the default):
+
+- Existing directories are detected automatically from on-disk artifacts: `hybrid_cutoff.toml` selects `hybrid`; `ANTBLKZ2` / `ANTSHPZ2` / `*_tip.wal` / rotated `.zblk` or `.zseg` files select `native-v2`; Spring `blocks.log` or `trace_history.log` / `chain_state_history.log` / `finality_data_history.log` (or rotated segments) select `spring`; `ANTBLKLG` or `ANTSHIPL` select `native-v1`.
+- Empty directories initialize as `native-v2` when opened with storage options (`open_with_config` / `open_with_options`).
+- **Fail-fast mismatch protection:** If an explicit `format` contradicts on-disk magic headers, or if Hybrid-only keys (`spring_dir`, `spring_retained_dir`, `hybrid_cutoff_block`) are configured for a non-Hybrid resolved format (including `auto` resolving to an empty or non-Hybrid directory), `antelope-node` refuses to start before mutating disk.
+
+---
+
+## Inside the Four Storage Backends
+
+### 1. `native-v2` — 64-Block Columnar Zstd Stride Segments
+
+`native-v2` eliminates the historical tradeoff between fork-safe single-block writes and high-ratio cross-block compression via a two-tier pipeline:
+
+```mermaid
+flowchart LR
+  W["Consensus Writer"] --> WAL["Hot Reversible Tail (blocks_tip.wal / ship_tip.wal)"]
+  WAL -->|"64 irreversible blocks (<= LIB)"| CHUNK["Columnar Zstd Chunk (CHNK: meta, raw, traces, deltas, finality)"]
+  CHUNK --> ACTIVE["Active Segment (*.zblk / *.zseg + 16B .zidx)"]
+  ACTIVE -->|"block_num % stride == 0"| ROT["Sealed Stride Segment (ENDZ footer)"]
+  ROT -->|"exceeds max_retained_files"| ARCH["archive_dir (NVMe -> HDD) or O(1) unlink"]
+```
+
+- **Hot reversible tail (`blocks_tip.wal` / `ship_tip.wal`, magic `ANTTIPW2`):** Reversible blocks (`> LIB`) and up to `frame_blocks - 1` (`63`) finalized blocks awaiting the next chunk boundary live in a small, CRC-32-protected sequential WAL. Savanna fork rewinds (`truncate_from`) touch only this tiny tail — never rewriting compressed history.
+- **Immutable columnar Zstd chunks (`ANTBLKZ2` / `ANTSHPZ2`):** Every `64` irreversible blocks seal into one self-contained chunk (`CHNK` 32B header + up to 5 independent standard RFC 8878 Zstd frames `[meta_zstd][raw_zstd][trace_zstd][delta_zstd][finality_zstd]` + 8B CRC-32/length trailer).
+- **Selective-stream decompression:** Grouping 64 consecutive `traces`, `deltas`, and `finality_data` payloads into separate Zstd frames exploits cross-block structural repetition **and** lets SHiP consumers skip unread streams completely. When a WebSocket client requests `fetch_traces = true` and `fetch_deltas = false`, `ShipServer` constructs an exact `ShipStreamMask` and calls `get_block_filtered`, seeking directly to and inflating **only** `meta_zstd` and `trace_zstd` (zero delta, finality, or raw-block frames decompressed).
+- **Tiny `.zidx` chunk index:** Only `16` bytes per 64-block chunk (`~100 MB` total at 400M blocks vs. `~12.8 GB` for Spring 8B/block `.index` and `~32 GB` for `native-v1` 80B/block SHiP `.index`). A bounded stream-aware decoded-chunk LRU cache (`8` chunks / `32 MiB`) ensures sequential SHiP streaming decompresses each Zstd frame once per 64 blocks.
+- **Measured lossless shrinkage (`repack` verification suite):**
+  - **Blocks:** `11.56×` vs. Spring `blocks.log` (`198,272 B -> 17,152 B -> 198,272 B` across 160 blocks) and `12.39×` vs. `native-v1` (`183,416 B -> 14,804 B -> 183,416 B` across 140 blocks).
+  - **SHiP:** `30.29×` vs. Spring L0 stored-block zlib (`830,400 B -> 27,417 B` across 192 blocks), and `3.45×` (with `raw_block`) to `3.60×` (without `raw_block`) vs. `native-v1` per-block zlib — reaching **~11–12×** block and **~21–30×** SHiP compression over uncompressed archives (typically **~4–6×** smaller than single-block zlib on production chains).
+
+### 2. `spring` — Drop-In `AntelopeIO/spring` Compatibility
+
+Designed for operators who need direct file-level compatibility with existing `AntelopeIO/spring` (`v1.x`) deployments or instant two-way rollback to `nodeos`:
+
+- **Blocks (`blocks.log` / `blocks.index`):**
+  - Reads Spring `v1`, `v2`, and `v3` preambles (Spring has no `v4`) as well as read-only pruned logs (`ver | 0x8000_0000`, sparse hole-punched prefix, and trailing `u32 LE num_blocks_in_log` at `EOF - 4`).
+  - Writes Spring `v3` (`48`-byte `chain_id` preamble with two-phase `ver = 0 -> sync -> ver = 3 -> sync` when `first_block_num > 1`, or `genesis_state` preamble when `first_block_num == 1`), `[fc::raw(signed_block)][u64 LE record_start_offset]` records, 8-byte `u64 LE` `.index` entries, and `blocks-<start>-<end>.log/.index` stride segments.
+- **SHiP (`state-history/`):**
+  - Implements all three independent Spring catalogs (`trace_history`, `chain_state_history`, `finality_data_history`, rotating into `retained/<stream>-<start>-<end>.log/.index` by default).
+  - Reads all three historical payload sub-header generations: Leap 4.0+/Spring (`tag == 1` + `u64` uncompressed size), Leap 3.x (`tag == 0`), and EOSIO 2.0 (`tag > 1`), plus read-only pruned SHiP logs (`magic = 0xC35D_5000_0001_0000` on Entry 0).
+  - Writes Leap 4.0+/Spring format (`tag == 1`) with configurable RFC 1950 `[ship].zlib_level` (`0..=9`, default `1`). Upstream Spring writes level `0` (stored blocks), but reads **any** RFC 1950 zlib stream (`0..=9`): keeping the default `zlib_level = 1` cuts Spring SHiP disk usage by **~5–8×** (`7.73×` measured in round-trip tests) while remaining 100% readable by `nodeos`. Set `zlib_level = 0` for byte-for-byte Spring stored-block output.
+  - **Zero duplicate block storage:** Spring `state-history/` never stores `signed_block` (`raw_block` is absent). When a SHiP WebSocket client requests `fetch_block = true`, `ShipServer` transparently resolves the signed block via `BlockLookup` (`RuntimeBlockProvider` backed by `BlockLog` + `ReversibleBlockCache`), matching Spring `session.hpp`.
+  - Handles Spring fork rewinds safely, including cross-stride unrotation back to the active segment if a fork spans a stride boundary.
+
+### 3. `hybrid` — Zero-Downtime, Zero-Copy Migration
+
+`hybrid` lets an operator switch an existing multi-TB Spring node to `antelope-node` with **zero terabytes copied** and immediate Zstd shrinkage on all future blocks:
+
+1. Point `[blocks].spring_dir` (and/or `[ship].spring_dir`) at the existing Spring directory and set `format = "hybrid"`.
+2. On first mount, `antelope-node` opens `spring_dir` **strictly read-only** (`File::open`, never acquiring `.antelope.lock` or writing a single byte into `spring_dir`), verifies that `cutoff_block <= committed_lib`, and atomically writes `hybrid_cutoff.toml` (`version`, `chain_id`, `cutoff_block`, `cutoff_block_id`, `spring_dir`, and optional `spring_retained_dir`) in the node's own writable storage directory.
+3. All reads `<= cutoff_block` route to the read-only Spring catalog; all writes and reads `> cutoff_block` use `native-v2` columnar Zstd stride segments.
+4. **Immutable safety boundaries:** On every restart, `antelope-node` validates `hybrid_cutoff.toml` against the configured paths, `cutoff_block_id`, and `committed_lib`. Any fork rewind attempting to cross `<= cutoff_block` fails fast (`RewindBelowCutoff`) before mutating either backend.
+
+### 4. `native-v1` — Legacy Monolithic Format
+
+Retained for seamless upgrades of existing `antelope-rust` nodes and lightweight rolling-window deployments:
+
+- `blocks.log` (`ANTBLKLG`) + 44-byte `blocks.index` now benefits from the zero-RAM `block_id[0..4]` index and `O(1)` startup verification.
+- `ship_history.log` (`ANTSHIPL`) + 80-byte `ship_history.index` stores per-block RFC 1950 zlib records protected by trailing IEEE 802.3 CRC-32, with crash-safe atomic `*.compact.tmp` physical compaction when `retain_blocks` is exceeded.
+
+---
+
+## Multi-TB Operations & Safety Invariants
+
+### Stride Rotation, Cold NVMe-to-HDD Archival & `O(1)` Pruning
+
+- **Stride rotation (`stride`, default `1_000_000`):** After appending a block where `block_num % stride == 0`, the active segment flushes (`sync_all()`), seals its `ENDZ` footer (`native-v2`), **closes all active OS file handles**, and atomically renames the `.zblk`/`.zseg`/`.log` and `.zidx`/`.index` pair into `<prefix>-<start>-<end>.*`. Closing handles before `rename()` guarantees identical crash safety on both Windows and POSIX filesystems. Set `stride = 0` to disable automatic rotation.
+- **Cold archival (`archive_dir`, cross-FS safe):** When rotated segments exceed `max_retained_files`, evicted segments move into `archive_dir` instead of being deleted. Moves on the same mount use an atomic `rename()`. When `archive_dir` resides on a separate mount (for example, moving sealed segments from hot NVMe `/var/lib/antelope/...` to a cold HDD array `/srv/cold-archive/antelope/...`), `antelope-node` detects `EXDEV` / `CrossesDevices` and automatically executes a crash-safe fallback: stream copy into `<archive_dir>/.tmp-*` -> `sync_all()` -> atomic `rename()` -> `unlink()` source.
+- **`O(1)` segment pruning (`max_retained_files` & `retain_blocks`):** When `archive_dir` is unset, expired segments are removed in `O(1)` via `unlink()` without sparse hole-punching or multi-GB rewrite stalls. In `[ship]`, `retain_blocks` accepts a positive block count `N`, `"unlimited"`, `"all"`, `-1`, or legacy `0` (omitting `retain_blocks` when `[ship].dir` is set defaults to unlimited disk history; RAM-only SHiP without `dir` defaults to `4096` blocks).
+
+### Zero-RAM `BlockLog` Index, `O(1)` Startup & Single-Writer Safety
+
+- **Zero-RAM `BlockLog` `id` lookup:** Earlier single-file logs loaded an unbounded `HashMap<Checksum256, u32>` in RAM (~20–25 GB at 400M blocks). Because Antelope encodes the big-endian `block_num` in the first 4 bytes of every `block_id`, `get_raw_block_by_id(id)` extracts `block_num = u32::from_be_bytes(id[0..4])`, performs an `O(1)` segment and index seek, and verifies `stored_id == id` in **0 bytes of per-block RAM**.
+- **`O(1)` startup & crash recovery:**
+  - Sealed `native-v2` segments validate only their 32B header, 32B `ENDZ` footer CRC-32, and `.zidx` alignment (`< 5 ms` across 400 segments). Active segments validate only the trailing chunk CRC-32 and small `*_tip.wal` (`< 2 ms`).
+  - Active `spring` logs validate only the tail entry via its trailing `u64` offset pointer (`< 1 ms`), auto-truncating torn tails from `.index` or rebuilding a missing/corrupt `.index` via backward `u64` jump pointers without decompressing payloads.
+  - Active `native-v1` logs validate header + entry 0 + tail CRC-32 in `O(1)`, falling back to a bounded 64 KiB streaming index rebuild only if `.index` is missing or corrupt.
+- **Exclusive `.antelope.lock` single-writer guard:** Writable directories acquire a non-blocking exclusive OS lock on `<dir>/.antelope.lock` via `std::fs::File::try_lock()` (`flock(2)` on Unix, `LockFileEx` on Windows; zero `unsafe`, zero extra crates). Concurrent `antelope-node` processes fail immediately instead of corrupting files. Read-only directories (`hybrid` `spring_dir`, `repack --src`) are never locked or modified.
+- **Bounded file handles & decompression-bomb defense:** Sealed-segment reads share a bounded LRU FD cache (default `8` open file descriptors). All Zstd and zlib decoders enforce strict inflation limits (`64 MiB` per block record, `256 MiB` per SHiP record) via `Read::take(limit + 1)`, exact length verification, and CRC-32 / Zstd xxHash64 checks.
+
+---
+
+## Configuration & CLI Reference
+
+### `[blocks]` & Extended `[ship]` TOML Schema
+
+All configuration sections enforce `#[serde(deny_unknown_fields)]`. See [`docs/examples/node-config.example.toml`](./examples/node-config.example.toml) for a copy-paste starter template and [`docs/configuration.md`](./configuration.md) for general TOML precedence rules.
+
+#### `[blocks]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | String | `"auto"` | Storage backend: `"auto"`, `"native-v1"`, `"native-v2"`, `"spring"`, or `"hybrid"`. |
+| `stride` | Integer | `1000000` | Rotate active block log every `N` blocks (`0` disables automatic rotation). |
+| `max_retained_files` | Integer | Unlimited | Maximum rotated stride segments retained locally before archival or `O(1)` deletion. |
+| `archive_dir` | Path | None | Optional cold archive directory for evicted segments (cross-FS safe); omitted = `O(1)` `unlink()`. |
+| `spring_dir` | Path | None | **Hybrid only:** existing Spring `blocks/` directory mounted strictly read-only. |
+| `spring_retained_dir` | Path | None | Optional override for Spring rotated block segments directory (default: `spring_dir`). |
+| `hybrid_cutoff_block` | Integer | Auto | **Hybrid only:** explicit cutoff block number (must satisfy `cutoff_block <= committed_lib`). |
+
+#### `[ship]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `listen` | SocketAddr | None | Optional TCP bind address for the pure-Rust RFC 6455 SHiP v1 WebSocket server. |
+| `dir` | Path | None | Optional persistent on-disk SHiP directory (omitted = bounded in-memory ring only). |
+| `retain_blocks` | Int / String | Unlimited on disk (`4096` in RAM) | Retained history window: positive integer `N`, `"unlimited"`, `"all"`, `-1`, or legacy `0`. |
+| `finality_data_history` | Bool | `true` | Record and serve Savanna `finality_data` stream; set `false` to skip packing on the hot path. |
+| `trace_history` | Bool | `true` | Record and serve transaction/action `traces` stream; set `false` to skip packing on the hot path. |
+| `chain_state_history` | Bool | `true` | Record and serve table `deltas` stream; set `false` to skip packing on the hot path. |
+| `format` | String | `"auto"` | Storage backend: `"auto"`, `"native-v1"`, `"native-v2"`, `"spring"`, or `"hybrid"`. |
+| `stride` | Integer | `1000000` | Rotate active SHiP segments every `N` blocks (`0` disables automatic rotation). |
+| `max_retained_files` | Integer | Unlimited | Maximum rotated SHiP stride segments retained locally before archival or `O(1)` deletion. |
+| `archive_dir` | Path | None | Optional cold archive directory for evicted SHiP segments (cross-FS safe). |
+| `zlib_level` | Integer | `1` | RFC 1950 zlib level (`0..=9`) for `spring` format writes (`0` = Spring verbatim, `1` = ~5–8× smaller Spring-readable). |
+| `spring_dir` | Path | None | **Hybrid only:** existing Spring `state-history/` directory mounted strictly read-only. |
+| `spring_retained_dir` | Path | None | Optional override for Spring rotated SHiP segments directory (Spring default: `retained`). |
+| `hybrid_cutoff_block` | Integer | Auto | **Hybrid only:** explicit cutoff block number (must satisfy `cutoff_block <= committed_lib`). |
+
+### Example TOML Recipes
+
+#### Fresh High-Efficiency `native-v2` Archival Node with NVMe-to-HDD Tiering
+
+```toml
+[blocks]
+format = "native-v2"
+stride = 1_000_000
+max_retained_files = 10
+archive_dir = "/srv/cold-archive/antelope/blocks"
+
+[ship]
+listen = "127.0.0.1:8080"
+dir = "/var/lib/antelope/ship"
+format = "native-v2"
+stride = 1_000_000
+max_retained_files = 10
+archive_dir = "/srv/cold-archive/antelope/ship"
+retain_blocks = "unlimited"
+trace_history = true
+chain_state_history = true
+finality_data_history = true
+```
+
+#### Zero-Copy `hybrid` Migration from an Existing Spring Node
+
+```toml
+[blocks]
+format = "hybrid"
+stride = 1_000_000
+spring_dir = "/var/lib/spring/data/blocks"
+# Optional if Spring rotated segments live in a separate directory:
+# spring_retained_dir = "/var/lib/spring/data/blocks/retained"
+# Optional explicit cutoff (must be <= committed LIB):
+# hybrid_cutoff_block = 420_000_000
+
+[ship]
+listen = "127.0.0.1:8080"
+dir = "/var/lib/antelope/ship-v2"
+format = "hybrid"
+stride = 1_000_000
+retain_blocks = "unlimited"
+spring_dir = "/var/lib/spring/data/state-history"
+spring_retained_dir = "/var/lib/spring/data/state-history/retained"
+```
+
+### `antelope-node run` Storage CLI Flags
+
+Explicit CLI flags override scalar TOML values:
+
+- **Blocks:** `--blocks-format <auto|native-v1|native-v2|spring|hybrid>`, `--blocks-stride <N>`, `--blocks-max-retained-files <N>`, `--blocks-archive-dir <DIR>`, `--blocks-spring-dir <DIR>`
+- **SHiP:** `--ship-format <auto|native-v1|native-v2|spring|hybrid>`, `--ship-stride <N>`, `--ship-max-retained-files <N>`, `--ship-archive-dir <DIR>`, `--ship-zlib-level <0..9>`, `--ship-spring-dir <DIR>`, `--no-ship-trace-history`, `--no-ship-chain-state-history`
+
+---
+
+## Offline Lossless `repack` Workflows
+
+`antelope-node blocks repack` and `antelope-node ship repack` convert multi-TB archives offline in **`O(1)` RAM** across every format combination (`spring`, `native-v2`, `native-v1`), with optional block-range slicing and cryptographic SHA-256 read-back verification.
+
+### Command Reference
+
+```bash
+# Convert block logs (Spring <-> native-v2 <-> native-v1)
+antelope-node blocks repack \
+  --src <DIR> --dst <DIR> \
+  --to <native-v2|spring|native-v1> \
+  [--from <auto|native-v1|native-v2|spring>] \
+  [--from-block <N>] [--to-block <N>] \
+  [--stride <N>] [--max-retained-files <N>] \
+  [--archive-dir <DIR>] [--chain-id <HEX>] [--verify]
+
+# Convert SHiP archives (Spring <-> native-v2 <-> native-v1)
+antelope-node ship repack \
+  --src <DIR> --dst <DIR> \
+  --to <native-v2|spring|native-v1> \
+  [--from <auto|native-v1|native-v2|spring>] \
+  [--from-block <N>] [--to-block <N>] \
+  [--stride <N>] [--max-retained-files <N>] \
+  [--archive-dir <DIR>] [--zlib-level <0..9>] \
+  [--no-raw-block] [--verify]
+```
+
+### Common Operator Recipes
+
+```bash
+# 1. Shrink a multi-TB Spring blocks/ archive into native-v2 Zstd segments and SHA-256 verify
+antelope-node blocks repack \
+  --src /var/lib/spring/data/blocks \
+  --dst /var/lib/antelope/blocks-v2 \
+  --to native-v2 \
+  --stride 1000000 \
+  --verify
+
+# 2. Shrink a Spring L0 state-history/ archive into native-v2 (omitting duplicate raw_block)
+antelope-node ship repack \
+  --src /var/lib/spring/data/state-history \
+  --dst /var/lib/antelope/ship-v2 \
+  --to native-v2 \
+  --stride 1000000 \
+  --no-raw-block \
+  --verify
+
+# 3. Recompress an existing Spring L0 state-history/ into Spring L1 (still 100% nodeos-readable)
+antelope-node ship repack \
+  --src /var/lib/spring/data/state-history \
+  --dst /var/lib/spring/data/state-history-l1 \
+  --to spring \
+  --zlib-level 1 \
+  --stride 1000000 \
+  --verify
+
+# 4. Export a native-v2 slice back to Spring format for nodeos rollback or forensics
+antelope-node blocks repack \
+  --src /var/lib/antelope/blocks-v2 \
+  --dst /var/lib/antelope/blocks-spring-export \
+  --to spring \
+  --from-block 400000000 \
+  --to-block 401000000 \
+  --verify
+```
+
+### Built-In Safety Guarantees
+
+- **Strictly read-only source:** `--src` is opened read-only and never mutated or locked.
+- **No accidental overwrites:** Refuses `--src == --dst` (after canonicalization), overlapping nested directories (including `--archive-dir`), and any non-empty `--dst` directory.
+- **Cryptographic `--verify` read-back:** Flushes and closes destination handles (Windows-safe), reopens `--dst` strictly read-only, and compares every retained block's `block_id` and per-stream SHA-256 payload digest against `--src`.
+- **Structured summary output:** Prints `blocks_processed`, `src_bytes -> dst_bytes`, `compression_ratio`, `verified_blocks`, and `elapsed_ms`.
+
+---
+
+## RAM & CPU Optimization Overview
+
+Alongside multi-TB storage, `antelope-node` and the execution crates eliminate unnecessary memory pinning, background cache retention, and writer-thread I/O blocking:
+
+| Optimization | Crate / Component | Impact & Mechanism |
+| --- | --- | --- |
+| **Lean `Tiered` Wasmtime pooling** | `antelope-wasm-wasmtime` | Lowered primary `POOL_LINEAR_MEMORY_KEEP_RESIDENT` (`4 MiB -> 1 MiB`, `32 × 1 MiB = 32 MiB`) and shrunk the fallback Winch pool to `4 × 256 KiB = 1 MiB` (`max_cached = 2`), cutting the combined `Tiered` / `Cranelift` pooling slab ceiling from **`256 MiB -> 33 MiB`** (`-87.1%`, `-223 MiB` RSS ceiling, `64 -> 36` slots / `-112 GiB` virtual reservation) while keeping `POOL_MAX_MEMORY_BYTES = 4 GiB` intact. |
+| **Immediate Winch drop on Cranelift promotion** | `antelope-wasm-wasmtime` | Cold `Tiered` contracts hold Winch behind `PreparedBackend::TieredCold(Arc<TieredWinchHolder>)`; once background OOP Cranelift promotes a contract, hot calls take a zero-lock `OnceLock` path and `reap_promoted_winch_backends` immediately drops superseded Winch `InstancePre`, `Module`, linker closures, and pooled instances (`Weak::strong_count == 0`). |
+| **Bounded `O(1)` LRU contract cache** | `antelope-chain` (`exec.rs`) | Replaced unbounded `HashMap` across `Wasmi`, `Wasmtime`, and `Lockstep` with a safe, zero-`unsafe` `O(1)` arena doubly-linked-list `PreparedModuleLru` (**`128`** module default cap), collapsing 3 SipHash lookups per action into 1 `FastBuildHasher` lookup + direct arena index and eliminating redundant per-block/per-action clones. |
+| **Coalesced 25-block `fork_db.persist()`** | `antelope-node` (`node_runtime.rs`) | Removed unconditional per-LIB-block `fork_db.persist()` double-`fsync` on the writer hot path while still pruning irreversible branches in memory on every block. `fork_db.persist()` now runs on durable checkpoints (`25` blocks), canonical fork switches, snapshot exports, and clean shutdown. **`SB-04` `safety.dat` remains strictly synchronous (persist-before-vote).** |
+| **64-block disk-backed SHiP hot RAM** | `antelope-node` (`ship_server.rs`) | When `[ship].dir` is enabled, hot in-memory `ShipArchive` caching is capped at **`64`** blocks (`DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY`, or `retain_blocks.min(64)` when finite), preventing multi-GB RAM growth while RAM-only SHiP preserves its `4,096`-block default. |
+| **Off-thread `antelope-ship-writer`** | `antelope-node` (`node_runtime.rs`, `ship_server.rs`) | Offloaded `pack_ship_traces`, delta & finality serialization, compression, and `ShipDiskStore` writes onto a bounded (`128`-item), strictly-ordered OS worker thread with a lock-minimal sync/async `ShipWriteBarrier`, freeing the consensus writer thread while keeping live WebSocket streaming sub-millisecond and crash-consistent across checkpoints, forks, snapshots, and shutdown. |
+| **Zero-RAM `BlockLog` `id` lookup & shared `Arc<[u8]>`** | `antelope-node` (`block_log.rs`, `node_runtime.rs`) | Eliminated the unbounded `id_to_num` `HashMap` via `block_id[0..4]` big-endian lookup (`0` bytes per-block RAM) and deduplicated `ReversibleBlockCache` buffers via `Arc<[u8]>` (halving reversible block cache RAM and cutting writer copies from 5 to 2 per block). |
+
+---
+
+## Monitoring Storage Health
+
+When `[monitor].listen` is enabled (see [`docs/apis-and-monitoring.md`](./apis-and-monitoring.md)), the embedded Monitor WebUI (`Storage` tab), `/api/snapshot`, and Prometheus `/metrics` (`antelope_storage_bytes`, `antelope_reversible_overlay_bytes`, `antelope_wasm_cache_modules`) automatically aggregate multi-segment byte totals across active logs, rotated stride segments (`.zblk`, `.zseg`, `.zidx`, `.log`, `.index`), and `*_tip.wal`.
