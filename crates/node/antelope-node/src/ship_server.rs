@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_primitives::{Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter};
 use base64::Engine as _;
@@ -28,7 +28,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::ship_store::{ShipDiskStore, ShipStoreError, ShipStoreStats, ShipStreamMask};
+use crate::ship_store::{
+    ShipCompactionError, ShipCompactionOutcome, ShipDiskStore, ShipPrepareContext,
+    ShipStorageFormat, ShipStoreError, ShipStoreStats, ShipStreamMask,
+};
 pub use crate::ship_traces::{PartialTransactionV0, ShipTraceInput, pack_ship_traces};
 use crate::zstd_segment::ZstdReadMetrics;
 
@@ -48,6 +51,10 @@ pub const DEFAULT_SHIP_ARCHIVE_CAPACITY: usize = 4_096;
 /// persistent on-disk [`ShipDiskStore`] (`[ship].dir` configured), avoiding multi-hundred-MiB
 /// duplication of payloads already served in `O(1)` from disk / OS page cache.
 pub const DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY: usize = 64;
+
+/// Default minimum time between two background `NativeV1` retention compactions
+/// (`[ship].compaction_min_interval_secs`, PRR-081).
+pub const DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS: u64 = 300;
 
 /// Hard upper bound on HTTP WebSocket upgrade request header bytes (`16 KiB`).
 const MAX_HTTP_HANDSHAKE_BYTES: usize = 16 * 1024;
@@ -1417,6 +1424,8 @@ struct ShipArchiveInner {
     /// record omits `raw_block` (e.g. Spring `state-history/` mode) and the client requests
     /// `fetch_block = true`.
     block_lookup: Option<DebugBlockLookup>,
+    /// Wakes the background `NativeV1` compactor once retention compaction is due (PRR-081).
+    compactor: Option<Arc<CompactorShared>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1682,6 +1691,174 @@ pub struct ShipArchive {
     event_tx: broadcast::Sender<ShipBlockEvent>,
     write_barrier: Option<Arc<ShipWriteBarrier>>,
     progress: Arc<ShipProgressCounters>,
+    /// `get_status_result_v1` republished under the write lock after every mutation, so
+    /// status replies never wait on the archive lock (PRR-081).
+    status_tx: Arc<watch::Sender<GetStatusResultV1>>,
+    /// Compression inputs of the disk store, so records are compressed before the write lock
+    /// is taken (PRR-081). `None` for a memory-only archive.
+    prepare_ctx: Option<ShipPrepareContext>,
+    #[cfg(test)]
+    test_hooks: Arc<ShipArchiveTestHooks>,
+}
+
+/// Test-only pause point: called with a block number.
+#[cfg(test)]
+type TestHookSlot = Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>;
+
+/// Test-only pause points inside [`ShipArchive`] (PRR-081 lock-scope regression tests).
+#[cfg(test)]
+#[derive(Default)]
+struct ShipArchiveTestHooks {
+    /// Runs on the SHiP writer after a record is compressed, before the write lock.
+    after_prepare: TestHookSlot,
+    /// Runs on a reader after the raw disk read, with no lock held, before decompression.
+    before_decode: TestHookSlot,
+    /// Runs on the compactor after the unlocked copy, before it takes the write lock.
+    before_compaction_swap: TestHookSlot,
+    /// Runs on the compactor after the snapshot, before the unlocked copy.
+    before_compaction_copy: TestHookSlot,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for ShipArchiveTestHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShipArchiveTestHooks")
+    }
+}
+
+#[cfg(test)]
+fn run_test_hook(slot: &TestHookSlot, block_num: u32) {
+    let hook = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook(block_num);
+    }
+}
+
+/// Wake-up state shared by the archive and its background compactor thread (PRR-081).
+#[derive(Debug, Default)]
+struct CompactorShared {
+    /// Set by the SHiP writer when compaction is due; cleared by the compactor before a run.
+    pending: AtomicBool,
+    stop: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl CompactorShared {
+    fn trigger(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cv.notify_all();
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cv.notify_all();
+    }
+
+    /// Blocks until a run is due: `pending` is set and `not_before` has passed. Returns `false`
+    /// once a stop was requested.
+    fn wait_for_run(&self, not_before: Option<Instant>) -> bool {
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.pending.load(Ordering::Acquire) {
+                let now = Instant::now();
+                match not_before {
+                    Some(at) if now < at => {
+                        guard = self
+                            .cv
+                            .wait_timeout(guard, at - now)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0;
+                    }
+                    _ => return true,
+                }
+            } else {
+                guard = self
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+/// Upper bound for `[ship].compaction_min_interval_secs` (ten years): a larger value means
+/// "effectively never" and must not overflow `Instant`, which would disable the rate limit.
+const MAX_COMPACTION_MIN_INTERVAL: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+/// Earliest start of the next background compaction: one run per `min_interval` (PRR-081).
+fn next_compaction_not_before(
+    last_start: Option<Instant>,
+    min_interval: Duration,
+) -> Option<Instant> {
+    last_start.and_then(|start| start.checked_add(min_interval.min(MAX_COMPACTION_MIN_INTERVAL)))
+}
+
+/// Callback invoked when a background compaction leaves the store inconsistent (PRR-081).
+pub type ShipCompactorFatalHook = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Owns the `antelope-ship-compactor` thread (PRR-081). Dropping it stops the thread: an
+/// in-progress copy is abandoned and its staging files removed; the store is left untouched,
+/// and retention compaction goes back to the append path.
+#[derive(Debug)]
+pub struct ShipCompactorHandle {
+    shared: Arc<CompactorShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    archive: ShipArchive,
+}
+
+impl ShipCompactorHandle {
+    /// Stops the compactor and waits for its thread.
+    pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.shared.request_stop();
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                tracing::error!("antelope-ship-compactor thread panicked");
+            }
+            self.archive.detach_compactor(&self.shared);
+        }
+    }
+}
+
+impl Drop for ShipCompactorHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// What one background compaction attempt did (PRR-081).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShipCompactionRun {
+    /// No compaction was due (or the store is not `NativeV1`).
+    NotDue,
+    /// A stop was requested during the copy.
+    Stopped,
+    /// The compacted files were swapped in or the copy was discarded.
+    Finished(ShipCompactionOutcome),
+    /// The attempt failed; `fatal` when the store may no longer match its files.
+    Failed { fatal: bool, message: String },
 }
 
 /// Lock-free SHiP progress read by the monitor without touching the archive lock (PRR-062).
@@ -1691,6 +1868,16 @@ struct ShipProgressCounters {
     head_block_num: AtomicU32,
     /// Disk tip as of the last successful fsync (`0` for a memory-only archive).
     durable_block_num: AtomicU32,
+    /// SHiP disk reads that failed (`antelope_ship_read_errors_total`, PRR-081).
+    read_errors: AtomicU64,
+    /// Background retention compaction is due and has not completed yet (PRR-081).
+    compaction_pending: AtomicBool,
+    /// Wall time of the last completed background compaction, in microseconds (PRR-081).
+    compaction_last_duration_us: AtomicU64,
+    /// Background compactions that swapped in compacted files (PRR-081).
+    compactions: AtomicU64,
+    /// Background compactions that failed (PRR-081).
+    compaction_failures: AtomicU64,
 }
 
 /// Point-in-time SHiP writer progress exported on Prometheus `/metrics` (PRR-062).
@@ -1706,6 +1893,16 @@ pub struct ShipWriterProgress {
     pub write_failures: u64,
     /// `true` once the SHiP writer failed (the node stops).
     pub failed: bool,
+    /// SHiP disk reads that failed; the client got an empty block (PRR-081).
+    pub read_errors_total: u64,
+    /// Background `NativeV1` retention compaction is due and not done yet (PRR-081).
+    pub compaction_pending: bool,
+    /// Wall time of the last completed background compaction, in microseconds (PRR-081).
+    pub compaction_last_duration_us: u64,
+    /// Background compactions that swapped in compacted files (PRR-081).
+    pub compactions_total: u64,
+    /// Background compactions that failed (PRR-081).
+    pub compaction_failures_total: u64,
 }
 
 const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
@@ -1715,6 +1912,70 @@ const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
             if a_begin < b_begin { a_begin } else { b_begin },
             if a_end > b_end { a_end } else { b_end },
         ),
+    }
+}
+
+/// Computes `get_status_result_v1` from the archive state (PRR-081: called by the writer
+/// under the write lock, never by readers).
+fn compute_status(inner: &ShipArchiveInner) -> GetStatusResultV1 {
+    let mem_range = |has_payload: fn(&ShipBlockRecord) -> bool| -> (u32, u32) {
+        let first = inner
+            .blocks
+            .iter()
+            .find(|(_, r)| has_payload(r))
+            .map(|(&n, _)| n);
+        let last = inner
+            .blocks
+            .iter()
+            .rev()
+            .find(|(_, r)| has_payload(r))
+            .map(|(&n, _)| n);
+        match (first, last) {
+            (Some(begin), Some(end_incl)) => (begin, end_incl.saturating_add(1)),
+            _ => (0, 0),
+        }
+    };
+
+    let (trace_begin_block, trace_end_block) = if !inner.enable_traces {
+        (0, 0)
+    } else {
+        let disk_r = inner
+            .disk
+            .as_ref()
+            .map_or((0, 0), ShipDiskStore::trace_block_range);
+        merge_half_open_ranges(disk_r, mem_range(|r| r.traces.is_some()))
+    };
+    let (chain_state_begin_block, chain_state_end_block) = if !inner.enable_deltas {
+        (0, 0)
+    } else {
+        let disk_r = inner
+            .disk
+            .as_ref()
+            .map_or((0, 0), ShipDiskStore::delta_block_range);
+        merge_half_open_ranges(disk_r, mem_range(|r| r.deltas.is_some()))
+    };
+    let (finality_data_begin_block, finality_data_end_block) = if !inner.enable_finality_data {
+        (0, 0)
+    } else {
+        let disk_r = inner
+            .disk
+            .as_ref()
+            .map_or((0, 0), ShipDiskStore::finality_data_block_range);
+        merge_half_open_ranges(disk_r, mem_range(|r| r.finality_data.is_some()))
+    };
+
+    GetStatusResultV1 {
+        base: GetStatusResultV0 {
+            head: inner.head,
+            last_irreversible: inner.last_irreversible,
+            trace_begin_block,
+            trace_end_block,
+            chain_state_begin_block,
+            chain_state_end_block,
+            chain_id: inner.chain_id,
+        },
+        finality_data_begin_block,
+        finality_data_end_block,
     }
 }
 
@@ -1730,24 +1991,31 @@ impl ShipArchive {
     ) -> Self {
         let (block_tx, _) = broadcast::channel(1_024);
         let (event_tx, _) = broadcast::channel(1_024);
+        let inner = ShipArchiveInner {
+            chain_id,
+            max_retained_blocks: max_retained_blocks.max(1),
+            enable_traces,
+            enable_deltas,
+            enable_finality_data,
+            head: BlockPosition::default(),
+            last_irreversible: BlockPosition::default(),
+            blocks: BTreeMap::new(),
+            block_ids: BTreeMap::new(),
+            disk: None,
+            block_lookup: None,
+            compactor: None,
+        };
+        let (status_tx, _) = watch::channel(compute_status(&inner));
         Self {
-            inner: Arc::new(RwLock::new(ShipArchiveInner {
-                chain_id,
-                max_retained_blocks: max_retained_blocks.max(1),
-                enable_traces,
-                enable_deltas,
-                enable_finality_data,
-                head: BlockPosition::default(),
-                last_irreversible: BlockPosition::default(),
-                blocks: BTreeMap::new(),
-                block_ids: BTreeMap::new(),
-                disk: None,
-                block_lookup: None,
-            })),
+            inner: Arc::new(RwLock::new(inner)),
             block_tx,
             event_tx,
             write_barrier: None,
             progress: Arc::new(ShipProgressCounters::default()),
+            status_tx: Arc::new(status_tx),
+            prepare_ctx: None,
+            #[cfg(test)]
+            test_hooks: Arc::default(),
         }
     }
 
@@ -1775,7 +2043,9 @@ impl ShipArchive {
         let progress = Arc::new(ShipProgressCounters {
             head_block_num: AtomicU32::new(head.block_num),
             durable_block_num: AtomicU32::new(disk_store.last_block_num().unwrap_or(0)),
+            ..ShipProgressCounters::default()
         });
+        let prepare_ctx = Some(disk_store.prepare_context());
         let mut block_ids = BTreeMap::new();
         if head.block_num > 0 {
             block_ids.insert(head.block_num, head.block_id);
@@ -1783,25 +2053,38 @@ impl ShipArchive {
         if last_irreversible.block_num > 0 {
             block_ids.insert(last_irreversible.block_num, last_irreversible.block_id);
         }
+        let inner = ShipArchiveInner {
+            chain_id,
+            max_retained_blocks: max_in_memory_blocks,
+            enable_traces,
+            enable_deltas,
+            enable_finality_data,
+            head,
+            last_irreversible,
+            blocks: BTreeMap::new(),
+            block_ids,
+            disk: Some(disk_store),
+            block_lookup: None,
+            compactor: None,
+        };
+        let (status_tx, _) = watch::channel(compute_status(&inner));
         Self {
-            inner: Arc::new(RwLock::new(ShipArchiveInner {
-                chain_id,
-                max_retained_blocks: max_in_memory_blocks,
-                enable_traces,
-                enable_deltas,
-                enable_finality_data,
-                head,
-                last_irreversible,
-                blocks: BTreeMap::new(),
-                block_ids,
-                disk: Some(disk_store),
-                block_lookup: None,
-            })),
+            inner: Arc::new(RwLock::new(inner)),
             block_tx,
             event_tx,
             write_barrier: None,
             progress,
+            status_tx: Arc::new(status_tx),
+            prepare_ctx,
+            #[cfg(test)]
+            test_hooks: Arc::default(),
         }
+    }
+
+    /// Republishes the status snapshot from `inner`; call it under the write lock after every
+    /// mutation, so the watch never shows a state older than the archive (PRR-081).
+    fn publish_status(&self, inner: &ShipArchiveInner) {
+        let _ = self.status_tx.send_replace(compute_status(inner));
     }
 
     /// Attaches an asynchronous background writer barrier to this [`ShipArchive`] before it is
@@ -1810,6 +2093,17 @@ impl ShipArchive {
     pub(crate) fn with_write_barrier(mut self, barrier: Arc<ShipWriteBarrier>) -> Self {
         self.write_barrier = Some(barrier);
         self
+    }
+
+    /// Test-only: runs `hook` on the appending thread after a record is compressed, before
+    /// the archive write lock is taken (PRR-081 shutdown-order tests in the node runtime).
+    #[cfg(test)]
+    pub(crate) fn set_after_prepare_hook_for_test(&self, hook: Arc<dyn Fn(u32) + Send + Sync>) {
+        *self
+            .test_hooks
+            .after_prepare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Attaches an optional [`ShipBlockLookup`] fallback callback used to serve
@@ -1890,6 +2184,7 @@ impl ShipArchive {
                 .block_ids
                 .insert(last_irreversible.block_num, last_irreversible.block_id);
         }
+        self.publish_status(&guard);
     }
 
     /// Records a newly applied block, persists it to the backing [`ShipDiskStore`] when present,
@@ -1958,6 +2253,14 @@ impl ShipArchive {
             queue_depth: barrier.map_or(0, ShipWriteBarrier::queue_depth),
             write_failures: barrier.map_or(0, ShipWriteBarrier::write_failures),
             failed: barrier.is_some_and(|b| b.failure().is_some()),
+            read_errors_total: self.progress.read_errors.load(Ordering::Acquire),
+            compaction_pending: self.progress.compaction_pending.load(Ordering::Acquire),
+            compaction_last_duration_us: self
+                .progress
+                .compaction_last_duration_us
+                .load(Ordering::Acquire),
+            compactions_total: self.progress.compactions.load(Ordering::Acquire),
+            compaction_failures_total: self.progress.compaction_failures.load(Ordering::Acquire),
         }
     }
 
@@ -1990,6 +2293,14 @@ impl ShipArchive {
         last_irreversible: BlockPosition,
     ) -> Result<(), ShipStoreError> {
         let block_num = record.block_num;
+        // Compress and frame outside the archive lock (PRR-081): readers and status replies
+        // must not wait on zlib. Only the file writes and the RAM update run under the lock.
+        let prepared = match self.prepare_ctx.as_ref() {
+            Some(ctx) => Some(ctx.prepare(&record, last_irreversible)?),
+            None => None,
+        };
+        #[cfg(test)]
+        run_test_hook(&self.test_hooks.after_prepare, block_num);
         let is_rewind = {
             let mut guard = self
                 .inner
@@ -2007,9 +2318,14 @@ impl ShipArchive {
             // truncating any reversible fork suffix) so an invalid record or I/O failure leaves
             // RAM and disk mutually consistent and unmodified.
             let mut disk_begin = 0u32;
+            let mut compaction_due = false;
             let disk_rewind = if let Some(disk) = guard.disk.as_mut() {
-                let rewound = disk.replace_or_append_with_lib(&record, last_irreversible)?;
+                let rewound = match prepared.as_ref() {
+                    Some(prepared) => disk.commit_prepared(&record, prepared)?,
+                    None => disk.replace_or_append_with_lib(&record, last_irreversible)?,
+                };
                 disk_begin = disk.begin_block();
+                compaction_due = disk.background_compaction_due();
                 rewound
             } else {
                 false
@@ -2062,6 +2378,13 @@ impl ShipArchive {
                 guard.block_ids.remove(&oldest);
             }
 
+            if compaction_due && let Some(compactor) = guard.compactor.as_ref() {
+                self.progress
+                    .compaction_pending
+                    .store(true, Ordering::Release);
+                compactor.trigger();
+            }
+            self.publish_status(&guard);
             disk_rewind || ram_rewind
         };
 
@@ -2125,6 +2448,7 @@ impl ShipArchive {
             self.progress
                 .durable_block_num
                 .fetch_min(from_block_num.saturating_sub(1), Ordering::AcqRel);
+            self.publish_status(&guard);
 
             disk_removed.unwrap_or(ram_removed)
         };
@@ -2148,11 +2472,14 @@ impl ShipArchive {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(disk) = guard.disk.as_mut() {
+        let flushed = if let Some(disk) = guard.disk.as_mut() {
             disk.flush_irreversible(up_to_block_num)
         } else {
             Ok(0)
-        }
+        };
+        // Sealing can evict expired segments and move the stream ranges.
+        self.publish_status(&guard);
+        flushed
     }
 
     /// Durably flushes the backing [`ShipDiskStore`] if one is configured.
@@ -2227,70 +2554,9 @@ impl ShipArchive {
         self.status_v1_now()
     }
 
+    /// Lock-free status snapshot (PRR-081): republished by every archive mutation.
     fn status_v1_now(&self) -> GetStatusResultV1 {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mem_range = |has_payload: fn(&ShipBlockRecord) -> bool| -> (u32, u32) {
-            let first = guard
-                .blocks
-                .iter()
-                .find(|(_, r)| has_payload(r))
-                .map(|(&n, _)| n);
-            let last = guard
-                .blocks
-                .iter()
-                .rev()
-                .find(|(_, r)| has_payload(r))
-                .map(|(&n, _)| n);
-            match (first, last) {
-                (Some(begin), Some(end_incl)) => (begin, end_incl.saturating_add(1)),
-                _ => (0, 0),
-            }
-        };
-
-        let (trace_begin_block, trace_end_block) = if !guard.enable_traces {
-            (0, 0)
-        } else {
-            let disk_r = guard
-                .disk
-                .as_ref()
-                .map_or((0, 0), ShipDiskStore::trace_block_range);
-            merge_half_open_ranges(disk_r, mem_range(|r| r.traces.is_some()))
-        };
-        let (chain_state_begin_block, chain_state_end_block) = if !guard.enable_deltas {
-            (0, 0)
-        } else {
-            let disk_r = guard
-                .disk
-                .as_ref()
-                .map_or((0, 0), ShipDiskStore::delta_block_range);
-            merge_half_open_ranges(disk_r, mem_range(|r| r.deltas.is_some()))
-        };
-        let (finality_data_begin_block, finality_data_end_block) = if !guard.enable_finality_data {
-            (0, 0)
-        } else {
-            let disk_r = guard
-                .disk
-                .as_ref()
-                .map_or((0, 0), ShipDiskStore::finality_data_block_range);
-            merge_half_open_ranges(disk_r, mem_range(|r| r.finality_data.is_some()))
-        };
-
-        GetStatusResultV1 {
-            base: GetStatusResultV0 {
-                head: guard.head,
-                last_irreversible: guard.last_irreversible,
-                trace_begin_block,
-                trace_end_block,
-                chain_state_begin_block,
-                chain_state_end_block,
-                chain_id: guard.chain_id,
-            },
-            finality_data_begin_block,
-            finality_data_end_block,
-        }
+        self.status_tx.borrow().clone()
     }
 
     /// Returns the current Spring SHiP `get_status_result_v0` snapshot.
@@ -2342,20 +2608,24 @@ impl ShipArchive {
                     .flatten(),
             });
         }
-        if let Some(disk) = guard.disk.as_ref() {
-            match disk.get_block_filtered(block_num, mask) {
-                Ok(Some(rec)) => return Some(rec),
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        block_num,
-                        error = %err,
-                        "SHiP disk store filtered read failed"
-                    );
-                }
+        // Only the raw disk read runs under the read lock; CRC checks and decompression run
+        // after it is released, so a large record never holds up the SHiP writer (PRR-081).
+        let raw = guard.disk.as_ref()?.read_block_raw(block_num, mask);
+        drop(guard);
+        #[cfg(test)]
+        run_test_hook(&self.test_hooks.before_decode, block_num);
+        match raw.and_then(|raw| raw.map(crate::ship_store::RawShipRead::decode).transpose()) {
+            Ok(rec) => rec,
+            Err(err) => {
+                self.progress.read_errors.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    block_num,
+                    error = %err,
+                    "SHiP disk store filtered read failed"
+                );
+                None
             }
         }
-        None
     }
 
     /// Fetches the canonical `block_id` for `block_num`, checking RAM and the optional
@@ -2382,6 +2652,7 @@ impl ShipArchive {
                 Ok(Some(id)) => return Some(id),
                 Ok(None) => {}
                 Err(err) => {
+                    self.progress.read_errors.fetch_add(1, Ordering::AcqRel);
                     tracing::warn!(
                         block_num,
                         error = %err,
@@ -2391,6 +2662,264 @@ impl ShipArchive {
             }
         }
         None
+    }
+
+    /// Moves `NativeV1` retention compaction off the append path onto a dedicated
+    /// `antelope-ship-compactor` thread (PRR-081). The SHiP writer only wakes it; it runs at
+    /// most once per `min_interval`, copies the kept range with no archive lock held, and takes
+    /// the write lock only to carry over the records appended meanwhile and swap the files.
+    /// Disk usage can exceed the retention target by the slack accumulated between runs.
+    ///
+    /// Returns `Ok(None)` (nothing to do) for a memory-only archive, a `NativeV1` store with no
+    /// retention window, or a format other than `NativeV1`, which evict whole segments in
+    /// `O(1)`. `on_fatal` is called, besides latching
+    /// the SHiP writer failure, when a swap fails part way and the store may no longer match
+    /// its files.
+    pub fn start_background_compactor(
+        &self,
+        min_interval: Duration,
+        on_fatal: Option<ShipCompactorFatalHook>,
+    ) -> std::io::Result<Option<ShipCompactorHandle>> {
+        let shared = Arc::new(CompactorShared::default());
+        {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.compactor.is_some() {
+                return Err(std::io::Error::other(
+                    "a SHiP background compactor is already running for this archive",
+                ));
+            }
+            let Some(disk) = guard.disk.as_mut() else {
+                return Ok(None);
+            };
+            if disk.format() != ShipStorageFormat::NativeV1 {
+                return Ok(None);
+            }
+            // Without a retention window compaction never becomes due: no idle thread.
+            if disk.retain_blocks().is_none_or(|r| r == 0) {
+                return Ok(None);
+            }
+            disk.set_background_compaction(true);
+            if disk.background_compaction_due() {
+                self.progress
+                    .compaction_pending
+                    .store(true, Ordering::Release);
+                shared.trigger();
+            }
+            guard.compactor = Some(Arc::clone(&shared));
+        }
+        let archive = self.clone();
+        let thread_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("antelope-ship-compactor".to_owned())
+            .spawn(move || {
+                let mut last_start: Option<Instant> = None;
+                while thread_shared
+                    .wait_for_run(next_compaction_not_before(last_start, min_interval))
+                {
+                    thread_shared.pending.store(false, Ordering::Release);
+                    last_start = Some(Instant::now());
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        archive.run_background_compaction_once(&thread_shared.stop)
+                    }))
+                    .unwrap_or_else(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_owned());
+                        archive.compaction_failed(true, &format!("compactor panicked: {detail}"))
+                    });
+                    if let ShipCompactionRun::Failed {
+                        fatal: true,
+                        message,
+                    } = run
+                    {
+                        archive.mark_disk_unusable(&message);
+                        if let Some(barrier) = archive.write_barrier.as_ref() {
+                            barrier.fail(message.clone());
+                        }
+                        if let Some(hook) = on_fatal.as_ref() {
+                            hook(message);
+                        }
+                        break;
+                    }
+                }
+            });
+        match spawned {
+            Ok(thread) => Ok(Some(ShipCompactorHandle {
+                shared,
+                thread: Some(thread),
+                archive: self.clone(),
+            })),
+            Err(err) => {
+                // Give compaction back to the append path rather than never compacting.
+                self.detach_compactor(&shared);
+                Err(err)
+            }
+        }
+    }
+
+    /// Refuses every later SHiP disk write after a failed compaction swap (PRR-081).
+    fn mark_disk_unusable(&self, reason: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(disk) = guard.disk.as_mut() {
+            disk.mark_unusable(reason);
+        }
+    }
+
+    /// Hands retention compaction back to the append path once `shared`'s compactor is gone.
+    fn detach_compactor(&self, shared: &Arc<CompactorShared>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .compactor
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, shared))
+        {
+            guard.compactor = None;
+            if let Some(disk) = guard.disk.as_mut() {
+                disk.set_background_compaction(false);
+            }
+            self.progress
+                .compaction_pending
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// One background compaction attempt (PRR-081): snapshot under a brief read lock, copy
+    /// with no lock held, then carry the tail and swap under the write lock. Never waits on the
+    /// SHiP writer, and the writer only waits for the short final step.
+    pub(crate) fn run_background_compaction_once(&self, stop: &AtomicBool) -> ShipCompactionRun {
+        let started = Instant::now();
+        let snapshot = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.disk.as_ref() {
+                Some(disk) => disk.begin_background_compaction(),
+                None => Ok(None),
+            }
+        };
+        let snapshot = match snapshot {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                self.progress
+                    .compaction_pending
+                    .store(false, Ordering::Release);
+                return ShipCompactionRun::NotDue;
+            }
+            Err(err) => return self.compaction_failed(false, &err.to_string()),
+        };
+        let begin = snapshot.begin_block();
+        let snapshot_epoch = snapshot.epoch();
+        #[cfg(test)]
+        run_test_hook(&self.test_hooks.before_compaction_copy, begin);
+        let staged = match snapshot.copy(stop) {
+            Ok(Some(staged)) => staged,
+            Ok(None) => return ShipCompactionRun::Stopped,
+            // A truncate or fork rewind during the unlocked copy can rewrite the records being
+            // copied; that is a discarded copy, not a failure.
+            Err(_) if self.compaction_epoch() != Some(snapshot_epoch) => {
+                return self.compaction_aborted(begin);
+            }
+            Err(err) => return self.compaction_failed(false, &err.to_string()),
+        };
+        #[cfg(test)]
+        run_test_hook(&self.test_hooks.before_compaction_swap, begin);
+        let finished = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(disk) = guard.disk.as_mut() else {
+                staged.discard();
+                return ShipCompactionRun::NotDue;
+            };
+            let finished = disk.finish_background_compaction(staged);
+            if matches!(finished, Ok(ShipCompactionOutcome::Swapped { .. })) {
+                let due_again = disk.background_compaction_due();
+                self.progress
+                    .compaction_pending
+                    .store(due_again, Ordering::Release);
+                self.publish_status(&guard);
+            }
+            finished
+        };
+        match finished {
+            Ok(
+                outcome @ ShipCompactionOutcome::Swapped {
+                    reclaimed_blocks,
+                    carried_tail_blocks,
+                },
+            ) => {
+                let elapsed = started.elapsed();
+                self.progress.compaction_last_duration_us.store(
+                    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                    Ordering::Release,
+                );
+                self.progress.compactions.fetch_add(1, Ordering::AcqRel);
+                tracing::info!(
+                    begin_block = begin,
+                    reclaimed_blocks,
+                    carried_tail_blocks,
+                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "SHiP background retention compaction finished"
+                );
+                ShipCompactionRun::Finished(outcome)
+            }
+            Ok(ShipCompactionOutcome::Aborted) => self.compaction_aborted(begin),
+            Err(ShipCompactionError::Retryable(err)) => {
+                self.compaction_failed(false, &err.to_string())
+            }
+            Err(ShipCompactionError::Fatal(err)) => self.compaction_failed(true, &err.to_string()),
+        }
+    }
+
+    fn compaction_epoch(&self) -> Option<u64> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disk
+            .as_ref()
+            .and_then(ShipDiskStore::compaction_epoch)
+    }
+
+    fn compaction_aborted(&self, begin: u32) -> ShipCompactionRun {
+        tracing::info!(
+            begin_block = begin,
+            "SHiP background retention compaction discarded: the history was truncated or rewound during the copy; it will run again"
+        );
+        ShipCompactionRun::Finished(ShipCompactionOutcome::Aborted)
+    }
+
+    fn compaction_failed(&self, fatal: bool, error: &str) -> ShipCompactionRun {
+        self.progress
+            .compaction_failures
+            .fetch_add(1, Ordering::AcqRel);
+        if fatal {
+            tracing::error!(
+                error,
+                "SHiP background retention compaction failed while swapping files; the SHiP history may not match its files, stopping the node"
+            );
+        } else {
+            tracing::warn!(
+                error,
+                "SHiP background retention compaction failed; the history is unchanged and compaction will be retried"
+            );
+        }
+        ShipCompactionRun::Failed {
+            fatal,
+            message: format!("SHiP background retention compaction failed: {error}"),
+        }
     }
 
     /// Subscribes to live block-applied notifications (emitting each applied `block_num`).
@@ -4714,5 +5243,407 @@ mod tests {
 
         v2_ws.close().await.expect("close NativeV2 ws");
         v2_server.wait_stopped().await;
+    }
+
+    // ---- PRR-081: archive lock scope, status watch and background compaction ----
+
+    fn prr081_record(bn: u32, salt: u8) -> ShipBlockRecord {
+        let id = |n: u32| {
+            let mut bytes = [salt; 32];
+            bytes[0..4].copy_from_slice(&n.to_be_bytes());
+            Checksum256::from_bytes(bytes)
+        };
+        let payload = |tag: &str| -> Vec<u8> {
+            (0..64u32)
+                .flat_map(|i| format!("{tag}-{bn}-{i};").into_bytes())
+                .collect()
+        };
+        ShipBlockRecord {
+            block_num: bn,
+            block_id: id(bn),
+            prev_block_id: (bn > 1).then(|| id(bn - 1)),
+            raw_block: Some(payload("block")),
+            traces: Some(payload("traces")),
+            deltas: Some(payload("deltas")),
+            finality_data: Some(payload("finality")),
+        }
+    }
+
+    fn prr081_pos(rec: &ShipBlockRecord) -> BlockPosition {
+        BlockPosition {
+            block_num: rec.block_num,
+            block_id: rec.block_id,
+        }
+    }
+
+    /// `NativeV1` disk archive with no RAM cache, so every read goes to disk.
+    fn prr081_disk_archive(dir: &std::path::Path, retain: Option<u32>) -> ShipArchive {
+        let mut disk = ShipDiskStore::open_with_config(
+            dir,
+            crate::ship_store::ShipDiskStoreConfig {
+                retain_blocks: retain,
+                sync_on_append: false,
+            },
+        )
+        .expect("open disk store");
+        if retain.is_some() {
+            disk = disk.with_compaction_slack(4);
+        }
+        ShipArchive::with_disk_store(test_id(0x81), 0, true, true, true, disk)
+    }
+
+    fn prr081_append(archive: &ShipArchive, range: std::ops::RangeInclusive<u32>, salt: u8) {
+        for bn in range {
+            let rec = prr081_record(bn, salt);
+            let pos = prr081_pos(&rec);
+            archive
+                .try_record_block(rec, pos, pos)
+                .expect("record block");
+        }
+    }
+
+    /// A one-shot gate: `wait_entered` returns once the hook runs; the hook blocks until
+    /// `release`.
+    struct Gate {
+        entered_rx: std::sync::mpsc::Receiver<u32>,
+        release_tx: std::sync::mpsc::Sender<()>,
+    }
+
+    fn gate_hook(slot: &TestHookSlot) -> Gate {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<u32>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        *slot.lock().unwrap() = Some(Arc::new(move |bn: u32| {
+            // Only the first caller is gated.
+            let Some(tx) = entered_tx.lock().unwrap().take() else {
+                return;
+            };
+            let _ = tx.send(bn);
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+        }));
+        Gate {
+            entered_rx,
+            release_tx,
+        }
+    }
+
+    impl Gate {
+        fn wait_entered(&self) -> u32 {
+            self.entered_rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("hook reached")
+        }
+
+        fn release(&self) {
+            let _ = self.release_tx.send(());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_reply_does_not_wait_on_archive_write_lock() {
+        let archive = ShipArchive::new(test_id(0x81), 16, true, true, true);
+        prr081_append(&archive, 1..=3, 0x11);
+        let cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let handle = ShipServer::bind(cfg, archive.clone()).await.expect("bind");
+        let (mut client, _abi) =
+            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(10), 1024 * 1024)
+                .await
+                .expect("connect");
+
+        // A writer holds the archive write lock (a long append or compaction swap).
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let inner = Arc::clone(&archive.inner);
+        let holder = std::thread::spawn(move || {
+            let _guard = inner.write().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        client
+            .send_request(&ShipRequest::GetStatusV1)
+            .await
+            .expect("send status");
+        let status = client.recv_result().await.expect("status reply");
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "status reply waited {elapsed:?} on the archive write lock"
+        );
+        match status {
+            ShipResult::GetStatusV1(s) => {
+                assert_eq!(s.base.head.block_num, 3);
+                assert_eq!(s.base.trace_begin_block, 1);
+                assert_eq!(s.base.trace_end_block, 4);
+            }
+            other => panic!("unexpected status result: {other:?}"),
+        }
+        client.close().await.expect("close");
+        handle.shutdown();
+        handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn status_watch_follows_every_archive_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        let rx = archive.status_tx.subscribe();
+        assert_eq!(rx.borrow().base.head.block_num, 0);
+        prr081_append(&archive, 1..=5, 0x12);
+        assert_eq!(rx.borrow().base.head.block_num, 5);
+        assert_eq!(rx.borrow().base.chain_state_end_block, 6);
+        archive.truncate_from(4).unwrap();
+        assert_eq!(rx.borrow().base.head.block_num, 3);
+        assert_eq!(rx.borrow().base.trace_end_block, 4);
+        let tip = BlockPosition {
+            block_num: 9,
+            block_id: test_id(9),
+        };
+        archive.set_initial_head(tip, tip);
+        assert_eq!(rx.borrow().base.head, tip);
+        assert_eq!(archive.status_v1(), *rx.borrow());
+    }
+
+    #[test]
+    fn compression_runs_outside_archive_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        prr081_append(&archive, 1..=2, 0x13);
+        let gate = gate_hook(&archive.test_hooks.after_prepare);
+        let writer_archive = archive.clone();
+        let writer = std::thread::spawn(move || prr081_append(&writer_archive, 3..=3, 0x13));
+        assert_eq!(gate.wait_entered(), 3);
+        // Block 3 is compressed; the archive lock is still free for readers and writers.
+        assert!(archive.inner.try_write().is_ok());
+        assert_eq!(archive.get_block(2), Some(prr081_record(2, 0x13)));
+        gate.release();
+        writer.join().unwrap();
+        assert_eq!(archive.get_block(3), Some(prr081_record(3, 0x13)));
+    }
+
+    #[test]
+    fn append_does_not_wait_for_reader_decompression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        prr081_append(&archive, 1..=3, 0x14);
+        let gate = gate_hook(&archive.test_hooks.before_decode);
+        let reader_archive = archive.clone();
+        let reader = std::thread::spawn(move || reader_archive.get_block(2));
+        assert_eq!(gate.wait_entered(), 2);
+
+        // The reader holds the raw record but no lock: the writer appends right away.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_archive = archive.clone();
+        let writer = std::thread::spawn(move || {
+            prr081_append(&writer_archive, 4..=4, 0x14);
+            done_tx.send(()).unwrap();
+        });
+        let appended = done_rx.recv_timeout(Duration::from_secs(5));
+        gate.release();
+        writer.join().unwrap();
+        assert!(
+            appended.is_ok(),
+            "append waited for a reader's decompression"
+        );
+        assert_eq!(reader.join().unwrap(), Some(prr081_record(2, 0x14)));
+        assert_eq!(archive.status_v1().base.head.block_num, 4);
+    }
+
+    #[test]
+    fn disk_read_errors_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        prr081_append(&archive, 1..=2, 0x15);
+        assert_eq!(archive.writer_progress().read_errors_total, 0);
+        // Corrupt a payload byte of block 1 (the first record starts after the 16-byte header).
+        let log_path = tmp.path().join(crate::ship_store::SHIP_LOG_FILENAME);
+        let mut bytes = std::fs::read(&log_path).unwrap();
+        bytes[16 + 128 + 8] ^= 0xFF;
+        std::fs::write(&log_path, &bytes).unwrap();
+        assert_eq!(archive.get_block(1), None);
+        assert_eq!(archive.writer_progress().read_errors_total, 1);
+        assert_eq!(archive.get_block(2), Some(prr081_record(2, 0x15)));
+    }
+
+    #[test]
+    fn compaction_rate_limit_spaces_runs_by_min_interval() {
+        let start = Instant::now();
+        assert_eq!(
+            next_compaction_not_before(None, Duration::from_secs(300)),
+            None
+        );
+        assert_eq!(
+            next_compaction_not_before(Some(start), Duration::from_secs(300)),
+            start.checked_add(Duration::from_secs(300))
+        );
+        assert_eq!(
+            next_compaction_not_before(Some(start), Duration::ZERO),
+            Some(start)
+        );
+        // A huge interval means "effectively never", not "no rate limit".
+        let far = next_compaction_not_before(Some(start), Duration::from_secs(u64::MAX))
+            .expect("clamped interval stays representable");
+        assert!(
+            far >= start + Duration::from_secs(300 * 24 * 3600),
+            "{far:?}"
+        );
+    }
+
+    #[test]
+    fn background_compactor_compacts_off_the_append_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), Some(6));
+        let compactor = archive
+            .start_background_compactor(Duration::ZERO, None)
+            .unwrap()
+            .expect("NativeV1 gets a compactor");
+        assert!(
+            archive
+                .start_background_compactor(Duration::ZERO, None)
+                .is_err()
+        );
+        prr081_append(&archive, 100..=111, 0x16);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while archive.writer_progress().compactions_total == 0 {
+            assert!(Instant::now() < deadline, "compactor never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stats = archive.disk_stats().unwrap();
+        assert!(stats.first_block_num > 100, "{stats:?}");
+        assert_eq!(stats.last_block_num, 111);
+        for bn in stats.begin_block_num..=111 {
+            assert_eq!(archive.get_block(bn), Some(prr081_record(bn, 0x16)));
+        }
+        compactor.shutdown();
+        // Without the compactor, appends compact inline again.
+        let first_after_bg = archive.disk_stats().unwrap().first_block_num;
+        prr081_append(&archive, 112..=130, 0x16);
+        assert!(archive.disk_stats().unwrap().first_block_num > first_after_bg);
+        assert!(!archive.writer_progress().compaction_pending);
+        assert_eq!(archive.get_block(130), Some(prr081_record(130, 0x16)));
+    }
+
+    #[test]
+    fn appends_continue_while_the_compactor_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), Some(6));
+        let gate = gate_hook(&archive.test_hooks.before_compaction_swap);
+        let compactor = archive
+            .start_background_compactor(Duration::ZERO, None)
+            .unwrap()
+            .expect("NativeV1 gets a compactor");
+        prr081_append(&archive, 100..=111, 0x17);
+        // The compactor copied the kept range and waits before taking the write lock.
+        let begin = gate.wait_entered();
+        assert!((104..=106).contains(&begin), "begin {begin}");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_archive = archive.clone();
+        let writer = std::thread::spawn(move || {
+            prr081_append(&writer_archive, 112..=118, 0x17);
+            done_tx.send(()).unwrap();
+        });
+        let appended = done_rx.recv_timeout(Duration::from_secs(5));
+        gate.release();
+        writer.join().unwrap();
+        assert!(appended.is_ok(), "appends waited for the compaction copy");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while archive.writer_progress().compactions_total == 0 {
+            assert!(Instant::now() < deadline, "compactor never swapped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        compactor.shutdown();
+        let stats = archive.disk_stats().unwrap();
+        assert!(stats.first_block_num >= begin, "{stats:?}");
+        assert_eq!(stats.last_block_num, 118);
+        for bn in stats.begin_block_num..=118 {
+            assert_eq!(archive.get_block(bn), Some(prr081_record(bn, 0x17)));
+        }
+        assert_eq!(archive.writer_progress().compaction_failures_total, 0);
+    }
+
+    #[test]
+    fn compaction_copy_racing_a_fork_rewind_is_discarded_not_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), Some(6));
+        {
+            let mut guard = archive.inner.write().unwrap();
+            guard.disk.as_mut().unwrap().set_background_compaction(true);
+        }
+        prr081_append(&archive, 100..=111, 0x18);
+        let gate = gate_hook(&archive.test_hooks.before_compaction_copy);
+        let compactor_archive = archive.clone();
+        let run = std::thread::spawn(move || {
+            compactor_archive.run_background_compaction_once(&AtomicBool::new(false))
+        });
+        let begin = gate.wait_entered();
+        // Fork rewind deep into the snapshot's kept range: the log is now shorter than the
+        // snapshot, so the unlocked copy runs off its end.
+        archive.truncate_from(begin + 1).unwrap();
+        prr081_append(&archive, begin + 1..=begin + 1, 0x19);
+        gate.release();
+        assert_eq!(
+            run.join().unwrap(),
+            ShipCompactionRun::Finished(ShipCompactionOutcome::Aborted)
+        );
+        assert_eq!(archive.writer_progress().compaction_failures_total, 0);
+        assert_eq!(archive.writer_progress().compactions_total, 0);
+        assert_eq!(archive.disk_stats().unwrap().first_block_num, 100);
+        assert_eq!(archive.get_block(begin), Some(prr081_record(begin, 0x18)));
+        assert_eq!(
+            archive.get_block(begin + 1),
+            Some(prr081_record(begin + 1, 0x19))
+        );
+        // The next attempt compacts the new fork.
+        prr081_append(&archive, begin + 2..=115, 0x19);
+        assert!(matches!(
+            archive.run_background_compaction_once(&AtomicBool::new(false)),
+            ShipCompactionRun::Finished(ShipCompactionOutcome::Swapped { .. })
+        ));
+        assert_eq!(archive.get_block(115), Some(prr081_record(115, 0x19)));
+        assert_eq!(archive.writer_progress().compaction_failures_total, 0);
+    }
+
+    #[test]
+    fn background_compactor_is_not_started_for_segmented_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = ShipDiskStore::open_with_options(
+            tmp.path(),
+            crate::ship_store::ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                ..crate::ship_store::ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap();
+        let archive = ShipArchive::with_disk_store(test_id(0x81), 0, true, true, true, disk);
+        assert!(
+            archive
+                .start_background_compactor(Duration::ZERO, None)
+                .unwrap()
+                .is_none()
+        );
+        let unbounded_dir = tempfile::tempdir().unwrap();
+        let unbounded = prr081_disk_archive(unbounded_dir.path(), None);
+        assert!(
+            unbounded
+                .start_background_compactor(Duration::ZERO, None)
+                .unwrap()
+                .is_none(),
+            "NativeV1 without retain_blocks never compacts"
+        );
+        let memory = ShipArchive::new(test_id(0x81), 4, true, true, true);
+        assert!(
+            memory
+                .start_background_compactor(Duration::ZERO, None)
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -36,7 +36,9 @@ use crate::reversible_wal::{
     DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS, DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
     DEFAULT_REVERSIBLE_WAL_DIR_NAME, MIN_REVERSIBLE_MAX_RESIDENT_BYTES, ReversibleWalSettings,
 };
-use crate::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
+use crate::ship_server::{
+    DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS,
+};
 use crate::ship_store::ShipStorageFormat;
 use crate::ship_store_spring::{DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL};
 use crate::wormwire::{
@@ -517,6 +519,9 @@ pub struct ShipConfigSection {
     /// unlimited on disk when `dir` is set; defaults to unlimited on disk when `dir` is set,
     /// or `4096` in memory-only mode).
     pub retain_blocks: Option<ShipRetainBlocks>,
+    /// Minimum seconds between two background `native-v1` retention compactions (default:
+    /// `300`; `0` = compact as soon as the retention slack is reached).
+    pub compaction_min_interval_secs: Option<u64>,
     /// Existing Spring `state-history/` directory mounted strictly read-only (`hybrid` only).
     pub spring_dir: Option<PathBuf>,
     /// Optional Spring `retained_dir` override for read-only Spring segments (`hybrid` only).
@@ -566,6 +571,9 @@ pub struct NodeStorageConfig {
     pub ship_spring_retained_dir: Option<PathBuf>,
     /// Optional explicit inclusive cutoff block for initial `Hybrid` SHiP mount.
     pub ship_hybrid_cutoff_block: Option<u32>,
+    /// Minimum seconds between two background `NativeV1` SHiP retention compactions
+    /// (default `300`, PRR-081).
+    pub ship_compaction_min_interval_secs: u64,
     /// When `true` (used internally by legacy `NodeRuntime::start` / `start_with_producer`),
     /// empty directories opened under `Auto` default to `NativeV1` while existing directories
     /// still auto-detect `NativeV1` / `NativeV2` / `Spring` / `Hybrid`.
@@ -600,6 +608,7 @@ impl Default for NodeStorageConfig {
             ship_spring_dir: None,
             ship_spring_retained_dir: None,
             ship_hybrid_cutoff_block: None,
+            ship_compaction_min_interval_secs: DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS,
             legacy_v1_empty_default: false,
             reversible_wal_dir: None,
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
@@ -1031,6 +1040,7 @@ pub struct RunCliOverrides {
     pub state_commitment_hook: Option<bool>,
     pub finality_data_history: Option<bool>,
     pub ship_retain_blocks: Option<ShipRetainBlocks>,
+    pub ship_compaction_min_interval_secs: Option<u64>,
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_interval_blocks: Option<u64>,
     pub enable_admin_snapshot_api: Option<bool>,
@@ -1208,6 +1218,7 @@ pub struct ResolvedRunOptions {
     pub state_commitment_hook: bool,
     pub finality_data_history: bool,
     pub ship_retain_blocks: usize,
+    pub ship_compaction_min_interval_secs: u64,
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_interval_blocks: Option<u64>,
     pub enable_admin_snapshot_api: bool,
@@ -1273,6 +1284,7 @@ impl ResolvedRunOptions {
             ship_spring_dir: self.ship_spring_dir.clone(),
             ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
             ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
+            ship_compaction_min_interval_secs: self.ship_compaction_min_interval_secs,
             legacy_v1_empty_default: false,
             reversible_wal_dir: self.reversible_wal_dir.clone(),
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
@@ -1336,6 +1348,10 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("state_commitment_hook", &self.state_commitment_hook)
             .field("finality_data_history", &self.finality_data_history)
             .field("ship_retain_blocks", &self.ship_retain_blocks)
+            .field(
+                "ship_compaction_min_interval_secs",
+                &self.ship_compaction_min_interval_secs,
+            )
             .field("snapshot_dir", &self.snapshot_dir)
             .field("snapshot_interval_blocks", &self.snapshot_interval_blocks)
             .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
@@ -1763,6 +1779,10 @@ pub fn resolve_run_options(
             .or(cfg.ship.finality_data_history)
             .unwrap_or(true),
         ship_retain_blocks,
+        ship_compaction_min_interval_secs: cli
+            .ship_compaction_min_interval_secs
+            .or(cfg.ship.compaction_min_interval_secs)
+            .unwrap_or(DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS),
         snapshot_dir: cli.snapshot_dir.or(cfg.snapshots.dir),
         snapshot_interval_blocks: cli
             .snapshot_interval_blocks
@@ -3507,6 +3527,54 @@ finality_data_history = true
                 "expected invalid tx_isolated_peers entry '{bad}' to fail validation"
             );
         }
+    }
+
+    /// PRR-081: `[ship].compaction_min_interval_secs` defaults to 300 s, reaches the storage
+    /// config, and `--ship-compaction-min-interval-secs` overrides it.
+    #[test]
+    fn resolves_ship_compaction_min_interval_secs() {
+        let base = "[chain]
+spec = \"specs/alcor-testnet.toml\"
+[ship]
+dir = \"data/ship\"
+";
+        let default_cfg = NodeConfigFile::from_toml_str(base).expect("valid TOML");
+        let resolved = resolve_run_options(Some(default_cfg), RunCliOverrides::default())
+            .expect("default resolves");
+        assert_eq!(
+            resolved.ship_compaction_min_interval_secs,
+            DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS
+        );
+        assert_eq!(
+            resolved.storage_config().ship_compaction_min_interval_secs,
+            DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS
+        );
+        assert_eq!(
+            NodeStorageConfig::default().ship_compaction_min_interval_secs,
+            DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS
+        );
+
+        let toml_cfg = NodeConfigFile::from_toml_str(&format!(
+            "{base}compaction_min_interval_secs = 60
+"
+        ))
+        .expect("valid TOML");
+        let resolved = resolve_run_options(Some(toml_cfg.clone()), RunCliOverrides::default())
+            .expect("toml resolves");
+        assert_eq!(
+            resolved.storage_config().ship_compaction_min_interval_secs,
+            60
+        );
+
+        let resolved = resolve_run_options(
+            Some(toml_cfg),
+            RunCliOverrides {
+                ship_compaction_min_interval_secs: Some(0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("cli resolves");
+        assert_eq!(resolved.ship_compaction_min_interval_secs, 0);
     }
 
     #[test]

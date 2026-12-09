@@ -42,7 +42,7 @@ use std::str::FromStr as _;
 #[cfg(not(unix))]
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::Checksum256;
@@ -55,8 +55,9 @@ use thiserror::Error;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store_spring::{
     DEFAULT_SPRING_RETAINED_DIR, DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL,
-    SpringReconcileReport, SpringShipCatalogConfig, SpringShipStore, SpringShipStoreConfig,
-    SpringShipStream, SpringStreamMask, block_num_from_id, parse_segment_filename,
+    SpringFramedBlock, SpringFramedPayloads, SpringReconcileReport, SpringShipCatalogConfig,
+    SpringShipStore, SpringShipStoreConfig, SpringShipStream, SpringStreamMask, block_num_from_id,
+    parse_segment_filename,
 };
 use crate::tail_recovery::{
     TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
@@ -92,6 +93,13 @@ const SHIP_LOG_COMPACT_TMP_FILENAME: &str = "ship_history.log.compact.tmp";
 
 /// Staging filename used during crash-safe index compaction.
 const SHIP_INDEX_COMPACT_TMP_FILENAME: &str = "ship_history.index.compact.tmp";
+
+/// Staging filename of the log copy built by the background compactor (PRR-081). Distinct from
+/// the inline names, so an explicit [`ShipDiskStore::compact_retained`] never clobbers it.
+const SHIP_LOG_BG_COMPACT_TMP_FILENAME: &str = "ship_history.log.bgcompact.tmp";
+
+/// Staging filename of the index copy built by the background compactor (PRR-081).
+const SHIP_INDEX_BG_COMPACT_TMP_FILENAME: &str = "ship_history.index.bgcompact.tmp";
 
 /// Minimum extra expired blocks tolerated before automatic physical compaction when
 /// `retain_blocks` is active (adaptive slack is `max(retain_blocks / 4, 2048)`).
@@ -698,6 +706,16 @@ struct NativeV1ShipStore {
     finality_range: Option<(u32, u32)>,
     truncated_tail_bytes: u64,
     index_rebuilt: bool,
+    /// Bumped by every change that moves or rewrites existing records (truncate, fork rewind,
+    /// compaction, retention change), so a background compaction copy that raced with one is
+    /// discarded (PRR-081).
+    store_epoch: u64,
+    /// `true` once a background compactor owns retention compaction: appends and retention
+    /// changes then never compact inline (PRR-081).
+    background_compaction: bool,
+    /// Set when a background compaction swap failed part way: the in-memory offsets may no
+    /// longer match the files, so every later write fails (PRR-081).
+    poisoned: Option<String>,
 }
 
 /// Forward verification state for opening a `NativeV1` `ship_history.log`.
@@ -901,6 +919,7 @@ impl NativeV1ShipStore {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         cleanup_compact_tmp_files(&dir)?;
+        cleanup_bg_compact_tmp_files(&dir)?;
         #[cfg(test)]
         NATIVE_V1_OPEN_VERIFIED_BYTES.with(|c| c.set(0));
 
@@ -1120,6 +1139,9 @@ impl NativeV1ShipStore {
             finality_range: ranges.finality,
             truncated_tail_bytes,
             index_rebuilt,
+            store_epoch: 0,
+            background_compaction: false,
+            poisoned: None,
         };
         store.maybe_compact_retained()?;
         Ok(store)
@@ -1156,6 +1178,9 @@ impl NativeV1ShipStore {
             finality_range: None,
             truncated_tail_bytes,
             index_rebuilt,
+            store_epoch: 0,
+            background_compaction: false,
+            poisoned: None,
         }
     }
 
@@ -1239,8 +1264,11 @@ impl NativeV1ShipStore {
     /// disk compaction if expired blocks already exceed the compaction threshold.
     pub fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
         self.retain_blocks = retain_blocks.filter(|&n| n > 0);
+        self.store_epoch = self.store_epoch.wrapping_add(1);
         self.recompute_all_ranges_from_index()?;
-        self.maybe_compact_retained()?;
+        if !self.background_compaction {
+            self.maybe_compact_retained()?;
+        }
         Ok(())
     }
 
@@ -1295,8 +1323,109 @@ impl NativeV1ShipStore {
         self.trace_range = new_ranges.trace;
         self.delta_range = new_ranges.delta;
         self.finality_range = new_ranges.finality;
+        self.store_epoch = self.store_epoch.wrapping_add(1);
 
         Ok(skip_count)
+    }
+
+    /// Captures what the background compactor needs to copy the kept range `[begin, last]`
+    /// without holding the SHiP archive lock (PRR-081): the offsets, the store epoch and
+    /// separate read-only handles to the current files. `None` when nothing is due.
+    fn begin_background_compaction(
+        &self,
+    ) -> Result<Option<ShipCompactionSnapshot>, ShipStoreError> {
+        if !self.should_compact_retained() {
+            return Ok(None);
+        }
+        let begin = self.begin_block();
+        let skip_count = u64::from(begin - self.first_block_num);
+        if skip_count == 0 || skip_count >= self.block_count {
+            return Ok(None);
+        }
+        // Separate handles (not `try_clone`, which shares the file position on Windows with the
+        // store's own seek-then-read/write handles).
+        let log = File::open(self.dir.join(SHIP_LOG_FILENAME))?;
+        let index = File::open(self.dir.join(SHIP_INDEX_FILENAME))?;
+        Ok(Some(ShipCompactionSnapshot {
+            dir: self.dir.clone(),
+            epoch: self.store_epoch,
+            first_block_num: self.first_block_num,
+            begin,
+            skip_count,
+            snap_block_count: self.block_count,
+            snap_log_bytes: self.log_bytes,
+            log,
+            index,
+        }))
+    }
+
+    /// Swaps in a staged background compaction (PRR-081), run under the SHiP archive write
+    /// lock. Discards the copy when the store was truncated, rewound, compacted or re-windowed
+    /// since the snapshot; otherwise copies the records appended since then and swaps files.
+    fn finish_background_compaction(
+        &mut self,
+        mut staged: StagedShipCompaction,
+    ) -> Result<ShipCompactionOutcome, ShipCompactionError> {
+        let stale = self.store_epoch != staged.epoch
+            || self.dir != staged.dir
+            || self.first_block_num != staged.first_block_num
+            || self.block_count < staged.snap_block_count
+            || self.begin_block() < staged.begin;
+        if stale {
+            staged.discard();
+            return Ok(ShipCompactionOutcome::Aborted);
+        }
+        let carried = self.block_count - staged.snap_block_count;
+        let tail = (|| -> Result<(), ShipStoreError> {
+            let log_file = self.log_file_ref()?;
+            for rel in staged.snap_block_count..self.block_count {
+                let entry = self.read_raw_index_entry(rel)?;
+                staged
+                    .writer
+                    .copy_record(entry, self.log_bytes, &mut |offset, buf| {
+                        self.read_exact_at_offset(log_file, offset, buf)
+                    })?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = tail {
+            staged.discard();
+            return Err(ShipCompactionError::Retryable(err));
+        }
+        let keep_count = self.block_count - staged.skip_count;
+        let (dir, writer) = (staged.dir, staged.writer);
+        let (new_log_bytes, _ranges, copied) = match writer.finish() {
+            Ok(done) => done,
+            Err(err) => {
+                let _ = cleanup_bg_compact_tmp_files(&dir);
+                return Err(ShipCompactionError::Retryable(err));
+            }
+        };
+        if copied != keep_count {
+            let _ = cleanup_bg_compact_tmp_files(&dir);
+            return Err(ShipCompactionError::Retryable(ShipStoreError::Corrupt(
+                format!(
+                    "background SHiP compaction copied {copied} records, expected {keep_count}"
+                ),
+            )));
+        }
+        if let Err(err) = self.swap_compacted_files(
+            &dir.join(SHIP_LOG_BG_COMPACT_TMP_FILENAME),
+            &dir.join(SHIP_INDEX_BG_COMPACT_TMP_FILENAME),
+        ) {
+            self.poisoned = Some(format!("background compaction swap failed: {err}"));
+            return Err(ShipCompactionError::Fatal(err));
+        }
+        // The visible window is unchanged (only blocks below `begin_block` were dropped), so
+        // the per-stream ranges stay valid.
+        self.first_block_num = staged.begin;
+        self.block_count = keep_count;
+        self.log_bytes = new_log_bytes;
+        self.store_epoch = self.store_epoch.wrapping_add(1);
+        Ok(ShipCompactionOutcome::Swapped {
+            reclaimed_blocks: staged.skip_count,
+            carried_tail_blocks: carried,
+        })
     }
 
     /// Returns the current head [`BlockPosition`] (default zero position when empty).
@@ -1416,17 +1545,26 @@ impl NativeV1ShipStore {
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
     ) -> Result<bool, ShipStoreError> {
-        Self::validate_record(record)?;
+        let prepared = Self::prepare_record(self.enabled_streams, record, last_irreversible)?;
+        self.replace_or_append_prepared(&prepared)
+    }
+
+    /// [`Self::replace_or_append_with_lib`] for a record already encoded by
+    /// [`Self::prepare_record`] (PRR-081): only the file writes run here.
+    fn replace_or_append_prepared(
+        &mut self,
+        prepared: &NativeV1PreparedRecord,
+    ) -> Result<bool, ShipStoreError> {
         let rewound = if self
             .last_block_num()
-            .is_some_and(|last| record.block_num <= last)
+            .is_some_and(|last| prepared.block_num <= last)
         {
-            self.truncate_from(record.block_num)?;
+            self.truncate_from(prepared.block_num)?;
             true
         } else {
             false
         };
-        self.append_with_sync(record, last_irreversible, self.sync_on_append)?;
+        self.commit_prepared_record(prepared, self.sync_on_append)?;
         Ok(rewound)
     }
 
@@ -1436,35 +1574,43 @@ impl NativeV1ShipStore {
     /// reduces payload bytes, and protected by an IEEE 802.3 CRC-32 trailer. Even with
     /// `sync = false`, crash consistency is guaranteed by torn-tail truncation + index rebuild on
     /// [`ShipDiskStore::open`]. When `retain_blocks` is set and expired blocks cross the
-    /// compaction slack threshold, physical compaction runs automatically.
+    /// compaction slack threshold, physical compaction runs automatically (unless a background
+    /// compactor owns it, PRR-081).
     fn append_with_sync(
         &mut self,
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
         sync: bool,
     ) -> Result<(), ShipStoreError> {
+        let prepared = Self::prepare_record(self.enabled_streams, record, last_irreversible)?;
+        self.commit_prepared_record(&prepared, sync)
+    }
+
+    /// Encodes `record` into its exact on-disk bytes (128-byte header, zlib payload when it is
+    /// smaller, CRC-32 trailer) without touching the store (PRR-081): it needs only the
+    /// enabled-stream configuration, so the SHiP writer runs it before taking the archive
+    /// write lock.
+    fn prepare_record(
+        enabled_streams: ShipStreamMask,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<NativeV1PreparedRecord, ShipStoreError> {
         Self::validate_record(record)?;
-        let _ = self.log_file_ref()?;
-        let _ = self.index_file_ref()?;
         let block_num = record.block_num;
 
-        let raw_block = self
-            .enabled_streams
+        let raw_block = enabled_streams
             .raw_block
             .then_some(record.raw_block.as_deref())
             .flatten();
-        let traces = self
-            .enabled_streams
+        let traces = enabled_streams
             .traces
             .then_some(record.traces.as_deref())
             .flatten();
-        let deltas = self
-            .enabled_streams
+        let deltas = enabled_streams
             .deltas
             .then_some(record.deltas.as_deref())
             .flatten();
-        let finality_data = self
-            .enabled_streams
+        let finality_data = enabled_streams
             .finality_data
             .then_some(record.finality_data.as_deref())
             .flatten();
@@ -1477,25 +1623,6 @@ impl NativeV1ShipStore {
             + u64::from(traces_len)
             + u64::from(deltas_len)
             + u64::from(finality_len);
-
-        if self.block_count == 0 {
-            self.first_block_num = block_num;
-            let log_file = self.log_file_mut()?;
-            write_log_header(log_file, block_num)?;
-        } else {
-            let offset_u32 = u32::try_from(self.block_count)
-                .map_err(|_| ShipStoreError::Corrupt("block_count exceeds u32".into()))?;
-            let expected = self
-                .first_block_num
-                .checked_add(offset_u32)
-                .ok_or_else(|| ShipStoreError::Corrupt("block_num overflow".into()))?;
-            if block_num != expected {
-                return Err(ShipStoreError::NonContiguous {
-                    expected,
-                    actual: block_num,
-                });
-            }
-        }
 
         let mut flags = 0u32;
         if record.prev_block_id.is_some() {
@@ -1570,22 +1697,65 @@ impl NativeV1ShipStore {
         buf.extend_from_slice(&checksum.to_le_bytes());
         debug_assert_eq!(buf.len(), record_len_usize);
 
+        Ok(NativeV1PreparedRecord {
+            block_num,
+            block_id: record.block_id,
+            prev_block_id,
+            flags,
+            record_len,
+            last_irreversible,
+            bytes: buf,
+        })
+    }
+
+    /// Writes a prepared record at the tip: contiguity check, log write, index write and the
+    /// in-memory metadata updates. Compacts inline only without a background compactor.
+    fn commit_prepared_record(
+        &mut self,
+        prepared: &NativeV1PreparedRecord,
+        sync: bool,
+    ) -> Result<(), ShipStoreError> {
+        self.ensure_not_poisoned()?;
+        let _ = self.log_file_ref()?;
+        let _ = self.index_file_ref()?;
+        let block_num = prepared.block_num;
+
+        if self.block_count == 0 {
+            self.first_block_num = block_num;
+            let log_file = self.log_file_mut()?;
+            write_log_header(log_file, block_num)?;
+        } else {
+            let offset_u32 = u32::try_from(self.block_count)
+                .map_err(|_| ShipStoreError::Corrupt("block_count exceeds u32".into()))?;
+            let expected = self
+                .first_block_num
+                .checked_add(offset_u32)
+                .ok_or_else(|| ShipStoreError::Corrupt("block_num overflow".into()))?;
+            if block_num != expected {
+                return Err(ShipStoreError::NonContiguous {
+                    expected,
+                    actual: block_num,
+                });
+            }
+        }
+
         let log_offset = self.log_bytes;
         {
             let log_file = self.log_file_mut()?;
             log_file.seek(SeekFrom::Start(log_offset))?;
-            log_file.write_all(&buf)?;
+            log_file.write_all(&prepared.bytes)?;
             if sync {
                 log_file.sync_data()?;
             }
         }
 
+        let flags = prepared.flags;
         let entry = ShipIndexEntry {
             log_offset,
-            record_len,
+            record_len: prepared.record_len,
             flags,
-            block_id: record.block_id,
-            prev_block_id,
+            block_id: prepared.block_id,
+            prev_block_id: prepared.prev_block_id,
         };
         let idx_offset = self.block_count * (INDEX_ENTRY_BYTES as u64);
         {
@@ -1597,35 +1767,37 @@ impl NativeV1ShipStore {
             }
         }
 
-        self.log_bytes = log_offset + u64::from(record_len);
+        self.log_bytes = log_offset + u64::from(prepared.record_len);
         self.block_count += 1;
         self.head = BlockPosition {
             block_num,
-            block_id: record.block_id,
+            block_id: prepared.block_id,
         };
-        self.last_irreversible = last_irreversible;
+        self.last_irreversible = prepared.last_irreversible;
 
         // Update per-stream ranges incrementally and advance past expired retention window.
-        if traces.is_some() {
+        if (flags & FLAG_HAS_TRACES) != 0 {
             self.trace_range = Some(match self.trace_range {
                 Some((begin, _)) => (begin, block_num),
                 None => (block_num, block_num),
             });
         }
-        if deltas.is_some() {
+        if (flags & FLAG_HAS_DELTAS) != 0 {
             self.delta_range = Some(match self.delta_range {
                 Some((begin, _)) => (begin, block_num),
                 None => (block_num, block_num),
             });
         }
-        if finality_data.is_some() {
+        if (flags & FLAG_HAS_FINALITY_DATA) != 0 {
             self.finality_range = Some(match self.finality_range {
                 Some((begin, _)) => (begin, block_num),
                 None => (block_num, block_num),
             });
         }
         self.advance_ranges_for_retention()?;
-        self.maybe_compact_retained()?;
+        if !self.background_compaction {
+            self.maybe_compact_retained()?;
+        }
 
         Ok(())
     }
@@ -1644,6 +1816,10 @@ impl NativeV1ShipStore {
         if from_block_num > last {
             return Ok(0);
         }
+        self.ensure_not_poisoned()?;
+        // Bumped before any file changes, so even a failed truncate invalidates a background
+        // compaction copy taken earlier (PRR-081).
+        self.store_epoch = self.store_epoch.wrapping_add(1);
 
         if from_block_num <= self.first_block_num {
             let removed = self.block_count;
@@ -1773,6 +1949,19 @@ impl NativeV1ShipStore {
         block_num: u32,
         mask: ShipStreamMask,
     ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        self.read_block_raw(block_num, mask)?
+            .map(RawShipRead::decode)
+            .transpose()
+    }
+
+    /// Reads the index entry and the whole on-disk record for `block_num` without checking its
+    /// CRC or decompressing it (PRR-081): [`RawShipRead::decode`] does that after the caller
+    /// releases the SHiP archive lock.
+    fn read_block_raw(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<RawShipRead>, ShipStoreError> {
         let Some(entry) = self.read_retained_index_entry(block_num)? else {
             return Ok(None);
         };
@@ -1782,7 +1971,7 @@ impl NativeV1ShipStore {
                 || (mask.deltas && entry.has_flag(FLAG_HAS_DELTAS))
                 || (mask.finality_data && entry.has_flag(FLAG_HAS_FINALITY_DATA));
             if !needs_payload {
-                return Ok(Some(ShipBlockRecord {
+                return Ok(Some(RawShipRead::decoded(ShipBlockRecord {
                     block_num,
                     block_id: entry.block_id,
                     prev_block_id: entry
@@ -1792,7 +1981,7 @@ impl NativeV1ShipStore {
                     traces: None,
                     deltas: None,
                     finality_data: None,
-                }));
+                })));
             }
         }
 
@@ -1814,7 +2003,24 @@ impl NativeV1ShipStore {
 
         let mut buf = vec![0u8; total_len];
         self.read_exact_at_offset(self.log_file_ref()?, entry.log_offset, &mut buf)?;
+        Ok(Some(RawShipRead {
+            kind: RawShipReadKind::NativeV1 {
+                block_num,
+                entry,
+                buf,
+                mask,
+            },
+        }))
+    }
 
+    /// CRC-checks, validates and decompresses a record read by [`Self::read_block_raw`].
+    fn decode_raw_record(
+        block_num: u32,
+        entry: ShipIndexEntry,
+        buf: &[u8],
+        mask: ShipStreamMask,
+    ) -> Result<ShipBlockRecord, ShipStoreError> {
+        let total_len = buf.len();
         let body_end = total_len - RECORD_TRAILER_BYTES;
         let stored_crc = u32::from_le_bytes(buf[body_end..].try_into().expect("4 bytes"));
         if crc32_ieee(&buf[..body_end]) != stored_crc {
@@ -1898,7 +2104,7 @@ impl NativeV1ShipStore {
         };
         debug_assert_eq!(pos, payload.len());
 
-        Ok(Some(ShipBlockRecord {
+        Ok(ShipBlockRecord {
             block_num,
             block_id: hdr.block_id,
             prev_block_id: ((hdr.flags & FLAG_HAS_PREV_BLOCK_ID) != 0).then_some(hdr.prev_block_id),
@@ -1906,7 +2112,16 @@ impl NativeV1ShipStore {
             traces,
             deltas,
             finality_data,
-        }))
+        })
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), ShipStoreError> {
+        match self.poisoned.as_deref() {
+            Some(reason) => Err(ShipStoreError::Corrupt(format!(
+                "SHiP history is unusable until restart: {reason}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn log_file_ref(&self) -> Result<&File, ShipStoreError> {
@@ -1968,137 +2183,15 @@ impl NativeV1ShipStore {
     ) -> Result<(u64, StreamRanges), ShipStoreError> {
         cleanup_compact_tmp_files(&self.dir)?;
 
-        let mut tmp_log = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(tmp_log_path)?;
-        let tmp_index = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(tmp_index_path)?;
-
-        let mut file_hdr = [0u8; 16];
-        file_hdr[0..8].copy_from_slice(&SHIP_LOG_MAGIC);
-        file_hdr[8..12].copy_from_slice(&SHIP_LOG_VERSION.to_le_bytes());
-        file_hdr[12..16].copy_from_slice(&begin.to_le_bytes());
-        tmp_log.write_all(&file_hdr)?;
-
-        let mut log_writer = BufWriter::with_capacity(256 * 1024, tmp_log);
-        let mut index_writer = BufWriter::with_capacity(64 * 1024, tmp_index);
-
+        let mut writer = V1CompactionWriter::create(tmp_log_path, tmp_index_path, begin)?;
         let log_file = self.log_file_ref()?;
-        let mut copy_buf = vec![0u8; COMPACTION_COPY_BUF_BYTES];
-        let mut new_log_offset = SHIP_LOG_HEADER_BYTES;
-        let mut expected_old_offset: Option<u64> = None;
-        let mut ranges = StreamRanges::default();
-
         for rel_new in 0..keep_count {
-            let rel_old = skip_count + rel_new;
-            let rel_new_u32 = u32::try_from(rel_new)
-                .map_err(|_| ShipStoreError::Corrupt("compacted block count exceeds u32".into()))?;
-            let block_num = begin.checked_add(rel_new_u32).ok_or_else(|| {
-                ShipStoreError::Corrupt("block_num overflow during compaction".into())
+            let entry = self.read_raw_index_entry(skip_count + rel_new)?;
+            writer.copy_record(entry, self.log_bytes, &mut |offset, buf| {
+                self.read_exact_at_offset(log_file, offset, buf)
             })?;
-
-            let entry = self.read_raw_index_entry(rel_old)?;
-            let rec_len_usize = entry.record_len as usize;
-            if !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&rec_len_usize) {
-                return Err(ShipStoreError::Corrupt(format!(
-                    "invalid index record_len {rec_len_usize} at block {block_num} during compaction"
-                )));
-            }
-            if let Some(exp_off) = expected_old_offset
-                && entry.log_offset != exp_off
-            {
-                return Err(ShipStoreError::Corrupt(format!(
-                    "index continuity mismatch at block {block_num} during compaction: expected offset {exp_off}, got {}",
-                    entry.log_offset
-                )));
-            }
-            let rec_end = entry
-                .log_offset
-                .checked_add(u64::from(entry.record_len))
-                .ok_or_else(|| {
-                    ShipStoreError::Corrupt("log offset overflow during compaction".into())
-                })?;
-            if rec_end > self.log_bytes {
-                return Err(ShipStoreError::Corrupt(format!(
-                    "index entry for block {block_num} points past end of ship_history.log during compaction"
-                )));
-            }
-            expected_old_offset = Some(rec_end);
-
-            // Stream the exact on-disk record bytes verbatim (preserving compressed payloads
-            // without decompressing or re-compressing) in bounded 64 KiB chunks.
-            let mut remaining = rec_len_usize;
-            let mut src_offset = entry.log_offset;
-            let mut checked_header = false;
-            while remaining > 0 {
-                let chunk_len = remaining.min(copy_buf.len());
-                self.read_exact_at_offset(log_file, src_offset, &mut copy_buf[..chunk_len])?;
-                if !checked_header {
-                    let hdr_block_num =
-                        u32::from_le_bytes(copy_buf[0..4].try_into().expect("4 bytes"));
-                    if hdr_block_num != block_num || &copy_buf[8..40] != entry.block_id.as_bytes() {
-                        return Err(ShipStoreError::Corrupt(format!(
-                            "record header mismatch during compaction at block {block_num}"
-                        )));
-                    }
-                    checked_header = true;
-                }
-                log_writer.write_all(&copy_buf[..chunk_len])?;
-                src_offset += chunk_len as u64;
-                remaining -= chunk_len;
-            }
-
-            let new_entry = ShipIndexEntry {
-                log_offset: new_log_offset,
-                record_len: entry.record_len,
-                flags: entry.flags,
-                block_id: entry.block_id,
-                prev_block_id: entry.prev_block_id,
-            };
-            index_writer.write_all(&new_entry.encode())?;
-            new_log_offset = new_log_offset
-                .checked_add(u64::from(entry.record_len))
-                .ok_or_else(|| ShipStoreError::Corrupt("compacted log offset overflow".into()))?;
-
-            if new_entry.has_flag(FLAG_HAS_TRACES) {
-                ranges.trace = Some(match ranges.trace {
-                    Some((first, _)) => (first, block_num),
-                    None => (block_num, block_num),
-                });
-            }
-            if new_entry.has_flag(FLAG_HAS_DELTAS) {
-                ranges.delta = Some(match ranges.delta {
-                    Some((first, _)) => (first, block_num),
-                    None => (block_num, block_num),
-                });
-            }
-            if new_entry.has_flag(FLAG_HAS_FINALITY_DATA) {
-                ranges.finality = Some(match ranges.finality {
-                    Some((first, _)) => (first, block_num),
-                    None => (block_num, block_num),
-                });
-            }
         }
-
-        let tmp_log = log_writer
-            .into_inner()
-            .map_err(|e| ShipStoreError::Io(e.into_error()))?;
-        tmp_log.sync_all()?;
-        drop(tmp_log);
-
-        let tmp_index = index_writer
-            .into_inner()
-            .map_err(|e| ShipStoreError::Io(e.into_error()))?;
-        tmp_index.sync_all()?;
-        drop(tmp_index);
-
+        let (new_log_offset, ranges, _copied) = writer.finish()?;
         Ok((new_log_offset, ranges))
     }
 
@@ -2150,7 +2243,9 @@ impl NativeV1ShipStore {
                     if let Ok(f) = open_rw_file(&index_path) {
                         self.index_file = Some(f);
                     }
-                    let _ = cleanup_compact_tmp_files(&self.dir);
+                    // Inline (`*.compact.tmp`) or background (`*.bgcompact.tmp`) staging.
+                    let _ = fs::remove_file(tmp_log_path);
+                    let _ = fs::remove_file(tmp_index_path);
                     Err(ShipStoreError::Io(err))
                 }
             }
@@ -2299,6 +2394,481 @@ impl NativeV1ShipStore {
             }
         }
         Ok(Some((first_bn, last_bn)))
+    }
+}
+
+/// A `NativeV1` record encoded by `NativeV1ShipStore::prepare_record` (PRR-081).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeV1PreparedRecord {
+    block_num: u32,
+    block_id: Checksum256,
+    prev_block_id: Checksum256,
+    flags: u32,
+    record_len: u32,
+    last_irreversible: BlockPosition,
+    /// Exact on-disk record bytes: header, payload and CRC-32 trailer.
+    bytes: Vec<u8>,
+}
+
+/// Reads `buf.len()` bytes at the given offset of a `NativeV1` log.
+type PositionalRead<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), ShipStoreError> + 'a;
+
+/// Streams verbatim `NativeV1` records into compaction staging files, checking each record's
+/// index continuity and header on the way (shared by inline and background compaction).
+struct V1CompactionWriter {
+    log: BufWriter<File>,
+    index: BufWriter<File>,
+    new_log_offset: u64,
+    next_block: u32,
+    copied: u64,
+    expected_old_offset: Option<u64>,
+    ranges: StreamRanges,
+    copy_buf: Vec<u8>,
+}
+
+impl V1CompactionWriter {
+    fn create(
+        tmp_log_path: &Path,
+        tmp_index_path: &Path,
+        begin: u32,
+    ) -> Result<Self, ShipStoreError> {
+        let mut tmp_log = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_log_path)?;
+        let tmp_index = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_index_path)?;
+
+        let mut file_hdr = [0u8; 16];
+        file_hdr[0..8].copy_from_slice(&SHIP_LOG_MAGIC);
+        file_hdr[8..12].copy_from_slice(&SHIP_LOG_VERSION.to_le_bytes());
+        file_hdr[12..16].copy_from_slice(&begin.to_le_bytes());
+        tmp_log.write_all(&file_hdr)?;
+
+        Ok(Self {
+            log: BufWriter::with_capacity(256 * 1024, tmp_log),
+            index: BufWriter::with_capacity(64 * 1024, tmp_index),
+            new_log_offset: SHIP_LOG_HEADER_BYTES,
+            next_block: begin,
+            copied: 0,
+            expected_old_offset: None,
+            ranges: StreamRanges::default(),
+            copy_buf: vec![0u8; COMPACTION_COPY_BUF_BYTES],
+        })
+    }
+
+    /// Copies the record of `entry` (the next block in order) verbatim, without decompressing
+    /// or re-compressing it, in bounded 64 KiB chunks read through `read_at`.
+    fn copy_record(
+        &mut self,
+        entry: ShipIndexEntry,
+        old_log_bytes: u64,
+        read_at: &mut PositionalRead<'_>,
+    ) -> Result<(), ShipStoreError> {
+        let block_num = self.next_block;
+        let rec_len_usize = entry.record_len as usize;
+        if !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&rec_len_usize) {
+            return Err(ShipStoreError::Corrupt(format!(
+                "invalid index record_len {rec_len_usize} at block {block_num} during compaction"
+            )));
+        }
+        if let Some(exp_off) = self.expected_old_offset
+            && entry.log_offset != exp_off
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "index continuity mismatch at block {block_num} during compaction: expected offset {exp_off}, got {}",
+                entry.log_offset
+            )));
+        }
+        let rec_end = entry
+            .log_offset
+            .checked_add(u64::from(entry.record_len))
+            .ok_or_else(|| {
+                ShipStoreError::Corrupt("log offset overflow during compaction".into())
+            })?;
+        if rec_end > old_log_bytes {
+            return Err(ShipStoreError::Corrupt(format!(
+                "index entry for block {block_num} points past end of ship_history.log during compaction"
+            )));
+        }
+        self.expected_old_offset = Some(rec_end);
+
+        let mut remaining = rec_len_usize;
+        let mut src_offset = entry.log_offset;
+        let mut checked_header = false;
+        while remaining > 0 {
+            let chunk_len = remaining.min(self.copy_buf.len());
+            read_at(src_offset, &mut self.copy_buf[..chunk_len])?;
+            if !checked_header {
+                let hdr_block_num =
+                    u32::from_le_bytes(self.copy_buf[0..4].try_into().expect("4 bytes"));
+                if hdr_block_num != block_num || &self.copy_buf[8..40] != entry.block_id.as_bytes()
+                {
+                    return Err(ShipStoreError::Corrupt(format!(
+                        "record header mismatch during compaction at block {block_num}"
+                    )));
+                }
+                checked_header = true;
+            }
+            self.log.write_all(&self.copy_buf[..chunk_len])?;
+            src_offset += chunk_len as u64;
+            remaining -= chunk_len;
+        }
+
+        let new_entry = ShipIndexEntry {
+            log_offset: self.new_log_offset,
+            ..entry
+        };
+        self.index.write_all(&new_entry.encode())?;
+        self.new_log_offset = self
+            .new_log_offset
+            .checked_add(u64::from(entry.record_len))
+            .ok_or_else(|| ShipStoreError::Corrupt("compacted log offset overflow".into()))?;
+
+        for (flag, range) in [
+            (FLAG_HAS_TRACES, &mut self.ranges.trace),
+            (FLAG_HAS_DELTAS, &mut self.ranges.delta),
+            (FLAG_HAS_FINALITY_DATA, &mut self.ranges.finality),
+        ] {
+            if new_entry.has_flag(flag) {
+                *range = Some(match *range {
+                    Some((first, _)) => (first, block_num),
+                    None => (block_num, block_num),
+                });
+            }
+        }
+        self.next_block = block_num.checked_add(1).ok_or_else(|| {
+            ShipStoreError::Corrupt("block_num overflow during compaction".into())
+        })?;
+        self.copied += 1;
+        Ok(())
+    }
+
+    /// Flushes and fsyncs both staging files, keeping them open for more records.
+    fn sync(&mut self) -> Result<(), ShipStoreError> {
+        self.log.flush()?;
+        self.log.get_ref().sync_all()?;
+        self.index.flush()?;
+        self.index.get_ref().sync_all()?;
+        Ok(())
+    }
+
+    /// Flushes, fsyncs and closes both staging files; returns the new log length, the stream
+    /// ranges of the copied records and the number of records copied.
+    fn finish(self) -> Result<(u64, StreamRanges, u64), ShipStoreError> {
+        let tmp_log = self
+            .log
+            .into_inner()
+            .map_err(|e| ShipStoreError::Io(e.into_error()))?;
+        tmp_log.sync_all()?;
+        drop(tmp_log);
+        let tmp_index = self
+            .index
+            .into_inner()
+            .map_err(|e| ShipStoreError::Io(e.into_error()))?;
+        tmp_index.sync_all()?;
+        drop(tmp_index);
+        Ok((self.new_log_offset, self.ranges, self.copied))
+    }
+}
+
+/// Positional read on a handle owned by the background compactor (PRR-081).
+fn pread_exact_owned(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), ShipStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        let mut done = 0usize;
+        while done < buf.len() {
+            match file.seek_read(&mut buf[done..], offset + done as u64) {
+                Ok(0) => {
+                    return Err(ShipStoreError::Io(std::io::Error::from(
+                        std::io::ErrorKind::UnexpectedEof,
+                    )));
+                }
+                Ok(n) => done += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(ShipStoreError::Io(err)),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // The handle is owned by the compactor alone, so moving its cursor is harmless.
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+/// Point-in-time view of a `NativeV1` store taken by
+/// [`ShipDiskStore::begin_background_compaction`] under a brief read lock (PRR-081).
+#[derive(Debug)]
+pub struct ShipCompactionSnapshot {
+    dir: PathBuf,
+    epoch: u64,
+    first_block_num: u32,
+    begin: u32,
+    skip_count: u64,
+    snap_block_count: u64,
+    snap_log_bytes: u64,
+    log: File,
+    index: File,
+}
+
+impl ShipCompactionSnapshot {
+    /// First block the compacted store keeps.
+    #[must_use]
+    pub const fn begin_block(&self) -> u32 {
+        self.begin
+    }
+
+    /// Store epoch the snapshot was taken at; compare it with
+    /// [`ShipDiskStore::compaction_epoch`] to tell a copy that raced a truncate from a real
+    /// failure.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Copies the kept records of the snapshot into staging files with no lock held. The
+    /// append-only region below the snapshot's end is immutable unless the store is truncated,
+    /// which bumps the epoch and makes [`ShipDiskStore::finish_background_compaction`] discard
+    /// the copy. Returns `Ok(None)` (and removes the staging files) once `stop` is set.
+    pub fn copy(self, stop: &AtomicBool) -> Result<Option<StagedShipCompaction>, ShipStoreError> {
+        let Self {
+            dir,
+            epoch,
+            first_block_num,
+            begin,
+            skip_count,
+            snap_block_count,
+            snap_log_bytes,
+            log,
+            index,
+        } = self;
+        cleanup_bg_compact_tmp_files(&dir)?;
+        let copied = (|| -> Result<Option<V1CompactionWriter>, ShipStoreError> {
+            let mut writer = V1CompactionWriter::create(
+                &dir.join(SHIP_LOG_BG_COMPACT_TMP_FILENAME),
+                &dir.join(SHIP_INDEX_BG_COMPACT_TMP_FILENAME),
+                begin,
+            )?;
+            let mut idx_buf = [0u8; INDEX_ENTRY_BYTES];
+            for rel in skip_count..snap_block_count {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                pread_exact_owned(&index, rel * (INDEX_ENTRY_BYTES as u64), &mut idx_buf)?;
+                let entry = ShipIndexEntry::decode(&idx_buf);
+                writer.copy_record(entry, snap_log_bytes, &mut |offset, buf| {
+                    pread_exact_owned(&log, offset, buf)
+                })?;
+            }
+            // Fsync the bulk now, so the swap under the write lock only syncs the short tail.
+            writer.sync()?;
+            Ok(Some(writer))
+        })();
+        // Close the source handles before any later rename of the files they point to.
+        drop(log);
+        drop(index);
+        match copied {
+            Ok(Some(writer)) => Ok(Some(StagedShipCompaction {
+                dir,
+                epoch,
+                first_block_num,
+                begin,
+                skip_count,
+                snap_block_count,
+                writer,
+            })),
+            Ok(None) => {
+                cleanup_bg_compact_tmp_files(&dir)?;
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = cleanup_bg_compact_tmp_files(&dir);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Staging files holding the kept range of a background compaction, waiting for
+/// [`ShipDiskStore::finish_background_compaction`] (PRR-081).
+pub struct StagedShipCompaction {
+    dir: PathBuf,
+    epoch: u64,
+    first_block_num: u32,
+    begin: u32,
+    skip_count: u64,
+    snap_block_count: u64,
+    writer: V1CompactionWriter,
+}
+
+impl std::fmt::Debug for StagedShipCompaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedShipCompaction")
+            .field("dir", &self.dir)
+            .field("epoch", &self.epoch)
+            .field("begin", &self.begin)
+            .field("snap_block_count", &self.snap_block_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StagedShipCompaction {
+    /// Drops the staging files without touching the store.
+    pub fn discard(self) {
+        let dir = self.dir;
+        drop(self.writer);
+        let _ = cleanup_bg_compact_tmp_files(&dir);
+    }
+}
+
+/// Result of [`ShipDiskStore::finish_background_compaction`] (PRR-081).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipCompactionOutcome {
+    /// The compacted files replaced the store's files.
+    Swapped {
+        /// Expired blocks removed from disk.
+        reclaimed_blocks: u64,
+        /// Blocks appended while the copy ran, carried over under the write lock.
+        carried_tail_blocks: u64,
+    },
+    /// The store changed underneath the copy (truncate, fork rewind, compaction or retention
+    /// change); the copy was discarded and the store is untouched.
+    Aborted,
+}
+
+/// Failure of [`ShipDiskStore::finish_background_compaction`] (PRR-081).
+#[derive(Debug, Error)]
+pub enum ShipCompactionError {
+    /// The store is untouched; the compaction can be retried later.
+    #[error("background SHiP compaction failed (store untouched): {0}")]
+    Retryable(#[source] ShipStoreError),
+    /// Swapping the files failed part way: the store may no longer match its files.
+    #[error("background SHiP compaction swap failed: {0}")]
+    Fatal(#[source] ShipStoreError),
+}
+
+/// Format-specific inputs for [`ShipPrepareContext::prepare`], captured once from a
+/// [`ShipDiskStore`] (PRR-081). They never change after open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShipPrepareContext {
+    kind: ShipPrepareKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShipPrepareKind {
+    NativeV1 {
+        streams: ShipStreamMask,
+    },
+    Spring {
+        level: u8,
+        streams: SpringStreamMask,
+    },
+    /// Formats that compress at seal time (`NativeV2`, `Hybrid`) keep their inline path.
+    Inline,
+}
+
+impl ShipPrepareContext {
+    /// Compresses and frames `record` with no store access, so it can run before the caller
+    /// takes the SHiP archive write lock (PRR-081). The result is committed by
+    /// [`ShipDiskStore::commit_prepared`] and is byte-identical on disk to
+    /// [`ShipDiskStore::replace_or_append_with_lib`].
+    pub fn prepare(
+        &self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<PreparedShipRecord, ShipStoreError> {
+        ShipDiskStore::validate_record(record)?;
+        let payload = match self.kind {
+            ShipPrepareKind::NativeV1 { streams } => PreparedShipPayload::NativeV1(
+                NativeV1ShipStore::prepare_record(streams, record, last_irreversible)?,
+            ),
+            ShipPrepareKind::Spring { level, streams } => {
+                PreparedShipPayload::Spring(SpringFramedPayloads::encode(record, level, streams)?)
+            }
+            ShipPrepareKind::Inline => PreparedShipPayload::Inline,
+        };
+        Ok(PreparedShipRecord {
+            block_num: record.block_num,
+            block_id: record.block_id,
+            last_irreversible,
+            payload,
+        })
+    }
+}
+
+/// A SHiP record compressed and framed by [`ShipPrepareContext::prepare`] (PRR-081).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedShipRecord {
+    block_num: u32,
+    block_id: Checksum256,
+    last_irreversible: BlockPosition,
+    payload: PreparedShipPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreparedShipPayload {
+    NativeV1(NativeV1PreparedRecord),
+    Spring(SpringFramedPayloads),
+    Inline,
+}
+
+/// One record read from disk by [`ShipDiskStore::read_block_raw`] but not yet CRC-checked or
+/// decompressed (PRR-081).
+#[derive(Debug)]
+pub struct RawShipRead {
+    kind: RawShipReadKind,
+}
+
+#[derive(Debug)]
+enum RawShipReadKind {
+    /// Formats without a split read path, or metadata-only reads.
+    Decoded(ShipBlockRecord),
+    NativeV1 {
+        block_num: u32,
+        entry: ShipIndexEntry,
+        buf: Vec<u8>,
+        mask: ShipStreamMask,
+    },
+    Spring(SpringFramedBlock),
+}
+
+impl RawShipRead {
+    const fn decoded(record: ShipBlockRecord) -> Self {
+        Self {
+            kind: RawShipReadKind::Decoded(record),
+        }
+    }
+
+    /// CRC-checks (`NativeV1`) and decompresses the record; run it without any lock held.
+    pub fn decode(self) -> Result<ShipBlockRecord, ShipStoreError> {
+        match self.kind {
+            RawShipReadKind::Decoded(record) => Ok(record),
+            RawShipReadKind::NativeV1 {
+                block_num,
+                entry,
+                buf,
+                mask,
+            } => NativeV1ShipStore::decode_raw_record(block_num, entry, &buf, mask),
+            RawShipReadKind::Spring(framed) => Ok(framed.decode()?),
+        }
     }
 }
 
@@ -4079,6 +4649,147 @@ impl ShipDiskStore {
             .replace_or_append_with_lib(record, last_irreversible)
     }
 
+    /// Captures the configuration [`ShipPrepareContext::prepare`] needs, so records can be
+    /// compressed without access to the store (PRR-081). `NativeV1` and `Spring` compress at
+    /// prepare time; `NativeV2` and `Hybrid` compress columnar chunks at seal time and keep
+    /// their inline append path.
+    #[must_use]
+    pub fn prepare_context(&self) -> ShipPrepareContext {
+        let kind = match &self.backend {
+            ShipBackend::NativeV1(v1) => ShipPrepareKind::NativeV1 {
+                streams: v1.enabled_streams,
+            },
+            ShipBackend::Spring(b) => ShipPrepareKind::Spring {
+                level: u8::try_from(b.options.zlib_level).unwrap_or(MAX_SPRING_ZLIB_LEVEL),
+                streams: b.options.streams.to_spring_mask(),
+            },
+            ShipBackend::NativeV2(_) | ShipBackend::Hybrid(_) => ShipPrepareKind::Inline,
+        };
+        ShipPrepareContext { kind }
+    }
+
+    /// Commits a record prepared by [`ShipPrepareContext::prepare`]: the same rewind and
+    /// append as [`Self::replace_or_append_with_lib`] (and the same bytes on disk), minus the
+    /// compression, which already ran outside the caller's lock (PRR-081).
+    ///
+    /// `record` must be the record that was prepared; a prepared payload that does not match
+    /// `record` or this store's format is ignored and the record is encoded here instead.
+    pub fn commit_prepared(
+        &mut self,
+        record: &ShipBlockRecord,
+        prepared: &PreparedShipRecord,
+    ) -> Result<bool, ShipStoreError> {
+        Self::validate_record(record)?;
+        let lib = prepared.last_irreversible;
+        if prepared.block_num != record.block_num || prepared.block_id != record.block_id {
+            return self.backend_mut().replace_or_append_with_lib(record, lib);
+        }
+        match (&mut self.backend, &prepared.payload) {
+            (ShipBackend::NativeV1(v1), PreparedShipPayload::NativeV1(p)) => {
+                v1.replace_or_append_prepared(p)
+            }
+            (ShipBackend::Spring(b), PreparedShipPayload::Spring(framed)) => {
+                let rewound = b
+                    .inner_mut()?
+                    .replace_or_append_framed_with_lib(record, framed, lib)?;
+                b.preserved_lib = None;
+                Ok(rewound)
+            }
+            _ => self.backend_mut().replace_or_append_with_lib(record, lib),
+        }
+    }
+
+    /// Reads `block_num` from disk without decompressing it, so the caller can release its
+    /// lock before [`RawShipRead::decode`] (PRR-081). `NativeV1` and `Spring` split the read;
+    /// `NativeV2` and `Hybrid` return an already decoded record.
+    pub fn read_block_raw(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<RawShipRead>, ShipStoreError> {
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.read_block_raw(block_num, mask),
+            ShipBackend::Spring(b) => Ok(b
+                .inner_ref()?
+                .read_block_streams_framed(block_num, mask.to_spring_mask())?
+                .map(|framed| RawShipRead {
+                    kind: RawShipReadKind::Spring(framed),
+                })),
+            ShipBackend::NativeV2(_) | ShipBackend::Hybrid(_) => Ok(self
+                .backend()
+                .get_block_filtered(block_num, mask)?
+                .map(RawShipRead::decoded)),
+        }
+    }
+
+    /// Hands `NativeV1` retention compaction to a background compactor (PRR-081): appends
+    /// and retention changes stop compacting inline. Other formats evict whole segments in
+    /// `O(1)` and ignore this.
+    pub fn set_background_compaction(&mut self, enabled: bool) {
+        if let ShipBackend::NativeV1(v1) = &mut self.backend {
+            v1.background_compaction = enabled;
+        }
+    }
+
+    /// Makes every later write fail with `reason` (PRR-081): used when a background compaction
+    /// swap may have left the `NativeV1` files out of step with the store. Other formats are
+    /// never compacted in the background and ignore this.
+    pub fn mark_unusable(&mut self, reason: &str) {
+        if let ShipBackend::NativeV1(v1) = &mut self.backend
+            && v1.poisoned.is_none()
+        {
+            v1.poisoned = Some(reason.to_owned());
+        }
+    }
+
+    /// Counter bumped by every truncate, fork rewind, compaction and retention change of a
+    /// `NativeV1` store (PRR-081); `None` for other formats.
+    #[must_use]
+    pub const fn compaction_epoch(&self) -> Option<u64> {
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => Some(v1.store_epoch),
+            _ => None,
+        }
+    }
+
+    /// `true` when a `NativeV1` store has crossed its compaction threshold (PRR-081).
+    #[must_use]
+    pub fn background_compaction_due(&self) -> bool {
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.should_compact_retained(),
+            _ => false,
+        }
+    }
+
+    /// Step 1 of a background compaction (PRR-081), under a brief read lock: snapshots the
+    /// kept range, the store epoch and separate read handles. `Ok(None)` when nothing is due
+    /// or the format is not `NativeV1`. Step 2 is [`ShipCompactionSnapshot::copy`] with no
+    /// lock held; step 3 is [`Self::finish_background_compaction`] under the write lock.
+    pub fn begin_background_compaction(
+        &self,
+    ) -> Result<Option<ShipCompactionSnapshot>, ShipStoreError> {
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.begin_background_compaction(),
+            _ => Ok(None),
+        }
+    }
+
+    /// Step 3 of a background compaction (PRR-081), under the write lock: discards the copy if
+    /// the store was truncated, rewound, compacted or re-windowed since the snapshot;
+    /// otherwise carries over the records appended during the copy and swaps the files.
+    pub fn finish_background_compaction(
+        &mut self,
+        staged: StagedShipCompaction,
+    ) -> Result<ShipCompactionOutcome, ShipCompactionError> {
+        match &mut self.backend {
+            ShipBackend::NativeV1(v1) => v1.finish_background_compaction(staged),
+            _ => {
+                staged.discard();
+                Ok(ShipCompactionOutcome::Aborted)
+            }
+        }
+    }
+
     /// Appends a contiguous [`ShipBlockRecord`] preserving the current `last_irreversible`
     /// position and using the configured `sync_on_append` durability policy.
     pub fn append(&mut self, record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
@@ -4841,10 +5552,28 @@ fn open_rw_file(path: &Path) -> Result<File, ShipStoreError> {
 }
 
 fn cleanup_compact_tmp_files(dir: &Path) -> Result<(), ShipStoreError> {
-    for name in [
-        SHIP_LOG_COMPACT_TMP_FILENAME,
-        SHIP_INDEX_COMPACT_TMP_FILENAME,
-    ] {
+    remove_files_if_exist(
+        dir,
+        &[
+            SHIP_LOG_COMPACT_TMP_FILENAME,
+            SHIP_INDEX_COMPACT_TMP_FILENAME,
+        ],
+    )
+}
+
+/// Removes the background compactor's staging files (PRR-081).
+fn cleanup_bg_compact_tmp_files(dir: &Path) -> Result<(), ShipStoreError> {
+    remove_files_if_exist(
+        dir,
+        &[
+            SHIP_LOG_BG_COMPACT_TMP_FILENAME,
+            SHIP_INDEX_BG_COMPACT_TMP_FILENAME,
+        ],
+    )
+}
+
+fn remove_files_if_exist(dir: &Path, names: &[&str]) -> Result<(), ShipStoreError> {
+    for name in names {
         let path = dir.join(name);
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -6953,6 +7682,353 @@ mod tests {
             .unwrap();
             assert_eq!(ok_abs.last_block_num(), Some(13));
         }
+    }
+
+    // ---- PRR-081: compression, decompression and compaction outside the archive lock ----
+
+    fn lib_for(bn: u32, salt: u8) -> BlockPosition {
+        let lib = bn.saturating_sub(2).max(1);
+        BlockPosition {
+            block_num: lib,
+            block_id: fake_id(lib, salt),
+        }
+    }
+
+    /// Every file under `dir` (relative path -> bytes), skipping lock files.
+    fn dir_bytes(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        snapshot_dir_tree(dir)
+            .into_keys()
+            .filter(|rel| !rel.to_string_lossy().contains(".lock"))
+            .map(|rel| {
+                let bytes = fs::read(dir.join(&rel)).unwrap();
+                (rel, bytes)
+            })
+            .collect()
+    }
+
+    /// Writes 1..=30 with a fork back to 26 through both the inline append and the prepared
+    /// path; returns both stores.
+    fn write_both_paths(
+        opts: &ShipDiskStoreOptions,
+        sparse_finality: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir) {
+        let inline_dir = tempfile::tempdir().unwrap();
+        let prepared_dir = tempfile::tempdir().unwrap();
+        let mut inline = ShipDiskStore::open_with_options(inline_dir.path(), opts.clone()).unwrap();
+        let mut prepared =
+            ShipDiskStore::open_with_options(prepared_dir.path(), opts.clone()).unwrap();
+        let ctx = prepared.prepare_context();
+        let mut feed = |rec: &ShipBlockRecord, lib: BlockPosition| {
+            let a = inline.replace_or_append_with_lib(rec, lib).unwrap();
+            let p = ctx.prepare(rec, lib).unwrap();
+            let b = prepared.commit_prepared(rec, &p).unwrap();
+            assert_eq!(a, b, "rewind flag differs at block {}", rec.block_num);
+        };
+        for bn in 1u32..=30 {
+            let mut rec = make_realistic_ship_record(bn, 0x21);
+            if sparse_finality && bn % 5 == 0 {
+                rec.finality_data = None;
+            }
+            feed(&rec, lib_for(bn, 0x21));
+        }
+        // Fork switch: 26..=32 on a new branch.
+        for bn in 26u32..=32 {
+            let rec = make_realistic_ship_record(bn, 0x77);
+            feed(&rec, lib_for(bn, 0x21));
+        }
+        for bn in 1u32..=32 {
+            let mask = ShipStreamMask::ALL;
+            let via_get = prepared.get_block_filtered(bn, mask).unwrap();
+            let via_raw = prepared
+                .read_block_raw(bn, mask)
+                .unwrap()
+                .map(|raw| raw.decode().unwrap());
+            assert_eq!(via_get, via_raw, "raw read + decode differs at block {bn}");
+            assert_eq!(
+                via_get,
+                inline.get_block_filtered(bn, mask).unwrap(),
+                "stores differ at block {bn}"
+            );
+        }
+        drop(inline);
+        drop(prepared);
+        (inline_dir, prepared_dir)
+    }
+
+    #[test]
+    fn native_v1_prepare_commit_roundtrip_matches_append() {
+        let opts = ShipDiskStoreOptions {
+            format: ShipStorageFormat::NativeV1,
+            sync_on_append: false,
+            streams: ShipStreamMask::ALL,
+            ..ShipDiskStoreOptions::default()
+        };
+        let (inline_dir, prepared_dir) = write_both_paths(&opts, true);
+        let inline = dir_bytes(inline_dir.path());
+        assert!(inline.contains_key(Path::new(SHIP_LOG_FILENAME)));
+        assert_eq!(
+            inline,
+            dir_bytes(prepared_dir.path()),
+            "prepared NativeV1 records must be byte-identical on disk"
+        );
+    }
+
+    #[test]
+    fn spring_prepare_commit_roundtrip_matches_append() {
+        for zlib_level in [0u32, 1, 6] {
+            let opts = ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                stride: 10,
+                zlib_level,
+                sync_on_append: false,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            };
+            // Spring catalogs must stay contiguous, so every block carries every stream.
+            let framed_before =
+                crate::ship_store_spring::PREFRAMED_APPENDS.with(std::cell::Cell::get);
+            let (inline_dir, prepared_dir) = write_both_paths(&opts, false);
+            // Every prepared append took the pre-framed path (37 records x 3 catalogs), not the
+            // inline fallback, which would also produce identical bytes.
+            assert_eq!(
+                crate::ship_store_spring::PREFRAMED_APPENDS.with(std::cell::Cell::get)
+                    - framed_before,
+                37 * 3,
+                "prepared Spring appends fell back to inline encoding (level {zlib_level})"
+            );
+            let inline = dir_bytes(inline_dir.path());
+            assert!(
+                inline.len() >= 6,
+                "expected Spring catalogs, got {inline:?}"
+            );
+            assert_eq!(
+                inline,
+                dir_bytes(prepared_dir.path()),
+                "prepared Spring entries must be byte-identical on disk (level {zlib_level})"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_record_for_a_different_block_falls_back_to_inline_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ShipDiskStore::open_with_options(
+            tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV1,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap();
+        let ctx = store.prepare_context();
+        let rec1 = make_record(1, 0x10);
+        let rec2 = make_record(2, 0x10);
+        let stale = ctx.prepare(&rec2, lib_for(1, 0x10)).unwrap();
+        store.commit_prepared(&rec1, &stale).unwrap();
+        assert_eq!(store.get_block(1).unwrap(), Some(rec1));
+        assert_eq!(store.last_block_num(), Some(1));
+    }
+
+    fn open_bg_v1(dir: &Path) -> ShipDiskStore {
+        let mut store = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV1,
+                retain_blocks: Some(6),
+                sync_on_append: false,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap()
+        .with_compaction_slack(4);
+        store.set_background_compaction(true);
+        store
+    }
+
+    fn append_range(store: &mut ShipDiskStore, range: std::ops::RangeInclusive<u32>, salt: u8) {
+        for bn in range {
+            store
+                .replace_or_append_with_lib(
+                    &make_realistic_ship_record(bn, salt),
+                    lib_for(bn, salt),
+                )
+                .unwrap();
+        }
+    }
+
+    fn bg_tmp_files_exist(dir: &Path) -> bool {
+        dir.join(SHIP_LOG_BG_COMPACT_TMP_FILENAME).exists()
+            || dir.join(SHIP_INDEX_BG_COMPACT_TMP_FILENAME).exists()
+    }
+
+    #[test]
+    fn native_v1_background_mode_never_compacts_on_append() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = open_bg_v1(tmp.path());
+        append_range(&mut store, 100..=125, 0x31);
+        // 26 blocks >= 6 + 4: inline mode would have compacted, background mode only flags it.
+        assert_eq!(store.first_block_num(), Some(100));
+        assert_eq!(store.block_count(), 26);
+        assert!(store.background_compaction_due());
+        store.set_retain_blocks(Some(6)).unwrap();
+        assert_eq!(store.first_block_num(), Some(100));
+    }
+
+    #[test]
+    fn native_v1_compactor_carries_tail_appended_during_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = open_bg_v1(tmp.path());
+        append_range(&mut store, 100..=111, 0x32);
+        let log_before = fs::metadata(tmp.path().join(SHIP_LOG_FILENAME))
+            .unwrap()
+            .len();
+        let snapshot = store.begin_background_compaction().unwrap().expect("due");
+        let begin = snapshot.begin_block();
+        assert_eq!(begin, 106);
+        // Appended after the snapshot, before the copy.
+        append_range(&mut store, 112..=113, 0x32);
+        let staged = snapshot
+            .copy(&AtomicBool::new(false))
+            .unwrap()
+            .expect("not stopped");
+        // Appended while the copy is staged, before the swap.
+        append_range(&mut store, 114..=116, 0x32);
+        let ranges_before = (
+            store.trace_block_range(),
+            store.delta_block_range(),
+            store.finality_data_block_range(),
+        );
+        let outcome = store.finish_background_compaction(staged).unwrap();
+        assert_eq!(
+            outcome,
+            ShipCompactionOutcome::Swapped {
+                reclaimed_blocks: 6,
+                carried_tail_blocks: 5,
+            }
+        );
+        assert!(!bg_tmp_files_exist(tmp.path()));
+        assert_eq!(store.first_block_num(), Some(106));
+        assert_eq!(store.last_block_num(), Some(116));
+        assert_eq!(
+            (
+                store.trace_block_range(),
+                store.delta_block_range(),
+                store.finality_data_block_range(),
+            ),
+            ranges_before
+        );
+        assert!(
+            fs::metadata(tmp.path().join(SHIP_LOG_FILENAME))
+                .unwrap()
+                .len()
+                < log_before + 5 * 2048
+        );
+        let visible_begin = store.begin_block();
+        for bn in visible_begin..=116 {
+            assert_eq!(
+                store.get_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x32)),
+                "block {bn} after swap"
+            );
+        }
+        // Appends keep working on the swapped files, and a reopen agrees.
+        append_range(&mut store, 117..=118, 0x32);
+        drop(store);
+        let reopened = open_bg_v1(tmp.path());
+        assert_eq!(reopened.first_block_num(), Some(106));
+        assert_eq!(reopened.last_block_num(), Some(118));
+        assert!(!reopened.stats().index_rebuilt);
+        assert_eq!(reopened.stats().truncated_tail_bytes, 0);
+        for bn in reopened.begin_block()..=118 {
+            assert_eq!(
+                reopened.get_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x32))
+            );
+        }
+    }
+
+    #[test]
+    fn native_v1_compactor_aborts_on_concurrent_truncate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = open_bg_v1(tmp.path());
+        append_range(&mut store, 100..=111, 0x33);
+        let snapshot = store.begin_background_compaction().unwrap().expect("due");
+        let staged = snapshot
+            .copy(&AtomicBool::new(false))
+            .unwrap()
+            .expect("not stopped");
+        assert!(bg_tmp_files_exist(tmp.path()));
+        // Fork rewind while the copy is staged: the same offsets now hold other records.
+        append_range(&mut store, 110..=112, 0x44);
+        let outcome = store.finish_background_compaction(staged).unwrap();
+        assert_eq!(outcome, ShipCompactionOutcome::Aborted);
+        assert!(!bg_tmp_files_exist(tmp.path()));
+        assert_eq!(store.first_block_num(), Some(100));
+        assert_eq!(
+            store.get_block(110).unwrap(),
+            Some(make_realistic_ship_record(110, 0x44))
+        );
+
+        // A truncate between the snapshot and the copy is caught as well.
+        let snapshot = store.begin_background_compaction().unwrap().expect("due");
+        store.truncate_from(112).unwrap();
+        append_range(&mut store, 112..=112, 0x55);
+        let staged = snapshot.copy(&AtomicBool::new(false));
+        if let Ok(Some(staged)) = staged {
+            assert_eq!(
+                store.finish_background_compaction(staged).unwrap(),
+                ShipCompactionOutcome::Aborted
+            );
+        }
+        assert!(!bg_tmp_files_exist(tmp.path()));
+
+        // A fresh attempt with no interference succeeds.
+        let snapshot = store.begin_background_compaction().unwrap().expect("due");
+        let staged = snapshot
+            .copy(&AtomicBool::new(false))
+            .unwrap()
+            .expect("not stopped");
+        assert!(matches!(
+            store.finish_background_compaction(staged).unwrap(),
+            ShipCompactionOutcome::Swapped { .. }
+        ));
+        assert_eq!(store.first_block_num(), Some(107));
+        assert_eq!(
+            store.get_block(112).unwrap(),
+            Some(make_realistic_ship_record(112, 0x55))
+        );
+    }
+
+    #[test]
+    fn native_v1_store_refuses_writes_after_a_failed_compaction_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = open_bg_v1(tmp.path());
+        append_range(&mut store, 100..=102, 0x35);
+        store.mark_unusable("background compaction swap failed: test");
+        let rec = make_realistic_ship_record(103, 0x35);
+        let err = store
+            .replace_or_append_with_lib(&rec, lib_for(103, 0x35))
+            .unwrap_err();
+        assert!(err.to_string().contains("unusable"), "{err}");
+        assert!(store.truncate_from(101).is_err());
+        assert_eq!(store.last_block_num(), Some(102));
+        assert_eq!(
+            store.get_block(101).unwrap(),
+            Some(make_realistic_ship_record(101, 0x35))
+        );
+    }
+
+    #[test]
+    fn native_v1_compactor_copy_stops_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = open_bg_v1(tmp.path());
+        append_range(&mut store, 100..=111, 0x34);
+        let snapshot = store.begin_background_compaction().unwrap().expect("due");
+        assert!(snapshot.copy(&AtomicBool::new(true)).unwrap().is_none());
+        assert!(!bg_tmp_files_exist(tmp.path()));
+        assert_eq!(store.first_block_num(), Some(100));
     }
 }
 

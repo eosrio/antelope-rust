@@ -44,6 +44,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use antelope_primitives::Checksum256;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of pre-framed catalog appends on this thread (PRR-081): proves that the
+    /// compress-outside-the-lock path ran instead of the inline fallback.
+    pub(crate) static PREFRAMED_APPENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 use flate2::Compression;
 use flate2::bufread::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -1098,6 +1105,88 @@ fn zlib_inflate_bounded(
 // `finality_data_history`)
 // ============================================================================
 
+/// Per-stream Spring payloads framed by [`encode_spring_payload`] before the SHiP archive write
+/// lock is taken (PRR-081), so zlib compression never runs while readers wait on that lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpringFramedPayloads {
+    compression_level: u8,
+    traces: Option<Vec<u8>>,
+    deltas: Option<Vec<u8>>,
+    finality_data: Option<Vec<u8>>,
+}
+
+impl SpringFramedPayloads {
+    /// Frames the payloads of `record` for the streams enabled in `streams` at `level`.
+    pub fn encode(
+        record: &ShipBlockRecord,
+        level: u8,
+        streams: SpringStreamMask,
+    ) -> Result<Self, SpringShipError> {
+        let frame =
+            |enabled: bool, payload: Option<&[u8]>| -> Result<Option<Vec<u8>>, SpringShipError> {
+                match payload {
+                    Some(bytes) if enabled => encode_spring_payload(bytes, level).map(Some),
+                    _ => Ok(None),
+                }
+            };
+        Ok(Self {
+            compression_level: level,
+            traces: frame(
+                streams.contains(SpringStreamMask::TRACES),
+                record.traces.as_deref(),
+            )?,
+            deltas: frame(
+                streams.contains(SpringStreamMask::DELTAS),
+                record.deltas.as_deref(),
+            )?,
+            finality_data: frame(
+                streams.contains(SpringStreamMask::FINALITY_DATA),
+                record.finality_data.as_deref(),
+            )?,
+        })
+    }
+
+    fn for_stream(&self, stream: SpringShipStream) -> Option<&[u8]> {
+        match stream {
+            SpringShipStream::TraceHistory => self.traces.as_deref(),
+            SpringShipStream::ChainStateHistory => self.deltas.as_deref(),
+            SpringShipStream::FinalityDataHistory => self.finality_data.as_deref(),
+        }
+    }
+}
+
+/// One block's Spring entries read from disk but not yet inflated (PRR-081).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpringFramedBlock {
+    block_num: u32,
+    block_id: Checksum256,
+    prev_block_id: Option<Checksum256>,
+    traces: Option<Vec<u8>>,
+    deltas: Option<Vec<u8>>,
+    finality_data: Option<Vec<u8>>,
+}
+
+impl SpringFramedBlock {
+    /// Inflates the framed entries into a [`ShipBlockRecord`] (`raw_block` is always `None`).
+    pub fn decode(self) -> Result<ShipBlockRecord, SpringShipError> {
+        let block_num = self.block_num;
+        let inflate = |framed: Option<Vec<u8>>| -> Result<Option<Vec<u8>>, SpringShipError> {
+            framed
+                .map(|bytes| decode_spring_payload(&bytes, block_num).map(|(_, raw)| raw))
+                .transpose()
+        };
+        Ok(ShipBlockRecord {
+            block_num,
+            block_id: self.block_id,
+            prev_block_id: self.prev_block_id,
+            raw_block: None,
+            traces: inflate(self.traces)?,
+            deltas: inflate(self.deltas)?,
+            finality_data: inflate(self.finality_data)?,
+        })
+    }
+}
+
 /// Manages one Spring `state_history_log` catalog (`<stream>.log`/`.index` +
 /// `<retained_dir>/<stream>-<start>-<end>.log/.index`).
 #[derive(Debug)]
@@ -1462,6 +1551,63 @@ impl SpringShipCatalog {
         }
 
         let framed_payload = encode_spring_payload(raw_payload, self.compression_level)?;
+        self.append_framed_contiguous(block_num, block_id, &framed_payload, sync)
+    }
+
+    /// RFC 1950 zlib level this catalog encodes new entries with.
+    #[must_use]
+    pub const fn compression_level(&self) -> u8 {
+        self.compression_level
+    }
+
+    /// Appends one contiguous block entry whose payload was already framed by
+    /// [`encode_spring_payload`] (PRR-081: the zlib compression runs before the caller takes the
+    /// SHiP archive write lock). The bytes written are identical to
+    /// [`Self::append_with_sync`] with the same payload and compression level.
+    pub fn append_framed_with_sync(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        framed_payload: &[u8],
+        sync: bool,
+    ) -> Result<(), SpringShipError> {
+        self.ensure_writable()?;
+        validate_block_id(block_num, &block_id)?;
+        #[cfg(test)]
+        PREFRAMED_APPENDS.with(|n| n.set(n.get() + 1));
+        #[cfg(test)]
+        if self
+            .fail_append_at
+            .take_if(|&mut bn| bn == block_num)
+            .is_some()
+        {
+            return Err(SpringShipError::Io(io::Error::other(
+                "injected Spring SHiP catalog append failure",
+            )));
+        }
+        if let Some(last) = self.last_block_num() {
+            let expected = last.checked_add(1).ok_or_else(|| {
+                SpringShipError::Corrupt(format!("{}: block_num overflow", self.stream.name()))
+            })?;
+            if block_num != expected {
+                return Err(SpringShipError::NonContiguous {
+                    stream: self.stream.name(),
+                    expected,
+                    actual: block_num,
+                });
+            }
+        }
+        self.append_framed_contiguous(block_num, block_id, framed_payload, sync)
+    }
+
+    /// Writes an already framed, validated and contiguous entry.
+    fn append_framed_contiguous(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        framed_payload: &[u8],
+        sync: bool,
+    ) -> Result<(), SpringShipError> {
         let payload_size = framed_payload.len() as u64;
         if payload_size > MAX_ON_DISK_PAYLOAD_BYTES {
             return Err(SpringShipError::Corrupt(format!(
@@ -1480,7 +1626,7 @@ impl SpringShipCatalog {
             SPRING_LOG_HEADER_BYTES + framed_payload.len() + SPRING_ENTRY_TRAILER_BYTES;
         let mut record_buf = Vec::with_capacity(total_entry_len);
         record_buf.extend_from_slice(&header.encode());
-        record_buf.extend_from_slice(&framed_payload);
+        record_buf.extend_from_slice(framed_payload);
         record_buf.extend_from_slice(&entry_start_offset.to_le_bytes());
 
         // Single buffered write to `.log`, optional sync_data, then 8B `.index` write.
@@ -1712,6 +1858,20 @@ impl SpringShipCatalog {
         &self,
         block_num: u32,
     ) -> Result<Option<(Checksum256, SpringPayloadGeneration, Vec<u8>)>, SpringShipError> {
+        let Some((block_id, framed)) = self.read_entry_framed(block_num)? else {
+            return Ok(None);
+        };
+        let (generation, raw) = decode_spring_payload(&framed, block_num)?;
+        Ok(Some((block_id, generation, raw)))
+    }
+
+    /// Reads the still-compressed framed payload of `block_num` and checks the entry header and
+    /// trailer, without inflating it (PRR-081: callers decompress after releasing the SHiP
+    /// archive lock). Decode the result with [`decode_spring_payload`].
+    pub fn read_entry_framed(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(Checksum256, Vec<u8>)>, SpringShipError> {
         let Some(loc) = self.locate_block(block_num)? else {
             return Ok(None);
         };
@@ -1769,9 +1929,8 @@ impl SpringShipCatalog {
             )));
         }
 
-        let (generation, raw) =
-            decode_spring_payload(&framed_and_trailer[..payload_len], block_num)?;
-        Ok(Some((hdr.block_id, generation, raw)))
+        framed_and_trailer.truncate(payload_len);
+        Ok(Some((hdr.block_id, framed_and_trailer)))
     }
 
     // ---- Internal helpers ----
@@ -3783,6 +3942,19 @@ impl SpringShipStore {
         block_num: u32,
         mask: SpringStreamMask,
     ) -> Result<Option<ShipBlockRecord>, SpringShipError> {
+        self.read_block_streams_framed(block_num, mask)?
+            .map(SpringFramedBlock::decode)
+            .transpose()
+    }
+
+    /// Reads the still-compressed entries of the streams in `mask` for `block_num` (PRR-081):
+    /// all file reads and id checks happen here, while [`SpringFramedBlock::decode`] only
+    /// inflates, so a caller can decompress after releasing its SHiP archive lock.
+    pub fn read_block_streams_framed(
+        &self,
+        block_num: u32,
+        mask: SpringStreamMask,
+    ) -> Result<Option<SpringFramedBlock>, SpringShipError> {
         let mut block_id: Option<Checksum256> = None;
         let mut traces = None;
         let mut deltas = None;
@@ -3805,21 +3977,21 @@ impl SpringShipStore {
 
         if mask.contains(SpringStreamMask::TRACES)
             && let Some(cat) = self.traces.as_ref()
-            && let Some((id, bytes)) = cat.get_entry(block_num)?
+            && let Some((id, bytes)) = cat.read_entry_framed(block_num)?
         {
             merge_id(id)?;
             traces = Some(bytes);
         }
         if mask.contains(SpringStreamMask::DELTAS)
             && let Some(cat) = self.deltas.as_ref()
-            && let Some((id, bytes)) = cat.get_entry(block_num)?
+            && let Some((id, bytes)) = cat.read_entry_framed(block_num)?
         {
             merge_id(id)?;
             deltas = Some(bytes);
         }
         if mask.contains(SpringStreamMask::FINALITY_DATA)
             && let Some(cat) = self.finality.as_ref()
-            && let Some((id, bytes)) = cat.get_entry(block_num)?
+            && let Some((id, bytes)) = cat.read_entry_framed(block_num)?
         {
             merge_id(id)?;
             finality_data = Some(bytes);
@@ -3833,11 +4005,10 @@ impl SpringShipStore {
         };
 
         let prev_block_id = self.get_prev_block_id(block_num)?;
-        Ok(Some(ShipBlockRecord {
+        Ok(Some(SpringFramedBlock {
             block_num,
             block_id,
             prev_block_id,
-            raw_block: None,
             traces,
             deltas,
             finality_data,
@@ -3870,7 +4041,28 @@ impl SpringShipStore {
             self.truncate_from(record.block_num)?;
         }
 
-        self.append_inner(record, last_irreversible, None)?;
+        self.append_inner(record, last_irreversible, None, None)?;
+        Ok(rewound)
+    }
+
+    /// [`Self::replace_or_append_with_lib`] with payloads already framed by
+    /// [`SpringFramedPayloads::encode`] outside the caller's lock (PRR-081). A catalog whose
+    /// payload is missing from `framed`, or whose compression level differs, encodes its
+    /// payload here instead, so the bytes on disk are always the same as the unframed path.
+    pub fn replace_or_append_framed_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        framed: &SpringFramedPayloads,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, SpringShipError> {
+        self.validate_record(record, true)?;
+        let rewound = self
+            .max_catalog_tip()
+            .is_some_and(|last| record.block_num <= last);
+        if rewound {
+            self.truncate_from(record.block_num)?;
+        }
+        self.append_inner(record, last_irreversible, None, Some(framed))?;
         Ok(rewound)
     }
 
@@ -3881,7 +4073,7 @@ impl SpringShipStore {
         last_irreversible: BlockPosition,
     ) -> Result<(), SpringShipError> {
         self.validate_record(record, false)?;
-        self.append_inner(record, last_irreversible, None)
+        self.append_inner(record, last_irreversible, None, None)
     }
 
     /// Appends a contiguous [`ShipBlockRecord`] with explicit durability `sync` control.
@@ -3892,7 +4084,7 @@ impl SpringShipStore {
         sync: bool,
     ) -> Result<(), SpringShipError> {
         self.validate_record(record, false)?;
-        self.append_inner(record, last_irreversible, Some(sync))
+        self.append_inner(record, last_irreversible, Some(sync), None)
     }
 
     /// Fork-safely truncates all open catalogs from `from_block_num` onward (including
@@ -4145,6 +4337,7 @@ impl SpringShipStore {
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
         sync_override: Option<bool>,
+        framed: Option<&SpringFramedPayloads>,
     ) -> Result<(), SpringShipError> {
         let mut attempted: Vec<(SpringShipStream, Option<u32>)> = Vec::with_capacity(3);
         for stream in SPRING_SHIP_STREAMS {
@@ -4166,7 +4359,18 @@ impl SpringShipStore {
             };
             attempted.push((stream, cat.last_block_num()));
             let sync = sync_override.unwrap_or(cat.sync_on_append);
-            let appended = cat.append_with_sync(record.block_num, record.block_id, bytes, sync);
+            let pre_framed = framed
+                .filter(|f| f.compression_level == cat.compression_level())
+                .and_then(|f| f.for_stream(stream));
+            let appended = match pre_framed {
+                Some(framed_bytes) => cat.append_framed_with_sync(
+                    record.block_num,
+                    record.block_id,
+                    framed_bytes,
+                    sync,
+                ),
+                None => cat.append_with_sync(record.block_num, record.block_id, bytes, sync),
+            };
             if let Err(err) = appended {
                 self.rollback_partial_append(record.block_num, &attempted);
                 return Err(err);

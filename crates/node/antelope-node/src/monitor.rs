@@ -2018,7 +2018,7 @@ impl TelemetryHub {
 
 /// Renders the SHiP writer progress series (PRR-062).
 fn render_ship_writer_metrics(out: &mut String, p: &ShipWriterProgress) {
-    let series: [(&str, &str, &str, u64); 4] = [
+    let series: [(&str, &str, &str, u64); 8] = [
         (
             "antelope_ship_head_block_num",
             "Highest block recorded in the SHiP archive.",
@@ -2043,12 +2043,45 @@ fn render_ship_writer_metrics(out: &mut String, p: &ShipWriterProgress) {
             "counter",
             p.write_failures,
         ),
+        (
+            "antelope_ship_read_errors_total",
+            "SHiP history disk reads (block or block-id lookups) that failed (PRR-081).",
+            "counter",
+            p.read_errors_total,
+        ),
+        (
+            "antelope_ship_compaction_pending",
+            "1 while a background native-v1 SHiP retention compaction is due and not finished (PRR-081).",
+            "gauge",
+            u64::from(p.compaction_pending),
+        ),
+        (
+            "antelope_ship_compactions_total",
+            "Background native-v1 SHiP retention compactions that replaced the history files (PRR-081).",
+            "counter",
+            p.compactions_total,
+        ),
+        (
+            "antelope_ship_compaction_failures_total",
+            "Background native-v1 SHiP retention compactions that failed (PRR-081).",
+            "counter",
+            p.compaction_failures_total,
+        ),
     ];
     for (name, help, kind, value) in series {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} {kind}");
         let _ = writeln!(out, "{name} {value}");
     }
+    #[allow(clippy::cast_precision_loss)]
+    let last_compaction_secs = p.compaction_last_duration_us as f64 / 1_000_000.0;
+    let name = "antelope_ship_compaction_last_duration_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of the last completed background native-v1 SHiP retention compaction (PRR-081)."
+    );
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    let _ = writeln!(out, "{name} {last_compaction_secs}");
 }
 
 /// Renders the P2P resource-guard series (PRR-050 inbound byte budget, PRR-051 outbound
@@ -5624,6 +5657,15 @@ mod tests {
         assert!(prom.contains("antelope_ship_writer_queue_depth 0"));
         assert!(prom.contains("# TYPE antelope_ship_write_failures_total counter"));
         assert!(prom.contains("antelope_ship_write_failures_total 0"));
+        // PRR-081 read and background compaction series.
+        assert!(prom.contains("# TYPE antelope_ship_read_errors_total counter"));
+        assert!(prom.contains("antelope_ship_read_errors_total 0"));
+        assert!(prom.contains("# TYPE antelope_ship_compaction_pending gauge"));
+        assert!(prom.contains("antelope_ship_compaction_pending 0"));
+        assert!(prom.contains("antelope_ship_compactions_total 0"));
+        assert!(prom.contains("antelope_ship_compaction_failures_total 0"));
+        assert!(prom.contains("# TYPE antelope_ship_compaction_last_duration_seconds gauge"));
+        assert!(prom.contains("antelope_ship_compaction_last_duration_seconds 0"));
     }
 }
 

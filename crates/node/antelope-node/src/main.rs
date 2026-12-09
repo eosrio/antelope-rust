@@ -1119,6 +1119,11 @@ pub struct RunNodeArgs {
     #[arg(long, allow_hyphen_values = true, value_name = "unlimited|N")]
     pub ship_retain_blocks: Option<ShipRetainBlocks>,
 
+    /// Minimum seconds between two background native-v1 SHiP retention compactions
+    /// (default: 300; 0 = compact as soon as the retention slack is reached).
+    #[arg(long, value_name = "SECS")]
+    pub ship_compaction_min_interval_secs: Option<u64>,
+
     /// Directory for periodic and on-demand atomic v8 snapshot exports.
     #[arg(long, value_name = "DIR")]
     pub snapshot_dir: Option<PathBuf>,
@@ -1321,6 +1326,7 @@ impl RunNodeArgs {
             state_commitment_hook: self.state_commitment_hook,
             finality_data_history: self.finality_data_history,
             ship_retain_blocks: self.ship_retain_blocks,
+            ship_compaction_min_interval_secs: self.ship_compaction_min_interval_secs,
             snapshot_dir: self.snapshot_dir,
             snapshot_interval_blocks: self.snapshot_interval_blocks,
             enable_admin_snapshot_api: self.enable_admin_snapshot_api,

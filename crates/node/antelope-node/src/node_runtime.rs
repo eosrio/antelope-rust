@@ -127,8 +127,8 @@ use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node
 use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, ShipArchive,
-    ShipBlockLookup, ShipBlockRecord, ShipServer, ShipServerConfig, ShipServerHandle,
-    ShipWriteBarrier, ShipWriterFault,
+    ShipBlockLookup, ShipBlockRecord, ShipCompactorFatalHook, ShipCompactorHandle, ShipServer,
+    ShipServerConfig, ShipServerHandle, ShipWriteBarrier, ShipWriterFault,
 };
 use crate::ship_store::{
     HYBRID_CUTOFF_FILENAME as SHIP_HYBRID_CUTOFF_FILENAME, ShipDiskStore, ShipDiskStoreOptions,
@@ -6310,6 +6310,8 @@ struct ShipWriterHandle {
     barrier: Arc<ShipWriteBarrier>,
     thread: Option<ThreadJoinHandle<()>>,
     critical_failure: Arc<CriticalFailureSlot>,
+    /// Background `NativeV1` retention compactor (PRR-081), stopped after the writer drains.
+    compactor: Option<ShipCompactorHandle>,
 }
 
 impl ShipWriterHandle {
@@ -6376,7 +6378,21 @@ impl ShipWriterHandle {
             barrier,
             thread: Some(thread),
             critical_failure,
+            compactor: None,
         })
+    }
+
+    /// Moves `NativeV1` retention compaction off the SHiP append path onto the
+    /// `antelope-ship-compactor` thread (PRR-081). A swap failure that leaves the history
+    /// inconsistent is a critical failure, like a SHiP write failure.
+    fn start_compactor(&mut self, archive: &ShipArchive, min_interval: Duration) -> Result<()> {
+        let failure = Arc::clone(&self.critical_failure);
+        let on_fatal: ShipCompactorFatalHook =
+            Arc::new(move |message: String| failure.record("antelope-ship-compactor", message));
+        self.compactor = archive
+            .start_background_compactor(min_interval, Some(on_fatal))
+            .context("failed spawning dedicated antelope-ship-compactor OS thread")?;
+        Ok(())
     }
 
     /// First latched SHiP writer failure (PRR-062).
@@ -6428,6 +6444,12 @@ impl ShipWriterHandle {
                 "antelope-ship-writer",
                 panic_payload_message(payload.as_ref()),
             );
+        }
+        // Stop the compactor only once the writer has drained its queue (PRR-081): stopping
+        // it hands retention compaction back to the append path, so a drain after that would
+        // run a full inline compaction under the archive write lock during shutdown.
+        if let Some(compactor) = self.compactor.take() {
+            compactor.shutdown();
         }
     }
 }
@@ -6779,6 +6801,127 @@ mod prr059_ship_writer_tests {
         assert!(failure.get().is_none());
         assert_eq!(archive.writer_progress().head_block_num, 10);
         assert_eq!(archive.writer_progress().queue_depth, 0);
+    }
+
+    /// PRR-081: at shutdown the SHiP writer drains its queue while the background compactor
+    /// is still attached, so the drain never runs a full inline retention compaction under
+    /// the archive write lock.
+    #[test]
+    fn prr081_shutdown_drain_never_compacts_inline() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let disk = ShipDiskStore::open_with_config(
+            tmp.path(),
+            crate::ship_store::ShipDiskStoreConfig {
+                retain_blocks: Some(6),
+                sync_on_append: false,
+            },
+        )
+        .expect("open disk store")
+        .with_compaction_slack(4);
+        let barrier = ShipWriteBarrier::new();
+        let archive = ShipArchive::with_disk_store(
+            Checksum256::from_bytes([0x42; 32]),
+            0,
+            true,
+            true,
+            true,
+            disk,
+        )
+        .with_write_barrier(Arc::clone(&barrier));
+        let failure = CriticalFailureSlot::new();
+        let mut writer = ShipWriterHandle::spawn(
+            archive.clone(),
+            Arc::clone(&barrier),
+            OPTS,
+            Arc::clone(&failure),
+        )
+        .expect("spawn writer");
+        // One run now, then none for an hour: compaction stays pending through the drain.
+        writer
+            .start_compactor(&archive, Duration::from_secs(3600))
+            .expect("start compactor");
+
+        let append = |bn: u32| {
+            let payload = |tag: u8| Some(vec![tag ^ (bn as u8); 512]);
+            let record = ShipBlockRecord {
+                block_num: bn,
+                block_id: id_for_num(bn, 0x77),
+                prev_block_id: (bn > 1).then(|| id_for_num(bn - 1, 0x77)),
+                raw_block: payload(0x01),
+                traces: payload(0x02),
+                deltas: payload(0x03),
+                finality_data: payload(0x04),
+            };
+            let pos = BlockPosition {
+                block_num: bn,
+                block_id: record.block_id,
+            };
+            archive
+                .try_record_block(record, pos, pos)
+                .expect("record block");
+        };
+        for bn in 1..=12 {
+            append(bn);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while archive.writer_progress().compactions_total == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "first background compaction never ran"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut next = 13;
+        while !archive.writer_progress().compaction_pending {
+            append(next);
+            next += 1;
+            assert!(next < 100, "compaction never became due again");
+        }
+        assert_eq!(archive.writer_progress().compactions_total, 1);
+        let first_before = archive.disk_stats().expect("disk stats").first_block_num;
+
+        // Hold the queued job on the writer, after compression and before the write lock,
+        // until the shutdown has started.
+        let (entered_tx, entered_rx) = std_mpsc::channel::<u32>();
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let job_block = next;
+        archive.set_after_prepare_hook_for_test(Arc::new(move |bn: u32| {
+            if bn == job_block {
+                let _ = entered_tx.lock().unwrap().send(bn);
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+            }
+        }));
+        writer
+            .enqueue(block_job(job_block, true))
+            .expect("enqueue job");
+        assert_eq!(
+            entered_rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("writer reached the job"),
+            job_block
+        );
+        let shutdown = std::thread::spawn(move || writer.shutdown_and_join());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !barrier.shutdown_requested() {
+            assert!(Instant::now() < deadline, "shutdown never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release_tx.send(()).expect("release writer");
+        shutdown.join().expect("shutdown thread");
+
+        assert!(failure.get().is_none());
+        assert!(archive.get_block(job_block).is_some(), "drained job stored");
+        assert_eq!(
+            archive.disk_stats().expect("disk stats").first_block_num,
+            first_before,
+            "the shutdown drain compacted inline"
+        );
+        assert_eq!(archive.writer_progress().compactions_total, 1);
     }
 
     /// PRR-062: the error returned for a fatal local SHiP or block log failure is a local
@@ -7879,7 +8022,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let archive = archive
                 .with_block_lookup(block_lookup)
                 .with_write_barrier(Arc::clone(&barrier));
-            let writer = ShipWriterHandle::spawn(
+            let mut writer = ShipWriterHandle::spawn(
                 archive.clone(),
                 barrier,
                 ShipWriterOptions {
@@ -7890,6 +8033,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     trace_debug_mode: storage_cfg.ship_trace_history_debug_mode,
                 },
                 Arc::clone(&critical_failure),
+            )?;
+            writer.start_compactor(
+                &archive,
+                Duration::from_secs(storage_cfg.ship_compaction_min_interval_secs),
             )?;
             (Some(archive), Some(writer))
         } else {
