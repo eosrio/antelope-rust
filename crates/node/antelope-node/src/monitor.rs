@@ -2083,6 +2083,47 @@ fn render_ship_writer_metrics(out: &mut String, p: &ShipWriterProgress) {
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name} {last_compaction_secs}");
     render_ship_durability_metrics(out, p);
+    render_ship_read_metrics(out, p);
+}
+
+/// Renders the PRR-081 SHiP session read series.
+fn render_ship_read_metrics(out: &mut String, p: &ShipWriterProgress) {
+    let gauges: [(&str, &str, u64); 2] = [
+        (
+            "antelope_ship_sessions",
+            "Connected SHiP WebSocket sessions (PRR-081).",
+            p.sessions,
+        ),
+        (
+            "antelope_ship_reads_inflight",
+            "SHiP session read batches running on the blocking pool, bounded by [ship].max_concurrent_reads (PRR-081).",
+            p.reads_inflight,
+        ),
+    ];
+    for (name, help, value) in gauges {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let name = "antelope_ship_read_batch_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Time one SHiP session read batch spent reading, decoding and encoding blocks on the blocking pool (PRR-081)."
+    );
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    let mut cumulative = 0u64;
+    for (bound, count) in crate::ship_server::SHIP_READ_BATCH_BUCKETS_SECONDS
+        .iter()
+        .zip(p.read_batch_bucket_counts)
+    {
+        cumulative = cumulative.saturating_add(count);
+        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", p.read_batch_count);
+    #[allow(clippy::cast_precision_loss)]
+    let sum_secs = p.read_batch_sum_us as f64 / 1_000_000.0;
+    let _ = writeln!(out, "{name}_sum {sum_secs}");
+    let _ = writeln!(out, "{name}_count {}", p.read_batch_count);
 }
 
 /// Renders the PRR-074 SHiP durability series and the SHIP-FRESH-STATE gauge.
@@ -5733,6 +5774,29 @@ mod tests {
         assert!(prom.contains("# TYPE antelope_ship_cap_lag_blocks gauge"));
         assert!(prom.contains("antelope_ship_cap_lag_blocks 7"));
         assert!(prom.contains("antelope_ship_chain_state_missing_base 1"));
+    }
+
+    /// PRR-081 phase B: the SHiP session, in-flight read and read batch series are exported
+    /// with the SHiP series.
+    #[test]
+    fn prr081_prometheus_exports_ship_session_read_series() {
+        let hub = TelemetryHub::new(test_init());
+        let archive = ShipArchive::new(Checksum256::from_bytes([0x11; 32]), 8, true, true, true);
+        archive.record_read_batch(std::time::Duration::from_micros(300));
+        archive.record_read_batch(std::time::Duration::from_millis(40));
+        hub.attach_ship_archive(archive);
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_ship_sessions gauge"));
+        assert!(prom.contains("antelope_ship_sessions 0"));
+        assert!(prom.contains("# TYPE antelope_ship_reads_inflight gauge"));
+        assert!(prom.contains("antelope_ship_reads_inflight 0"));
+        assert!(prom.contains("# TYPE antelope_ship_read_batch_seconds histogram"));
+        assert!(prom.contains("antelope_ship_read_batch_seconds_bucket{le=\"0.0005\"} 1"));
+        assert!(prom.contains("antelope_ship_read_batch_seconds_bucket{le=\"0.025\"} 1"));
+        assert!(prom.contains("antelope_ship_read_batch_seconds_bucket{le=\"0.05\"} 2"));
+        assert!(prom.contains("antelope_ship_read_batch_seconds_bucket{le=\"+Inf\"} 2"));
+        assert!(prom.contains("antelope_ship_read_batch_seconds_count 2"));
+        assert!(prom.contains("antelope_ship_read_batch_seconds_sum 0.0403"));
     }
 }
 

@@ -5515,6 +5515,9 @@ impl NodeRuntime {
             let mut ship_cfg = ShipServerConfig::new(listen_addr);
             ship_cfg.io_timeout = config.io_timeout;
             ship_cfg.finality_data_history = config.finality_data_history;
+            ship_cfg.max_concurrent_reads = storage_cfg.ship_max_concurrent_reads;
+            ship_cfg.read_batch_max_blocks = storage_cfg.ship_read_batch_max_blocks;
+            ship_cfg.read_batch_max_bytes = storage_cfg.ship_read_batch_max_bytes;
             let handle = ShipServer::bind(ship_cfg, archive)
                 .await
                 .with_context(|| format!("failed binding SHiP server on {listen_addr}"))?;

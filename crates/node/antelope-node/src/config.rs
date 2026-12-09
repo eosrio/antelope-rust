@@ -38,6 +38,8 @@ use crate::reversible_wal::{
 };
 use crate::ship_server::{
     DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS,
+    DEFAULT_SHIP_MAX_CONCURRENT_READS, DEFAULT_SHIP_READ_BATCH_MAX_BLOCKS,
+    DEFAULT_SHIP_READ_BATCH_MAX_BYTES,
 };
 use crate::ship_store::ShipStorageFormat;
 use crate::ship_store_spring::{DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL};
@@ -522,6 +524,14 @@ pub struct ShipConfigSection {
     /// Minimum seconds between two background `native-v1` retention compactions (default:
     /// `300`; `0` = compact as soon as the retention slack is reached).
     pub compaction_min_interval_secs: Option<u64>,
+    /// SHiP session read batches running at once across all clients (default: `0` =
+    /// `min(CPUs, 4)`, PRR-081).
+    pub max_concurrent_reads: Option<usize>,
+    /// Most `get_blocks_result` frames one SHiP session read batch builds (default: `16`).
+    pub read_batch_max_blocks: Option<u32>,
+    /// A SHiP session read batch stops once its frames reach this many bytes (default:
+    /// `8388608`).
+    pub read_batch_max_bytes: Option<usize>,
     /// Existing Spring `state-history/` directory mounted strictly read-only (`hybrid` only).
     pub spring_dir: Option<PathBuf>,
     /// Optional Spring `retained_dir` override for read-only Spring segments (`hybrid` only).
@@ -574,6 +584,13 @@ pub struct NodeStorageConfig {
     /// Minimum seconds between two background `NativeV1` SHiP retention compactions
     /// (default `300`, PRR-081).
     pub ship_compaction_min_interval_secs: u64,
+    /// SHiP session read batches running at once across all clients (`0` = `min(CPUs, 4)`,
+    /// PRR-081).
+    pub ship_max_concurrent_reads: usize,
+    /// Most `get_blocks_result` frames one SHiP session read batch builds (PRR-081).
+    pub ship_read_batch_max_blocks: u32,
+    /// A SHiP session read batch stops once its frames reach this many bytes (PRR-081).
+    pub ship_read_batch_max_bytes: usize,
     /// Spring `--delete-state-history`: delete the stored SHiP history at startup (PRR-074).
     /// It is the only full wipe; `--reset-from-snapshot` keeps the history through the
     /// snapshot head. Default `false`.
@@ -613,6 +630,9 @@ impl Default for NodeStorageConfig {
             ship_spring_retained_dir: None,
             ship_hybrid_cutoff_block: None,
             ship_compaction_min_interval_secs: DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS,
+            ship_max_concurrent_reads: DEFAULT_SHIP_MAX_CONCURRENT_READS,
+            ship_read_batch_max_blocks: DEFAULT_SHIP_READ_BATCH_MAX_BLOCKS,
+            ship_read_batch_max_bytes: DEFAULT_SHIP_READ_BATCH_MAX_BYTES,
             ship_delete_state_history: false,
             legacy_v1_empty_default: false,
             reversible_wal_dir: None,
@@ -1049,6 +1069,9 @@ pub struct RunCliOverrides {
     pub finality_data_history: Option<bool>,
     pub ship_retain_blocks: Option<ShipRetainBlocks>,
     pub ship_compaction_min_interval_secs: Option<u64>,
+    pub ship_max_concurrent_reads: Option<usize>,
+    pub ship_read_batch_max_blocks: Option<u32>,
+    pub ship_read_batch_max_bytes: Option<usize>,
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_interval_blocks: Option<u64>,
     pub enable_admin_snapshot_api: Option<bool>,
@@ -1228,6 +1251,9 @@ pub struct ResolvedRunOptions {
     pub finality_data_history: bool,
     pub ship_retain_blocks: usize,
     pub ship_compaction_min_interval_secs: u64,
+    pub ship_max_concurrent_reads: usize,
+    pub ship_read_batch_max_blocks: u32,
+    pub ship_read_batch_max_bytes: usize,
     /// `--delete-state-history` (PRR-074).
     pub ship_delete_state_history: bool,
     pub snapshot_dir: Option<PathBuf>,
@@ -1296,6 +1322,9 @@ impl ResolvedRunOptions {
             ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
             ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
             ship_compaction_min_interval_secs: self.ship_compaction_min_interval_secs,
+            ship_max_concurrent_reads: self.ship_max_concurrent_reads,
+            ship_read_batch_max_blocks: self.ship_read_batch_max_blocks,
+            ship_read_batch_max_bytes: self.ship_read_batch_max_bytes,
             ship_delete_state_history: self.ship_delete_state_history,
             legacy_v1_empty_default: false,
             reversible_wal_dir: self.reversible_wal_dir.clone(),
@@ -1364,6 +1393,12 @@ impl fmt::Debug for ResolvedRunOptions {
                 "ship_compaction_min_interval_secs",
                 &self.ship_compaction_min_interval_secs,
             )
+            .field("ship_max_concurrent_reads", &self.ship_max_concurrent_reads)
+            .field(
+                "ship_read_batch_max_blocks",
+                &self.ship_read_batch_max_blocks,
+            )
+            .field("ship_read_batch_max_bytes", &self.ship_read_batch_max_bytes)
             .field("ship_delete_state_history", &self.ship_delete_state_history)
             .field("snapshot_dir", &self.snapshot_dir)
             .field("snapshot_interval_blocks", &self.snapshot_interval_blocks)
@@ -1670,6 +1705,26 @@ pub fn resolve_run_options(
         .producer
         .max_reversible_blocks
         .unwrap_or(crate::producer::DEFAULT_MAX_REVERSIBLE_BLOCKS);
+    let ship_max_concurrent_reads = cli
+        .ship_max_concurrent_reads
+        .or(cfg.ship.max_concurrent_reads)
+        .unwrap_or(DEFAULT_SHIP_MAX_CONCURRENT_READS);
+    let ship_read_batch_max_blocks = cli
+        .ship_read_batch_max_blocks
+        .or(cfg.ship.read_batch_max_blocks)
+        .unwrap_or(DEFAULT_SHIP_READ_BATCH_MAX_BLOCKS);
+    anyhow::ensure!(
+        ship_read_batch_max_blocks >= 1,
+        "[ship].read_batch_max_blocks must be >= 1"
+    );
+    let ship_read_batch_max_bytes = cli
+        .ship_read_batch_max_bytes
+        .or(cfg.ship.read_batch_max_bytes)
+        .unwrap_or(DEFAULT_SHIP_READ_BATCH_MAX_BYTES);
+    anyhow::ensure!(
+        ship_read_batch_max_bytes >= 1,
+        "[ship].read_batch_max_bytes must be >= 1"
+    );
 
     // PRR-012: Spring `max-transaction-time` and `read-only-threads` resolution.
     let max_transaction_time_ms = cli
@@ -1796,6 +1851,9 @@ pub fn resolve_run_options(
             .ship_compaction_min_interval_secs
             .or(cfg.ship.compaction_min_interval_secs)
             .unwrap_or(DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS),
+        ship_max_concurrent_reads,
+        ship_read_batch_max_blocks,
+        ship_read_batch_max_bytes,
         ship_delete_state_history: cli.delete_state_history,
         snapshot_dir: cli.snapshot_dir.or(cfg.snapshots.dir),
         snapshot_interval_blocks: cli
@@ -3634,6 +3692,72 @@ dir = \"data/ship\"
         )
         .expect("cli resolves");
         assert_eq!(resolved.ship_compaction_min_interval_secs, 0);
+    }
+
+    /// PRR-081 phase B: the SHiP session read tunables default, come from `[ship]`, are
+    /// overridden by the command line, reach the storage config, and reject zero batch sizes.
+    #[test]
+    fn resolves_ship_session_read_tunables() {
+        let base = "[chain]
+spec = \"specs/alcor-testnet.toml\"
+[ship]
+dir = \"data/ship\"
+";
+        let resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base).expect("valid TOML")),
+            RunCliOverrides::default(),
+        )
+        .expect("default resolves");
+        let storage = resolved.storage_config();
+        assert_eq!(storage.ship_max_concurrent_reads, 0);
+        assert_eq!(storage.ship_read_batch_max_blocks, 16);
+        assert_eq!(storage.ship_read_batch_max_bytes, 8 * 1024 * 1024);
+        let defaults = NodeStorageConfig::default();
+        assert_eq!(defaults.ship_max_concurrent_reads, 0);
+        assert_eq!(defaults.ship_read_batch_max_blocks, 16);
+        assert_eq!(defaults.ship_read_batch_max_bytes, 8 * 1024 * 1024);
+
+        let toml_cfg = NodeConfigFile::from_toml_str(&format!(
+            "{base}max_concurrent_reads = 2
+read_batch_max_blocks = 4
+read_batch_max_bytes = 65536
+"
+        ))
+        .expect("valid TOML");
+        let storage = resolve_run_options(Some(toml_cfg.clone()), RunCliOverrides::default())
+            .expect("toml resolves")
+            .storage_config();
+        assert_eq!(storage.ship_max_concurrent_reads, 2);
+        assert_eq!(storage.ship_read_batch_max_blocks, 4);
+        assert_eq!(storage.ship_read_batch_max_bytes, 65_536);
+
+        let storage = resolve_run_options(
+            Some(toml_cfg.clone()),
+            RunCliOverrides {
+                ship_max_concurrent_reads: Some(8),
+                ship_read_batch_max_blocks: Some(1),
+                ship_read_batch_max_bytes: Some(1024),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("cli resolves")
+        .storage_config();
+        assert_eq!(storage.ship_max_concurrent_reads, 8);
+        assert_eq!(storage.ship_read_batch_max_blocks, 1);
+        assert_eq!(storage.ship_read_batch_max_bytes, 1024);
+
+        for cli in [
+            RunCliOverrides {
+                ship_read_batch_max_blocks: Some(0),
+                ..RunCliOverrides::default()
+            },
+            RunCliOverrides {
+                ship_read_batch_max_bytes: Some(0),
+                ..RunCliOverrides::default()
+            },
+        ] {
+            assert!(resolve_run_options(Some(toml_cfg.clone()), cli).is_err());
+        }
     }
 
     #[test]

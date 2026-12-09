@@ -1130,6 +1130,20 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "SECS")]
     pub ship_compaction_min_interval_secs: Option<u64>,
 
+    /// SHiP session read batches running at once across all clients (default: 0 =
+    /// min(CPUs, 4)).
+    #[arg(long, value_name = "N")]
+    pub ship_max_concurrent_reads: Option<usize>,
+
+    /// Most get_blocks_result frames one SHiP session read batch builds (default: 16).
+    #[arg(long, value_name = "N")]
+    pub ship_read_batch_max_blocks: Option<u32>,
+
+    /// A SHiP session read batch stops once its frames reach this many bytes
+    /// (default: 8388608).
+    #[arg(long, value_name = "BYTES")]
+    pub ship_read_batch_max_bytes: Option<usize>,
+
     /// Directory for periodic and on-demand atomic v8 snapshot exports.
     #[arg(long, value_name = "DIR")]
     pub snapshot_dir: Option<PathBuf>,
@@ -1334,6 +1348,9 @@ impl RunNodeArgs {
             finality_data_history: self.finality_data_history,
             ship_retain_blocks: self.ship_retain_blocks,
             ship_compaction_min_interval_secs: self.ship_compaction_min_interval_secs,
+            ship_max_concurrent_reads: self.ship_max_concurrent_reads,
+            ship_read_batch_max_blocks: self.ship_read_batch_max_blocks,
+            ship_read_batch_max_bytes: self.ship_read_batch_max_bytes,
             snapshot_dir: self.snapshot_dir,
             snapshot_interval_blocks: self.snapshot_interval_blocks,
             enable_admin_snapshot_api: self.enable_admin_snapshot_api,

@@ -56,6 +56,33 @@ pub const DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY: usize = 64;
 /// (`[ship].compaction_min_interval_secs`, PRR-081).
 pub const DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS: u64 = 300;
 
+/// Default `[ship].max_concurrent_reads`: `0` resolves to `min(available CPUs, 4)` SHiP
+/// session read batches running at once on the blocking pool (PRR-081).
+pub const DEFAULT_SHIP_MAX_CONCURRENT_READS: usize = 0;
+
+/// Upper bound of the automatic `[ship].max_concurrent_reads` value (PRR-081).
+const AUTO_SHIP_MAX_CONCURRENT_READS: usize = 4;
+
+/// Default `[ship].read_batch_max_blocks`: most `get_blocks_result` frames one session read
+/// batch builds off the async workers (PRR-081).
+pub const DEFAULT_SHIP_READ_BATCH_MAX_BLOCKS: u32 = 16;
+
+/// Default `[ship].read_batch_max_bytes`: a session read batch stops once its encoded frames
+/// reach this size (`8 MiB`, PRR-081). A batch always carries at least one frame.
+pub const DEFAULT_SHIP_READ_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Upper bounds, in seconds, of the finite `antelope_ship_read_batch_seconds` buckets.
+pub const SHIP_READ_BATCH_BUCKETS_SECONDS: [f64; SHIP_READ_BATCH_BUCKETS] = [
+    0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+];
+
+/// Number of finite buckets of `antelope_ship_read_batch_seconds` (PRR-081).
+pub const SHIP_READ_BATCH_BUCKETS: usize = 12;
+
+/// Client frames decoded ahead of the session loop. The WebSocket reader runs as its own task
+/// so a frame is never cut in half when the session loop wakes up for something else.
+const INBOUND_MESSAGE_QUEUE: usize = 4;
+
 /// Hard upper bound on HTTP WebSocket upgrade request header bytes (`16 KiB`).
 const MAX_HTTP_HANDSHAKE_BYTES: usize = 16 * 1024;
 
@@ -1721,6 +1748,8 @@ struct ShipArchiveTestHooks {
     before_compaction_swap: TestHookSlot,
     /// Runs on the compactor after the snapshot, before the unlocked copy.
     before_compaction_copy: TestHookSlot,
+    /// Runs before every block-id lookup, with no lock held (PRR-081 session read tests).
+    block_id_lookup: TestHookSlot,
 }
 
 #[cfg(test)]
@@ -1896,6 +1925,42 @@ struct ShipProgressCounters {
     chain_state_missing_base: AtomicBool,
     /// Test failpoint: the next disk sync fails (PRR-074).
     fail_next_sync: AtomicBool,
+    /// Connected SHiP WebSocket sessions (`antelope_ship_sessions`, PRR-081).
+    sessions: AtomicU64,
+    /// Session read batches running on the blocking pool (`antelope_ship_reads_inflight`).
+    reads_inflight: AtomicU64,
+    /// Per-bucket (non-cumulative) counts of session read batch durations, bucketed by
+    /// [`SHIP_READ_BATCH_BUCKETS_SECONDS`] (PRR-081).
+    read_batch_buckets: [AtomicU64; SHIP_READ_BATCH_BUCKETS],
+    /// Sum of session read batch durations, in microseconds (PRR-081).
+    read_batch_sum_us: AtomicU64,
+    /// Number of session read batches (PRR-081).
+    read_batch_count: AtomicU64,
+}
+
+/// Decrements a [`ShipProgressCounters`] gauge when dropped.
+struct GaugeGuard {
+    progress: Arc<ShipProgressCounters>,
+    gauge: fn(&ShipProgressCounters) -> &AtomicU64,
+}
+
+impl GaugeGuard {
+    fn enter(
+        progress: &Arc<ShipProgressCounters>,
+        gauge: fn(&ShipProgressCounters) -> &AtomicU64,
+    ) -> Self {
+        gauge(progress).fetch_add(1, Ordering::AcqRel);
+        Self {
+            progress: Arc::clone(progress),
+            gauge,
+        }
+    }
+}
+
+impl Drop for GaugeGuard {
+    fn drop(&mut self) {
+        (self.gauge)(&self.progress).fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Number of finite buckets of `antelope_ship_durable_wait_seconds` (PRR-074).
@@ -1970,6 +2035,17 @@ pub struct ShipWriterProgress {
     /// The chain_state history starts without an initial full-state entry
     /// (SHIP-FRESH-STATE).
     pub chain_state_missing_base: bool,
+    /// Connected SHiP WebSocket sessions (PRR-081).
+    pub sessions: u64,
+    /// Session read batches running on the blocking pool (PRR-081).
+    pub reads_inflight: u64,
+    /// Per-bucket (non-cumulative) counts of session read batch durations, bucketed by
+    /// [`SHIP_READ_BATCH_BUCKETS_SECONDS`] (PRR-081).
+    pub read_batch_bucket_counts: [u64; SHIP_READ_BATCH_BUCKETS],
+    /// Sum of session read batch durations, in microseconds (PRR-081).
+    pub read_batch_sum_us: u64,
+    /// Number of session read batches (PRR-081).
+    pub read_batch_count: u64,
 }
 
 const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
@@ -2340,7 +2416,32 @@ impl ShipArchive {
                 .progress
                 .chain_state_missing_base
                 .load(Ordering::Acquire),
+            sessions: self.progress.sessions.load(Ordering::Acquire),
+            reads_inflight: self.progress.reads_inflight.load(Ordering::Acquire),
+            read_batch_bucket_counts: std::array::from_fn(|i| {
+                self.progress.read_batch_buckets[i].load(Ordering::Acquire)
+            }),
+            read_batch_sum_us: self.progress.read_batch_sum_us.load(Ordering::Acquire),
+            read_batch_count: self.progress.read_batch_count.load(Ordering::Acquire),
         }
+    }
+
+    /// Records one session read batch duration (`antelope_ship_read_batch_seconds`, PRR-081).
+    pub(crate) fn record_read_batch(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        if let Some(idx) = SHIP_READ_BATCH_BUCKETS_SECONDS
+            .iter()
+            .position(|&bound| secs <= bound)
+        {
+            self.progress.read_batch_buckets[idx].fetch_add(1, Ordering::AcqRel);
+        }
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.progress
+            .read_batch_sum_us
+            .fetch_add(micros, Ordering::AcqRel);
+        self.progress
+            .read_batch_count
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     /// Records one pre-commit SHiP durability wait (`antelope_ship_durable_wait_seconds`,
@@ -2802,6 +2903,8 @@ impl ShipArchive {
     }
 
     fn get_block_id_now(&self, block_num: u32) -> Option<Checksum256> {
+        #[cfg(test)]
+        run_test_hook(&self.test_hooks.block_id_lookup, block_num);
         let guard = self
             .inner
             .read()
@@ -3136,6 +3239,16 @@ pub struct ShipServerConfig {
     pub io_timeout: Duration,
     /// Enable serving Savanna `finality_data` on `get_blocks_request_v1` (`--finality-data-history`).
     pub finality_data_history: bool,
+    /// Session read batches (archive and block-log reads, decompression, encoding) allowed to
+    /// run at once across all SHiP sessions on the blocking pool; `0` = `min(CPUs, 4)`
+    /// (`[ship].max_concurrent_reads`, PRR-081).
+    pub max_concurrent_reads: usize,
+    /// Most `get_blocks_result` frames built by one session read batch
+    /// (`[ship].read_batch_max_blocks`, PRR-081).
+    pub read_batch_max_blocks: u32,
+    /// A session read batch stops once its encoded frames reach this many bytes
+    /// (`[ship].read_batch_max_bytes`, PRR-081).
+    pub read_batch_max_bytes: usize,
 }
 
 impl ShipServerConfig {
@@ -3149,7 +3262,21 @@ impl ShipServerConfig {
             send_queue_capacity: DEFAULT_SHIP_SEND_QUEUE_CAPACITY,
             io_timeout: Duration::from_secs(30),
             finality_data_history: true,
+            max_concurrent_reads: DEFAULT_SHIP_MAX_CONCURRENT_READS,
+            read_batch_max_blocks: DEFAULT_SHIP_READ_BATCH_MAX_BLOCKS,
+            read_batch_max_bytes: DEFAULT_SHIP_READ_BATCH_MAX_BYTES,
         }
+    }
+
+    /// Effective number of concurrent session read batches (`0` resolves to `min(CPUs, 4)`).
+    #[must_use]
+    pub fn effective_max_concurrent_reads(&self) -> usize {
+        if self.max_concurrent_reads > 0 {
+            return self.max_concurrent_reads;
+        }
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(AUTO_SHIP_MAX_CONCURRENT_READS)
     }
 }
 
@@ -3213,11 +3340,24 @@ impl ShipServer {
                 "send_queue_capacity must be > 0".into(),
             ));
         }
+        if config.read_batch_max_blocks == 0 {
+            return Err(ShipError::Protocol(
+                "read_batch_max_blocks must be > 0".into(),
+            ));
+        }
+        if config.read_batch_max_bytes == 0 {
+            return Err(ShipError::Protocol(
+                "read_batch_max_bytes must be > 0".into(),
+            ));
+        }
 
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
         let active_clients = Arc::new(AtomicUsize::new(0));
         let client_semaphore = Arc::new(Semaphore::new(config.max_clients));
+        // One limiter shared by every session (PRR-081): SHiP history reads never occupy more
+        // than this many blocking-pool threads, whatever the number of clients.
+        let read_limiter = Arc::new(Semaphore::new(config.effective_max_concurrent_reads()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let task_archive = archive.clone();
@@ -3260,15 +3400,18 @@ impl ShipServer {
                 let session_archive = task_archive.clone();
                 let session_active = Arc::clone(&task_active);
                 let session_shutdown = task_shutdown_rx.clone();
+                let session_reads = Arc::clone(&read_limiter);
 
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _guard = ActiveClientGuard::enter(session_active);
+                    let _sessions = GaugeGuard::enter(&session_archive.progress, |p| &p.sessions);
                     let _ = handle_ship_connection(
                         stream,
                         session_cfg,
                         session_archive,
                         session_shutdown,
+                        session_reads,
                     )
                     .await;
                 });
@@ -3329,7 +3472,7 @@ enum WsInboundMessage {
     Close,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ActiveBlocksRequest {
     next_block_cursor: u32,
     end_block_num: u32,
@@ -3347,6 +3490,65 @@ struct ActiveBlocksRequest {
     /// notifications never re-emit an already-sent canonical block while real fork switches
     /// always rewind accurately before emitting subsequent blocks.
     sent_reversible: BTreeMap<u32, Checksum256>,
+    /// Client `have_positions` not reconciled yet (Spring `session.hpp:163-169`). The first read
+    /// batch reconciles them on the blocking pool (PRR-081).
+    have_positions: Option<Arc<[BlockPosition]>>,
+    /// A fork rewind or a lagged notification left `sent_reversible` to be compared with the
+    /// archive. The next read batch does it on the blocking pool (PRR-081).
+    reconcile_due: bool,
+}
+
+impl ActiveBlocksRequest {
+    fn new(req: GetBlocksRequestV0, is_v1: bool, fetch_finality_data: bool) -> Self {
+        Self {
+            next_block_cursor: req.start_block_num,
+            end_block_num: req.end_block_num,
+            send_credits: req.max_messages_in_flight,
+            irreversible_only: req.irreversible_only,
+            fetch_block: req.fetch_block,
+            fetch_traces: req.fetch_traces,
+            fetch_deltas: req.fetch_deltas,
+            is_v1,
+            fetch_finality_data,
+            finalized_sent_upto: 0,
+            sent_reversible: BTreeMap::new(),
+            have_positions: (!req.have_positions.is_empty())
+                .then(|| Arc::from(req.have_positions.into_boxed_slice())),
+            reconcile_due: false,
+        }
+    }
+
+    /// Whether a read batch has work: blocks to send, or archive comparisons to make.
+    fn wants_read(&self, status: &GetStatusResultV1) -> bool {
+        if self.send_credits == 0 {
+            return false;
+        }
+        if self.reconcile_due || self.have_positions.is_some() {
+            return true;
+        }
+        let latest = if self.irreversible_only {
+            status.base.last_irreversible.block_num
+        } else {
+            status.base.head.block_num
+        };
+        self.next_block_cursor < self.end_block_num && self.next_block_cursor <= latest
+    }
+
+    /// Spring fork cursor rewind (`session.hpp:53-54`) for a rewind notification at
+    /// `block_num`, without touching the archive on the async worker (PRR-081).
+    fn note_fork_rewind(&mut self, block_num: u32) {
+        if block_num <= self.finalized_sent_upto || block_num >= self.next_block_cursor {
+            return;
+        }
+        if self.sent_reversible.contains_key(&block_num) {
+            // Sent before: the next read batch compares the sent id with the archive and
+            // rewinds only if it changed (`reconcile_sent_reversible`).
+            self.reconcile_due = true;
+        } else {
+            self.next_block_cursor = block_num;
+            self.sent_reversible.retain(|&bn, _| bn < block_num);
+        }
+    }
 }
 
 fn reconcile_sent_reversible(req: &mut ActiveBlocksRequest, archive: &ShipArchive, lib_num: u32) {
@@ -3730,11 +3932,147 @@ async fn perform_server_handshake(
     Ok(())
 }
 
+/// Result of one session read batch run on the blocking pool (PRR-081).
+struct ReadBatchOutcome {
+    /// Encoded `get_blocks_result` frames, in stream order.
+    frames: Vec<Vec<u8>>,
+    /// Request state once `frames` are sent: cursor, reversible blocks sent and finalized
+    /// watermark. Its `send_credits` is the unused part of the batch budget.
+    req: ActiveBlocksRequest,
+    /// Encoding failure that ended the batch early (the session is closed).
+    error: Option<ShipError>,
+}
+
+/// The single read batch a session may have in flight (PRR-081).
+struct PendingRead {
+    /// Session generation at dispatch; a fork rewind, a lagged notification or a new
+    /// `get_blocks` request bumps it, and a batch from an older generation is discarded whole.
+    generation: u64,
+    /// Outbound queue slots reserved for the batch's frames before it was dispatched, so
+    /// control replies queued meanwhile can never take the capacity the frames need.
+    permits: Vec<mpsc::OwnedPermit<WsOutboundFrame>>,
+    task: JoinHandle<Result<ReadBatchOutcome, String>>,
+}
+
+/// Resolves when the pending read batch finishes; never resolves when there is none.
+async fn join_pending_read(
+    pending: &mut Option<PendingRead>,
+) -> Result<Result<ReadBatchOutcome, String>, tokio::task::JoinError> {
+    match pending.as_mut() {
+        Some(read) => (&mut read.task).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Runs one read batch for `req` on the blocking pool once the shared `limiter` admits it.
+/// Archive lookups, block-log reads, decompression and encoding all happen there, never on
+/// an async worker (PRR-081).
+fn spawn_read_batch(
+    archive: &ShipArchive,
+    limiter: &Arc<Semaphore>,
+    req: ActiveBlocksRequest,
+    max_frames: u32,
+    max_bytes: usize,
+    server_finality_enabled: bool,
+) -> JoinHandle<Result<ReadBatchOutcome, String>> {
+    let archive = archive.clone();
+    let limiter = Arc::clone(limiter);
+    tokio::spawn(async move {
+        let permit = limiter
+            .acquire_owned()
+            .await
+            .map_err(|_| "SHiP read limiter closed".to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _inflight = GaugeGuard::enter(&archive.progress, |p| &p.reads_inflight);
+            let started = Instant::now();
+            let outcome = run_read_batch(
+                &archive,
+                req,
+                max_frames,
+                max_bytes,
+                server_finality_enabled,
+            );
+            archive.record_read_batch(started.elapsed());
+            outcome
+        })
+        .await
+        .map_err(|err| format!("SHiP read batch failed: {err}"))
+    })
+}
+
+/// Builds up to `max_frames` consecutive `get_blocks_result` frames (fewer once `max_bytes`
+/// is reached, at least one when a block is ready), with the same per-block logic the session
+/// loop used to run inline: `have_positions` and sent-reversible reconciliation first, then
+/// the head / LIB bound, then the block itself.
+fn run_read_batch(
+    archive: &ShipArchive,
+    mut req: ActiveBlocksRequest,
+    max_frames: u32,
+    max_bytes: usize,
+    server_finality_enabled: bool,
+) -> ReadBatchOutcome {
+    if let Some(have_positions) = req.have_positions.take() {
+        reconcile_have_positions(archive, &mut req.next_block_cursor, &have_positions);
+    }
+    req.reconcile_due = false;
+    req.send_credits = max_frames;
+    let mut frames = Vec::new();
+    let mut bytes = 0usize;
+    let mut error = None;
+    loop {
+        let status = archive.status_v1_now();
+        let lib_num = status.base.last_irreversible.block_num;
+        // Reconcile any previously sent reversible blocks BEFORE checking bounds or pruning
+        // against `lib_num` so a burst fork followed by LIB advancement always rewinds to the
+        // diverged block instead of skipping it.
+        reconcile_sent_reversible(&mut req, archive, lib_num);
+        if req.send_credits == 0 || req.next_block_cursor >= req.end_block_num || bytes >= max_bytes
+        {
+            break;
+        }
+        let latest_to_consider = if req.irreversible_only {
+            lib_num
+        } else {
+            status.base.head.block_num
+        };
+        if req.next_block_cursor > latest_to_consider {
+            break;
+        }
+        let result = build_blocks_result(archive, &status, &req, server_finality_enabled);
+        let emitted_pos = match &result {
+            ShipResult::GetBlocksV0(r) => r.this_block,
+            ShipResult::GetBlocksV1(r) => r.base.this_block,
+            _ => None,
+        };
+        let payload = match result.encode_fc() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        };
+        bytes = bytes.saturating_add(payload.len());
+        frames.push(payload);
+        if let Some(pos) = emitted_pos {
+            if pos.block_num <= lib_num {
+                req.finalized_sent_upto = req.finalized_sent_upto.max(pos.block_num);
+            } else {
+                req.sent_reversible.insert(pos.block_num, pos.block_id);
+            }
+        }
+        req.next_block_cursor = req.next_block_cursor.saturating_add(1);
+        req.send_credits -= 1;
+    }
+    ReadBatchOutcome { frames, req, error }
+}
+
 async fn handle_ship_connection(
     mut stream: TcpStream,
     config: ShipServerConfig,
     archive: ShipArchive,
     mut shutdown_rx: watch::Receiver<bool>,
+    read_limiter: Arc<Semaphore>,
 ) -> Result<(), ShipError> {
     perform_server_handshake(&mut stream, config.io_timeout).await?;
 
@@ -3765,13 +4103,32 @@ async fn handle_ship_connection(
         }
     });
 
+    // `WsFrameReader::read_message` is not cancel-safe (a frame read part way would be lost),
+    // so it runs in its own task and the session loop selects on a channel instead.
+    let (inbound_tx, mut inbound_rx) =
+        mpsc::channel::<Result<WsInboundMessage, ShipError>>(INBOUND_MESSAGE_QUEUE);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let msg = ws_reader.read_message().await;
+            let last = matches!(msg, Err(_) | Ok(WsInboundMessage::Close));
+            if inbound_tx.send(msg).await.is_err() || last {
+                break;
+            }
+        }
+    });
+
     let mut event_rx = archive.subscribe_events();
     let mut active_req: Option<ActiveBlocksRequest> = None;
     let mut control_queue: VecDeque<WsOutboundFrame> = VecDeque::new();
     let mut close_code: Option<u16> = None;
+    let mut generation: u64 = 0;
+    let mut pending: Option<PendingRead> = None;
+    let batch_max_blocks = config.read_batch_max_blocks.max(1);
+    let batch_max_bytes = config.read_batch_max_bytes.max(1);
 
     let session_result: Result<(), ShipError> = loop {
         // 1. Flush queued control/status replies first (matching Spring `session.hpp:289-294`).
+        //    Slots reserved by an in-flight read batch are not available to them.
         while !control_queue.is_empty() && out_tx.capacity() > 0 {
             let frame = control_queue.pop_front().expect("checked non-empty");
             if out_tx.try_send(frame).is_err() {
@@ -3779,54 +4136,40 @@ async fn handle_ship_connection(
             }
         }
 
-        // 2. Stream available blocks strictly bounded by `send_credits` AND `out_tx` capacity.
-        let mut has_ready_outbound = !control_queue.is_empty();
-        if control_queue.is_empty()
-            && let Some(req) = active_req.as_mut()
+        // 2. Dispatch the next read batch, bounded by `send_credits`, `read_batch_max_blocks`
+        //    and the outbound slots it could reserve. At most one batch per session is in
+        //    flight; every archive or block-log read runs on the blocking pool (PRR-081).
+        let mut wait_for_capacity = !control_queue.is_empty();
+        if pending.is_none()
+            && control_queue.is_empty()
+            && let Some(req) = active_req.as_ref()
+            && req.wants_read(&archive.status_v1_now())
         {
-            while req.send_credits > 0 && req.next_block_cursor < req.end_block_num {
-                let status = archive.status_v1_now();
-                let lib_num = status.base.last_irreversible.block_num;
-                // Reconcile any previously sent reversible blocks BEFORE checking bounds or
-                // pruning against `lib_num` so a burst fork followed by LIB advancement always
-                // rewinds to the diverged block instead of skipping it.
-                reconcile_sent_reversible(req, &archive, lib_num);
-
-                let latest_to_consider = if req.irreversible_only {
-                    lib_num
-                } else {
-                    status.base.head.block_num
-                };
-                if req.next_block_cursor > latest_to_consider {
-                    break;
+            let want = req.send_credits.min(batch_max_blocks) as usize;
+            let mut permits = Vec::with_capacity(want);
+            while permits.len() < want {
+                match out_tx.clone().try_reserve_owned() {
+                    Ok(permit) => permits.push(permit),
+                    Err(_) => break,
                 }
-                if out_tx.capacity() == 0 {
-                    has_ready_outbound = true;
-                    break;
-                }
-                let result =
-                    build_blocks_result(&archive, &status, req, config.finality_data_history);
-                let emitted_pos = match &result {
-                    ShipResult::GetBlocksV0(r) => r.this_block,
-                    ShipResult::GetBlocksV1(r) => r.base.this_block,
-                    _ => None,
-                };
-                let payload = match result.encode_fc() {
-                    Ok(bytes) => bytes,
-                    Err(_e) => break, // unreachable for valid archive payloads
-                };
-                if out_tx.try_send(WsOutboundFrame::Binary(payload)).is_err() {
-                    break;
-                }
-                if let Some(pos) = emitted_pos {
-                    if pos.block_num <= lib_num {
-                        req.finalized_sent_upto = req.finalized_sent_upto.max(pos.block_num);
-                    } else {
-                        req.sent_reversible.insert(pos.block_num, pos.block_id);
-                    }
-                }
-                req.next_block_cursor = req.next_block_cursor.saturating_add(1);
-                req.send_credits -= 1;
+            }
+            if permits.is_empty() {
+                wait_for_capacity = true;
+            } else {
+                let max_frames = u32::try_from(permits.len()).unwrap_or(batch_max_blocks);
+                let task = spawn_read_batch(
+                    &archive,
+                    &read_limiter,
+                    req.clone(),
+                    max_frames,
+                    batch_max_bytes,
+                    config.finality_data_history,
+                );
+                pending = Some(PendingRead {
+                    generation,
+                    permits,
+                    task,
+                });
             }
         }
 
@@ -3834,46 +4177,81 @@ async fn handle_ship_connection(
             break Ok(());
         }
 
-        // 3. Wait reactively for next client frame, new block, outbound queue capacity, or shutdown.
+        // 3. Wait for shutdown, an archive notification, the read batch, outbound capacity or
+        //    the next client message. Notifications go before the batch result, so a fork
+        //    rewind recorded while a batch was reading always invalidates that batch.
         tokio::select! {
+            biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     close_code = Some(1001);
                     break Ok(());
                 }
             }
-            Ok(_permit) = out_tx.reserve(), if has_ready_outbound => {
-                // Outbound channel has space again; top of loop drains immediately.
-            }
             notify = event_rx.recv() => {
                 match notify {
                     Ok(ev) => {
-                        if let Some(req) = active_req.as_mut()
-                            && ev.is_rewind
-                            && ev.block_num > req.finalized_sent_upto
-                            && ev.block_num < req.next_block_cursor
-                        {
-                            let current_id = archive.get_block_id_now(ev.block_num);
-                            let sent_id = req.sent_reversible.get(&ev.block_num).copied();
-                            if !(current_id.is_some() && current_id == sent_id) {
-                                // Exact Spring fork cursor rewind (`session.hpp:53-54`).
-                                req.next_block_cursor = ev.block_num;
-                                req.sent_reversible.retain(|&bn, _| bn < ev.block_num);
-                            }
+                        if ev.is_rewind && let Some(req) = active_req.as_mut() {
+                            // A batch in flight may have read blocks this rewind replaced.
+                            generation = generation.wrapping_add(1);
+                            req.note_fork_rewind(ev.block_num);
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Reconcile sent reversible blocks against archive in case a fork occurred
-                        // while notifications lagged.
+                        // A fork may have happened while notifications lagged: compare the
+                        // sent reversible blocks with the archive in the next batch.
                         if let Some(req) = active_req.as_mut() {
-                            let lib_num = archive.status_v1_now().base.last_irreversible.block_num;
-                            reconcile_sent_reversible(req, &archive, lib_num);
+                            generation = generation.wrapping_add(1);
+                            req.reconcile_due = true;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break Ok(()),
                 }
             }
-            msg = ws_reader.read_message() => {
+            joined = join_pending_read(&mut pending), if pending.is_some() => {
+                let Some(read) = pending.take() else {
+                    continue;
+                };
+                let outcome = match joined {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(msg)) => {
+                        tracing::warn!(error = %msg, "SHiP session read batch failed");
+                        close_code = Some(1011);
+                        break Err(ShipError::Protocol(msg));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "SHiP session read batch failed");
+                        close_code = Some(1011);
+                        break Err(ShipError::Protocol(format!("SHiP read batch failed: {err}")));
+                    }
+                };
+                let Some(req) = active_req.as_mut() else {
+                    continue;
+                };
+                if read.generation != generation || outcome.frames.len() > read.permits.len() {
+                    // Stale: a rewind, a lagged notification or a new request arrived while
+                    // the batch was reading. Nothing of it is sent; its permits are released.
+                    continue;
+                }
+                let sent = u32::try_from(outcome.frames.len()).unwrap_or(u32::MAX);
+                for (permit, frame) in read.permits.into_iter().zip(outcome.frames) {
+                    permit.send(WsOutboundFrame::Binary(frame));
+                }
+                let credits = req.send_credits.saturating_sub(sent);
+                *req = outcome.req;
+                req.send_credits = credits;
+                if let Some(err) = outcome.error {
+                    close_code = Some(1011);
+                    break Err(err);
+                }
+            }
+            Ok(_permit) = out_tx.reserve(), if wait_for_capacity => {
+                // Outbound channel has space again; top of loop drains immediately.
+            }
+            msg = inbound_rx.recv() => {
+                let Some(msg) = msg else {
+                    break Ok(());
+                };
                 match msg {
                     Ok(WsInboundMessage::Close) => {
                         close_code = Some(1000);
@@ -3933,39 +4311,20 @@ async fn handle_ship_connection(
                                 let bytes = ShipResult::GetStatusV1(status).encode_fc()?;
                                 control_queue.push_back(WsOutboundFrame::Binary(bytes));
                             }
-                            ShipRequest::GetBlocksV0(mut gbr) => {
+                            ShipRequest::GetBlocksV0(gbr) => {
                                 archive.flush_async().await;
-                                reconcile_have_positions(&archive, &mut gbr);
-                                active_req = Some(ActiveBlocksRequest {
-                                    next_block_cursor: gbr.start_block_num,
-                                    end_block_num: gbr.end_block_num,
-                                    send_credits: gbr.max_messages_in_flight,
-                                    irreversible_only: gbr.irreversible_only,
-                                    fetch_block: gbr.fetch_block,
-                                    fetch_traces: gbr.fetch_traces,
-                                    fetch_deltas: gbr.fetch_deltas,
-                                    is_v1: false,
-                                    fetch_finality_data: false,
-                                    finalized_sent_upto: 0,
-                                    sent_reversible: BTreeMap::new(),
-                                });
+                                // A batch still reading for the previous request is discarded.
+                                generation = generation.wrapping_add(1);
+                                active_req = Some(ActiveBlocksRequest::new(gbr, false, false));
                             }
-                            ShipRequest::GetBlocksV1(mut gbr1) => {
+                            ShipRequest::GetBlocksV1(gbr1) => {
                                 archive.flush_async().await;
-                                reconcile_have_positions(&archive, &mut gbr1.base);
-                                active_req = Some(ActiveBlocksRequest {
-                                    next_block_cursor: gbr1.base.start_block_num,
-                                    end_block_num: gbr1.base.end_block_num,
-                                    send_credits: gbr1.base.max_messages_in_flight,
-                                    irreversible_only: gbr1.base.irreversible_only,
-                                    fetch_block: gbr1.base.fetch_block,
-                                    fetch_traces: gbr1.base.fetch_traces,
-                                    fetch_deltas: gbr1.base.fetch_deltas,
-                                    is_v1: true,
-                                    fetch_finality_data: gbr1.fetch_finality_data,
-                                    finalized_sent_upto: 0,
-                                    sent_reversible: BTreeMap::new(),
-                                });
+                                generation = generation.wrapping_add(1);
+                                active_req = Some(ActiveBlocksRequest::new(
+                                    gbr1.base,
+                                    true,
+                                    gbr1.fetch_finality_data,
+                                ));
                             }
                             ShipRequest::GetBlocksAckV0 { num_messages } => {
                                 if let Some(cur) = active_req.as_mut() {
@@ -3988,6 +4347,12 @@ async fn handle_ship_connection(
         }
     };
 
+    // A batch still reading finishes on the blocking pool and is dropped; its reserved slots
+    // are released with it.
+    if let Some(read) = pending.take() {
+        read.task.abort();
+    }
+    reader_task.abort();
     if let Some(code) = close_code {
         let _ = out_tx.try_send(WsOutboundFrame::Close(code));
     }
@@ -3996,20 +4361,24 @@ async fn handle_ship_connection(
     session_result
 }
 
-/// Exact Spring `have_positions` fork reconciliation (`session.hpp:163-169`).
-fn reconcile_have_positions(archive: &ShipArchive, req: &mut GetBlocksRequestV0) {
-    for have in &req.have_positions {
-        if req.start_block_num <= have.block_num {
+/// Exact Spring `have_positions` fork reconciliation (`session.hpp:163-169`), lowering the
+/// request's start block `start_block_num` to the first position whose id no longer matches.
+fn reconcile_have_positions(
+    archive: &ShipArchive,
+    start_block_num: &mut u32,
+    have_positions: &[BlockPosition],
+) {
+    for have in have_positions {
+        if *start_block_num <= have.block_num {
             continue;
         }
         match archive.get_block_id_now(have.block_num) {
             Some(id) if id == have.block_id => {}
             _ => {
-                req.start_block_num = req.start_block_num.min(have.block_num);
+                *start_block_num = (*start_block_num).min(have.block_num);
             }
         }
     }
-    req.have_positions.clear();
 }
 
 fn build_blocks_result(
@@ -5909,5 +6278,495 @@ mod tests {
         assert_eq!(p.durable_wait_bucket_counts.iter().sum::<u64>(), 2);
         assert_eq!(p.commit_cap_lag_blocks, 3);
         assert!(p.chain_state_missing_base);
+    }
+
+    // ------------------------------------------------------------------------
+    // PRR-081 phase B: SHiP session reads run on the blocking pool.
+    // ------------------------------------------------------------------------
+
+    /// A one-shot gate for blocking archive callbacks in async tests. The first call to
+    /// `block` parks until `release`, or until the watchdog expires. On a single-threaded
+    /// runtime the test task can only call `release` if the blocked call is not on the
+    /// runtime thread, so `timed_out` reports a blocked runtime instead of hanging the test.
+    struct RuntimeGate {
+        armed: AtomicBool,
+        entered: tokio::sync::Notify,
+        released: Mutex<bool>,
+        cv: Condvar,
+        timed_out: AtomicBool,
+        watchdog: Duration,
+    }
+
+    impl RuntimeGate {
+        fn new(watchdog: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                armed: AtomicBool::new(true),
+                entered: tokio::sync::Notify::new(),
+                released: Mutex::new(false),
+                cv: Condvar::new(),
+                timed_out: AtomicBool::new(false),
+                watchdog,
+            })
+        }
+
+        fn block(&self) {
+            if !self.armed.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            self.entered.notify_one();
+            let guard = self.released.lock().unwrap();
+            let (_guard, res) = self
+                .cv
+                .wait_timeout_while(guard, self.watchdog, |released| !*released)
+                .unwrap();
+            if res.timed_out() {
+                self.timed_out.store(true, Ordering::Release);
+            }
+        }
+
+        async fn wait_entered(&self) {
+            tokio::time::timeout(Duration::from_secs(20), self.entered.notified())
+                .await
+                .expect("gated archive call reached");
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        fn timed_out(&self) -> bool {
+            self.timed_out.load(Ordering::Acquire)
+        }
+    }
+
+    /// Memory archive holding `range` (ids salted by `salt`) with LIB `lib`. With
+    /// `with_raw_block = false` the records carry no block bytes, so `fetch_block` goes
+    /// through the archive's `ShipBlockLookup`.
+    fn prr081b_mem_archive(
+        range: std::ops::RangeInclusive<u32>,
+        salt: u8,
+        lib: u32,
+        with_raw_block: bool,
+    ) -> ShipArchive {
+        let archive = ShipArchive::new(test_id(0x82), 4_096, true, true, true);
+        for bn in range {
+            let mut rec = prr081_record(bn, salt);
+            if !with_raw_block {
+                rec.raw_block = None;
+            }
+            let pos = prr081_pos(&rec);
+            let lib_pos = BlockPosition {
+                block_num: lib.min(bn),
+                block_id: prr081_record(lib.min(bn), salt).block_id,
+            };
+            archive.record_block(rec, pos, lib_pos);
+        }
+        archive
+    }
+
+    fn prr081b_get_blocks(start: u32, end: u32, credits: u32) -> ShipRequest {
+        ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+            start_block_num: start,
+            end_block_num: end,
+            max_messages_in_flight: credits,
+            have_positions: vec![],
+            irreversible_only: false,
+            fetch_block: true,
+            fetch_traces: false,
+            fetch_deltas: false,
+        })
+    }
+
+    /// Next `get_blocks_result`: `(block_num, block_id, block bytes)`; `None` for a status.
+    async fn prr081b_recv(
+        client: &mut ShipWsClient,
+    ) -> Option<(u32, Checksum256, Option<Vec<u8>>)> {
+        match client.recv_result().await.expect("SHiP result") {
+            ShipResult::GetBlocksV0(r) => {
+                let pos = r.this_block.expect("this_block");
+                Some((pos.block_num, pos.block_id, r.block))
+            }
+            ShipResult::GetBlocksV1(r) => {
+                let pos = r.base.this_block.expect("this_block");
+                Some((pos.block_num, pos.block_id, r.base.block))
+            }
+            ShipResult::GetStatusV0(_) | ShipResult::GetStatusV1(_) => None,
+        }
+    }
+
+    async fn prr081b_server(
+        archive: &ShipArchive,
+        tune: impl FnOnce(&mut ShipServerConfig),
+    ) -> (ShipServerHandle, ShipWsClient) {
+        let mut cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        tune(&mut cfg);
+        let handle = ShipServer::bind(cfg, archive.clone()).await.expect("bind");
+        let (client, _abi) = ShipWsClient::connect(
+            handle.local_addr(),
+            Duration::from_secs(20),
+            8 * 1024 * 1024,
+        )
+        .await
+        .expect("connect");
+        (handle, client)
+    }
+
+    /// A block-log lookup that blocks (a slow disk) must not park the async worker: on a
+    /// single-threaded runtime other tasks keep running while the read waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ship_session_reads_do_not_block_runtime() {
+        let archive = prr081b_mem_archive(1..=20, 0x21, 20, false);
+        let gate = RuntimeGate::new(Duration::from_secs(3));
+        let lookup_gate = Arc::clone(&gate);
+        archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
+            lookup_gate.block();
+            Some(vec![0xB0, bn as u8])
+        })));
+        let (handle, mut client) = prr081b_server(&archive, |_| {}).await;
+        client
+            .send_request(&prr081b_get_blocks(1, 21, 20))
+            .await
+            .expect("send get_blocks");
+
+        gate.wait_entered().await;
+        // The read is parked inside the lookup; the runtime still runs a ticker.
+        let ticker = tokio::spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_millis(1));
+            for _ in 0..20 {
+                interval.tick().await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), ticker)
+            .await
+            .expect("runtime keeps ticking while a SHiP read blocks")
+            .expect("ticker task");
+        gate.release();
+        assert!(
+            !gate.timed_out(),
+            "the SHiP block lookup ran on the async worker and blocked the runtime"
+        );
+
+        for expected in 1..=20u32 {
+            let (bn, _, block) = prr081b_recv(&mut client).await.expect("block result");
+            assert_eq!(bn, expected);
+            assert_eq!(block, Some(vec![0xB0, expected as u8]));
+        }
+        let progress = archive.writer_progress();
+        assert!(progress.read_batch_count >= 2, "{progress:?}");
+        assert_eq!(progress.sessions, 1);
+        client.close().await.expect("close");
+        handle.wait_stopped().await;
+    }
+
+    /// The shared read limiter caps SHiP reads running at once across all sessions at
+    /// `max_concurrent_reads`, whatever the number of clients and runtime workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ship_read_concurrency_is_bounded() {
+        const SESSIONS: usize = 16;
+        let archive = prr081b_mem_archive(1..=4, 0x22, 4, false);
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (lookup_current, lookup_peak) = (Arc::clone(&current), Arc::clone(&peak));
+        archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
+            let now = lookup_current.fetch_add(1, Ordering::AcqRel) + 1;
+            lookup_peak.fetch_max(now, Ordering::AcqRel);
+            // Hold the read until a third reader shows up, or 30 ms pass.
+            let started = Instant::now();
+            while lookup_current.load(Ordering::Acquire) < 3
+                && started.elapsed() < Duration::from_millis(30)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            lookup_current.fetch_sub(1, Ordering::AcqRel);
+            Some(vec![0xB0, bn as u8])
+        })));
+        let mut cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.max_concurrent_reads = 2;
+        let handle = ShipServer::bind(cfg, archive.clone()).await.expect("bind");
+
+        let mut clients = Vec::with_capacity(SESSIONS);
+        for _ in 0..SESSIONS {
+            let (client, _abi) =
+                ShipWsClient::connect(handle.local_addr(), Duration::from_secs(20), 1024 * 1024)
+                    .await
+                    .expect("connect");
+            clients.push(client);
+        }
+        assert_eq!(archive.writer_progress().sessions, SESSIONS as u64);
+        for client in &mut clients {
+            client
+                .send_request(&prr081b_get_blocks(1, 2, 1))
+                .await
+                .expect("send get_blocks");
+        }
+        for client in &mut clients {
+            let (bn, _, block) = prr081b_recv(client).await.expect("block result");
+            assert_eq!(bn, 1);
+            assert_eq!(block, Some(vec![0xB0, 1]));
+        }
+        let peak = peak.load(Ordering::Acquire);
+        assert!(
+            peak <= 2,
+            "{peak} SHiP reads ran at once with max_concurrent_reads = 2"
+        );
+        assert_eq!(
+            peak, 2,
+            "the limiter still lets two sessions read in parallel"
+        );
+        assert_eq!(archive.writer_progress().reads_inflight, 0);
+        for client in clients {
+            client.close().await.expect("close");
+        }
+        handle.wait_stopped().await;
+    }
+
+    /// Status replies requested while a batch is reading never take the outbound slots the
+    /// batch reserved: every block arrives exactly once and in order, and every status reply
+    /// arrives too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ship_batch_never_skips_blocks_when_control_replies_interleave() {
+        let archive = prr081b_mem_archive(1..=30, 0x23, 30, false);
+        let gate = RuntimeGate::new(Duration::from_secs(20));
+        let lookup_gate = Arc::clone(&gate);
+        archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
+            lookup_gate.block();
+            Some(vec![0xB0, bn as u8])
+        })));
+        let (handle, mut client) = prr081b_server(&archive, |cfg| {
+            cfg.send_queue_capacity = 4;
+            cfg.read_batch_max_blocks = 4;
+        })
+        .await;
+        client
+            .send_request(&prr081b_get_blocks(1, 31, 30))
+            .await
+            .expect("send get_blocks");
+        gate.wait_entered().await;
+        for _ in 0..5 {
+            client
+                .send_request(&ShipRequest::GetStatusV1)
+                .await
+                .expect("send status");
+        }
+        gate.release();
+
+        let mut blocks = Vec::new();
+        let mut statuses = 0;
+        while blocks.len() < 30 || statuses < 5 {
+            match prr081b_recv(&mut client).await {
+                Some((bn, _, block)) => {
+                    assert_eq!(block, Some(vec![0xB0, bn as u8]));
+                    blocks.push(bn);
+                }
+                None => statuses += 1,
+            }
+        }
+        assert_eq!(blocks, (1..=30).collect::<Vec<_>>());
+        assert_eq!(statuses, 5);
+        client.close().await.expect("close");
+        handle.wait_stopped().await;
+    }
+
+    /// A fork rewind recorded while a batch is reading invalidates the whole batch: the
+    /// client gets the new fork's block and never the replaced one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ship_batch_discarded_after_fork_rewind() {
+        // Blocks 10..=12 on fork A, LIB 9: 11 and 12 are reversible.
+        let archive = prr081b_mem_archive(9..=12, 0xA0, 9, false);
+        let gate = RuntimeGate::new(Duration::from_secs(20));
+        let lookup_gate = Arc::clone(&gate);
+        archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
+            if bn == 11 {
+                lookup_gate.block();
+            }
+            Some(vec![0xB0, bn as u8])
+        })));
+        let (handle, mut client) = prr081b_server(&archive, |_| {}).await;
+        client
+            .send_request(&prr081b_get_blocks(10, 20, 10))
+            .await
+            .expect("send get_blocks");
+        // The batch has read block 10 and waits inside block 11's lookup.
+        gate.wait_entered().await;
+
+        // Fork switch to B at 11 while the batch still holds fork A's block 11.
+        let fork_a_10 = prr081_record(10, 0xA0);
+        let mut fork_b_11 = prr081_record(11, 0xB0);
+        fork_b_11.prev_block_id = Some(fork_a_10.block_id);
+        fork_b_11.raw_block = None;
+        let fork_b_id = fork_b_11.block_id;
+        let pos = prr081_pos(&fork_b_11);
+        archive.record_block(
+            fork_b_11,
+            pos,
+            BlockPosition {
+                block_num: 9,
+                block_id: prr081_record(9, 0xA0).block_id,
+            },
+        );
+        gate.release();
+
+        let (bn, id, _) = prr081b_recv(&mut client).await.expect("block 10");
+        assert_eq!((bn, id), (10, fork_a_10.block_id));
+        let (bn, id, _) = prr081b_recv(&mut client).await.expect("block 11");
+        assert_eq!(bn, 11);
+        assert_eq!(id, fork_b_id, "the stale fork A block 11 was sent");
+        let extra = tokio::time::timeout(Duration::from_millis(150), client.recv_result()).await;
+        assert!(extra.is_err(), "unexpected extra result: {extra:?}");
+        client.close().await.expect("close");
+        handle.wait_stopped().await;
+    }
+
+    /// Reconciling a large `have_positions` list against the archive runs on the blocking
+    /// pool, and still rewinds the start to the first position whose id changed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn have_positions_reconcile_runs_off_runtime() {
+        let archive = prr081b_mem_archive(10..=12, 0x24, 12, true);
+        let gate = RuntimeGate::new(Duration::from_secs(3));
+        let hook_gate = Arc::clone(&gate);
+        *archive.test_hooks.block_id_lookup.lock().unwrap() =
+            Some(Arc::new(move |_bn: u32| hook_gate.block()));
+        let (handle, mut client) = prr081b_server(&archive, |_| {}).await;
+
+        let block_12 = prr081_pos(&prr081_record(12, 0x24));
+        let mut have_positions = vec![block_12; MAX_HAVE_POSITIONS - 1];
+        have_positions.push(BlockPosition {
+            block_num: 11,
+            block_id: test_id(0xEE),
+        });
+        client
+            .send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+                start_block_num: 13,
+                end_block_num: 20,
+                max_messages_in_flight: 5,
+                have_positions,
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: false,
+                fetch_deltas: false,
+            }))
+            .await
+            .expect("send get_blocks");
+
+        gate.wait_entered().await;
+        let ticker = tokio::spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_millis(1));
+            for _ in 0..20 {
+                interval.tick().await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), ticker)
+            .await
+            .expect("runtime keeps ticking during have_positions reconciliation")
+            .expect("ticker task");
+        gate.release();
+        assert!(
+            !gate.timed_out(),
+            "have_positions were reconciled on the async worker and blocked the runtime"
+        );
+
+        let (bn, _, _) = prr081b_recv(&mut client).await.expect("block 11");
+        assert_eq!(bn, 11, "start rewinds to the mismatched have_position");
+        let (bn, id, _) = prr081b_recv(&mut client).await.expect("block 12");
+        assert_eq!((bn, id), (12, block_12.block_id));
+        client.close().await.expect("close");
+        handle.wait_stopped().await;
+    }
+
+    /// A fork rewind notification never reads the archive on the async worker: a block sent
+    /// on the old fork is compared by the next read batch (even after the stream reached
+    /// `end_block_num`), and an unsent one rewinds the cursor right away.
+    #[test]
+    fn fork_rewind_notification_defers_archive_comparison_to_the_read_batch() {
+        // Fork A 9..=12, LIB 9; the client got 10..=12, so the stream is complete.
+        let archive = prr081b_mem_archive(9..=12, 0xA0, 9, true);
+        let mut req = ActiveBlocksRequest::new(prr081b_get_blocks_v0(10, 13, 10), false, false);
+        let out = run_read_batch(&archive, req.clone(), 10, usize::MAX, true);
+        assert_eq!(out.frames.len(), 3);
+        let credits = req.send_credits - 3;
+        req = out.req;
+        req.send_credits = credits;
+        assert_eq!(req.next_block_cursor, 13);
+        assert!(!req.wants_read(&archive.status_v1_now()));
+
+        // Fork B replaces 11 and 12.
+        let mut fork_b_11 = prr081_record(11, 0xB0);
+        fork_b_11.prev_block_id = Some(prr081_record(10, 0xA0).block_id);
+        let fork_b_11_pos = prr081_pos(&fork_b_11);
+        let lib = prr081_pos(&prr081_record(9, 0xA0));
+        archive.record_block(fork_b_11, fork_b_11_pos, lib);
+        req.note_fork_rewind(11);
+        assert_eq!(
+            req.next_block_cursor, 13,
+            "no archive read on the async worker"
+        );
+        assert!(req.reconcile_due);
+        assert!(req.wants_read(&archive.status_v1_now()));
+
+        let out = run_read_batch(&archive, req.clone(), 10, usize::MAX, true);
+        assert!(!out.req.reconcile_due);
+        assert_eq!(out.frames.len(), 1, "fork B block 11 is resent");
+        match ShipResult::decode_fc(&out.frames[0]).expect("decode") {
+            ShipResult::GetBlocksV0(r) => assert_eq!(r.this_block, Some(fork_b_11_pos)),
+            other => panic!("unexpected result {other:?}"),
+        }
+        assert_eq!(out.req.next_block_cursor, 12);
+
+        // A rewind at a block never sent as reversible rewinds without any comparison.
+        let mut fresh = ActiveBlocksRequest::new(prr081b_get_blocks_v0(10, 13, 10), false, false);
+        fresh.next_block_cursor = 12;
+        fresh.note_fork_rewind(11);
+        assert_eq!(fresh.next_block_cursor, 11);
+        assert!(!fresh.reconcile_due);
+        // At or below the finalized watermark, or at/after the cursor, nothing changes.
+        fresh.finalized_sent_upto = 10;
+        fresh.note_fork_rewind(10);
+        fresh.note_fork_rewind(11);
+        assert_eq!(fresh.next_block_cursor, 11);
+        assert!(!fresh.reconcile_due);
+    }
+
+    fn prr081b_get_blocks_v0(start: u32, end: u32, credits: u32) -> GetBlocksRequestV0 {
+        match prr081b_get_blocks(start, end, credits) {
+            ShipRequest::GetBlocksV0(req) => req,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The batch size limits hold: no batch carries more frames than `read_batch_max_blocks`
+    /// or (after its first frame) more bytes than `read_batch_max_bytes`, and the stream stays
+    /// complete and ordered.
+    #[test]
+    fn read_batch_respects_block_and_byte_budgets() {
+        let archive = prr081b_mem_archive(1..=10, 0x25, 10, true);
+        let req = ActiveBlocksRequest::new(
+            GetBlocksRequestV0 {
+                start_block_num: 1,
+                end_block_num: 11,
+                max_messages_in_flight: 10,
+                have_positions: vec![],
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: false,
+                fetch_deltas: false,
+            },
+            false,
+            false,
+        );
+        let out = run_read_batch(&archive, req.clone(), 3, usize::MAX, true);
+        assert!(out.error.is_none());
+        assert_eq!(out.frames.len(), 3);
+        assert_eq!(out.req.next_block_cursor, 4);
+        assert_eq!(out.req.finalized_sent_upto, 3);
+
+        // One frame is larger than the byte budget: the batch still carries exactly one.
+        let out = run_read_batch(&archive, out.req, 3, 1, true);
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.req.next_block_cursor, 5);
+        match ShipResult::decode_fc(&out.frames[0]).expect("decode") {
+            ShipResult::GetBlocksV0(r) => assert_eq!(r.this_block.map(|p| p.block_num), Some(4)),
+            other => panic!("unexpected result {other:?}"),
+        }
     }
 }
