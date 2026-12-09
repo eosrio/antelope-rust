@@ -15,12 +15,21 @@ use wasmtime::{
 /// Exact pinned Wasmtime version compiled into this workspace.
 pub const WASMTIME_VERSION: &str = "51.0.0";
 
-/// Default number of concurrent pooled instance/memory/table slots per runtime Wasmtime
-/// [`Engine`]. Modest virtual reservation (`32 * ~4 GiB` `MEM_RESERVE`, zero committed RAM)
-/// and modest committed table pool (`~2.5 MiB`) so concurrent engines and parallel test suites
-/// never exhaust virtual address space or RAM while engine-wide idle LRU eviction prevents
-/// pool concurrency exhaustion across arbitrary numbers of cached contracts.
+/// Default number of concurrent pooled instance/memory/table slots per primary runtime Wasmtime
+/// [`Engine`] (`WinchBaseline`, and the `cranelift_engine` of `CraneliftOptimizing` / `Tiered`).
+/// Modest virtual reservation (`32 * ~4 GiB` `MEM_RESERVE`, zero committed RAM) and modest
+/// committed table pool (`~2.5 MiB`) so concurrent engines and parallel test suites never exhaust
+/// virtual address space or RAM while engine-wide idle LRU eviction prevents pool concurrency
+/// exhaustion across arbitrary numbers of cached contracts.
 pub(crate) const DEFAULT_POOL_SLOTS: u32 = 32;
+
+/// Lean number of pooled slots for the secondary cold-miss / fallback Winch [`Engine`] inside
+/// `WasmtimeTier::Tiered` and `WasmtimeTier::CraneliftOptimizing`.
+///
+/// In those modes Winch only handles cold misses before background OOP Cranelift promotion
+/// completes (or rare compile-bomb fallbacks), so 4 slots keep cold bursts allocation-free
+/// without duplicating a second 32-slot slab alongside Cranelift.
+pub(crate) const LEAN_WINCH_POOL_SLOTS: u32 = 4;
 
 /// Full WebAssembly 32-bit linear memory ceiling (`4 GiB = 65,536` pages, equal to Wasmtime's
 /// default `memory_reservation`) so on-chain `set_wasm_parameters_packed` governance bumps to
@@ -37,9 +46,23 @@ const POOL_MAX_MEMORY_BYTES: usize = 528 * 65_536;
 /// 10x Spring's `1,024` default and matching `DynamicMemoryLimiter`'s `10,000` ceiling).
 const MIN_POOL_TABLE_ELEMENTS: usize = 10_240;
 
-/// Resident memory kept mapped across linear-memory slot resets on Linux (`4 MiB`), eliminating
-/// `madvise` + page faults for contracts that grow memory (`pbench::mem` / CDT `sbrk`).
-const POOL_LINEAR_MEMORY_KEEP_RESIDENT: usize = 4 * 1024 * 1024;
+/// Resident memory kept mapped across linear-memory slot resets on primary runtime engines
+/// (`1 MiB` = 16 WASM pages), covering 99%+ of Antelope contracts with zero `madvise` churn while
+/// capping 32 slots at `32 MiB` instead of `128 MiB`. Contracts that grow past `1 MiB` (e.g.,
+/// `pbench::mem` / CDT `sbrk`) remain fully supported up to `POOL_MAX_MEMORY_BYTES` (`4 GiB`),
+/// releasing pages above `1 MiB` back to the OS on slot reset.
+pub(crate) const POOL_LINEAR_MEMORY_KEEP_RESIDENT: usize = 1024 * 1024;
+
+/// Resident memory kept mapped across linear-memory slot resets on the secondary lean Winch
+/// cold-miss / fallback engine in `Tiered` / `CraneliftOptimizing` modes (`256 KiB` = 4 WASM
+/// pages), capping its 4-slot slab at `1 MiB` total resident linear memory.
+pub(crate) const LEAN_WINCH_LINEAR_MEMORY_KEEP_RESIDENT: usize = 256 * 1024;
+
+/// Maximum resident indirect-table bytes kept mapped per slot on primary runtime engines.
+const POOL_TABLE_KEEP_RESIDENT_CAP: usize = 256 * 1024;
+
+/// Maximum resident indirect-table bytes kept mapped per slot on the secondary lean Winch engine.
+const LEAN_WINCH_TABLE_KEEP_RESIDENT_CAP: usize = 64 * 1024;
 
 /// Runtime pooling allocator sizing for a single `WasmtimeEngine`.
 ///
@@ -51,6 +74,8 @@ pub(crate) struct PoolingRuntimeSettings {
     pub total_slots: u32,
     pub max_memory_bytes: usize,
     pub max_table_elements: usize,
+    pub linear_memory_keep_resident: usize,
+    pub table_keep_resident_cap: usize,
 }
 
 impl PoolingRuntimeSettings {
@@ -61,6 +86,34 @@ impl PoolingRuntimeSettings {
             total_slots: DEFAULT_POOL_SLOTS,
             max_memory_bytes: POOL_MAX_MEMORY_BYTES,
             max_table_elements,
+            linear_memory_keep_resident: POOL_LINEAR_MEMORY_KEEP_RESIDENT,
+            table_keep_resident_cap: POOL_TABLE_KEEP_RESIDENT_CAP,
+        }
+    }
+
+    pub(crate) fn lean_winch_for_wasm_config(wasm_cfg: &WasmConfig) -> Self {
+        let max_table_elements =
+            (wasm_cfg.max_table_elements as usize).max(MIN_POOL_TABLE_ELEMENTS);
+        Self {
+            total_slots: LEAN_WINCH_POOL_SLOTS,
+            max_memory_bytes: POOL_MAX_MEMORY_BYTES,
+            max_table_elements,
+            linear_memory_keep_resident: LEAN_WINCH_LINEAR_MEMORY_KEEP_RESIDENT,
+            table_keep_resident_cap: LEAN_WINCH_TABLE_KEEP_RESIDENT_CAP,
+        }
+    }
+
+    /// Maximum idle cached `Store`s retained across all prepared modules sharing an [`Engine`]
+    /// configured with these pooling settings, always leaving free headroom for active executions,
+    /// `start`-section contracts, and memory-growing fresh instantiations (`pbench::mem`).
+    pub(crate) const fn max_engine_cached_instances(&self) -> usize {
+        let slots = self.total_slots as usize;
+        if slots >= 16 {
+            slots - 8
+        } else if slots > 2 {
+            slots - 2
+        } else {
+            1
         }
     }
 }
@@ -76,12 +129,12 @@ fn configure_antelope_pooling(cfg: &mut Config, pooling: PoolingRuntimeSettings)
     pcfg.max_memory_size(pooling.max_memory_bytes);
     pcfg.table_elements(pooling.max_table_elements);
     pcfg.max_unused_warm_slots(pooling.total_slots);
-    pcfg.linear_memory_keep_resident(POOL_LINEAR_MEMORY_KEEP_RESIDENT);
+    pcfg.linear_memory_keep_resident(pooling.linear_memory_keep_resident);
     pcfg.table_keep_resident(
         pooling
             .max_table_elements
             .saturating_mul(core::mem::size_of::<usize>())
-            .min(256 * 1024),
+            .min(pooling.table_keep_resident_cap),
     );
     cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pcfg));
 }
