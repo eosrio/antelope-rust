@@ -2776,6 +2776,95 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         deep.archive_floor_block
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_buffered_bytes Outbound Deep API bytes (scan pages, stream events, scan reservations) currently queued across all connections."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_buffered_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_buffered_bytes {}",
+        deep.buffered_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_buffered_bytes_high_water Highest antelope_deep_api_buffered_bytes observed since the Deep API server started."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_buffered_bytes_high_water gauge"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_buffered_bytes_high_water {}",
+        deep.buffered_bytes_high_water
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_client_buffered_bytes_high_water Highest outbound bytes observed queued on a single Deep API connection."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_client_buffered_bytes_high_water gauge"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_client_buffered_bytes_high_water {}",
+        deep.client_buffered_bytes_high_water
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_scan_bytes_total Total encoded SCAN_PAGE payload bytes served by Deep API."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_scan_bytes_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_scan_bytes_total {}",
+        deep.scan_bytes_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_scan_pages_truncated_total Deep API scan pages that ended early because they reached scan_page_max_bytes."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_scan_pages_truncated_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_scan_pages_truncated_total {}",
+        deep.scan_pages_truncated_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_scan_denied_total Deep API SCAN_PREFIX requests refused (403) by the scan_slots policy."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_scan_denied_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_scan_denied_total {}",
+        deep.scan_denied_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_busy_rejections_total Deep API scans refused (503) because the global outbound byte budget stayed exhausted."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_busy_rejections_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_busy_rejections_total {}",
+        deep.busy_rejections_total
+    );
+
     let worm = s.wormdb.unwrap_or_default();
     let _ = writeln!(
         out,
@@ -3879,6 +3968,32 @@ mod tests {
         assert!(prom.contains("antelope_deep_api_continuity_aborts_total 2"));
         assert!(prom.contains("# TYPE antelope_deep_api_archive_floor_block gauge"));
         assert!(prom.contains("antelope_deep_api_archive_floor_block 1234"));
+    }
+
+    #[test]
+    fn prr066_prometheus_exports_deep_api_byte_budget_and_scan_metrics() {
+        let hub = TelemetryHub::new(test_init());
+        let mut snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        snap.deep_api = Some(DeepApiStatsSnapshot {
+            buffered_bytes: 1_024,
+            buffered_bytes_high_water: 8_192,
+            client_buffered_bytes_high_water: 4_096,
+            scan_bytes_total: 77,
+            scan_pages_truncated_total: 3,
+            scan_denied_total: 2,
+            busy_rejections_total: 1,
+            ..DeepApiStatsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("# TYPE antelope_deep_api_buffered_bytes gauge"));
+        assert!(prom.contains("antelope_deep_api_buffered_bytes 1024"));
+        assert!(prom.contains("antelope_deep_api_buffered_bytes_high_water 8192"));
+        assert!(prom.contains("antelope_deep_api_client_buffered_bytes_high_water 4096"));
+        assert!(prom.contains("# TYPE antelope_deep_api_scan_bytes_total counter"));
+        assert!(prom.contains("antelope_deep_api_scan_bytes_total 77"));
+        assert!(prom.contains("antelope_deep_api_scan_pages_truncated_total 3"));
+        assert!(prom.contains("antelope_deep_api_scan_denied_total 2"));
+        assert!(prom.contains("antelope_deep_api_busy_rejections_total 1"));
     }
 
     #[test]

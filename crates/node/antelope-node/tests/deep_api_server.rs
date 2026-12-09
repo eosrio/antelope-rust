@@ -11,9 +11,10 @@ use antelope_node::deep_api::{
     ADEP_HANDSHAKE_V1, DEFAULT_DEEP_MAX_FRAME_BYTES, DeepActionRecord, DeepApiClient,
     DeepApiConfig, DeepApiError, DeepApiServer, DeepApiStatus, DeepDeltaArchive,
     DeepMutationRecord, DeepScanResult, DeepScanRow, DeepStateSource, DeepStreamEvent,
-    DeepSubscriptionFilter, ERR_BAD_REQUEST, ERR_FRAME_TOO_LARGE, ERR_LAGGED, ERR_UNAUTHORIZED,
-    MSG_BLOCK_APPLIED, MSG_BLOCK_REVERTED, MSG_ERROR, MSG_GET_STATUS, MSG_OK, MSG_PING, MSG_PONG,
-    MSG_STATUS, MSG_SUBSCRIBE_DELTAS, MSG_UNSUBSCRIBE, constant_time_eq,
+    DeepSubscriptionFilter, ERR_BAD_REQUEST, ERR_BUSY, ERR_FORBIDDEN, ERR_FRAME_TOO_LARGE,
+    ERR_LAGGED, ERR_UNAUTHORIZED, MSG_BLOCK_APPLIED, MSG_BLOCK_REVERTED, MSG_ERROR, MSG_GET_STATUS,
+    MSG_OK, MSG_PING, MSG_PONG, MSG_SCAN_PAGE, MSG_SCAN_PREFIX, MSG_STATUS, MSG_SUBSCRIBE_DELTAS,
+    MSG_UNSUBSCRIBE, ScanSlotPolicy, constant_time_eq,
 };
 use antelope_primitives::{Checksum256, Name};
 use antelope_state::keys::{encode_primary_row_key, encode_table_key};
@@ -392,13 +393,12 @@ async fn multipage_scan_at_pinned_lib_watermark_and_gapless_delta_handoff() {
         ground_truth.insert(key, val);
     }
 
-    let server = DeepApiServer::bind(
-        DeepApiConfig::new("127.0.0.1:0".parse().expect("addr")),
-        Arc::clone(&state) as _,
-        Arc::clone(&archive),
-    )
-    .await
-    .expect("bind");
+    // System slots are scannable only when `scan_slots` enables them (PRR-066).
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.scan_slots = ScanSlotPolicy::with_slots([StorageSlot::Account]);
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, Arc::clone(&archive))
+        .await
+        .expect("bind");
     let mut client = DeepApiClient::connect(server.local_addr(), None)
         .await
         .expect("connect");
@@ -2549,4 +2549,685 @@ async fn lagged_during_get_status_is_reported_by_next_event() {
     assert!(is_lagged(&client.next_event().await.expect_err("sticky")));
     drop(client);
     mock.await.expect("mock task");
+}
+
+// ============================================================================
+// PRR-066: byte-bounded scans, scan-slot policy, scans off the select arm, and per-connection
+// and global outbound byte budgets
+// ============================================================================
+
+/// Scans whose prefix starts with this marker block on the gate until the test opens it.
+const SLOW_SCAN_PREFIX: &[u8] = b"slow";
+
+/// [`MockDeepStateSource`] whose `SLOW_SCAN_PREFIX` scans block on a gate (bounded at 10 s so a
+/// failing test cannot hang the suite).
+struct GatedStateSource {
+    inner: MockDeepStateSource,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+    entered: std::sync::atomic::AtomicUsize,
+}
+
+impl GatedStateSource {
+    fn new(status: DeepApiStatus) -> Self {
+        Self {
+            inner: MockDeepStateSource::new(status),
+            open: std::sync::Mutex::new(false),
+            opened: std::sync::Condvar::new(),
+            entered: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn open_gate(&self) {
+        *self.open.lock().expect("gate lock") = true;
+        self.opened.notify_all();
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn wait_gate(&self) {
+        self.entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = self.open.lock().expect("gate lock");
+        let _guard = self
+            .opened
+            .wait_timeout_while(guard, Duration::from_secs(10), |open| !*open)
+            .expect("gate wait");
+    }
+}
+
+impl DeepStateSource for GatedStateSource {
+    fn status(&self) -> DeepApiStatus {
+        self.inner.status()
+    }
+
+    fn scan_prefix(
+        &self,
+        slot_id: u8,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        if prefix.starts_with(SLOW_SCAN_PREFIX) {
+            self.wait_gate();
+        }
+        self.inner.scan_prefix(slot_id, prefix, after_key, limit)
+    }
+
+    fn scan_contract_rows(
+        &self,
+        code: u64,
+        scope: Option<u64>,
+        table: Option<u64>,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        self.inner
+            .scan_contract_rows(code, scope, table, after_key, limit)
+    }
+
+    fn raw_abi(&self, account: u64) -> Option<Vec<u8>> {
+        self.inner.raw_abi(account)
+    }
+}
+
+async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn kv_key(i: u64) -> Vec<u8> {
+    encode_primary_row_key(name_u64("big.table"), 1, name_u64("rows"), i).to_vec()
+}
+
+fn raw_scan_prefix_req(
+    slot_id: u8,
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    limit: u32,
+) -> Vec<u8> {
+    let mut p = vec![slot_id];
+    p.extend_from_slice(&(prefix.len() as u32).to_be_bytes());
+    p.extend_from_slice(prefix);
+    match after_key {
+        Some(k) => {
+            p.push(1);
+            p.extend_from_slice(&(k.len() as u32).to_be_bytes());
+            p.extend_from_slice(k);
+        }
+        None => p.push(0),
+    }
+    p.extend_from_slice(&limit.to_be_bytes());
+    p.push(0); // decode_abi = false
+    p
+}
+
+fn raw_subscribe_req(start_block_num: u32, credits: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&start_block_num.to_be_bytes());
+    p.extend_from_slice(&credits.to_be_bytes());
+    p.push(0x01); // include mutations
+    p.extend_from_slice(&0u32.to_be_bytes()); // tables
+    p.extend_from_slice(&0u32.to_be_bytes()); // contract codes
+    p.extend_from_slice(&0u32.to_be_bytes()); // action filters
+    p
+}
+
+/// Returns the first row key of a raw `SCAN_PAGE` payload.
+fn raw_scan_page_first_key(payload: &[u8]) -> Vec<u8> {
+    let mut pos = 4 + 32 + 1;
+    if payload[pos] == 1 {
+        let len = u32::from_be_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        pos += 5 + len;
+    } else {
+        pos += 1;
+    }
+    let rows = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+    assert!(rows >= 1, "page has no rows");
+    pos += 4;
+    let key_len = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+    payload[pos + 4..pos + 4 + key_len].to_vec()
+}
+
+async fn raw_connect(addr: std::net::SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+    stream
+        .write_all(&ADEP_HANDSHAKE_V1)
+        .await
+        .expect("raw hello");
+    let mut hello = [0u8; 6];
+    stream
+        .read_exact(&mut hello)
+        .await
+        .expect("raw hello reply");
+    assert_eq!(hello, ADEP_HANDSHAKE_V1);
+    stream
+}
+
+async fn raw_read_timely(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    tokio::time::timeout(Duration::from_secs(5), mock_read_frame(stream))
+        .await
+        .expect("frame within 5 s")
+}
+
+fn is_server_code(err: &DeepApiError, want: u16) -> bool {
+    matches!(err, DeepApiError::ServerError { code, .. } if *code == want)
+}
+
+#[tokio::test]
+async fn scan_page_is_byte_bounded_and_paginates_to_completion() {
+    const ROWS: u64 = 100;
+    const ROW_BYTES: usize = 64 * 1024;
+    let state = Arc::new(MockDeepStateSource::new(default_status(50, 40)));
+    for i in 0..ROWS {
+        state.put_row(
+            StorageSlot::KeyValue as u8,
+            kv_key(i),
+            vec![i as u8; ROW_BYTES],
+        );
+    }
+    let archive = Arc::new(DeepDeltaArchive::new(16));
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.max_frame_bytes = 1024 * 1024;
+    let page_cap = cfg.effective_scan_page_max_bytes();
+    assert_eq!(page_cap, 1024 * 1024);
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, archive)
+        .await
+        .expect("bind");
+    let mut client = DeepApiClient::connect(server.local_addr(), None)
+        .await
+        .expect("connect");
+
+    // SCAN_PREFIX: before the fix the 6.4 MiB page failed with 413 and the rows were unreachable.
+    let mut seen = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    let mut pages = 0;
+    loop {
+        let page = client
+            .scan_prefix(
+                StorageSlot::KeyValue as u8,
+                &name_u64("big.table").to_be_bytes(),
+                after.as_deref(),
+                10_000,
+                false,
+            )
+            .await
+            .expect("byte-bounded scan page");
+        pages += 1;
+        assert_eq!(
+            (page.lib_block_num, page.lib_block_id),
+            (40, checksum_byte(40))
+        );
+        let bytes: usize = page.rows.iter().map(|r| r.key.len() + r.value.len()).sum();
+        assert!(bytes <= page_cap, "page carries {bytes} B > cap {page_cap}");
+        assert!(!page.rows.is_empty());
+        seen.extend(page.rows.iter().map(|r| r.key.clone()));
+        if !page.has_more {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        assert_eq!(page.next_cursor.as_ref(), page.rows.last().map(|r| &r.key));
+        after = page.next_cursor;
+        assert!(pages <= ROWS, "pagination must terminate");
+    }
+    assert!(pages > 1, "a 6.4 MiB table must span several 1 MiB pages");
+    let expected: Vec<Vec<u8>> = (0..ROWS).map(kv_key).collect();
+    assert_eq!(seen, expected, "every row exactly once, in key order");
+
+    // SCAN_CONTRACT_ROWS follows the same byte cap.
+    let first = client
+        .scan_contract_rows(name_u64("big.table"), None, None, None, 10_000, false)
+        .await
+        .expect("contract rows page");
+    assert!(first.has_more);
+    assert!(first.rows.len() < ROWS as usize);
+
+    let snap = server.stats_snapshot();
+    assert!(snap.scan_pages_truncated_total >= pages - 1);
+    assert!(snap.scan_bytes_total > ROWS * ROW_BYTES as u64);
+
+    // A single row above max_frame_bytes is reported with its key so the client can skip it.
+    let huge_key = kv_key(ROWS + 1);
+    state.put_row(
+        StorageSlot::KeyValue as u8,
+        huge_key.clone(),
+        vec![0xEE; 2 * 1024 * 1024],
+    );
+    state.put_row(StorageSlot::KeyValue as u8, kv_key(ROWS + 2), vec![1; 16]);
+    let err = client
+        .scan_prefix(
+            StorageSlot::KeyValue as u8,
+            &[],
+            Some(&kv_key(ROWS - 1)),
+            10,
+            false,
+        )
+        .await
+        .expect_err("oversized row");
+    match &err {
+        DeepApiError::ServerError { code, message } => {
+            assert_eq!(*code, ERR_FRAME_TOO_LARGE);
+            assert!(message.contains(&hex::encode(&huge_key)), "{message}");
+        }
+        other => panic!("expected 413, got {other:?}"),
+    }
+    let after_huge = client
+        .scan_prefix(StorageSlot::KeyValue as u8, &[], Some(&huge_key), 10, false)
+        .await
+        .expect("skip the oversized row");
+    assert_eq!(after_huge.rows.len(), 1);
+    assert_eq!(after_huge.rows[0].key, kv_key(ROWS + 2));
+
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn scan_slot_policy_denies_system_slots_by_default_and_keeps_400_for_unknown_ids() {
+    let state = Arc::new(MockDeepStateSource::new(default_status(10, 10)));
+    state.put_row(StorageSlot::Code as u8, vec![0xC0; 32], b"wasm".to_vec());
+    state.put_row(
+        StorageSlot::Account as u8,
+        7u64.to_be_bytes().to_vec(),
+        vec![7],
+    );
+    state.put_row(StorageSlot::KeyValue as u8, kv_key(1), vec![1; 8]);
+    let archive = Arc::new(DeepDeltaArchive::new(16));
+
+    let server = DeepApiServer::bind(
+        DeepApiConfig::new("127.0.0.1:0".parse().expect("addr")),
+        Arc::clone(&state) as _,
+        Arc::clone(&archive),
+    )
+    .await
+    .expect("bind");
+    let mut client = DeepApiClient::connect(server.local_addr(), None)
+        .await
+        .expect("connect");
+
+    // Before the fix any slot was scannable, code included.
+    let denied = client
+        .scan_prefix(StorageSlot::Code as u8, &[], None, 10, false)
+        .await
+        .expect_err("code slot is not scannable by default");
+    assert!(is_server_code(&denied, ERR_FORBIDDEN), "{denied:?}");
+    // Unknown slot ids stay malformed requests (400), checked before the policy.
+    let unknown = client
+        .scan_prefix(255, &[], None, 10, false)
+        .await
+        .expect_err("unknown slot");
+    assert!(is_server_code(&unknown, ERR_BAD_REQUEST), "{unknown:?}");
+    // Contract-table slots and SCAN_CONTRACT_ROWS are always allowed.
+    let kv = client
+        .scan_prefix(StorageSlot::KeyValue as u8, &[], None, 10, false)
+        .await
+        .expect("contract slot scan");
+    assert_eq!(kv.rows.len(), 1);
+    // The connection survives the refusals.
+    assert_eq!(client.ping(b"ok").await.expect("ping"), b"ok");
+    assert_eq!(server.stats_snapshot().scan_denied_total, 1);
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+
+    // An explicit allow-list enables exactly the listed system slots.
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.scan_slots = ScanSlotPolicy::with_slots([StorageSlot::Code]);
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, Arc::clone(&archive))
+        .await
+        .expect("bind listed");
+    let mut client = DeepApiClient::connect(server.local_addr(), None)
+        .await
+        .expect("connect");
+    let code = client
+        .scan_prefix(StorageSlot::Code as u8, &[], None, 10, false)
+        .await
+        .expect("listed code slot");
+    assert_eq!(code.rows.len(), 1);
+    let account = client
+        .scan_prefix(StorageSlot::Account as u8, &[], None, 10, false)
+        .await
+        .expect_err("unlisted account slot");
+    assert!(is_server_code(&account, ERR_FORBIDDEN), "{account:?}");
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+
+    // `["*"]` opens every slot.
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.scan_slots = ScanSlotPolicy::All;
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, archive)
+        .await
+        .expect("bind all");
+    let mut client = DeepApiClient::connect(server.local_addr(), None)
+        .await
+        .expect("connect");
+    for slot in [StorageSlot::Code, StorageSlot::Account] {
+        let page = client
+            .scan_prefix(slot as u8, &[], None, 10, false)
+            .await
+            .expect("every slot allowed");
+        assert_eq!(page.rows.len(), 1);
+    }
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn pipelined_large_scans_without_reading_apply_backpressure_not_disconnect() {
+    const DISTINCT_ROWS: u64 = 64;
+    const REQUESTS: u64 = 512;
+    let state = Arc::new(MockDeepStateSource::new(default_status(10, 10)));
+    for i in 0..DISTINCT_ROWS {
+        state.put_row(
+            StorageSlot::KeyValue as u8,
+            kv_key(i),
+            vec![i as u8; 128 * 1024],
+        );
+    }
+    let archive = Arc::new(DeepDeltaArchive::new(16));
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.scan_page_max_bytes = Some(512 * 1024);
+    let per_client = cfg.effective_max_buffered_bytes_per_client();
+    assert_eq!(per_client, 1024 * 1024);
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, archive)
+        .await
+        .expect("bind");
+
+    let mut stream = raw_connect(server.local_addr()).await;
+    let mut batch = Vec::new();
+    for i in 0..REQUESTS {
+        let row = i % DISTINCT_ROWS;
+        let after = (row > 0).then(|| kv_key(row - 1));
+        let req = raw_scan_prefix_req(StorageSlot::KeyValue as u8, &[], after.as_deref(), 1);
+        batch.push(MSG_SCAN_PREFIX);
+        batch.extend_from_slice(&(req.len() as u32).to_be_bytes());
+        batch.extend_from_slice(&req);
+    }
+    stream.write_all(&batch).await.expect("pipeline requests");
+    // Do not read for a while: the server must throttle instead of disconnecting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    for i in 0..REQUESTS {
+        let (t, payload) = raw_read_timely(&mut stream)
+            .await
+            .unwrap_or_else(|| panic!("connection closed at reply {i}"));
+        // Before the fix the server sent "client control reply backlog exceeded" and closed.
+        assert_eq!(
+            t,
+            MSG_SCAN_PAGE,
+            "reply {i}: {}",
+            String::from_utf8_lossy(&payload)
+        );
+        assert_eq!(raw_scan_page_first_key(&payload), kv_key(i % DISTINCT_ROWS));
+    }
+
+    let snap = server.stats_snapshot();
+    assert_eq!(snap.total_scans, REQUESTS);
+    assert!(
+        snap.client_buffered_bytes_high_water <= per_client,
+        "connection buffered {} B > budget {per_client} B",
+        snap.client_buffered_bytes_high_water
+    );
+    drop(stream);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn slow_stream_reader_memory_is_bounded_and_nothing_is_dropped() {
+    const EVENTS: u32 = 48;
+    let archive = Arc::new(DeepDeltaArchive::new(256));
+    push_main_chain(&archive, 1..=1, 1);
+    for n in 2..=EVENTS + 1 {
+        archive.push(DeepStreamEvent::BlockApplied {
+            block_num: n,
+            block_id: block_id(n, 0),
+            previous_id: block_id(n - 1, 0),
+            timestamp_us: i64::from(n),
+            producer: name_u64("bp.one"),
+            lib_block_num: 1,
+            mutations: vec![DeepMutationRecord {
+                is_delete: false,
+                table_id: StorageSlot::KeyValue as u8,
+                key: kv_key(u64::from(n)),
+                value: vec![n as u8; 200 * 1024],
+                decoded_json: None,
+            }],
+            actions: Vec::new(),
+        });
+    }
+    let state = Arc::new(MockDeepStateSource::new(default_status(EVENTS + 1, 1)));
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.scan_page_max_bytes = Some(256 * 1024);
+    let per_client = cfg.effective_max_buffered_bytes_per_client();
+    let server = DeepApiServer::bind(cfg, state, Arc::clone(&archive))
+        .await
+        .expect("bind");
+
+    let mut stream = raw_connect(server.local_addr()).await;
+    mock_write_frame(
+        &mut stream,
+        MSG_SUBSCRIBE_DELTAS,
+        &raw_subscribe_req(2, EVENTS),
+    )
+    .await;
+    // The client does not read while the server has every event available.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (t, _) = raw_read_timely(&mut stream).await.expect("subscribe reply");
+    assert_eq!(t, MSG_OK);
+    for n in 2..=EVENTS + 1 {
+        let (t, payload) = raw_read_timely(&mut stream).await.expect("event");
+        assert_eq!(t, MSG_BLOCK_APPLIED);
+        assert_eq!(u32::from_be_bytes(payload[..4].try_into().unwrap()), n);
+    }
+    let snap = server.stats_snapshot();
+    assert_eq!(snap.total_events_sent, u64::from(EVENTS));
+    // Before the fix up to `send_queue_capacity` (128) events were queued per connection.
+    assert!(
+        snap.client_buffered_bytes_high_water <= per_client,
+        "connection buffered {} B > budget {per_client} B",
+        snap.client_buffered_bytes_high_water
+    );
+    drop(stream);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn oversize_event_between_budget_and_frame_limit_is_delivered() {
+    let archive = Arc::new(DeepDeltaArchive::new(16));
+    push_main_chain(&archive, 1..=1, 1);
+    let big = 3 * 1024 * 1024;
+    archive.push(DeepStreamEvent::BlockApplied {
+        block_num: 2,
+        block_id: block_id(2, 0),
+        previous_id: block_id(1, 0),
+        timestamp_us: 2,
+        producer: name_u64("bp.one"),
+        lib_block_num: 1,
+        mutations: vec![DeepMutationRecord {
+            is_delete: false,
+            table_id: StorageSlot::KeyValue as u8,
+            key: kv_key(2),
+            value: vec![0xAB; big],
+            decoded_json: None,
+        }],
+        actions: Vec::new(),
+    });
+    let state = Arc::new(MockDeepStateSource::new(default_status(2, 1)));
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.scan_page_max_bytes = Some(1024 * 1024);
+    let per_client = cfg.effective_max_buffered_bytes_per_client();
+    assert!(per_client < big);
+    let server = DeepApiServer::bind(cfg, state, Arc::clone(&archive))
+        .await
+        .expect("bind");
+    let mut client = DeepApiClient::connect(server.local_addr(), None)
+        .await
+        .expect("connect");
+    client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 2,
+            initial_credits: 4,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe");
+    match next_event_timely(&mut client).await.expect("big event") {
+        DeepStreamEvent::BlockApplied {
+            block_num,
+            mutations,
+            ..
+        } => {
+            assert_eq!(block_num, 2);
+            assert_eq!(mutations[0].value.len(), big);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn scan_does_not_block_events_or_shutdown() {
+    let state = Arc::new(GatedStateSource::new(default_status(10, 10)));
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    push_main_chain(&archive, 10..=10, 10);
+    let server = DeepApiServer::bind(
+        DeepApiConfig::new("127.0.0.1:0".parse().expect("addr")),
+        Arc::clone(&state) as _,
+        Arc::clone(&archive),
+    )
+    .await
+    .expect("bind");
+
+    let mut stream = raw_connect(server.local_addr()).await;
+    mock_write_frame(
+        &mut stream,
+        MSG_SUBSCRIBE_DELTAS,
+        &raw_subscribe_req(11, 100),
+    )
+    .await;
+    assert_eq!(raw_read_timely(&mut stream).await.expect("ok").0, MSG_OK);
+    mock_write_frame(
+        &mut stream,
+        MSG_SCAN_PREFIX,
+        &raw_scan_prefix_req(StorageSlot::KeyValue as u8, SLOW_SCAN_PREFIX, None, 10),
+    )
+    .await;
+    let gated = Arc::clone(&state);
+    wait_until("the scan to start", || gated.entered() == 1).await;
+
+    // Before the fix the scan was awaited inside the select arm: no event until it finished.
+    push_main_chain(&archive, 11..=13, 10);
+    for n in 11..=13u32 {
+        let (t, payload) = raw_read_timely(&mut stream)
+            .await
+            .expect("event while the scan runs");
+        assert_eq!(t, MSG_BLOCK_APPLIED);
+        assert_eq!(u32::from_be_bytes(payload[..4].try_into().unwrap()), n);
+    }
+
+    // Shutdown closes the connection while the scan is still blocked.
+    server.signal_shutdown();
+    let closed = tokio::time::timeout(Duration::from_secs(1), mock_wait_eof(&mut stream)).await;
+    assert!(
+        closed.is_ok(),
+        "connection must close despite the in-flight scan"
+    );
+    state.open_gate();
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn global_budget_wait_is_live_across_connections_and_times_out_busy() {
+    let state = Arc::new(GatedStateSource::new(default_status(10, 10)));
+    state
+        .inner
+        .put_row(StorageSlot::KeyValue as u8, kv_key(1), vec![1; 64]);
+    let archive = Arc::new(DeepDeltaArchive::new(16));
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.max_frame_bytes = 1024 * 1024;
+    cfg.scan_page_max_bytes = Some(1024 * 1024);
+    cfg.max_total_buffered_bytes = Some(1024 * 1024);
+    cfg.io_timeout = Duration::from_secs(1);
+    let server = DeepApiServer::bind(cfg, Arc::clone(&state) as _, archive)
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+
+    // Connection A holds the whole global budget with a scan that blocks on the gate.
+    let mut a = DeepApiClient::connect(addr, None).await.expect("a");
+    let a_scan = tokio::spawn(async move {
+        let page = a
+            .scan_prefix(
+                StorageSlot::KeyValue as u8,
+                SLOW_SCAN_PREFIX,
+                None,
+                10,
+                false,
+            )
+            .await;
+        (a, page)
+    });
+    let gated = Arc::clone(&state);
+    wait_until("A's scan to start", || gated.entered() == 1).await;
+
+    // B's scan waits for global budget; past io_timeout it is refused with 503, and the
+    // connection stays usable.
+    let mut b = DeepApiClient::connect(addr, None).await.expect("b");
+    let busy = b
+        .scan_prefix(StorageSlot::KeyValue as u8, &[], None, 10, false)
+        .await
+        .expect_err("global budget exhausted");
+    assert!(is_server_code(&busy, ERR_BUSY), "{busy:?}");
+    assert_eq!(server.stats_snapshot().busy_rejections_total, 1);
+    assert_eq!(b.ping(b"alive").await.expect("ping"), b"alive");
+
+    // A waiting scan completes as soon as A releases its reservation.
+    let b_scan = tokio::spawn(async move {
+        let page = b
+            .scan_prefix(StorageSlot::KeyValue as u8, &[], None, 10, false)
+            .await;
+        (b, page)
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    state.open_gate();
+    let (a, a_page) = a_scan.await.expect("a task");
+    assert!(a_page.expect("A's page").rows.is_empty());
+    let (b, b_page) = b_scan.await.expect("b task");
+    assert_eq!(b_page.expect("B's page after the wait").rows.len(), 1);
+    assert_eq!(server.stats_snapshot().busy_rejections_total, 1);
+
+    drop(a);
+    drop(b);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn non_loopback_bind_without_auth_is_refused_unless_opted_in() {
+    let state = Arc::new(MockDeepStateSource::new(default_status(1, 1)));
+    let archive = Arc::new(DeepDeltaArchive::new(16));
+    let cfg = DeepApiConfig::new("0.0.0.0:0".parse().expect("addr"));
+    let err = DeepApiServer::bind(cfg, Arc::clone(&state) as _, Arc::clone(&archive))
+        .await
+        .err()
+        .expect("wildcard bind without auth must be refused");
+    assert!(
+        matches!(&err, DeepApiError::InvalidConfig(msg) if msg.contains("allow_unauthenticated_remote")),
+        "{err:?}"
+    );
+
+    assert!(
+        antelope_node::deep_api::is_loopback_bind("[::ffff:127.0.0.1]:0".parse().expect("addr")),
+        "IPv4-mapped loopback is loopback"
+    );
+    assert!(!antelope_node::deep_api::is_loopback_bind(
+        "[::]:0".parse().expect("addr")
+    ));
 }

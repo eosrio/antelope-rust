@@ -25,7 +25,7 @@ use crate::block_log::BlockLogFormat;
 use crate::deep_api::{
     DEFAULT_DEEP_ARCHIVE_CAPACITY, DEFAULT_DEEP_IO_TIMEOUT_SECS, DEFAULT_DEEP_MAX_CLIENTS,
     DEFAULT_DEEP_MAX_FRAME_BYTES, DEFAULT_DEEP_MAX_SCAN_LIMIT, DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
-    DeepApiConfig,
+    DeepApiConfig, ScanSlotPolicy, check_deep_api_exposure,
 };
 use crate::ha_mesh::HaMeshConfig;
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
@@ -629,6 +629,19 @@ pub struct DeepApiConfigSection {
     pub io_timeout_secs: Option<u64>,
     /// Server-side upper bound on rows returned per scan page (default: 10000).
     pub max_scan_limit: Option<usize>,
+    /// Upper bound on the encoded size of one scan page in bytes
+    /// (default: min(4 MiB, max_frame_bytes)).
+    pub scan_page_max_bytes: Option<usize>,
+    /// Storage slots (besides contract-table slots, always allowed) that `SCAN_PREFIX` may read,
+    /// by storage table name (e.g. `["account", "permission"]`), or `["*"]` for every slot.
+    /// Default: contract-table slots only.
+    pub scan_slots: Option<Vec<String>>,
+    /// Outbound bytes one connection may have queued (default: 2 * scan_page_max_bytes).
+    pub max_buffered_bytes_per_client: Option<usize>,
+    /// Outbound bytes queued across all connections (default: max(256 MiB, max_frame_bytes)).
+    pub max_total_buffered_bytes: Option<usize>,
+    /// Allow a non-loopback `listen` without `auth_token` (default: false, startup refused).
+    pub allow_unauthenticated_remote: Option<bool>,
 }
 
 impl fmt::Debug for DeepApiConfigSection {
@@ -644,6 +657,17 @@ impl fmt::Debug for DeepApiConfigSection {
             .field("retain_blocks", &self.retain_blocks)
             .field("io_timeout_secs", &self.io_timeout_secs)
             .field("max_scan_limit", &self.max_scan_limit)
+            .field("scan_page_max_bytes", &self.scan_page_max_bytes)
+            .field("scan_slots", &self.scan_slots)
+            .field(
+                "max_buffered_bytes_per_client",
+                &self.max_buffered_bytes_per_client,
+            )
+            .field("max_total_buffered_bytes", &self.max_total_buffered_bytes)
+            .field(
+                "allow_unauthenticated_remote",
+                &self.allow_unauthenticated_remote,
+            )
             .finish()
     }
 }
@@ -1682,18 +1706,90 @@ fn resolve_deep_api_config(
         "[deep_api].max_scan_limit must be >= 1"
     );
 
+    let allow_unauthenticated_remote = sec.allow_unauthenticated_remote.unwrap_or(false);
+    if let Err(msg) = check_deep_api_exposure(
+        listen_addr,
+        sec.auth_token.is_some(),
+        allow_unauthenticated_remote,
+    ) {
+        bail!("{msg}");
+    }
+
+    let scan_slots = match sec.scan_slots {
+        None => ScanSlotPolicy::default(),
+        Some(names) => parse_deep_scan_slots(&names)?,
+    };
+
+    let server = DeepApiConfig {
+        listen_addr,
+        auth_token: sec.auth_token,
+        max_frame_bytes,
+        max_clients,
+        io_timeout: Duration::from_secs(io_timeout_secs),
+        send_queue_capacity: DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
+        max_scan_limit,
+        scan_page_max_bytes: sec.scan_page_max_bytes,
+        scan_slots,
+        max_buffered_bytes_per_client: sec.max_buffered_bytes_per_client,
+        max_total_buffered_bytes: sec.max_total_buffered_bytes,
+        allow_unauthenticated_remote,
+    };
+
+    let scan_page_max_bytes = server.effective_scan_page_max_bytes();
+    anyhow::ensure!(
+        (1..=max_frame_bytes).contains(&scan_page_max_bytes),
+        "[deep_api].scan_page_max_bytes ({scan_page_max_bytes}) must be in 1..=max_frame_bytes ({max_frame_bytes})"
+    );
+    let per_client = server.effective_max_buffered_bytes_per_client();
+    anyhow::ensure!(
+        per_client >= scan_page_max_bytes,
+        "[deep_api].max_buffered_bytes_per_client ({per_client}) must be >= scan_page_max_bytes ({scan_page_max_bytes})"
+    );
+    let total = server.effective_max_total_buffered_bytes();
+    anyhow::ensure!(
+        total >= max_frame_bytes && u32::try_from(total).is_ok(),
+        "[deep_api].max_total_buffered_bytes ({total}) must be >= max_frame_bytes ({max_frame_bytes}) and <= {}",
+        u32::MAX
+    );
+
     Ok(Some(DeepApiRuntimeConfig {
-        server: DeepApiConfig {
-            listen_addr,
-            auth_token: sec.auth_token,
-            max_frame_bytes,
-            max_clients,
-            io_timeout: Duration::from_secs(io_timeout_secs),
-            send_queue_capacity: DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
-            max_scan_limit,
-        },
+        server,
         retain_blocks,
     }))
+}
+
+/// Parses `[deep_api].scan_slots`: storage table names (or SHiP table aliases), or `"*"` alone.
+fn parse_deep_scan_slots(names: &[String]) -> Result<ScanSlotPolicy> {
+    if names.iter().any(|n| n.trim() == "*") {
+        anyhow::ensure!(
+            names.len() == 1,
+            "[deep_api].scan_slots: \"*\" must be the only entry"
+        );
+        return Ok(ScanSlotPolicy::All);
+    }
+    let mut slots = Vec::with_capacity(names.len());
+    for raw in names {
+        let norm = raw.trim().to_ascii_lowercase();
+        let by_name = StorageSlot::ALL
+            .iter()
+            .copied()
+            .find(|slot| slot.table_name() == norm);
+        let by_ship_alias = || {
+            ChainbaseTable::ALL
+                .iter()
+                .find(|t| t.ship_table_name() == Some(norm.as_str()))
+                .map(|t| StorageSlot::from_chainbase_table(*t))
+        };
+        let Some(slot) = by_name.or_else(by_ship_alias) else {
+            let valid: Vec<&str> = StorageSlot::ALL.iter().map(|s| s.table_name()).collect();
+            bail!(
+                "unknown storage slot '{raw}' in [deep_api].scan_slots (expected \"*\" or one of: {})",
+                valid.join(", ")
+            );
+        };
+        slots.push(slot);
+    }
+    Ok(ScanSlotPolicy::with_slots(slots))
 }
 
 /// Parses a canonical chainbase table name (or SHiP alias) into its numeric [`StorageSlot`] ID.
@@ -2621,6 +2717,140 @@ bad_typo = true
         )
         .expect_err("deny_unknown_fields must reject unknown [deep_api] field");
         assert!(!format!("{unknown_deep_field:#}").contains("DO_NOT_LEAK_ON_PARSE_ERR"));
+    }
+
+    fn deep_section(listen: &str) -> DeepApiConfigSection {
+        DeepApiConfigSection {
+            listen: Some(listen.parse().expect("listen addr")),
+            ..DeepApiConfigSection::default()
+        }
+    }
+
+    #[test]
+    fn deep_api_non_loopback_without_auth_is_rejected() {
+        for listen in ["0.0.0.0:9090", "[::]:9090", "192.0.2.10:9090"] {
+            let err = resolve_deep_api_config(deep_section(listen), None)
+                .expect_err("unauthenticated non-loopback Deep API must be refused");
+            assert!(
+                err.to_string().contains("allow_unauthenticated_remote"),
+                "{listen}: {err}"
+            );
+        }
+        // The CLI listen override goes through the same check.
+        let err = resolve_deep_api_config(
+            DeepApiConfigSection::default(),
+            Some("0.0.0.0:9090".parse().unwrap()),
+        )
+        .expect_err("CLI wildcard listen without auth");
+        assert!(err.to_string().contains("allow_unauthenticated_remote"));
+    }
+
+    #[test]
+    fn deep_api_loopback_and_ipv4_mapped_loopback_without_auth_are_accepted() {
+        for listen in ["127.0.0.1:9090", "[::1]:9090", "[::ffff:127.0.0.1]:9090"] {
+            let resolved = resolve_deep_api_config(deep_section(listen), None)
+                .unwrap_or_else(|e| panic!("{listen}: {e}"))
+                .expect("enabled");
+            assert!(!resolved.server.allow_unauthenticated_remote);
+        }
+    }
+
+    #[test]
+    fn deep_api_non_loopback_with_auth_or_opt_in_is_accepted() {
+        let mut with_auth = deep_section("0.0.0.0:9090");
+        with_auth.auth_token = Some("token".to_owned());
+        assert!(resolve_deep_api_config(with_auth, None).is_ok());
+
+        let mut opted_in = deep_section("0.0.0.0:9090");
+        opted_in.allow_unauthenticated_remote = Some(true);
+        let resolved = resolve_deep_api_config(opted_in, None)
+            .expect("explicit opt-in")
+            .expect("enabled");
+        assert!(resolved.server.allow_unauthenticated_remote);
+    }
+
+    #[test]
+    fn deep_api_scan_slots_and_byte_budgets_parse_and_validate() {
+        let cfg = NodeConfigFile::from_toml_str(
+            r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+
+[deep_api]
+listen = "127.0.0.1:9091"
+max_frame_bytes = 8388608
+scan_page_max_bytes = 1048576
+scan_slots = ["account", "Code", "permission_link"]
+max_buffered_bytes_per_client = 4194304
+max_total_buffered_bytes = 67108864
+"#,
+        )
+        .expect("valid [deep_api] budgets");
+        let deep = resolve_run_options(Some(cfg), RunCliOverrides::default())
+            .expect("resolves")
+            .deep_api
+            .expect("enabled");
+        let server = &deep.server;
+        assert_eq!(server.effective_scan_page_max_bytes(), 1_048_576);
+        assert_eq!(server.effective_max_buffered_bytes_per_client(), 4_194_304);
+        assert_eq!(server.effective_max_total_buffered_bytes(), 67_108_864);
+        for allowed in [
+            StorageSlot::Account,
+            StorageSlot::Code,
+            StorageSlot::PermissionLink,
+            StorageSlot::KeyValue,
+            StorageSlot::Index64,
+        ] {
+            assert!(server.scan_slots.allows(allowed), "{allowed:?}");
+        }
+        assert!(!server.scan_slots.allows(StorageSlot::Permission));
+
+        // Defaults: contract tables only, 4 MiB pages capped at max_frame_bytes.
+        let defaults = resolve_deep_api_config(deep_section("127.0.0.1:9091"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.server.scan_slots, ScanSlotPolicy::ContractTables);
+        assert!(!defaults.server.scan_slots.allows(StorageSlot::Code));
+        assert_eq!(
+            defaults.server.effective_scan_page_max_bytes(),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            defaults.server.effective_max_buffered_bytes_per_client(),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            defaults.server.effective_max_total_buffered_bytes(),
+            256 * 1024 * 1024
+        );
+
+        let mut all = deep_section("127.0.0.1:9091");
+        all.scan_slots = Some(vec!["*".to_owned()]);
+        let all = resolve_deep_api_config(all, None).unwrap().unwrap();
+        assert_eq!(all.server.scan_slots, ScanSlotPolicy::All);
+
+        let mut mixed = deep_section("127.0.0.1:9091");
+        mixed.scan_slots = Some(vec!["*".to_owned(), "account".to_owned()]);
+        assert!(resolve_deep_api_config(mixed, None).is_err());
+
+        let mut unknown = deep_section("127.0.0.1:9091");
+        unknown.scan_slots = Some(vec!["not_a_slot".to_owned()]);
+        let err = resolve_deep_api_config(unknown, None).unwrap_err();
+        assert!(err.to_string().contains("[deep_api].scan_slots"), "{err}");
+
+        let mut page_too_big = deep_section("127.0.0.1:9091");
+        page_too_big.max_frame_bytes = Some(1024);
+        page_too_big.scan_page_max_bytes = Some(2048);
+        assert!(resolve_deep_api_config(page_too_big, None).is_err());
+
+        let mut client_budget_too_small = deep_section("127.0.0.1:9091");
+        client_budget_too_small.scan_page_max_bytes = Some(1024 * 1024);
+        client_budget_too_small.max_buffered_bytes_per_client = Some(1024);
+        assert!(resolve_deep_api_config(client_budget_too_small, None).is_err());
+
+        let mut total_too_small = deep_section("127.0.0.1:9091");
+        total_too_small.max_total_buffered_bytes = Some(1024);
+        assert!(resolve_deep_api_config(total_too_small, None).is_err());
     }
 
     #[test]

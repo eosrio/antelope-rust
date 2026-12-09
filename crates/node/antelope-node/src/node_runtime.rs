@@ -41,7 +41,7 @@ use antelope_primitives::{
 use antelope_state::{
     BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend,
     RedbBackend, ReversibleLimits, RollingSha256CommitmentHook, SnapshotInput, StateCommitmentHook,
-    StateError, StateStore, StorageSlot, get_finalized_account_abi, scan_contract_kv_at_watermark,
+    StateError, StateStore, get_finalized_account_abi,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
@@ -65,8 +65,8 @@ use crate::config::parse_p2p_tx_isolated_peer;
 pub use crate::config::{DeepApiRuntimeConfig, NodeStorageConfig};
 use crate::deep_api::{
     DeepActionRecord, DeepApiError, DeepApiServer, DeepApiStats, DeepApiStatsSnapshot,
-    DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
-    DeepStateSource, DeepStreamEvent, ERR_BAD_REQUEST,
+    DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepStateSource,
+    DeepStreamEvent, finalized_scan_contract_rows_bounded, finalized_scan_prefix_bounded,
 };
 use crate::ha_mesh::{
     HaChainHealth, HaHandoffRequest, HaHandoffResponse, HaMeshHandle, HaMeshService, HaMeshStatus,
@@ -2862,28 +2862,7 @@ impl DeepStateSource for RuntimeDeepStateSource {
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<DeepScanResult, DeepApiError> {
-        let slot = StorageSlot::from_u8(slot_id).ok_or_else(|| DeepApiError::ServerError {
-            code: ERR_BAD_REQUEST,
-            message: format!("unknown storage slot_id {slot_id}"),
-        })?;
-        let page = self
-            .backend
-            .scan_prefix_at_watermark(slot, prefix, after_key, limit)?;
-        Ok(DeepScanResult {
-            lib_block_num: page.watermark.lib_block_num,
-            lib_block_id: page.watermark.lib_block_id,
-            rows: page
-                .rows
-                .into_iter()
-                .map(|(key, value)| DeepScanRow {
-                    key,
-                    value,
-                    decoded_json: None,
-                })
-                .collect(),
-            next_cursor: page.next_cursor,
-            has_more: page.has_more,
-        })
+        finalized_scan_prefix_bounded(&*self.backend, slot_id, prefix, after_key, limit, 0)
     }
 
     fn scan_contract_rows(
@@ -2894,23 +2873,48 @@ impl DeepStateSource for RuntimeDeepStateSource {
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<DeepScanResult, DeepApiError> {
-        let page =
-            scan_contract_kv_at_watermark(&*self.backend, code, scope, table, after_key, limit)?;
-        Ok(DeepScanResult {
-            lib_block_num: page.watermark.lib_block_num,
-            lib_block_id: page.watermark.lib_block_id,
-            rows: page
-                .rows
-                .into_iter()
-                .map(|(key, value)| DeepScanRow {
-                    key,
-                    value,
-                    decoded_json: None,
-                })
-                .collect(),
-            next_cursor: page.next_cursor,
-            has_more: page.has_more,
-        })
+        finalized_scan_contract_rows_bounded(
+            &*self.backend,
+            code,
+            scope,
+            table,
+            after_key,
+            limit,
+            0,
+        )
+    }
+
+    // Byte-bounded pages are cut inside the backend's single MVCC read transaction, so a page
+    // never materializes rows beyond `max_bytes` (PRR-066).
+    fn scan_prefix_bounded(
+        &self,
+        slot_id: u8,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        finalized_scan_prefix_bounded(&*self.backend, slot_id, prefix, after_key, limit, max_bytes)
+    }
+
+    fn scan_contract_rows_bounded(
+        &self,
+        code: u64,
+        scope: Option<u64>,
+        table: Option<u64>,
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        finalized_scan_contract_rows_bounded(
+            &*self.backend,
+            code,
+            scope,
+            table,
+            after_key,
+            limit,
+            max_bytes,
+        )
     }
 
     fn raw_abi(&self, account: u64) -> Option<Vec<u8>> {

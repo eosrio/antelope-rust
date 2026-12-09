@@ -25,30 +25,46 @@
 //!   anchor_id]` (with `start_block_num = anchor_num + 1`); the server refuses with `410` unless
 //!   the anchor is canonical in the archive. Older servers reject the flag with `400` and the SDK
 //!   falls back to client-side anchoring.
+//! - **Byte-Bounded Scans**: a `SCAN_PAGE` never exceeds `scan_page_max_bytes` (default
+//!   `min(4 MiB, max_frame_bytes)`), so pages may hold fewer rows than `limit`; `has_more` is the
+//!   only "more rows" signal. A single row above `max_frame_bytes` is refused with `413` naming
+//!   its key. `SCAN_PREFIX` reads contract-table slots only unless `scan_slots` enables more
+//!   (`403` otherwise; unknown slot ids stay `400`). Scans run off the session's event loop.
+//! - **Outbound Byte Budgets**: scan pages and stream events are admitted against a
+//!   per-connection and a global byte budget. Clients that pipeline requests without reading are
+//!   throttled by TCP backpressure; a scan that cannot get global budget within `io_timeout` is
+//!   refused with `503`.
+//! - **Exposure**: a non-loopback listener without `auth_token` is refused at startup unless
+//!   `allow_unauthenticated_remote` is set.
 //! - **Zero-Overhead Raw Mode & Optional ABI Decoding**: By default (`decode_abi = false`),
 //!   rows, mutations, and actions stream as compact binary bytes with zero `rs_abieos` or JSON
 //!   allocation. When `decode_abi = true`, contract rows and action payloads are decoded off the
 //!   async reactor via `rs_abieos` with graceful `None` fallback when an ABI is missing or invalid.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Bound;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use antelope_primitives::Checksum256;
 use antelope_state::keys::{decode_primary_row_key, decode_table_key};
-use antelope_state::{StateError, StorageSlot, TableMutation};
+use antelope_state::{
+    FinalizedBackend, MvccScanPage, StateError, StorageSlot, TableMutation,
+    scan_contract_kv_at_watermark_bounded,
+};
 use rs_abieos::AbiHandle;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 // ============================================================================
 // Protocol Constants (`ADEP` v1)
@@ -94,8 +110,23 @@ pub const DEFAULT_DEEP_SEND_QUEUE_CAPACITY: usize = 128;
 /// Default server-side upper bound on rows returned by a single scan page.
 pub const DEFAULT_DEEP_MAX_SCAN_LIMIT: usize = 10_000;
 
-/// Hard upper bound on queued control replies per slow client before disconnect.
+/// Default upper bound on the encoded `SCAN_PAGE` payload size (`4 MiB`, capped at
+/// `max_frame_bytes`). Pages that reach it end early with `has_more = true`.
+pub const DEFAULT_DEEP_SCAN_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default cap on outbound bytes buffered across all Deep API connections (`256 MiB`, raised to
+/// `max_frame_bytes` when that is larger).
+pub const DEFAULT_DEEP_MAX_TOTAL_BUFFERED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Upper bound on queued control replies per client; further requests are not read (TCP
+/// backpressure) until the client drains its replies.
 const MAX_PENDING_CONTROL_REPLIES: usize = 64;
+
+/// Longest storage key rendered (hex) in an oversized-row `ERR_FRAME_TOO_LARGE` message.
+const MAX_ERROR_KEY_HEX_BYTES: usize = 256;
+
+/// Largest global outbound byte budget (one semaphore permit per byte, `u32` acquisitions).
+const MAX_GLOBAL_BUDGET_BYTES: usize = u32::MAX as usize;
 
 /// Hard upper bound on `PING` echo payload bytes.
 const MAX_PING_PAYLOAD_BYTES: usize = 1_024;
@@ -153,12 +184,17 @@ pub const MSG_PONG: u8 = 0x87;
 pub const ERR_BAD_REQUEST: u16 = 400;
 /// Missing or invalid bearer token.
 pub const ERR_UNAUTHORIZED: u16 = 401;
+/// Request refused by server policy (e.g. `SCAN_PREFIX` on a storage slot outside
+/// [`DeepApiConfig::scan_slots`]).
+pub const ERR_FORBIDDEN: u16 = 403;
 /// Inbound or outbound frame exceeded `max_frame_bytes`.
 pub const ERR_FRAME_TOO_LARGE: u16 = 413;
 /// Subscriber fell behind the bounded [`DeepDeltaArchive`] retention window.
 pub const ERR_LAGGED: u16 = 410;
 /// Internal state-source or server error.
 pub const ERR_INTERNAL: u16 = 500;
+/// The server's global outbound byte budget stayed exhausted for `io_timeout`; retry later.
+pub const ERR_BUSY: u16 = 503;
 
 // --- `SUBSCRIBE_DELTAS` bitflags ---
 
@@ -351,8 +387,97 @@ pub trait DeepStateSource: Send + Sync {
         limit: usize,
     ) -> Result<DeepScanResult, DeepApiError>;
 
+    /// Byte-bounded [`Self::scan_prefix`]: stops before the row that would take the cumulative
+    /// `key + value` bytes above `max_bytes` (always returning at least one matching row), with
+    /// `has_more` / `next_cursor` describing the rest.
+    ///
+    /// The server calls this variant and additionally trims the encoded page to its byte cap.
+    /// The default delegates to [`Self::scan_prefix`], which materializes up to `limit` rows;
+    /// implementations backed by large stores should override it so a page never over-reads.
+    fn scan_prefix_bounded(
+        &self,
+        slot_id: u8,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        let _ = max_bytes;
+        self.scan_prefix(slot_id, prefix, after_key, limit)
+    }
+
+    /// Byte-bounded [`Self::scan_contract_rows`] with the same contract as
+    /// [`Self::scan_prefix_bounded`]. The default delegates to [`Self::scan_contract_rows`].
+    fn scan_contract_rows_bounded(
+        &self,
+        code: u64,
+        scope: Option<u64>,
+        table: Option<u64>,
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        let _ = max_bytes;
+        self.scan_contract_rows(code, scope, table, after_key, limit)
+    }
+
     /// Returns the raw binary ABI (`fc::raw` `abi_def`) currently deployed on `account`, if any.
     fn raw_abi(&self, account: u64) -> Option<Vec<u8>>;
+}
+
+/// Converts a finalized-backend [`MvccScanPage`] into a [`DeepScanResult`].
+fn deep_page_from_mvcc(page: MvccScanPage) -> DeepScanResult {
+    DeepScanResult {
+        lib_block_num: page.watermark.lib_block_num,
+        lib_block_id: page.watermark.lib_block_id,
+        rows: page
+            .rows
+            .into_iter()
+            .map(|(key, value)| DeepScanRow {
+                key,
+                value,
+                decoded_json: None,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+        has_more: page.has_more,
+    }
+}
+
+/// Byte-bounded `SCAN_PREFIX` page read in one MVCC read transaction of a finalized backend
+/// (`max_bytes == 0` disables the byte cap). Unknown slot ids map to [`ERR_BAD_REQUEST`].
+pub fn finalized_scan_prefix_bounded(
+    backend: &dyn FinalizedBackend,
+    slot_id: u8,
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<DeepScanResult, DeepApiError> {
+    let slot = StorageSlot::from_u8(slot_id).ok_or_else(|| DeepApiError::ServerError {
+        code: ERR_BAD_REQUEST,
+        message: format!("unknown storage slot_id {slot_id}"),
+    })?;
+    let page =
+        backend.scan_prefix_at_watermark_bounded(slot, prefix, after_key, limit, max_bytes)?;
+    Ok(deep_page_from_mvcc(page))
+}
+
+/// Byte-bounded `SCAN_CONTRACT_ROWS` page read in one MVCC read transaction of a finalized
+/// backend (`max_bytes == 0` disables the byte cap).
+pub fn finalized_scan_contract_rows_bounded(
+    backend: &dyn FinalizedBackend,
+    code: u64,
+    scope: Option<u64>,
+    table: Option<u64>,
+    after_key: Option<&[u8]>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<DeepScanResult, DeepApiError> {
+    let page = scan_contract_kv_at_watermark_bounded(
+        backend, code, scope, table, after_key, limit, max_bytes,
+    )?;
+    Ok(deep_page_from_mvcc(page))
 }
 
 /// Single state mutation emitted inside [`DeepStreamEvent::BlockApplied`].
@@ -1152,6 +1277,67 @@ const fn is_contract_table_slot(table_id: u8) -> bool {
     )
 }
 
+/// Storage slots that `SCAN_PREFIX` may read ([`DeepApiConfig::scan_slots`]).
+///
+/// Contract-table slots (`TableId`, `KeyValue` and the secondary indexes) are always scannable,
+/// as is `SCAN_CONTRACT_ROWS`. System slots (accounts, code, permissions, resource state, ...)
+/// must be opted into, because whole-slot scans of them are expensive and expose more than
+/// contract state. A request for a disallowed slot is refused with [`ERR_FORBIDDEN`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ScanSlotPolicy {
+    /// Contract-table slots only (default).
+    #[default]
+    ContractTables,
+    /// Contract-table slots plus the listed slot ids.
+    ContractTablesAnd(BTreeSet<u8>),
+    /// Every storage slot (`scan_slots = ["*"]`).
+    All,
+}
+
+impl ScanSlotPolicy {
+    /// Contract-table slots plus `slots`.
+    #[must_use]
+    pub fn with_slots(slots: impl IntoIterator<Item = StorageSlot>) -> Self {
+        Self::ContractTablesAnd(slots.into_iter().map(|s| s as u8).collect())
+    }
+
+    /// Returns `true` when `SCAN_PREFIX` may read `slot`.
+    #[must_use]
+    pub fn allows(&self, slot: StorageSlot) -> bool {
+        let id = slot as u8;
+        match self {
+            Self::All => true,
+            Self::ContractTables => is_contract_table_slot(id),
+            Self::ContractTablesAnd(extra) => is_contract_table_slot(id) || extra.contains(&id),
+        }
+    }
+}
+
+/// Returns `true` when `addr` is a loopback bind (IPv4-mapped IPv6 loopback included).
+/// Wildcard binds (`0.0.0.0`, `::`) are not loopback.
+#[must_use]
+pub fn is_loopback_bind(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
+}
+
+/// Refuses an unauthenticated Deep API listener on a non-loopback address unless the operator
+/// explicitly opted in with `allow_unauthenticated_remote`.
+pub fn check_deep_api_exposure(
+    listen_addr: SocketAddr,
+    has_auth_token: bool,
+    allow_unauthenticated_remote: bool,
+) -> Result<(), String> {
+    if is_loopback_bind(listen_addr) || has_auth_token || allow_unauthenticated_remote {
+        return Ok(());
+    }
+    Err(format!(
+        "deep_api listen address {listen_addr} is not loopback and no auth_token is set: \
+         set [deep_api].auth_token, bind a loopback address, or set \
+         [deep_api].allow_unauthenticated_remote = true to expose the Deep API without \
+         authentication"
+    ))
+}
+
 fn mutation_matches(filter: &DeepSubscriptionFilter, m: &DeepMutationRecord) -> bool {
     if !filter.tables.is_empty() && !filter.tables.contains(&m.table_id) {
         return false;
@@ -1355,6 +1541,20 @@ pub struct DeepApiConfig {
     pub send_queue_capacity: usize,
     /// Server-side upper bound on `limit` in `SCAN_PREFIX` / `SCAN_CONTRACT_ROWS` (default `10_000`).
     pub max_scan_limit: usize,
+    /// Upper bound on the encoded `SCAN_PAGE` payload; `None` derives
+    /// `min(DEFAULT_DEEP_SCAN_PAGE_MAX_BYTES, max_frame_bytes)`.
+    pub scan_page_max_bytes: Option<usize>,
+    /// Storage slots `SCAN_PREFIX` may read (default: contract-table slots only).
+    pub scan_slots: ScanSlotPolicy,
+    /// Outbound bytes (scan pages and stream events) one connection may have queued for its
+    /// writer; `None` derives `2 * scan_page_max_bytes`. A frame is always admitted onto an
+    /// empty queue, so a single event between this budget and `max_frame_bytes` still flows.
+    pub max_buffered_bytes_per_client: Option<usize>,
+    /// Outbound bytes queued across all connections; `None` derives
+    /// `max(DEFAULT_DEEP_MAX_TOTAL_BUFFERED_BYTES, max_frame_bytes)`.
+    pub max_total_buffered_bytes: Option<usize>,
+    /// Allows a non-loopback `listen_addr` without `auth_token` (default `false`: refused).
+    pub allow_unauthenticated_remote: bool,
 }
 
 impl fmt::Debug for DeepApiConfig {
@@ -1370,6 +1570,17 @@ impl fmt::Debug for DeepApiConfig {
             .field("io_timeout", &self.io_timeout)
             .field("send_queue_capacity", &self.send_queue_capacity)
             .field("max_scan_limit", &self.max_scan_limit)
+            .field("scan_page_max_bytes", &self.scan_page_max_bytes)
+            .field("scan_slots", &self.scan_slots)
+            .field(
+                "max_buffered_bytes_per_client",
+                &self.max_buffered_bytes_per_client,
+            )
+            .field("max_total_buffered_bytes", &self.max_total_buffered_bytes)
+            .field(
+                "allow_unauthenticated_remote",
+                &self.allow_unauthenticated_remote,
+            )
             .finish()
     }
 }
@@ -1386,7 +1597,36 @@ impl DeepApiConfig {
             io_timeout: Duration::from_secs(DEFAULT_DEEP_IO_TIMEOUT_SECS),
             send_queue_capacity: DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
             max_scan_limit: DEFAULT_DEEP_MAX_SCAN_LIMIT,
+            scan_page_max_bytes: None,
+            scan_slots: ScanSlotPolicy::default(),
+            max_buffered_bytes_per_client: None,
+            max_total_buffered_bytes: None,
+            allow_unauthenticated_remote: false,
         }
+    }
+
+    /// Effective encoded `SCAN_PAGE` byte cap.
+    #[must_use]
+    pub fn effective_scan_page_max_bytes(&self) -> usize {
+        self.scan_page_max_bytes
+            .unwrap_or_else(|| DEFAULT_DEEP_SCAN_PAGE_MAX_BYTES.min(self.max_frame_bytes))
+    }
+
+    /// Effective per-connection outbound byte budget.
+    #[must_use]
+    pub fn effective_max_buffered_bytes_per_client(&self) -> usize {
+        self.max_buffered_bytes_per_client
+            .unwrap_or_else(|| self.effective_scan_page_max_bytes().saturating_mul(2))
+    }
+
+    /// Effective global outbound byte budget.
+    #[must_use]
+    pub fn effective_max_total_buffered_bytes(&self) -> usize {
+        self.max_total_buffered_bytes.unwrap_or_else(|| {
+            DEFAULT_DEEP_MAX_TOTAL_BUFFERED_BYTES
+                .max(self.max_frame_bytes)
+                .min(MAX_GLOBAL_BUDGET_BYTES)
+        })
     }
 
     fn validate(&self) -> Result<(), DeepApiError> {
@@ -1420,6 +1660,32 @@ impl DeepApiConfig {
                 "auth_token cannot be an empty string (use None to disable auth)".into(),
             ));
         }
+        let scan_page = self.effective_scan_page_max_bytes();
+        if scan_page == 0 || scan_page > self.max_frame_bytes {
+            return Err(DeepApiError::InvalidConfig(format!(
+                "scan_page_max_bytes ({scan_page}) must be in 1..=max_frame_bytes ({})",
+                self.max_frame_bytes
+            )));
+        }
+        let per_client = self.effective_max_buffered_bytes_per_client();
+        if per_client < scan_page {
+            return Err(DeepApiError::InvalidConfig(format!(
+                "max_buffered_bytes_per_client ({per_client}) must be >= scan_page_max_bytes ({scan_page})"
+            )));
+        }
+        let total = self.effective_max_total_buffered_bytes();
+        if total < self.max_frame_bytes || total > MAX_GLOBAL_BUDGET_BYTES {
+            return Err(DeepApiError::InvalidConfig(format!(
+                "max_total_buffered_bytes ({total}) must be in max_frame_bytes ({})..={MAX_GLOBAL_BUDGET_BYTES}",
+                self.max_frame_bytes
+            )));
+        }
+        check_deep_api_exposure(
+            self.listen_addr,
+            self.auth_token.is_some(),
+            self.allow_unauthenticated_remote,
+        )
+        .map_err(DeepApiError::InvalidConfig)?;
         Ok(())
     }
 }
@@ -1453,6 +1719,29 @@ pub struct DeepApiStatsSnapshot {
     /// Current archive floor (`GET_STATUS.delta_begin_block`), `0` while the archive is empty.
     #[serde(default)]
     pub archive_floor_block: u32,
+    /// Outbound bytes (scan pages, stream events, in-flight scan reservations) currently
+    /// queued across all connections.
+    #[serde(default)]
+    pub buffered_bytes: usize,
+    /// Highest `buffered_bytes` observed since bind.
+    #[serde(default)]
+    pub buffered_bytes_high_water: usize,
+    /// Highest outbound bytes observed queued on a single connection since bind.
+    #[serde(default)]
+    pub client_buffered_bytes_high_water: usize,
+    /// Total encoded `SCAN_PAGE` payload bytes served.
+    #[serde(default)]
+    pub scan_bytes_total: u64,
+    /// Scan pages that ended early (`has_more = true` with fewer rows than the clamped limit)
+    /// because they reached `scan_page_max_bytes`.
+    #[serde(default)]
+    pub scan_pages_truncated_total: u64,
+    /// `SCAN_PREFIX` requests refused with `ERR_FORBIDDEN` by the scan-slot policy.
+    #[serde(default)]
+    pub scan_denied_total: u64,
+    /// Scans refused with `ERR_BUSY` because the global outbound byte budget stayed exhausted.
+    #[serde(default)]
+    pub busy_rejections_total: u64,
 }
 
 /// Lock-free atomic telemetry counters for [`DeepApiServer`].
@@ -1465,6 +1754,13 @@ pub struct DeepApiStats {
     auth_failures: AtomicU64,
     lagged_disconnects: AtomicU64,
     continuity_aborts: AtomicU64,
+    buffered_bytes: AtomicUsize,
+    buffered_bytes_high_water: AtomicUsize,
+    client_buffered_bytes_high_water: AtomicUsize,
+    scan_bytes_total: AtomicU64,
+    scan_pages_truncated_total: AtomicU64,
+    scan_denied_total: AtomicU64,
+    busy_rejections_total: AtomicU64,
     archive: Option<ArchiveFloorSource>,
 }
 
@@ -1504,6 +1800,15 @@ impl DeepApiStats {
                 .as_ref()
                 .and_then(|a| a.0.archive_floor_block())
                 .unwrap_or(0),
+            buffered_bytes: self.buffered_bytes.load(Ordering::Relaxed),
+            buffered_bytes_high_water: self.buffered_bytes_high_water.load(Ordering::Relaxed),
+            client_buffered_bytes_high_water: self
+                .client_buffered_bytes_high_water
+                .load(Ordering::Relaxed),
+            scan_bytes_total: self.scan_bytes_total.load(Ordering::Relaxed),
+            scan_pages_truncated_total: self.scan_pages_truncated_total.load(Ordering::Relaxed),
+            scan_denied_total: self.scan_denied_total.load(Ordering::Relaxed),
+            busy_rejections_total: self.busy_rejections_total.load(Ordering::Relaxed),
         }
     }
 
@@ -1560,6 +1865,332 @@ impl Drop for ActiveClientGuard {
     fn drop(&mut self) {
         self.stats.active_clients.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+// ============================================================================
+// Outbound Byte Budgets (per connection and global)
+// ============================================================================
+
+/// Per-connection outbound byte accounting shared by the session loop and its writer task.
+#[derive(Debug, Default)]
+struct ConnBudget {
+    buffered: AtomicUsize,
+    /// Signalled whenever budgeted bytes are released (frame written, dropped, or shrunk).
+    released: Notify,
+}
+
+/// Reservation against the per-connection and global outbound byte budgets. Released on drop,
+/// so frames dropped anywhere (writer exit, session teardown) give their budget back.
+struct BudgetCharge {
+    bytes: usize,
+    conn: Arc<ConnBudget>,
+    stats: Arc<DeepApiStats>,
+    global: Option<OwnedSemaphorePermit>,
+}
+
+impl BudgetCharge {
+    /// Releases everything above `bytes`.
+    fn shrink_to(&mut self, bytes: usize) {
+        if bytes >= self.bytes {
+            return;
+        }
+        let freed = self.bytes - bytes;
+        self.bytes = bytes;
+        if let Some(permit) = self.global.as_mut() {
+            let held = permit.num_permits();
+            let excess = held - bytes.min(held);
+            if excess > 0 {
+                drop(permit.split(excess));
+            }
+        }
+        self.conn.buffered.fetch_sub(freed, Ordering::AcqRel);
+        self.stats
+            .buffered_bytes
+            .fetch_sub(freed, Ordering::Relaxed);
+        self.conn.released.notify_one();
+    }
+}
+
+impl Drop for BudgetCharge {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.conn.buffered.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.stats
+                .buffered_bytes
+                .fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+        drop(self.global.take());
+        self.conn.released.notify_one();
+    }
+}
+
+/// Frame queued for a connection's writer task. Scan pages and stream events carry a
+/// [`BudgetCharge`]; small control replies (`OK`, `ERROR`, `STATUS`, `PONG`) are exempt and only
+/// count-capped.
+struct OutFrame {
+    msg_type: u8,
+    payload: Vec<u8>,
+    _charge: Option<BudgetCharge>,
+}
+
+impl OutFrame {
+    fn control(msg_type: u8, payload: Vec<u8>) -> Self {
+        Self {
+            msg_type,
+            payload,
+            _charge: None,
+        }
+    }
+
+    fn error(code: u16, message: &str) -> Self {
+        Self::control(MSG_ERROR, encode_error_payload(code, message))
+    }
+}
+
+type GlobalAcquire =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
+
+/// Session-side admission against the byte budgets.
+///
+/// A request is admitted when the connection's queued bytes plus the request fit its budget,
+/// or when nothing is queued (so one frame larger than the budget still progresses). Global
+/// bytes come from a FIFO-fair semaphore; when they are short the acquisition future is kept
+/// here and polled by the session `select!`, so the wait stays live alongside shutdown, inbound
+/// frames and archive wakeups.
+struct BudgetGate {
+    conn: Arc<ConnBudget>,
+    stats: Arc<DeepApiStats>,
+    global: Arc<Semaphore>,
+    global_total: usize,
+    per_client: usize,
+    global_wait: Option<(u32, GlobalAcquire)>,
+    global_ready: Option<OwnedSemaphorePermit>,
+    waiting_conn: bool,
+}
+
+impl BudgetGate {
+    fn buffered(&self) -> usize {
+        self.conn.buffered.load(Ordering::Acquire)
+    }
+
+    fn try_reserve(&mut self, bytes: usize) -> Option<BudgetCharge> {
+        let buffered = self.buffered();
+        if buffered != 0 && buffered.saturating_add(bytes) > self.per_client {
+            self.waiting_conn = true;
+            return None;
+        }
+        self.waiting_conn = false;
+        let want = u32::try_from(bytes.min(self.global_total)).unwrap_or(u32::MAX);
+        let global = if want == 0 {
+            None
+        } else {
+            match self.global_ready.take() {
+                Some(permit) if permit.num_permits() == want as usize => Some(permit),
+                stale => {
+                    drop(stale);
+                    if self.global_wait.as_ref().is_some_and(|(n, _)| *n == want) {
+                        return None;
+                    }
+                    match Arc::clone(&self.global).try_acquire_many_owned(want) {
+                        Ok(permit) => {
+                            self.global_wait = None;
+                            Some(permit)
+                        }
+                        Err(_) => {
+                            let sem = Arc::clone(&self.global);
+                            self.global_wait = Some((
+                                want,
+                                Box::pin(async move { sem.acquire_many_owned(want).await }),
+                            ));
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
+        let conn_total = self.conn.buffered.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        let global_total = self
+            .stats
+            .buffered_bytes
+            .fetch_add(bytes, Ordering::Relaxed)
+            + bytes;
+        self.stats
+            .client_buffered_bytes_high_water
+            .fetch_max(conn_total, Ordering::Relaxed);
+        self.stats
+            .buffered_bytes_high_water
+            .fetch_max(global_total, Ordering::Relaxed);
+        Some(BudgetCharge {
+            bytes,
+            conn: Arc::clone(&self.conn),
+            stats: Arc::clone(&self.stats),
+            global,
+        })
+    }
+
+    /// Drops any outstanding or completed global acquisition nobody needs anymore.
+    fn cancel_wait(&mut self) {
+        self.global_wait = None;
+        self.global_ready = None;
+        self.waiting_conn = false;
+    }
+}
+
+async fn wait_global(slot: &mut Option<(u32, GlobalAcquire)>) -> Option<OwnedSemaphorePermit> {
+    match slot {
+        Some((_, fut)) => fut.as_mut().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+// ============================================================================
+// Byte-Bounded Scans
+// ============================================================================
+
+enum ScanJob {
+    Prefix(ScanPrefixRequest),
+    Contract(ScanContractRowsRequest),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScanLimits {
+    max_rows: usize,
+    max_page_bytes: usize,
+    max_frame_bytes: usize,
+}
+
+struct EncodedScanPage {
+    payload: Vec<u8>,
+    /// The page ended early because it reached `max_page_bytes`.
+    byte_truncated: bool,
+}
+
+/// Scan request waiting for its byte reservation.
+struct PendingScan {
+    job: ScanJob,
+    /// Global-budget waits past this instant are answered with [`ERR_BUSY`].
+    deadline: tokio::time::Instant,
+}
+
+/// Scan running on the blocking pool, holding its byte reservation.
+struct InflightScan {
+    handle: JoinHandle<Result<EncodedScanPage, DeepApiError>>,
+    charge: BudgetCharge,
+}
+
+async fn join_inflight(
+    slot: &mut Option<InflightScan>,
+) -> Result<Result<EncodedScanPage, DeepApiError>, tokio::task::JoinError> {
+    match slot {
+        Some(scan) => (&mut scan.handle).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn encoded_scan_row_len(row: &DeepScanRow) -> usize {
+    // [4B key_len][key][4B value_len][value][1B has_json]([4B json_len][json])
+    9usize
+        .saturating_add(row.key.len())
+        .saturating_add(row.value.len())
+        .saturating_add(row.decoded_json.as_ref().map_or(0, |j| 4 + j.len()))
+}
+
+fn scan_page_header_len(next_cursor: Option<&[u8]>) -> usize {
+    // [4B lib_num][32B lib_id][1B has_more][1B has_cursor]([4B len][cursor])[4B row_count]
+    42usize.saturating_add(next_cursor.map_or(0, |c| 4 + c.len()))
+}
+
+/// Drops rows from the tail until the encoded page fits `max_bytes`, keeping at least one row.
+/// Returns `true` when rows were dropped (`has_more` and `next_cursor` then name the rest).
+fn trim_scan_page_to_bytes(page: &mut DeepScanResult, max_bytes: usize) -> bool {
+    let rows_len: usize = page
+        .rows
+        .iter()
+        .map(encoded_scan_row_len)
+        .fold(0usize, usize::saturating_add);
+    if scan_page_header_len(page.next_cursor.as_deref()).saturating_add(rows_len) <= max_bytes {
+        return false;
+    }
+    let mut keep = 0usize;
+    let mut used = 0usize;
+    for row in &page.rows {
+        let with_row = used.saturating_add(encoded_scan_row_len(row));
+        if keep > 0 && scan_page_header_len(Some(&row.key)).saturating_add(with_row) > max_bytes {
+            break;
+        }
+        used = with_row;
+        keep += 1;
+    }
+    if keep >= page.rows.len() {
+        return false;
+    }
+    page.rows.truncate(keep);
+    page.has_more = true;
+    page.next_cursor = page.rows.last().map(|r| r.key.clone());
+    true
+}
+
+/// Runs one scan request on the blocking pool: a byte-bounded read from the state source,
+/// optional ABI decoding, trimming of the encoded page to `max_page_bytes`, and encoding.
+fn run_scan_job(
+    state: &dyn DeepStateSource,
+    job: ScanJob,
+    limits: ScanLimits,
+) -> Result<EncodedScanPage, DeepApiError> {
+    let (mut page, limit, decode_abi, slot_id) = match job {
+        ScanJob::Prefix(req) => {
+            let limit = (req.limit as usize).min(limits.max_rows);
+            let page = state.scan_prefix_bounded(
+                req.slot_id,
+                &req.prefix,
+                req.after_key.as_deref(),
+                limit,
+                limits.max_page_bytes,
+            )?;
+            (page, limit, req.decode_abi, req.slot_id)
+        }
+        ScanJob::Contract(req) => {
+            let limit = (req.limit as usize).min(limits.max_rows);
+            let page = state.scan_contract_rows_bounded(
+                req.code,
+                req.scope,
+                req.table,
+                req.after_key.as_deref(),
+                limit,
+                limits.max_page_bytes,
+            )?;
+            (page, limit, req.decode_abi, StorageSlot::KeyValue as u8)
+        }
+    };
+    if decode_abi {
+        decode_scan_rows_abi(state, slot_id, &mut page);
+    } else {
+        for row in &mut page.rows {
+            row.decoded_json = None;
+        }
+    }
+    let trimmed = trim_scan_page_to_bytes(&mut page, limits.max_page_bytes);
+    let byte_truncated = trimmed || (page.has_more && page.rows.len() < limit);
+    let payload = encode_scan_page_payload(&page)?;
+    if payload.len() > limits.max_frame_bytes {
+        let key = page.rows.first().map_or(&[][..], |r| r.key.as_slice());
+        let shown = &key[..key.len().min(MAX_ERROR_KEY_HEX_BYTES)];
+        return Err(DeepApiError::ServerError {
+            code: ERR_FRAME_TOO_LARGE,
+            message: format!(
+                "scan row with key 0x{}{} encodes to {} bytes, above max_frame_bytes {}; \
+                 continue with after_key set to this key to skip it",
+                hex::encode(shown),
+                if shown.len() < key.len() { "..." } else { "" },
+                payload.len(),
+                limits.max_frame_bytes
+            ),
+        });
+    }
+    Ok(EncodedScanPage {
+        payload,
+        byte_truncated,
+    })
 }
 
 // ============================================================================
@@ -2456,8 +3087,22 @@ impl DeepApiServer {
 
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
+        if !is_loopback_bind(local_addr) {
+            if config.auth_token.is_none() {
+                error!(
+                    %local_addr,
+                    "SECURITY WARNING: Deep API listens on a non-loopback address without authentication (allow_unauthenticated_remote = true); anyone who can reach it can scan state and stream deltas"
+                );
+            } else {
+                warn!(
+                    %local_addr,
+                    "Deep API listens on a non-loopback address; its bearer token crosses plaintext TCP, so restrict the network path to trusted clients"
+                );
+            }
+        }
         let stats = Arc::new(DeepApiStats::for_archive(&archive));
         let client_semaphore = Arc::new(Semaphore::new(config.max_clients));
+        let byte_budget = Arc::new(Semaphore::new(config.effective_max_total_buffered_bytes()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let task_cfg = Arc::new(config);
@@ -2498,6 +3143,7 @@ impl DeepApiServer {
                 let conn_archive = Arc::clone(&task_archive);
                 let conn_stats = Arc::clone(&task_stats);
                 let conn_shutdown = task_shutdown_rx.clone();
+                let conn_budget = Arc::clone(&byte_budget);
 
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -2508,6 +3154,7 @@ impl DeepApiServer {
                         conn_state,
                         conn_archive,
                         conn_stats,
+                        conn_budget,
                         conn_shutdown,
                     )
                     .await
@@ -2578,6 +3225,9 @@ struct ActiveSubscription {
     irreversible: IrreversibleCursor,
     /// Server-side continuity guard applied to every event before it is sent.
     continuity: ContinuityGuard,
+    /// Encoded event already taken from the archive but not yet admitted by the byte budgets;
+    /// always retried before the next archive event is fetched.
+    pending_frame: Option<RawFrame>,
 }
 
 async fn perform_server_adep_handshake(
@@ -2619,6 +3269,7 @@ async fn handle_deep_connection(
     state: Arc<dyn DeepStateSource>,
     archive: Arc<DeepDeltaArchive>,
     stats: Arc<DeepApiStats>,
+    byte_budget: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), DeepApiError> {
     perform_server_adep_handshake(&mut stream, config.io_timeout).await?;
@@ -2626,7 +3277,7 @@ async fn handle_deep_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut frame_reader = FrameReader::new(read_half, config.max_frame_bytes);
 
-    let (out_tx, mut out_rx) = mpsc::channel::<RawFrame>(config.send_queue_capacity);
+    let (out_tx, mut out_rx) = mpsc::channel::<OutFrame>(config.send_queue_capacity);
     let write_timeout = config.io_timeout;
     let max_frame_bytes = config.max_frame_bytes;
     let mut writer_task = tokio::spawn(async move {
@@ -2641,32 +3292,83 @@ async fn handle_deep_connection(
                 ),
             )
             .await;
+            // Dropping the written frame releases its byte budget.
+            drop(frame);
             if res.is_err() || matches!(res, Ok(Err(_))) {
                 break;
             }
         }
     });
 
+    let per_client = config.effective_max_buffered_bytes_per_client();
+    let scan_limits = ScanLimits {
+        max_rows: config.max_scan_limit,
+        max_page_bytes: config.effective_scan_page_max_bytes(),
+        max_frame_bytes: config.max_frame_bytes,
+    };
+    let conn_budget = Arc::new(ConnBudget::default());
+    let mut gate = BudgetGate {
+        conn: Arc::clone(&conn_budget),
+        stats: Arc::clone(&stats),
+        global: byte_budget,
+        global_total: config.effective_max_total_buffered_bytes(),
+        per_client,
+        global_wait: None,
+        global_ready: None,
+        waiting_conn: false,
+    };
+
     let mut authenticated = config.auth_token.is_none();
     let auth_deadline = tokio::time::sleep(config.io_timeout);
     tokio::pin!(auth_deadline);
     let mut archive_rx = archive.subscribe_notifications();
     let mut active_sub: Option<ActiveSubscription> = None;
-    let mut control_queue: VecDeque<RawFrame> = VecDeque::new();
+    let mut control_queue: VecDeque<OutFrame> = VecDeque::new();
     let mut fatal_error_to_send: Option<(u16, String)> = None;
+    let mut pending_scan: Option<PendingScan> = None;
+    let mut inflight_scan: Option<InflightScan> = None;
 
     let session_result: Result<(), DeepApiError> = 'session: loop {
+        gate.waiting_conn = false;
+
         // 1. Drain prioritized control replies (`OK`, `ERROR`, `STATUS`, `SCAN_PAGE`, `PONG`).
-        while !control_queue.is_empty() && out_tx.capacity() > 0 {
-            let frame = control_queue.pop_front().expect("checked non-empty");
-            if out_tx.try_send(frame).is_err() {
+        while out_tx.capacity() > 0 {
+            let Some(frame) = control_queue.pop_front() else {
+                break;
+            };
+            if let Err(err) = out_tx.try_send(frame) {
+                if let mpsc::error::TrySendError::Full(frame) = err {
+                    control_queue.push_front(frame);
+                }
                 break;
             }
         }
 
-        // 2. Deliver subscription events strictly bounded by `sub.credits` and `out_tx` capacity.
+        // 2. Start a scan once its page-sized byte reservation is available. The scan runs on
+        //    the blocking pool and is polled by the `select!` below, so event delivery, archive
+        //    wakeups, the auth deadline and shutdown stay live while it runs.
+        if inflight_scan.is_none()
+            && let Some(pending) = pending_scan.take()
+        {
+            match gate.try_reserve(scan_limits.max_page_bytes) {
+                Some(charge) => {
+                    let state_bg = Arc::clone(&state);
+                    let job = pending.job;
+                    let handle = tokio::task::spawn_blocking(move || {
+                        run_scan_job(state_bg.as_ref(), job, scan_limits)
+                    });
+                    inflight_scan = Some(InflightScan { handle, charge });
+                }
+                None => pending_scan = Some(pending),
+            }
+        }
+
+        // 3. Deliver subscription events bounded by `sub.credits`, `out_tx` capacity and the
+        //    byte budgets. An event that is fetched but not yet admitted is parked in
+        //    `sub.pending_frame` and retried first, never dropped or re-fetched.
         let mut has_ready_outbound = !control_queue.is_empty();
         if control_queue.is_empty()
+            && pending_scan.is_none()
             && authenticated
             && let Some(sub) = active_sub.as_mut()
         {
@@ -2676,121 +3378,156 @@ async fn handle_deep_connection(
                     break;
                 }
 
-                let next_res = if sub.filter.irreversible_only {
-                    archive.next_irreversible_event(&mut sub.irreversible)
+                let frame = if let Some(parked) = sub.pending_frame.take() {
+                    parked
                 } else {
-                    let skip_below = (!sub.positioned).then_some(sub.filter.start_block_num);
-                    archive.next_live_event(&mut sub.next_seq, skip_below)
-                };
+                    let next_res = if sub.filter.irreversible_only {
+                        archive.next_irreversible_event(&mut sub.irreversible)
+                    } else {
+                        let skip_below = (!sub.positioned).then_some(sub.filter.start_block_num);
+                        archive.next_live_event(&mut sub.next_seq, skip_below)
+                    };
 
-                let next_raw = match next_res {
-                    Ok(ev) => ev,
-                    Err(SubscriberLagged) => {
-                        stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
-                        active_sub = None;
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_ERROR,
-                            payload: encode_error_payload(
+                    let next_raw = match next_res {
+                        Ok(ev) => ev,
+                        Err(SubscriberLagged) => {
+                            stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
+                            active_sub = None;
+                            control_queue.push_back(OutFrame::error(
                                 ERR_LAGGED,
                                 "subscriber fell behind delta archive retention window",
-                            ),
-                        });
-                        has_ready_outbound = true;
-                        break;
-                    }
-                };
-
-                let Some(raw_event) = next_raw else {
-                    break;
-                };
-                sub.positioned = true;
-
-                if let Err(detail) = sub.continuity.check(&raw_event) {
-                    stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
-                    stats.continuity_aborts.fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        start_block_num = sub.filter.start_block_num,
-                        irreversible_only = sub.filter.irreversible_only,
-                        event_block_num = raw_event.block_num(),
-                        %detail,
-                        "deep_api subscription aborted by continuity guard"
-                    );
-                    active_sub = None;
-                    control_queue.push_back(RawFrame {
-                        msg_type: MSG_ERROR,
-                        payload: encode_error_payload(ERR_LAGGED, &detail),
-                    });
-                    has_ready_outbound = true;
-                    break;
-                }
-
-                let mut filtered = filter_stream_event(&sub.filter, raw_event);
-                if sub.filter.decode_abi
-                    && let DeepStreamEvent::BlockApplied {
-                        ref mutations,
-                        ref actions,
-                        ..
-                    } = filtered
-                    && (!mutations.is_empty() || !actions.is_empty())
-                {
-                    let state_for_decode = Arc::clone(&state);
-                    filtered = match tokio::task::spawn_blocking(move || {
-                        decode_block_applied_abi(state_for_decode.as_ref(), &mut filtered);
-                        filtered
-                    })
-                    .await
-                    {
-                        Ok(ev) => ev,
-                        Err(e) => {
-                            break 'session Err(DeepApiError::Join(e.to_string()));
+                            ));
+                            has_ready_outbound = true;
+                            break;
                         }
                     };
-                }
 
-                let frame = match encode_stream_event(&filtered) {
-                    Ok(f) => f,
-                    Err(e) => {
+                    let Some(raw_event) = next_raw else {
+                        break;
+                    };
+                    sub.positioned = true;
+
+                    if let Err(detail) = sub.continuity.check(&raw_event) {
+                        stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
+                        stats.continuity_aborts.fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            start_block_num = sub.filter.start_block_num,
+                            irreversible_only = sub.filter.irreversible_only,
+                            event_block_num = raw_event.block_num(),
+                            %detail,
+                            "deep_api subscription aborted by continuity guard"
+                        );
                         active_sub = None;
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_ERROR,
-                            payload: encode_error_payload(ERR_INTERNAL, &e.to_string()),
-                        });
+                        control_queue.push_back(OutFrame::error(ERR_LAGGED, &detail));
                         has_ready_outbound = true;
                         break;
                     }
-                };
 
-                if frame.payload.len() > config.max_frame_bytes {
-                    active_sub = None;
-                    control_queue.push_back(RawFrame {
-                        msg_type: MSG_ERROR,
-                        payload: encode_error_payload(
+                    let mut filtered = filter_stream_event(&sub.filter, raw_event);
+                    if sub.filter.decode_abi
+                        && let DeepStreamEvent::BlockApplied {
+                            ref mutations,
+                            ref actions,
+                            ..
+                        } = filtered
+                        && (!mutations.is_empty() || !actions.is_empty())
+                    {
+                        let state_for_decode = Arc::clone(&state);
+                        filtered = match tokio::task::spawn_blocking(move || {
+                            decode_block_applied_abi(state_for_decode.as_ref(), &mut filtered);
+                            filtered
+                        })
+                        .await
+                        {
+                            Ok(ev) => ev,
+                            Err(e) => {
+                                break 'session Err(DeepApiError::Join(e.to_string()));
+                            }
+                        };
+                    }
+
+                    let frame = match encode_stream_event(&filtered) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            active_sub = None;
+                            control_queue.push_back(OutFrame::error(ERR_INTERNAL, &e.to_string()));
+                            has_ready_outbound = true;
+                            break;
+                        }
+                    };
+
+                    if frame.payload.len() > config.max_frame_bytes {
+                        active_sub = None;
+                        control_queue.push_back(OutFrame::error(
                             ERR_FRAME_TOO_LARGE,
                             &format!(
                                 "outbound stream event ({} bytes) exceeds max_frame_bytes ({})",
                                 frame.payload.len(),
                                 config.max_frame_bytes
                             ),
-                        ),
-                    });
-                    has_ready_outbound = true;
-                    break;
-                }
+                        ));
+                        has_ready_outbound = true;
+                        break;
+                    }
+                    frame
+                };
 
-                if out_tx.try_send(frame).is_err() {
+                let Some(charge) = gate.try_reserve(frame.payload.len()) else {
+                    sub.pending_frame = Some(frame);
                     break;
+                };
+                match out_tx.try_send(OutFrame {
+                    msg_type: frame.msg_type,
+                    payload: frame.payload,
+                    _charge: Some(charge),
+                }) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(out)) => {
+                        sub.pending_frame = Some(RawFrame {
+                            msg_type: out.msg_type,
+                            payload: out.payload,
+                        });
+                        has_ready_outbound = true;
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
                 sub.credits -= 1;
                 stats.total_events_sent.fetch_add(1, Ordering::Relaxed);
             }
         }
 
+        // A global acquisition nobody needs anymore (subscription ended, scan rejected) must not
+        // keep holding shared budget.
+        let needs_budget = pending_scan.is_some()
+            || active_sub
+                .as_ref()
+                .is_some_and(|sub| sub.pending_frame.is_some());
+        if !needs_budget {
+            gate.cancel_wait();
+        }
+
         if writer_task.is_finished() {
             break Ok(());
         }
 
-        // 3. Reactively wait for next inbound frame, archive wakeup, outbound capacity,
-        //    writer termination, auth deadline, or shutdown.
+        // Inbound requests are read only while no scan is pending or running (replies stay in
+        // request order) and while this connection's replies are drained; a client that
+        // pipelines without reading is throttled by TCP instead of being disconnected.
+        let budget_full = gate.buffered() >= per_client;
+        let read_open = inflight_scan.is_none()
+            && pending_scan.is_none()
+            && control_queue.len() < MAX_PENDING_CONTROL_REPLIES
+            && !budget_full;
+        let watch_released = gate.waiting_conn || budget_full;
+        let scan_deadline = pending_scan.as_ref().map(|p| p.deadline);
+        let busy_armed = scan_deadline.is_some() && gate.global_wait.is_some();
+        let busy_sleep = tokio::time::sleep_until(
+            scan_deadline.unwrap_or_else(|| tokio::time::Instant::now() + config.io_timeout),
+        );
+
+        // 4. Reactively wait for the next inbound frame, scan completion, budget release,
+        //    archive wakeup, outbound capacity, writer termination, auth deadline, or shutdown.
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -2814,6 +3551,57 @@ async fn handle_deep_connection(
                 }
                 // Outbound writer queue has capacity again; top of loop flushes immediately.
             }
+            () = conn_budget.released.notified(), if watch_released => {
+                // The writer released budgeted bytes; top of loop retries admission.
+            }
+            permit = wait_global(&mut gate.global_wait) => {
+                gate.global_wait = None;
+                gate.global_ready = permit;
+            }
+            () = busy_sleep, if busy_armed => {
+                gate.cancel_wait();
+                pending_scan = None;
+                stats.busy_rejections_total.fetch_add(1, Ordering::Relaxed);
+                debug!("deep_api scan rejected: global outbound byte budget exhausted");
+                control_queue.push_back(OutFrame::error(
+                    ERR_BUSY,
+                    "Deep API outbound byte budget exhausted; retry the scan later",
+                ));
+            }
+            res = join_inflight(&mut inflight_scan) => {
+                let Some(InflightScan { mut charge, .. }) = inflight_scan.take() else {
+                    continue;
+                };
+                match res {
+                    Ok(Ok(page)) => {
+                        stats.total_scans.fetch_add(1, Ordering::Relaxed);
+                        stats.scan_bytes_total.fetch_add(
+                            u64::try_from(page.payload.len()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                        if page.byte_truncated {
+                            stats
+                                .scan_pages_truncated_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        charge.shrink_to(page.payload.len());
+                        control_queue.push_back(OutFrame {
+                            msg_type: MSG_SCAN_PAGE,
+                            payload: page.payload,
+                            _charge: Some(charge),
+                        });
+                    }
+                    Ok(Err(DeepApiError::ServerError { code, message })) => {
+                        control_queue.push_back(OutFrame::error(code, &message));
+                    }
+                    Ok(Err(e)) => {
+                        control_queue.push_back(OutFrame::error(ERR_INTERNAL, &e.to_string()));
+                    }
+                    Err(e) => {
+                        control_queue.push_back(OutFrame::error(ERR_INTERNAL, &e.to_string()));
+                    }
+                }
+            }
             notify = archive_rx.recv() => {
                 match notify {
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -2822,7 +3610,7 @@ async fn handle_deep_connection(
                     Err(broadcast::error::RecvError::Closed) => break 'session Ok(()),
                 }
             }
-            frame_res = frame_reader.read_frame() => {
+            frame_res = frame_reader.read_frame(), if read_open => {
                 let frame = match frame_res {
                     Ok(f) => f,
                     Err(DeepApiError::Closed) => break Ok(()),
@@ -2876,22 +3664,8 @@ async fn handle_deep_connection(
                     }
 
                     authenticated = true;
-                    control_queue.push_back(RawFrame {
-                        msg_type: MSG_OK,
-                        payload: Vec::new(),
-                    });
+                    control_queue.push_back(OutFrame::control(MSG_OK, Vec::new()));
                     continue;
-                }
-
-                // Backpressure guard on abusive control-command flooding.
-                if control_queue.len() >= MAX_PENDING_CONTROL_REPLIES {
-                    fatal_error_to_send = Some((
-                        ERR_BAD_REQUEST,
-                        "client control reply backlog exceeded".into(),
-                    ));
-                    break Err(DeepApiError::Protocol(
-                        "client control reply backlog exceeded".into(),
-                    ));
                 }
 
                 match frame.msg_type {
@@ -2903,10 +3677,8 @@ async fn handle_deep_connection(
                         }) {
                             Ok(b) => b,
                             Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_BAD_REQUEST, &e.to_string()),
-                                });
+                                control_queue
+                                    .push_back(OutFrame::error(ERR_BAD_REQUEST, &e.to_string()));
                                 continue;
                             }
                         };
@@ -2920,21 +3692,15 @@ async fn handle_deep_connection(
                                 "invalid bearer auth token".into(),
                             ));
                         }
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_OK,
-                            payload: Vec::new(),
-                        });
+                        control_queue.push_back(OutFrame::control(MSG_OK, Vec::new()));
                     }
 
                     MSG_GET_STATUS => {
                         if !frame.payload.is_empty() {
-                            control_queue.push_back(RawFrame {
-                                msg_type: MSG_ERROR,
-                                payload: encode_error_payload(
-                                    ERR_BAD_REQUEST,
-                                    "GET_STATUS expects empty payload",
-                                ),
-                            });
+                            control_queue.push_back(OutFrame::error(
+                                ERR_BAD_REQUEST,
+                                "GET_STATUS expects empty payload",
+                            ));
                             continue;
                         }
                         let mut status = state.status();
@@ -2943,207 +3709,75 @@ async fn handle_deep_connection(
                             status.delta_begin_block = arc_begin;
                             status.delta_end_block = arc_end;
                         }
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_STATUS,
-                            payload: encode_status_payload(&status),
-                        });
+                        control_queue
+                            .push_back(OutFrame::control(MSG_STATUS, encode_status_payload(&status)));
                     }
 
                     MSG_SCAN_PREFIX => {
                         let req = match decode_scan_prefix_req(&frame.payload) {
                             Ok(req) => req,
                             Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_BAD_REQUEST, &e.to_string()),
-                                });
+                                control_queue
+                                    .push_back(OutFrame::error(ERR_BAD_REQUEST, &e.to_string()));
                                 continue;
                             }
                         };
-                        let clamped_limit = (req.limit as usize).min(config.max_scan_limit);
-                        let state_bg = Arc::clone(&state);
-                        let scan_res = tokio::task::spawn_blocking(move || {
-                            let mut page = state_bg.scan_prefix(
-                                req.slot_id,
-                                &req.prefix,
-                                req.after_key.as_deref(),
-                                clamped_limit,
-                            )?;
-                            if req.decode_abi {
-                                decode_scan_rows_abi(state_bg.as_ref(), req.slot_id, &mut page);
-                            } else {
-                                for row in &mut page.rows {
-                                    row.decoded_json = None;
-                                }
-                            }
-                            Ok::<DeepScanResult, DeepApiError>(page)
-                        })
-                        .await;
-
-                        match scan_res {
-                            Ok(Ok(page)) => {
-                                stats.total_scans.fetch_add(1, Ordering::Relaxed);
-                                match encode_scan_page_payload(&page) {
-                                    Ok(payload) if payload.len() <= config.max_frame_bytes => {
-                                        control_queue.push_back(RawFrame {
-                                            msg_type: MSG_SCAN_PAGE,
-                                            payload,
-                                        });
-                                    }
-                                    Ok(payload) => {
-                                        control_queue.push_back(RawFrame {
-                                            msg_type: MSG_ERROR,
-                                            payload: encode_error_payload(
-                                                ERR_FRAME_TOO_LARGE,
-                                                &format!(
-                                                    "SCAN_PAGE size {} exceeds max_frame_bytes {}",
-                                                    payload.len(),
-                                                    config.max_frame_bytes
-                                                ),
-                                            ),
-                                        });
-                                    }
-                                    Err(e) => {
-                                        control_queue.push_back(RawFrame {
-                                            msg_type: MSG_ERROR,
-                                            payload: encode_error_payload(
-                                                ERR_INTERNAL,
-                                                &e.to_string(),
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                            Ok(Err(DeepApiError::ServerError { code, message })) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(code, &message),
-                                });
-                            }
-                            Ok(Err(e)) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_INTERNAL, &e.to_string()),
-                                });
-                            }
-                            Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_INTERNAL, &e.to_string()),
-                                });
-                            }
+                        // Unknown slot ids are malformed requests (400) whatever the policy;
+                        // known slots outside the policy are refused (403).
+                        let Some(slot) = StorageSlot::from_u8(req.slot_id) else {
+                            control_queue.push_back(OutFrame::error(
+                                ERR_BAD_REQUEST,
+                                &format!("unknown storage slot_id {}", req.slot_id),
+                            ));
+                            continue;
+                        };
+                        if !config.scan_slots.allows(slot) {
+                            stats.scan_denied_total.fetch_add(1, Ordering::Relaxed);
+                            control_queue.push_back(OutFrame::error(
+                                ERR_FORBIDDEN,
+                                &format!(
+                                    "SCAN_PREFIX on storage slot '{}' ({}) is not enabled by \
+                                     [deep_api].scan_slots",
+                                    slot.table_name(),
+                                    req.slot_id
+                                ),
+                            ));
+                            continue;
                         }
+                        pending_scan = Some(PendingScan {
+                            job: ScanJob::Prefix(req),
+                            deadline: tokio::time::Instant::now() + config.io_timeout,
+                        });
                     }
 
                     MSG_SCAN_CONTRACT_ROWS => {
                         let req = match decode_scan_contract_rows_req(&frame.payload) {
                             Ok(req) => req,
                             Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_BAD_REQUEST, &e.to_string()),
-                                });
+                                control_queue
+                                    .push_back(OutFrame::error(ERR_BAD_REQUEST, &e.to_string()));
                                 continue;
                             }
                         };
                         if req.scope.is_none() && req.table.is_some() {
-                            control_queue.push_back(RawFrame {
-                                msg_type: MSG_ERROR,
-                                payload: encode_error_payload(
-                                    ERR_BAD_REQUEST,
-                                    "SCAN_CONTRACT_ROWS cannot filter by table without specifying scope",
-                                ),
-                            });
+                            control_queue.push_back(OutFrame::error(
+                                ERR_BAD_REQUEST,
+                                "SCAN_CONTRACT_ROWS cannot filter by table without specifying scope",
+                            ));
                             continue;
                         }
-                        let clamped_limit = (req.limit as usize).min(config.max_scan_limit);
-                        let state_bg = Arc::clone(&state);
-                        let scan_res = tokio::task::spawn_blocking(move || {
-                            let mut page = state_bg.scan_contract_rows(
-                                req.code,
-                                req.scope,
-                                req.table,
-                                req.after_key.as_deref(),
-                                clamped_limit,
-                            )?;
-                            if req.decode_abi {
-                                decode_scan_rows_abi(
-                                    state_bg.as_ref(),
-                                    StorageSlot::KeyValue as u8,
-                                    &mut page,
-                                );
-                            } else {
-                                for row in &mut page.rows {
-                                    row.decoded_json = None;
-                                }
-                            }
-                            Ok::<DeepScanResult, DeepApiError>(page)
-                        })
-                        .await;
-
-                        match scan_res {
-                            Ok(Ok(page)) => {
-                                stats.total_scans.fetch_add(1, Ordering::Relaxed);
-                                match encode_scan_page_payload(&page) {
-                                    Ok(payload) if payload.len() <= config.max_frame_bytes => {
-                                        control_queue.push_back(RawFrame {
-                                            msg_type: MSG_SCAN_PAGE,
-                                            payload,
-                                        });
-                                    }
-                                    Ok(payload) => {
-                                        control_queue.push_back(RawFrame {
-                                            msg_type: MSG_ERROR,
-                                            payload: encode_error_payload(
-                                                ERR_FRAME_TOO_LARGE,
-                                                &format!(
-                                                    "SCAN_PAGE size {} exceeds max_frame_bytes {}",
-                                                    payload.len(),
-                                                    config.max_frame_bytes
-                                                ),
-                                            ),
-                                        });
-                                    }
-                                    Err(e) => {
-                                        control_queue.push_back(RawFrame {
-                                            msg_type: MSG_ERROR,
-                                            payload: encode_error_payload(
-                                                ERR_INTERNAL,
-                                                &e.to_string(),
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                            Ok(Err(DeepApiError::ServerError { code, message })) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(code, &message),
-                                });
-                            }
-                            Ok(Err(e)) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_INTERNAL, &e.to_string()),
-                                });
-                            }
-                            Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_INTERNAL, &e.to_string()),
-                                });
-                            }
-                        }
+                        pending_scan = Some(PendingScan {
+                            job: ScanJob::Contract(req),
+                            deadline: tokio::time::Instant::now() + config.io_timeout,
+                        });
                     }
 
                     MSG_SUBSCRIBE_DELTAS => {
                         let (filter, anchor) = match decode_subscribe_filter(&frame.payload) {
                             Ok(req) => req,
                             Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_BAD_REQUEST, &e.to_string()),
-                                });
+                                control_queue
+                                    .push_back(OutFrame::error(ERR_BAD_REQUEST, &e.to_string()));
                                 continue;
                             }
                         };
@@ -3156,13 +3790,8 @@ async fn handle_deep_connection(
                             Ok(start) => start,
                             Err(rejection) => {
                                 stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(
-                                        ERR_LAGGED,
-                                        &rejection.message(),
-                                    ),
-                                });
+                                control_queue
+                                    .push_back(OutFrame::error(ERR_LAGGED, &rejection.message()));
                                 continue;
                             }
                         };
@@ -3176,11 +3805,9 @@ async fn handle_deep_connection(
                             positioned: start.positioned,
                             irreversible,
                             continuity,
+                            pending_frame: None,
                         });
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_OK,
-                            payload: Vec::new(),
-                        });
+                        control_queue.push_back(OutFrame::control(MSG_OK, Vec::new()));
                     }
 
                     MSG_ACK_CREDITS => {
@@ -3191,10 +3818,8 @@ async fn handle_deep_connection(
                         }) {
                             Ok(v) => v,
                             Err(e) => {
-                                control_queue.push_back(RawFrame {
-                                    msg_type: MSG_ERROR,
-                                    payload: encode_error_payload(ERR_BAD_REQUEST, &e.to_string()),
-                                });
+                                control_queue
+                                    .push_back(OutFrame::error(ERR_BAD_REQUEST, &e.to_string()));
                                 continue;
                             }
                         };
@@ -3205,65 +3830,44 @@ async fn handle_deep_connection(
 
                     MSG_UNSUBSCRIBE => {
                         if !frame.payload.is_empty() {
-                            control_queue.push_back(RawFrame {
-                                msg_type: MSG_ERROR,
-                                payload: encode_error_payload(
-                                    ERR_BAD_REQUEST,
-                                    "UNSUBSCRIBE expects empty payload",
-                                ),
-                            });
+                            control_queue.push_back(OutFrame::error(
+                                ERR_BAD_REQUEST,
+                                "UNSUBSCRIBE expects empty payload",
+                            ));
                             continue;
                         }
                         active_sub = None;
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_OK,
-                            payload: Vec::new(),
-                        });
+                        control_queue.push_back(OutFrame::control(MSG_OK, Vec::new()));
                     }
 
                     MSG_PING => {
                         if frame.payload.len() > MAX_PING_PAYLOAD_BYTES {
-                            control_queue.push_back(RawFrame {
-                                msg_type: MSG_ERROR,
-                                payload: encode_error_payload(
-                                    ERR_BAD_REQUEST,
-                                    &format!(
-                                        "PING payload exceeds {MAX_PING_PAYLOAD_BYTES} bytes"
-                                    ),
-                                ),
-                            });
+                            control_queue.push_back(OutFrame::error(
+                                ERR_BAD_REQUEST,
+                                &format!("PING payload exceeds {MAX_PING_PAYLOAD_BYTES} bytes"),
+                            ));
                             continue;
                         }
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_PONG,
-                            payload: frame.payload,
-                        });
+                        control_queue.push_back(OutFrame::control(MSG_PONG, frame.payload));
                     }
 
                     other => {
-                        control_queue.push_back(RawFrame {
-                            msg_type: MSG_ERROR,
-                            payload: encode_error_payload(
-                                ERR_BAD_REQUEST,
-                                &format!("unknown ADEP message opcode 0x{other:02x}"),
-                            ),
-                        });
+                        control_queue.push_back(OutFrame::error(
+                            ERR_BAD_REQUEST,
+                            &format!("unknown ADEP message opcode 0x{other:02x}"),
+                        ));
                     }
                 }
             }
         }
     };
 
+    // Dropping an in-flight scan detaches its blocking task (bounded by one page) and releases
+    // its byte reservation.
+    drop(inflight_scan);
     let flush_timeout = config.io_timeout.min(Duration::from_secs(2));
     if let Some((code, msg)) = fatal_error_to_send {
-        let _ = tokio::time::timeout(
-            flush_timeout,
-            out_tx.send(RawFrame {
-                msg_type: MSG_ERROR,
-                payload: encode_error_payload(code, &msg),
-            }),
-        )
-        .await;
+        let _ = tokio::time::timeout(flush_timeout, out_tx.send(OutFrame::error(code, &msg))).await;
     }
     drop(out_tx);
     if tokio::time::timeout(flush_timeout, &mut writer_task)
@@ -4266,5 +4870,227 @@ mod tests {
         assert_eq!(snap.archive_floor_block, 7);
         assert_eq!(snap.continuity_aborts, 0);
         assert!(format!("{stats:?}").contains("floor"));
+    }
+
+    fn row(key: &[u8], value_len: usize, json: Option<&str>) -> DeepScanRow {
+        DeepScanRow {
+            key: key.to_vec(),
+            value: vec![0x5A; value_len],
+            decoded_json: json.map(str::to_owned),
+        }
+    }
+
+    fn page(rows: Vec<DeepScanRow>) -> DeepScanResult {
+        DeepScanResult {
+            lib_block_num: 9,
+            lib_block_id: id(9),
+            rows,
+            next_cursor: None,
+            has_more: false,
+        }
+    }
+
+    #[test]
+    fn scan_page_size_model_matches_the_encoder() {
+        let mut p = page(vec![
+            row(b"k1", 10, None),
+            row(b"key-2", 0, Some("{\"a\":1}")),
+            row(&[7u8; 32], 300, None),
+        ]);
+        let model = |p: &DeepScanResult| {
+            scan_page_header_len(p.next_cursor.as_deref())
+                + p.rows.iter().map(encoded_scan_row_len).sum::<usize>()
+        };
+        assert_eq!(model(&p), encode_scan_page_payload(&p).unwrap().len());
+        p.has_more = true;
+        p.next_cursor = Some(b"key-2".to_vec());
+        assert_eq!(model(&p), encode_scan_page_payload(&p).unwrap().len());
+    }
+
+    #[test]
+    fn trim_keeps_pages_under_the_byte_cap_and_always_one_row() {
+        let rows: Vec<DeepScanRow> = (0u8..10).map(|i| row(&[i; 8], 1_000, None)).collect();
+        let mut p = page(rows);
+        let cap = 3_500;
+        assert!(trim_scan_page_to_bytes(&mut p, cap));
+        let encoded = encode_scan_page_payload(&p).unwrap();
+        assert!(encoded.len() <= cap, "{} > {cap}", encoded.len());
+        assert_eq!(p.rows.len(), 3);
+        assert!(p.has_more);
+        assert_eq!(p.next_cursor.as_deref(), Some(&[2u8; 8][..]));
+
+        // Already within the cap: untouched.
+        assert!(!trim_scan_page_to_bytes(&mut p, cap));
+        assert_eq!(p.rows.len(), 3);
+
+        // A single row above the cap is kept so pagination always progresses.
+        let mut big = page(vec![row(b"a", 10_000, None), row(b"b", 1, None)]);
+        assert!(trim_scan_page_to_bytes(&mut big, 100));
+        assert_eq!(big.rows.len(), 1);
+        assert_eq!(big.next_cursor.as_deref(), Some(&b"a"[..]));
+
+        // Decoded JSON counts towards the cap.
+        let json = "x".repeat(2_000);
+        let mut decoded = page(vec![row(b"a", 10, Some(&json)), row(b"b", 10, Some(&json))]);
+        assert!(trim_scan_page_to_bytes(&mut decoded, 3_000));
+        assert_eq!(decoded.rows.len(), 1);
+    }
+
+    #[test]
+    fn finalized_bounded_scans_cut_pages_inside_the_backend() {
+        use antelope_state::{MemBackend, StorageWriteOp};
+        let backend = MemBackend::new();
+        let code = 0x1111_u64;
+        let ops: Vec<StorageWriteOp> = (0u64..5)
+            .map(|pk| StorageWriteOp::Put {
+                slot: StorageSlot::KeyValue,
+                key: antelope_state::keys::encode_primary_row_key(code, 1, 2, pk).to_vec(),
+                value: vec![pk as u8; 1_000],
+            })
+            .collect();
+        backend.apply_batch(&ops, None).expect("seed rows");
+
+        // Unbounded (`max_bytes == 0`) returns every row.
+        let all = finalized_scan_prefix_bounded(
+            &backend,
+            StorageSlot::KeyValue as u8,
+            &code.to_be_bytes(),
+            None,
+            100,
+            0,
+        )
+        .unwrap();
+        assert_eq!(all.rows.len(), 5);
+        assert!(!all.has_more);
+
+        // Bounded pages stop before the row that would exceed the cap.
+        let first = finalized_scan_prefix_bounded(
+            &backend,
+            StorageSlot::KeyValue as u8,
+            &code.to_be_bytes(),
+            None,
+            100,
+            2_500,
+        )
+        .unwrap();
+        assert_eq!(first.rows.len(), 2);
+        assert!(first.has_more);
+        let rest = finalized_scan_contract_rows_bounded(
+            &backend,
+            code,
+            Some(1),
+            Some(2),
+            first.next_cursor.as_deref(),
+            100,
+            2_500,
+        )
+        .unwrap();
+        assert_eq!(rest.rows.len(), 2);
+        assert_eq!(rest.rows[0].key, all.rows[2].key);
+
+        let bad = finalized_scan_prefix_bounded(&backend, 255, &[], None, 1, 0)
+            .expect_err("unknown slot");
+        assert!(matches!(bad, DeepApiError::ServerError { code, .. } if code == ERR_BAD_REQUEST));
+    }
+
+    #[test]
+    fn exposure_check_canonicalizes_mapped_loopback_and_refuses_wildcards() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(check_deep_api_exposure(addr("127.0.0.1:1"), false, false).is_ok());
+        assert!(check_deep_api_exposure(addr("[::1]:1"), false, false).is_ok());
+        assert!(check_deep_api_exposure(addr("[::ffff:127.0.0.1]:1"), false, false).is_ok());
+        assert!(check_deep_api_exposure(addr("0.0.0.0:1"), false, false).is_err());
+        assert!(check_deep_api_exposure(addr("[::]:1"), false, false).is_err());
+        assert!(check_deep_api_exposure(addr("[::ffff:192.0.2.1]:1"), false, false).is_err());
+        assert!(check_deep_api_exposure(addr("0.0.0.0:1"), true, false).is_ok());
+        assert!(check_deep_api_exposure(addr("0.0.0.0:1"), false, true).is_ok());
+
+        let mut cfg = DeepApiConfig::new(addr("0.0.0.0:1"));
+        assert!(matches!(
+            cfg.validate(),
+            Err(DeepApiError::InvalidConfig(_))
+        ));
+        cfg.allow_unauthenticated_remote = true;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn derived_budgets_follow_small_frame_limits() {
+        let mut cfg = DeepApiConfig {
+            max_frame_bytes: 1_024,
+            ..DeepApiConfig::default()
+        };
+        assert_eq!(cfg.effective_scan_page_max_bytes(), 1_024);
+        assert_eq!(cfg.effective_max_buffered_bytes_per_client(), 2_048);
+        assert!(cfg.validate().is_ok());
+        cfg.scan_page_max_bytes = Some(4_096);
+        assert!(cfg.validate().is_err());
+    }
+
+    fn test_gate(per_client: usize, global_total: usize) -> BudgetGate {
+        BudgetGate {
+            conn: Arc::new(ConnBudget::default()),
+            stats: Arc::new(DeepApiStats::default()),
+            global: Arc::new(Semaphore::new(global_total)),
+            global_total,
+            per_client,
+            global_wait: None,
+            global_ready: None,
+            waiting_conn: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_gate_admits_oversize_on_empty_queue_and_releases_on_drop() {
+        let mut gate = test_gate(1_000, 10_000);
+        let big = gate
+            .try_reserve(3_000)
+            .expect("oversize admitted on empty queue");
+        assert_eq!(gate.buffered(), 3_000);
+        assert!(
+            gate.try_reserve(1).is_none(),
+            "queue above the per-connection budget"
+        );
+        assert!(gate.waiting_conn);
+        drop(big);
+        assert_eq!(gate.buffered(), 0);
+        assert_eq!(gate.stats.snapshot().buffered_bytes, 0);
+        assert_eq!(
+            gate.stats.snapshot().client_buffered_bytes_high_water,
+            3_000
+        );
+
+        let mut small = gate.try_reserve(600).expect("fits");
+        assert!(gate.try_reserve(600).is_none(), "600 + 600 > 1000");
+        small.shrink_to(100);
+        assert_eq!(gate.buffered(), 100);
+        assert_eq!(gate.global.available_permits(), 9_900);
+        let other = gate.try_reserve(600).expect("fits after shrink");
+        drop((small, other));
+        assert_eq!(gate.global.available_permits(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn budget_gate_waits_for_global_budget_fifo() {
+        let mut holder = test_gate(10_000, 1_000);
+        let mut waiter = test_gate(10_000, 1_000);
+        waiter.global = Arc::clone(&holder.global);
+        let held = holder.try_reserve(800).expect("global available");
+        assert!(waiter.try_reserve(500).is_none());
+        assert!(waiter.global_wait.is_some());
+        // Retrying the same amount keeps the queued acquisition instead of re-queueing.
+        assert!(waiter.try_reserve(500).is_none());
+        drop(held);
+        let permit =
+            tokio::time::timeout(Duration::from_secs(1), wait_global(&mut waiter.global_wait))
+                .await
+                .expect("woken by the release");
+        waiter.global_wait = None;
+        waiter.global_ready = permit;
+        let charge = waiter.try_reserve(500).expect("ready permit consumed");
+        assert_eq!(holder.global.available_permits(), 500);
+        drop(charge);
+        waiter.cancel_wait();
+        assert_eq!(holder.global.available_permits(), 1_000);
     }
 }

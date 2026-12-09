@@ -37,6 +37,7 @@ use antelope_finality::{
 };
 use antelope_node::deep_api::{
     DeepApiClient, DeepApiError, DeepStreamEvent, DeepSubscriptionFilter, ERR_BAD_REQUEST,
+    ScanSlotPolicy,
 };
 use antelope_node::node_runtime::{DeepApiRuntimeConfig, NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
@@ -1271,6 +1272,8 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
     let mut deep_cfg =
         DeepApiRuntimeConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     deep_cfg.server.auth_token = Some(DEEP_SECRET.to_owned());
+    // The raw Account-slot scan below needs the system slot enabled (PRR-066).
+    deep_cfg.server.scan_slots = ScanSlotPolicy::with_slots([StorageSlot::Account]);
     deep_cfg.retain_blocks = 256;
 
     let worm_cfg = WormDbPushConfig {
