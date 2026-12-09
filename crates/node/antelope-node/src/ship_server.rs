@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -1429,6 +1429,9 @@ struct ShipBlockEvent {
 /// (`antelope-ship-writer`) with synchronous (`disk_stats`, `sync_disk`, `truncate_from`,
 /// shutdown, snapshot export) and async (WebSocket `GetStatus` / `GetBlocks`) callers without
 /// ever blocking Tokio worker threads.
+///
+/// It also latches the first SHiP writer failure (PRR-062): once set, the chain writer stops
+/// before applying more blocks, as Spring quits on a state-history write failure.
 #[derive(Debug)]
 pub(crate) struct ShipWriteBarrier {
     enqueued_seq: AtomicU64,
@@ -1437,6 +1440,56 @@ pub(crate) struct ShipWriteBarrier {
     sync_state: Mutex<(u64, bool)>,
     sync_cv: Condvar,
     async_tx: watch::Sender<(u64, bool)>,
+    /// First SHiP serialization or persistence failure, or unexpected writer exit (PRR-062).
+    failure: OnceLock<String>,
+    /// Set by the owner before it closes the job channel, so a normal exit is not a failure.
+    shutdown_requested: AtomicBool,
+    /// Failed SHiP block writes (`antelope_ship_write_failures_total`).
+    write_failures: AtomicU64,
+    /// Test-only fault injected into the writer for one block (PRR-062 regression tests).
+    injected_fault: Mutex<Option<ShipWriterFault>>,
+    /// Set while `injected_fault` holds a fault, so the per-block check skips the lock.
+    fault_armed: AtomicBool,
+}
+
+/// A fault the SHiP writer injects when it reaches `block_num`, for fail-stop tests (PRR-062).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipWriterFault {
+    /// Persisting the record fails with an I/O error (e.g. a full disk).
+    AppendError {
+        /// Block whose SHiP record fails to persist.
+        block_num: u32,
+    },
+    /// Serializing the record's deltas fails.
+    SerializeError {
+        /// Block whose SHiP deltas fail to serialize.
+        block_num: u32,
+    },
+    /// The writer thread panics.
+    Panic {
+        /// Block at which the writer panics.
+        block_num: u32,
+    },
+    /// Persisting the record fails, but only once `after_queued` more SHiP jobs have been
+    /// queued behind it: models a SHiP writer that lags the chain writer when it fails.
+    DelayedAppendError {
+        /// Block whose SHiP record fails to persist.
+        block_num: u32,
+        /// Jobs that must be queued after this block's job before the failure is reported.
+        after_queued: u32,
+    },
+}
+
+impl ShipWriterFault {
+    const fn block_num(self) -> u32 {
+        match self {
+            Self::AppendError { block_num }
+            | Self::SerializeError { block_num }
+            | Self::Panic { block_num }
+            | Self::DelayedAppendError { block_num, .. } => block_num,
+        }
+    }
 }
 
 impl ShipWriteBarrier {
@@ -1449,7 +1502,86 @@ impl ShipWriteBarrier {
             sync_state: Mutex::new((0u64, false)),
             sync_cv: Condvar::new(),
             async_tx,
+            failure: OnceLock::new(),
+            shutdown_requested: AtomicBool::new(false),
+            write_failures: AtomicU64::new(0),
+            injected_fault: Mutex::new(None),
+            fault_armed: AtomicBool::new(false),
         })
+    }
+
+    /// Latches the first SHiP writer failure, counts it, and closes the barrier so every flush
+    /// waiter wakes up (PRR-062).
+    pub(crate) fn fail(&self, msg: String) {
+        self.write_failures.fetch_add(1, Ordering::AcqRel);
+        let _ = self.failure.set(msg);
+        self.mark_closed();
+    }
+
+    /// First latched SHiP writer failure, if any.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
+    }
+
+    /// Marks the coming writer exit as requested (the owner is shutting it down).
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    /// Jobs enqueued but not yet persisted (`antelope_ship_writer_queue_depth`).
+    pub(crate) fn queue_depth(&self) -> u64 {
+        self.enqueued_seq
+            .load(Ordering::Acquire)
+            .saturating_sub(self.completed_seq.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn write_failures(&self) -> u64 {
+        self.write_failures.load(Ordering::Acquire)
+    }
+
+    fn inject_fault(&self, fault: ShipWriterFault) {
+        *self
+            .injected_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
+        self.fault_armed.store(true, Ordering::Release);
+    }
+
+    /// Takes the injected fault when it targets `block_num` and matches `kind`.
+    pub(crate) fn take_fault_for(
+        &self,
+        block_num: u32,
+        kind: impl Fn(&ShipWriterFault) -> bool,
+    ) -> Option<ShipWriterFault> {
+        if !self.fault_armed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self
+            .injected_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some_and(|f| f.block_num() == block_num && kind(&f)) {
+            self.fault_armed.store(false, Ordering::Release);
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    /// Test fault support: waits (bounded) until `target` jobs have been queued in total, or
+    /// the owner requested shutdown. Only [`ShipWriterFault::DelayedAppendError`] uses it.
+    pub(crate) fn wait_for_enqueued(&self, target: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while self.enqueued_seq.load(Ordering::Acquire) < target
+            && !self.shutdown_requested()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     pub(crate) fn register_writer_thread(&self) {
@@ -1458,6 +1590,17 @@ impl ShipWriteBarrier {
 
     pub(crate) fn begin_enqueue(&self) -> u64 {
         self.enqueued_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Undoes [`Self::begin_enqueue`] for a job that never reached the writer, so the queue
+    /// depth gauge does not count it. No-op if another job was queued since.
+    pub(crate) fn abandon_enqueue(&self, seq: u64) {
+        let _ = self.enqueued_seq.compare_exchange(
+            seq,
+            seq.saturating_sub(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub(crate) fn mark_completed(&self, seq: u64) {
@@ -1538,6 +1681,31 @@ pub struct ShipArchive {
     block_tx: broadcast::Sender<u32>,
     event_tx: broadcast::Sender<ShipBlockEvent>,
     write_barrier: Option<Arc<ShipWriteBarrier>>,
+    progress: Arc<ShipProgressCounters>,
+}
+
+/// Lock-free SHiP progress read by the monitor without touching the archive lock (PRR-062).
+#[derive(Debug, Default)]
+struct ShipProgressCounters {
+    /// Archive head after the last record, truncate or initial head.
+    head_block_num: AtomicU32,
+    /// Disk tip as of the last successful fsync (`0` for a memory-only archive).
+    durable_block_num: AtomicU32,
+}
+
+/// Point-in-time SHiP writer progress exported on Prometheus `/metrics` (PRR-062).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShipWriterProgress {
+    /// Highest block recorded in the SHiP archive.
+    pub head_block_num: u32,
+    /// Highest block of the SHiP disk store known to be fsynced.
+    pub durable_block_num: u32,
+    /// Blocks queued to the SHiP writer and not yet persisted.
+    pub queue_depth: u64,
+    /// SHiP block writes that failed.
+    pub write_failures: u64,
+    /// `true` once the SHiP writer failed (the node stops).
+    pub failed: bool,
 }
 
 const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
@@ -1579,6 +1747,7 @@ impl ShipArchive {
             block_tx,
             event_tx,
             write_barrier: None,
+            progress: Arc::new(ShipProgressCounters::default()),
         }
     }
 
@@ -1603,6 +1772,10 @@ impl ShipArchive {
         let (event_tx, _) = broadcast::channel(1_024);
         let head = disk_store.head();
         let last_irreversible = disk_store.last_irreversible();
+        let progress = Arc::new(ShipProgressCounters {
+            head_block_num: AtomicU32::new(head.block_num),
+            durable_block_num: AtomicU32::new(disk_store.last_block_num().unwrap_or(0)),
+        });
         let mut block_ids = BTreeMap::new();
         if head.block_num > 0 {
             block_ids.insert(head.block_num, head.block_id);
@@ -1627,6 +1800,7 @@ impl ShipArchive {
             block_tx,
             event_tx,
             write_barrier: None,
+            progress,
         }
     }
 
@@ -1705,6 +1879,9 @@ impl ShipArchive {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.head = head;
         guard.last_irreversible = last_irreversible;
+        self.progress
+            .head_block_num
+            .store(head.block_num, Ordering::Release);
         if head.block_num > 0 {
             guard.block_ids.insert(head.block_num, head.block_id);
         }
@@ -1720,7 +1897,9 @@ impl ShipArchive {
     /// SHiP tip subscribers.
     ///
     /// Logs a warning if an underlying disk write fails; callers that require explicit disk
-    /// error propagation may use [`ShipArchive::try_record_block`].
+    /// error propagation may use [`ShipArchive::try_record_block`]. Only for tools (imports,
+    /// diffs): the node runtime records through its SHiP writer, where a failure is fatal
+    /// (PRR-062).
     pub fn record_block(
         &self,
         record: ShipBlockRecord,
@@ -1738,20 +1917,57 @@ impl ShipArchive {
     }
 
     /// Direct write entrypoint invoked exclusively by the dedicated `antelope-ship-writer`
-    /// background thread (never waits on its own flush barrier).
-    pub(crate) fn record_block_from_writer(
+    /// background thread (never waits on its own flush barrier). An error leaves RAM and disk
+    /// unchanged and is fatal for the caller (PRR-062): every later block would otherwise fail
+    /// as non-contiguous, or the archive would silently lose history.
+    pub(crate) fn try_record_block_from_writer(
         &self,
         record: ShipBlockRecord,
         head: BlockPosition,
         last_irreversible: BlockPosition,
-    ) {
-        let block_num = record.block_num;
-        if let Err(err) = self.try_record_block_inner(record, head, last_irreversible) {
-            tracing::warn!(
-                block_num,
-                error = %err,
-                "failed to persist SHiP block record to disk store"
-            );
+    ) -> Result<(), ShipStoreError> {
+        if let Some(ShipWriterFault::AppendError { block_num }) =
+            self.write_barrier.as_ref().and_then(|b| {
+                b.take_fault_for(record.block_num, |f| {
+                    matches!(f, ShipWriterFault::AppendError { .. })
+                })
+            })
+        {
+            return Err(ShipStoreError::Io(std::io::Error::other(format!(
+                "injected SHiP append failure at block #{block_num}"
+            ))));
+        }
+        self.try_record_block_inner(record, head, last_irreversible)
+    }
+
+    /// First SHiP writer failure latched on this archive's writer barrier (PRR-062).
+    #[must_use]
+    pub fn writer_failure(&self) -> Option<String> {
+        self.write_barrier
+            .as_ref()
+            .and_then(|b| b.failure().map(str::to_owned))
+    }
+
+    /// Lock-free SHiP writer progress for monitoring (PRR-062); never waits for the writer.
+    #[must_use]
+    pub fn writer_progress(&self) -> ShipWriterProgress {
+        let barrier = self.write_barrier.as_deref();
+        ShipWriterProgress {
+            head_block_num: self.progress.head_block_num.load(Ordering::Acquire),
+            durable_block_num: self.progress.durable_block_num.load(Ordering::Acquire),
+            queue_depth: barrier.map_or(0, ShipWriteBarrier::queue_depth),
+            write_failures: barrier.map_or(0, ShipWriteBarrier::write_failures),
+            failed: barrier.is_some_and(|b| b.failure().is_some()),
+        }
+    }
+
+    /// Fault-injection failpoint for SHiP fail-stop tests (PRR-062): the node's SHiP writer
+    /// fails as described by `fault` when it reaches the fault's block. No effect without a
+    /// background SHiP writer.
+    #[doc(hidden)]
+    pub fn inject_writer_fault_for_test(&self, fault: ShipWriterFault) {
+        if let Some(barrier) = self.write_barrier.as_ref() {
+            barrier.inject_fault(fault);
         }
     }
 
@@ -1816,6 +2032,9 @@ impl ShipArchive {
             }
             guard.head = head;
             guard.last_irreversible = last_irreversible;
+            self.progress
+                .head_block_num
+                .store(head.block_num, Ordering::Release);
 
             // Enforce bounded retention on in-memory block cache and disk retention window.
             while guard.blocks.len() > guard.max_retained_blocks {
@@ -1900,6 +2119,12 @@ impl ShipArchive {
                     guard.last_irreversible = guard.head;
                 }
             }
+            self.progress
+                .head_block_num
+                .store(guard.head.block_num, Ordering::Release);
+            self.progress
+                .durable_block_num
+                .fetch_min(from_block_num.saturating_sub(1), Ordering::AcqRel);
 
             disk_removed.unwrap_or(ram_removed)
         };
@@ -1939,6 +2164,9 @@ impl ShipArchive {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(disk) = guard.disk.as_ref() {
             disk.sync_all()?;
+            self.progress
+                .durable_block_num
+                .store(disk.last_block_num().unwrap_or(0), Ordering::Release);
         }
         Ok(())
     }
@@ -4110,7 +4338,9 @@ mod tests {
             while let Ok((seq, rec, head, lib)) = rx.recv() {
                 // Confirm calling `flush()` from the writer thread never self-deadlocks.
                 writer_archive.flush();
-                writer_archive.record_block_from_writer(rec, head, lib);
+                writer_archive
+                    .try_record_block_from_writer(rec, head, lib)
+                    .expect("record block");
                 writer_barrier.mark_completed(seq);
             }
             writer_barrier.mark_closed();

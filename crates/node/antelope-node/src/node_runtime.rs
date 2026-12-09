@@ -128,7 +128,7 @@ use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, ShipArchive,
     ShipBlockLookup, ShipBlockRecord, ShipServer, ShipServerConfig, ShipServerHandle,
-    ShipWriteBarrier,
+    ShipWriteBarrier, ShipWriterFault,
 };
 use crate::ship_store::{
     HYBRID_CUTOFF_FILENAME as SHIP_HYBRID_CUTOFF_FILENAME, ShipDiskStore, ShipDiskStoreOptions,
@@ -3855,6 +3855,40 @@ impl CriticalFailureSlot {
     }
 }
 
+/// Forwards the first critical thread failure to the monitor's [`TelemetryHub`] (PRR-062), so
+/// `/healthz` turns `503` before the process exits. Ends on shutdown or once forwarded.
+fn spawn_critical_failure_forwarder(
+    mut failure_rx: watch::Receiver<Option<CriticalThreadFailure>>,
+    telemetry: Arc<TelemetryHub>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if let Some(failure) = failure_rx.borrow_and_update().clone() {
+                telemetry.record_critical_failure(&failure.thread, &failure.message);
+                return;
+            }
+            tokio::select! {
+                // A failure that races the shutdown it causes must still be forwarded.
+                biased;
+                changed = failure_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        if let Some(failure) = failure_rx.borrow().clone() {
+                            telemetry.record_critical_failure(&failure.thread, &failure.message);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Extracts a printable message from a `catch_unwind` / `JoinHandle::join` panic payload.
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(msg) = payload.downcast_ref::<&str>() {
@@ -5774,6 +5808,16 @@ impl NodeRuntime {
             commitment_handle.clone(),
         );
         telemetry.attach_peer_registry(Arc::clone(&peer_registry));
+        if let Some(archive) = startup.ship_archive.as_ref() {
+            telemetry.attach_ship_archive(archive.clone());
+        }
+        // PRR-062: forward the first critical thread failure to the monitor (`/healthz` 503,
+        // `antelope_critical_failure`) while the node is stopping.
+        background_tasks.push(spawn_critical_failure_forwarder(
+            critical_failure.subscribe(),
+            Arc::clone(&telemetry),
+            shutdown_rx.clone(),
+        ));
 
         // 3c. Bind isolated read-only monitoring & profiling WebUI / SSE / Prometheus server if requested.
         let (monitor_handle, monitor_local_addr) = if let Some(listen_addr) = config.monitor_listen
@@ -6290,27 +6334,41 @@ impl ShipWriterHandle {
                 thread_barrier.register_writer_thread();
                 let _close_guard = CloseBarrierOnExit(Arc::clone(&thread_barrier));
                 let loop_failure = Arc::clone(&thread_failure);
-                run_supervised_critical("antelope-ship-writer", &thread_failure, move || {
-                    while let Ok(job) = rx.recv() {
-                        match build_ship_writer_record(&job, &opts) {
-                            Ok(record) => {
-                                archive.record_block_from_writer(
-                                    record,
-                                    job.head,
-                                    job.last_irreversible,
-                                );
-                                thread_barrier.mark_completed(job.seq);
-                            }
-                            Err(message) => {
-                                // Fail closed (PRR-059): stop the SHiP writer and surface a
-                                // critical failure so the node stops, instead of persisting
-                                // an entry with missing traces, deltas or finality data.
-                                loop_failure.record("antelope-ship-writer", message);
-                                break;
+                let loop_barrier = Arc::clone(&thread_barrier);
+                let returned =
+                    run_supervised_critical("antelope-ship-writer", &thread_failure, move || {
+                        while let Ok(job) = rx.recv() {
+                            match write_ship_job(&archive, &loop_barrier, &job, &opts) {
+                                Ok(()) => loop_barrier.mark_completed(job.seq),
+                                Err(message) => {
+                                    // Fail closed (PRR-059, PRR-062): record the failure, then
+                                    // latch it so the chain writer stops before applying more
+                                    // blocks, instead of persisting an entry with missing
+                                    // traces, deltas or finality data, or leaving a gap.
+                                    loop_failure.record("antelope-ship-writer", message.clone());
+                                    loop_barrier.fail(message);
+                                    break;
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                // A panic is caught by `run_supervised_critical`, so the guard above cannot
+                // tell it from a normal exit: latch it here (PRR-062).
+                if !returned {
+                    let message = thread_failure
+                        .get()
+                        .filter(|f| f.thread == "antelope-ship-writer")
+                        .map_or_else(
+                            || "antelope-ship-writer panicked".to_owned(),
+                            |f| format!("antelope-ship-writer panicked: {}", f.message),
+                        );
+                    thread_barrier.fail(message);
+                } else if !thread_barrier.shutdown_requested() && thread_barrier.failure().is_none()
+                {
+                    let message = "antelope-ship-writer exited unexpectedly".to_owned();
+                    thread_failure.record("antelope-ship-writer", message.clone());
+                    thread_barrier.fail(message);
+                }
             })
             .context("failed spawning dedicated antelope-ship-writer OS thread")?;
         Ok(Self {
@@ -6321,15 +6379,39 @@ impl ShipWriterHandle {
         })
     }
 
-    fn enqueue(&self, mut job: ShipWriterJob) {
+    /// First latched SHiP writer failure (PRR-062).
+    fn failure(&self) -> Option<String> {
+        self.barrier.failure().map(str::to_owned)
+    }
+
+    /// Queues `job` for the SHiP writer. Fails once the writer has failed or stopped: the
+    /// block cannot get a SHiP record, so the chain writer must stop (PRR-062).
+    fn enqueue(&self, mut job: ShipWriterJob) -> std::result::Result<(), WriterUnavailableError> {
+        if let Some(failure) = self.barrier.failure() {
+            return Err(WriterUnavailableError(format!(
+                "SHiP writer stopped: {failure}"
+            )));
+        }
         let Some(tx) = self.tx.as_ref() else {
-            return;
+            return Err(WriterUnavailableError(
+                "SHiP writer stopped: already shut down".to_owned(),
+            ));
         };
         let seq = self.barrier.begin_enqueue();
         job.seq = seq;
         if tx.send(job).is_err() {
+            self.barrier.abandon_enqueue(seq);
             self.barrier.mark_closed();
+            let reason = self
+                .barrier
+                .failure()
+                .unwrap_or("writer thread exited")
+                .to_owned();
+            return Err(WriterUnavailableError(format!(
+                "SHiP writer stopped: {reason}"
+            )));
         }
+        Ok(())
     }
 
     fn shutdown_and_join(mut self) {
@@ -6337,6 +6419,7 @@ impl ShipWriterHandle {
     }
 
     fn join_inner(&mut self) {
+        self.barrier.request_shutdown();
         self.tx.take();
         if let Some(handle) = self.thread.take()
             && let Err(payload) = handle.join()
@@ -6347,6 +6430,39 @@ impl ShipWriterHandle {
             );
         }
     }
+}
+
+/// Serializes and persists one SHiP job (PRR-062): any error is fatal for the SHiP writer.
+fn write_ship_job(
+    archive: &ShipArchive,
+    barrier: &ShipWriteBarrier,
+    job: &ShipWriterJob,
+    opts: &ShipWriterOptions,
+) -> std::result::Result<(), String> {
+    let block_num = job.block_num;
+    match barrier.take_fault_for(block_num, |f| {
+        !matches!(f, ShipWriterFault::AppendError { .. })
+    }) {
+        Some(ShipWriterFault::Panic { .. }) => {
+            panic!("injected SHiP writer panic at block #{block_num}")
+        }
+        Some(ShipWriterFault::SerializeError { .. }) => {
+            return Err(format!(
+                "SHiP deltas for block #{block_num}: injected serialization failure"
+            ));
+        }
+        Some(ShipWriterFault::DelayedAppendError { after_queued, .. }) => {
+            barrier.wait_for_enqueued(job.seq.saturating_add(u64::from(after_queued)));
+            return Err(format!(
+                "SHiP persistence failed at block #{block_num}: injected delayed append failure"
+            ));
+        }
+        _ => {}
+    }
+    let record = build_ship_writer_record(job, opts)?;
+    archive
+        .try_record_block_from_writer(record, job.head, job.last_irreversible)
+        .map_err(|e| format!("SHiP persistence failed at block #{block_num}: {e}"))
 }
 
 impl Drop for ShipWriterHandle {
@@ -6536,9 +6652,9 @@ mod prr059_ship_writer_tests {
         let failure = CriticalFailureSlot::new();
         let writer = ShipWriterHandle::spawn(archive.clone(), barrier, OPTS, Arc::clone(&failure))
             .expect("spawn writer");
-        writer.enqueue(block_job(10, true));
+        writer.enqueue(block_job(10, true)).expect("enqueue #10");
         // Block 11 carries a receipt without a trace: Spring's "missing trace for transaction".
-        writer.enqueue(block_job(11, false));
+        writer.enqueue(block_job(11, false)).expect("enqueue #11");
         writer.shutdown_and_join();
 
         let recorded = failure.get().expect("critical failure recorded");
@@ -6555,6 +6671,132 @@ mod prr059_ship_writer_tests {
         assert!(
             archive.get_block(11).is_none(),
             "no SHiP entry may be persisted for a block whose traces failed to serialize"
+        );
+    }
+
+    fn spawn_test_writer(
+        opts: ShipWriterOptions,
+    ) -> (
+        ShipArchive,
+        Arc<ShipWriteBarrier>,
+        Arc<CriticalFailureSlot>,
+        ShipWriterHandle,
+    ) {
+        let archive = ShipArchive::new(Checksum256::from_bytes([0x42; 32]), 16, true, true, true);
+        let tip = BlockPosition {
+            block_num: 9,
+            block_id: id_for_num(9, 0x77),
+        };
+        archive.set_initial_head(tip, tip);
+        let barrier = ShipWriteBarrier::new();
+        let archive = archive.with_write_barrier(Arc::clone(&barrier));
+        let failure = CriticalFailureSlot::new();
+        let writer = ShipWriterHandle::spawn(
+            archive.clone(),
+            Arc::clone(&barrier),
+            opts,
+            Arc::clone(&failure),
+        )
+        .expect("spawn writer");
+        (archive, barrier, failure, writer)
+    }
+
+    /// PRR-062: a failed SHiP append latches the writer, so the next enqueue fails with
+    /// [`WriterUnavailableError`] instead of the node silently running on without history.
+    #[test]
+    fn prr062_ship_append_failure_latches_and_rejects_enqueue() {
+        let (archive, barrier, failure, writer) = spawn_test_writer(OPTS);
+        archive.inject_writer_fault_for_test(ShipWriterFault::AppendError { block_num: 10 });
+        writer.enqueue(block_job(10, true)).expect("enqueue #10");
+        archive.flush();
+        let latched = writer.failure().expect("SHiP failure latched");
+        assert!(latched.contains("block #10"), "{latched}");
+        assert!(
+            latched.contains("injected SHiP append failure"),
+            "{latched}"
+        );
+        assert_eq!(barrier.write_failures(), 1);
+        assert!(archive.writer_progress().failed);
+        assert_eq!(archive.writer_progress().head_block_num, 9);
+        assert!(archive.get_block(10).is_none(), "nothing stored for #10");
+        let err = writer
+            .enqueue(block_job(11, true))
+            .expect_err("a failed SHiP writer refuses jobs");
+        assert!(err.to_string().contains("SHiP writer stopped"), "{err}");
+        assert_eq!(
+            failure.get().expect("critical failure").thread,
+            "antelope-ship-writer"
+        );
+        writer.shutdown_and_join();
+    }
+
+    /// PRR-062: a writer panic is caught by `run_supervised_critical`, so it must still latch.
+    #[test]
+    fn prr062_ship_writer_panic_latches_failure() {
+        let (archive, _barrier, failure, writer) = spawn_test_writer(OPTS);
+        archive.inject_writer_fault_for_test(ShipWriterFault::Panic { block_num: 10 });
+        writer.enqueue(block_job(10, true)).expect("enqueue #10");
+        archive.flush();
+        let latched = writer.failure().expect("panic latched");
+        assert!(
+            latched.contains("antelope-ship-writer panicked"),
+            "{latched}"
+        );
+        assert!(latched.contains("injected SHiP writer panic"), "{latched}");
+        assert!(writer.enqueue(block_job(11, true)).is_err());
+        assert_eq!(
+            failure.get().expect("critical failure").thread,
+            "antelope-ship-writer"
+        );
+        writer.shutdown_and_join();
+    }
+
+    /// PRR-062: a serialization error stores no record at all (never one without deltas).
+    #[test]
+    fn prr062_ship_serialization_error_latches_without_partial_record() {
+        let (archive, _barrier, _failure, writer) = spawn_test_writer(OPTS);
+        archive.inject_writer_fault_for_test(ShipWriterFault::SerializeError { block_num: 11 });
+        writer.enqueue(block_job(10, true)).expect("enqueue #10");
+        writer.enqueue(block_job(11, true)).expect("enqueue #11");
+        archive.flush();
+        assert!(archive.get_block(10).is_some());
+        assert!(archive.get_block(11).is_none());
+        assert!(
+            writer
+                .failure()
+                .is_some_and(|f| f.contains("injected serialization failure"))
+        );
+        writer.shutdown_and_join();
+    }
+
+    /// A requested shutdown is not a failure.
+    #[test]
+    fn prr062_requested_shutdown_does_not_latch() {
+        let (archive, barrier, failure, writer) = spawn_test_writer(OPTS);
+        writer.enqueue(block_job(10, true)).expect("enqueue #10");
+        writer.shutdown_and_join();
+        assert!(barrier.failure().is_none());
+        assert!(failure.get().is_none());
+        assert_eq!(archive.writer_progress().head_block_num, 10);
+        assert_eq!(archive.writer_progress().queue_depth, 0);
+    }
+
+    /// PRR-062: the error returned for a fatal local SHiP or block log failure is a local
+    /// writer failure, so the peer whose block was being applied is not disconnected.
+    #[test]
+    fn prr062_classify_ship_failure_is_local_not_peer_fault() {
+        let err = local_writer_fatal(anyhow!("SHiP writer failed: disk full"));
+        assert!(is_local_writer_failure(&err));
+        assert!(format!("{err:#}").contains("disk full"));
+        let mut status = OutboundBlockStatus::default();
+        let reg = PeerRegistry::new();
+        assert!(
+            classify_outbound_block_rejection(&err, 200, 100, &mut status, &reg, || None).is_none()
+        );
+        // The raw error (as returned before PRR-062) is blamed on the peer.
+        let raw = anyhow!("SHiP writer failed: disk full");
+        assert!(
+            classify_outbound_block_rejection(&raw, 200, 100, &mut status, &reg, || None).is_some()
         );
     }
 }
@@ -7899,6 +8141,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         };
         ctx.replaying_startup_fork_db = false;
         ctx.applied_since_boot = 0;
+        // PRR-062: a SHiP record that failed during startup replay fails startup, before any
+        // finalized-state commit below (the Hybrid cutoff guard) can pass the failed record.
+        drain_ship_writer_then_check(&mut ctx)?;
         if let Ok(mut guard) = ctx.latest_header_state.write() {
             *guard = Arc::new(ctx.ctrl.header_state().clone());
         }
@@ -7909,8 +8154,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         {
             ctx.provider.sync_block_log()?;
             if let Some(archive) = ctx.ship_archive.as_ref() {
-                let _ = archive.flush_irreversible(committed_lib);
-                let _ = archive.sync_disk();
+                // PRR-062: a SHiP failure during startup replay fails startup.
+                archive
+                    .flush_irreversible(committed_lib)
+                    .context("failed flushing the SHiP archive after startup replay")?;
+                archive
+                    .sync_disk()
+                    .context("failed syncing the SHiP archive after startup replay")?;
             }
             ctx.finalized_since_durable_sync = 0;
         }
@@ -7956,7 +8206,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 .disk_stats()
                 .is_some_and(|st| st.max_catalog_last_block_num > initial_head.block_num)
             {
-                let _ = archive.truncate_from(initial_head.block_num.saturating_add(1));
+                archive
+                    .truncate_from(initial_head.block_num.saturating_add(1))
+                    .with_context(|| {
+                        format!(
+                            "failed trimming the SHiP archive to the replayed head #{}",
+                            initial_head.block_num
+                        )
+                    })?;
             }
             if archive.status_v1().base.head.block_num < initial_head.block_num {
                 let init_lib_num = initial_head.last_irreversible_block_num;
@@ -8071,6 +8328,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 },
             }
         };
+        // PRR-062: a failed SHiP writer stops the node before this command runs (no block is
+        // applied after the failure has been observed).
+        if latch_ship_writer_failure(&mut ctx, &critical_failure) {
+            break;
+        }
         command_since_drain |= !matches!(cmd, WriterCommand::DrainApiQueue);
         // Aggregate the finalizer worker's own votes before anything that may read the fork
         // tree's QCs (PRR-069 phase 2).
@@ -8359,6 +8621,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             critical_failure.record("antelope-chain-writer", msg);
             break;
         }
+        if latch_ship_writer_failure(&mut ctx, &critical_failure) {
+            break;
+        }
     }
     // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
     // at once instead of letting them wait out their deadline during the shutdown flush.
@@ -8371,6 +8636,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // After a fatal block log failure the backend LIB is NOT advanced, and fork_db.dat keeps
     // every block above the committed state and the durable block log tip so the next startup
     // replays (or repairs the log from) it.
+    // PRR-062: wait for the queued SHiP records first; a SHiP failure keeps the state below it.
+    if ctx.fatal_error.is_none() && drain_ship_writer_then_check(&mut ctx).is_err() {
+        let _ = latch_ship_writer_failure(&mut ctx, &critical_failure);
+    }
     if ctx.fatal_error.is_none() {
         match ctx.provider.sync_block_log() {
             Ok(()) => {
@@ -8402,11 +8671,52 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     let _ = ctx.fork_db.persist();
 }
 
+/// Rewinds the SHiP archive to `from_block_num` for a fork switch. A failure is fatal for the
+/// writer (PRR-062): Spring's state history log never keeps an abandoned branch ("missed a fork
+/// change").
+fn truncate_ship_for_fork_switch<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    from_block_num: Option<u32>,
+) -> Result<()> {
+    let (Some(archive), Some(from_bn)) = (ctx.ship_archive.clone(), from_block_num) else {
+        return Ok(());
+    };
+    archive.truncate_from(from_bn).map(|_| ()).map_err(|err| {
+        mark_writer_fatal(
+            ctx,
+            anyhow::Error::new(err).context(format!(
+                "failed truncating SHiP archive from block #{from_bn} during fork switch"
+            )),
+        )
+    })
+}
+
+/// Stops the chain writer once the SHiP writer has latched a failure (PRR-062): sets the fatal
+/// error (so every later block command fails with [`WriterUnavailableError`]) and records the
+/// critical failure. The SHiP writer has already recorded its own failure first, so the slot
+/// names `antelope-ship-writer`. Returns `true` when the command loop must stop.
+fn latch_ship_writer_failure<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    critical_failure: &CriticalFailureSlot,
+) -> bool {
+    let Some(failure) = ctx.ship_writer.as_ref().and_then(ShipWriterHandle::failure) else {
+        return false;
+    };
+    let msg = format!("SHiP writer failed: {failure}");
+    if ctx.fatal_error.is_none() {
+        tracing::error!("chain writer stopping: {msg}");
+        ctx.fatal_error = Some(msg.clone());
+    }
+    critical_failure.record("antelope-ship-writer", msg);
+    true
+}
+
 /// Fsyncs the block log, then durably flushes the finalized state it covers (snapshot export),
 /// keeping the durable backend LIB at or below the durable block log tip (PRR-054). A block log
 /// sync failure is fatal; a state flush failure fails only the export.
 fn flush_block_log_then_state<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<()> {
     ensure_writer_not_halted(ctx)?;
+    drain_ship_writer_then_check(ctx)?;
     ctx.provider
         .sync_block_log()
         .map_err(|err| mark_writer_fatal(ctx, err))?;
@@ -9044,26 +9354,59 @@ fn publish_committed_lib<B: FinalizedBackend>(ctx: &WriterContext<B>, committed:
     ctx.telemetry.record_committed_lib(committed);
 }
 
-/// Records a fail-stop block log error (PRR-054), or a failed finalized-state commit that runs
-/// right after a block log sync. The writer refuses all further block work and its command
-/// loop stops the node with this error (no silent continuation without history).
+/// Records a fail-stop block log error (PRR-054), a SHiP writer failure (PRR-062), or a failed
+/// finalized-state commit that runs right after a block log sync. The writer refuses all
+/// further block work and its command loop stops the node with this error (no silent
+/// continuation without history).
+///
+/// The returned error carries [`WriterUnavailableError`] (with the original error chain), so a
+/// P2P session never blames the peer whose block was being applied for a local disk failure.
 fn mark_writer_fatal<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     err: anyhow::Error,
 ) -> anyhow::Error {
     let msg = format!("{err:#}");
-    tracing::error!("chain writer stopping after a fatal block log or state commit failure: {msg}");
+    tracing::error!(
+        "chain writer stopping after a fatal block log, SHiP or state commit failure: {msg}"
+    );
     if ctx.fatal_error.is_none() {
         ctx.fatal_error = Some(msg);
     }
-    err
+    local_writer_fatal(err)
+}
+
+/// Wraps a fatal local error in [`WriterUnavailableError`], keeping its chain (PRR-062).
+fn local_writer_fatal(err: anyhow::Error) -> anyhow::Error {
+    let msg = format!("chain writer halted: {err:#}");
+    err.context(WriterUnavailableError(msg))
+}
+
+/// Halts the writer (through [`mark_writer_fatal`]) once the SHiP writer has latched a
+/// failure (PRR-062).
+fn ensure_ship_writer_healthy<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<()> {
+    if let Some(failure) = ctx.ship_writer.as_ref().and_then(ShipWriterHandle::failure) {
+        return Err(mark_writer_fatal(
+            ctx,
+            anyhow!("SHiP writer failed: {failure}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Waits for the queued SHiP records, then halts the writer if any of them failed. Runs before
+/// a finalized-state commit so the committed state never passes a failed SHiP record (PRR-062).
+fn drain_ship_writer_then_check<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<()> {
+    if let Some(archive) = ctx.ship_archive.as_ref() {
+        archive.flush();
+    }
+    ensure_ship_writer_healthy(ctx)
 }
 
 /// Fails fast once a fatal block log error has halted the writer.
 fn ensure_writer_not_halted<B: FinalizedBackend>(ctx: &WriterContext<B>) -> Result<()> {
     if let Some(msg) = ctx.fatal_error.as_deref() {
         return Err(WriterUnavailableError(format!(
-            "chain writer halted after a fatal block log or state commit failure: {msg}"
+            "chain writer halted after a fatal block log, SHiP or state commit failure: {msg}"
         ))
         .into());
     }
@@ -9356,6 +9699,12 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             .sync_block_log()
             .map_err(|err| mark_writer_fatal(ctx, err))?;
         if lib_commit_due {
+            // PRR-062: every queued SHiP record (blocks below this one) is persisted before
+            // the commit. This block's own job is queued in step 5, so the drain cannot cover
+            // it; only the Savanna genesis/transition block can be final on itself
+            // (`lib_num == block_num`); a SHiP failure on that block still stops the node at
+            // the next block, but its state is already committed.
+            drain_ship_writer_then_check(ctx)?;
             let commit_t0 = Instant::now();
             commit_finalized_state_through_block_log(ctx, lib_num, !produced_locally)
                 .map_err(|err| mark_writer_fatal(ctx, err))?;
@@ -9420,7 +9769,11 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
 
     // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
     //    `ShipDiskStore` persistence onto the bounded ordered `antelope-ship-writer` thread.
-    if let (Some(ship_writer), Some(payload)) = (ctx.ship_writer.as_ref(), detailed.ship_payload) {
+    //    PRR-062: a SHiP writer that failed or stopped cannot record this block, so the chain
+    //    writer stops (Spring quits on a state-history write failure).
+    let ship_enqueue = if let (Some(ship_writer), Some(payload)) =
+        (ctx.ship_writer.as_ref(), detailed.ship_payload)
+    {
         ship_writer.enqueue(ShipWriterJob {
             seq: 0,
             block_num,
@@ -9451,8 +9804,11 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
                 block_num: lib_num,
                 block_id: lib_id,
             },
-        });
-    }
+        })
+    } else {
+        Ok(())
+    };
+    ship_enqueue.map_err(|err| mark_writer_fatal(ctx, err.into()))?;
 
     // 5b. Spring `_production_enabled` latch (PRR-042): the only place production gets enabled
     //     (besides `enable_stale_production`). A live block from the network, i.e. not produced
@@ -9525,9 +9881,9 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         && ctx.applied_since_boot.is_multiple_of(interval)
         && ctx.ctrl.head().block_id == block_id
     {
-        if let Some(archive) = ctx.ship_archive.as_ref() {
-            archive.flush();
-        }
+        // PRR-062: the state flush below commits up to LIB, so every queued SHiP record must
+        // be persisted (and none failed) first.
+        drain_ship_writer_then_check(ctx)?;
         // PRR-054: the block log must be durable before the backend LIB covering it is.
         ctx.provider
             .sync_block_log()
@@ -10273,18 +10629,16 @@ fn execute_branch_switch<B: FinalizedBackend>(
             }
             ctx.telemetry
                 .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
-            if let (Some(archive), Some(first_entry)) =
-                (ctx.ship_archive.as_ref(), applied_entries.first())
-            {
-                let from_bn = first_entry.detailed.outcome.block_num;
-                if let Err(ship_err) = archive.truncate_from(from_bn) {
-                    tracing::warn!(
-                        from_block_num = from_bn,
-                        error = %ship_err,
-                        "failed truncating SHiP archive during partial fork switch"
-                    );
-                }
-            }
+            // PRR-062: a failed SHiP rewind would leave the abandoned branch in the
+            // archive (or a gap), so it halts the writer (logged by
+            // `mark_writer_fatal`); the side effects below then fail fast and the
+            // command loop stops the node.
+            let _ = truncate_ship_for_fork_switch(
+                ctx,
+                applied_entries
+                    .first()
+                    .map(|e| e.detailed.outcome.block_num),
+            );
             for entry in applied_entries {
                 let side_effects = SideEffectDetailed::from_owned(
                     entry.detailed,
@@ -10349,17 +10703,12 @@ fn execute_branch_switch<B: FinalizedBackend>(
 
     ctx.telemetry
         .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
-    if let (Some(archive), Some(first_entry)) = (ctx.ship_archive.as_ref(), applied_entries.first())
-    {
-        let from_bn = first_entry.detailed.outcome.block_num;
-        if let Err(ship_err) = archive.truncate_from(from_bn) {
-            tracing::warn!(
-                from_block_num = from_bn,
-                error = %ship_err,
-                "failed truncating SHiP archive during fork switch"
-            );
-        }
-    }
+    truncate_ship_for_fork_switch(
+        ctx,
+        applied_entries
+            .first()
+            .map(|e| e.detailed.outcome.block_num),
+    )?;
     let mut last_outcome: Option<BlockApplyOutcome> = None;
     for entry in applied_entries {
         let side_effects = SideEffectDetailed::from_owned(

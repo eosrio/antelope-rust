@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
 use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
 use crate::p2p_server::{P2pServerHandle, P2pServerStats, PeerRegistry};
+use crate::ship_server::{ShipArchive, ShipWriterProgress};
 use crate::wormwire::{WormDbDropReason, WormDbSinkStats, WormDbSinkStatsSnapshot};
 
 /// Lock-minimal shared `(lib_block_num, commitment_digest)` slot updated on finalized commitments.
@@ -505,11 +506,24 @@ pub struct MonitorSnapshot {
     /// Scheduled-transaction SHiP traces written without a `partial_transaction` (PRR-059).
     #[serde(skip_serializing)]
     pub ship_trace_partial_unavailable_total: u64,
+    /// First critical runtime thread failure; the node is stopping (PRR-062).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub critical_failure: Option<CriticalFailureView>,
+    /// SHiP writer progress when SHiP is enabled (PRR-062), exported on Prometheus `/metrics`.
+    #[serde(skip_serializing)]
+    pub ship: Option<ShipWriterProgress>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
     pub recent_blocks: Vec<RecentBlockView>,
     pub events: Vec<NodeEventView>,
+}
+
+/// A critical runtime thread failure (chain writer, SHiP writer) reported by `/healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CriticalFailureView {
+    pub thread: String,
+    pub message: String,
 }
 
 /// Bound listener addresses reported to the WebUI.
@@ -653,6 +667,8 @@ struct TelemetryInner {
     api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
     account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
     read_view: Option<Arc<crate::read_view::ReadViewMetrics>>,
+    critical_failure: Option<CriticalFailureView>,
+    ship_archive: Option<ShipArchive>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -777,6 +793,8 @@ impl TelemetryHub {
                 api_queue: None,
                 account_query_index: None,
                 read_view: None,
+                critical_failure: None,
+                ship_archive: None,
             }),
         })
     }
@@ -1020,6 +1038,41 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.read_view = Some(metrics);
+    }
+
+    /// Attaches the node's SHiP archive so Prometheus `/metrics` exports its writer progress
+    /// (`antelope_ship_*`, PRR-062). Reading it never waits for the SHiP writer.
+    pub fn attach_ship_archive(&self, archive: ShipArchive) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.ship_archive = Some(archive);
+    }
+
+    /// Records the first critical runtime thread failure (PRR-062): `/healthz` then answers
+    /// `503` and `antelope_critical_failure` is `1`. Later failures are ignored.
+    pub fn record_critical_failure(&self, thread: &str, message: &str) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.critical_failure.is_none() {
+            g.critical_failure = Some(CriticalFailureView {
+                thread: thread.to_owned(),
+                message: message.to_owned(),
+            });
+        }
+    }
+
+    /// First critical runtime thread failure recorded so far, if any.
+    #[must_use]
+    pub fn critical_failure(&self) -> Option<CriticalFailureView> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .critical_failure
+            .clone()
     }
 
     /// Attaches the live `[ha_mesh]` handle so Prometheus `/metrics` exports HA lease/quorum series.
@@ -1952,12 +2005,49 @@ impl TelemetryHub {
             read_view: g.read_view.as_ref().map(|m| m.snapshot()),
             ship_trace_partial_unavailable_total:
                 crate::ship_traces::ship_trace_partial_unavailable_total(),
+            critical_failure: g.critical_failure.clone(),
+            ship: g.ship_archive.as_ref().map(ShipArchive::writer_progress),
             peers,
             top_actions,
             timeseries,
             recent_blocks,
             events,
         }
+    }
+}
+
+/// Renders the SHiP writer progress series (PRR-062).
+fn render_ship_writer_metrics(out: &mut String, p: &ShipWriterProgress) {
+    let series: [(&str, &str, &str, u64); 4] = [
+        (
+            "antelope_ship_head_block_num",
+            "Highest block recorded in the SHiP archive.",
+            "gauge",
+            u64::from(p.head_block_num),
+        ),
+        (
+            "antelope_ship_durable_block_num",
+            "Highest SHiP disk store block known to be fsynced.",
+            "gauge",
+            u64::from(p.durable_block_num),
+        ),
+        (
+            "antelope_ship_writer_queue_depth",
+            "Blocks queued to the SHiP writer and not yet persisted.",
+            "gauge",
+            p.queue_depth,
+        ),
+        (
+            "antelope_ship_write_failures_total",
+            "SHiP writer failures: serialization or persistence errors, a writer panic or an unexpected writer exit (each one stops the node).",
+            "counter",
+            p.write_failures,
+        ),
+    ];
+    for (name, help, kind, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
     }
 }
 
@@ -2627,6 +2717,20 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(view) = s.read_view {
         render_read_view_metrics(&mut out, &view, s.head_block_num);
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_critical_failure 1 once a critical runtime thread (chain writer, SHiP writer) failed and the node is stopping."
+    );
+    let _ = writeln!(out, "# TYPE antelope_critical_failure gauge");
+    let _ = writeln!(
+        out,
+        "antelope_critical_failure {}",
+        u8::from(s.critical_failure.is_some())
+    );
+    if let Some(ship) = s.ship {
+        render_ship_writer_metrics(&mut out, &ship);
     }
 
     let _ = writeln!(
@@ -3840,6 +3944,22 @@ impl MonitorServer {
     }
 }
 
+/// `/healthz`: `200 {"ok":true}`, or `503` with the critical failure once a critical runtime
+/// thread failed and the node is stopping (PRR-062).
+fn healthz_response(telemetry: &TelemetryHub) -> (&'static str, Vec<u8>) {
+    match telemetry.critical_failure() {
+        None => ("200 OK", b"{\"ok\":true}".to_vec()),
+        Some(failure) => (
+            "503 Service Unavailable",
+            serde_json::to_vec(&serde_json::json!({
+                "ok": false,
+                "critical_failure": failure,
+            }))
+            .unwrap_or_else(|_| b"{\"ok\":false}".to_vec()),
+        ),
+    }
+}
+
 async fn handle_monitor_conn(
     mut stream: TcpStream,
     telemetry: Arc<TelemetryHub>,
@@ -3940,11 +4060,12 @@ async fn handle_monitor_conn(
             .await?;
         }
         "/healthz" => {
+            let (status, body) = healthz_response(&telemetry);
             write_http_response(
                 &mut stream,
-                "200 OK",
+                status,
                 "application/json; charset=utf-8",
-                b"{\"ok\":true}",
+                &body,
                 head_only,
                 true,
             )
@@ -5429,6 +5550,80 @@ mod tests {
         assert!(prom.contains("antelope_storage_bytes{component=\"ship_log\"} 9150"));
         assert!(prom.contains("antelope_storage_bytes{component=\"ship_index\"} 848"));
         assert!(prom.contains("antelope_storage_bytes{component=\"fork_db\"} 512"));
+    }
+
+    /// PRR-062: `/healthz` reports 503 with the failure once a critical thread failed.
+    #[tokio::test]
+    async fn prr062_healthz_reports_503_after_critical_failure() {
+        let hub = TelemetryHub::new(test_init());
+        let cfg = MonitorConfig {
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            max_connections: 4,
+            stream_interval_ms: 250,
+        };
+        let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
+        let bounds: BlockLogBoundsFn = Arc::new(|| (0, 0));
+        let handle = MonitorServer::bind(cfg, Arc::clone(&hub), p2p_slot, bounds)
+            .await
+            .expect("bind monitor server");
+        let addr = handle.local_addr();
+
+        let ok = http_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.ends_with("{\"ok\":true}"), "{ok}");
+
+        hub.record_critical_failure(
+            "antelope-ship-writer",
+            "SHiP persistence failed at block #110: no space left on device",
+        );
+        hub.record_critical_failure("antelope-chain-writer", "later failure is ignored");
+        let failed = http_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            failed.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{failed}"
+        );
+        let (_, body) = failed.split_once("\r\n\r\n").expect("split headers");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["critical_failure"]["thread"], "antelope-ship-writer");
+        assert_eq!(
+            parsed["critical_failure"]["message"],
+            "SHiP persistence failed at block #110: no space left on device"
+        );
+        handle.wait_stopped().await;
+    }
+
+    /// PRR-062: `antelope_critical_failure` is always exported; the `antelope_ship_*` series
+    /// appear once a SHiP archive is attached.
+    #[test]
+    fn prr062_prometheus_exports_critical_failure_and_ship_writer_series() {
+        let hub = TelemetryHub::new(test_init());
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_critical_failure gauge"));
+        assert!(prom.contains("antelope_critical_failure 0"));
+        assert!(!prom.contains("antelope_ship_head_block_num"));
+
+        let archive = ShipArchive::new(Checksum256::from_bytes([0x11; 32]), 8, true, true, true);
+        let tip = crate::ship_server::BlockPosition {
+            block_num: 42,
+            block_id: Checksum256::from_bytes([0x22; 32]),
+        };
+        archive.set_initial_head(tip, tip);
+        hub.attach_ship_archive(archive);
+        hub.record_critical_failure("antelope-ship-writer", "boom");
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(
+            snap.critical_failure.as_ref().map(|f| f.thread.as_str()),
+            Some("antelope-ship-writer")
+        );
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_critical_failure 1"));
+        assert!(prom.contains("# TYPE antelope_ship_head_block_num gauge"));
+        assert!(prom.contains("antelope_ship_head_block_num 42"));
+        assert!(prom.contains("antelope_ship_durable_block_num 0"));
+        assert!(prom.contains("antelope_ship_writer_queue_depth 0"));
+        assert!(prom.contains("# TYPE antelope_ship_write_failures_total counter"));
+        assert!(prom.contains("antelope_ship_write_failures_total 0"));
     }
 }
 

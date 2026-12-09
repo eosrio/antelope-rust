@@ -25,6 +25,7 @@ use antelope_node::block_log::{
 use antelope_node::node_runtime::{BootMode, NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::replay::ReplayBackendKind;
+use antelope_node::ship_server::ShipWriterFault;
 use antelope_primitives::codec::{FcEncode, FcWriter};
 use antelope_primitives::{
     Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
@@ -2480,4 +2481,297 @@ async fn prr044_account_query_index_buffer_is_bounded_during_a_finality_stall() 
     let found = accounts_authorized_by_eosio_key(&node, &fixture).await;
     assert_accounts_created(&found, &created);
     node.wait_stopped().await.expect("stop node");
+}
+
+// =============================================================================
+// PRR-062: SHiP persistence failures are fatal (Spring `state_history_plugin` quits)
+// =============================================================================
+
+/// Applies `blocks` until one fails, as the chain writer must once the SHiP writer failed.
+/// Returns the block number of the first failed apply and its error.
+async fn apply_until_failure(
+    handle: &antelope_node::node_runtime::NodeRuntimeHandle,
+    blocks: &[GeneratedBlock],
+) -> (u32, anyhow::Error) {
+    for blk in blocks {
+        let res = tokio::time::timeout(
+            Duration::from_secs(60),
+            handle.apply_raw_block(blk.raw_bytes.clone()),
+        )
+        .await
+        .expect("apply must not hang after a SHiP failure");
+        if let Err(err) = res {
+            return (blk.block_num, err);
+        }
+    }
+    panic!("the node kept applying every block after the SHiP writer failed");
+}
+
+/// Plain HTTP/1.1 GET against the monitor listener; returns the raw response.
+async fn monitor_get(addr: std::net::SocketAddr, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect monitor");
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("monitor response timeout")
+        .expect("read response");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Starts a node with an on-disk SHiP archive and a monitor listener, injects `fault` into the
+/// SHiP writer, applies blocks until the node refuses one, and checks the fail-stop outcome
+/// shared by every SHiP failure kind (PRR-062).
+async fn ship_fault_stops_node(
+    fixture: &TestChainFixture,
+    blocks: &[GeneratedBlock],
+    node_dir: &Path,
+    fault: ShipWriterFault,
+    expected_message: &str,
+) {
+    let mut cfg = fixture.mdbx_runtime_config(
+        node_dir.to_path_buf(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    cfg.ship_dir = Some(node_dir.join("ship"));
+    cfg.monitor_listen = Some("127.0.0.1:0".parse().unwrap());
+    let handle = NodeRuntime::start(cfg).await.expect("start node");
+    let monitor = handle.monitor_local_addr().expect("monitor bound");
+    assert!(
+        monitor_get(monitor, "/healthz")
+            .await
+            .starts_with("HTTP/1.1 200 OK")
+    );
+    handle
+        .ship_archive()
+        .expect("SHiP enabled")
+        .inject_writer_fault_for_test(fault);
+
+    let (failed_at, err) = apply_until_failure(&handle, blocks).await;
+    assert!(
+        failed_at > 110,
+        "block #110 itself applies (its SHiP record is written asynchronously); #{failed_at} failed: {err:#}"
+    );
+    let drained = tokio::time::timeout(Duration::from_secs(30), handle.wait_for_drain_exit())
+        .await
+        .expect("fail-stop must resolve promptly");
+    let drain_err = drained.expect_err("a SHiP failure is never a graceful drain");
+    assert!(
+        format!("{drain_err:#}").contains(expected_message),
+        "{drain_err:#}"
+    );
+    let failure = handle
+        .critical_failure()
+        .expect("critical failure recorded");
+    assert_eq!(failure.thread, "antelope-ship-writer");
+    assert!(failure.message.contains("#110"), "{}", failure.message);
+    assert!(
+        handle.committed_lib_block_num() <= 109,
+        "committed state #{} passed the last SHiP record #109",
+        handle.committed_lib_block_num()
+    );
+    let later = handle
+        .apply_raw_block(blocks.last().unwrap().raw_bytes.clone())
+        .await
+        .expect_err("a halted writer must not apply further blocks");
+    assert!(
+        format!("{later:#}").contains("chain writer"),
+        "the refusal is a local writer failure, not a block validation error: {later:#}"
+    );
+    let archive = handle.ship_archive().expect("SHiP enabled");
+    assert!(
+        archive.get_block(109).is_some(),
+        "#109 was recorded before the failure"
+    );
+    assert!(
+        archive.get_block(110).is_none(),
+        "no SHiP record (and never a partial one) may exist for the failed block #110"
+    );
+    assert!(archive.writer_progress().failed);
+
+    // The monitor reports the failure before the process exits.
+    let mut health = String::new();
+    for _ in 0..100 {
+        health = monitor_get(monitor, "/healthz").await;
+        if health.starts_with("HTTP/1.1 503") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        health.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{health}"
+    );
+    assert!(
+        health.contains("\"thread\":\"antelope-ship-writer\""),
+        "{health}"
+    );
+    let metrics = monitor_get(monitor, "/metrics").await;
+    assert!(metrics.contains("antelope_critical_failure 1"), "{metrics}");
+    assert!(
+        metrics.contains("antelope_ship_write_failures_total 1"),
+        "{metrics}"
+    );
+
+    let stop_err = handle
+        .wait_stopped()
+        .await
+        .expect_err("wait_stopped must report the SHiP failure");
+    assert!(
+        format!("{stop_err:#}").contains(expected_message),
+        "{stop_err:#}"
+    );
+    assert!(
+        read_checkpoint_block_num(node_dir) <= 109,
+        "on-disk committed state must stay at or below the SHiP tip"
+    );
+}
+
+/// PRR-062: a SHiP disk append failure stops the node (Spring `state_history_plugin.cpp`
+/// quits on a state-history write failure) before the committed state passes the SHiP tip,
+/// and a plain restart without the fault resumes with no SHiP gap.
+#[tokio::test]
+async fn prr062_ship_append_failure_stops_node_and_restart_resumes_without_gap() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7A);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    let node_dir = tmp.path().join("ship-append-fail");
+    ship_fault_stops_node(
+        &fixture,
+        &blocks,
+        &node_dir,
+        ShipWriterFault::AppendError { block_num: 110 },
+        "injected SHiP append failure at block #110",
+    )
+    .await;
+
+    // Restart on the same data dir: startup must succeed (the committed state is below the
+    // SHiP tip), replay re-records the reversible blocks, and SHiP stays contiguous.
+    let mut cfg = fixture.mdbx_runtime_config(node_dir.clone(), None, None, None);
+    cfg.ship_dir = Some(node_dir.join("ship"));
+    let resumed = NodeRuntime::start(cfg)
+        .await
+        .expect("restart after a SHiP failure must not need --reset-from-snapshot");
+    let head = resumed.head_state().await.expect("head").block_num;
+    for blk in blocks.iter().filter(|b| b.block_num > head) {
+        resumed
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block after restart");
+    }
+    let archive = resumed.ship_archive().expect("SHiP enabled").clone();
+    archive.flush();
+    for blk in &blocks {
+        let rec = archive
+            .get_block(blk.block_num)
+            .unwrap_or_else(|| panic!("SHiP record #{} missing after restart", blk.block_num));
+        assert_eq!(rec.block_id, blk.block_id, "SHiP record #{}", blk.block_num);
+    }
+    assert!(resumed.critical_failure().is_none());
+    resumed.wait_stopped().await.expect("clean stop");
+}
+
+/// PRR-062: a SHiP writer panic is caught by its supervisor, so it must still stop the node.
+#[tokio::test]
+async fn prr062_ship_writer_panic_is_fatal() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7B);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    ship_fault_stops_node(
+        &fixture,
+        &blocks,
+        &tmp.path().join("ship-panic"),
+        ShipWriterFault::Panic { block_num: 110 },
+        "injected SHiP writer panic at block #110",
+    )
+    .await;
+}
+
+/// PRR-062: a SHiP serialization error stops the node; the store never holds a record with
+/// a stream silently missing.
+#[tokio::test]
+async fn prr062_ship_serialization_error_is_fatal_not_missing_stream() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7C);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    ship_fault_stops_node(
+        &fixture,
+        &blocks,
+        &tmp.path().join("ship-serialize"),
+        ShipWriterFault::SerializeError { block_num: 110 },
+        "injected serialization failure",
+    )
+    .await;
+}
+
+/// PRR-062: the periodic snapshot export commits finalized state up to LIB, so it must first
+/// drain the SHiP writer and check its latch. The SHiP writer lags the chain writer here: the
+/// record for #105 fails only once #110's job is queued, i.e. while #110's periodic snapshot
+/// flush waits on the SHiP queue. Before the fix that flush committed state through LIB #108,
+/// past the failed SHiP record, so a restart found the archive behind the committed state.
+#[tokio::test]
+async fn prr062_periodic_snapshot_flush_never_commits_past_a_failed_ship_record() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7D);
+    let blocks = fixture.produce_blocks(15, |bn| bn >= 102, |_| None);
+    let node_dir = tmp.path().join("ship-periodic-snapshot");
+    let snap_dir = tmp.path().join("ship-periodic-snapshot-exports");
+    let mut cfg = fixture.mdbx_runtime_config(
+        node_dir.clone(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        Some(snap_dir.clone()),
+        Some(10),
+    );
+    cfg.ship_dir = Some(node_dir.join("ship"));
+    let handle = NodeRuntime::start(cfg).await.expect("start node");
+    let committed_at_start = handle.committed_lib_block_num();
+    assert!(committed_at_start < 105, "#{committed_at_start}");
+    handle
+        .ship_archive()
+        .expect("SHiP enabled")
+        .inject_writer_fault_for_test(ShipWriterFault::DelayedAppendError {
+            block_num: 105,
+            after_queued: 5,
+        });
+
+    let (failed_at, err) = apply_until_failure(&handle, &blocks).await;
+    assert_eq!(
+        failed_at, 110,
+        "the periodic snapshot at #110 must see the SHiP failure: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("injected delayed append failure"),
+        "{err:#}"
+    );
+    assert!(
+        handle.committed_lib_block_num() < 105,
+        "committed state #{} passed the failed SHiP record #105",
+        handle.committed_lib_block_num()
+    );
+    let snapshots = std::fs::read_dir(&snap_dir).map_or(0, |dir| dir.count());
+    assert_eq!(
+        snapshots, 0,
+        "no snapshot may be exported past a SHiP failure"
+    );
+
+    let stop_err = handle
+        .wait_stopped()
+        .await
+        .expect_err("wait_stopped must report the SHiP failure");
+    assert!(
+        format!("{stop_err:#}").contains("injected delayed append failure"),
+        "{stop_err:#}"
+    );
+    assert!(
+        read_checkpoint_block_num(&node_dir) < 105,
+        "on-disk committed state must stay below the failed SHiP record"
+    );
 }
