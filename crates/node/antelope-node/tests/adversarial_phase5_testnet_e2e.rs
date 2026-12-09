@@ -1253,6 +1253,9 @@ async fn live_wall_clock_auto_production_loop_produces_blocks_and_advances_lib()
             enable_producer_api: false,
             start_paused: false,
             enable_production_loop: true,
+            // Single-producer chain: no block ever arrives from the network, so production
+            // must be enabled explicitly (Spring `--enable-stale-production`, PRR-042).
+            enable_stale_production: true,
             ..ProducerNodeConfig::default()
         },
     )

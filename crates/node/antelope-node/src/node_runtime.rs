@@ -5570,8 +5570,15 @@ struct WriterContext<B: FinalizedBackend> {
     last_telemetry_schedule_version: Option<u32>,
     vote_only_when_live: bool,
     enable_stale_production: bool,
+    /// Spring `_production_enabled` (PRR-042): set from `enable_stale_production` at start,
+    /// otherwise only by [`network_block_enables_production`] in
+    /// `record_canonical_block_side_effects`. Never cleared while the node runs.
     synced_to_live: bool,
+    /// When the current production gate reason was last logged (re-logged every
+    /// [`PRODUCTION_GATE_LOG_INTERVAL`] while it holds).
     last_stale_prod_warn: Option<Instant>,
+    /// Production gate reason last published to telemetry (`None` = not gated).
+    production_gate: Option<&'static str>,
     replaying_startup_fork_db: bool,
     local_votes_emitted_total: u64,
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
@@ -6256,6 +6263,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             enable_stale_production: producer_cfg.enable_stale_production,
             synced_to_live: producer_cfg.enable_stale_production,
             last_stale_prod_warn: None,
+            production_gate: None,
             replaying_startup_fork_db: false,
             local_votes_emitted_total: 0,
             latest_header_state: Arc::clone(&latest_header_state),
@@ -6267,6 +6275,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 "antelope-chain-writer",
             ),
         };
+        ctx.telemetry.set_production_enabled(ctx.synced_to_live);
 
         // Coalesce disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms chains)
         // offloaded onto MDBX's dedicated background sync thread (zero consensus-thread stalls!),
@@ -7476,20 +7485,30 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         });
     }
 
-    // 5b. Latch `synced_to_live` as soon as we accept a fresh canonical block while caught up
-    //     with connected peers, so a freshly synced producer survives multi-BP missing rounds.
+    // 5b. Spring `_production_enabled` latch (PRR-042): the only place production gets enabled
+    //     (besides `enable_stale_production`). A live block from the network, i.e. not produced
+    //     here and not replayed from the fork database, enables it. Peer-advertised heads play
+    //     no part, and the latch is never cleared.
     if !ctx.synced_to_live
-        && !ctx.replaying_startup_fork_db
-        && ctx
-            .timing
-            .slot_to_timestamp_us(header_timestamp)
-            .is_ok_and(|slot_us| {
-                current_unix_us().saturating_sub(slot_us) <= STARTUP_LIVE_HEAD_MAX_AGE_US
-            })
-        && ctx.telemetry.max_connected_peer_head()
-            <= block_num.saturating_add(STALE_PRODUCTION_MAX_PEER_LAG_BLOCKS)
+        && let Ok(block_timestamp_us) = ctx.timing.slot_to_timestamp_us(header_timestamp)
+        && network_block_enables_production(
+            ctx.replaying_startup_fork_db,
+            produced_locally,
+            block_timestamp_us,
+            block_interval_us(&ctx.timing),
+            current_unix_us(),
+        )
     {
         ctx.synced_to_live = true;
+        ctx.telemetry.set_production_enabled(true);
+        if !ctx.producer_names.is_empty() {
+            let age_ms = current_unix_us().saturating_sub(block_timestamp_us) / 1_000;
+            let msg = format!(
+                "production enabled: applied live block #{block_num} from the network ({age_ms} ms after its timestamp)"
+            );
+            tracing::info!("PROD   {msg}");
+            ctx.telemetry.record_event("info", "producer", msg);
+        }
     }
 
     // 6. Active Savanna finalizer voting (`SB-04` persist-before-vote + local QC aggregation).
@@ -8187,66 +8206,84 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
     }
 }
 
-/// Maximum blocks a producer may trail any connected P2P peer before suppressing local
-/// wall-clock block production (prevents forking onto a stale head during catch-up or load lag).
-const STALE_PRODUCTION_MAX_PEER_LAG_BLOCKS: u32 = 2;
+/// Clock skew (µs) tolerated by the production latch on top of Spring's one-interval freshness
+/// rule (PRR-042). Spring enables production when `head.timestamp().next() >= now`; Rust
+/// producers may still release a block after its timestamp, so validators accept a block up to
+/// this much later. Deviation from Spring, documented; it can drop to `0` once every producer
+/// releases blocks ahead of their timestamp.
+const LIVE_LATCH_CLOCK_SKEW_US: i64 = 500_000;
 
-/// Maximum head age (µs) required before cold-start production enables on a live chain (`15 s`,
-/// matching `vote_only_when_live`).
-const STARTUP_LIVE_HEAD_MAX_AGE_US: i64 = 15_000_000;
+/// How often a production gate that keeps holding is logged again.
+const PRODUCTION_GATE_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Hard maximum head age (µs) even after a node previously reached live sync (`30 s`, tolerating
-/// up to 4–5 consecutive offline BPs while blocking stale-fork production if stalled/partitioned).
-const STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US: i64 = 30_000_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StaleProductionBlockReason {
-    ReplayingForkDb,
-    BehindPeers {
-        head_block_num: u32,
-        max_peer_head: u32,
-    },
-    AwaitingInitialLiveSync {
-        head_age_ms: i64,
-    },
-    HeadTooOld {
-        head_age_ms: i64,
-    },
+/// Block interval of `timing` in microseconds.
+fn block_interval_us(timing: &TimingSpec) -> i64 {
+    i64::try_from(timing.block_interval_ms)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000)
 }
 
+/// Spring `producer_plugin::on_incoming_block` production latch (PRR-042): `true` when a
+/// canonical block enables production. Only a block from the network counts: one produced here
+/// or replayed from the fork database at startup never does. The block must be live, i.e.
+/// `now <= timestamp + block_interval` (Spring `head.timestamp().next() >= now`), plus
+/// [`LIVE_LATCH_CLOCK_SKEW_US`]. Peer-advertised heads are not an input.
+fn network_block_enables_production(
+    replaying_startup_fork_db: bool,
+    produced_locally: bool,
+    block_timestamp_us: i64,
+    block_interval_us: i64,
+    now_us: i64,
+) -> bool {
+    !replaying_startup_fork_db
+        && !produced_locally
+        && now_us
+            <= block_timestamp_us
+                .saturating_add(block_interval_us)
+                .saturating_add(LIVE_LATCH_CLOCK_SKEW_US)
+}
+
+/// Why wall-clock block production is held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProductionGateReason {
+    /// Startup replay of the fork database is still running.
+    ReplayingForkDb,
+    /// Spring "stale production not enabled": no live block from the network applied yet.
+    StaleProductionNotEnabled { head_age_ms: i64 },
+    /// Spring `max-irreversible-block-age`: the last irreversible block is too old.
+    IrreversibleBlockTooOld { age_sec: i64, max_age_sec: i32 },
+}
+
+impl ProductionGateReason {
+    /// Label of the `antelope_production_gate` gauge (see `monitor::PRODUCTION_GATE_REASONS`).
+    const fn metric_label(self) -> &'static str {
+        match self {
+            Self::ReplayingForkDb => "replaying_fork_db",
+            Self::StaleProductionNotEnabled { .. } => "stale_not_enabled",
+            Self::IrreversibleBlockTooOld { .. } => "irreversible_age",
+        }
+    }
+}
+
+/// Spring stale-production gate (PRR-042), a pure check: production waits until
+/// `synced_to_live` (Spring `_production_enabled`) is set, which only
+/// [`network_block_enables_production`] or `enable_stale_production` do. The gate never sets
+/// it, never looks at peers and has no head-age limit once enabled (Spring has none either).
+/// `head_age_us` is only reported.
 fn evaluate_stale_production_gate(
     enable_stale_production: bool,
     replaying_startup_fork_db: bool,
-    synced_to_live: &mut bool,
-    head_block_num: u32,
-    head_slot_us: i64,
-    now_us: i64,
-    max_connected_peer_head: u32,
-) -> Option<StaleProductionBlockReason> {
+    synced_to_live: bool,
+    head_age_us: i64,
+) -> Option<ProductionGateReason> {
     if enable_stale_production {
-        *synced_to_live = true;
         return None;
     }
     if replaying_startup_fork_db {
-        return Some(StaleProductionBlockReason::ReplayingForkDb);
+        return Some(ProductionGateReason::ReplayingForkDb);
     }
-    if max_connected_peer_head > head_block_num.saturating_add(STALE_PRODUCTION_MAX_PEER_LAG_BLOCKS)
-    {
-        return Some(StaleProductionBlockReason::BehindPeers {
-            head_block_num,
-            max_peer_head: max_connected_peer_head,
-        });
-    }
-    let head_age_us = now_us.saturating_sub(head_slot_us);
-    if !*synced_to_live {
-        if head_age_us > STARTUP_LIVE_HEAD_MAX_AGE_US {
-            return Some(StaleProductionBlockReason::AwaitingInitialLiveSync {
-                head_age_ms: head_age_us / 1_000,
-            });
-        }
-        *synced_to_live = true;
-    } else if head_age_us > STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US {
-        return Some(StaleProductionBlockReason::HeadTooOld {
+    if !synced_to_live {
+        return Some(ProductionGateReason::StaleProductionNotEnabled {
             head_age_ms: head_age_us / 1_000,
         });
     }
@@ -8256,126 +8293,120 @@ fn evaluate_stale_production_gate(
 #[cfg(test)]
 mod stale_production_gate_tests {
     use super::{
-        STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US, STARTUP_LIVE_HEAD_MAX_AGE_US,
-        StaleProductionBlockReason, evaluate_stale_production_gate,
+        LIVE_LATCH_CLOCK_SKEW_US, ProductionGateReason, evaluate_stale_production_gate,
+        network_block_enables_production,
     };
 
+    const INTERVAL_US: i64 = 500_000;
+    const NOW_US: i64 = 1_800_000_000_000_000;
+
     #[test]
-    fn blocks_production_on_40_min_stale_head_and_when_trailing_peers() {
-        let now_us = 1_800_000_000_000_000i64;
-        let stale_40m = now_us - 40 * 60 * 1_000_000;
-        let mut synced = false;
-
-        // Cold-start 40m behind with peer far ahead -> BehindPeers.
+    fn restart_on_a_recent_fork_db_head_waits_for_a_network_block() {
+        // Restart with a fork_db head 5 s old and no network block applied: the gate holds and
+        // has no way to set the latch (the old gate latched itself because 5 s < 15 s).
         assert_eq!(
-            evaluate_stale_production_gate(
-                false,
-                false,
-                &mut synced,
-                1_000,
-                stale_40m,
-                now_us,
-                13_000
-            ),
-            Some(StaleProductionBlockReason::BehindPeers {
-                head_block_num: 1_000,
-                max_peer_head: 13_000,
-            })
+            evaluate_stale_production_gate(false, false, false, 5_000_000),
+            Some(ProductionGateReason::StaleProductionNotEnabled { head_age_ms: 5_000 })
         );
-        assert!(!synced);
-
-        // Cold-start 40m behind with no peers -> AwaitingInitialLiveSync.
+        // Even a head from the current slot does not enable production by itself.
         assert_eq!(
-            evaluate_stale_production_gate(false, false, &mut synced, 1_000, stale_40m, now_us, 0),
-            Some(StaleProductionBlockReason::AwaitingInitialLiveSync {
-                head_age_ms: 40 * 60 * 1_000,
-            })
+            evaluate_stale_production_gate(false, false, false, 0),
+            Some(ProductionGateReason::StaleProductionNotEnabled { head_age_ms: 0 })
         );
-        assert!(!synced);
     }
 
     #[test]
-    fn latches_live_sync_tolerates_offline_bps_and_blocks_load_lag() {
-        let now_us = 1_800_000_000_000_000i64;
-        let mut synced = false;
-
-        // Caught up within 1s and within 2-block gossip tolerance -> latches synced & allows production.
+    fn enabled_production_has_no_head_age_limit() {
+        // After a network-wide gap of 40 s, a latched producer keeps producing (Spring has no
+        // head-age gate; the old HeadTooOld stopped every Rust producer after 30 s).
         assert_eq!(
-            evaluate_stale_production_gate(
-                false,
-                false,
-                &mut synced,
-                5_000,
-                now_us - 1_000_000,
-                now_us,
-                5_002,
-            ),
+            evaluate_stale_production_gate(false, false, true, 40_000_000),
             None
         );
-        assert!(synced);
-
-        // 4 consecutive offline BPs (24s gap, no peer ahead) -> allowed once synced_to_live.
         assert_eq!(
-            evaluate_stale_production_gate(
-                false,
-                false,
-                &mut synced,
-                5_000,
-                now_us - 24_000_000,
-                now_us,
-                5_000,
-            ),
+            evaluate_stale_production_gate(false, false, true, 3_600_000_000),
             None
         );
+    }
 
-        // Fell 3 blocks behind peer under load -> immediately suppressed!
+    #[test]
+    fn enable_stale_production_overrides_and_replay_holds() {
         assert_eq!(
-            evaluate_stale_production_gate(
-                false,
-                false,
-                &mut synced,
-                5_000,
-                now_us - 1_000_000,
-                now_us,
-                5_003,
-            ),
-            Some(StaleProductionBlockReason::BehindPeers {
-                head_block_num: 5_000,
-                max_peer_head: 5_003,
-            })
-        );
-
-        // Partitioned/stalled beyond 30s hard cap -> HeadTooOld.
-        assert_eq!(
-            evaluate_stale_production_gate(
-                false,
-                false,
-                &mut synced,
-                5_000,
-                now_us - (STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US + 1_000_000),
-                now_us,
-                5_000,
-            ),
-            Some(StaleProductionBlockReason::HeadTooOld {
-                head_age_ms: 31_000
-            })
-        );
-
-        // Explicit enable_stale_production=true overrides all stale/lag checks.
-        let mut dev_synced = false;
-        assert_eq!(
-            evaluate_stale_production_gate(
-                true,
-                false,
-                &mut dev_synced,
-                10,
-                now_us - (STARTUP_LIVE_HEAD_MAX_AGE_US * 100),
-                now_us,
-                99_999,
-            ),
+            evaluate_stale_production_gate(true, false, false, 40 * 60 * 1_000_000),
             None
         );
-        assert!(dev_synced);
+        assert_eq!(
+            evaluate_stale_production_gate(false, true, true, 0),
+            Some(ProductionGateReason::ReplayingForkDb)
+        );
+        assert_eq!(
+            ProductionGateReason::StaleProductionNotEnabled { head_age_ms: 1 }.metric_label(),
+            "stale_not_enabled"
+        );
+        assert_eq!(
+            ProductionGateReason::ReplayingForkDb.metric_label(),
+            "replaying_fork_db"
+        );
+    }
+
+    #[test]
+    fn only_a_live_network_block_enables_production() {
+        let fresh_ts = NOW_US - INTERVAL_US;
+        // Spring `head.timestamp().next() >= now`.
+        assert!(network_block_enables_production(
+            false,
+            false,
+            fresh_ts,
+            INTERVAL_US,
+            NOW_US
+        ));
+        // Released early (timestamp in the future) still counts.
+        assert!(network_block_enables_production(
+            false,
+            false,
+            NOW_US + INTERVAL_US,
+            INTERVAL_US,
+            NOW_US
+        ));
+        // Up to the documented skew past Spring's rule.
+        assert!(network_block_enables_production(
+            false,
+            false,
+            NOW_US - INTERVAL_US - LIVE_LATCH_CLOCK_SKEW_US,
+            INTERVAL_US,
+            NOW_US
+        ));
+        // One microsecond later it no longer does; nor does a 5 s old block (the old latch
+        // accepted anything up to 15 s).
+        assert!(!network_block_enables_production(
+            false,
+            false,
+            NOW_US - INTERVAL_US - LIVE_LATCH_CLOCK_SKEW_US - 1,
+            INTERVAL_US,
+            NOW_US
+        ));
+        assert!(!network_block_enables_production(
+            false,
+            false,
+            NOW_US - 5_000_000,
+            INTERVAL_US,
+            NOW_US
+        ));
+        // A block produced here, or replayed from the fork database, never enables production.
+        assert!(!network_block_enables_production(
+            false,
+            true,
+            fresh_ts,
+            INTERVAL_US,
+            NOW_US
+        ));
+        assert!(!network_block_enables_production(
+            true,
+            false,
+            fresh_ts,
+            INTERVAL_US,
+            NOW_US
+        ));
     }
 }
 
@@ -8547,12 +8578,113 @@ fn wall_clock_production_budget(
     })
 }
 
+/// Wall-clock production gates in Spring order (PRR-042): stale production (the
+/// `_production_enabled` latch), then `max-irreversible-block-age`. No peer-reported data is
+/// an input.
+fn wall_clock_production_gate<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    head_slot: BlockSlot,
+    now_us: i64,
+) -> Option<ProductionGateReason> {
+    let head_slot_us = ctx.timing.slot_to_timestamp_us(head_slot).unwrap_or(0);
+    if let Some(reason) = evaluate_stale_production_gate(
+        ctx.enable_stale_production,
+        ctx.replaying_startup_fork_db,
+        ctx.synced_to_live,
+        now_us.saturating_sub(head_slot_us),
+    ) {
+        return Some(reason);
+    }
+    let max_age_sec = ctx.runtime_options.max_irreversible_block_age;
+    if max_age_sec >= 0 {
+        let lib_ts_us = ctx
+            .timing
+            .slot_to_timestamp_us(ctx.ctrl.header_state().core().last_final_block_timestamp())
+            .unwrap_or(0);
+        let age_sec = now_us.saturating_sub(lib_ts_us) / 1_000_000;
+        if age_sec > i64::from(max_age_sec) {
+            return Some(ProductionGateReason::IrreversibleBlockTooOld {
+                age_sec,
+                max_age_sec,
+            });
+        }
+    }
+    None
+}
+
+/// Publishes the production gate reason to telemetry when it changes. A change also re-arms
+/// the gate log, and lifting a wall-clock gate logs the resume.
+fn publish_production_gate<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    reason: Option<&'static str>,
+) {
+    if ctx.production_gate == reason {
+        return;
+    }
+    let previous = std::mem::replace(&mut ctx.production_gate, reason);
+    ctx.telemetry.set_production_gate(reason);
+    ctx.last_stale_prod_warn = None;
+    // `paused` and `max_reversible` log their own transitions.
+    if reason.is_none()
+        && let Some(prev) = previous
+        && matches!(
+            prev,
+            "stale_not_enabled" | "replaying_fork_db" | "irreversible_age"
+        )
+    {
+        let msg = format!("resuming block production: the {prev} production gate cleared");
+        tracing::info!("PROD   {msg}");
+        ctx.telemetry.record_event("info", "producer", msg);
+    }
+}
+
+/// Logs a wall-clock production gate for one of our slots: at ERROR, in Spring's wording,
+/// when the reason starts holding and again every [`PRODUCTION_GATE_LOG_INTERVAL`].
+fn log_production_gate<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    reason: ProductionGateReason,
+    scheduled: Name,
+    target_slot: BlockSlot,
+    head_block_num: u32,
+) {
+    let first = ctx.last_stale_prod_warn.is_none();
+    if !ctx
+        .last_stale_prod_warn
+        .is_none_or(|t| t.elapsed() >= PRODUCTION_GATE_LOG_INTERVAL)
+    {
+        return;
+    }
+    ctx.last_stale_prod_warn = Some(Instant::now());
+    let slot = target_slot.as_u32();
+    let msg = match reason {
+        ProductionGateReason::StaleProductionNotEnabled { head_age_ms } => format!(
+            "Not producing block because stale production not enabled, block slot {slot} for {scheduled} (head #{head_block_num} is {head_age_ms} ms old; production starts once a live block from the network is applied, or set [producer].enable_stale_production = true)"
+        ),
+        ProductionGateReason::ReplayingForkDb => format!(
+            "Not producing block slot {slot} for {scheduled} while the fork database replays (head #{head_block_num})"
+        ),
+        ProductionGateReason::IrreversibleBlockTooOld {
+            age_sec,
+            max_age_sec,
+        } => format!(
+            "Not producing block because the irreversible block is too old [age:{age_sec}s, max:{max_age_sec}s], block slot {slot} for {scheduled}"
+        ),
+    };
+    tracing::error!("PROD   {msg}");
+    if first {
+        ctx.telemetry.record_event("error", "producer", msg);
+    }
+}
+
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
 ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
     ensure_writer_not_halted(ctx)?;
     if ctx.paused || ctx.producer_names.is_empty() || !ctx.ha_gate.is_signing_allowed_now() {
+        if ctx.paused && explicit_slot.is_none() && !ctx.producer_names.is_empty() {
+            publish_production_gate(ctx, Some("paused"));
+        }
         maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
@@ -8564,9 +8696,22 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     // are still applied.
     if update_max_reversible_production_gate(ctx, head.block_num, head.last_irreversible_block_num)
     {
+        if explicit_slot.is_none() {
+            publish_production_gate(ctx, Some("max_reversible"));
+        }
         maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
+    // Wall-clock gates (PRR-042): Spring stale production and `max-irreversible-block-age`.
+    // Evaluated before slot selection so the gauge also holds between our slots; logged only
+    // when one of our slots is due, as in Spring. Explicit-slot production bypasses them.
+    let wall_clock_gate = if explicit_slot.is_none() {
+        let gate = wall_clock_production_gate(ctx, head.slot, current_unix_us());
+        publish_production_gate(ctx, gate.map(ProductionGateReason::metric_label));
+        gate
+    } else {
+        None
+    };
     let target_slot = match explicit_slot {
         Some(slot) => slot,
         None => {
@@ -8594,44 +8739,10 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         return Ok(None);
     }
 
-    // Honor `max_irreversible_block_age` and stale-head sync gate in wall-clock production mode.
-    if explicit_slot.is_none() {
-        let now_us = current_unix_us();
-        let head_slot_us = ctx.timing.slot_to_timestamp_us(head.slot).unwrap_or(0);
-        let max_peer_head = ctx.telemetry.max_connected_peer_head();
-        if let Some(reason) = evaluate_stale_production_gate(
-            ctx.enable_stale_production,
-            ctx.replaying_startup_fork_db,
-            &mut ctx.synced_to_live,
-            head.block_num,
-            head_slot_us,
-            now_us,
-            max_peer_head,
-        ) {
-            let should_log = ctx
-                .last_stale_prod_warn
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-            if should_log {
-                ctx.last_stale_prod_warn = Some(Instant::now());
-                tracing::warn!(
-                    "PROD   suppressed stale-head production for {scheduled} at head #{}: {reason:?} (set [producer].enable_stale_production = true to override)",
-                    head.block_num
-                );
-            }
-            maybe_finish_armed_drain_on_idle(ctx, None);
-            return Ok(None);
-        }
-        if ctx.runtime_options.max_irreversible_block_age >= 0 {
-            let lib_ts_us = ctx
-                .timing
-                .slot_to_timestamp_us(ctx.ctrl.header_state().core().last_final_block_timestamp())
-                .unwrap_or(0);
-            let age_sec = (now_us.saturating_sub(lib_ts_us)) / 1_000_000;
-            if age_sec > i64::from(ctx.runtime_options.max_irreversible_block_age) {
-                maybe_finish_armed_drain_on_idle(ctx, None);
-                return Ok(None);
-            }
-        }
+    if let Some(reason) = wall_clock_gate {
+        log_production_gate(ctx, reason, scheduled, target_slot, head.block_num);
+        maybe_finish_armed_drain_on_idle(ctx, None);
+        return Ok(None);
     }
 
     let (qc, qc_proof) = match ctx.fork_tree.best_qc_for_parent_with_proof(&head.block_id) {

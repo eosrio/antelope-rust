@@ -50,6 +50,22 @@ pub const DEFAULT_MONITOR_STREAM_INTERVAL_MS: u64 = 1_000;
 /// Maximum incoming HTTP request header bytes accepted by the monitor server.
 const MAX_MONITOR_REQ_BYTES: usize = 8 * 1024;
 
+/// Every reason label of the `antelope_production_gate` gauge (PRR-042):
+/// - `paused`: production paused through the producer API;
+/// - `max_reversible`: `head - LIB` exceeds `[producer].max_reversible_blocks`;
+/// - `replaying_fork_db`: startup replay of the fork database is still running;
+/// - `stale_not_enabled`: no live block from the network applied yet (Spring "stale production
+///   not enabled");
+/// - `irreversible_age`: the last irreversible block is older than
+///   `max_irreversible_block_age`.
+pub const PRODUCTION_GATE_REASONS: [&str; 5] = [
+    "paused",
+    "max_reversible",
+    "replaying_fork_db",
+    "stale_not_enabled",
+    "irreversible_age",
+];
+
 /// Bounded ring capacities (strict O(1) memory ceiling).
 const MAX_RECENT_BLOCKS: usize = 120;
 const MAX_TIMESERIES_POINTS: usize = 300;
@@ -363,6 +379,12 @@ pub struct MonitorSnapshot {
     /// `true` while local block production is paused because `head - LIB` exceeds
     /// `[producer].max_reversible_blocks` (validation continues).
     pub production_paused_max_reversible: bool,
+    /// Reason currently holding back wall-clock block production (one of
+    /// [`PRODUCTION_GATE_REASONS`]), or `None` when nothing does (PRR-042).
+    pub production_gate: Option<&'static str>,
+    /// Spring `_production_enabled`: `true` once a live block from the network was applied (or
+    /// `[producer].enable_stale_production` is set). Never cleared while the node runs.
+    pub production_enabled: bool,
     /// Locally produced blocks whose implicit `eosio::onblock` was rejected and rolled back
     /// (PRR-087); the blocks were still produced, as in Spring.
     pub producer_onblock_failures_total: u64,
@@ -490,6 +512,8 @@ struct TelemetryInner {
     peak_live_overlay_bytes: usize,
     spilled_blocks: usize,
     production_paused_max_reversible: bool,
+    production_gate: Option<&'static str>,
+    production_enabled: bool,
     producer_onblock_failures_total: u64,
     reversible_depth_alert: bool,
     fork_tree: ForkTreeView,
@@ -600,6 +624,8 @@ impl TelemetryHub {
                 peak_live_overlay_bytes: 0,
                 spilled_blocks: 0,
                 production_paused_max_reversible: false,
+                production_gate: None,
+                production_enabled: false,
                 producer_onblock_failures_total: 0,
                 reversible_depth_alert: false,
                 fork_tree: ForkTreeView::default(),
@@ -654,6 +680,26 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.production_paused_max_reversible = paused;
+    }
+
+    /// Records the reason currently holding back wall-clock block production (`None` when
+    /// nothing does); exported as `antelope_production_gate{reason=...}` (PRR-042).
+    pub fn set_production_gate(&self, reason: Option<&'static str>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.production_gate = reason;
+    }
+
+    /// Records Spring's `_production_enabled` latch; exported as `antelope_production_enabled`
+    /// (PRR-042).
+    pub fn set_production_enabled(&self, enabled: bool) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.production_enabled = enabled;
     }
 
     /// Counts a locally produced block whose implicit `eosio::onblock` was rejected (PRR-087);
@@ -1260,9 +1306,13 @@ impl TelemetryHub {
         }
     }
 
-    /// Returns the highest advertised head block number across all currently connected P2P peers
-    /// (`0` when no peers are connected). Used by the producer sync gate to suppress building
-    /// blocks on a stale head while trailing the canonical network.
+    /// Returns the highest head block number claimed by any currently connected P2P peer (`0`
+    /// when no peers are connected).
+    ///
+    /// The value is UNVALIDATED: it comes from peer handshakes and from block numbers peers
+    /// sent before validation, so a single peer can report any number. Use it for display and
+    /// sync hints only, never for consensus, block production or the production latch
+    /// (PRR-042; Spring never gates production on peer-advertised heads).
     #[must_use]
     pub fn max_connected_peer_head(&self) -> u32 {
         let g = self
@@ -1547,6 +1597,8 @@ impl TelemetryHub {
             producer_names: self.init.producer_names.clone(),
             finalizer_keys_count: self.init.finalizer_keys_count,
             production_paused_max_reversible: g.production_paused_max_reversible,
+            production_gate: g.production_gate,
+            production_enabled: g.production_enabled,
             producer_onblock_failures_total: g.producer_onblock_failures_total,
             reversible_depth_alert: g.reversible_depth_alert,
             fork_tree: g.fork_tree,
@@ -2140,6 +2192,30 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_production_paused_max_reversible_blocks {}",
         u8::from(s.production_paused_max_reversible)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_production_gate 1 for the reason currently holding back wall-clock block production, 0 for the others."
+    );
+    let _ = writeln!(out, "# TYPE antelope_production_gate gauge");
+    for reason in PRODUCTION_GATE_REASONS {
+        let _ = writeln!(
+            out,
+            "antelope_production_gate{{reason=\"{reason}\"}} {}",
+            u8::from(s.production_gate == Some(reason))
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_production_enabled 1 once block production is enabled: a live block from the network was applied, or enable_stale_production is set (Spring _production_enabled)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_production_enabled gauge");
+    let _ = writeln!(
+        out,
+        "antelope_production_enabled {}",
+        u8::from(s.production_enabled)
     );
 
     let _ = writeln!(
@@ -3577,6 +3653,55 @@ mod tests {
         let prom = render_prometheus_metrics(&snap);
         assert!(prom.contains("# TYPE antelope_producer_onblock_failures_total counter"));
         assert!(prom.contains("antelope_producer_onblock_failures_total 2"));
+    }
+
+    #[test]
+    fn prr042_production_gate_and_latch_gauges_are_exported() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(quiet.production_gate, None);
+        assert!(!quiet.production_enabled);
+        let prom = render_prometheus_metrics(&quiet);
+        assert!(prom.contains("# TYPE antelope_production_gate gauge"));
+        for reason in PRODUCTION_GATE_REASONS {
+            assert!(prom.contains(&format!(
+                "antelope_production_gate{{reason=\"{reason}\"}} 0"
+            )));
+        }
+        assert!(prom.contains("# TYPE antelope_production_enabled gauge"));
+        assert!(prom.contains("antelope_production_enabled 0"));
+
+        hub.set_production_gate(Some("stale_not_enabled"));
+        let gated = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(gated.production_gate, Some("stale_not_enabled"));
+        let prom = render_prometheus_metrics(&gated);
+        assert!(prom.contains("antelope_production_gate{reason=\"stale_not_enabled\"} 1"));
+        assert!(prom.contains("antelope_production_gate{reason=\"paused\"} 0"));
+        let json = serde_json::to_string(&gated).unwrap();
+        assert!(json.contains("\"production_gate\":\"stale_not_enabled\""));
+
+        hub.set_production_gate(None);
+        hub.set_production_enabled(true);
+        let live = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let prom = render_prometheus_metrics(&live);
+        assert!(prom.contains("antelope_production_enabled 1"));
+        assert!(!prom.contains("antelope_production_gate{reason=\"stale_not_enabled\"} 1"));
+        assert!(
+            serde_json::to_string(&live)
+                .unwrap()
+                .contains("\"production_enabled\":true")
+        );
+    }
+
+    #[test]
+    fn prr042_max_connected_peer_head_still_reports_claimed_heads_for_display() {
+        let hub = TelemetryHub::new(test_init());
+        assert_eq!(hub.max_connected_peer_head(), 0);
+        hub.peer_connected("peer1.example.org:9876", 105, 103);
+        hub.peer_connected("peer2.example.org:9876", u32::MAX, 0);
+        assert_eq!(hub.max_connected_peer_head(), u32::MAX);
+        hub.peer_disconnected("peer2.example.org:9876", None);
+        assert_eq!(hub.max_connected_peer_head(), 105);
     }
 
     #[test]
