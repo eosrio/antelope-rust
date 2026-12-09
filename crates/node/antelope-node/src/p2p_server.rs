@@ -38,7 +38,7 @@ use crate::p2p::{
     DEFAULT_MAX_FRAME_BYTES, GoAwayMessage, GoAwayReason, HandshakeMessage, IdListMode,
     LIGHT_CLIENT_NETWORK_VERSION, NetMessage, NoticeMessage, P2pError, PROTO_VERSION_BASE,
     PROTO_VERSION_BLOCK_RANGE, RequestMessage, SelectIds, SignedBlock, SyncRequestMessage,
-    TimeMessage, VoteMessage, generate_ephemeral_node_id,
+    TimeMessage, VoteMessage, WirePqVoteMessage, generate_ephemeral_node_id,
 };
 
 /// Default per-peer consensus queue capacity (blocks, votes, control replies), in frames: only a
@@ -768,6 +768,18 @@ pub enum InboundP2pEvent {
         charge: InboundCharge,
         /// Close handle of the sending connection (PRR-046): an invalid vote, a finalizer key
         /// outside the policy, or too many queued votes close it, as Spring `on_voted` does.
+        peer: InboundPeerControl,
+    },
+    /// Post-Quantum Savanna finalizer vote received from a peer (variant `14`, gated on `PQ_SAVANNA_FINALITY`).
+    #[non_exhaustive]
+    PqVote {
+        /// Remote peer socket address.
+        peer_addr: SocketAddr,
+        /// Decoded Savanna PQ vote message.
+        vote: Box<WirePqVoteMessage>,
+        /// Inbound byte budget held by this event (PRR-050).
+        charge: InboundCharge,
+        /// Per-connection control handle for this peer (PRR-046).
         peer: InboundPeerControl,
     },
 }
@@ -2898,6 +2910,28 @@ impl P2pServerHandle {
             .broadcast_consensus_frame_except(frame, exclude_peer, None)
     }
 
+    /// Broadcasts a Post-Quantum Savanna [`WirePqVoteMessage`] (variant `14`) to all handshaked
+    /// peers via each peer's high-priority consensus queue, returning the number of peers enqueued.
+    #[must_use]
+    pub fn broadcast_pq_vote(&self, vote: &WirePqVoteMessage) -> usize {
+        self.broadcast_pq_vote_except(vote, None)
+    }
+
+    pub(crate) fn broadcast_pq_vote_except(
+        &self,
+        vote: &WirePqVoteMessage,
+        exclude_peer: Option<SocketAddr>,
+    ) -> usize {
+        let Ok(payload) = encode_pq_vote_payload(vote) else {
+            return 0;
+        };
+        let Some(frame) = frame_payload(&payload, self.max_frame_bytes) else {
+            return 0;
+        };
+        self.registry
+            .broadcast_consensus_frame_except(frame, exclude_peer, None)
+    }
+
     /// Signals the accept loop and all active peer tasks to shut down cleanly.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -3048,6 +3082,16 @@ pub(crate) fn encode_vote_payload(
     vote.strong.fc_encode(&mut w)?;
     vote.finalizer_key.fc_encode(&mut w)?;
     vote.sig.fc_encode(&mut w)?;
+    Ok(w.into_bytes())
+}
+
+/// Encodes a Post-Quantum Savanna [`WirePqVoteMessage`] as a `net_message` variant `14` payload.
+pub fn encode_pq_vote_payload(
+    vote: &WirePqVoteMessage,
+) -> Result<Vec<u8>, antelope_primitives::CodecError> {
+    let mut w = FcWriter::new();
+    w.write_varuint32(14);
+    vote.fc_encode(&mut w)?;
     Ok(w.into_bytes())
 }
 
@@ -4907,6 +4951,28 @@ async fn handle_peer_connection(
                     break;
                 }
             }
+            NetMessage::PqVote(vote) => {
+                // Forward strictly to the node runtime for PQ_SAVANNA_FINALITY gate + signature
+                // verification before any outbound peer relay, bounded by the PRR-050 vote budget.
+                let Some(Some(charge)) = until_connection_closed(
+                    reserve_vote_charge(&budget, &vote_share, &registry),
+                    &mut shutdown_rx,
+                    &consensus_tx,
+                )
+                .await
+                else {
+                    break;
+                };
+                let event = InboundP2pEvent::PqVote {
+                    peer_addr,
+                    vote,
+                    charge,
+                    peer: peer_control.clone(),
+                };
+                if !forward_inbound_event(&event_tx, event, &mut shutdown_rx, &consensus_tx).await {
+                    break;
+                }
+            }
             NetMessage::ChainSize(_)
             | NetMessage::BlockNack { .. }
             | NetMessage::BlockNotice { .. }
@@ -5814,7 +5880,8 @@ mod tests {
                     assert_eq!(vote.block_id, flood_id);
                     flood_seen += 1;
                 }
-                other @ InboundP2pEvent::PackedTransaction { .. } => {
+                other @ (InboundP2pEvent::PackedTransaction { .. }
+                | InboundP2pEvent::PqVote { .. }) => {
                     panic!("unexpected {other:?}")
                 }
             }

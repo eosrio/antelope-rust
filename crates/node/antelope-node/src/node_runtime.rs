@@ -99,7 +99,7 @@ use crate::monitor::{
 };
 use crate::p2p::{
     DEFAULT_SYNC_BATCH_SIZE, GoAwayMessage, GoAwayReason, NetMessage, P2pClient, P2pError,
-    TimeMessage, VoteMessage as WireVoteMessage, generate_ephemeral_node_id,
+    TimeMessage, VoteMessage as WireVoteMessage, WirePqVoteMessage, generate_ephemeral_node_id,
 };
 use crate::p2p_server::{
     BlockProvider, ChainHeadInfo, DEFAULT_PEER_CONSENSUS_QUEUE, DEFAULT_PEER_CONSENSUS_QUEUE_BYTES,
@@ -107,14 +107,14 @@ use crate::p2p_server::{
     DEFAULT_PEER_TX_QUEUE_BYTES, InboundCharge, InboundP2pEvent, InboundPeerControl, IpCidr,
     P2pServer, P2pServerConfig, P2pServerHandle, PeerCloseCause, PeerGossipPolicy, PeerQueue,
     PeerRegistry, PeerSyncServer, RehandshakeReply, SYNC_RESPONSE_TIMEOUT, SessionInboundBudget,
-    encode_raw_variant_frame, encode_vote_payload, frame_payload, handshake_is_valid,
-    idle_timeout_for_keepalive, is_transactions_only_address, min_blocks_distance,
-    notice_peer_head, rehandshake_reply,
+    encode_pq_vote_payload, encode_raw_variant_frame, encode_vote_payload, frame_payload,
+    handshake_is_valid, idle_timeout_for_keepalive, is_transactions_only_address,
+    min_blocks_distance, notice_peer_head, rehandshake_reply,
 };
 use crate::producer::{
     BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
-    PendingTrxPool, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
-    ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate,
+    PendingTrxPool, PqSavannaForkTracker, ProducerDrainRequest, ProducerDrainState,
+    ProducerDrainStatus, ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate,
     ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind, SavannaForkTree, VotePauseReason,
     VotePauseStatus, WallClock, calculate_pending_block_slot, compute_producer_window,
     current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
@@ -1195,6 +1195,31 @@ impl GossipHub {
             );
         }
     }
+
+    fn broadcast_pq_vote(&self, vote: &WirePqVoteMessage) {
+        self.broadcast_pq_vote_except(vote, None, None);
+    }
+
+    fn broadcast_pq_vote_except(
+        &self,
+        vote: &WirePqVoteMessage,
+        exclude_inbound: Option<SocketAddr>,
+        exclude_outbound: Option<u64>,
+    ) {
+        if self.syncing_from_peer() {
+            self.registry.record_vote_relay_suppressed_syncing();
+            return;
+        }
+        if let Ok(payload) = encode_pq_vote_payload(vote)
+            && let Some(frame) = frame_payload(&payload, self.max_frame_bytes)
+        {
+            self.registry.broadcast_consensus_frame_except(
+                frame,
+                exclude_inbound,
+                exclude_outbound,
+            );
+        }
+    }
 }
 
 /// Result returned by applying a raw block on the chain writer (including verified local/drained
@@ -1227,6 +1252,10 @@ enum WriterCommand {
     },
     IngestVote {
         vote: WireVoteMessage,
+        reply: oneshot::Sender<Result<ForkVoteOutcome>>,
+    },
+    IngestPqVote {
+        vote: WirePqVoteMessage,
         reply: oneshot::Sender<Result<ForkVoteOutcome>>,
     },
     MempoolLen {
@@ -2564,6 +2593,14 @@ impl WriterClient {
             .await?;
         rx.await
             .map_err(|_| anyhow!("chain writer dropped IngestVote reply"))?
+    }
+
+    async fn ingest_pq_vote(&self, vote: WirePqVoteMessage) -> Result<ForkVoteOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd_async(WriterCommand::IngestPqVote { vote, reply })
+            .await?;
+        rx.await
+            .map_err(|_| anyhow!("chain writer dropped IngestPqVote reply"))?
     }
 
     async fn mempool_len(&self) -> Result<usize> {
@@ -4321,6 +4358,16 @@ impl NodeRuntimeHandle {
         Ok(outcome)
     }
 
+    /// Verifies and ingests a Post-Quantum Savanna finalizer vote (variant `14`), relaying to
+    /// peers strictly if `PQ_SAVANNA_FINALITY` is active and the vote was cryptographically accepted.
+    pub async fn ingest_pq_vote(&self, vote: WirePqVoteMessage) -> Result<ForkVoteOutcome> {
+        let outcome = self.writer.ingest_pq_vote(vote.clone()).await?;
+        if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
+            self.gossip.broadcast_pq_vote(&vote);
+        }
+        Ok(outcome)
+    }
+
     /// Returns the number of currently queued pending transactions in the mempool.
     pub async fn mempool_len(&self) -> Result<usize> {
         self.writer.mempool_len().await
@@ -5768,6 +5815,25 @@ impl NodeRuntime {
                                 vote,
                                 Some(charge),
                             );
+                        }
+                        InboundP2pEvent::PqVote {
+                            peer_addr,
+                            vote,
+                            charge,
+                            ..
+                        } => {
+                            // Strictly gated on PQ_SAVANNA_FINALITY; verify PQ signature BEFORE relay.
+                            let _charge = charge;
+                            if let Ok(outcome) = pump_writer.ingest_pq_vote((*vote).clone()).await {
+                                record_vote_telemetry(&pump_telemetry, &outcome);
+                                if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
+                                    pump_gossip.broadcast_pq_vote_except(
+                                        &vote,
+                                        Some(peer_addr),
+                                        None,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -7268,6 +7334,7 @@ struct WriterContext<B: FinalizedBackend> {
     spec: ChainSpec,
     fork_db: ForkDbStore,
     fork_tree: SavannaForkTree,
+    pq_fork_tracker: PqSavannaForkTracker,
     mempool: PendingTrxPool,
     /// Local finalizer voting thread (Spring `async_voting`, PRR-069 phase 2); `None` without
     /// finalizer keys.
@@ -8303,6 +8370,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             spec: config.spec,
             fork_db,
             fork_tree,
+            pq_fork_tracker: PqSavannaForkTracker::new(),
             mempool: PendingTrxPool::new(
                 producer_cfg.max_mempool_trxs,
                 producer_cfg.max_mempool_bytes,
@@ -8932,6 +9000,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     record_validated_vote_for_pause(&mut ctx, &fin_vote);
                 }
                 let _ = reply.send(res);
+            }
+            WriterCommand::IngestPqVote { vote, reply } => {
+                // Non-Goal #2 guardrail: unconditionally drop variant 14 PQ votes on classical chains.
+                if !ctx.ctrl.features().is_pq_savanna_finality_enabled() {
+                    let _ = reply.send(Ok(ForkVoteOutcome::UnknownFinalizer));
+                } else {
+                    let pq_vote: antelope_finality::PqVoteMessage = vote.into();
+                    let _ = reply.send(ctx.pq_fork_tracker.ingest_pq_vote(&pq_vote));
+                }
             }
             WriterCommand::ApplyRawBlock {
                 raw_signed_block,
@@ -15155,6 +15232,14 @@ async fn run_outbound_p2p_session(
                 // vote sub-budget charge here: outbound peers are operator-configured, and their
                 // queued votes are still bounded by the vote processor's per-connection quota.
                 let _ = votes.submit(&vote_peer, vote, None);
+            }
+            NetMessage::PqVote(vote) => {
+                if let Ok(outcome) = writer.ingest_pq_vote((*vote).clone()).await {
+                    record_vote_telemetry(telemetry, &outcome);
+                    if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
+                        gossip.broadcast_pq_vote_except(&vote, None, Some(outbound_peer_id));
+                    }
+                }
             }
             NetMessage::Time(tm) => {
                 if tm.xmt == 0 {

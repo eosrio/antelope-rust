@@ -1234,6 +1234,7 @@ async fn run_p2p_loop(
             | NetMessage::SyncRequest(_)
             | NetMessage::PackedTransaction { .. }
             | NetMessage::Vote(_)
+            | NetMessage::PqVote(_)
             | NetMessage::BlockNack { .. }
             | NetMessage::GossipBpPeers { .. }
             | NetMessage::TransactionNotice { .. } => {}

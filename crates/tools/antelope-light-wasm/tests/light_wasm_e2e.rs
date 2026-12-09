@@ -292,6 +292,7 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
                 block_id: b11_id,
                 timestamp_slot: 101,
                 finality_digest: b11_fd,
+                finality_mroot_claim: None,
                 qc: Some(qc10),
                 new_policy_proposal: None,
             })
@@ -323,6 +324,7 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
                 block_id: b12_id,
                 timestamp_slot: 102,
                 finality_digest: b12_fd,
+                finality_mroot_claim: None,
                 qc: Some(qc11),
                 new_policy_proposal: None,
             })
@@ -354,6 +356,7 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
                 block_id: b13_id,
                 timestamp_slot: 103,
                 finality_digest: b13_fd,
+                finality_mroot_claim: None,
                 qc: Some(qc12),
                 new_policy_proposal: None,
             })
@@ -405,6 +408,191 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
     .unwrap();
     let lms_res = verify_pq_qc_standalone(&lms_req).unwrap();
     assert!(lms_res.valid && lms_res.is_strong);
+
+    // Also verify FN-DSA-512 (Falcon-512) & ML-DSA-65 light client + two-step SavannaActionProof!
+    use antelope_crypto::{FnDsa512SecretKey, MlDsa65SecretKey};
+    use antelope_finality::{
+        LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+        SavannaActionProof, pq_sign_vote_fndsa512, pq_sign_vote_mldsa65,
+    };
+    use antelope_primitives::{BlockSlot, FinalityLeafNode, IncrementalMerkleTree};
+
+    let f512_sks: Vec<FnDsa512SecretKey> = (0u8..4)
+        .map(|i| {
+            FnDsa512SecretKey::generate_from_seed(
+                &sha256(&[b"WASM_F512".as_slice(), &[i]].concat()).0,
+            )
+        })
+        .collect();
+    let f512_policy = Arc::new(PqFinalizerPolicy {
+        generation: 1,
+        threshold: 3,
+        finalizers: f512_sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| PqFinalizerAuthority {
+                description: format!("f512-fin-{i}"),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::FnDsa512(sk.public_key().into_boxed()),
+            })
+            .collect(),
+    });
+    let g_id = block_id_for_num(100, 0x01);
+    let g_fd = sha256(b"f512-g100");
+    let mut f512_client = CorePqSavannaLightClient::from_genesis(PqGenesisInput {
+        block_id: g_id,
+        timestamp_slot: 200,
+        finality_digest: g_fd,
+        active_policy: (*f512_policy).clone(),
+    })
+    .unwrap();
+
+    // Block 101 carries an action receipt we will prove once block 103 finalizes block 101!
+    let b101_id = block_id_for_num(101, 0x02);
+    let b101_fd = sha256(b"f512-b101");
+    let action_digests = vec![sha256(b"pq-act-0"), sha256(b"pq-act-1")];
+    let action_mroot = SavannaMerkle.root(&action_digests);
+    let leaf101 = FinalityLeafNode {
+        major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+        minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+        block_num: 101,
+        timestamp: BlockSlot::new(201),
+        parent_timestamp: BlockSlot::new(200),
+        finality_digest: b101_fd,
+        action_mroot,
+    };
+    let pre_tree = IncrementalMerkleTree::default();
+    let mut post_tree = pre_tree.clone();
+    post_tree.append(leaf101.digest().unwrap());
+    let finality_mroot_101 = post_tree.root();
+
+    let sign_f512_qc = |bn: u32, bid: Checksum256, fd: Checksum256| {
+        let mut agg = AggregatingPqQc::new(fd, Arc::clone(&f512_policy), None).unwrap();
+        for (i, sk) in f512_sks.iter().enumerate().take(3) {
+            let sig = pq_sign_vote_fndsa512(sk, &fd, true).unwrap();
+            agg.ingest_vote(&PqVoteMessage {
+                block_id: bid,
+                strong: true,
+                key_hint: f512_policy.finalizers[i].key_hint(),
+                signature: sig,
+            })
+            .unwrap();
+        }
+        agg.extract_best_pq_qc(bn).unwrap().unwrap()
+    };
+
+    let qc100 = sign_f512_qc(100, g_id, g_fd);
+    f512_client
+        .apply_pq_block(PqBlockInput {
+            block_id: b101_id,
+            timestamp_slot: 201,
+            finality_digest: b101_fd,
+            finality_mroot_claim: None,
+            qc: Some(qc100),
+            new_policy_proposal: None,
+        })
+        .unwrap();
+
+    // Block 102 certifies block 101's finality_mroot_claim via FN-DSA-512 PqQc!
+    let qc101 = sign_f512_qc(101, b101_id, b101_fd);
+    let b102_id = block_id_for_num(102, 0x03);
+    let b102_fd = sha256(b"f512-b102");
+    f512_client
+        .apply_pq_block(PqBlockInput {
+            block_id: b102_id,
+            timestamp_slot: 202,
+            finality_digest: b102_fd,
+            finality_mroot_claim: Some(finality_mroot_101),
+            qc: Some(qc101),
+            new_policy_proposal: None,
+        })
+        .unwrap();
+
+    let proof101 = SavannaActionProof {
+        finality_leaf: leaf101,
+        pre_validation_tree: pre_tree,
+        receipt_digest: action_digests[1],
+        action_proof: SavannaMerkle::generate_inclusion_proof(&action_digests, 1).unwrap(),
+    };
+    // Before block 103 arrives, block 101 is NOT yet finalized (LIB == 100): require_finalized=true rejects!
+    assert!(
+        f512_client
+            .verify_finalized_action_proof(&proof101, true)
+            .is_err()
+    );
+    assert!(
+        f512_client
+            .verify_finalized_action_proof(&proof101, false)
+            .is_ok()
+    );
+
+    // Block 103 carries strong FN-DSA-512 PqQc for block 102 -> LIB advances to 101!
+    let qc102 = sign_f512_qc(102, b102_id, b102_fd);
+    let b103_id = block_id_for_num(103, 0x04);
+    let b103_fd = sha256(b"f512-b103");
+    let out103 = f512_client
+        .apply_pq_block(PqBlockInput {
+            block_id: b103_id,
+            timestamp_slot: 203,
+            finality_digest: b103_fd,
+            finality_mroot_claim: None,
+            qc: Some(qc102),
+            new_policy_proposal: None,
+        })
+        .unwrap();
+    assert_eq!(out103.new_lib, 101);
+
+    let verified = f512_client
+        .verify_finalized_action_proof(&proof101, true)
+        .expect("FN-DSA-512 finalized action proof verifies");
+    assert!(verified.verified && verified.finalized);
+    assert_eq!(verified.block_num, 101);
+    assert_eq!(verified.certified_by_block_num, 102);
+
+    // Standalone ML-DSA-65 PQ QC verification in light-wasm.
+    let m65_sks: Vec<MlDsa65SecretKey> = (0u8..3)
+        .map(|i| {
+            MlDsa65SecretKey::generate_from_seed(
+                &sha256(&[b"WASM_M65".as_slice(), &[i]].concat()).0,
+            )
+        })
+        .collect();
+    let m65_policy = Arc::new(PqFinalizerPolicy {
+        generation: 1,
+        threshold: 2,
+        finalizers: m65_sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| PqFinalizerAuthority {
+                description: format!("m65-fin-{i}"),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::MlDsa65(sk.public_key().into_boxed()),
+            })
+            .collect(),
+    });
+    let m65_fd = sha256(b"m65-block-50");
+    let mut agg_m65 = AggregatingPqQc::new(m65_fd, Arc::clone(&m65_policy), None).unwrap();
+    for (i, sk) in m65_sks.iter().enumerate().take(2) {
+        let sig = pq_sign_vote_mldsa65(sk, &m65_fd, true).unwrap();
+        agg_m65
+            .ingest_vote(&PqVoteMessage {
+                block_id: block_id_for_num(50, 0x50),
+                strong: true,
+                key_hint: m65_policy.finalizers[i].key_hint(),
+                signature: sig,
+            })
+            .unwrap();
+    }
+    let m65_qc = agg_m65.extract_best_pq_qc(50).unwrap().unwrap();
+    let m65_req = serde_json::to_string(&StandalonePqQcRequest {
+        qc: m65_qc,
+        active_policy: (*m65_policy).clone(),
+        pending_policy: None,
+        target_strong_digest: m65_fd,
+    })
+    .unwrap();
+    let m65_res = verify_pq_qc_standalone(&m65_req).unwrap();
+    assert!(m65_res.valid && m65_res.is_strong);
 }
 
 #[test]

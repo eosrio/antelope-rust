@@ -207,6 +207,23 @@ impl PqSavannaLightClient {
         serde_json::to_string(&summary).map_err(|e| to_js_err(e.to_string()))
     }
 
+    /// Verifies a two-step `SavannaActionProof` JSON end-to-end against this PQ light client's
+    /// PQ-QC-verified headers and `finality_mroot_claim`. Returns JSON `VerifiedActionProofSummary`.
+    #[wasm_bindgen(js_name = verifyFinalizedActionProofJson)]
+    pub fn verify_finalized_action_proof_json(
+        &self,
+        proof_json: &str,
+        require_finalized: Option<bool>,
+    ) -> Result<String, JsValue> {
+        let proof: SavannaActionProof = serde_json::from_str(proof_json)
+            .map_err(|e| to_js_err(format!("invalid SavannaActionProof JSON: {e}")))?;
+        let summary = self
+            .inner
+            .verify_finalized_action_proof(&proof, require_finalized.unwrap_or(true))
+            .map_err(to_js_err)?;
+        serde_json::to_string(&summary).map_err(|e| to_js_err(e.to_string()))
+    }
+
     /// Returns JSON-serialized `PqLightClientStatus`.
     #[wasm_bindgen(js_name = statusJson)]
     pub fn status_json(&self) -> Result<String, JsValue> {

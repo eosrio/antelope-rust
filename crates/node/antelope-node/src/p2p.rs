@@ -17,8 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_primitives::{
     BlockHeader, BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader,
-    FcWriter, LegacyProducerSchedule, Name, SignedBlockHeader, TransactionReceipt,
-    WireBlsPublicKey, WireBlsSignature, WirePublicKey, WireSignature,
+    FcWriter, LegacyProducerSchedule, Name, PqQcVoteSignature, SignedBlockHeader,
+    TransactionReceipt, WIRE_PQ_KEY_HINT_LEN, WireBlsPublicKey, WireBlsSignature, WirePublicKey,
+    WireSignature,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -848,6 +849,68 @@ impl FcDecode for VoteMessage {
     }
 }
 
+/// Post-quantum Savanna finalizer vote gossip message (variant `14`, gated strictly on
+/// `PQ_SAVANNA_FINALITY`; never emitted or accepted on classical Spring chains).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WirePqVoteMessage {
+    /// Voted block ID.
+    pub block_id: Checksum256,
+    /// `true` for strong vote (`strong_digest`), `false` for weak vote (`strong_digest || "WEAK"`).
+    pub strong: bool,
+    /// `SHA-256(finalizer_public_key_bytes)` identifying the signing finalizer in active/pending PQ policy.
+    pub key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+    /// Tagged PQ (or transition BLS) vote signature payload.
+    pub signature: PqQcVoteSignature,
+}
+
+impl From<antelope_finality::PqVoteMessage> for WirePqVoteMessage {
+    fn from(vote: antelope_finality::PqVoteMessage) -> Self {
+        Self {
+            block_id: vote.block_id,
+            strong: vote.strong,
+            key_hint: vote.key_hint,
+            signature: vote.signature,
+        }
+    }
+}
+
+impl From<WirePqVoteMessage> for antelope_finality::PqVoteMessage {
+    fn from(vote: WirePqVoteMessage) -> Self {
+        Self {
+            block_id: vote.block_id,
+            strong: vote.strong,
+            key_hint: vote.key_hint,
+            signature: vote.signature,
+        }
+    }
+}
+
+impl FcEncode for WirePqVoteMessage {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.block_id.fc_encode(writer)?;
+        self.strong.fc_encode(writer)?;
+        writer.write_raw(&self.key_hint);
+        self.signature.fc_encode(writer)
+    }
+}
+
+impl FcDecode for WirePqVoteMessage {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let block_id = Checksum256::fc_decode(reader)?;
+        let strong = reader.read_bool()?;
+        let hint_bytes = reader.read_exact(WIRE_PQ_KEY_HINT_LEN)?;
+        let mut key_hint = [0u8; WIRE_PQ_KEY_HINT_LEN];
+        key_hint.copy_from_slice(hint_bytes);
+        let signature = PqQcVoteSignature::fc_decode(reader)?;
+        Ok(Self {
+            block_id,
+            strong,
+            key_hint,
+            signature,
+        })
+    }
+}
+
 /// Complete Spring `eosio::net_message` variant (`protocol.hpp:170-202`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetMessage {
@@ -896,6 +959,8 @@ pub enum NetMessage {
         /// Announced transaction ID.
         id: Checksum256,
     },
+    /// Variant `14` (Post-Quantum Savanna finalizer vote, strictly gated on `PQ_SAVANNA_FINALITY`).
+    PqVote(Box<WirePqVoteMessage>),
 }
 
 impl NetMessage {
@@ -943,6 +1008,10 @@ impl NetMessage {
             Self::TransactionNotice { id } => {
                 w.write_varuint32(13);
                 id.fc_encode(&mut w)?;
+            }
+            Self::PqVote(m) => {
+                w.write_varuint32(14);
+                m.fc_encode(&mut w)?;
             }
             Self::SignedBlock(_)
             | Self::PackedTransaction { .. }
@@ -1002,6 +1071,7 @@ impl NetMessage {
             13 => Self::TransactionNotice {
                 id: Checksum256::fc_decode(&mut reader)?,
             },
+            14 => Self::PqVote(Box::new(WirePqVoteMessage::fc_decode(&mut reader)?)),
             other => {
                 return Err(CodecError::InvalidVariantTag {
                     kind: "net_message",
@@ -1354,6 +1424,16 @@ impl P2pClient {
             end_block,
         };
         self.send_message(&NetMessage::SyncRequest(req), timeout)
+            .await
+    }
+
+    /// Sends a Post-Quantum Savanna finalizer vote frame (variant `14`).
+    pub async fn send_pq_vote(
+        &mut self,
+        vote: &WirePqVoteMessage,
+        timeout: Duration,
+    ) -> Result<(), P2pError> {
+        self.send_message(&NetMessage::PqVote(Box::new(vote.clone())), timeout)
             .await
     }
 

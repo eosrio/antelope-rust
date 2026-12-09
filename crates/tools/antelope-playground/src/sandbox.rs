@@ -2609,6 +2609,15 @@ pub(crate) fn format_wire_public_key(key: &WirePublicKey) -> Result<String> {
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
         }
+        WirePublicKey::MlDsa65(bytes) => {
+            Ok(antelope_crypto::MlDsa65PublicKey::from_bytes(**bytes).to_pub_string())
+        }
+        WirePublicKey::FnDsa512(bytes) => {
+            Ok(antelope_crypto::FnDsa512PublicKey::from_bytes(**bytes).to_pub_string())
+        }
+        WirePublicKey::FnDsa1024(bytes) => {
+            Ok(antelope_crypto::FnDsa1024PublicKey::from_bytes(**bytes).to_pub_string())
+        }
         WirePublicKey::Lms(bytes) => antelope_crypto::LmsPublicKey::from_bytes(bytes)
             .map(|pk| pk.to_pub_string())
             .map_err(|e| anyhow!("format WirePublicKey::Lms failed: {e}")),

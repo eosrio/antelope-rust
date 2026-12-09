@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_crypto::{
-    LmotsParam, LmsParamSet, LmsSecretState, LmsTreeParam, MlDsaSecretKey, PrivateKey,
-    bls_pop_prove, bls_public_key_from_secret, bls_public_key_to_str, bls_secret_key_from_seed,
-    bls_secret_key_to_str, bls_signature_to_str, bls_verify_pop, format_ecdsa_public_key,
-    lms_verify_pop, mldsa_verify_pop,
+    FnDsa512SecretKey, FnDsa1024SecretKey, LmotsParam, LmsParamSet, LmsSecretState, LmsTreeParam,
+    MlDsa65SecretKey, MlDsaSecretKey, PrivateKey, bls_pop_prove, bls_public_key_from_secret,
+    bls_public_key_to_str, bls_secret_key_from_seed, bls_secret_key_to_str, bls_signature_to_str,
+    bls_verify_pop, fndsa512_verify_pop, fndsa1024_verify_pop, format_ecdsa_public_key,
+    lms_verify_pop, mldsa_verify_pop, mldsa65_verify_pop,
 };
 use antelope_finality::QuorumThresholds;
 use antelope_node::block_log::{BlockLogFormat, BlockLogRepairOptions, repair_block_log};
@@ -83,7 +84,7 @@ pub enum Commands {
     Run(Box<RunNodeArgs>),
     /// Follow a live public Savanna chain over P2P and cross-check live outputs & state against a reference nodeos RPC.
     Shadow(ShadowArgs),
-    /// Generate CSPRNG Antelope classical (`k1`/`r1`/`bls`) or post-quantum (`mldsa`/`lms`) keys + PoP.
+    /// Generate CSPRNG Antelope classical (`k1`/`r1`/`bls`) or post-quantum (`mldsa`/`mldsa65`/`fndsa512`/`fndsa1024`/`lms`) keys + PoP.
     Keygen(KeygenArgs),
     /// Sign or verify Spring v8 snapshots and release artifacts with FIPS 204 ML-DSA-87 manifests.
     Snapshot(SnapshotArgs),
@@ -694,6 +695,12 @@ pub enum KeygenKind {
     R1,
     /// FIPS 204 `ML-DSA-87` post-quantum account, BP, or finalizer keypair (`PUB_MLDSA_` / `PVT_MLDSA_`) + PoP (`SIG_MLDSA_`).
     Mldsa,
+    /// FIPS 204 `ML-DSA-65` (NIST Level 3) post-quantum account, BP, or finalizer keypair (`PUB_MLDSA65_` / `PVT_MLDSA65_`) + PoP (`SIG_MLDSA65_`).
+    Mldsa65,
+    /// Experimental Draft FIPS 206 `FN-DSA-512` (Falcon-512, devnet-only) keypair (`PUB_FNDSA512_` / `PVT_FNDSA512_`) + PoP (`SIG_FNDSA512_`).
+    Fndsa512,
+    /// Experimental Draft FIPS 206 `FN-DSA-1024` (Falcon-1024, devnet-only) keypair (`PUB_FNDSA1024_` / `PVT_FNDSA1024_`) + PoP (`SIG_FNDSA1024_`).
+    Fndsa1024,
     /// RFC 8554 / SP 800-208 stateful hash-based `LMS` Savanna finalizer keypair (`PUB_LMS_` / `PVT_LMS_`) + PoP (`SIG_LMS_`).
     Lms,
 }
@@ -701,7 +708,7 @@ pub enum KeygenKind {
 /// CLI arguments for `antelope-node keygen`.
 #[derive(Debug, Args)]
 pub struct KeygenArgs {
-    /// Key algorithm to generate (`bls`, `k1`, `r1`, `mldsa`, or `lms`).
+    /// Key algorithm to generate (`bls`, `k1`, `r1`, `mldsa`, `mldsa65`, `fndsa512`, `fndsa1024`, or `lms`).
     #[arg(long = "type", value_enum, default_value_t = KeygenKind::Bls)]
     pub kind: KeygenKind,
 
@@ -2398,6 +2405,63 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
             anyhow::ensure!(verified, "generated ML-DSA-87 PoP failed self-verification");
             (
                 "mldsa",
+                pk.to_pub_string(),
+                Zeroizing::new(sk.to_pvt_string()),
+                Some(proof.to_sig_string()),
+                None,
+            )
+        }
+        KeygenKind::Mldsa65 => {
+            let sk = MlDsa65SecretKey::generate_from_seed(&entropy);
+            let pk = sk.public_key();
+            let proof = sk
+                .sign_pop()
+                .map_err(|e| anyhow::anyhow!("ML-DSA-65 PoP generation failed: {e}"))?;
+            let verified = mldsa65_verify_pop(&pk, &proof)
+                .map_err(|e| anyhow::anyhow!("ML-DSA-65 PoP self-verify failed: {e}"))?;
+            anyhow::ensure!(verified, "generated ML-DSA-65 PoP failed self-verification");
+            (
+                "mldsa65",
+                pk.to_pub_string(),
+                Zeroizing::new(sk.to_pvt_string()),
+                Some(proof.to_sig_string()),
+                None,
+            )
+        }
+        KeygenKind::Fndsa512 => {
+            let sk = FnDsa512SecretKey::generate_from_seed(&entropy);
+            let pk = sk.public_key();
+            let proof = sk
+                .sign_pop()
+                .map_err(|e| anyhow::anyhow!("FN-DSA-512 PoP generation failed: {e}"))?;
+            let verified = fndsa512_verify_pop(&pk, &proof)
+                .map_err(|e| anyhow::anyhow!("FN-DSA-512 PoP self-verify failed: {e}"))?;
+            anyhow::ensure!(
+                verified,
+                "generated FN-DSA-512 PoP failed self-verification"
+            );
+            (
+                "fndsa512",
+                pk.to_pub_string(),
+                Zeroizing::new(sk.to_pvt_string()),
+                Some(proof.to_sig_string()),
+                None,
+            )
+        }
+        KeygenKind::Fndsa1024 => {
+            let sk = FnDsa1024SecretKey::generate_from_seed(&entropy);
+            let pk = sk.public_key();
+            let proof = sk
+                .sign_pop()
+                .map_err(|e| anyhow::anyhow!("FN-DSA-1024 PoP generation failed: {e}"))?;
+            let verified = fndsa1024_verify_pop(&pk, &proof)
+                .map_err(|e| anyhow::anyhow!("FN-DSA-1024 PoP self-verify failed: {e}"))?;
+            anyhow::ensure!(
+                verified,
+                "generated FN-DSA-1024 PoP failed self-verification"
+            );
+            (
+                "fndsa1024",
                 pk.to_pub_string(),
                 Zeroizing::new(sk.to_pvt_string()),
                 Some(proof.to_sig_string()),
