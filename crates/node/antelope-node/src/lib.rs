@@ -27,3 +27,4 @@ pub mod ship_server;
 pub mod ship_store;
 pub mod ship_store_spring;
 pub mod wormwire;
+pub mod zstd_segment;
