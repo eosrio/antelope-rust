@@ -51,6 +51,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::account_query_index::{
+    AccountQueryIndex, AccountQueryIndexStats, AccountQuerySeeder, FanoutCommitmentHook,
+};
 use crate::account_system_rows::{AccountDetails, AccountDetailsQuery, read_account_details};
 use crate::api_queue::{
     ApiDrainHost, ApiEnvelope, ApiJob, ApiLane, ApiQueue, ApiQueueCapacities, ApiQueueCloseGuard,
@@ -1396,12 +1399,6 @@ enum WriterApiJob {
         available_keys: Vec<WirePublicKey>,
         reply: ApiReply<Result<Vec<WirePublicKey>, ChainError>>,
     },
-    GetAccountsByAuthorizers {
-        req: AccountsByAuthorizersRequest,
-        time_limit: Option<Duration>,
-        max_scanned_rows: usize,
-        reply: ApiReply<Result<AccountsByAuthorizersResult, ChainError>>,
-    },
     PushTransaction {
         packed_trx: PackedTransaction,
         pre_recovered: Option<PreRecoveredTx>,
@@ -1427,8 +1424,7 @@ impl ApiJob for WriterApiJob {
             | Self::GetCurrencyBalance { .. }
             | Self::GetCurrencyStats { .. }
             | Self::GetProducers { .. }
-            | Self::GetRequiredKeys { .. }
-            | Self::GetAccountsByAuthorizers { .. } => ApiLane::Query,
+            | Self::GetRequiredKeys { .. } => ApiLane::Query,
         }
     }
 
@@ -1444,7 +1440,6 @@ impl ApiJob for WriterApiJob {
             Self::GetCurrencyStats { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetProducers { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetRequiredKeys { reply, .. } => drop(reply.send(Err(reason))),
-            Self::GetAccountsByAuthorizers { reply, .. } => drop(reply.send(Err(reason))),
             Self::PushTransaction { reply, .. } => drop(reply.send(Err(reason))),
         }
     }
@@ -2595,12 +2590,28 @@ struct RuntimeChainApiService {
     /// Deadline of API writer work queued outside an HTTP request context (the HTTP
     /// `request_timeout`).
     default_api_timeout: Duration,
-    /// Row-scan cap of `get_currency_balance`, `get_currency_stats` and
-    /// `get_accounts_by_authorizers` (`[http] max_scanned_rows`, PRR-045).
+    /// Row-scan cap of `get_currency_balance` and `get_currency_stats` (`[http]
+    /// max_scanned_rows`, PRR-045).
     max_scanned_rows: usize,
-    /// Writer-time limit of those three scans (`[http] max_response_time_ms`; `None` =
+    /// Writer-time limit of those two scans (`[http] max_response_time_ms`; `None` =
     /// unlimited), so one scan cannot hold a waiting block for a full `max_scanned_rows` walk.
     scan_time_limit: Option<Duration>,
+    /// Authorizer index behind `get_accounts_by_authorizers` (`None` unless
+    /// `enable_account_queries`, PRR-044).
+    account_query_index: Option<Arc<AccountQueryIndex>>,
+}
+
+/// `get_accounts_by_authorizers` from the authorizer index (PRR-044): HTTP 503 while it is
+/// seeding or when account queries are disabled.
+fn account_queries_from_index(
+    index: Option<&AccountQueryIndex>,
+    req: &AccountsByAuthorizersRequest,
+) -> Result<AccountsByAuthorizersResult, ApiError> {
+    let unavailable = |msg: String| ApiError::Spring(SpringRpcError::ServiceUnavailable(msg));
+    match index {
+        Some(index) => index.query(req).map_err(|e| unavailable(e.to_string())),
+        None => Err(unavailable("account queries are disabled".into())),
+    }
 }
 
 impl RuntimeChainApiService {
@@ -3000,19 +3011,13 @@ impl ChainApiService for RuntimeChainApiService {
         .map_err(ApiError::from)
     }
 
+    /// PRR-044: answered from the in-memory authorizer index on the HTTP worker; no writer
+    /// work and no state scan. HTTP 503 while the index is seeding.
     fn get_accounts_by_authorizers(
         &self,
         req: &AccountsByAuthorizersRequest,
     ) -> Result<AccountsByAuthorizersResult, ApiError> {
-        let max_scanned_rows = self.max_scanned_rows;
-        let time_limit = self.scan_time_limit;
-        self.call_api(|reply| WriterApiJob::GetAccountsByAuthorizers {
-            req: req.clone(),
-            time_limit,
-            max_scanned_rows,
-            reply,
-        })?
-        .map_err(ApiError::from)
+        account_queries_from_index(self.account_query_index.as_deref(), req)
     }
 
     fn push_transaction(
@@ -3549,6 +3554,9 @@ pub struct NodeRuntimeHandle {
     writer_exit_rx: watch::Receiver<WriterThreadExit>,
     critical_failure: Arc<CriticalFailureSlot>,
     writer_execution_stack_bytes: Option<usize>,
+    /// PRR-044: the `get_accounts_by_authorizers` index and its seeder thread.
+    account_query_index: Option<Arc<AccountQueryIndex>>,
+    account_query_seeder: Option<AccountQuerySeeder>,
 }
 
 /// First fatal failure (panic) observed on a critical runtime thread or task (PRR-078).
@@ -4035,9 +4043,19 @@ impl NodeRuntimeHandle {
         self.writer.export_snapshot(output_path).await
     }
 
+    /// `get_accounts_by_authorizers` index gauges and counters (PRR-044), or `None` when
+    /// account queries are disabled.
+    #[must_use]
+    pub fn account_query_index_stats(&self) -> Option<AccountQueryIndexStats> {
+        self.account_query_index.as_ref().map(|index| index.stats())
+    }
+
     /// Signals graceful shutdown to all networking tasks, servers, and the chain writer.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(index) = &self.account_query_index {
+            index.cancel();
+        }
         if let Ok(guard) = self.p2p_slot.read()
             && let Some(p2p) = guard.as_ref()
         {
@@ -4076,6 +4094,13 @@ impl NodeRuntimeHandle {
                     panic_payload_message(err.into_panic().as_ref()),
                 );
             }
+        }
+        // PRR-044: join the seeder so it no longer holds the backend (or a pinned read
+        // snapshot) once the node has stopped. Shutdown already cancelled it; it may still
+        // overlap the writer's shutdown, which is safe because the backend is shared and reads
+        // are MVCC-pinned.
+        if let Some(seeder) = self.account_query_seeder.take() {
+            let _ = tokio::task::spawn_blocking(move || seeder.join()).await;
         }
         if let Some(monitor) = self.monitor_handle.take() {
             monitor.wait_stopped().await;
@@ -4798,6 +4823,11 @@ impl NodeRuntime {
         let writer_deep_archive = deep_archive.clone();
         let writer_latest_commitment = Arc::clone(&latest_commitment);
         let writer_commitment_blocks = Arc::clone(&commitment_blocks_committed);
+        // PRR-044: the authorizer index behind `get_accounts_by_authorizers`, maintained from
+        // finalized write sets by the writer's commitment hook and seeded after startup.
+        let account_query_index = (enable_account_queries && config.http_listen.is_some())
+            .then(|| Arc::new(AccountQueryIndex::new()));
+        let writer_account_query_index = account_query_index.clone();
         let writer_ha_gate = ha_gate.clone();
         let critical_failure = CriticalFailureSlot::new();
         let writer_critical_failure = Arc::clone(&critical_failure);
@@ -4835,6 +4865,7 @@ impl NodeRuntime {
                             wormdb_sender,
                             writer_latest_commitment,
                             writer_commitment_blocks,
+                            writer_account_query_index,
                             drain_trigger_tx,
                             writer_ha_gate,
                             ha_safety_store,
@@ -4899,6 +4930,25 @@ impl NodeRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+        // PRR-044: seed the authorizer index from the finalized state on its own thread, now
+        // that any snapshot import and the startup replay are done. The endpoint answers 503
+        // until the seed completes. Shutdown cancels the seeder and `wait_stopped` joins it;
+        // dropping the handle (an early start error below) cancels it too.
+        let account_query_seeder = match &account_query_index {
+            Some(index) => {
+                telemetry.attach_account_query_index(Arc::clone(index));
+                Some(
+                    index
+                        .spawn_seeder(
+                            Arc::clone(&shared_backend),
+                            crate::account_query_index::DEFAULT_RESEED_BACKOFF,
+                        )
+                        .context("failed spawning the account query index seeder thread")?,
+                )
+            }
+            None => None,
+        };
 
         // PRR-046: peer Savanna votes are verified on their own bounded thread pool (Spring
         // `vote_processor_t`), never on the chain writer. Verified votes are relayed at once
@@ -5310,6 +5360,7 @@ impl NodeRuntime {
                 default_api_timeout: http_cfg.request_timeout,
                 max_scanned_rows: http_max_scanned_rows,
                 scan_time_limit: http_max_response_time,
+                account_query_index: account_query_index.clone(),
             });
             let handle = HttpApiServer::bind(http_cfg, api_service)
                 .await
@@ -5582,6 +5633,8 @@ impl NodeRuntime {
             writer_exit_rx,
             critical_failure,
             writer_execution_stack_bytes: startup.execution_stack_bytes,
+            account_query_index,
+            account_query_seeder,
         })
     }
 }
@@ -5604,6 +5657,7 @@ fn run_writer_thread(
     wormdb_sender: Option<WormDbPushSender>,
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
+    account_query_index: Option<Arc<AccountQueryIndex>>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
@@ -5639,6 +5693,7 @@ fn run_writer_thread(
                 wormdb_sender,
                 latest_commitment,
                 commitment_blocks_committed,
+                account_query_index,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -5672,6 +5727,7 @@ fn run_writer_thread(
                 wormdb_sender,
                 latest_commitment,
                 commitment_blocks_committed,
+                account_query_index,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -5705,6 +5761,7 @@ fn run_writer_thread(
                 wormdb_sender,
                 latest_commitment,
                 commitment_blocks_committed,
+                account_query_index,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -6073,6 +6130,13 @@ struct WriterContext<B: FinalizedBackend> {
     /// Reversible depth at which the last "finality stalled" warning was logged (`0` = not
     /// currently alerting).
     reversible_depth_warned_at: u32,
+    /// PRR-044: the `get_accounts_by_authorizers` index fed by the commitment hook.
+    account_query_index: Option<Arc<AccountQueryIndex>>,
+    /// Reversible write sets the controller may hold for an index-only commitment hook before
+    /// the writer drops them (`0` = never dropped: a state commitment hook needs them all).
+    account_query_hook_cap: usize,
+    /// Head block at the last drop in the current finality stall (`None` once LIB passed it).
+    account_query_hook_dropped_at: Option<u32>,
     /// First fatal block log failure, or failed finalized-state commit after a block log sync
     /// (PRR-054); once set the writer applies no further blocks and its command loop stops the
     /// node.
@@ -6409,6 +6473,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     wormdb_sender: Option<WormDbPushSender>,
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
+    account_query_index: Option<Arc<AccountQueryIndex>>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
@@ -6524,12 +6589,32 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctrl.set_contracts_console(config.contracts_console);
 
         // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.
-        if config.state_commitment_hook {
-            ctrl.set_commitment_hook(Some(Box::new(PublishedCommitmentHook {
-                inner: RollingSha256CommitmentHook::new(),
-                latest: Arc::clone(&latest_commitment),
-                blocks_committed: commitment_blocks_committed,
-            })));
+        // PRR-044: the controller has one hook slot, so the commitment hook and the account
+        // query index updater share it through a fan-out.
+        let commitment_hook: Option<Box<dyn StateCommitmentHook>> =
+            config.state_commitment_hook.then(|| {
+                Box::new(PublishedCommitmentHook {
+                    inner: RollingSha256CommitmentHook::new(),
+                    latest: Arc::clone(&latest_commitment),
+                    blocks_committed: commitment_blocks_committed,
+                }) as Box<dyn StateCommitmentHook>
+            });
+        // PRR-044: with no state commitment hook, the index is the hook's only consumer, so the
+        // writer may drop the reversible write sets the controller keeps for it during a
+        // finality stall (the index then answers 503 until it reseeds at or above the dropped
+        // head). The bound follows the in-memory reversible block cap with a floor far above
+        // normal finality lag, so a small cap never drops them in steady state. A state
+        // commitment hook needs every write set, so it is not bounded here.
+        let account_query_hook_cap = if config.state_commitment_hook {
+            0
+        } else {
+            crate::account_query_index::account_query_hook_buffer_cap(
+                ctrl.state().reversible_limits().max_in_memory_blocks,
+            )
+        };
+        let writer_account_query_index = account_query_index.clone();
+        if let Some(hook) = FanoutCommitmentHook::new(commitment_hook, account_query_index) {
+            ctrl.set_commitment_hook(Some(Box::new(hook)));
         }
         if deep_archive.is_some() || wormdb_sender.is_some() {
             ctrl.set_deep_event_sink(Some(Box::new(NodeDeepEventSink {
@@ -6936,6 +7021,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             max_reversible_blocks: producer_cfg.max_reversible_blocks,
             production_paused_max_reversible: false,
             reversible_depth_warned_at: 0,
+            account_query_index: writer_account_query_index,
+            account_query_hook_cap,
+            account_query_hook_dropped_at: None,
             fatal_error: None,
             exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor::for_current_thread(
                 "antelope-chain-writer",
@@ -7827,17 +7915,6 @@ fn run_api_job<B: FinalizedBackend>(
         } => {
             let _ = reply.send(Ok(ctx.ctrl.get_required_keys(&trx, &available_keys)));
         }
-        WriterApiJob::GetAccountsByAuthorizers {
-            req,
-            time_limit,
-            max_scanned_rows,
-            reply,
-        } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_accounts_by_authorizers_budgeted(
-                &req,
-                &budget(time_limit, Some(max_scanned_rows)),
-            )));
-        }
         WriterApiJob::PushTransaction {
             packed_trx,
             pre_recovered,
@@ -8644,6 +8721,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     let _ = ctx.fork_tree.prune_irreversible(lib_num);
     publish_fork_tree_telemetry(ctx);
     update_reversible_depth_alert(ctx, block_num, lib_num);
+    bound_account_query_hook_buffer(ctx, block_num, lib_num);
 
     // 8. Optional periodic atomic Spring v8 snapshot export (only when `ctx.ctrl` is at `block_id`).
     ctx.applied_since_boot = ctx.applied_since_boot.saturating_add(1);
@@ -9743,6 +9821,53 @@ fn publish_fork_tree_telemetry<B: FinalizedBackend>(ctx: &WriterContext<B>) {
         evicted_total: usage.evicted_total,
         rejected_total: usage.rejected_total,
     });
+}
+
+/// PRR-044: bounds the reversible write sets the controller keeps for an index-only commitment
+/// hook. Past `account_query_hook_cap` blocks (a finality stall) they are dropped by
+/// reinstalling the hook, instead of the node holding every reversible block's full write set
+/// in memory. The drop fails closed: the index answers 503 until LIB reaches the head block of
+/// the drop and a seed read at or above it installs, and the controller's deliveries resume
+/// contiguously after that head.
+fn bound_account_query_hook_buffer<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    head_block_num: u32,
+    lib_block_num: u32,
+) {
+    let Some(index) = ctx.account_query_index.as_ref() else {
+        return;
+    };
+    if ctx
+        .account_query_hook_dropped_at
+        .is_some_and(|at| lib_block_num >= at)
+    {
+        ctx.account_query_hook_dropped_at = None;
+    }
+    let buffered = ctx.ctrl.reversible_write_sets_len();
+    if ctx.account_query_hook_cap > 0 && buffered > ctx.account_query_hook_cap {
+        let hook = ctx.ctrl.take_commitment_hook();
+        ctx.ctrl.set_commitment_hook(hook);
+        index.invalidate_through(head_block_num);
+        index.record_hook_buffer_dropped();
+        if ctx.account_query_hook_dropped_at.is_none() {
+            tracing::warn!(
+                head_block_num,
+                lib_block_num,
+                dropped_blocks = buffered,
+                cap = ctx.account_query_hook_cap,
+                "finality stalled: dropping the reversible write sets held for the account query index; get_accounts_by_authorizers answers 503 until LIB reaches this head block and a reseed from finalized state completes"
+            );
+        } else {
+            tracing::debug!(
+                head_block_num,
+                lib_block_num,
+                dropped_blocks = buffered,
+                "account query index: dropped the reversible write sets again"
+            );
+        }
+        ctx.account_query_hook_dropped_at = Some(head_block_num);
+    }
+    index.record_hook_buffer(ctx.ctrl.reversible_write_sets_len());
 }
 
 /// Evaluates the reversible-depth alert after a canonical block, logging a warning (and a monitor
@@ -12840,6 +12965,61 @@ mod tests {
             })
             .expect("bp.alcor has at least one authorizing public key")
             .to_owned();
+
+        // PRR-044: the endpoint answers 503 until the authorizer index is seeded, then serves
+        // every query from the index without any chain writer work.
+        let seed_deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let resp = http
+                .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
+                .json(&json!({ "keys": [bp_alcor_key] }))
+                .send()
+                .await
+                .expect("get_accounts_by_authorizers while seeding");
+            if resp.status() == reqwest::StatusCode::OK {
+                break;
+            }
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "only 503 is expected while the index seeds"
+            );
+            assert!(
+                Instant::now() < seed_deadline,
+                "account query index never became ready"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let query_lane_executed = || {
+            handle
+                .writer
+                .api_queue
+                .metrics()
+                .snapshot()
+                .lane(ApiLane::Query)
+                .executed
+        };
+        let executed_before = query_lane_executed();
+        let mut concurrent = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let http = http.clone();
+            let url = format!("{base_url}/v1/chain/get_accounts_by_authorizers");
+            let body = json!({ "accounts": [{ "actor": "eosio" }], "keys": [bp_alcor_key] });
+            concurrent.spawn(async move { http.post(url).json(&body).send().await });
+        }
+        while let Some(resp) = concurrent.join_next().await {
+            assert_eq!(
+                resp.expect("query task")
+                    .expect("concurrent get_accounts_by_authorizers")
+                    .status(),
+                reqwest::StatusCode::OK
+            );
+        }
+        assert_eq!(
+            query_lane_executed(),
+            executed_before,
+            "get_accounts_by_authorizers must not queue chain writer work"
+        );
 
         let auth_page1: Value = http
             .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
@@ -19433,6 +19613,7 @@ mod prr012_prr045_api_queue_tests {
             default_api_timeout: timeout,
             max_scanned_rows,
             scan_time_limit,
+            account_query_index: None,
         })
     }
 
@@ -19621,6 +19802,7 @@ mod prr012_prr045_api_queue_tests {
             default_api_timeout: Duration::from_secs(60),
             max_scanned_rows: 100_000,
             scan_time_limit: None,
+            account_query_index: None,
         });
         let release = hold_writer(&handle).await;
         let call = {
@@ -19794,44 +19976,76 @@ mod prr012_prr045_api_queue_tests {
         handle.wait_stopped().await.expect("clean shutdown");
     }
 
-    /// `get_accounts_by_authorizers` walks the whole permission table, so `max_scanned_rows`
-    /// (here `1`, the smallest accepted value) stops it with a partial result and a `more`
-    /// cursor. Before, the walk was bounded only by the request deadline.
+    /// PRR-044: `get_accounts_by_authorizers` is answered from the authorizer index on the
+    /// HTTP worker. With the chain writer parked, 16 concurrent queries all succeed and no API
+    /// work reaches the writer. Before, each query was a writer job walking the whole
+    /// permission table, so they waited for the writer and timed out.
     #[tokio::test]
-    async fn prr045_accounts_by_authorizers_scan_cap_returns_more() {
-        let (_tmp, handle) = start(false).await;
-        let req = AccountsByAuthorizersRequest {
-            accounts: vec![antelope_chain::AuthorizerAccountFilter {
-                actor: n("eosio"),
-                permission: None,
-            }],
-            keys: Vec::new(),
-            limit: 0,
-            lower_bound: None,
+    async fn prr044_account_queries_need_no_writer_work() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let handle = NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                enable_account_queries: true,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start NodeRuntime");
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let route = "/v1/chain/get_accounts_by_authorizers";
+        let body = json!({ "accounts": [{ "actor": "eosio" }], "limit": 5 });
+        let client = reqwest::Client::new();
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let first = loop {
+            let (status, value) = post(&client, &base, route, body.clone()).await;
+            if status == 200 {
+                break value;
+            }
+            assert_eq!(status, 503, "only 503 is expected while seeding: {value}");
+            assert!(
+                Instant::now() < deadline,
+                "account query index never became ready"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        let full = {
-            let svc = api_service(&handle, Duration::from_secs(60), 100_000);
-            let req = req.clone();
-            tokio::task::spawn_blocking(move || svc.get_accounts_by_authorizers(&req))
-                .await
-                .expect("join")
-                .expect("full walk")
+        assert!(
+            first["accounts"].as_array().is_some_and(|a| !a.is_empty()),
+            "eosio authorizes system accounts: {first}"
+        );
+
+        let executed = || {
+            handle
+                .writer
+                .api_queue
+                .metrics()
+                .snapshot()
+                .lane(ApiLane::Query)
+                .executed
         };
-        assert!(full.more.is_none(), "{full:?}");
-        assert!(
-            !full.accounts.is_empty(),
-            "eosio authorizes system accounts"
+        let executed_before = executed();
+        let release = hold_writer(&handle).await;
+        let mut queries = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let client = client.clone();
+            let base = base.clone();
+            let body = body.clone();
+            queries.spawn(async move { post(&client, &base, route, body).await });
+        }
+        while let Some(res) = queries.join_next().await {
+            let (status, value) = res.expect("query task");
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value, first);
+        }
+        assert_eq!(
+            executed(),
+            executed_before,
+            "no API work may reach the writer"
         );
-        let capped = api_service(&handle, Duration::from_secs(60), 1);
-        let partial = tokio::task::spawn_blocking(move || capped.get_accounts_by_authorizers(&req))
-            .await
-            .expect("join")
-            .expect("partial walk");
-        assert!(
-            partial.more.is_some(),
-            "cap must leave a cursor: {partial:?}"
-        );
-        assert!(partial.accounts.len() < full.accounts.len(), "{partial:?}");
+        drop(release);
         handle.wait_stopped().await.expect("clean shutdown");
     }
 
@@ -19962,5 +20176,146 @@ mod prr012_prr045_api_queue_tests {
             .lane(ApiLane::Txn);
         assert_eq!(stats.executed, 2, "{stats:?}");
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+/// PRR-044: `get_accounts_by_authorizers` is served from the authorizer index, with HTTP 503
+/// while it seeds.
+#[cfg(test)]
+mod prr044_account_query_index_tests {
+    use super::*;
+    use crate::http_api::SpringErrorResponse;
+    use antelope_chain::{ProducersQueryRequest, ProducersQueryResult};
+    use std::net::Ipv4Addr;
+
+    /// HTTP service whose only working method is the runtime's index-backed account query.
+    struct IndexOnlyService(Option<Arc<AccountQueryIndex>>);
+
+    fn unused<T>() -> Result<T, ApiError> {
+        Err(ApiError::Internal("not used by this test".into()))
+    }
+
+    impl ChainApiService for IndexOnlyService {
+        fn timing_spec(&self) -> TimingSpec {
+            TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            }
+        }
+        fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+            unused()
+        }
+        fn get_signed_block(&self, _lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+            unused()
+        }
+        fn get_account(&self, _account: Name) -> Result<AccountQueryInfo, ApiError> {
+            unused()
+        }
+        fn get_abi_bytes(&self, _account: Name) -> Result<Vec<u8>, ApiError> {
+            unused()
+        }
+        fn get_code_hash(&self, _account: Name) -> Result<Checksum256, ApiError> {
+            unused()
+        }
+        fn get_raw_code_and_abi(&self, _account: Name) -> Result<RawCodeAndAbi, ApiError> {
+            unused()
+        }
+        fn get_table_rows_raw(
+            &self,
+            _req: &TableRowsRequest,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            unused()
+        }
+        fn get_currency_balance(
+            &self,
+            _code: Name,
+            _account: Name,
+            _symbol_filter: Option<&str>,
+        ) -> Result<Vec<Asset>, ApiError> {
+            unused()
+        }
+        fn get_currency_stats(
+            &self,
+            _code: Name,
+            _symbol: &str,
+        ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+            unused()
+        }
+        fn get_producers_raw(
+            &self,
+            _req: &ProducersQueryRequest,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            unused()
+        }
+        fn get_required_keys(
+            &self,
+            _trx: &Transaction,
+            _available_keys: &[WirePublicKey],
+        ) -> Result<Vec<WirePublicKey>, ApiError> {
+            unused()
+        }
+        fn get_accounts_by_authorizers(
+            &self,
+            req: &AccountsByAuthorizersRequest,
+        ) -> Result<AccountsByAuthorizersResult, ApiError> {
+            account_queries_from_index(self.0.as_deref(), req)
+        }
+        fn push_transaction(
+            &self,
+            _packed_trx: &PackedTransaction,
+            _read_only: bool,
+        ) -> Result<TransactionTrace, ApiError> {
+            unused()
+        }
+    }
+
+    #[tokio::test]
+    async fn prr044_endpoint_answers_503_while_the_index_seeds_then_serves_it() {
+        let index = Arc::new(AccountQueryIndex::new());
+        let mut cfg = HttpApiConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.enable_account_queries = true;
+        let server = HttpApiServer::bind(cfg, Arc::new(IndexOnlyService(Some(Arc::clone(&index)))))
+            .await
+            .expect("bind HTTP API");
+        let url = format!(
+            "http://{}/v1/chain/get_accounts_by_authorizers",
+            server.local_addr()
+        );
+        let body = serde_json::json!({ "accounts": [{ "actor": "eosio" }] });
+        let http = Client::new();
+
+        let resp = http.post(&url).json(&body).send().await.expect("request");
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let err: SpringErrorResponse = resp.json().await.expect("Spring error body");
+        assert_eq!(err.code, 503);
+        assert_eq!(err.error.name, "chain_exception");
+        assert!(
+            err.error.details[0]
+                .message
+                .contains("account query index building"),
+            "{err:?}"
+        );
+
+        index
+            .seed_once(&MemBackend::new())
+            .expect("seed empty state");
+        let resp = http.post(&url).json(&body).send().await.expect("request");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let ok: serde_json::Value = resp.json().await.expect("json");
+        assert_eq!(ok, serde_json::json!({ "accounts": [] }));
+        assert_eq!(index.stats().queries_ok, 1);
+        assert_eq!(index.stats().queries_unavailable, 1);
+        server.wait_stopped().await.expect("stop");
+    }
+
+    #[test]
+    fn prr044_disabled_account_queries_are_unavailable() {
+        let err = account_queries_from_index(None, &AccountsByAuthorizersRequest::default())
+            .expect_err("no index");
+        assert!(matches!(
+            err,
+            ApiError::Spring(SpringRpcError::ServiceUnavailable(_))
+        ));
     }
 }

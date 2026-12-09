@@ -94,8 +94,8 @@ pub const DEFAULT_ABI_SERIALIZER_MAX_TIME_MS: u64 = 15;
 /// `http-max-response-time-ms`, `15`; PRR-045).
 pub const DEFAULT_HTTP_MAX_RESPONSE_TIME_MS: i64 = 15;
 
-/// Default cap on rows `get_currency_balance`, `get_currency_stats` and
-/// `get_accounts_by_authorizers` scan in one request (`[http] max_scanned_rows`, PRR-045).
+/// Default cap on rows `get_currency_balance` and `get_currency_stats` scan in one request
+/// (`[http] max_scanned_rows`, PRR-045).
 pub const DEFAULT_HTTP_MAX_SCANNED_ROWS: u64 = 100_000;
 
 /// Hard cap on entries per filter array (`accounts` / `keys`) in `/v1/chain/get_accounts_by_authorizers`.

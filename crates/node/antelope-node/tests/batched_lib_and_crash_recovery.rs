@@ -2270,3 +2270,214 @@ async fn prr058_interrupted_snapshot_import_is_not_resumed() {
     );
     node.wait_stopped().await.expect("stop final node");
 }
+
+// =============================================================================
+// PRR-044: account query index memory under a finality stall
+// =============================================================================
+
+/// Polls the account query index stats until `done` holds (at most 60 s).
+async fn wait_for_index(
+    node: &antelope_node::node_runtime::NodeRuntimeHandle,
+    what: &str,
+    done: impl Fn(&antelope_node::account_query_index::AccountQueryIndexStats) -> bool,
+) -> antelope_node::account_query_index::AccountQueryIndexStats {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let stats = node.account_query_index_stats().expect("index enabled");
+        if done(&stats) {
+            return stats;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Accounts and permissions `get_accounts_by_authorizers` returns for the fixture's eosio key.
+async fn accounts_authorized_by_eosio_key(
+    node: &antelope_node::node_runtime::NodeRuntimeHandle,
+    fixture: &TestChainFixture,
+) -> BTreeSet<(String, String)> {
+    let url = format!(
+        "http://{}/v1/chain/get_accounts_by_authorizers",
+        node.http_local_addr().expect("http bound")
+    );
+    let body = serde_json::json!({
+        "keys": [antelope_crypto::format_public_key(&fixture.eosio_sk.public_key()).unwrap()],
+        "limit": 1000,
+    });
+    let resp: serde_json::Value = reqwest::Client::new()
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("request")
+        .json()
+        .await
+        .expect("json body");
+    resp["accounts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("accounts array in {resp}"))
+        .iter()
+        .map(|e| {
+            (
+                e["account_name"].as_str().unwrap().to_owned(),
+                e["permission_name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn assert_accounts_created(found: &BTreeSet<(String, String)>, created: &[u32]) {
+    for &bn in created {
+        let account = acct_for_block("aqi", bn).to_string();
+        for perm in ["owner", "active"] {
+            assert!(
+                found.contains(&(account.clone(), perm.to_owned())),
+                "{account}@{perm} missing from {found:?}"
+            );
+        }
+    }
+}
+
+/// Starts an MDBX node with account queries enabled, HTTP on loopback and the given in-memory
+/// reversible block cap.
+async fn start_account_query_node(
+    fixture: &TestChainFixture,
+    tmp: &TempDir,
+    reversible_max_in_memory_blocks: u32,
+) -> antelope_node::node_runtime::NodeRuntimeHandle {
+    use antelope_node::config::NodeStorageConfig;
+    use antelope_node::producer::ProducerNodeConfig;
+
+    let mut cfg = fixture.mdbx_runtime_config(
+        tmp.path().join("node"),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    cfg.http_listen = Some("127.0.0.1:0".parse().unwrap());
+    let producer_cfg = ProducerNodeConfig {
+        enable_account_queries: true,
+        ..ProducerNodeConfig::default()
+    };
+    let storage_cfg = NodeStorageConfig {
+        reversible_max_in_memory_blocks,
+        ..NodeStorageConfig::legacy_default()
+    };
+    NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg)
+        .await
+        .expect("start node with account queries")
+}
+
+/// A small but valid `[node].reversible_max_in_memory_blocks` must not bound the write sets
+/// held for the index below normal finality lag. Before the fix a cap of 1 made the writer drop
+/// them on every block, so no finalized write set ever reached the index: it stayed ready at
+/// its startup seed and never showed accounts created afterwards.
+#[tokio::test]
+async fn prr044_small_reversible_cap_keeps_the_account_query_index_current() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7b);
+    let created = [110, 120];
+    let blocks = fixture.produce_blocks(
+        30,
+        |bn| bn >= 102,
+        |bn| created.contains(&bn).then(|| acct_for_block("aqi", bn)),
+    );
+    let final_lib = blocks.last().unwrap().lib_num;
+    assert!(final_lib >= 125, "{final_lib}");
+
+    let node = start_account_query_node(&fixture, &tmp, 1).await;
+    wait_for_index(&node, "the initial seed", |s| s.ready).await;
+
+    for blk in &blocks {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block");
+    }
+    // The accounts reach the index through the controller's hook: one seed, no drop.
+    let stats = wait_for_index(&node, "the index to follow LIB", |s| {
+        s.ready && s.block >= u64::from(final_lib)
+    })
+    .await;
+    assert_eq!(stats.seeds_completed, 1, "{stats:?}");
+    assert_eq!(stats.hook_buffer_drops, 0, "{stats:?}");
+    let found = accounts_authorized_by_eosio_key(&node, &fixture).await;
+    assert_accounts_created(&found, &created);
+    node.wait_stopped().await.expect("stop node");
+}
+
+/// With account queries enabled and no state commitment hook, the controller keeps each
+/// reversible block's write set for the authorizer index until LIB passes it. Before the fix a
+/// finality stall made that buffer grow by one full write set per block with no limit; now the
+/// writer drops it past [`MIN_ACCOUNT_QUERY_HOOK_BUFFER_BLOCKS`] (the floor applies over the
+/// small in-memory reversible cap configured here), the index answers 503 from that moment, and
+/// once LIB passes the dropped head it reseeds and serves the accounts created during the stall.
+#[tokio::test]
+async fn prr044_account_query_index_buffer_is_bounded_during_a_finality_stall() {
+    use antelope_node::account_query_index::MIN_ACCOUNT_QUERY_HOOK_BUFFER_BLOCKS;
+
+    const STALL_END: u32 = 480;
+    let cap = u64::from(MIN_ACCOUNT_QUERY_HOOK_BUFFER_BLOCKS);
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7a);
+    // Finality advances through #103, stalls for #106..=STALL_END (no QCs), then resumes.
+    let created = [110, 300, 470, 490];
+    let blocks = fixture.produce_blocks(
+        400,
+        |bn| bn >= 102 && !(106..=STALL_END).contains(&bn),
+        |bn| created.contains(&bn).then(|| acct_for_block("aqi", bn)),
+    );
+    let stalled_lib = blocks
+        .iter()
+        .find(|b| b.block_num == STALL_END)
+        .unwrap()
+        .lib_num;
+    let final_lib = blocks.last().unwrap().lib_num;
+    assert!(stalled_lib <= 104, "{stalled_lib}");
+    assert!(final_lib >= 495, "{final_lib}");
+
+    let node = start_account_query_node(&fixture, &tmp, 8).await;
+    wait_for_index(&node, "the initial seed", |s| s.ready).await;
+
+    let mut max_buffered = 0;
+    let mut first_drop_checked = false;
+    for blk in &blocks {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block");
+        let stats = node.account_query_index_stats().unwrap();
+        max_buffered = max_buffered.max(stats.hook_buffered_blocks);
+        if stats.hook_buffer_drops > 0 && !first_drop_checked {
+            first_drop_checked = true;
+            // Fails closed at once: the dropped blocks will never be delivered.
+            assert!(!stats.ready, "ready right after the drop: {stats:?}");
+            assert!(blk.block_num <= STALL_END, "{}", blk.block_num);
+        }
+        if blk.block_num <= STALL_END && first_drop_checked {
+            assert!(
+                !stats.ready,
+                "ready during the stall after a drop: {stats:?}"
+            );
+        }
+    }
+    assert!(first_drop_checked, "no drop during the stall");
+    assert!(
+        max_buffered <= cap,
+        "reversible write sets held for the index: {max_buffered} > {cap}"
+    );
+
+    // LIB resumed past the dropped head: the index reseeded and caught up with LIB.
+    let stats = wait_for_index(&node, "the reseed", |s| {
+        s.ready && s.block >= u64::from(final_lib)
+    })
+    .await;
+    assert!(stats.seeds_completed >= 2, "{stats:?}");
+    assert!(stats.hook_buffer_drops >= 1, "{stats:?}");
+
+    let found = accounts_authorized_by_eosio_key(&node, &fixture).await;
+    assert_accounts_created(&found, &created);
+    node.wait_stopped().await.expect("stop node");
+}

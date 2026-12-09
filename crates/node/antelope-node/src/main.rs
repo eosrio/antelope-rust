@@ -1197,8 +1197,8 @@ pub struct RunNodeArgs {
     #[arg(long, allow_hyphen_values = true, value_name = "MS")]
     pub http_max_response_time_ms: Option<i64>,
 
-    /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
-    /// scan in one request (default: 100000; must be >= 1).
+    /// Rows `get_currency_balance` and `get_currency_stats` may scan in one request (default:
+    /// 100000; must be >= 1).
     #[arg(long, value_name = "ROWS")]
     pub http_max_scanned_rows: Option<u64>,
 }

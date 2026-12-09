@@ -254,8 +254,8 @@ pub struct HttpConfigSection {
     /// Spring `http-max-response-time-ms`: row-walk time limit of `get_table_rows` and
     /// `get_producers` (default `15`, `-1` = unlimited; PRR-045).
     pub max_response_time_ms: Option<i64>,
-    /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
-    /// scan in one request (default `100000`, must be `>= 1`; PRR-045).
+    /// Rows `get_currency_balance` and `get_currency_stats` may scan in one request (default
+    /// `100000`, must be `>= 1`; PRR-045). `get_accounts_by_authorizers` uses an index (PRR-044).
     pub max_scanned_rows: Option<u64>,
 }
 

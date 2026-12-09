@@ -5,6 +5,7 @@
 //! tip shadowing harness).
 
 mod abi_codec;
+pub mod account_query_index;
 pub mod account_system_rows;
 pub mod api_queue;
 mod block_gate;

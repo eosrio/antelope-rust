@@ -466,6 +466,10 @@ pub struct MonitorSnapshot {
     /// once the runtime attaches its queue.
     #[serde(skip_serializing)]
     pub api_queue: Option<crate::api_queue::ApiQueueStatsSnapshot>,
+    /// `get_accounts_by_authorizers` index gauges and counters (PRR-044), exported on
+    /// Prometheus `/metrics` when account queries are enabled.
+    #[serde(skip_serializing)]
+    pub account_query_index: Option<crate::account_query_index::AccountQueryIndexStats>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -612,6 +616,7 @@ struct TelemetryInner {
     ha_handle: Option<HaMeshHandle>,
     peer_registry: Option<Arc<PeerRegistry>>,
     api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
+    account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -734,6 +739,7 @@ impl TelemetryHub {
                 ha_handle: None,
                 peer_registry: None,
                 api_queue: None,
+                account_query_index: None,
             }),
         })
     }
@@ -954,6 +960,19 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.api_queue = Some(metrics);
+    }
+
+    /// Attaches the `get_accounts_by_authorizers` index so Prometheus `/metrics` exports its
+    /// size, finalized block and query counters (PRR-044).
+    pub fn attach_account_query_index(
+        &self,
+        index: Arc<crate::account_query_index::AccountQueryIndex>,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.account_query_index = Some(index);
     }
 
     /// Attaches the live `[ha_mesh]` handle so Prometheus `/metrics` exports HA lease/quorum series.
@@ -1821,6 +1840,7 @@ impl TelemetryHub {
             ha_metrics: g.ha_handle.as_ref().map(HaMeshHandle::metrics_snapshot),
             p2p_guard: g.peer_registry.as_ref().map(|r| r.stats()),
             api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
+            account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
             peers,
             top_actions,
             timeseries,
@@ -2123,6 +2143,96 @@ fn render_api_queue_metrics(out: &mut String, s: &crate::api_queue::ApiQueueStat
     }
 }
 
+/// Renders the `get_accounts_by_authorizers` index series (PRR-044).
+fn render_account_query_index_metrics(
+    out: &mut String,
+    s: &crate::account_query_index::AccountQueryIndexStats,
+) {
+    let series: [(&str, &str, &str, u64); 8] = [
+        (
+            "antelope_account_query_index_ready",
+            "gauge",
+            "1 when the get_accounts_by_authorizers index is seeded and serving, 0 while it seeds.",
+            u64::from(s.ready),
+        ),
+        (
+            "antelope_account_query_index_permissions",
+            "gauge",
+            "Permissions in the get_accounts_by_authorizers index.",
+            s.permissions,
+        ),
+        (
+            "antelope_account_query_index_entries",
+            "gauge",
+            "Authorizer links (keys and account permissions) in the get_accounts_by_authorizers index.",
+            s.entries,
+        ),
+        (
+            "antelope_account_query_index_block",
+            "gauge",
+            "Last finalized block reflected in the get_accounts_by_authorizers index.",
+            s.block,
+        ),
+        (
+            "antelope_account_query_index_seeds_total",
+            "counter",
+            "Completed seeds of the get_accounts_by_authorizers index from finalized state.",
+            s.seeds_completed,
+        ),
+        (
+            "antelope_account_query_index_stale_seeds_total",
+            "counter",
+            "get_accounts_by_authorizers index seeds discarded because the finalized state was older than a missed or dropped block; retried once it catches up.",
+            s.stale_seeds,
+        ),
+        (
+            "antelope_account_query_index_pending_changes",
+            "gauge",
+            "Permission changes buffered while the get_accounts_by_authorizers index seeds.",
+            s.pending_changes,
+        ),
+        (
+            "antelope_account_query_index_hook_buffered_blocks",
+            "gauge",
+            "Reversible blocks whose write sets the controller holds for the get_accounts_by_authorizers index until LIB passes them.",
+            s.hook_buffered_blocks,
+        ),
+    ];
+    for (name, kind, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let name = "antelope_http_account_queries_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} get_accounts_by_authorizers requests, by result (ok, or unavailable while the index seeds)."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(out, "{name}{{result=\"ok\"}} {}", s.queries_ok);
+    let _ = writeln!(
+        out,
+        "{name}{{result=\"unavailable\"}} {}",
+        s.queries_unavailable
+    );
+    let name = "antelope_account_query_index_buffer_drops_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Bounded get_accounts_by_authorizers index buffers dropped (reversible_write_sets during a finality stall, pending_changes while seeding); each drop is covered by a later seed."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(
+        out,
+        "{name}{{buffer=\"reversible_write_sets\"}} {}",
+        s.hook_buffer_drops
+    );
+    let _ = writeln!(
+        out,
+        "{name}{{buffer=\"pending_changes\"}} {}",
+        s.pending_overflows
+    );
+}
+
 /// Renders a [`MonitorSnapshot`] into standard Prometheus text exposition format (`0.0.4`).
 #[must_use]
 pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
@@ -2347,6 +2457,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(api_queue) = s.api_queue {
         render_api_queue_metrics(&mut out, &api_queue);
+    }
+    if let Some(index) = s.account_query_index {
+        render_account_query_index_metrics(&mut out, &index);
     }
 
     let _ = writeln!(
@@ -4893,5 +5006,56 @@ mod prr012_api_queue_metrics_tests {
         assert!(
             prom.contains("antelope_api_rejected_total{lane=\"read_only\",reason=\"closed\"} 1")
         );
+    }
+}
+
+/// PRR-044: the account query index is exported on the Prometheus endpoint once attached.
+#[cfg(test)]
+mod prr044_account_query_index_metrics_tests {
+    use super::tests::test_init;
+    use super::*;
+    use crate::account_query_index::AccountQueryIndex;
+    use antelope_chain::AccountsByAuthorizersRequest;
+
+    #[test]
+    fn prr044_prometheus_exports_account_query_index() {
+        let hub = TelemetryHub::new(test_init());
+        let without = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(!without.contains("antelope_account_query_index"));
+
+        let index = Arc::new(AccountQueryIndex::new());
+        hub.attach_account_query_index(Arc::clone(&index));
+        let req = AccountsByAuthorizersRequest {
+            keys: vec![antelope_primitives::WirePublicKey::K1([2; 33])],
+            ..AccountsByAuthorizersRequest::default()
+        };
+        assert!(index.query(&req).is_err());
+        let backend = antelope_state::MemBackend::new();
+        index.seed_once(&backend).expect("seed empty state");
+        assert!(index.query(&req).is_ok());
+
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom.contains("# TYPE antelope_account_query_index_ready gauge"),
+            "{prom}"
+        );
+        assert!(prom.contains("antelope_account_query_index_ready 1"));
+        assert!(prom.contains("antelope_account_query_index_entries 0"));
+        assert!(prom.contains("antelope_account_query_index_block 0"));
+        assert!(prom.contains("antelope_account_query_index_seeds_total 1"));
+        assert!(prom.contains("antelope_account_query_index_stale_seeds_total 0"));
+        assert!(prom.contains("antelope_http_account_queries_total{result=\"ok\"} 1"));
+        assert!(prom.contains("antelope_http_account_queries_total{result=\"unavailable\"} 1"));
+        index.record_hook_buffer(7);
+        index.record_hook_buffer_dropped();
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("antelope_account_query_index_pending_changes 0"));
+        assert!(prom.contains("antelope_account_query_index_hook_buffered_blocks 7"));
+        assert!(prom.contains(
+            "antelope_account_query_index_buffer_drops_total{buffer=\"reversible_write_sets\"} 1"
+        ));
+        assert!(prom.contains(
+            "antelope_account_query_index_buffer_drops_total{buffer=\"pending_changes\"} 0"
+        ));
     }
 }
