@@ -533,6 +533,7 @@ fn tiered_cold_winch_readiness_and_background_cranelift_promotion_bit_exact() {
     );
     assert_eq!(prepared.engine_id(), TIERED_ENGINE_ID);
     assert!(!prepared.is_cranelift_promoted());
+    assert!(prepared.has_live_winch_backend());
     assert_eq!(prepared.compiled_tier(), WasmtimeTier::WinchBaseline);
     assert!(!prepared.fell_back_to_winch());
     assert_eq!(tiered.tiered_stats().queued, 1);
@@ -568,6 +569,14 @@ fn tiered_cold_winch_readiness_and_background_cranelift_promotion_bit_exact() {
     );
 
     assert!(prepared.is_cranelift_promoted());
+    assert!(
+        !prepared.has_live_winch_backend(),
+        "promoted Tiered module must release superseded Winch CompiledBackend immediately"
+    );
+    assert!(
+        !prepared_clone.has_live_winch_backend(),
+        "cloned Tiered module must observe released Winch CompiledBackend immediately"
+    );
     assert!(
         prepared_clone.is_cranelift_promoted(),
         "cloned WasmtimePreparedModule handle MUST observe background promotion immediately"
@@ -1204,4 +1213,63 @@ fn tiered_drop_shuts_down_worker_and_cancels_inflight_compile_promptly() {
         drop_elapsed < Duration::from_secs(3),
         "TieredCompilerWorker::drop MUST cancel in-flight OOP compile promptly (not wait 30s), took {drop_elapsed:?}"
     );
+}
+
+// =============================================================================
+// 10. Pooling Eviction Over 32 Contracts on Promoted Cranelift & Lean Winch
+// =============================================================================
+
+#[test]
+fn tiered_and_cranelift_evict_pooling_slots_across_more_than_32_contracts() {
+    let cfg = WasmConfig::default();
+    let cache_dir = TempDirGuard::new("pool_evict_36");
+    let count = 36usize;
+
+    let rws: Vec<RewrittenModule> = (0..count)
+        .map(|i| rewrite_approach_b(&build_small_unique_contract(10_000 + i as u64), &cfg))
+        .collect();
+
+    // Compile 36 distinct tiny contracts (> 32 pool slots) via OOP Cranelift with `.aclr` cache,
+    // then load all 36 immediately onto `WasmtimeEngine::tiered` via verified `.aclr` hits so
+    // ALL 36 run on Cranelift's 32-slot x 1 MiB pool and force idle slot eviction!
+    let mut cl_cfg = WasmtimeEngineConfig::cranelift_for(&cfg);
+    cl_cfg.cranelift.compile_timeout_ms = 30_000;
+    let cl_engine = WasmtimeEngine::new(cl_cfg, &cfg)
+        .expect("cranelift engine")
+        .with_compiler_bin(compiler_bin_path())
+        .with_cache_dir(cache_dir.path());
+
+    for rw in &rws {
+        let p = cl_engine.prepare(rw).expect("prepare cranelift contract");
+        assert_eq!(p.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
+    }
+    drop(cl_engine);
+
+    let tiered = WasmtimeEngine::tiered(&cfg)
+        .expect("tiered engine")
+        .with_compiler_bin("/nonexistent/must-use-aclr-cache")
+        .with_cache_dir(cache_dir.path());
+
+    let prepared: Vec<_> = rws
+        .iter()
+        .map(|rw| {
+            let p = tiered.prepare(rw).expect("tiered prepare from .aclr");
+            assert!(p.is_cranelift_promoted());
+            assert!(!p.has_live_winch_backend());
+            p
+        })
+        .collect();
+    assert_eq!(tiered.tiered_stats().cache_hits, count as u64);
+
+    let inv = make_invocation(55, &cfg, 5_000_000);
+    for _round in 0..2 {
+        for (i, prep) in prepared.iter().enumerate() {
+            let mut host = RecordingHost::default();
+            let out = tiered
+                .execute(prep, &inv, &mut host)
+                .expect("execute >32 pooled Cranelift contracts");
+            assert_eq!(out, ExecutionOutcome::Completed);
+            assert_eq!(host.printed_i64, vec![55 ^ (10_000 + i as u64)]);
+        }
+    }
 }

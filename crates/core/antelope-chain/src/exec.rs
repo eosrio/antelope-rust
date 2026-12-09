@@ -5,9 +5,11 @@
 //! - Layer 3: `antelope-wasm-frontend`, `antelope-wasm-wasmi`, `antelope-host`
 //! - Layer 4: `antelope-finality` (`SavannaBlockHeaderState` + BLS12-381 QC) + `antelope-chain`
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -123,6 +125,200 @@ use crate::trx::{
 
 /// Default per-action wall-clock execution budget for deterministic block validation (30 seconds).
 const DEFAULT_VALIDATION_DEADLINE_US: u64 = 30_000_000;
+
+/// Default maximum number of prepared WASM contract modules kept resident in RAM per
+/// [`SavannaChainController`]. Bounds steady-state compiled module memory across chains with
+/// thousands of deployed contracts while keeping the hot working set resident; evicted modules
+/// transparently re-prepare on miss (re-loading verified `.aclr` disk artifacts sub-ms in
+/// `Tiered` / `Cranelift` modes).
+pub const DEFAULT_PREPARED_MODULE_CACHE_CAP: usize = 128;
+
+const LRU_NONE: usize = usize::MAX;
+
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: usize,
+    next: usize,
+}
+
+/// Bounded O(1) least-recently-used prepared-module cache backed by an arena doubly-linked list
+/// and a [`FastBuildHasher`] index map (zero `unsafe`, zero extra crate dependencies).
+struct PreparedModuleLru<K: Copy + Eq + Hash, V> {
+    capacity: usize,
+    index: HashMap<K, usize, FastBuildHasher>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free_slots: Vec<usize>,
+    head: usize,
+    tail: usize,
+    evictions: u64,
+}
+
+impl<K: Copy + Eq + Hash, V> PreparedModuleLru<K, V> {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            index: HashMap::with_capacity_and_hasher(capacity.min(256), FastBuildHasher),
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    const fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    #[inline]
+    fn lookup_slot(&self, key: &K) -> Option<(usize, &V)> {
+        let &idx = self.index.get(key)?;
+        self.nodes[idx].as_ref().map(|n| (idx, &n.value))
+    }
+
+    #[inline]
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_mut().expect("valid LRU node");
+            let p = node.prev;
+            let n = node.next;
+            node.prev = LRU_NONE;
+            node.next = LRU_NONE;
+            (p, n)
+        };
+        if prev != LRU_NONE {
+            self.nodes[prev].as_mut().expect("valid LRU prev").next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next].as_mut().expect("valid LRU next").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    #[inline]
+    fn attach_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx].as_mut().expect("valid LRU node");
+            node.prev = LRU_NONE;
+            node.next = old_head;
+        }
+        if old_head != LRU_NONE {
+            self.nodes[old_head].as_mut().expect("valid LRU head").prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == idx {
+            return;
+        }
+        self.detach(idx);
+        self.attach_front(idx);
+    }
+
+    #[inline]
+    fn get_promote(&mut self, key: &K) -> Option<&V> {
+        let &idx = self.index.get(key)?;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|n| &n.value)
+    }
+
+    /// Direct O(1) arena lookup + MRU promotion using a previously resolved slot index,
+    /// falling back safely to hash lookup if the slot no longer holds `key`.
+    #[inline]
+    fn get_slot_promote(&mut self, slot: usize, key: &K) -> Option<&V> {
+        if self
+            .nodes
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.key == *key)
+        {
+            self.move_to_front(slot);
+            return self.nodes[slot].as_ref().map(|n| &n.value);
+        }
+        self.get_promote(key)
+    }
+
+    /// Inserts or replaces `key` as MRU, evicting and dropping the LRU tail entry when full.
+    /// Returns `(slot_index, evicted_entry)`.
+    fn insert(&mut self, key: K, value: V) -> (usize, Option<(K, V)>) {
+        if let Some(&idx) = self.index.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.value = value;
+            }
+            self.move_to_front(idx);
+            return (idx, None);
+        }
+
+        let mut evicted = None;
+        let slot = if self.index.len() >= self.capacity {
+            let lru_idx = self.tail;
+            debug_assert_ne!(lru_idx, LRU_NONE);
+            self.detach(lru_idx);
+            let old = self.nodes[lru_idx].take().expect("valid LRU tail");
+            self.index.remove(&old.key);
+            self.evictions = self.evictions.saturating_add(1);
+            evicted = Some((old.key, old.value));
+            lru_idx
+        } else if let Some(free_idx) = self.free_slots.pop() {
+            free_idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(None);
+            idx
+        };
+
+        self.nodes[slot] = Some(LruNode {
+            key,
+            value,
+            prev: LRU_NONE,
+            next: LRU_NONE,
+        });
+        self.index.insert(key, slot);
+        self.attach_front(slot);
+        (slot, evicted)
+    }
+
+    fn set_capacity(&mut self, new_capacity: usize) {
+        self.capacity = new_capacity.max(1);
+        while self.index.len() > self.capacity && self.tail != LRU_NONE {
+            let lru_idx = self.tail;
+            self.detach(lru_idx);
+            if let Some(old) = self.nodes[lru_idx].take() {
+                self.index.remove(&old.key);
+                self.free_slots.push(lru_idx);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+    }
+}
 
 /// Per-block execution timing breakdown in microseconds (non-consensus profiling telemetry).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,22 +446,25 @@ impl core::str::FromStr for ExecutionTier {
     }
 }
 
+type PreparedModuleKey = (Checksum256, u8, u8);
+
 enum EngineBackend {
     Wasmi {
         frontend: WasmFrontend,
         engine: WasmiEngine,
-        modules: HashMap<(Checksum256, u8, u8), WasmiPreparedModule>,
+        modules: PreparedModuleLru<PreparedModuleKey, WasmiPreparedModule>,
     },
     Wasmtime {
         frontend: WasmFrontend,
-        engine: WasmtimeEngine,
-        modules: HashMap<(Checksum256, u8, u8), (WasmtimePreparedModule, bool)>,
+        engine: Box<WasmtimeEngine>,
+        modules: PreparedModuleLru<PreparedModuleKey, (WasmtimePreparedModule, bool)>,
     },
     Lockstep {
         wasmi_frontend: WasmFrontend,
         wasmtime_frontend: WasmFrontend,
         engine: Box<LockstepEngine>,
-        modules: HashMap<(Checksum256, u8, u8), (WasmiPreparedModule, WasmtimePreparedModule)>,
+        modules:
+            PreparedModuleLru<PreparedModuleKey, (WasmiPreparedModule, WasmtimePreparedModule)>,
     },
 }
 
@@ -274,6 +473,7 @@ impl EngineBackend {
         tier: ExecutionTier,
         wasm_cfg: &WasmConfig,
         cranelift_cache_dir: Option<&Path>,
+        module_cache_cap: usize,
     ) -> Result<Self, ChainError> {
         match tier {
             ExecutionTier::Wasmi => {
@@ -289,7 +489,7 @@ impl EngineBackend {
                 Ok(Self::Wasmi {
                     frontend: WasmFrontend::for_wasmi(),
                     engine,
-                    modules: HashMap::new(),
+                    modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
             ExecutionTier::Winch => {
@@ -298,8 +498,8 @@ impl EngineBackend {
                 })?;
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_native_compiled(),
-                    engine,
-                    modules: HashMap::new(),
+                    engine: Box::new(engine),
+                    modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
             ExecutionTier::Cranelift => {
@@ -313,8 +513,8 @@ impl EngineBackend {
                 }
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_native_compiled(),
-                    engine,
-                    modules: HashMap::new(),
+                    engine: Box::new(engine),
+                    modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
             ExecutionTier::Tiered => {
@@ -326,8 +526,8 @@ impl EngineBackend {
                 }
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_native_compiled(),
-                    engine,
-                    modules: HashMap::new(),
+                    engine: Box::new(engine),
+                    modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
             ExecutionTier::Lockstep => {
@@ -338,9 +538,26 @@ impl EngineBackend {
                     wasmi_frontend: WasmFrontend::for_wasmi(),
                     wasmtime_frontend: WasmFrontend::for_in_module_softfloat(),
                     engine: Box::new(engine),
-                    modules: HashMap::new(),
+                    modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
+        }
+    }
+
+    #[inline]
+    fn evictions(&self) -> u64 {
+        match self {
+            Self::Wasmi { modules, .. } => modules.evictions(),
+            Self::Wasmtime { modules, .. } => modules.evictions(),
+            Self::Lockstep { modules, .. } => modules.evictions(),
+        }
+    }
+
+    fn set_capacity(&mut self, cap: usize) {
+        match self {
+            Self::Wasmi { modules, .. } => modules.set_capacity(cap),
+            Self::Wasmtime { modules, .. } => modules.set_capacity(cap),
+            Self::Lockstep { modules, .. } => modules.set_capacity(cap),
         }
     }
 }
@@ -349,6 +566,8 @@ struct PreparedCache {
     tier: ExecutionTier,
     active_wasm_cfg: WasmConfig,
     cranelift_cache_dir: Option<PathBuf>,
+    module_cache_cap: usize,
+    evictions_before_rebuild: u64,
     backend: EngineBackend,
     hits: u64,
     misses: u64,
@@ -363,11 +582,28 @@ impl PreparedCache {
         wasm_cfg: &WasmConfig,
         cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self, ChainError> {
-        let backend = EngineBackend::build(tier, wasm_cfg, cranelift_cache_dir.as_deref())?;
+        Self::with_capacity(
+            tier,
+            wasm_cfg,
+            cranelift_cache_dir,
+            DEFAULT_PREPARED_MODULE_CACHE_CAP,
+        )
+    }
+
+    fn with_capacity(
+        tier: ExecutionTier,
+        wasm_cfg: &WasmConfig,
+        cranelift_cache_dir: Option<PathBuf>,
+        module_cache_cap: usize,
+    ) -> Result<Self, ChainError> {
+        let cap = module_cache_cap.max(1);
+        let backend = EngineBackend::build(tier, wasm_cfg, cranelift_cache_dir.as_deref(), cap)?;
         Ok(Self {
             tier,
             active_wasm_cfg: *wasm_cfg,
             cranelift_cache_dir,
+            module_cache_cap: cap,
+            evictions_before_rebuild: 0,
             backend,
             hits: 0,
             misses: 0,
@@ -377,13 +613,37 @@ impl PreparedCache {
         })
     }
 
+    #[inline]
+    const fn capacity(&self) -> usize {
+        self.module_cache_cap
+    }
+
+    fn set_capacity(&mut self, new_cap: usize) {
+        let cap = new_cap.max(1);
+        self.module_cache_cap = cap;
+        self.backend.set_capacity(cap);
+    }
+
+    #[inline]
+    fn evictions(&self) -> u64 {
+        self.evictions_before_rebuild
+            .saturating_add(self.backend.evictions())
+    }
+
     fn set_cranelift_cache_dir(&mut self, dir: PathBuf) -> Result<(), ChainError> {
         if self.cranelift_cache_dir.as_deref() == Some(dir.as_path()) {
             return Ok(());
         }
         if matches!(self.tier, ExecutionTier::Cranelift | ExecutionTier::Tiered) {
-            self.backend =
-                EngineBackend::build(self.tier, &self.active_wasm_cfg, Some(dir.as_path()))?;
+            self.evictions_before_rebuild = self
+                .evictions_before_rebuild
+                .saturating_add(self.backend.evictions());
+            self.backend = EngineBackend::build(
+                self.tier,
+                &self.active_wasm_cfg,
+                Some(dir.as_path()),
+                self.module_cache_cap,
+            )?;
         }
         self.cranelift_cache_dir = Some(dir);
         Ok(())
@@ -409,33 +669,49 @@ impl PreparedCache {
         if *wasm_cfg != self.active_wasm_cfg {
             // Dynamically resize Wasmtime/wasmi stack limits (e.g. Vaulta max_call_depth = 1,024 ->
             // >= 12 MiB native & async stack) and invalidate cached modules compiled under old params.
-            self.backend =
-                EngineBackend::build(self.tier, wasm_cfg, self.cranelift_cache_dir.as_deref())?;
+            self.evictions_before_rebuild = self
+                .evictions_before_rebuild
+                .saturating_add(self.backend.evictions());
+            self.backend = EngineBackend::build(
+                self.tier,
+                wasm_cfg,
+                self.cranelift_cache_dir.as_deref(),
+                self.module_cache_cap,
+            )?;
             self.active_wasm_cfg = *wasm_cfg;
         }
         Ok(())
     }
 
+    /// Single-lookup cache probe returning `(lru_slot, needs_negative_grow_savepoint)` on hit.
     #[inline]
-    fn is_cached(
+    fn lookup_cached_slot(
         &self,
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
         wasm_cfg: &WasmConfig,
-    ) -> bool {
+    ) -> Option<(usize, bool)> {
         if *wasm_cfg != self.active_wasm_cfg {
-            return false;
+            return None;
         }
         let key = (code_hash, vm_type, vm_version);
         match &self.backend {
-            EngineBackend::Wasmi { modules, .. } => modules.contains_key(&key),
-            EngineBackend::Wasmtime { modules, .. } => modules.contains_key(&key),
-            EngineBackend::Lockstep { modules, .. } => modules.contains_key(&key),
+            EngineBackend::Wasmi { modules, .. } => {
+                modules.lookup_slot(&key).map(|(slot, _)| (slot, false))
+            }
+            EngineBackend::Wasmtime { modules, .. } => modules
+                .lookup_slot(&key)
+                .map(|(slot, (_, needs))| (slot, *needs)),
+            EngineBackend::Lockstep { modules, .. } => {
+                modules.lookup_slot(&key).map(|(slot, _)| (slot, false))
+            }
         }
     }
 
-    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution).
+    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution),
+    /// evicting the least-recently-used module if at capacity, and returns
+    /// `(lru_slot, needs_negative_grow_savepoint)`.
     #[allow(clippy::too_many_arguments)]
     fn prepare_on_miss(
         &mut self,
@@ -448,7 +724,7 @@ impl PreparedCache {
         custom_intrinsics: &[&str],
         allow_modern_profile: bool,
         block_num: u32,
-    ) -> Result<(), ChainError> {
+    ) -> Result<(usize, bool), ChainError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
         if !valid_profile {
@@ -465,81 +741,83 @@ impl PreparedCache {
                 engine,
                 modules,
             } => {
-                if let std::collections::hash_map::Entry::Vacant(entry) = modules.entry(key) {
-                    let c_t0 = Instant::now();
-                    let rewritten = frontend
-                        .validate_and_rewrite_for_profile(
-                            profile,
-                            code_hash,
-                            raw_wasm,
-                            ValidationMode::Apply,
-                            wasm_cfg,
-                            whitelisted,
-                            custom_intrinsics,
-                        )
+                if let Some((slot, _)) = modules.lookup_slot(&key) {
+                    return Ok((slot, false));
+                }
+                let c_t0 = Instant::now();
+                let rewritten = frontend
+                    .validate_and_rewrite_for_profile(
+                        profile,
+                        code_hash,
+                        raw_wasm,
+                        ValidationMode::Apply,
+                        wasm_cfg,
+                        whitelisted,
+                        custom_intrinsics,
+                    )
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "WASM frontend validation/rewrite failed for {code_hash}: {e}"
+                        ),
+                    })?;
+                let prepared =
+                    engine
+                        .prepare(&rewritten)
                         .map_err(|e| ChainError::ValidationFailed {
                             block_num,
-                            reason: format!(
-                                "WASM frontend validation/rewrite failed for {code_hash}: {e}"
-                            ),
+                            reason: format!("wasmi module preparation failed for {code_hash}: {e}"),
                         })?;
-                    let prepared =
-                        engine
-                            .prepare(&rewritten)
-                            .map_err(|e| ChainError::ValidationFailed {
-                                block_num,
-                                reason: format!(
-                                    "wasmi module preparation failed for {code_hash}: {e}"
-                                ),
-                            })?;
-                    self.misses = self.misses.saturating_add(1);
-                    self.compile_us_total = self
-                        .compile_us_total
-                        .saturating_add(c_t0.elapsed().as_micros() as u64);
-                    entry.insert(prepared);
-                }
+                self.misses = self.misses.saturating_add(1);
+                self.compile_us_total = self
+                    .compile_us_total
+                    .saturating_add(c_t0.elapsed().as_micros() as u64);
+                let (slot, _evicted) = modules.insert(key, prepared);
+                Ok((slot, false))
             }
             EngineBackend::Wasmtime {
                 frontend,
                 engine,
                 modules,
             } => {
-                if let std::collections::hash_map::Entry::Vacant(entry) = modules.entry(key) {
-                    let c_t0 = Instant::now();
-                    let rewritten = frontend
-                        .validate_and_rewrite_for_profile(
-                            profile,
-                            code_hash,
-                            raw_wasm,
-                            ValidationMode::Apply,
-                            wasm_cfg,
-                            whitelisted,
-                            custom_intrinsics,
-                        )
+                if let Some((slot, (_, needs))) = modules.lookup_slot(&key) {
+                    return Ok((slot, *needs));
+                }
+                let c_t0 = Instant::now();
+                let rewritten = frontend
+                    .validate_and_rewrite_for_profile(
+                        profile,
+                        code_hash,
+                        raw_wasm,
+                        ValidationMode::Apply,
+                        wasm_cfg,
+                        whitelisted,
+                        custom_intrinsics,
+                    )
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "WASM frontend validation/rewrite failed for {code_hash}: {e}"
+                        ),
+                    })?;
+                let needs_savepoint = rewritten.may_shrink_memory
+                    && rewritten.internal_exports.mem_bytes_global.is_none();
+                let prepared =
+                    engine
+                        .prepare(&rewritten)
                         .map_err(|e| ChainError::ValidationFailed {
                             block_num,
                             reason: format!(
-                                "WASM frontend validation/rewrite failed for {code_hash}: {e}"
+                                "wasmtime ({}) module preparation failed for {code_hash}: {e}",
+                                self.tier.as_str()
                             ),
                         })?;
-                    let needs_savepoint = rewritten.may_shrink_memory
-                        && rewritten.internal_exports.mem_bytes_global.is_none();
-                    let prepared =
-                        engine
-                            .prepare(&rewritten)
-                            .map_err(|e| ChainError::ValidationFailed {
-                                block_num,
-                                reason: format!(
-                                    "wasmtime ({}) module preparation failed for {code_hash}: {e}",
-                                    self.tier.as_str()
-                                ),
-                            })?;
-                    self.misses = self.misses.saturating_add(1);
-                    self.compile_us_total = self
-                        .compile_us_total
-                        .saturating_add(c_t0.elapsed().as_micros() as u64);
-                    entry.insert((prepared, needs_savepoint));
-                }
+                self.misses = self.misses.saturating_add(1);
+                self.compile_us_total = self
+                    .compile_us_total
+                    .saturating_add(c_t0.elapsed().as_micros() as u64);
+                let (slot, _evicted) = modules.insert(key, (prepared, needs_savepoint));
+                Ok((slot, needs_savepoint))
             }
             EngineBackend::Lockstep {
                 wasmi_frontend,
@@ -547,69 +825,68 @@ impl PreparedCache {
                 engine,
                 modules,
             } => {
-                if let std::collections::hash_map::Entry::Vacant(entry) = modules.entry(key) {
-                    let c_t0 = Instant::now();
-                    let wasmi_rewritten = wasmi_frontend
-                        .validate_and_rewrite_for_profile(
-                            profile,
-                            code_hash,
-                            raw_wasm,
-                            ValidationMode::Apply,
-                            wasm_cfg,
-                            whitelisted,
-                            custom_intrinsics,
-                        )
-                        .map_err(|e| ChainError::ValidationFailed {
-                            block_num,
-                            reason: format!(
-                                "WASM frontend (wasmi) validation/rewrite failed for {code_hash}: {e}"
-                            ),
-                        })?;
-                    let wasmtime_rewritten = wasmtime_frontend
-                        .validate_and_rewrite_for_profile(
-                            profile,
-                            code_hash,
-                            raw_wasm,
-                            ValidationMode::Apply,
-                            wasm_cfg,
-                            whitelisted,
-                            custom_intrinsics,
-                        )
-                        .map_err(|e| ChainError::ValidationFailed {
-                            block_num,
-                            reason: format!(
-                                "WASM frontend (wasmtime) validation/rewrite failed for {code_hash}: {e}"
-                            ),
-                        })?;
-                    let wasmi_mod = engine.wasmi().prepare(&wasmi_rewritten).map_err(|e| {
-                        ChainError::ValidationFailed {
-                            block_num,
-                            reason: format!(
-                                "lockstep wasmi module preparation failed for {code_hash}: {e}"
-                            ),
-                        }
-                    })?;
-                    let winch_mod = engine.winch().prepare(&wasmtime_rewritten).map_err(|e| {
-                        ChainError::ValidationFailed {
-                            block_num,
-                            reason: format!(
-                                "lockstep winch module preparation failed for {code_hash}: {e}"
-                            ),
-                        }
-                    })?;
-                    self.misses = self.misses.saturating_add(1);
-                    self.compile_us_total = self
-                        .compile_us_total
-                        .saturating_add(c_t0.elapsed().as_micros() as u64);
-                    entry.insert((wasmi_mod, winch_mod));
+                if let Some((slot, _)) = modules.lookup_slot(&key) {
+                    return Ok((slot, false));
                 }
+                let c_t0 = Instant::now();
+                let wasmi_rewritten = wasmi_frontend
+                    .validate_and_rewrite_for_profile(
+                        profile,
+                        code_hash,
+                        raw_wasm,
+                        ValidationMode::Apply,
+                        wasm_cfg,
+                        whitelisted,
+                        custom_intrinsics,
+                    )
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "WASM frontend (wasmi) validation/rewrite failed for {code_hash}: {e}"
+                        ),
+                    })?;
+                let wasmtime_rewritten = wasmtime_frontend
+                    .validate_and_rewrite_for_profile(
+                        profile,
+                        code_hash,
+                        raw_wasm,
+                        ValidationMode::Apply,
+                        wasm_cfg,
+                        whitelisted,
+                        custom_intrinsics,
+                    )
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "WASM frontend (wasmtime) validation/rewrite failed for {code_hash}: {e}"
+                        ),
+                    })?;
+                let wasmi_mod = engine.wasmi().prepare(&wasmi_rewritten).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "lockstep wasmi module preparation failed for {code_hash}: {e}"
+                        ),
+                    }
+                })?;
+                let winch_mod = engine.winch().prepare(&wasmtime_rewritten).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "lockstep winch module preparation failed for {code_hash}: {e}"
+                        ),
+                    }
+                })?;
+                self.misses = self.misses.saturating_add(1);
+                self.compile_us_total = self
+                    .compile_us_total
+                    .saturating_add(c_t0.elapsed().as_micros() as u64);
+                let (slot, _evicted) = modules.insert(key, (wasmi_mod, winch_mod));
+                Ok((slot, false))
             }
         }
-        Ok(())
     }
 
-    /// Executes an already-cached `(code_hash, vm_type, vm_version)` module directly with zero
-    /// MDBX `code_object` reads and zero intrinsic-whitelist allocations.
     /// Replaces a native-guard-page cached Wasmtime module with a full software-bounds-guarded
     /// compiled module after a rare contract invokes signed-negative `memory.grow(delta < 0)`.
     #[allow(clippy::too_many_arguments)]
@@ -623,7 +900,7 @@ impl PreparedCache {
         whitelisted: &[&str],
         custom_intrinsics: &[&str],
         block_num: u32,
-    ) -> Result<(), ChainError> {
+    ) -> Result<usize, ChainError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let key = (code_hash, vm_type, vm_version);
         if let EngineBackend::Wasmtime {
@@ -656,29 +933,18 @@ impl PreparedCache {
                     ),
                 }
             })?;
-            modules.insert(key, (prepared, false));
+            let (slot, _evicted) = modules.insert(key, (prepared, false));
+            return Ok(slot);
         }
-        Ok(())
+        Ok(LRU_NONE)
     }
 
-    #[inline]
-    fn needs_negative_grow_savepoint(
-        &self,
-        code_hash: Checksum256,
-        vm_type: u8,
-        vm_version: u8,
-    ) -> bool {
-        match &self.backend {
-            EngineBackend::Wasmtime { modules, .. } => modules
-                .get(&(code_hash, vm_type, vm_version))
-                .is_some_and(|(_, needs)| *needs),
-            EngineBackend::Wasmi { .. } | EngineBackend::Lockstep { .. } => false,
-        }
-    }
-
+    /// Executes an already-cached `(code_hash, vm_type, vm_version)` module directly via its
+    /// pre-resolved LRU slot (zero second hash lookup) and promotes it to MRU in O(1).
     #[allow(clippy::too_many_arguments)]
-    fn execute_cached(
+    fn execute_cached_slot(
         &mut self,
+        slot_idx: usize,
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
@@ -702,26 +968,25 @@ impl PreparedCache {
             self.hits = self.hits.saturating_add(1);
         }
         let key = (code_hash, vm_type, vm_version);
+        let tier_name = self.tier.as_str();
         let map_exec_err = |e: antelope_wasm_engine::EngineError| ChainError::ValidationFailed {
             block_num,
             reason: format!(
-                "WASM engine ({}) error on {cur_receiver} <= {}::{}: {e}",
-                self.tier.as_str(),
-                act.account,
-                act.name
+                "WASM engine ({tier_name}) error on {cur_receiver} <= {}::{}: {e}",
+                act.account, act.name
             ),
         };
         let e_t0 = Instant::now();
-        let res = match &self.backend {
+        let res = match &mut self.backend {
             EngineBackend::Wasmi {
                 engine, modules, ..
             } => {
-                let prepared = modules
-                    .get(&key)
-                    .ok_or_else(|| ChainError::ValidationFailed {
+                let prepared = modules.get_slot_promote(slot_idx, &key).ok_or_else(|| {
+                    ChainError::ValidationFailed {
                         block_num,
                         reason: format!("missing cached wasmi module {code_hash}"),
-                    })?;
+                    }
+                })?;
                 engine
                     .execute(prepared, invocation, host)
                     .map_err(map_exec_err)
@@ -729,13 +994,12 @@ impl PreparedCache {
             EngineBackend::Wasmtime {
                 engine, modules, ..
             } => {
-                let (prepared, _) =
-                    modules
-                        .get(&key)
-                        .ok_or_else(|| ChainError::ValidationFailed {
-                            block_num,
-                            reason: format!("missing cached wasmtime module {code_hash}"),
-                        })?;
+                let (prepared, _) = modules.get_slot_promote(slot_idx, &key).ok_or_else(|| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("missing cached wasmtime module {code_hash}"),
+                    }
+                })?;
                 engine
                     .execute(prepared, invocation, host)
                     .map_err(map_exec_err)
@@ -744,12 +1008,12 @@ impl PreparedCache {
                 engine, modules, ..
             } => {
                 let (wasmi_mod, winch_mod) =
-                    modules
-                        .get(&key)
-                        .ok_or_else(|| ChainError::ValidationFailed {
+                    modules.get_slot_promote(slot_idx, &key).ok_or_else(|| {
+                        ChainError::ValidationFailed {
                             block_num,
                             reason: format!("missing cached lockstep module {code_hash}"),
-                        })?;
+                        }
+                    })?;
                 engine
                     .compare_executions(wasmi_mod, winch_mod, invocation, host)
                     .map_err(map_exec_err)
@@ -1524,18 +1788,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 reason: format!("slot_to_timestamp_us conversion failed: {e}"),
             })?;
 
-        let active_producers = self
+        let active_producers = &self
             .header_state
             .active_proposer_policy()
             .proposer_schedule
-            .producers
-            .clone();
-        let last_proposed_producers = self
+            .producers;
+        let last_proposed_producers = &self
             .header_state
             .last_proposed_proposer_policy()
             .proposer_schedule
-            .producers
-            .clone();
+            .producers;
         let next_proposer_version = self
             .header_state
             .last_proposed_proposer_policy()
@@ -1546,8 +1808,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let exec_env = BlockExecEnv::new(
             &self.spec,
             &self.features,
-            &active_producers,
-            &last_proposed_producers,
+            active_producers,
+            last_proposed_producers,
             next_proposer_version,
             block_num,
             pending_slot,
@@ -1696,6 +1958,25 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub fn wasm_cache_stats(&self) -> WasmCacheStats {
         self.wasm_cache.stats()
+    }
+
+    /// Configures the maximum number of prepared WASM contract modules retained in the bounded
+    /// LRU cache (clamped to `>= 1`; defaults to [`DEFAULT_PREPARED_MODULE_CACHE_CAP`]).
+    /// Immediately evicts least-recently-used modules if the cache currently exceeds `max_modules`.
+    pub fn set_wasm_cache_capacity(&mut self, max_modules: usize) {
+        self.wasm_cache.set_capacity(max_modules);
+    }
+
+    /// Returns the configured capacity ceiling of the bounded WASM prepared-module LRU cache.
+    #[must_use]
+    pub const fn wasm_cache_capacity(&self) -> usize {
+        self.wasm_cache.capacity()
+    }
+
+    /// Returns the cumulative count of least-recently-used prepared WASM modules evicted from cache.
+    #[must_use]
+    pub fn wasm_cache_evictions(&self) -> u64 {
+        self.wasm_cache.evictions()
     }
 
     /// Encodes the current head `(SavannaBlockHeaderState, SavannaValidState)` into exact
@@ -1880,7 +2161,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             )?;
         let prev_lib = self.header_state.last_final_block_num();
         let prev_block_id = self.header_state.block_id();
-        let prev_header = self.header_state.header().clone();
+        let prev_header = self.header_state.header();
         let prev_timestamp = self.header_state.timestamp();
 
         // 3. Verify Savanna `finality_mroot_claim` (`block.header.action_mroot`) against our
@@ -1977,7 +2258,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`).
         let onblock_trx = build_onblock_transaction(
-            &prev_header,
+            prev_header,
             next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
             pending_block_time_us,
             &prev_block_id,
@@ -2568,47 +2849,54 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 new_feature_activations.push(d);
             }
         }
-        let mut combined_activated = self.header_state.activated_protocol_features().clone();
-        if let Some(ps) = &ps_opt {
-            for f in &ps.activated_protocol_features {
-                combined_activated.insert(Checksum256::from_bytes(f.feature_digest));
+        if !new_feature_activations.is_empty() {
+            let mut combined_activated = self.header_state.activated_protocol_features().clone();
+            if let Some(ps) = &ps_opt {
+                for f in &ps.activated_protocol_features {
+                    combined_activated.insert(Checksum256::from_bytes(f.feature_digest));
+                }
             }
-        }
-        let parent_block_time_us = self
-            .spec
-            .timing
-            .slot_to_timestamp_us(self.header_state.timestamp())
-            .map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: format!("parent slot_to_timestamp_us conversion failed: {e}"),
-            })?;
-        self.features
-            .validate_header_activations(
-                parent_block_time_us,
-                &combined_activated,
-                &new_feature_activations,
-            )
-            .map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: e.to_string(),
-            })?;
-
-        let mut next_features = self.features.clone();
-        for &digest in &new_feature_activations {
-            next_features.activate_digest_at(digest, block_num);
+            let parent_block_time_us = self
+                .spec
+                .timing
+                .slot_to_timestamp_us(self.header_state.timestamp())
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("parent slot_to_timestamp_us conversion failed: {e}"),
+                })?;
+            self.features
+                .validate_header_activations(
+                    parent_block_time_us,
+                    &combined_activated,
+                    &new_feature_activations,
+                )
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: e.to_string(),
+                })?;
         }
 
-        let active_proposer_for_slot = self
+        let mut updated_features: Option<FeatureSet> = if new_feature_activations.is_empty() {
+            None
+        } else {
+            let mut f = self.features.clone();
+            for &digest in &new_feature_activations {
+                f.activate_digest_at(digest, block_num);
+            }
+            Some(f)
+        };
+        let next_features_ref = updated_features.as_ref().unwrap_or(&self.features);
+
+        let active_producers = &self
             .header_state
             .active_proposer_policy_for_block_at(pending_slot, &self.spec.timing)?
-            .clone();
-        let active_producers = active_proposer_for_slot.proposer_schedule.producers.clone();
-        let last_proposed_producers = self
+            .proposer_schedule
+            .producers;
+        let last_proposed_producers = &self
             .header_state
             .last_proposed_proposer_policy()
             .proposer_schedule
-            .producers
-            .clone();
+            .producers;
         let next_proposer_version = self
             .header_state
             .last_proposed_proposer_policy()
@@ -2618,7 +2906,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let prev_lib = self.header_state.last_final_block_num();
         let prev_block_id = self.header_state.block_id();
-        let prev_header = self.header_state.header().clone();
+        let prev_header = self.header_state.header();
         let prev_timestamp = self.header_state.timestamp();
 
         // 4. Open Level-1 RAII `BlockSession` and activate protocol features.
@@ -2637,9 +2925,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let exec_env = BlockExecEnv::new(
             &self.spec,
-            &next_features,
-            &active_producers,
-            &last_proposed_producers,
+            next_features_ref,
+            active_producers,
+            last_proposed_producers,
             next_proposer_version,
             block_num,
             pending_slot,
@@ -2655,8 +2943,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`).
         let onblock_trx = build_onblock_transaction(
-            &prev_header,
-            next_features.is_activated(ProtocolFeature::NoDuplicateDeferredId),
+            prev_header,
+            next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
             pending_block_time_us,
             &prev_block_id,
         )?;
@@ -2694,7 +2982,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 6. Prune expired dedup entries & sync `eosio.prods` authority (`controller.cpp:3404-3405`).
         blk.clear_expired_transactions(pending_block_time_us)?;
-        update_producers_authority(&mut blk, &active_producers)?;
+        update_producers_authority(&mut blk, active_producers)?;
         exec_env.invalidate_permission_caches();
 
         // 7. Execute candidate mempool transactions inside Level-2 RAII undo sessions.
@@ -2882,7 +3170,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 9. Build optional `new_proposer_policy` / `new_finalizer_policy` (`controller.cpp:491-515, 3464-3480`).
         let new_proposer_policy = block_proposals.proposed_schedule.and_then(|producers| {
-            if producers == last_proposed_producers {
+            if producers.as_slice() == last_proposed_producers.as_slice() {
                 None
             } else {
                 Some(ProposerPolicy {
@@ -3098,12 +3386,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let transactions_applied = signed_block.transactions.len() as u32;
         let reversible_depth = self.state.reversible_block_count() as u32;
         let new_lib = applied.new_lib;
+        let prev_features = updated_features
+            .take()
+            .map(|nf| std::mem::replace(&mut self.features, nf));
         let undo_entry = ReversibleBlockUndo {
             block_num,
             block_id: applied.block_id,
             prev_header_state: std::mem::replace(&mut self.header_state, applied.state),
             prev_valid_state: std::mem::replace(&mut self.valid_state, next_valid),
-            prev_features: Some(std::mem::replace(&mut self.features, next_features)),
+            prev_features,
         };
         self.reversible_history.push(undo_entry);
         let lib_block_id = if new_lib > prev_lib && self.deep_event_sink.is_some() {
@@ -3377,12 +3668,14 @@ struct BlockExecEnv<'a> {
     contracts_console: bool,
     deadline_us: u64,
     is_speculative_block: bool,
+    allow_modern_profile: bool,
     cached_global_props: std::cell::RefCell<Option<(ChainConfig, WasmConfig)>>,
     cached_rl_config:
         std::cell::RefCell<Option<Option<antelope_state::types::ResourceLimitsConfigRow>>>,
     cached_rl_limits: std::cell::RefCell<
         HashMap<u64, Option<antelope_state::types::ResourceLimitsRow>, FastBuildHasher>,
     >,
+    cached_whitelisted_intrinsics: std::cell::RefCell<Option<Vec<String>>>,
     auth_cache: crate::host_adapter::BlockAuthCache,
     cached_num_supported_key_types: std::cell::Cell<Option<u32>>,
     cached_tapos: std::cell::RefCell<[(u16, Checksum256); 4]>,
@@ -3443,6 +3736,12 @@ impl<'a> BlockExecEnv<'a> {
         deadline_us: u64,
         is_speculative_block: bool,
     ) -> Self {
+        let allow_modern_profile = features.is_pq_signatures_enabled()
+            || spec
+                .extensions
+                .custom_intrinsics
+                .iter()
+                .any(|n| n == "mldsa_verify" || n == "lms_verify");
         Self {
             spec,
             timing: spec.timing,
@@ -3456,15 +3755,52 @@ impl<'a> BlockExecEnv<'a> {
             contracts_console,
             deadline_us,
             is_speculative_block,
+            allow_modern_profile,
             cached_global_props: std::cell::RefCell::new(None),
             cached_rl_config: std::cell::RefCell::new(None),
             cached_rl_limits: std::cell::RefCell::new(HashMap::with_hasher(FastBuildHasher)),
+            cached_whitelisted_intrinsics: std::cell::RefCell::new(None),
             auth_cache: crate::host_adapter::BlockAuthCache::new(),
             cached_num_supported_key_types: std::cell::Cell::new(None),
             cached_tapos: std::cell::RefCell::new([(0, Checksum256::ZERO); 4]),
             cached_tapos_len: std::cell::Cell::new(0),
             iter_cache_pool: std::cell::RefCell::new(Vec::with_capacity(4)),
         }
+    }
+
+    fn ensure_whitelisted_intrinsics<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+    ) -> Result<(), ChainError> {
+        if self.cached_whitelisted_intrinsics.borrow().is_none() {
+            let loaded = load_whitelisted_intrinsics_for_spec(state, self.spec)?;
+            *self.cached_whitelisted_intrinsics.borrow_mut() = Some(loaded);
+        }
+        Ok(())
+    }
+
+    fn with_cached_whitelisted_intrinsics<R>(
+        &self,
+        f: impl FnOnce(&[&str]) -> Result<R, ChainError>,
+    ) -> Result<R, ChainError> {
+        let guard = self.cached_whitelisted_intrinsics.borrow();
+        let owned = guard.as_ref().expect("whitelisted intrinsics populated");
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        f(&refs)
+    }
+
+    fn with_whitelisted_intrinsics<B: FinalizedBackend, R>(
+        &self,
+        state: &ChainState<B>,
+        f: impl FnOnce(&[&str]) -> Result<R, ChainError>,
+    ) -> Result<R, ChainError> {
+        self.ensure_whitelisted_intrinsics(state)?;
+        self.with_cached_whitelisted_intrinsics(f)
+    }
+
+    #[inline]
+    fn invalidate_whitelisted_intrinsics(&self) {
+        *self.cached_whitelisted_intrinsics.borrow_mut() = None;
     }
 
     #[inline]
@@ -3621,6 +3957,7 @@ impl<'a> BlockExecEnv<'a> {
         *self.cached_global_props.borrow_mut() = None;
         *self.cached_rl_config.borrow_mut() = None;
         self.cached_rl_limits.borrow_mut().clear();
+        *self.cached_whitelisted_intrinsics.borrow_mut() = None;
         self.auth_cache.invalidate_all();
         self.cached_num_supported_key_types.set(None);
     }
@@ -4144,7 +4481,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
             trx,
             context_free_data,
             &trx_id,
-            act,
+            Cow::Borrowed(act),
             act.account,
             Name::EMPTY,
             true,
@@ -4168,7 +4505,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
             trx,
             context_free_data,
             &trx_id,
-            act,
+            Cow::Borrowed(act),
             act.account,
             Name::EMPTY,
             false,
@@ -4325,6 +4662,24 @@ fn execute_transaction_body<B: FinalizedBackend>(
     ))
 }
 
+#[inline]
+fn is_read_only_disallowed_native_action(name: Name) -> bool {
+    static DISALLOWED: OnceLock<[Name; 8]> = OnceLock::new();
+    let list = DISALLOWED.get_or_init(|| {
+        [
+            well_known_name("newaccount"),
+            well_known_name("setcode"),
+            well_known_name("setabi"),
+            well_known_name("updateauth"),
+            well_known_name("deleteauth"),
+            well_known_name("linkauth"),
+            well_known_name("unlinkauth"),
+            well_known_name("canceldelay"),
+        ]
+    });
+    list.contains(&name)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_action_tree<B: FinalizedBackend>(
     state: &mut ChainState<B>,
@@ -4333,7 +4688,7 @@ fn execute_action_tree<B: FinalizedBackend>(
     trx: &Transaction,
     context_free_data: &[Vec<u8>],
     trx_id: &Checksum256,
-    act: &Action,
+    act: Cow<'_, Action>,
     initial_receiver: Name,
     sender: Name,
     context_free: bool,
@@ -4468,8 +4823,13 @@ fn execute_action_tree<B: FinalizedBackend>(
     let mut inline_queue: Vec<(Action, Name, u32)> = Vec::new();
 
     // Exact Spring `apply_context::exec` FIFO notification loop (`apply_context.cpp:208-213`).
+    let mut act_slot = Some(act);
     let mut idx = 0usize;
     while idx < notified_queue.len() {
+        let act: &Action = act_slot
+            .as_ref()
+            .expect("action remains live for all notified recipients")
+            .as_ref();
         let action_t0 = Instant::now();
         let (cur_receiver, cur_ordinal, cur_creator, cur_sender) = notified_queue.get(idx);
         idx += 1;
@@ -4493,19 +4853,7 @@ fn execute_action_tree<B: FinalizedBackend>(
         let is_native_eosio = cur_receiver == EOSIO_ACCOUNT && act.account == EOSIO_ACCOUNT;
         let mut skip_wasm = false;
         let receiver_meta_post_native = if is_native_eosio {
-            if read_only
-                && matches!(
-                    act.name.to_string().as_str(),
-                    "newaccount"
-                        | "setcode"
-                        | "setabi"
-                        | "updateauth"
-                        | "deleteauth"
-                        | "linkauth"
-                        | "unlinkauth"
-                        | "canceldelay"
-                )
-            {
+            if read_only && is_read_only_disallowed_native_action(act.name) {
                 return Err(ChainError::ValidationFailed {
                     block_num: env.block_num,
                     reason: format!("{} not allowed in read-only transaction", act.name),
@@ -4514,8 +4862,6 @@ fn execute_action_tree<B: FinalizedBackend>(
             let is_setcode = act.name == well_known_name("setcode");
             let native_out = if is_setcode {
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
-                let wl_owned = load_whitelisted_intrinsics_for_spec(state, env.spec)?;
-                let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
                 let custom_intrinsics_refs: Vec<&str> = env
                     .spec
                     .extensions
@@ -4524,33 +4870,36 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .map(String::as_str)
                     .collect();
                 let setcode_profile = peek_setcode_profile(act);
-                let validator = |code: &[u8]| -> Result<(), ChainError> {
-                    let hash = antelope_crypto::sha256(code);
-                    WasmFrontend::for_wasmi()
-                        .validate_for_profile(
-                            setcode_profile,
-                            hash,
-                            code,
-                            ValidationMode::Setcode,
-                            &wasm_cfg_for_setcode,
-                            &wl_refs,
-                            &custom_intrinsics_refs,
-                        )
-                        .map(|_| ())
-                        .map_err(|e| ChainError::ValidationFailed {
-                            block_num: env.block_num,
-                            reason: format!("setcode WASM validation failed: {e}"),
-                        })
-                };
-                let mut native_ctx = NativeActionCtx {
-                    state,
-                    features: env.features,
-                    block_num: env.block_num,
-                    pending_block_time_us: env.pending_block_time_us,
-                    pending_block_slot: env.pending_slot.as_u32(),
-                    wasm_validator: Some(&validator),
-                };
-                dispatch_native_action_for_spec(&mut native_ctx, env.spec, cur_receiver, act)?
+                env.ensure_whitelisted_intrinsics(state)?;
+                env.with_cached_whitelisted_intrinsics(|wl_refs| {
+                    let validator = |code: &[u8]| -> Result<(), ChainError> {
+                        let hash = antelope_crypto::sha256(code);
+                        WasmFrontend::for_wasmi()
+                            .validate_for_profile(
+                                setcode_profile,
+                                hash,
+                                code,
+                                ValidationMode::Setcode,
+                                &wasm_cfg_for_setcode,
+                                wl_refs,
+                                &custom_intrinsics_refs,
+                            )
+                            .map(|_| ())
+                            .map_err(|e| ChainError::ValidationFailed {
+                                block_num: env.block_num,
+                                reason: format!("setcode WASM validation failed: {e}"),
+                            })
+                    };
+                    let mut native_ctx = NativeActionCtx {
+                        state,
+                        features: env.features,
+                        block_num: env.block_num,
+                        pending_block_time_us: env.pending_block_time_us,
+                        pending_block_slot: env.pending_slot.as_u32(),
+                        wasm_validator: Some(&validator),
+                    };
+                    dispatch_native_action_for_spec(&mut native_ctx, env.spec, cur_receiver, act)
+                })?
             } else {
                 let mut native_ctx = NativeActionCtx {
                     state,
@@ -4590,28 +4939,25 @@ fn execute_action_tree<B: FinalizedBackend>(
         };
 
         // 2. Contract WASM execution (`apply_context.cpp:95-109`).
-        //    Zero-copy fast path: check `wasm_cache` BEFORE touching `state.get_code` or
-        //    `load_whitelisted_intrinsics_for_spec` so 99.999% cache hits allocate ZERO WASM
-        //    bytes and ZERO intrinsic `String`s!
+        //    Zero-copy fast path: probe `wasm_cache` ONCE (`FastBuildHasher`) BEFORE touching
+        //    `state.get_code` or `whitelisted_intrinsics`, resolving both the LRU slot and
+        //    `needs_savepoint` in a single lookup so cache hits allocate ZERO WASM bytes, ZERO
+        //    intrinsic `String`s, and ZERO redundant hash lookups!
         if !skip_wasm && receiver_meta_post_native.code_hash != [0u8; 32] {
             executed_wasm = true;
             let code_hash = Checksum256::from_bytes(receiver_meta_post_native.code_hash);
             let (cfg, wasm_cfg) = env.global_props(state)?;
-            let allow_modern_profile = env.features.is_pq_signatures_enabled()
-                || env
-                    .spec
-                    .extensions
-                    .custom_intrinsics
-                    .iter()
-                    .any(|n| n == "mldsa_verify" || n == "lms_verify");
+            let allow_modern_profile = env.allow_modern_profile;
 
-            let was_hit = wasm_cache.is_cached(
-                code_hash,
-                receiver_meta_post_native.vm_type,
-                receiver_meta_post_native.vm_version,
-                &wasm_cfg,
-            );
-            if !was_hit {
+            let (slot_idx, needs_savepoint, was_hit) = if let Some((slot, savepoint)) = wasm_cache
+                .lookup_cached_slot(
+                    code_hash,
+                    receiver_meta_post_native.vm_type,
+                    receiver_meta_post_native.vm_version,
+                    &wasm_cfg,
+                ) {
+                (slot, savepoint, true)
+            } else {
                 let code_row = state
                     .get_code(
                         &receiver_meta_post_native.code_hash,
@@ -4622,8 +4968,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                         block_num: env.block_num,
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
-                let wl_owned = load_whitelisted_intrinsics_for_spec(state, env.spec)?;
-                let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
                 let custom_refs: Vec<&str> = env
                     .spec
                     .extensions
@@ -4631,18 +4975,21 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .iter()
                     .map(String::as_str)
                     .collect();
-                wasm_cache.prepare_on_miss(
-                    code_hash,
-                    receiver_meta_post_native.vm_type,
-                    receiver_meta_post_native.vm_version,
-                    &code_row.code,
-                    &wasm_cfg,
-                    &wl_refs,
-                    &custom_refs,
-                    allow_modern_profile,
-                    env.block_num,
-                )?;
-            }
+                let (slot, savepoint) = env.with_whitelisted_intrinsics(state, |wl_refs| {
+                    wasm_cache.prepare_on_miss(
+                        code_hash,
+                        receiver_meta_post_native.vm_type,
+                        receiver_meta_post_native.vm_version,
+                        &code_row.code,
+                        &wasm_cfg,
+                        wl_refs,
+                        &custom_refs,
+                        allow_modern_profile,
+                        env.block_num,
+                    )
+                })?;
+                (slot, savepoint, false)
+            };
 
             let invocation = ApplyInvocation {
                 receiver: cur_receiver,
@@ -4657,11 +5004,6 @@ fn execute_action_tree<B: FinalizedBackend>(
             // `NegativeMemoryGrowFallback` (Wasmtime native-guard-page module containing
             // `memory.grow` without software bounds). Skipping unnecessary nested frames keeps
             // `same_frame_live` hot across actions within a transaction!
-            let needs_savepoint = wasm_cache.needs_negative_grow_savepoint(
-                code_hash,
-                receiver_meta_post_native.vm_type,
-                receiver_meta_post_native.vm_version,
-            );
             if needs_savepoint {
                 state.start_session(antelope_state::UndoLevel::Transaction);
             }
@@ -4701,7 +5043,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 .with_already_notified_slice(notified_names.as_slice())
                 .with_auth_cache(&env.auth_cache);
                 let mut runtime = HostRuntime::new(backend);
-                let res = wasm_cache.execute_cached(
+                let res = wasm_cache.execute_cached_slot(
+                    slot_idx,
                     code_hash,
                     receiver_meta_post_native.vm_type,
                     receiver_meta_post_native.vm_version,
@@ -4744,8 +5087,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                         block_num: env.block_num,
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
-                let wl_owned = load_whitelisted_intrinsics_for_spec(state, env.spec)?;
-                let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
                 let custom_refs: Vec<&str> = env
                     .spec
                     .extensions
@@ -4753,16 +5094,18 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .iter()
                     .map(String::as_str)
                     .collect();
-                wasm_cache.reprepare_software_bounds_fallback(
-                    code_hash,
-                    receiver_meta_post_native.vm_type,
-                    receiver_meta_post_native.vm_version,
-                    &code_row.code,
-                    &wasm_cfg,
-                    &wl_refs,
-                    &custom_refs,
-                    env.block_num,
-                )?;
+                let fb_slot = env.with_whitelisted_intrinsics(state, |wl_refs| {
+                    wasm_cache.reprepare_software_bounds_fallback(
+                        code_hash,
+                        receiver_meta_post_native.vm_type,
+                        receiver_meta_post_native.vm_version,
+                        &code_row.code,
+                        &wasm_cfg,
+                        wl_refs,
+                        &custom_refs,
+                        env.block_num,
+                    )
+                })?;
                 let backend = ApplyHostBackend::with_caches(
                     state,
                     iterator_caches,
@@ -4796,7 +5139,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 .with_already_notified_slice(notified_names.as_slice())
                 .with_auth_cache(&env.auth_cache);
                 let mut runtime = HostRuntime::new(backend);
-                let res = wasm_cache.execute_cached(
+                let res = wasm_cache.execute_cached_slot(
+                    fb_slot,
                     code_hash,
                     receiver_meta_post_native.vm_type,
                     receiver_meta_post_native.vm_version,
@@ -4819,9 +5163,10 @@ fn execute_action_tree<B: FinalizedBackend>(
 
             if privileged {
                 // A privileged contract may call `set_blockchain_parameters_packed`,
-                // `set_wasm_parameters_packed`, or `set_resource_limits`.
+                // `set_wasm_parameters_packed`, `set_resource_limits`, or protocol feature hooks.
                 env.invalidate_global_props();
                 env.invalidate_resource_caches();
+                env.invalidate_whitelisted_intrinsics();
             }
 
             match exec_res {
@@ -4983,6 +5328,14 @@ fn execute_action_tree<B: FinalizedBackend>(
             code_sequence: VarUint32(first_code_seq),
             abi_sequence: VarUint32(first_abi_seq),
         };
+        let trace_act = if idx == notified_queue.len() {
+            act_slot
+                .take()
+                .expect("action live for final recipient")
+                .into_owned()
+        } else {
+            act.clone()
+        };
         let trace = ActionTrace {
             action_ordinal: cur_ordinal,
             creator_action_ordinal: cur_creator,
@@ -4993,7 +5346,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             },
             receipt: Some(receipt),
             receiver: cur_receiver,
-            act: act.clone(),
+            act: trace_act,
             context_free,
             console,
             trx_id: *trx_id,
@@ -5022,6 +5375,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             });
         }
         for (cfa_act, cfa_sender, cfa_creator) in cfa_inline_queue {
+            let cfa_account = cfa_act.account;
             execute_action_tree(
                 state,
                 wasm_cache,
@@ -5029,8 +5383,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 trx,
                 context_free_data,
                 trx_id,
-                &cfa_act,
-                cfa_act.account,
+                Cow::Owned(cfa_act),
+                cfa_account,
                 cfa_sender,
                 true,
                 read_only,
@@ -5044,6 +5398,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             )?;
         }
         for (inl_act, inl_sender, inl_creator) in inline_queue {
+            let inl_account = inl_act.account;
             execute_action_tree(
                 state,
                 wasm_cache,
@@ -5051,8 +5406,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 trx,
                 context_free_data,
                 trx_id,
-                &inl_act,
-                inl_act.account,
+                Cow::Owned(inl_act),
+                inl_account,
                 inl_sender,
                 false,
                 read_only,
@@ -5721,5 +6076,626 @@ mod tests {
             "commitment hook must receive non-empty mutations even with emit_ship_deltas=false"
         );
         assert_eq!(*fired_noship, *fired_ship);
+    }
+
+    #[test]
+    fn prepared_module_lru_enforces_cap_evicts_lru_order_and_handles_shrink() {
+        // Capacity 1 boundary (including zero clamping -> 1).
+        let mut lru1: PreparedModuleLru<u32, u32> = PreparedModuleLru::new(0);
+        assert_eq!(lru1.capacity(), 1);
+        let (s1, ev1) = lru1.insert(1, 10);
+        assert!(ev1.is_none());
+        assert_eq!(lru1.get_slot_promote(s1, &1), Some(&10));
+        let (s2, ev2) = lru1.insert(2, 20);
+        assert_eq!(ev2, Some((1, 10)));
+        assert_eq!(lru1.len(), 1);
+        assert_eq!(lru1.evictions(), 1);
+        assert!(!lru1.contains_key(&1));
+        assert_eq!(lru1.get_slot_promote(s2, &2), Some(&20));
+
+        // Capacity 3: verify LRU order, promotion on get/slot lookup, replace without eviction, and shrink.
+        let mut lru: PreparedModuleLru<u32, u32> = PreparedModuleLru::new(3);
+        let (slot_a, _) = lru.insert(10, 100);
+        let (_slot_b, _) = lru.insert(20, 200);
+        let (_slot_c, _) = lru.insert(30, 300);
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.evictions(), 0);
+
+        // Promote key 10 to MRU -> LRU order is now [10 (MRU), 30, 20 (LRU)].
+        assert_eq!(lru.get_slot_promote(slot_a, &10), Some(&100));
+
+        // Inserting 40 must evict 20 (the LRU tail), keeping 10 and 30!
+        let (_slot_d, ev) = lru.insert(40, 400);
+        assert_eq!(ev, Some((20, 200)));
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.evictions(), 1);
+        assert!(!lru.contains_key(&20));
+        assert!(lru.contains_key(&10));
+        assert!(lru.contains_key(&30));
+        assert!(lru.contains_key(&40));
+
+        // Replacing existing key 30 updates value & promotes to MRU without evicting.
+        let (_, ev_rep) = lru.insert(30, 301);
+        assert!(ev_rep.is_none());
+        assert_eq!(lru.evictions(), 1);
+        assert_eq!(lru.get_promote(&30), Some(&301));
+
+        // Order is now [30 (MRU), 40, 10 (LRU)]. Shrinking capacity to 1 must evict 10 and 40!
+        lru.set_capacity(1);
+        assert_eq!(lru.capacity(), 1);
+        assert_eq!(lru.len(), 1);
+        assert_eq!(lru.evictions(), 3);
+        assert!(lru.contains_key(&30));
+        assert!(!lru.contains_key(&40));
+        assert!(!lru.contains_key(&10));
+    }
+
+    fn build_stateful_tag_wasm(tag: u32) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let push_section = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
+            out.push(id);
+            let mut len = payload.len();
+            loop {
+                let mut byte = (len & 0x7F) as u8;
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(payload);
+        };
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        };
+
+        // Section 1: Type
+        // 0: (i32, i32) -> ()                            [set_action_return_value]
+        // 1: (i64, i64, i64, i64, i32, i32) -> i32       [db_store_i64]
+        // 2: (i64, i64, i64) -> ()                       [apply]
+        let type_sec = vec![
+            3, 0x60, 2, 0x7F, 0x7F, 0, 0x60, 6, 0x7E, 0x7E, 0x7E, 0x7E, 0x7F, 0x7F, 1, 0x7F, 0x60,
+            3, 0x7E, 0x7E, 0x7E, 0,
+        ];
+        push_section(&mut wasm, 1, &type_sec);
+
+        // Section 2: Import
+        let mut imp_sec = vec![2];
+        push_str(&mut imp_sec, "env");
+        push_str(&mut imp_sec, "set_action_return_value");
+        imp_sec.extend_from_slice(&[0x00, 0]);
+        push_str(&mut imp_sec, "env");
+        push_str(&mut imp_sec, "db_store_i64");
+        imp_sec.extend_from_slice(&[0x00, 1]);
+        push_section(&mut wasm, 2, &imp_sec);
+
+        // Section 3: Function (fn 2 = apply -> type 2)
+        push_section(&mut wasm, 3, &[1, 2]);
+
+        // Section 5: Memory (min 1, max 2)
+        push_section(&mut wasm, 5, &[1, 0x01, 1, 2]);
+
+        // Section 7: Export ("apply" = func 2, "memory" = mem 0)
+        let mut exp_sec = vec![2];
+        push_str(&mut exp_sec, "apply");
+        exp_sec.extend_from_slice(&[0x00, 2]);
+        push_str(&mut exp_sec, "memory");
+        exp_sec.extend_from_slice(&[0x02, 0]);
+        push_section(&mut wasm, 7, &exp_sec);
+
+        // Section 10: Code
+        // db_store_i64(scope=receiver, table=1, payer=receiver, id=action, ptr=0, len=4); drop;
+        // set_action_return_value(0, 4);
+        let body: Vec<u8> = vec![
+            0, // 0 local decls
+            0x20, 0x00, // local.get 0 (receiver)
+            0x42, 0x01, // i64.const 1 (table)
+            0x20, 0x00, // local.get 0 (payer = receiver)
+            0x20, 0x02, // local.get 2 (action = primary key)
+            0x41, 0x00, // i32.const 0 (ptr)
+            0x41, 0x04, // i32.const 4 (len)
+            0x10, 0x01, // call 1 (db_store_i64)
+            0x1A, // drop
+            0x41, 0x00, // i32.const 0
+            0x41, 0x04, // i32.const 4
+            0x10, 0x00, // call 0 (set_action_return_value)
+            0x0B, // end
+        ];
+        let mut code_sec = vec![1, body.len() as u8];
+        code_sec.extend_from_slice(&body);
+        push_section(&mut wasm, 10, &code_sec);
+
+        // Section 11: Data (active segment at mem[0..4] = tag.to_le_bytes())
+        let mut data_sec = vec![1, 0x00, 0x41, 0x00, 0x0B, 4];
+        data_sec.extend_from_slice(&tag.to_le_bytes());
+        push_section(&mut wasm, 11, &data_sec);
+
+        wasm
+    }
+
+    #[test]
+    fn bounded_wasm_cache_lru_evicts_at_cap_and_reexecutes_with_identical_state_root() {
+        use crate::authority::well_known_name;
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType,
+            FinalityExtension, KeyWeight, PermissionLevel, SignedTransaction, TransactionHeader,
+            VarUint32,
+        };
+        use antelope_state::ReversibleLimits;
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, CodeRow,
+            DynamicGlobalPropertyRow, GlobalPropertyRow, KeyWeight as StateKeyWeight,
+            PermissionRow, ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
+        };
+
+        let prod_a = well_known_name("proda");
+        let alice = well_known_name("alice");
+        let contract_names = [
+            well_known_name("c1"),
+            well_known_name("c2"),
+            well_known_name("c3"),
+            well_known_name("c4"),
+            well_known_name("c5"),
+        ];
+        let contract_wasms: Vec<(Name, Vec<u8>, Checksum256)> = contract_names
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| {
+                let bytes = build_stateful_tag_wasm(0xC0DE_0001 + i as u32);
+                let hash = antelope_crypto::sha256(&bytes);
+                (name, bytes, hash)
+            })
+            .collect();
+
+        let sk_a = PrivateKey::from_k1_bytes([0x11u8; 32]).unwrap();
+        let sk_alice = PrivateKey::from_k1_bytes([0x33u8; 32]).unwrap();
+
+        let fin_sk = BlsSecretKey::from_seed(&[0x5Au8; 32]).unwrap();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-0".to_owned(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256([0x88u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "lru-cache-unit".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_controller = |tier: ExecutionTier, cache_dir: Option<PathBuf>| {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: default_chain_config(),
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            let rl_cfg = ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            };
+            blk.put_resource_limits_config(&rl_cfg).unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+
+            for (acct, key_opt, code_opt) in [
+                (EOSIO_ACCOUNT, None, None),
+                (well_known_name("eosio.prods"), None, None),
+                (prod_a, Some(sk_a.public_key()), None),
+                (alice, Some(sk_alice.public_key()), None),
+            ]
+            .into_iter()
+            .chain(
+                contract_wasms
+                    .iter()
+                    .map(|(n, bytes, hash)| (*n, None, Some((bytes.as_slice(), *hash)))),
+            ) {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                let (code_hash, code_seq) = match code_opt {
+                    Some((bytes, hash)) => {
+                        blk.put_code(&CodeRow {
+                            code_hash: *hash.as_bytes(),
+                            vm_type: 0,
+                            vm_version: 0,
+                            code: bytes.to_vec(),
+                            code_ref_count: 1,
+                            first_block_used: 100,
+                        })
+                        .unwrap();
+                        (*hash.as_bytes(), 1u64)
+                    }
+                    None => ([0u8; 32], 0u64),
+                };
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: code_seq,
+                    abi_sequence: 0,
+                    code_hash,
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let state_pk = wire_pubkey_to_state(&pk);
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: state_pk,
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                antelope_state::StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+            SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+                spec.clone(),
+                state,
+                tier,
+                cache_dir,
+            )
+            .unwrap()
+        };
+
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(sk_a.clone());
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let mk_tx = |contract: Name, act_name: &str| {
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: exp_sec,
+                    ref_block_num: 100,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: contract,
+                    name: well_known_name(act_name),
+                    authorization: vec![PermissionLevel {
+                        actor: alice,
+                        permission: well_known_name("active"),
+                    }],
+                    data: Vec::new(),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+            let sig = sk_alice.sign_digest(&digest).unwrap();
+            PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap()
+        };
+
+        // Produce 2 reference blocks on an unbounded-cap Wasmi producer:
+        // Block 101: invokes all 5 distinct contracts [c1, c2, c3, c4, c5].
+        // Block 102: re-invokes evicted contracts [c1, c2, c3] + repeated hot hits [c1, c3].
+        let mut producer = build_controller(ExecutionTier::Wasmi, None);
+        assert_eq!(
+            producer.wasm_cache_capacity(),
+            DEFAULT_PREPARED_MODULE_CACHE_CAP
+        );
+        let blk101 = producer
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(101),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![
+                        mk_tx(contract_names[0], "r1a"),
+                        mk_tx(contract_names[1], "r1b"),
+                        mk_tx(contract_names[2], "r1c"),
+                        mk_tx(contract_names[3], "r1d"),
+                        mk_tx(contract_names[4], "r1e"),
+                    ],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce block 101");
+        assert_eq!(
+            blk101.included_trx_ids.len(),
+            5,
+            "rejected={:?}",
+            blk101.rejected_transactions
+        );
+        assert_eq!(producer.wasm_cache_stats().cached_modules, 5);
+        assert_eq!(producer.wasm_cache_evictions(), 0);
+
+        let blk102 = producer
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(102),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![
+                        mk_tx(contract_names[0], "r2a"),
+                        mk_tx(contract_names[1], "r2b"),
+                        mk_tx(contract_names[2], "r2c"),
+                        mk_tx(contract_names[0], "r2d"),
+                        mk_tx(contract_names[2], "r2e"),
+                    ],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce block 102");
+        assert_eq!(blk102.included_trx_ids.len(), 5);
+        assert_eq!(producer.wasm_cache_stats().misses, 5);
+        assert_eq!(producer.wasm_cache_stats().hits, 5);
+
+        struct TempCacheDir(PathBuf);
+        impl Drop for TempCacheDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tiered_cache_dir = TempCacheDir(std::env::temp_dir().join(format!(
+            "antelope_chain_lru_tiered_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(&tiered_cache_dir.0).expect("create temp aclr cache dir");
+
+        // Apply the exact same 2 blocks on tight cap=2 bounded-LRU controllers across ALL tiers
+        // (Wasmi, Winch, Tiered with on-disk `.aclr` cache_dir, Lockstep): verify strict cap
+        // enforcement, LRU evictions, transparent re-prepare on evicted contracts, AND bit-exact
+        // consensus & state-root parity!
+        for tier in [
+            ExecutionTier::Wasmi,
+            ExecutionTier::Winch,
+            ExecutionTier::Tiered,
+            ExecutionTier::Lockstep,
+        ] {
+            let cache_dir = (tier == ExecutionTier::Tiered).then(|| tiered_cache_dir.0.clone());
+            let mut bounded = build_controller(tier, cache_dir);
+            bounded.set_wasm_cache_capacity(2);
+            assert_eq!(bounded.wasm_cache_capacity(), 2);
+
+            let out101 = bounded
+                .apply_block_detailed(&blk101.raw_signed_block)
+                .unwrap_or_else(|e| panic!("tier {tier} block 101 failed: {e}"));
+            assert_eq!(out101.outcome.block_id, blk101.detailed.outcome.block_id);
+            assert_eq!(
+                out101.outcome.action_mroot,
+                blk101.detailed.outcome.action_mroot
+            );
+            assert_eq!(out101.strong_digest, blk101.detailed.strong_digest);
+            assert_eq!(out101.validation_mroot, blk101.detailed.validation_mroot);
+            assert_eq!(out101.write_set, blk101.detailed.write_set);
+            assert_eq!(out101.ship_deltas, blk101.detailed.ship_deltas);
+            assert_eq!(bounded.wasm_cache_stats().cached_modules, 2);
+            assert_eq!(bounded.wasm_cache_stats().misses, 5);
+            assert_eq!(bounded.wasm_cache_evictions(), 3);
+
+            // After block 101 ([c1..c5] with cap=2), cache holds [c5 (MRU), c4 (LRU)].
+            // Block 102 runs [c1 (miss, evict c4), c2 (miss, evict c5), c3 (miss, evict c1),
+            // c1 (miss, evict c2), c3 (HIT!)] -> 4 misses, 1 hit, 4 more evictions (total 7)!
+            let out102 = bounded
+                .apply_block_detailed(&blk102.raw_signed_block)
+                .unwrap_or_else(|e| panic!("tier {tier} block 102 failed: {e}"));
+            assert_eq!(out102.outcome.block_id, blk102.detailed.outcome.block_id);
+            assert_eq!(
+                out102.outcome.action_mroot,
+                blk102.detailed.outcome.action_mroot
+            );
+            assert_eq!(out102.strong_digest, blk102.detailed.strong_digest);
+            assert_eq!(out102.validation_mroot, blk102.detailed.validation_mroot);
+            assert_eq!(out102.write_set, blk102.detailed.write_set);
+            assert_eq!(out102.ship_deltas, blk102.detailed.ship_deltas);
+            assert_eq!(bounded.wasm_cache_stats().cached_modules, 2);
+            assert_eq!(bounded.wasm_cache_stats().misses, 9);
+            assert_eq!(bounded.wasm_cache_stats().hits, 1);
+            assert_eq!(bounded.wasm_cache_evictions(), 7);
+        }
     }
 }

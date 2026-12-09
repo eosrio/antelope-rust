@@ -31,7 +31,7 @@ mod tiered;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use antelope_softfloat::INJECTED_MODULE_NAME;
@@ -48,8 +48,8 @@ use thiserror::Error;
 use wasmtime::{Engine, ExternType, InstancePre, Module};
 
 use crate::config_builder::{
-    DEFAULT_POOL_SLOTS, PoolingRuntimeSettings, SharedCompilerSettings,
-    build_cranelift_runtime_engine, build_winch_runtime_engine, compute_config_fingerprint,
+    PoolingRuntimeSettings, SharedCompilerSettings, build_cranelift_runtime_engine,
+    build_winch_runtime_engine, compute_config_fingerprint,
 };
 use crate::epoch::EpochDriver;
 use crate::host_bridge::{
@@ -92,10 +92,6 @@ pub const CRANELIFT_ENGINE_ID: &str = "wasmtime-cranelift-oop-51+";
 pub const TIERED_ENGINE_ID: &str = "wasmtime-tiered-51+";
 
 const MAX_CACHED_INSTANCES_PER_MODULE: usize = 4;
-/// Maximum idle cached `Store`s retained across ALL prepared modules sharing one Wasmtime
-/// pooling [`Engine`], always leaving at least 8 free pool slots for active executions,
-/// `start`-section contracts, and memory-growing fresh instantiations (`pbench::mem`).
-const MAX_ENGINE_CACHED_INSTANCES: usize = (DEFAULT_POOL_SLOTS as usize).saturating_sub(8);
 
 /// Configuration errors raised when a [`WasmtimeEngineConfig`] violates a required
 /// Wasmtime/Winch safety or determinism invariant.
@@ -449,15 +445,32 @@ pub(crate) struct EnginePoolRegistry {
     live_cached: Arc<AtomicUsize>,
     pools: Mutex<VecDeque<Weak<Mutex<Vec<PooledInstance>>>>>,
     max_cached: usize,
+    total_slots: u32,
 }
 
 impl EnginePoolRegistry {
-    pub(crate) fn new(max_cached: usize) -> Self {
+    pub(crate) fn new(total_slots: u32, max_cached: usize) -> Self {
         Self {
             live_cached: Arc::new(AtomicUsize::new(0)),
             pools: Mutex::new(VecDeque::new()),
             max_cached,
+            total_slots,
         }
+    }
+
+    #[inline]
+    pub(crate) fn max_cached(&self) -> usize {
+        self.max_cached
+    }
+
+    #[inline]
+    pub(crate) fn total_slots(&self) -> u32 {
+        self.total_slots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_cached_count(&self) -> usize {
+        self.live_cached.load(Ordering::Relaxed)
     }
 
     pub(crate) fn register_pool(&self, pool: &ModuleInstancePool) {
@@ -657,8 +670,95 @@ pub(crate) fn build_compiled_backend(
     })
 }
 
+/// Holds the temporary Winch [`CompiledBackend`] for a cold [`WasmtimeTier::Tiered`] module
+/// until background out-of-process Cranelift promotion completes, then drops the entire Winch
+/// compiled module (`InstancePre`, compiled code, linker closures, and `instance_pool`) so both
+/// tiers are never retained in RAM simultaneously.
+struct TieredWinchHolder {
+    dropped: AtomicBool,
+    winch: Mutex<Option<Arc<CompiledBackend>>>,
+}
+
+impl TieredWinchHolder {
+    fn new(winch: CompiledBackend) -> Self {
+        Self {
+            dropped: AtomicBool::new(false),
+            winch: Mutex::new(Some(Arc::new(winch))),
+        }
+    }
+
+    #[inline]
+    fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
+    }
+
+    /// Releases the superseded Winch [`CompiledBackend`] outside the mutex. Idempotent and
+    /// lock-free once already dropped.
+    #[inline]
+    fn release(&self) {
+        if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        let taken = match self.winch.lock() {
+            Ok(mut guard) => {
+                self.dropped.store(true, Ordering::Release);
+                guard.take()
+            }
+            Err(poisoned) => {
+                self.dropped.store(true, Ordering::Release);
+                poisoned.into_inner().take()
+            }
+        };
+        if let Some(winch) = taken {
+            // Proactively clear any remaining idle Winch instances so their pooling slots return
+            // immediately even if another thread holds a temporary in-flight execution clone.
+            if let Ok(mut pool) = winch.instance_pool.lock() {
+                pool.clear();
+            }
+            drop(winch);
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> Option<Arc<CompiledBackend>> {
+        if self.dropped.load(Ordering::Acquire) {
+            return None;
+        }
+        match self.winch.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn downgrade_winch(&self) -> Option<Weak<CompiledBackend>> {
+        self.winch
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::downgrade))
+    }
+}
+
+enum ActiveBackendRef<'a> {
+    Borrowed(&'a CompiledBackend),
+    OwnedWinch(Arc<CompiledBackend>),
+}
+
+impl std::ops::Deref for ActiveBackendRef<'_> {
+    type Target = CompiledBackend;
+
+    #[inline]
+    fn deref(&self) -> &CompiledBackend {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::OwnedWinch(arc) => arc,
+        }
+    }
+}
+
 enum PreparedBackend {
     Compiled(CompiledBackend),
+    TieredCold(Arc<TieredWinchHolder>),
     InterpreterFallback { wasmi_module: WasmiPreparedModule },
 }
 
@@ -738,6 +838,43 @@ impl WasmtimePreparedModule {
         &self.initial_data_segments
     }
 
+    /// Releases the superseded Winch [`CompiledBackend`] (`InstancePre`, compiled module, and
+    /// Winch instance pool) as soon as background Cranelift promotion succeeds.
+    #[inline]
+    fn release_superseded_winch_if_promoted(&self) {
+        if let PreparedBackend::TieredCold(holder) = &*self.backend
+            && !holder.is_dropped()
+            && self
+                .promotion_slot
+                .as_ref()
+                .and_then(|slot| slot.get())
+                .is_some_and(|outcome| matches!(outcome, PromotionOutcome::Promoted(_)))
+        {
+            holder.release();
+        }
+    }
+
+    /// Returns `true` if this prepared module currently retains a live Winch compiled backend in
+    /// RAM. Under [`WasmtimeTier::Tiered`], returns `false` once Cranelift promotion finishes and
+    /// drops the superseded Winch artifact.
+    #[must_use]
+    pub fn has_live_winch_backend(&self) -> bool {
+        self.release_superseded_winch_if_promoted();
+        match &*self.backend {
+            PreparedBackend::Compiled(_) => self.compiled_tier == WasmtimeTier::WinchBaseline,
+            PreparedBackend::TieredCold(holder) => !holder.is_dropped(),
+            PreparedBackend::InterpreterFallback { .. } => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn winch_backend_weak(&self) -> Option<Weak<CompiledBackend>> {
+        match &*self.backend {
+            PreparedBackend::TieredCold(holder) => holder.downgrade_winch(),
+            PreparedBackend::Compiled(_) | PreparedBackend::InterpreterFallback { .. } => None,
+        }
+    }
+
     /// Returns the actual compilation tier currently backing this prepared module (`WinchBaseline`
     /// while running on Winch or after OOP Cranelift fallback; `CraneliftOptimizing` once a
     /// verified `.cwasm` artifact is loaded or promoted in the background).
@@ -749,6 +886,7 @@ impl WasmtimePreparedModule {
             .and_then(|slot| slot.get())
             .is_some_and(|outcome| matches!(outcome, PromotionOutcome::Promoted(_)))
         {
+            self.release_superseded_winch_if_promoted();
             return WasmtimeTier::CraneliftOptimizing;
         }
         self.compiled_tier
@@ -765,10 +903,16 @@ impl WasmtimePreparedModule {
         if self.compiled_tier == WasmtimeTier::CraneliftOptimizing {
             return true;
         }
-        self.promotion_slot
+        if self
+            .promotion_slot
             .as_ref()
             .and_then(|slot| slot.get())
             .is_some_and(|outcome| matches!(outcome, PromotionOutcome::Promoted(_)))
+        {
+            self.release_superseded_winch_if_promoted();
+            return true;
+        }
+        false
     }
 
     /// Returns `true` if OOP Cranelift compilation timed out, failed, or was skipped due to
@@ -809,14 +953,18 @@ impl WasmtimePreparedModule {
     pub fn cached_instance_count(&self) -> usize {
         match &*self.backend {
             PreparedBackend::Compiled(primary) => {
-                let active = match &self.promotion_slot {
-                    Some(slot) => match slot.get() {
-                        Some(PromotionOutcome::Promoted(promoted)) => promoted,
-                        _ => primary,
-                    },
-                    None => primary,
-                };
-                active.instance_pool.lock().map_or(0, |pool| pool.len())
+                primary.instance_pool.lock().map_or(0, |pool| pool.len())
+            }
+            PreparedBackend::TieredCold(holder) => {
+                if let Some(PromotionOutcome::Promoted(promoted)) =
+                    self.promotion_slot.as_ref().and_then(|slot| slot.get())
+                {
+                    holder.release();
+                    return promoted.instance_pool.lock().map_or(0, |pool| pool.len());
+                }
+                holder.get().map_or(0, |winch| {
+                    winch.instance_pool.lock().map_or(0, |pool| pool.len())
+                })
             }
             PreparedBackend::InterpreterFallback { wasmi_module } => {
                 wasmi_module.cached_instance_count()
@@ -843,6 +991,11 @@ impl PreparedModule for WasmtimePreparedModule {
     }
 }
 
+struct PendingWinchPromotion {
+    slot: Weak<OnceLock<PromotionOutcome>>,
+    holder: Weak<TieredWinchHolder>,
+}
+
 /// Real Wasmtime `51.0.0` [`WasmEngine`] supporting Winch single-pass baseline compilation,
 /// synchronous out-of-process Cranelift optimization, and live non-blocking Winch -> background
 /// out-of-process Cranelift hot-contract tiering.
@@ -850,14 +1003,19 @@ impl PreparedModule for WasmtimePreparedModule {
 pub struct WasmtimeEngine {
     config: WasmtimeEngineConfig,
     winch_engine: Engine,
+    winch_pooling: PoolingRuntimeSettings,
     winch_pool_registry: Arc<EnginePoolRegistry>,
     cranelift_engine: Option<Engine>,
+    cranelift_pooling: Option<PoolingRuntimeSettings>,
     cranelift_pool_registry: Option<Arc<EnginePoolRegistry>>,
     config_fingerprint: [u8; 32],
     epoch_driver: Arc<EpochDriver>,
     wasmi_fallback: WasmiEngine,
     oop_cache: Arc<OopCraneliftCache>,
     tiered_worker: Option<Arc<TieredCompilerWorker>>,
+    pending_winch_promotions: Arc<Mutex<Vec<PendingWinchPromotion>>>,
+    pending_winch_count: Arc<AtomicUsize>,
+    last_reaped_tiered_completions: Arc<AtomicU64>,
     compiler_bin: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
 }
@@ -866,6 +1024,8 @@ impl fmt::Debug for WasmtimeEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WasmtimeEngine")
             .field("config", &self.config)
+            .field("winch_pooling", &self.winch_pooling)
+            .field("cranelift_pooling", &self.cranelift_pooling)
             .field("config_fingerprint", &hex::encode(self.config_fingerprint))
             .field("epoch_driver", &self.epoch_driver)
             .field("tiered_stats", &self.tiered_stats())
@@ -885,21 +1045,34 @@ impl WasmtimeEngine {
             })?;
 
         let settings = config.shared_settings();
-        let pooling = PoolingRuntimeSettings::for_wasm_config(wasm_cfg);
-        let winch_engine = build_winch_runtime_engine(settings, pooling)?;
-        let winch_pool_registry = Arc::new(EnginePoolRegistry::new(MAX_ENGINE_CACHED_INSTANCES));
-        let (cranelift_engine, cranelift_pool_registry, config_fingerprint) = match config.tier {
-            WasmtimeTier::WinchBaseline => {
-                let fp = compute_config_fingerprint(settings, &winch_engine);
-                (None, None, fp)
-            }
+        let primary_pooling = PoolingRuntimeSettings::for_wasm_config(wasm_cfg);
+        let winch_pooling = match config.tier {
+            WasmtimeTier::WinchBaseline => primary_pooling,
             WasmtimeTier::CraneliftOptimizing | WasmtimeTier::Tiered => {
-                let cl_engine = build_cranelift_runtime_engine(settings, pooling)?;
-                let fp = compute_config_fingerprint(settings, &cl_engine);
-                let cl_reg = Arc::new(EnginePoolRegistry::new(MAX_ENGINE_CACHED_INSTANCES));
-                (Some(cl_engine), Some(cl_reg), fp)
+                PoolingRuntimeSettings::lean_winch_for_wasm_config(wasm_cfg)
             }
         };
+        let winch_engine = build_winch_runtime_engine(settings, winch_pooling)?;
+        let winch_pool_registry = Arc::new(EnginePoolRegistry::new(
+            winch_pooling.total_slots,
+            winch_pooling.max_engine_cached_instances(),
+        ));
+        let (cranelift_engine, cranelift_pooling, cranelift_pool_registry, config_fingerprint) =
+            match config.tier {
+                WasmtimeTier::WinchBaseline => {
+                    let fp = compute_config_fingerprint(settings, &winch_engine);
+                    (None, None, None, fp)
+                }
+                WasmtimeTier::CraneliftOptimizing | WasmtimeTier::Tiered => {
+                    let cl_engine = build_cranelift_runtime_engine(settings, primary_pooling)?;
+                    let fp = compute_config_fingerprint(settings, &cl_engine);
+                    let cl_reg = Arc::new(EnginePoolRegistry::new(
+                        primary_pooling.total_slots,
+                        primary_pooling.max_engine_cached_instances(),
+                    ));
+                    (Some(cl_engine), Some(primary_pooling), Some(cl_reg), fp)
+                }
+            };
 
         let mut engines_for_epoch = vec![winch_engine.clone()];
         if let Some(ref cl) = cranelift_engine {
@@ -941,14 +1114,19 @@ impl WasmtimeEngine {
         Ok(Self {
             config,
             winch_engine,
+            winch_pooling,
             winch_pool_registry,
             cranelift_engine,
+            cranelift_pooling,
             cranelift_pool_registry,
             config_fingerprint,
             epoch_driver,
             wasmi_fallback,
             oop_cache,
             tiered_worker,
+            pending_winch_promotions: Arc::new(Mutex::new(Vec::new())),
+            pending_winch_count: Arc::new(AtomicUsize::new(0)),
+            last_reaped_tiered_completions: Arc::new(AtomicU64::new(0)),
             compiler_bin: None,
             cache_dir: None,
         })
@@ -997,10 +1175,105 @@ impl WasmtimeEngine {
         self.config_fingerprint
     }
 
+    /// Tracks a newly enqueued cold `Tiered` module so its superseded Winch artifact is dropped
+    /// promptly as soon as background Cranelift promotion completes (even if the module itself is
+    /// not called again immediately).
+    fn register_pending_winch_promotion(
+        &self,
+        slot: &Arc<OnceLock<PromotionOutcome>>,
+        holder: &Arc<TieredWinchHolder>,
+    ) {
+        match slot.get() {
+            Some(PromotionOutcome::Promoted(_)) => {
+                holder.release();
+                return;
+            }
+            Some(PromotionOutcome::Failed(_)) => return,
+            None => {}
+        }
+        let mut to_release = Vec::new();
+        if let Ok(mut pending) = self.pending_winch_promotions.lock() {
+            pending.retain(|entry| {
+                let Some(s) = entry.slot.upgrade() else {
+                    return false;
+                };
+                let Some(h) = entry.holder.upgrade() else {
+                    return false;
+                };
+                match s.get() {
+                    Some(PromotionOutcome::Promoted(_)) => {
+                        to_release.push(h);
+                        false
+                    }
+                    Some(PromotionOutcome::Failed(_)) => false,
+                    None => true,
+                }
+            });
+            pending.push(PendingWinchPromotion {
+                slot: Arc::downgrade(slot),
+                holder: Arc::downgrade(holder),
+            });
+            self.pending_winch_count
+                .store(pending.len(), Ordering::Release);
+        }
+        for h in to_release {
+            h.release();
+        }
+    }
+
+    /// Lock-free fast-path sweep releasing superseded Winch compiled backends for any `Tiered`
+    /// modules whose background OOP Cranelift promotion completed.
+    #[inline]
+    fn reap_promoted_winch_backends(&self) {
+        if self.pending_winch_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Some(ref worker) = self.tiered_worker else {
+            return;
+        };
+        let stats = worker.stats();
+        let completed = stats.promoted.saturating_add(stats.fallbacks);
+        if completed == self.last_reaped_tiered_completions.load(Ordering::Acquire) {
+            return;
+        }
+        self.reap_promoted_winch_backends_slow(completed);
+    }
+
+    #[cold]
+    fn reap_promoted_winch_backends_slow(&self, completed: u64) {
+        let mut to_release = Vec::new();
+        if let Ok(mut pending) = self.pending_winch_promotions.lock() {
+            pending.retain(|entry| {
+                let Some(slot) = entry.slot.upgrade() else {
+                    return false;
+                };
+                let Some(holder) = entry.holder.upgrade() else {
+                    return false;
+                };
+                match slot.get() {
+                    Some(PromotionOutcome::Promoted(_)) => {
+                        to_release.push(holder);
+                        false
+                    }
+                    Some(PromotionOutcome::Failed(_)) => false,
+                    None => true,
+                }
+            });
+            self.pending_winch_count
+                .store(pending.len(), Ordering::Release);
+            self.last_reaped_tiered_completions
+                .fetch_max(completed, Ordering::Release);
+        }
+        for holder in to_release {
+            holder.release();
+        }
+    }
+
     /// Returns cumulative background tiering telemetry (`queued`, `promoted`, `fallbacks`,
     /// `cache_hits`). Returns all zeroes on non-tiered engines.
     #[must_use]
     pub fn tiered_stats(&self) -> TieredCompileStats {
+        self.reap_promoted_winch_backends();
         self.tiered_worker
             .as_ref()
             .map_or_else(TieredCompileStats::default, |worker| worker.stats())
@@ -1195,6 +1468,7 @@ impl WasmEngine for WasmtimeEngine {
                 })
             }
             WasmtimeTier::Tiered => {
+                self.reap_promoted_winch_backends();
                 let cl_engine =
                     self.cranelift_engine
                         .as_ref()
@@ -1266,9 +1540,10 @@ impl WasmEngine for WasmtimeEngine {
                     Arc::clone(&initial_data),
                 )?;
 
+                let winch_pool = Arc::clone(&winch_backend.instance_pool);
+                let winch_holder = Arc::new(TieredWinchHolder::new(winch_backend));
                 let promotion_slot = {
                     let slot = Arc::new(OnceLock::new());
-                    let winch_pool = Arc::clone(&winch_backend.instance_pool);
                     worker.enqueue(TieredCompileJob {
                         settings: self.config.shared_settings(),
                         expected_config_fingerprint: self.config_fingerprint,
@@ -1282,6 +1557,7 @@ impl WasmEngine for WasmtimeEngine {
                         promotion_slot: Arc::clone(&slot),
                         winch_pool,
                     });
+                    self.register_pending_winch_promotion(&slot, &winch_holder);
                     Some(slot)
                 };
 
@@ -1299,7 +1575,7 @@ impl WasmEngine for WasmtimeEngine {
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
                     initial_data_segments,
-                    backend: Arc::new(PreparedBackend::Compiled(winch_backend)),
+                    backend: Arc::new(PreparedBackend::TieredCold(winch_holder)),
                     promotion_slot,
                 })
             }
@@ -1316,118 +1592,151 @@ impl WasmEngine for WasmtimeEngine {
             return Ok(ExecutionOutcome::Trapped(trap));
         }
 
-        match &*module.backend {
+        self.reap_promoted_winch_backends();
+
+        let (active, running_pre_promotion_winch) = match &*module.backend {
             PreparedBackend::InterpreterFallback { wasmi_module } => {
-                self.wasmi_fallback.execute(wasmi_module, invocation, host)
+                return self.wasmi_fallback.execute(wasmi_module, invocation, host);
             }
             PreparedBackend::Compiled(primary_compiled) => {
-                let (active, running_pre_promotion_winch) = match &module.promotion_slot {
-                    Some(slot) => match slot.get() {
-                        Some(PromotionOutcome::Promoted(promoted)) => (promoted.as_ref(), false),
-                        _ => (primary_compiled, true),
-                    },
-                    None => (primary_compiled, false),
-                };
-
-                if let Some(init_pages) = active.declared_initial_pages
-                    && init_pages > invocation.max_pages
+                (ActiveBackendRef::Borrowed(primary_compiled), false)
+            }
+            PreparedBackend::TieredCold(holder) => {
+                if let Some(PromotionOutcome::Promoted(promoted)) =
+                    module.promotion_slot.as_ref().and_then(|slot| slot.get())
                 {
-                    return Ok(ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
-                        offset: u64::from(invocation.max_pages) * (WASM_PAGE_BYTES as u64),
-                        len: u64::from(init_pages - invocation.max_pages)
-                            * (WASM_PAGE_BYTES as u64),
-                    }));
-                }
-
-                let can_reuse = self.config.winch.reuse_instances && !module.has_start;
-                let count_host_q7 =
-                    module.call_depth_policy.count_env_host_calls && module.env_import_in_table;
-                let has_native_mem_bounds = module.internal_exports.mem_bytes_global.is_none();
-                let action_raw = invocation.action.as_u64();
-                let skip_pool_pop =
-                    has_native_mem_bounds && active.is_known_grow_action(action_raw);
-                let cached = if can_reuse && !skip_pool_pop {
-                    active
-                        .instance_pool
-                        .lock()
-                        .ok()
-                        .and_then(|mut pool| pool.pop().map(|p| p.inst))
+                    holder.release();
+                    (ActiveBackendRef::Borrowed(promoted.as_ref()), false)
+                } else if let Some(winch) = holder.get() {
+                    (ActiveBackendRef::OwnedWinch(winch), true)
+                } else if let Some(PromotionOutcome::Promoted(promoted)) =
+                    module.promotion_slot.as_ref().and_then(|slot| slot.get())
+                {
+                    (ActiveBackendRef::Borrowed(promoted.as_ref()), false)
                 } else {
-                    None
-                };
-                let mut inst = match cached {
-                    Some(inst) => inst,
-                    None => {
-                        let has_start = !can_reuse && module.has_start;
-                        let mut attempt = 0u32;
-                        loop {
-                            match instantiate_fresh(
-                                &active.engine,
-                                &self.epoch_driver,
-                                &active.instance_pre,
-                                &active.exports,
-                                &module.internal_exports,
-                                active.declared_initial_pages,
-                                active.declared_max_pages,
-                                count_host_q7,
-                                has_start,
-                                invocation,
-                                host,
-                            )? {
-                                InstantiateOutcome::Ready(fresh) => break fresh,
-                                InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
-                                InstantiateOutcome::PoolExhausted(reason) => {
-                                    // Evict idle cached instances from other modules sharing this
-                                    // engine's pooling allocator and retry before reporting error.
-                                    if attempt < DEFAULT_POOL_SLOTS
-                                        && active.pool_registry.evict_up_to(4) > 0
-                                    {
-                                        attempt += 1;
-                                        continue;
-                                    }
-                                    return Err(EngineError::InstantiationFailed { reason });
-                                }
+                    return Err(EngineError::InstantiationFailed {
+                        reason: "tiered module missing both Winch and promoted Cranelift backends"
+                            .to_owned(),
+                    });
+                }
+            }
+        };
+
+        if let Some(init_pages) = active.declared_initial_pages
+            && init_pages > invocation.max_pages
+        {
+            return Ok(ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
+                offset: u64::from(invocation.max_pages) * (WASM_PAGE_BYTES as u64),
+                len: u64::from(init_pages - invocation.max_pages) * (WASM_PAGE_BYTES as u64),
+            }));
+        }
+
+        let can_reuse = self.config.winch.reuse_instances && !module.has_start;
+        let count_host_q7 =
+            module.call_depth_policy.count_env_host_calls && module.env_import_in_table;
+        let has_native_mem_bounds = module.internal_exports.mem_bytes_global.is_none();
+        let action_raw = invocation.action.as_u64();
+        let skip_pool_pop = has_native_mem_bounds && active.is_known_grow_action(action_raw);
+        let cached = if can_reuse && !skip_pool_pop {
+            active
+                .instance_pool
+                .lock()
+                .ok()
+                .and_then(|mut pool| pool.pop().map(|p| p.inst))
+        } else {
+            None
+        };
+        let mut inst = match cached {
+            Some(inst) => inst,
+            None => {
+                let has_start = !can_reuse && module.has_start;
+                let max_evict_attempts = active.pool_registry.total_slots().max(1);
+                let mut attempt = 0u32;
+                loop {
+                    match instantiate_fresh(
+                        &active.engine,
+                        &self.epoch_driver,
+                        &active.instance_pre,
+                        &active.exports,
+                        &module.internal_exports,
+                        active.declared_initial_pages,
+                        active.declared_max_pages,
+                        count_host_q7,
+                        has_start,
+                        invocation,
+                        host,
+                    )? {
+                        InstantiateOutcome::Ready(fresh) => break fresh,
+                        InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
+                        InstantiateOutcome::PoolExhausted(reason) => {
+                            // Evict idle cached instances from other modules sharing this
+                            // engine's pooling allocator and retry before reporting error.
+                            if attempt < max_evict_attempts
+                                && active.pool_registry.evict_up_to(4) > 0
+                            {
+                                attempt += 1;
+                                continue;
                             }
+                            return Err(EngineError::InstantiationFailed { reason });
                         }
                     }
-                };
+                }
+            }
+        };
 
-                let result = execute_on_instance(
-                    &mut inst,
-                    &self.epoch_driver,
-                    active.declared_initial_pages,
-                    &active.initial_data,
-                    module.may_shrink_memory,
-                    invocation,
-                    host,
-                );
+        let result = execute_on_instance(
+            &mut inst,
+            &self.epoch_driver,
+            active.declared_initial_pages,
+            &active.initial_data,
+            module.may_shrink_memory,
+            invocation,
+            host,
+        );
 
-                let obsolete_winch = running_pre_promotion_winch && module.is_cranelift_promoted();
-                if can_reuse && !obsolete_winch && result.is_ok() {
-                    if inst.is_reusable(active.declared_initial_pages, module.may_shrink_memory) {
-                        active.pool_registry.evict_to_budget(&active.instance_pool);
-                        if let Ok(mut pool) = active.instance_pool.lock()
-                            && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
-                        {
+        let obsolete_winch = running_pre_promotion_winch && module.is_cranelift_promoted();
+        if can_reuse && !obsolete_winch && result.is_ok() {
+            if inst.is_reusable(active.declared_initial_pages, module.may_shrink_memory) {
+                let per_module_cap =
+                    MAX_CACHED_INSTANCES_PER_MODULE.min(active.pool_registry.max_cached());
+                if per_module_cap > 0 {
+                    active.pool_registry.evict_to_budget(&active.instance_pool);
+                    let mut promoted_during_push = false;
+                    if let Ok(mut pool) = active.instance_pool.lock()
+                        && pool.len() < per_module_cap
+                    {
+                        // Lock-free re-check under `pool` lock (never calling `holder.release()`
+                        // while holding `pool` to keep lock ordering strictly `holder -> pool`).
+                        let promoted_now = running_pre_promotion_winch
+                            && module
+                                .promotion_slot
+                                .as_ref()
+                                .and_then(|slot| slot.get())
+                                .is_some_and(|out| matches!(out, PromotionOutcome::Promoted(_)));
+                        if promoted_now {
+                            promoted_during_push = true;
+                        } else {
                             let lease = active.pool_registry.acquire_lease();
                             pool.push(PooledInstance {
                                 inst,
                                 _lease: lease,
                             });
                         }
-                    } else if has_native_mem_bounds
-                        && inst.memory.is_some_and(|mem| {
-                            mem.size(&inst.store) as u32
-                                > active.declared_initial_pages.unwrap_or(0)
-                        })
-                    {
-                        active.record_grow_action(action_raw);
+                    }
+                    if promoted_during_push {
+                        module.release_superseded_winch_if_promoted();
                     }
                 }
-
-                result
+            } else if has_native_mem_bounds
+                && inst.memory.is_some_and(|mem| {
+                    mem.size(&inst.store) as u32 > active.declared_initial_pages.unwrap_or(0)
+                })
+            {
+                active.record_grow_action(action_raw);
             }
         }
+
+        result
     }
 }
 
@@ -1456,6 +1765,10 @@ mod tests {
     };
 
     use super::*;
+    use crate::config_builder::{
+        DEFAULT_POOL_SLOTS, LEAN_WINCH_LINEAR_MEMORY_KEEP_RESIDENT, LEAN_WINCH_POOL_SLOTS,
+        POOL_LINEAR_MEMORY_KEEP_RESIDENT,
+    };
 
     fn mem_arg(offset: u64, align: u32) -> MemArg {
         MemArg {
@@ -3170,5 +3483,323 @@ mod tests {
         assert_eq!(i32::from_le_bytes(ret[4..8].try_into().unwrap()), 2_500);
         assert_eq!(i32::from_le_bytes(ret[8..12].try_into().unwrap()), -1);
         assert_eq!(i32::from_le_bytes(ret[12..16].try_into().unwrap()), 4_096);
+    }
+
+    fn build_tagged_return_contract(tag: u32) -> Vec<u8> {
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+        m.section(&types);
+        let mut imports = ImportSection::new();
+        imports.import("env", "set_action_return_value", EntityType::Function(0));
+        m.section(&imports);
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        m.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(2),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 1);
+        exports.export("memory", ExportKind::Memory, 0);
+        m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(tag as i32));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(4));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+        m.finish()
+    }
+
+    #[test]
+    fn tiered_and_cranelift_use_lean_winch_pool_and_1mib_primary_keep_resident() {
+        let cfg = WasmConfig::default();
+
+        // WinchBaseline: single primary 32-slot x 1 MiB pool (no Cranelift engine).
+        let winch = WasmtimeEngine::winch(&cfg).expect("winch engine");
+        assert_eq!(winch.winch_pooling.total_slots, DEFAULT_POOL_SLOTS);
+        assert_eq!(
+            winch.winch_pooling.linear_memory_keep_resident,
+            POOL_LINEAR_MEMORY_KEEP_RESIDENT
+        );
+        assert_eq!(POOL_LINEAR_MEMORY_KEEP_RESIDENT, 1024 * 1024);
+        assert_eq!(winch.winch_pool_registry.total_slots(), DEFAULT_POOL_SLOTS);
+        assert_eq!(winch.winch_pool_registry.max_cached(), 24);
+        assert!(winch.cranelift_pooling.is_none());
+
+        // Tiered & CraneliftOptimizing: lean 4-slot x 256 KiB Winch + primary 32-slot x 1 MiB Cranelift.
+        for engine in [
+            WasmtimeEngine::tiered(&cfg).expect("tiered engine"),
+            WasmtimeEngine::cranelift(&cfg).expect("cranelift engine"),
+        ] {
+            assert_eq!(engine.winch_pooling.total_slots, LEAN_WINCH_POOL_SLOTS);
+            assert_eq!(LEAN_WINCH_POOL_SLOTS, 4);
+            assert_eq!(
+                engine.winch_pooling.linear_memory_keep_resident,
+                LEAN_WINCH_LINEAR_MEMORY_KEEP_RESIDENT
+            );
+            assert_eq!(LEAN_WINCH_LINEAR_MEMORY_KEEP_RESIDENT, 256 * 1024);
+            assert_eq!(
+                engine.winch_pool_registry.total_slots(),
+                LEAN_WINCH_POOL_SLOTS
+            );
+            assert_eq!(engine.winch_pool_registry.max_cached(), 2);
+
+            let cl_pool = engine.cranelift_pooling.expect("cranelift pooling present");
+            assert_eq!(cl_pool.total_slots, DEFAULT_POOL_SLOTS);
+            assert_eq!(
+                cl_pool.linear_memory_keep_resident,
+                POOL_LINEAR_MEMORY_KEEP_RESIDENT
+            );
+            let cl_reg = engine
+                .cranelift_pool_registry
+                .as_ref()
+                .expect("cranelift pool registry");
+            assert_eq!(cl_reg.total_slots(), DEFAULT_POOL_SLOTS);
+            assert_eq!(cl_reg.max_cached(), 24);
+
+            // Combined resident linear-memory slab cap = 32 MiB + 1 MiB = 33 MiB (vs 256 MiB before).
+            let total_pinned_linear_bytes = (engine.winch_pooling.total_slots as usize)
+                * engine.winch_pooling.linear_memory_keep_resident
+                + (cl_pool.total_slots as usize) * cl_pool.linear_memory_keep_resident;
+            assert_eq!(total_pinned_linear_bytes, 33 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn tiered_drops_superseded_winch_backend_and_pool_after_cranelift_promotion() {
+        let Ok(bin) = crate::oop_compiler::resolve_compiler_binary(None) else {
+            // Integration test `adversarial_tiered` enforces unconditional execution via CARGO_BIN_EXE.
+            return;
+        };
+
+        let cfg = WasmConfig::default();
+        let rw_active = rewrite(
+            &build_tagged_return_contract(0xA11C_0001),
+            SoftFloatPlacement::InModulePureWasm,
+            &cfg,
+        );
+        let rw_idle = rewrite(
+            &build_tagged_return_contract(0xA11C_0002),
+            SoftFloatPlacement::InModulePureWasm,
+            &cfg,
+        );
+
+        let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+        tiered_cfg.cranelift.compile_timeout_ms = 30_000;
+        let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
+            .expect("tiered engine")
+            .with_compiler_bin(bin);
+
+        let prep_active = tiered.prepare(&rw_active).expect("prepare active");
+        let prep_idle = tiered.prepare(&rw_idle).expect("prepare idle");
+        assert!(prep_active.has_live_winch_backend());
+        assert!(prep_idle.has_live_winch_backend());
+
+        let weak_active_winch = prep_active
+            .winch_backend_weak()
+            .expect("tiered cold module holds Winch backend pre-promotion");
+        let weak_idle_winch = prep_idle
+            .winch_backend_weak()
+            .expect("idle tiered cold module holds Winch backend pre-promotion");
+        assert!(weak_active_winch.strong_count() >= 1);
+        assert!(weak_idle_winch.strong_count() >= 1);
+
+        // Execute `prep_active` pre-promotion on Winch so a Winch pooled instance is live.
+        let inv = test_invocation("alice", "ping", &cfg);
+        let mut rt_pre = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        assert_eq!(
+            tiered.execute(&prep_active, &inv, &mut rt_pre).unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(
+            rt_pre.backend().return_value.as_slice(),
+            &0xA11C_0001u32.to_le_bytes()
+        );
+
+        // Wait for background OOP Cranelift promotion of BOTH contracts.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while Instant::now() < deadline && tiered.tiered_stats().promoted < 2 {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            tiered.tiered_stats().promoted >= 2,
+            "expected both contracts promoted, stats={:?}",
+            tiered.tiered_stats()
+        );
+
+        // Even BEFORE executing `prep_idle` again, `tiered_stats()` reaped its superseded Winch
+        // backend so BOTH Winch `CompiledBackend`s (`InstancePre` + Winch `Module` + pool) are gone!
+        assert_eq!(
+            weak_idle_winch.strong_count(),
+            0,
+            "idle promoted contract must drop superseded Winch CompiledBackend immediately"
+        );
+        assert_eq!(
+            weak_active_winch.strong_count(),
+            0,
+            "active promoted contract must drop superseded Winch CompiledBackend immediately"
+        );
+        assert!(!prep_active.has_live_winch_backend());
+        assert!(!prep_idle.has_live_winch_backend());
+        assert!(prep_active.is_cranelift_promoted());
+        assert!(prep_idle.is_cranelift_promoted());
+        assert_eq!(
+            tiered.winch_pool_registry.live_cached_count(),
+            0,
+            "all lean Winch pooling slots must be released after promotion"
+        );
+
+        // Subsequent execution runs on promoted Cranelift with identical output and zero Winch slots.
+        let mut rt_post = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        assert_eq!(
+            tiered.execute(&prep_active, &inv, &mut rt_post).unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(
+            rt_post.backend().return_value.as_slice(),
+            &0xA11C_0001u32.to_le_bytes()
+        );
+        assert_eq!(tiered.winch_pool_registry.live_cached_count(), 0);
+        assert_eq!(
+            tiered
+                .cranelift_pool_registry
+                .as_ref()
+                .expect("cl reg")
+                .live_cached_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tiered_lean_winch_pool_evicts_over_32_contracts_and_grows_above_1mib_keep_resident() {
+        let cfg = WasmConfig::default();
+        // Point compiler binary to a nonexistent path so all 48 contracts stay on Tiered's lean
+        // 4-slot x 256 KiB Winch pool (12x oversubscription!), proving eviction never errors.
+        let tiered = WasmtimeEngine::tiered(&cfg)
+            .expect("tiered engine")
+            .with_compiler_bin("/nonexistent/antelope-cranelift-compiler");
+        let total_contracts = (DEFAULT_POOL_SLOTS as usize) + 16;
+
+        let prepared: Vec<WasmtimePreparedModule> = (0..total_contracts)
+            .map(|i| {
+                let rw = rewrite(
+                    &build_tagged_return_contract(0xB000_0000 + i as u32),
+                    SoftFloatPlacement::InModulePureWasm,
+                    &cfg,
+                );
+                tiered.prepare(&rw).expect("prepare tiered contract")
+            })
+            .collect();
+
+        for _round in 0..2 {
+            for (i, prep) in prepared.iter().enumerate() {
+                let inv = test_invocation("alice", "ping", &cfg);
+                let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+                assert_eq!(
+                    tiered.execute(prep, &inv, &mut rt).expect("execute"),
+                    ExecutionOutcome::Completed
+                );
+                assert_eq!(
+                    rt.backend().return_value.as_slice(),
+                    &(0xB000_0000 + i as u32).to_le_bytes()
+                );
+                assert!(
+                    tiered.winch_pool_registry.live_cached_count()
+                        <= tiered.winch_pool_registry.max_cached(),
+                    "lean Winch live cached instances must stay within max_cached budget"
+                );
+            }
+        }
+
+        // Verify repeated `pbench::mem`-style `memory.grow` past `POOL_LINEAR_MEMORY_KEEP_RESIDENT`
+        // (growing 1 -> 32 pages = 2 MiB, writing high page, and asserting clean zero-fill on next call).
+        let mut grow_m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+        grow_m.section(&types);
+        let mut imports = ImportSection::new();
+        imports.import("env", "set_action_return_value", EntityType::Function(0));
+        grow_m.section(&imports);
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        grow_m.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(64),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        grow_m.section(&mems);
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 1);
+        exports.export("memory", ExportKind::Memory, 0);
+        grow_m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        // Grow by 31 pages (total 32 pages = 2 MiB > 1 MiB keep_resident), read word at 2 MiB - 4
+        // (must be 0 on every fresh run!), then dirty it with 0xDEAD_BEEF and return the prior word + new size.
+        let high_addr: i32 = 32 * 65_536 - 4;
+        body.instruction(&Instruction::I32Const(31));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(high_addr));
+        body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(high_addr));
+        body.instruction(&Instruction::I32Const(0xDEAD_BEEFu32 as i32));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(4));
+        body.instruction(&Instruction::MemorySize(0));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        grow_m.section(&code);
+
+        let grow_rw = rewrite(&grow_m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+        let winch_primary = WasmtimeEngine::winch(&cfg).expect("winch");
+        let prep_winch = winch_primary.prepare(&grow_rw).expect("prep grow winch");
+        let prep_tiered = tiered.prepare(&grow_rw).expect("prep grow tiered");
+        let inv = test_invocation("alice", "mem", &cfg);
+        let expected = [0u32.to_le_bytes(), 32u32.to_le_bytes()].concat();
+        for _ in 0..4 {
+            let mut rt_w = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            assert_eq!(
+                winch_primary.execute(&prep_winch, &inv, &mut rt_w).unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(rt_w.backend().return_value.as_slice(), expected.as_slice());
+
+            let mut rt_t = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            assert_eq!(
+                tiered.execute(&prep_tiered, &inv, &mut rt_t).unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(rt_t.backend().return_value.as_slice(), expected.as_slice());
+        }
     }
 }
