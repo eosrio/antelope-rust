@@ -1712,11 +1712,30 @@ fn assert_block_log_matches(dir: &Path, first: u32, last: u32, blocks: &[Generat
     }
 }
 
+fn copy_dir_recursive(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create copy target dir");
+    for entry in std::fs::read_dir(from).expect("read dir to copy") {
+        let entry = entry.expect("dir entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy file");
+        }
+    }
+}
+
+/// PRR-054 strict ordering, crash simulation: the controller defers every finalized-state
+/// commit until the node has appended and fsynced the finalized blocks to the block log. A
+/// block log append failure on the block that completes a 25-block LIB batch must therefore
+/// stop the node with the committed state still at or below the block log tip, so the next
+/// startup needs no gap repair at all (it replays the block log above the committed state).
 #[tokio::test]
-async fn prr054_block_log_append_failure_stops_node_and_restart_repairs_gap_from_fork_db() {
+async fn prr054_block_log_append_failure_stops_node_before_state_passes_block_log() {
     let tmp = TempDir::new().unwrap();
     let fixture = TestChainFixture::create(tmp.path(), 0x75);
     let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    assert_eq!(blocks[25].lib_num, 124);
     assert_eq!(blocks[26].block_num, 127);
     assert_eq!(blocks[26].lib_num, 125);
     assert_eq!(blocks[29].lib_num, 128);
@@ -1734,10 +1753,15 @@ async fn prr054_block_log_append_failure_stops_node_and_restart_repairs_gap_from
             .expect("apply block <= 126");
     }
     assert_eq!(handle.block_log_last_block_num(), 124);
+    assert_eq!(
+        handle.committed_lib_block_num(),
+        100,
+        "24 pending finalized blocks stay inside the deferred commit batch"
+    );
 
-    // Block #127 finalizes #125: the controller commits the 25-block LIB batch to MDBX, then the
-    // block log append of #125 fails (disk error). The node must stop instead of continuing
-    // with a block log that silently stopped growing.
+    // Block #127 finalizes #125 and completes the 25-block batch, but the block log append of
+    // #125 fails (disk error). With strict ordering the state commit never runs: the node stops
+    // with the committed state still at #100.
     handle.inject_block_log_append_failures_for_test(1);
     let err = handle
         .apply_raw_block(blocks[26].raw_bytes.clone())
@@ -1759,6 +1783,12 @@ async fn prr054_block_log_append_failure_stops_node_and_restart_repairs_gap_from
         .critical_failure()
         .expect("critical failure recorded");
     assert_eq!(failure.thread, "antelope-chain-writer");
+    assert_eq!(
+        handle.committed_lib_block_num(),
+        100,
+        "state must not be committed after a failed block log append"
+    );
+    assert!(handle.committed_lib_block_num() <= handle.block_log_durable_tip());
     assert!(
         handle
             .apply_raw_block(blocks[27].raw_bytes.clone())
@@ -1772,31 +1802,70 @@ async fn prr054_block_log_append_failure_stops_node_and_restart_repairs_gap_from
         .expect_err("wait_stopped must report the block log failure");
     assert!(format!("{stop_err:#}").contains("injected block log append failure"));
 
-    // On disk: state LIB #125 is ahead of the block log (#124); fork_db.dat still holds #125.
-    assert_eq!(read_checkpoint_block_num(&node_dir), 125);
+    // On disk: the committed state (#100) is at or below the block log tip (#124), and
+    // fork_db.dat keeps every block above the committed state.
+    let checkpoint = read_checkpoint_block_num(&node_dir);
+    assert_eq!(checkpoint, 100);
     assert_block_log_matches(&node_dir.join("blocks"), 101, 124, &blocks);
+    assert!(
+        checkpoint <= 124,
+        "committed state must never pass the block log tip"
+    );
     let fdb = ForkDbStore::open(node_dir.join("fork_db.dat")).expect("read fork_db.dat");
     let fdb_nums: BTreeSet<u32> = fdb.entries().map(|e| e.block_num).collect();
     assert!(
-        fdb_nums.contains(&125) && fdb_nums.contains(&127),
-        "fork_db.dat must keep blocks above the durable block log tip: {fdb_nums:?}"
+        (101..=127).all(|bn| fdb_nums.contains(&bn)),
+        "fork_db.dat must keep every block above the committed state: {fdb_nums:?}"
     );
 
-    // Restart: the gap #125 is repaired from fork_db.dat before pruning, and the block log keeps
-    // growing contiguously.
+    // (a) No gap repair needed: even WITHOUT fork_db.dat the node restarts from the block log
+    //     alone (a gap would make startup fail with "fork_db.dat cannot fill the gap").
+    let no_fdb_dir = tmp.path().join("fail-stop-node-no-fork-db");
+    copy_dir_recursive(&node_dir, &no_fdb_dir);
+    std::fs::remove_file(no_fdb_dir.join("fork_db.dat")).expect("drop fork_db.dat");
+    let from_log =
+        NodeRuntime::start(fixture.mdbx_runtime_config(no_fdb_dir.clone(), None, None, None))
+            .await
+            .expect("restart needs no gap repair: the block log covers the committed state");
+    assert_eq!(
+        from_log.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 24,
+        }
+    );
+    let head = from_log.head_state().await.expect("head");
+    assert_eq!(head.block_num, 124);
+    assert_eq!(head.block_id, blocks[23].block_id);
+    assert_eq!(from_log.block_log_last_block_num(), 124);
+    for blk in &blocks[24..] {
+        from_log
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block after block-log-only restart");
+    }
+    assert_eq!(from_log.block_log_last_block_num(), 128);
+    from_log.wait_stopped().await.expect("clean stop");
+    assert_block_log_matches(&no_fdb_dir.join("blocks"), 101, 128, &blocks);
+    assert_eq!(read_checkpoint_block_num(&no_fdb_dir), 128);
+
+    // (b) With fork_db.dat the restart also replays the reversible tip back to #127, and the
+    //     block log keeps growing contiguously.
     let resumed =
         NodeRuntime::start(fixture.mdbx_runtime_config(node_dir.clone(), None, None, None))
             .await
-            .expect("restart repairs the block log gap from fork_db.dat");
+            .expect("restart replays the block log and fork_db.dat");
     assert_eq!(
         resumed.boot_mode(),
         &BootMode::Resumed {
             backend: "mdbx",
-            checkpoint_block_num: 125,
-            replayed_fork_db_blocks: 2,
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 27,
         }
     );
     assert_eq!(resumed.block_log_last_block_num(), 125);
+    assert_eq!(resumed.committed_lib_block_num(), 125);
     let head = resumed.head_state().await.expect("head");
     assert_eq!(head.block_num, 127);
     assert_eq!(head.block_id, blocks[26].block_id);
@@ -1804,10 +1873,76 @@ async fn prr054_block_log_append_failure_stops_node_and_restart_repairs_gap_from
         resumed
             .apply_raw_block(blk.raw_bytes.clone())
             .await
-            .expect("apply block after repair");
+            .expect("apply block after restart");
     }
     assert_eq!(resumed.block_log_last_block_num(), 128);
     resumed.wait_stopped().await.expect("clean stop");
+    assert_block_log_matches(&node_dir.join("blocks"), 101, 128, &blocks);
+    assert_eq!(read_checkpoint_block_num(&node_dir), 128);
+}
+
+/// PRR-054 strict ordering, normal path: the committed state LIB trails the consensus LIB
+/// inside the batch window, catches up only once the block log holds (durably) every block it
+/// covers, and a graceful shutdown commits everything up to the consensus LIB.
+#[tokio::test]
+async fn prr054_committed_lib_catches_up_after_block_log_append_and_shutdown_flushes_all() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x78);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    assert_eq!(blocks[26].lib_num, 125);
+    assert_eq!(blocks[29].lib_num, 128);
+
+    let node_dir = tmp.path().join("ordered-node");
+    let handle = NodeRuntime::start(fixture.mdbx_runtime_config(
+        node_dir.clone(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    ))
+    .await
+    .expect("start node");
+    assert_eq!(handle.committed_lib_block_num(), 100);
+    for blk in &blocks {
+        let outcome = handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block");
+        let committed = handle.committed_lib_block_num();
+        assert!(
+            committed <= handle.block_log_durable_tip(),
+            "block #{}: committed state LIB #{committed} passed the durable block log tip #{}",
+            blk.block_num,
+            handle.block_log_durable_tip()
+        );
+        assert!(committed <= outcome.last_irreversible_block_num);
+        let expected = if outcome.last_irreversible_block_num >= 125 {
+            125
+        } else {
+            100
+        };
+        assert_eq!(
+            committed, expected,
+            "block #{}: committed LIB (consensus LIB #{})",
+            blk.block_num, outcome.last_irreversible_block_num
+        );
+    }
+    // The consensus LIB reported to clients is the header-state LIB, ahead of the committed one.
+    let head = handle.head_state().await.expect("head");
+    assert_eq!(head.block_num, 130);
+    assert_eq!(head.last_irreversible_block_num, 128);
+    assert_eq!(handle.committed_lib_block_num(), 125);
+    assert_eq!(handle.block_log_last_block_num(), 128);
+    // fork_db.dat was persisted at the #125 commit and keeps every block above it.
+    let fdb = ForkDbStore::open(node_dir.join("fork_db.dat")).expect("read fork_db.dat");
+    let fdb_nums: BTreeSet<u32> = fdb.entries().map(|e| e.block_num).collect();
+    assert_eq!(fdb_nums, BTreeSet::from([126, 127]));
+
+    handle.wait_stopped().await.expect("clean stop");
+    assert_eq!(
+        read_checkpoint_block_num(&node_dir),
+        128,
+        "graceful shutdown flushes the block log, then commits every deferred finalized block"
+    );
     assert_block_log_matches(&node_dir.join("blocks"), 101, 128, &blocks);
 }
 

@@ -17,6 +17,13 @@
 //!
 //! The marker deliberately has no `Drop` cleanup: an import that returns an error or panics must
 //! leave the marker behind.
+//!
+//! `antelope-state` also keeps an in-DB sentinel (`META_SNAPSHOT_LOADING_KEY`): it is durably
+//! written before the import streams any section rows and cleared atomically with the final
+//! checkpoint. [`ensure_no_incomplete_snapshot_load`] checks it at startup with the same
+//! operator-facing message as the marker file. The two are independent defense in depth: the
+//! marker survives a store whose sentinel write was lost, and the sentinel survives a missing
+//! or deleted marker file (for example a store copied without its sibling marker).
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -24,7 +31,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
+use antelope_state::{ChainState, FinalizedBackend};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::segment_catalog::sync_dir;
 
@@ -158,17 +166,143 @@ pub fn ensure_no_interrupted_snapshot_import(
         state = %state_path.display(),
         "previous snapshot import did not complete; refusing to resume partial state"
     );
-    bail!(
-        "a previous snapshot import into {} did not complete (marker {} is present): the import was interrupted or failed, so the state is incomplete and will not be resumed. Restart with --reset-from-snapshot and --snapshot <PATH_OR_URL> (or [chain].snapshot in --config) to wipe the partial state and import the snapshot again",
-        state_path.display(),
-        marker.display()
-    );
+    Err(interrupted_snapshot_import_error(
+        state_path,
+        &format!("marker {} is present", marker.display()),
+    ))
 }
+
+/// Operator-facing error shared by the marker file and the in-DB sentinel checks: the state at
+/// `state_path` holds an incomplete import (`evidence` names what proved it).
+fn interrupted_snapshot_import_error(state_path: &Path, evidence: &str) -> anyhow::Error {
+    anyhow!(
+        "a previous snapshot import into {} did not complete ({evidence}): the import was interrupted or failed, so the state is incomplete and will not be resumed. Restart with --reset-from-snapshot and --snapshot <PATH_OR_URL> (or [chain].snapshot in --config) to wipe the partial state and import the snapshot again",
+        state_path.display()
+    )
+}
+
+/// Fails closed when the opened state store at `state_path` carries `antelope-state`'s in-DB
+/// snapshot loading sentinel, i.e. a `load_from_v8_snapshot` started but never committed its
+/// final checkpoint (PRR-058).
+///
+/// Uses the same operator-facing message as [`ensure_no_interrupted_snapshot_import`]. With
+/// `reset_from_snapshot` the store is about to be wiped and imported again (the new import
+/// clears the sentinel together with its final checkpoint), so the sentinel is accepted.
+///
+/// # Errors
+///
+/// Returns an operator-facing error when the sentinel is present and `reset_from_snapshot` is
+/// `false`, or when the sentinel cannot be read.
+pub fn ensure_no_incomplete_snapshot_load<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    state_path: &Path,
+    reset_from_snapshot: bool,
+) -> Result<()> {
+    let incomplete = state.has_incomplete_snapshot_load().with_context(|| {
+        format!(
+            "cannot check the snapshot load sentinel; refusing to resume state at {}",
+            state_path.display()
+        )
+    })?;
+    if !incomplete {
+        return Ok(());
+    }
+    if reset_from_snapshot {
+        tracing::warn!(
+            state = %state_path.display(),
+            "previous snapshot import did not complete (in-DB sentinel present); --reset-from-snapshot wipes the partial state and imports again"
+        );
+        return Ok(());
+    }
+    tracing::error!(
+        state = %state_path.display(),
+        "previous snapshot import did not complete (in-DB sentinel present); refusing to resume partial state"
+    );
+    Err(interrupted_snapshot_import_error(
+        state_path,
+        INCOMPLETE_LOAD_SENTINEL_EVIDENCE,
+    ))
+}
+
+/// Evidence string reported when the in-DB sentinel (rather than the marker file) is present.
+const INCOMPLETE_LOAD_SENTINEL_EVIDENCE: &str =
+    "the state store still carries the in-progress snapshot load sentinel";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use antelope_state::{ReversibleLimits, SnapshotInput};
+    use std::io::Read;
     use tempfile::TempDir;
+
+    /// Raw (decompressed) bytes of the minimal Telos testnet v8 snapshot fixture.
+    fn fixture_snapshot_raw() -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz",
+        );
+        let gz = fs::read(&path).expect("read snapshot fixture");
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(gz.as_slice())
+            .read_to_end(&mut raw)
+            .expect("decompress snapshot fixture");
+        raw
+    }
+
+    #[test]
+    fn prr058_in_db_sentinel_refuses_resume_with_marker_message_until_reset() {
+        let raw = fixture_snapshot_raw();
+        let state_path = Path::new("data").join("state.redb");
+
+        // A complete import leaves no sentinel: resume is allowed.
+        let mut complete = ChainState::new_in_memory(ReversibleLimits::default());
+        complete
+            .load_from_v8_snapshot(SnapshotInput::Bytes(&raw))
+            .expect("complete import");
+        ensure_no_incomplete_snapshot_load(&complete, &state_path, false)
+            .expect("completed import resumes");
+
+        // Interrupted import: the snapshot stream ends half way through (crash, truncated or
+        // corrupt download). The state layer has already persisted its loading sentinel.
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+        st.load_from_v8_snapshot(SnapshotInput::Bytes(&raw[..raw.len() / 2]))
+            .expect_err("truncated snapshot must fail to import");
+        assert!(st.has_incomplete_snapshot_load().unwrap());
+
+        let err = ensure_no_incomplete_snapshot_load(&st, &state_path, false)
+            .expect_err("store with the in-DB sentinel must not be resumed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!(
+                "a previous snapshot import into {} did not complete (",
+                state_path.display()
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains(INCOMPLETE_LOAD_SENTINEL_EVIDENCE), "{msg}");
+        assert!(
+            msg.contains("Restart with --reset-from-snapshot and --snapshot <PATH_OR_URL>"),
+            "{msg}"
+        );
+
+        // Same operator message as the marker file, apart from the evidence clause.
+        let tmp = TempDir::new().unwrap();
+        let marker_state = tmp.path().join("state.redb");
+        drop(SnapshotImportMarker::begin(&marker_state).unwrap());
+        let marker_msg = format!(
+            "{:#}",
+            ensure_no_interrupted_snapshot_import(&marker_state, false).unwrap_err()
+        );
+        let tail = |m: &str| m.split_once("): ").map(|(_, t)| t.to_owned()).unwrap();
+        assert_eq!(tail(&msg), tail(&marker_msg));
+
+        // `--reset-from-snapshot` accepts the store; the new import clears the sentinel.
+        ensure_no_incomplete_snapshot_load(&st, &state_path, true).expect("reset re-imports");
+        st.load_from_v8_snapshot(SnapshotInput::Bytes(&raw))
+            .expect("re-import over partial state");
+        assert!(!st.has_incomplete_snapshot_load().unwrap());
+        ensure_no_incomplete_snapshot_load(&st, &state_path, false)
+            .expect("re-imported store resumes");
+    }
 
     #[test]
     fn marker_path_is_sibling_of_state_store() {

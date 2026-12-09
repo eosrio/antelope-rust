@@ -1,10 +1,18 @@
 //! Reversible-block WAL spillover wiring for the node runtime, replay, and shadow paths.
 //!
 //! `antelope-state`'s [`ReversibleLimits`] defaults to `wal_spill_dir = None`, which turns the
-//! in-memory hot-block cap (`256` blocks / `512 MiB`) into a hard commit failure: during a
-//! Savanna finality stall every `commit_block` past the cap fails, including the block carrying
-//! the QC that would restore finality (PRR-052). Every node-side `ChainState` therefore gets a
+//! in-memory hot-block cap into a hard commit failure: during a Savanna finality stall every
+//! `commit_block` past the cap fails, including the block carrying the QC that would restore
+//! finality (PRR-052). Every node-side `ChainState` therefore gets a
 //! WAL spill directory so older unfinalized blocks spill to disk instead of halting validation.
+//!
+//! Sizing follows `ReversibleLimits::unlimited_validation`: by default the hot window is the
+//! core block count (`3600`) and there is **no** resident byte cap (`max_resident_bytes = 0`).
+//! A zero byte cap also disables the core's WAL-mode `4x max_resident_bytes` live-overlay hard
+//! error, so a long finality stall never halts validation on a local memory bound. An operator
+//! can opt into a non-zero byte cap (`[node].reversible_max_resident_bytes`); that re-enables
+//! the `4x` live-overlay guard, which fails `commit_block` (halting validation) once the
+//! unfinalized live overlay outgrows it.
 //!
 //! WAL lifecycle: the reversible overlay never re-reads a WAL left by a previous process (the
 //! reversible window is rebuilt from `fork_db` / the block log on restart, and the overlay
@@ -16,7 +24,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use antelope_state::ReversibleLimits;
+use antelope_state::{DEFAULT_MAX_REVERSIBLE_BLOCKS, ReversibleLimits};
 use anyhow::{Context, Result, bail};
 
 /// Default reversible WAL directory name under the node `data_dir`.
@@ -25,12 +33,19 @@ pub const DEFAULT_REVERSIBLE_WAL_DIR_NAME: &str = "reversible-wal";
 pub const REVERSIBLE_WAL_FILE_NAME: &str = "reversible.wal";
 /// Advisory lock file guarding exclusive ownership of a reversible WAL directory.
 pub const REVERSIBLE_WAL_LOCK_FILE_NAME: &str = "reversible-wal.lock";
-/// Default maximum reversible blocks kept hot in RAM before spilling to the WAL.
-pub const DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS: u32 = 256;
-/// Default maximum resident RAM bytes for hot reversible blocks before spilling to the WAL.
-pub const DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
-/// Smallest accepted `reversible_max_resident_bytes` from operator configuration. The WAL-mode
-/// live overlay ceiling is `4x` this value, so tiny values would trip it almost immediately.
+/// Default maximum reversible blocks kept hot in RAM before spilling to the WAL (follows
+/// `antelope-state`'s default, `3600`).
+pub const DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS: u32 = DEFAULT_MAX_REVERSIBLE_BLOCKS;
+/// Default maximum resident RAM bytes for hot reversible blocks before spilling to the WAL:
+/// `0` = no byte cap, matching `ReversibleLimits::unlimited_validation` (PRR-052). With no byte
+/// cap the core's WAL-mode `4x` live-overlay hard error is disabled too, so validation never
+/// halts on a local memory bound during a finality stall; hot blocks still spill to the WAL once
+/// [`DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS`] is reached.
+pub const DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES: u64 = 0;
+/// Smallest accepted non-zero `reversible_max_resident_bytes` from operator configuration. A
+/// non-zero cap re-enables the WAL-mode live overlay ceiling of `4x` this value (exceeding it
+/// fails the block commit), so tiny values would trip it almost immediately. `0` (unlimited) is
+/// always accepted.
 pub const MIN_REVERSIBLE_MAX_RESIDENT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How long startup waits for a just-stopped in-process owner to release the WAL lock.
@@ -44,7 +59,8 @@ pub struct ReversibleWalSettings {
     pub dir: PathBuf,
     /// Maximum reversible blocks kept hot in RAM before spilling older ones to the WAL.
     pub max_in_memory_blocks: u32,
-    /// Maximum resident RAM bytes for hot reversible blocks before spilling to the WAL.
+    /// Maximum resident RAM bytes for hot reversible blocks before spilling to the WAL
+    /// (`0` = no byte cap and no `4x` live-overlay hard error; non-zero re-enables that guard).
     pub max_resident_bytes: u64,
 }
 
@@ -60,13 +76,16 @@ impl ReversibleWalSettings {
     }
 
     /// Builds the [`ReversibleLimits`] handed to `ChainState`, always with WAL spillover enabled.
+    ///
+    /// Starts from `ReversibleLimits::unlimited_validation` and applies the configured sizing:
+    /// `max_resident_bytes = 0` is passed through unchanged (no byte cap, no `4x` live-overlay
+    /// hard error); the in-memory block count is clamped to `>= 1` so hot blocks always spill.
     #[must_use]
     pub fn limits(&self) -> ReversibleLimits {
         ReversibleLimits {
-            max_resident_bytes: self.max_resident_bytes.max(1),
+            max_resident_bytes: self.max_resident_bytes,
             max_in_memory_blocks: self.max_in_memory_blocks.max(1),
-            wal_spill_dir: Some(self.dir.clone()),
-            ..ReversibleLimits::default()
+            ..ReversibleLimits::unlimited_validation(Some(self.dir.clone()))
         }
     }
 }
@@ -224,6 +243,8 @@ fn prepare_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use antelope_primitives::Checksum256;
+    use antelope_state::{ReversibleBlock, ReversibleOverlay};
     use tempfile::TempDir;
 
     #[test]
@@ -235,8 +256,64 @@ mod tests {
             limits.wal_spill_dir.as_deref(),
             Some(settings.dir.as_path())
         );
-        assert_eq!(limits.max_in_memory_blocks, 256);
-        assert_eq!(limits.max_resident_bytes, 512 * 1024 * 1024);
+        assert_eq!(limits.max_in_memory_blocks, DEFAULT_MAX_REVERSIBLE_BLOCKS);
+        assert_eq!(limits.max_resident_bytes, 0, "default has no byte cap");
+        assert_eq!(
+            limits,
+            ReversibleLimits::unlimited_validation(Some(settings.dir.clone())),
+            "node defaults must match the core validation-node limits"
+        );
+    }
+
+    fn overlay_block(block_num: u32) -> ReversibleBlock {
+        ReversibleBlock::new(
+            block_num,
+            Checksum256::from_bytes([u8::try_from(block_num % 251).unwrap_or(0); 32]),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn prr052_default_limits_never_hard_error_on_live_overlay_growth() {
+        let tmp = TempDir::new().unwrap();
+        let settings = ReversibleWalSettings::with_default_limits(tmp.path().join("wal"));
+        // A live overlay far beyond any former byte cap (2 GiB -> 8 GiB 4x ceiling) during a
+        // finality stall must still commit: the default disables the 4x guard.
+        let huge_overlay = usize::MAX / 2;
+        let mut overlay = ReversibleOverlay::new(settings.limits());
+        for bn in 1..=4 {
+            overlay
+                .push_block_with_overlay_bytes(overlay_block(bn), huge_overlay)
+                .expect("default node limits must never hard-error on live overlay growth");
+        }
+        assert_eq!(overlay.total_blocks(), 4);
+
+        // Explicit 0 is the same as the default.
+        let explicit_zero = ReversibleWalSettings {
+            max_resident_bytes: 0,
+            ..settings.clone()
+        };
+        assert_eq!(explicit_zero.limits(), settings.limits());
+
+        // An explicit non-zero byte cap is an opt-in bound that re-enables the 4x guard.
+        let bounded = ReversibleWalSettings {
+            max_resident_bytes: MIN_REVERSIBLE_MAX_RESIDENT_BYTES,
+            ..settings
+        };
+        assert_eq!(
+            bounded.limits().max_resident_bytes,
+            MIN_REVERSIBLE_MAX_RESIDENT_BYTES
+        );
+        let mut overlay = ReversibleOverlay::new(bounded.limits());
+        let over_ceiling = usize::try_from(MIN_REVERSIBLE_MAX_RESIDENT_BYTES * 4).unwrap() + 1;
+        let err = overlay
+            .push_block_with_overlay_bytes(overlay_block(1), over_ceiling)
+            .expect_err("explicit byte cap keeps the 4x live-overlay guard");
+        assert!(matches!(
+            err,
+            antelope_state::StateError::ReversibleLimitExceeded { .. }
+        ));
     }
 
     #[test]

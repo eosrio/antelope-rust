@@ -41,7 +41,7 @@ use antelope_primitives::{
 use antelope_state::{
     BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend,
     RedbBackend, ReversibleLimits, RollingSha256CommitmentHook, SnapshotInput, StateCommitmentHook,
-    StateError, StorageSlot, get_finalized_account_abi, scan_contract_kv_at_watermark,
+    StateError, StateStore, StorageSlot, get_finalized_account_abi, scan_contract_kv_at_watermark,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
@@ -109,7 +109,9 @@ use crate::ship_store_spring::{
     DEFAULT_SPRING_RETAINED_DIR, MAX_SPRING_ZLIB_LEVEL, SpringShipCatalogConfig, SpringShipStore,
     SpringShipStoreConfig,
 };
-use crate::snapshot_import_marker::{SnapshotImportMarker, ensure_no_interrupted_snapshot_import};
+use crate::snapshot_import_marker::{
+    SnapshotImportMarker, ensure_no_incomplete_snapshot_load, ensure_no_interrupted_snapshot_import,
+};
 use crate::wormwire::{
     WormDbActionRecord, WormDbMutationRecord, WormDbPushConfig, WormDbPushEvent, WormDbPushHandle,
     WormDbPushSender, WormDbPushWorker, WormDbSinkStats, WormDbSinkStatsSnapshot,
@@ -593,6 +595,10 @@ pub(crate) struct RuntimeBlockProvider {
     /// committed state block the log starts after while it is still empty (PRR-054). `fork_db`
     /// entries above this tip are never pruned, so a crash can be repaired from `fork_db.dat`.
     block_log_durable_tip: AtomicU32,
+    /// Highest block committed to the finalized state backend, published by the chain writer
+    /// after every deferred LIB commit (PRR-054). Always `<= block_log_durable_tip` once the
+    /// block log holds blocks; the consensus LIB reported to clients is the header-state LIB.
+    committed_lib: AtomicU32,
     /// Fault-injection failpoint: number of upcoming block log appends that must fail.
     injected_append_failures: AtomicU32,
 }
@@ -620,8 +626,19 @@ impl RuntimeBlockProvider {
             block_log: RwLock::new(block_log),
             block_log_empty_next: AtomicU32::new(0),
             block_log_durable_tip: AtomicU32::new(durable_tip),
+            committed_lib: AtomicU32::new(0),
             injected_append_failures: AtomicU32::new(0),
         }
+    }
+
+    /// Publishes the finalized state backend's committed LIB (see `committed_lib`).
+    fn publish_committed_lib(&self, block_num: u32) {
+        self.committed_lib.store(block_num, Ordering::Release);
+    }
+
+    /// Highest block committed to the finalized state backend (see `committed_lib`).
+    fn committed_lib_block_num(&self) -> u32 {
+        self.committed_lib.load(Ordering::Acquire)
     }
 
     /// Pins where the block log continues relative to the committed state block `base`: an
@@ -2241,6 +2258,7 @@ pub struct NodeRuntimeHandle {
     writer_thread: Option<ThreadJoinHandle<()>>,
     writer_exit_rx: watch::Receiver<WriterThreadExit>,
     critical_failure: Arc<CriticalFailureSlot>,
+    writer_execution_stack_bytes: Option<usize>,
 }
 
 /// First fatal failure (panic) observed on a critical runtime thread or task (PRR-078).
@@ -2286,7 +2304,6 @@ impl CriticalFailureSlot {
     /// Logs `message` at error level and keeps the first recorded failure.
     fn record(&self, thread: &str, message: String) {
         tracing::error!(thread, "critical runtime thread failed: {message}");
-        eprintln!("FATAL  critical thread '{thread}' failed: {message}");
         let failure = CriticalThreadFailure {
             thread: thread.to_owned(),
             message,
@@ -2403,6 +2420,12 @@ impl NodeRuntimeHandle {
         &self.boot_mode
     }
 
+    /// OS stack the chain writer thread runs on, as reported by the thread itself (PRR-075).
+    #[must_use]
+    pub const fn writer_execution_stack_bytes(&self) -> Option<usize> {
+        self.writer_execution_stack_bytes
+    }
+
     /// Active on-disk [`BlockLogFormat`] resolved for `<data_dir>/blocks`.
     #[must_use]
     pub fn block_log_format(&self) -> BlockLogFormat {
@@ -2461,6 +2484,21 @@ impl NodeRuntimeHandle {
     #[must_use]
     pub fn block_log_last_block_num(&self) -> u32 {
         self.writer.provider.block_log_last_num()
+    }
+
+    /// Highest block number known to be durably (fsynced) stored in the node's block log, or
+    /// the committed state block the log continues from while it is still empty (PRR-054).
+    #[must_use]
+    pub fn block_log_durable_tip(&self) -> u32 {
+        self.writer.provider.block_log_durable_tip()
+    }
+
+    /// Highest block committed to the finalized state backend (PRR-054). It trails the
+    /// consensus LIB ([`HeadState::last_irreversible_block_num`]) by the batched commit window
+    /// and never passes [`Self::block_log_durable_tip`].
+    #[must_use]
+    pub fn committed_lib_block_num(&self) -> u32 {
+        self.writer.provider.committed_lib_block_num()
     }
 
     /// Pauses local Savanna BLS finalizer vote emission without pausing block production.
@@ -2893,6 +2931,8 @@ struct WriterStartupState {
     boot_mode: BootMode,
     active_chain_id: Checksum256,
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
+    /// OS stack the writer thread runs on (PRR-075); `None` if not an execution thread.
+    execution_stack_bytes: Option<usize>,
 }
 
 enum OpenedChainState {
@@ -2917,6 +2957,32 @@ impl OpenedChainState {
             | Self::Redb { shared_backend, .. }
             | Self::Mdbx { shared_backend, .. } => Arc::clone(shared_backend),
         }
+    }
+
+    /// `wasm_config` active in the opened state (`None` before a snapshot is loaded).
+    fn active_wasm_config(&self) -> Result<Option<antelope_wasm_frontend::WasmConfig>> {
+        match self {
+            Self::Mem { state, .. } => crate::exec_stack::active_wasm_config(state),
+            Self::Redb { state, .. } => crate::exec_stack::active_wasm_config(state),
+            Self::Mdbx { state, .. } => crate::exec_stack::active_wasm_config(state),
+        }
+    }
+
+    /// OS stack for the chain writer (PRR-075): sized from the active `wasm_config` (Winch
+    /// requirement), never below the execution baseline (32 MiB, which covers the Spring
+    /// defaults and `max_call_depth = 1024`). The former fixed 16 MiB was below the 1024 need.
+    ///
+    /// An unreadable stored config (for example a partial store about to be wiped by
+    /// `--reset-from-snapshot`) falls back to the baseline: the writer re-checks the active
+    /// config after bootstrap and warns if it outgrows the thread.
+    fn writer_stack_bytes(&self) -> usize {
+        let active = self.active_wasm_config().unwrap_or_else(|err| {
+            tracing::warn!(
+                "cannot read the stored wasm_config to size the chain-writer stack ({err:#});                  using the execution baseline"
+            );
+            None
+        });
+        crate::exec_stack::execution_thread_stack_bytes_for(active.as_ref())
     }
 }
 
@@ -3039,6 +3105,9 @@ fn open_and_probe_state_with_limits(
             let shared_backend: Arc<dyn FinalizedBackend> =
                 Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
             let state = ChainState::with_backend(backend, limits);
+            // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
+            // the marker file is gone; checked before anything reads the partial store.
+            ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
             let decision = inspect_persisted_state(
                 &state,
                 config.chain_id,
@@ -3068,6 +3137,9 @@ fn open_and_probe_state_with_limits(
             let shared_backend: Arc<dyn FinalizedBackend> =
                 Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
             let state = ChainState::with_backend(backend, limits);
+            // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
+            // the marker file is gone; checked before anything reads the partial store.
+            ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
             let decision = inspect_persisted_state(
                 &state,
                 config.chain_id,
@@ -3226,6 +3298,7 @@ impl NodeRuntime {
                 .await
                 .map_err(|e| anyhow!("state open task panicked: {e}"))??;
         let shared_backend = opened_state.shared_backend();
+        let writer_stack_bytes = opened_state.writer_stack_bytes();
 
         let (snapshot_path, _tmp_snap_guard) = match resume_decision {
             ResumeDecision::Resumed => (None, None),
@@ -3391,10 +3464,14 @@ impl NodeRuntime {
         let writer_critical_failure = Arc::clone(&critical_failure);
         let (writer_exit_tx, writer_exit_rx) = watch::channel(WriterThreadExit::Running);
 
-        let writer_thread = std::thread::Builder::new()
-            .name("antelope-chain-writer".to_owned())
-            .stack_size(16 * 1024 * 1024)
-            .spawn(move || {
+        // PRR-075: the writer applies every block and runs all contract code, so its stack is
+        // sized from the active `wasm_config` (not a fixed 16 MiB). A later governance raise
+        // past it is reported by the writer's `ExecutionStackMonitor`; the engine then runs
+        // contracts on the wasmi fallback until a restart re-sizes the thread.
+        let writer_thread = crate::exec_stack::spawn_execution_thread(
+            "antelope-chain-writer",
+            writer_stack_bytes,
+            move || {
                 // Owns the reversible WAL directory lock for the whole writer lifetime.
                 let _reversible_wal_guard = reversible_wal_guard;
                 let ship_critical_failure = Arc::clone(&writer_critical_failure);
@@ -3435,8 +3512,9 @@ impl NodeRuntime {
                 } else {
                     WriterThreadExit::Panicked
                 });
-            })
-            .context("failed spawning dedicated antelope-chain-writer OS thread")?;
+            },
+        )
+        .context("failed spawning dedicated antelope-chain-writer OS thread")?;
 
         let startup = match ready_rx.await {
             Ok(Ok(startup)) => startup,
@@ -4049,6 +4127,7 @@ impl NodeRuntime {
             writer_thread: Some(writer_thread),
             writer_exit_rx,
             critical_failure,
+            writer_execution_stack_bytes: startup.execution_stack_bytes,
         })
     }
 }
@@ -4516,9 +4595,12 @@ struct WriterContext<B: FinalizedBackend> {
     /// Reversible depth at which the last "finality stalled" warning was logged (`0` = not
     /// currently alerting).
     reversible_depth_warned_at: u32,
-    /// First fatal block log failure (PRR-054); once set the writer applies no further blocks
-    /// and its command loop stops the node.
+    /// First fatal block log failure, or failed finalized-state commit after a block log sync
+    /// (PRR-054); once set the writer applies no further blocks and its command loop stops the
+    /// node.
     fatal_error: Option<String>,
+    /// Reports an active `wasm_config` that outgrows this thread's stack (PRR-075).
+    exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor,
 }
 
 /// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
@@ -4762,6 +4844,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             if config.reset_from_snapshot && fork_db_path.exists() {
                 let _ = fs::remove_file(&fork_db_path);
             }
+            // PRR-058: a successful import clears the in-DB loading sentinel together with its
+            // final checkpoint; never retire the marker file while the sentinel is still set.
+            anyhow::ensure!(
+                !state
+                    .has_incomplete_snapshot_load()
+                    .context("failed checking the snapshot load sentinel after import")?,
+                "snapshot import from {} returned but the state still carries the in-progress snapshot load sentinel; refusing to use it",
+                snap_path.display()
+            );
             if let Some(marker) = import_marker {
                 state
                     .sync_backend()
@@ -5184,6 +5275,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             production_paused_max_reversible: false,
             reversible_depth_warned_at: 0,
             fatal_error: None,
+            exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor::for_current_thread(
+                "antelope-chain-writer",
+            ),
         };
 
         // Coalesce disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms chains)
@@ -5193,6 +5287,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_lib_sync_interval(RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
         ctx.ctrl.set_async_periodic_sync(true);
+        // PRR-054 strict ordering: the runtime always owns a block log, so the controller never
+        // commits finalized state on its own. After every applied/produced block the writer
+        // appends the newly finalized blocks to the block log, fsyncs it, and only then commits
+        // the finalized state up to the durable block log tip (`commit_finalized_state_through_block_log`),
+        // so a crash can never leave committed state ahead of the block log. Enabled before the
+        // startup replay below so replayed blocks follow the same order.
+        ctx.ctrl.set_defer_lib_commit(true);
+        let committed_lib = ctx.ctrl.committed_lib_block_num();
+        publish_committed_lib(&ctx, committed_lib);
         ctx.ctrl
             .set_emit_ship_deltas(ctx.ship_archive.is_some() && ctx.ship_chain_state_history);
 
@@ -5296,7 +5399,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             {
                 // PRR-054: block log durable before the backend LIB that covers it.
                 ctx.provider.sync_block_log()?;
-                ctx.ctrl.flush_irreversible().context(
+                flush_state_through_durable_block_log(&mut ctx).context(
                     "failed flushing replayed irreversible blocks for Hybrid cutoff guard",
                 )?;
             }
@@ -5350,6 +5453,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             boot_mode,
             active_chain_id,
             latest_header_state,
+            execution_stack_bytes: ctx.exec_stack_monitor.stack_bytes(),
         };
         Ok((ctx, startup))
     })();
@@ -5361,6 +5465,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             return;
         }
     };
+    // PRR-075: a snapshot or block log replay may have installed a `wasm_config` larger than the
+    // stack the writer was spawned with (sized before the state held a chain).
+    check_writer_execution_stack(&mut ctx);
 
     if ready_tx.send(Ok(startup)).is_err() {
         return;
@@ -5513,7 +5620,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     archive.flush();
                 }
                 let prev_committed_lib = ctx.ctrl.state().committed_lib_block_num();
-                let res = sync_block_log_before_state_flush(&mut ctx)
+                let res = flush_block_log_then_state(&mut ctx)
                     .and_then(|()| {
                         perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path)
                     })
@@ -5535,7 +5642,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     archive.flush();
                 }
                 let prev_committed_lib = ctx.ctrl.state().committed_lib_block_num();
-                let res = sync_block_log_before_state_flush(&mut ctx).and_then(|()| {
+                let res = flush_block_log_then_state(&mut ctx).and_then(|()| {
                     perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path)
                 });
                 if ctx.ctrl.state().committed_lib_block_num() > prev_committed_lib {
@@ -5636,16 +5743,21 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         }
     }
 
-    // Graceful shutdown: durably flush BlockLog buffers FIRST, then coalesced MDBX pages (so the
-    // durable backend LIB never passes the durable block log tip, PRR-054), the async SHiP
-    // writer queue + disk store, and fork_db.dat so restarts resume cleanly at the exact
-    // pre-shutdown head with zero lost reversible blocks. After a fatal block log failure the
-    // backend LIB is NOT advanced, and fork_db.dat keeps every block above the durable block log
-    // tip so the next startup can repair the log from it.
+    // Graceful shutdown: durably flush BlockLog buffers FIRST, then commit every deferred
+    // finalized block and sync the MDBX pages (so the durable backend LIB never passes the
+    // durable block log tip, PRR-054), the async SHiP writer queue + disk store, and fork_db.dat
+    // so restarts resume cleanly at the exact pre-shutdown head with zero lost reversible blocks.
+    // After a fatal block log failure the backend LIB is NOT advanced, and fork_db.dat keeps
+    // every block above the committed state and the durable block log tip so the next startup
+    // replays (or repairs the log from) it.
     if ctx.fatal_error.is_none() {
         match ctx.provider.sync_block_log() {
             Ok(()) => {
-                let _ = ctx.ctrl.flush_irreversible();
+                if let Err(err) = flush_state_through_durable_block_log(&mut ctx) {
+                    tracing::error!(
+                        "failed flushing finalized state on shutdown (the next startup replays the block log above the committed state): {err:#}"
+                    );
+                }
             }
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -5669,15 +5781,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     let _ = ctx.fork_db.persist();
 }
 
-/// Fsyncs the block log ahead of a durable finalized-backend flush (snapshot export), keeping
-/// the durable backend LIB at or below the durable block log tip (PRR-054). A failure is fatal.
-fn sync_block_log_before_state_flush<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
-) -> Result<()> {
+/// Fsyncs the block log, then durably flushes the finalized state it covers (snapshot export),
+/// keeping the durable backend LIB at or below the durable block log tip (PRR-054). A block log
+/// sync failure is fatal; a state flush failure fails only the export.
+fn flush_block_log_then_state<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<()> {
     ensure_writer_not_halted(ctx)?;
     ctx.provider
         .sync_block_log()
-        .map_err(|err| mark_writer_fatal(ctx, err))
+        .map_err(|err| mark_writer_fatal(ctx, err))?;
+    flush_state_through_durable_block_log(ctx)
+        .context("failed flushing deferred irreversible blocks prior to snapshot export")?;
+    Ok(())
 }
 
 fn handle_push_trx_in_writer<B: FinalizedBackend>(
@@ -5739,13 +5853,13 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
     Ok((trace, newly_queued))
 }
 
+/// Exports a snapshot of the head state. The caller flushes the block log and then the
+/// finalized state first ([`flush_block_log_then_state`], PRR-054); this never commits state.
 fn perform_snapshot_export<B: FinalizedBackend>(
     ctrl: &mut SavannaChainController<B>,
     snapshot_dir: &Path,
     output_path: Option<PathBuf>,
 ) -> Result<(SnapshotExportSummary, i64)> {
-    ctrl.flush_irreversible()
-        .context("failed flushing deferred irreversible blocks prior to snapshot export")?;
     let head = ctrl.head();
     let head_time_us = ctrl
         .chain_info_snapshot(head.block_num)
@@ -5812,10 +5926,12 @@ struct BlockLogBase {
 ///   after it (`first <= head + 1 && head <= last`); the blocks above the head are then replayed,
 ///   which verifies they extend it.
 /// - Resume (Spring `first <= lib <= last` for existing state): the block log must not start
-///   after `checkpoint + 1`. When it ends below the
-///   checkpoint (its unsynced tail was lost in a crash, or an append failed) the missing blocks
-///   are re-appended from `fork_db.dat`, which keeps every block above the durable block log
-///   tip; when `fork_db.dat` cannot cover the gap the node refuses to start.
+///   after `checkpoint + 1`. The writer commits state only after the block log is fsynced past
+///   it (strict ordering), so the log normally ends at or above the checkpoint and the blocks
+///   above it are replayed. When it still ends below the checkpoint (a data directory written
+///   before strict ordering, or a block log that lost synced data or was restored separately)
+///   the missing blocks are re-appended from `fork_db.dat`, which keeps every block above the
+///   durable block log tip; when `fork_db.dat` cannot cover the gap the node refuses to start.
 ///
 /// Returns the number of blocks re-appended from `fork_db`.
 fn reconcile_block_log_with_state(
@@ -5943,24 +6059,112 @@ fn replay_block_log_above_state<B: FinalizedBackend>(
     Ok(replayed)
 }
 
-/// Highest block number `fork_db` may be pruned through: never past the durable backend LIB
-/// (crash replay needs the reversible blocks above it) and never past the durable block log tip
-/// (startup repairs a block log that lost its unsynced tail from `fork_db.dat`, PRR-054).
+/// Highest block number `fork_db` may be pruned through: never past the committed state LIB
+/// (crash replay needs the blocks above it, including finalized blocks whose state commit is
+/// still deferred) and never past the durable block log tip (startup repairs a block log that
+/// lost its unsynced tail from `fork_db.dat`, PRR-054). This is the committed LIB, not the
+/// consensus (header-state) LIB, which runs ahead of it by the batched commit window.
 fn fork_db_prune_floor<B: FinalizedBackend>(ctx: &WriterContext<B>) -> u32 {
     ctx.ctrl
-        .state()
         .committed_lib_block_num()
         .min(ctx.provider.block_log_durable_tip())
 }
 
-/// Records a fail-stop block log error (PRR-054). The writer refuses all further block work and
-/// its command loop stops the node with this error (no silent continuation without history).
+/// Reversible block depth at which a deferred finalized-state commit is forced even inside the
+/// batching window (mirrors the controller's own batched commit policy).
+const DEFERRED_LIB_COMMIT_MAX_REVERSIBLE_BLOCKS: usize = 64;
+
+/// Whether the deferred finalized-state commit (PRR-054) is due after a block whose consensus
+/// LIB is `lib_num`. Mirrors the controller's batched commit policy for deferred commits:
+///
+/// - `lib_sync_interval <= 1`: commit on every LIB advance;
+/// - always once the reversible depth reaches [`DEFERRED_LIB_COMMIT_MAX_REVERSIBLE_BLOCKS`] or
+///   the configured in-memory reversible cap (the next block could not be held otherwise);
+/// - applied blocks: once `lib_sync_interval` finalized blocks are pending;
+/// - locally produced blocks: otherwise never, so neither the block log `fsync` nor the state
+///   commit stalls a production slot; the next applied block (or shutdown) commits the batch.
+fn deferred_lib_commit_due<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    lib_num: u32,
+    produced_locally: bool,
+) -> bool {
+    let state = ctx.ctrl.state();
+    let pending = lib_num.saturating_sub(state.committed_lib_block_num());
+    if pending == 0 {
+        return false;
+    }
+    let interval = state.lib_sync_interval();
+    if interval <= 1 {
+        return true;
+    }
+    let reversible = state.reversible_block_count();
+    let cap = state.reversible_limits().max_in_memory_blocks as usize;
+    if reversible >= DEFERRED_LIB_COMMIT_MAX_REVERSIBLE_BLOCKS || (cap > 0 && reversible >= cap) {
+        return true;
+    }
+    !produced_locally && pending >= interval
+}
+
+/// Commits the deferred finalized state up to `lib_num`, clamped to the durable block log tip
+/// (PRR-054): the caller must have fsynced the block log first. `allow_periodic_sync` keeps the
+/// existing periodic (async) backend `fsync` cadence; `false` defers that barrier as well.
+/// Returns the new committed LIB, also published to the provider and the monitor.
+fn commit_finalized_state_through_block_log<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    lib_num: u32,
+    allow_periodic_sync: bool,
+) -> Result<u32> {
+    let target = lib_num.min(ctx.provider.block_log_durable_tip());
+    let committed = ctx
+        .ctrl
+        .commit_irreversible_up_to(target, allow_periodic_sync)
+        .with_context(|| {
+            format!("failed committing finalized state through block #{target} after the block log")
+        })?;
+    publish_committed_lib(ctx, committed);
+    Ok(committed)
+}
+
+/// Durable finalized-state flush for graceful shutdown, snapshot exports, and the Hybrid cutoff
+/// guard (PRR-054). The caller must have fsynced the block log first; this commits every
+/// deferred finalized block up to the consensus LIB (never past the durable block log tip) and
+/// syncs the state backend. Returns the new committed LIB.
+fn flush_state_through_durable_block_log<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+) -> Result<u32> {
+    let lib = ctx.ctrl.head().last_irreversible_block_num;
+    let durable_tip = ctx.provider.block_log_durable_tip();
+    if lib <= durable_tip {
+        ctx.ctrl.flush_irreversible()?;
+    } else {
+        tracing::warn!(
+            lib,
+            durable_tip,
+            "finalized state flush stops at the durable block log tip, below LIB"
+        );
+        ctx.ctrl.commit_irreversible_up_to(durable_tip, true)?;
+        ctx.ctrl.sync_state_backend()?;
+    }
+    let committed = ctx.ctrl.committed_lib_block_num();
+    publish_committed_lib(ctx, committed);
+    Ok(committed)
+}
+
+/// Publishes the committed state LIB to readers (handle, monitor).
+fn publish_committed_lib<B: FinalizedBackend>(ctx: &WriterContext<B>, committed: u32) {
+    ctx.provider.publish_committed_lib(committed);
+    ctx.telemetry.record_committed_lib(committed);
+}
+
+/// Records a fail-stop block log error (PRR-054), or a failed finalized-state commit that runs
+/// right after a block log sync. The writer refuses all further block work and its command
+/// loop stops the node with this error (no silent continuation without history).
 fn mark_writer_fatal<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     err: anyhow::Error,
 ) -> anyhow::Error {
     let msg = format!("{err:#}");
-    tracing::error!("chain writer stopping after fatal block log failure: {msg}");
+    tracing::error!("chain writer stopping after a fatal block log or state commit failure: {msg}");
     if ctx.fatal_error.is_none() {
         ctx.fatal_error = Some(msg);
     }
@@ -5970,7 +6174,7 @@ fn mark_writer_fatal<B: FinalizedBackend>(
 /// Fails fast once a fatal block log error has halted the writer.
 fn ensure_writer_not_halted<B: FinalizedBackend>(ctx: &WriterContext<B>) -> Result<()> {
     if let Some(msg) = ctx.fatal_error.as_deref() {
-        bail!("chain writer halted after a fatal block log failure: {msg}");
+        bail!("chain writer halted after a fatal block log or state commit failure: {msg}");
     }
     Ok(())
 }
@@ -6038,10 +6242,28 @@ fn flush_finalized_blocks_to_log<B: FinalizedBackend>(
     Ok(appended)
 }
 
+/// Warns (log and telemetry) when the active `wasm_config` needs more stack than the writer
+/// thread has (PRR-075). The engine stays correct in that case, running contracts on the
+/// wasmi fallback; restarting the node re-sizes the writer from the new configuration.
+fn check_writer_execution_stack<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Option<String> {
+    let active = match crate::exec_stack::active_wasm_config(ctx.ctrl.state()) {
+        Ok(active) => active?,
+        Err(err) => {
+            tracing::debug!("skipping writer stack check: {err:#}");
+            return None;
+        }
+    };
+    let warning = ctx.exec_stack_monitor.observe(&active)?;
+    tracing::warn!("{warning}");
+    ctx.telemetry
+        .record_event("warn", "exec_stack", warning.clone());
+    Some(warning)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
-    detailed: SideEffectDetailed,
+    mut detailed: SideEffectDetailed,
     header_state: SavannaBlockHeaderState,
     valid_state: SavannaValidState,
     prev_id: Checksum256,
@@ -6051,6 +6273,8 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     produced_locally: bool,
 ) -> Result<(BlockApplyOutcome, Vec<WireVoteMessage>)> {
     ensure_writer_not_halted(ctx)?;
+    // The block is already applied: catch a governance `wasm_config` raise it carried.
+    check_writer_execution_stack(ctx);
     let raw_bytes_len = raw_signed_block.len();
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
@@ -6117,29 +6341,37 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     let next_since_sync = ctx
         .finalized_since_durable_sync
         .saturating_add(flushed_count);
-    // PRR-054: the controller may already have committed (batched) LIB to the finalized backend
-    // inside `ctrl.apply`, before the blocks it covers were appended above. Close that window now:
-    // fsync the block log in this same writer step instead of waiting for the periodic barrier,
-    // so the durable backend LIB never stays ahead of the durable block log tip.
-    let committed_lib = ctx.ctrl.state().committed_lib_block_num();
-    let state_ahead_of_block_log = committed_lib > ctx.provider.block_log_durable_tip();
-    if state_ahead_of_block_log && produced_locally {
-        ctx.provider
-            .sync_block_log()
-            .map_err(|err| mark_writer_fatal(ctx, err))?;
-    }
+    // PRR-054 strict ordering: the controller defers every finalized-state commit to this step
+    // (`set_defer_lib_commit(true)`), so the newly finalized blocks are already appended above
+    // and the commit below runs only after the block log is fsynced, never past its durable tip.
+    // `state_ahead_of_block_log` cannot happen under that ordering; it stays as a defensive
+    // trigger that makes the block log durable at once should it ever occur.
+    let lib_commit_due = deferred_lib_commit_due(ctx, lib_num, produced_locally);
+    let state_ahead_of_block_log =
+        ctx.ctrl.committed_lib_block_num() > ctx.provider.block_log_durable_tip();
     // Keep pruning strictly in memory on every block and coalesce `fork_db.dat` atomic disk
     // writes onto `do_durable_checkpoint` (every `RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS` finalized
-    // blocks, or as soon as the backend LIB moved past the durable block log tip), fork switches,
-    // snapshot flushes, and clean shutdown. `fork_db` is never pruned past the durable backend
-    // LIB nor past the durable block log tip, so `fork_db.dat` always still holds every block the
-    // block log may have lost in a crash (startup repairs the block log from it).
-    let do_durable_checkpoint = !produced_locally
-        && (next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS || state_ahead_of_block_log);
+    // blocks, whenever a deferred finalized-state commit is due), fork switches, snapshot
+    // flushes, and clean shutdown. `fork_db` is never pruned past the committed state LIB nor
+    // past the durable block log tip, so `fork_db.dat` always still holds every block above the
+    // committed state (startup replays them) and every block the block log may have lost in a
+    // crash (startup repairs the block log from it).
+    let do_durable_checkpoint = lib_commit_due
+        || state_ahead_of_block_log
+        || (!produced_locally && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
     if do_durable_checkpoint {
+        // Block log first (fsync), then the finalized state that it covers.
         ctx.provider
             .sync_block_log()
             .map_err(|err| mark_writer_fatal(ctx, err))?;
+        if lib_commit_due {
+            let commit_t0 = Instant::now();
+            commit_finalized_state_through_block_log(ctx, lib_num, !produced_locally)
+                .map_err(|err| mark_writer_fatal(ctx, err))?;
+            let commit_us = u64::try_from(commit_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            detailed.profile.lib_flush_us = detailed.profile.lib_flush_us.saturating_add(commit_us);
+        }
+        let committed_lib = ctx.ctrl.committed_lib_block_num();
         let prune_floor = fork_db_prune_floor(ctx);
         let _ = ctx.fork_db.prune_irreversible(prune_floor);
         if let Some(archive) = ctx.ship_archive.as_ref() {
@@ -6315,9 +6547,11 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         ctx.provider
             .sync_block_log()
             .map_err(|err| mark_writer_fatal(ctx, err))?;
-        ctx.ctrl.flush_irreversible().context(
-            "failed flushing deferred irreversible blocks prior to periodic snapshot export",
-        )?;
+        flush_state_through_durable_block_log(ctx)
+            .context(
+                "failed flushing deferred irreversible blocks prior to periodic snapshot export",
+            )
+            .map_err(|err| mark_writer_fatal(ctx, err))?;
         let prune_floor = fork_db_prune_floor(ctx);
         if ctx.fork_db.prune_irreversible(prune_floor) > 0 {
             let _ = ctx.fork_db.persist();
@@ -10494,8 +10728,14 @@ mod prr052_prr078_runtime_tests {
 
     #[test]
     fn prr052_default_node_state_keeps_committing_past_256_unfinalized_blocks() {
-        // Old construction path (`ReversibleLimits::default()`, no WAL) hits the wall at 257.
-        let mut legacy = ChainState::new_in_memory(ReversibleLimits::default());
+        // Old construction path (in-memory caps with no WAL, here the former 256-block default)
+        // hits the wall at 257.
+        let mut legacy = ChainState::new_in_memory(ReversibleLimits {
+            max_in_memory_blocks: 256,
+            max_resident_bytes: 512 * 1024 * 1024,
+            wal_spill_dir: None,
+            ..ReversibleLimits::default()
+        });
         let mut legacy_err = None;
         for bn in 1..=300u32 {
             let mut blk = legacy.open_block_session().unwrap();
@@ -10514,7 +10754,10 @@ mod prr052_prr078_runtime_tests {
         assert_eq!(failed_at, 257);
         assert!(matches!(err, StateError::ReversibleLimitExceeded { .. }));
 
-        // Node construction path with default `[node]` settings spills instead of halting.
+        // Node construction path with default `[node]` settings: WAL spill enabled with the
+        // `antelope-state` validation-node limits (`ReversibleLimits::unlimited_validation`: 3600
+        // hot blocks, no byte cap), so the same stall keeps committing. (Spilling past the
+        // in-memory limit is covered by the configured-small-limits test below.)
         let tmp = TempDir::new().unwrap();
         let data_dir = tmp.path().join("node-data");
         let cfg = test_config(data_dir.clone(), ReplayBackendKind::Mem);
@@ -10522,20 +10765,26 @@ mod prr052_prr078_runtime_tests {
         let (opened, _decision, wal_guard) =
             open_and_probe_state(&cfg, &settings).expect("open node state");
         assert_eq!(wal_guard.dir(), data_dir.join("reversible-wal").as_path());
+        assert_eq!(
+            settings.max_in_memory_blocks,
+            antelope_state::DEFAULT_MAX_REVERSIBLE_BLOCKS
+        );
+        assert_eq!(
+            settings.max_resident_bytes, 0,
+            "default node byte cap is unlimited (no 4x live-overlay hard error)"
+        );
+        assert_eq!(
+            settings.limits(),
+            ReversibleLimits::unlimited_validation(Some(data_dir.join("reversible-wal")))
+        );
         let OpenedChainState::Mem { mut state, .. } = opened else {
             panic!("expected mem backend");
         };
         commit_blocks_with_frozen_lib(&mut state, 300);
         assert_eq!(state.reversible_block_count(), 300);
         let stats = state.spillover_stats();
-        assert_eq!(stats.blocks_spilled_to_wal, 300 - 256);
-        assert_eq!(stats.blocks_kept_in_ram, 256);
-        assert!(
-            state
-                .wal_path()
-                .expect("WAL opened")
-                .starts_with(data_dir.join("reversible-wal"))
-        );
+        assert_eq!(stats.blocks_spilled_to_wal, 0);
+        assert_eq!(stats.blocks_kept_in_ram, 300);
     }
 
     #[test]
@@ -10613,6 +10862,161 @@ mod prr052_prr078_runtime_tests {
         drop(wal_guard);
         let (_reopened, _decision, _guard) =
             open_and_probe_state(&cfg, &settings).expect("restart reopens WAL dir");
+    }
+
+    /// Leaves the persistent store at `state_path` with an interrupted snapshot import: the core
+    /// sentinel is durable, but the import never committed its final checkpoint. No node marker
+    /// file is written, so only the in-DB sentinel proves the store is incomplete.
+    fn prr058_interrupt_snapshot_load(backend: ReplayBackendKind, state_path: &Path) {
+        use std::io::Read;
+        let gz = fs::read(workspace_root().join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz",
+        ))
+        .expect("read snapshot fixture");
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(gz.as_slice())
+            .read_to_end(&mut raw)
+            .expect("decompress snapshot fixture");
+        let truncated = &raw[..raw.len() / 2];
+        let check = |res: Result<antelope_state::SnapshotLoadSummary, StateError>,
+                     sentinel: bool| {
+            assert!(res.is_err(), "truncated snapshot must fail to import");
+            assert!(sentinel, "interrupted import must leave the in-DB sentinel");
+        };
+        match backend {
+            ReplayBackendKind::Redb => {
+                let mut st = ChainState::open_redb(
+                    state_path,
+                    DurabilityMode::Deferred,
+                    ReversibleLimits::default(),
+                )
+                .expect("open redb");
+                let res = st.load_from_v8_snapshot(SnapshotInput::Bytes(truncated));
+                check(res, st.has_incomplete_snapshot_load().unwrap());
+            }
+            ReplayBackendKind::Mdbx => {
+                let mut st = ChainState::open_mdbx(
+                    state_path,
+                    DurabilityMode::NoMetaSync,
+                    ReversibleLimits::default(),
+                )
+                .expect("open mdbx");
+                let res = st.load_from_v8_snapshot(SnapshotInput::Bytes(truncated));
+                check(res, st.has_incomplete_snapshot_load().unwrap());
+            }
+            ReplayBackendKind::Mem => unreachable!("persistent backends only"),
+        }
+        assert!(
+            !crate::snapshot_import_marker::snapshot_import_marker_path(state_path).exists(),
+            "this simulation exercises the in-DB sentinel without the marker file"
+        );
+    }
+
+    fn prr058_has_sentinel(backend: ReplayBackendKind, state_path: &Path) -> bool {
+        match backend {
+            ReplayBackendKind::Redb => ChainState::open_redb(
+                state_path,
+                DurabilityMode::Deferred,
+                ReversibleLimits::default(),
+            )
+            .unwrap()
+            .has_incomplete_snapshot_load()
+            .unwrap(),
+            ReplayBackendKind::Mdbx => ChainState::open_mdbx(
+                state_path,
+                DurabilityMode::NoMetaSync,
+                ReversibleLimits::default(),
+            )
+            .unwrap()
+            .has_incomplete_snapshot_load()
+            .unwrap(),
+            ReplayBackendKind::Mem => unreachable!("persistent backends only"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prr058_in_db_snapshot_sentinel_refuses_startup_until_reset_clears_it() {
+        for backend in [ReplayBackendKind::Redb, ReplayBackendKind::Mdbx] {
+            let tmp = TempDir::new().unwrap();
+            let data_dir = tmp.path().join("node-data");
+            let cfg = test_config(data_dir.clone(), backend);
+            let state_path = persistent_state_path(&cfg).expect("persistent backend");
+            fs::create_dir_all(&data_dir).unwrap();
+            prr058_interrupt_snapshot_load(backend, &state_path);
+
+            // Startup (with or without a snapshot configured) refuses the partial store with the
+            // same operator message as the marker file.
+            let mut resume_cfg = cfg.clone();
+            resume_cfg.snapshot = None;
+            for attempt in [cfg.clone(), resume_cfg.clone()] {
+                let err = match NodeRuntime::start(attempt).await {
+                    Ok(_) => panic!("{backend:?}: store with the in-DB sentinel must not start"),
+                    Err(e) => format!("{e:#}"),
+                };
+                assert!(
+                    err.contains(&format!(
+                        "a previous snapshot import into {} did not complete",
+                        state_path.display()
+                    )),
+                    "{backend:?}: {err}"
+                );
+                assert!(
+                    err.contains("in-progress snapshot load sentinel"),
+                    "{backend:?}: {err}"
+                );
+                assert!(
+                    err.contains("Restart with --reset-from-snapshot and --snapshot"),
+                    "{backend:?}: {err}"
+                );
+            }
+            assert!(prr058_has_sentinel(backend, &state_path));
+
+            // Defense in depth: with the marker file present too, the marker check still fires.
+            let marker = SnapshotImportMarker::begin(&state_path).unwrap();
+            let marker_path = marker.path().to_path_buf();
+            drop(marker);
+            let err = match NodeRuntime::start(cfg.clone()).await {
+                Ok(_) => panic!("{backend:?}: marker + sentinel must not start"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains("did not complete (marker"),
+                "{backend:?}: {err}"
+            );
+
+            // `--reset-from-snapshot` wipes the partial store, re-imports, and clears both.
+            let mut reset_cfg = cfg.clone();
+            reset_cfg.reset_from_snapshot = true;
+            let handle = NodeRuntime::start(reset_cfg)
+                .await
+                .unwrap_or_else(|e| panic!("{backend:?}: reset must succeed: {e:#}"));
+            assert_eq!(
+                handle.boot_mode(),
+                &BootMode::Snapshot {
+                    block_num: 458_494_128
+                }
+            );
+            handle.wait_stopped().await.expect("clean shutdown");
+            assert!(
+                !marker_path.exists(),
+                "{backend:?}: reset removes the marker"
+            );
+            assert!(
+                !prr058_has_sentinel(backend, &state_path),
+                "{backend:?}: reset clears the in-DB sentinel"
+            );
+
+            // The re-imported store resumes normally.
+            let resumed = NodeRuntime::start(resume_cfg)
+                .await
+                .unwrap_or_else(|e| panic!("{backend:?}: resume after reset: {e:#}"));
+            assert!(
+                matches!(resumed.boot_mode(), BootMode::Resumed { .. }),
+                "{backend:?}: {:?}",
+                resumed.boot_mode()
+            );
+            resumed.wait_stopped().await.expect("clean shutdown");
+        }
     }
 
     #[test]
@@ -10716,6 +11120,78 @@ mod prr052_prr078_runtime_tests {
         let stopped = handle.wait_stopped().await;
         let stop_err = stopped.expect_err("wait_stopped must surface the writer panic");
         assert!(format!("{stop_err:#}").contains("injected chain writer panic"));
+    }
+
+    #[tokio::test]
+    async fn prr075_chain_writer_runs_on_an_execution_sized_stack() {
+        // Before PRR-075 the writer had a fixed 16 MiB, below the 24 MiB native Winch needs for
+        // `max_call_depth = 1024`.
+        let vaulta = antelope_wasm_frontend::WasmConfig {
+            max_call_depth: 1_024,
+            ..antelope_wasm_frontend::WasmConfig::SPRING_DEFAULT
+        };
+        let tmp = TempDir::new().expect("temp dir");
+        let cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let stack = handle
+            .writer_execution_stack_bytes()
+            .expect("writer reports its execution stack");
+        assert!(
+            stack >= antelope_chain::DEFAULT_EXECUTION_THREAD_STACK_BYTES,
+            "{stack}"
+        );
+        assert!(stack >= 32 * 1024 * 1024, "{stack}");
+        assert!(
+            stack >= antelope_chain::required_execution_thread_stack_bytes(&vaulta),
+            "{stack}"
+        );
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[test]
+    fn prr075_writer_stack_is_sized_from_the_persisted_wasm_config() {
+        use antelope_state::types::GlobalPropertyRow;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("node-data");
+        let cfg = test_config(data_dir.clone(), ReplayBackendKind::Mem);
+        let settings = NodeStorageConfig::default().reversible_wal_settings(&data_dir);
+        let (mut opened, _decision, _wal_guard) =
+            open_and_probe_state(&cfg, &settings).expect("open node state");
+        let baseline = crate::exec_stack::baseline_execution_thread_stack_bytes();
+        assert_eq!(opened.writer_stack_bytes(), baseline);
+
+        // Governance raised `max_call_depth` far past what 32 MiB covers.
+        let OpenedChainState::Mem { state, .. } = &mut opened else {
+            panic!("expected mem backend");
+        };
+        let gp = GlobalPropertyRow {
+            wasm_configuration: antelope_state::types::WasmConfig {
+                max_mutable_global_bytes: 1_024,
+                max_table_elements: 1_024,
+                max_section_elements: 8_192,
+                max_linear_memory_init: 65_536,
+                max_func_local_bytes: 8_192,
+                max_nested_structures: 1_024,
+                max_symbol_bytes: 8_192,
+                max_module_bytes: 20 * 1024 * 1024,
+                max_code_bytes: 20 * 1024 * 1024,
+                max_pages: 528,
+                max_call_depth: 8_192,
+            },
+            ..GlobalPropertyRow::default()
+        };
+        state
+            .put_global_property(&gp)
+            .expect("store global property");
+        let active = opened
+            .active_wasm_config()
+            .expect("read")
+            .expect("active config");
+        let required = antelope_chain::required_execution_thread_stack_bytes(&active);
+        assert!(required > baseline);
+        let sized = opened.writer_stack_bytes();
+        assert!(sized >= required, "{sized} < {required}");
     }
 
     fn prr054_id(block_num: u32) -> Checksum256 {

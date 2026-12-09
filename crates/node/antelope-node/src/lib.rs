@@ -9,6 +9,7 @@ pub mod block_log_spring;
 pub mod bootstrap;
 pub mod config;
 pub mod deep_api;
+pub mod exec_stack;
 pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;

@@ -340,6 +340,9 @@ pub struct MonitorSnapshot {
     pub head_timestamp_ms: i64,
     pub head_producer: String,
     pub lib_block_num: u32,
+    /// Highest block committed to the finalized state backend (PRR-054). Trails the consensus
+    /// `lib_block_num` by the batched commit window and never passes the durable block log tip.
+    pub committed_lib_block_num: u32,
     pub finality_lag: u32,
     pub block_age_ms: i64,
     pub blocks_per_sec: u32,
@@ -473,6 +476,7 @@ struct TelemetryInner {
     head_slot: BlockSlot,
     head_producer: String,
     lib_block_num: u32,
+    committed_lib_block_num: u32,
     finalizer_policy_gen: u32,
     reversible_depth: u32,
     live_overlay_bytes: usize,
@@ -580,6 +584,7 @@ impl TelemetryHub {
                 head_slot: BlockSlot::new(0),
                 head_producer: String::new(),
                 lib_block_num: 0,
+                committed_lib_block_num: 0,
                 finalizer_policy_gen: 0,
                 reversible_depth: 0,
                 live_overlay_bytes: 0,
@@ -757,6 +762,16 @@ impl TelemetryHub {
             deep_api: deep_api.map(|a| a.to_string()),
             wormdb,
         };
+    }
+
+    /// Records the highest block committed to the finalized state backend (PRR-054). It is
+    /// reported separately from the consensus LIB carried by [`BlockTelemetryInput::lib_num`].
+    pub fn record_committed_lib(&self, block_num: u32) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.committed_lib_block_num = block_num;
     }
 
     /// Updates the active proposer schedule tracked for live missing-producer attribution.
@@ -1482,6 +1497,7 @@ impl TelemetryHub {
             head_timestamp_ms,
             head_producer: g.head_producer.clone(),
             lib_block_num: g.lib_block_num,
+            committed_lib_block_num: g.committed_lib_block_num,
             finality_lag,
             block_age_ms,
             blocks_per_sec: g.last_bps,
@@ -1559,6 +1575,17 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     );
     let _ = writeln!(out, "# TYPE antelope_lib_block_num gauge");
     let _ = writeln!(out, "antelope_lib_block_num {}", s.lib_block_num);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_committed_lib_block_num Highest block committed to the finalized state backend (trails LIB by the batched commit window)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_committed_lib_block_num gauge");
+    let _ = writeln!(
+        out,
+        "antelope_committed_lib_block_num {}",
+        s.committed_lib_block_num
+    );
 
     let _ = writeln!(
         out,
@@ -3156,6 +3183,52 @@ mod tests {
         );
         let json = serde_json::to_string(&paused).unwrap();
         assert!(json.contains("\"production_paused_max_reversible\":true"));
+    }
+
+    #[test]
+    fn prr054_committed_lib_is_reported_separately_from_consensus_lib() {
+        let hub = TelemetryHub::new(test_init());
+        hub.record_block(BlockTelemetryInput {
+            block_num: 130,
+            block_id: Checksum256::from_bytes([9u8; 32]),
+            producer: "bp1".to_owned(),
+            slot: BlockSlot::new(130),
+            lib_num: 128,
+            transactions: 0,
+            actions: 1,
+            qc_verified: true,
+            strong_qc: true,
+            finalizer_policy_gen: 1,
+            reversible_depth: 5,
+            raw_bytes: 128,
+            profile: BlockExecutionProfile::default(),
+            wasm_cache: WasmCacheStats::default(),
+            live_overlay_bytes: 0,
+            peak_live_overlay_bytes: 0,
+            spilled_blocks: 0,
+            fork_db_entries: 5,
+            mempool_len: 0,
+            mempool_bytes: 0,
+            produced_locally: false,
+            action_samples: Vec::new(),
+        });
+        hub.record_committed_lib(125);
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 130);
+        assert_eq!(
+            snap.lib_block_num, 128,
+            "consensus LIB comes from the header state"
+        );
+        assert_eq!(snap.committed_lib_block_num, 125);
+        assert_eq!(
+            snap.finality_lag, 2,
+            "finality lag stays head - consensus LIB"
+        );
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_lib_block_num 128"));
+        assert!(prom.contains("# TYPE antelope_committed_lib_block_num gauge"));
+        assert!(prom.contains("antelope_committed_lib_block_num 125"));
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"committed_lib_block_num\":125"));
     }
 
     #[test]

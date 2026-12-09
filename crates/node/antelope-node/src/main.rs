@@ -4,6 +4,7 @@
 //! provided strictly via CLI flags (or environment variables); zero environment-specific
 //! paths, hostnames, or IP addresses are compiled into the binary.
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -23,6 +24,7 @@ use antelope_node::config::{
     DEFAULT_STORAGE_STRIDE, NodeConfigFile, ResolvedRunOptions, RunCliOverrides, ShipRetainBlocks,
     resolve_run_options,
 };
+use antelope_node::exec_stack;
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::manifest::{
     default_manifest_path, load_mldsa_signing_key_from_provider_file, sign_artifact_file,
@@ -47,6 +49,10 @@ use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use tracing::Subscriber;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::util::SubscriberInitExt;
 use zeroize::Zeroizing;
 
 /// Operating mode for top-level legacy scaffold invocations.
@@ -2211,8 +2217,71 @@ fn run_snapshot_cmd(args: SnapshotArgs) -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Environment variable holding the `tracing` filter directives (standard `RUST_LOG` syntax,
+/// for example `info` or `warn,antelope_node=debug`).
+const LOG_FILTER_ENV: &str = "RUST_LOG";
+/// Filter used when `RUST_LOG` is unset, empty or invalid.
+const DEFAULT_LOG_FILTER: &str = "info";
+
+/// Parses the operator's log filter, falling back to [`DEFAULT_LOG_FILTER`]. Returns the
+/// rejected directive and parse error when `raw` is present but invalid.
+fn log_filter_from_env(raw: Option<&str>) -> (EnvFilter, Option<String>) {
+    match raw.map(str::trim).filter(|spec| !spec.is_empty()) {
+        None => (EnvFilter::new(DEFAULT_LOG_FILTER), None),
+        Some(spec) => match EnvFilter::try_new(spec) {
+            Ok(filter) => (filter, None),
+            Err(err) => (
+                EnvFilter::new(DEFAULT_LOG_FILTER),
+                Some(format!("{spec:?}: {err}")),
+            ),
+        },
+    }
+}
+
+/// Builds the process log subscriber: human-readable lines on `writer`, filtered by `filter`.
+fn log_subscriber<W>(filter: EnvFilter, writer: W, ansi: bool) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(ansi)
+        .finish()
+}
+
+/// Installs the process-wide `tracing` subscriber (PRR-063) so `tracing::error!`/`warn!`/`info!`
+/// events from the runtime, block log and storage layers reach the operator. Logs go to stderr,
+/// leaving stdout to command output; `log`-crate records from dependencies are bridged too.
+fn init_logging() {
+    let raw = std::env::var(LOG_FILTER_ENV).ok();
+    let (filter, rejected) = log_filter_from_env(raw.as_deref());
+    let ansi = std::io::stderr().is_terminal();
+    if let Err(err) = log_subscriber(filter, std::io::stderr, ansi).try_init() {
+        eprintln!("WARN   logging subscriber not installed: {err}");
+        return;
+    }
+    if let Some(rejected) = rejected {
+        tracing::warn!(
+            "ignoring invalid {LOG_FILTER_ENV} {rejected}; using {DEFAULT_LOG_FILTER:?}"
+        );
+    }
+}
+
+fn main() -> Result<()> {
+    init_logging();
+    // PRR-075: every subcommand runs on an execution-sized thread and Tokio runtime. The
+    // platform main thread (about 1 MiB on Windows) is too small for block application and
+    // WASM execution, which `replay` and `shadow` perform from the async command body. The
+    // chain's `wasm_config` is not known yet, so use the baseline (Spring defaults and
+    // `max_call_depth = 1024`); `run` sizes its chain writer from the active config.
+    let stack_bytes = exec_stack::baseline_execution_thread_stack_bytes();
+    exec_stack::run_on_execution_thread("antelope-node-main", stack_bytes, move || {
+        exec_stack::execution_runtime(stack_bytes)?.block_on(run_cli())
+    })
+}
+
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::LightClient(args)) => run_light_client(args).await,
@@ -2709,6 +2778,70 @@ async fn run_drain_cmd(args: DrainArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In-memory log sink for subscriber tests.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn prr063_log_filter_defaults_to_info_and_rejects_invalid_directives() {
+        let (filter, rejected) = log_filter_from_env(None);
+        assert_eq!(filter.to_string(), DEFAULT_LOG_FILTER);
+        assert!(rejected.is_none());
+
+        let (filter, rejected) = log_filter_from_env(Some("  "));
+        assert_eq!(filter.to_string(), DEFAULT_LOG_FILTER);
+        assert!(rejected.is_none());
+
+        let (filter, rejected) = log_filter_from_env(Some("warn,antelope_node=debug"));
+        assert!(rejected.is_none());
+        assert!(filter.to_string().contains("antelope_node=debug"));
+
+        let (filter, rejected) = log_filter_from_env(Some("antelope_node=notalevel"));
+        assert_eq!(filter.to_string(), DEFAULT_LOG_FILTER);
+        assert!(rejected.expect("invalid directive").contains("notalevel"));
+    }
+
+    #[test]
+    fn prr063_runtime_tracing_events_reach_the_operator_log() {
+        // Before PRR-063 no subscriber was installed and these events were silently dropped.
+        let sink = CapturedLog::default();
+        let writer = sink.clone();
+        let (filter, _) = log_filter_from_env(None);
+        let subscriber = log_subscriber(filter, move || writer.clone(), false);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                target: "antelope_node::node_runtime",
+                "block log append failed at 42"
+            );
+            tracing::warn!(target: "antelope_node::block_log", "torn tail truncated");
+            tracing::debug!(target: "antelope_node::node_runtime", "debug detail");
+        });
+        let text = sink.text();
+        assert!(text.contains("ERROR"), "{text}");
+        assert!(text.contains("block log append failed at 42"), "{text}");
+        assert!(text.contains("torn tail truncated"), "{text}");
+        assert!(
+            !text.contains("debug detail"),
+            "default filter is info: {text}"
+        );
+    }
 
     #[test]
     fn prr057_blocks_repair_cli_backs_up_then_repairs() {

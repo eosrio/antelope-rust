@@ -905,6 +905,10 @@ struct ShadowMetrics {
 ///
 /// Writes `--json-report` before returning `Err` if any divergence is detected so full
 /// machine-readable diagnostics are always preserved.
+///
+/// Applies blocks on the polling thread, which needs an execution-sized stack (PRR-075,
+/// see [`crate::exec_stack`]); the `antelope-node` binary provides one, and a smaller
+/// thread is reported with a warning once the snapshot's `wasm_config` is known.
 pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
     cfg.spec.validate().context("invalid chain specification")?;
     anyhow::ensure!(
@@ -1046,6 +1050,12 @@ async fn run_shadow_with_state<B: FinalizedBackend + Send>(
         }
     }
 
+    // PRR-075: blocks are applied on this thread; flag a stack too small for the
+    // snapshot's `wasm_config` (the engine would fall back to the wasmi interpreter).
+    let active_wasm_cfg = crate::exec_stack::active_wasm_config(&state)?
+        .unwrap_or(antelope_wasm_frontend::WasmConfig::SPRING_DEFAULT);
+    crate::exec_stack::warn_if_current_thread_stack_short("shadow", &active_wasm_cfg);
+
     println!(
         "antelope-node shadow: loaded v{} snapshot head={} ({} rows) into {} backend (engine={}) in {:.2}s",
         load_summary.version,
@@ -1066,6 +1076,10 @@ async fn run_shadow_with_state<B: FinalizedBackend + Send>(
         SavannaChainController::from_chain_state_with_tier(cfg.spec.clone(), state, cfg.engine)
             .context("failed initializing SavannaChainController from v8 snapshot")?;
     ctrl.set_contracts_console(cfg.contracts_console);
+    // PRR-054: this mode writes no block log (blocks come from an external source and the state
+    // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to
+    // enforce: the controller keeps its default in-line LIB commits (`set_defer_lib_commit`
+    // stays `false`). Only the node runtime, which owns a block log, defers them.
 
     let mut metrics = ShadowMetrics {
         blocks_applied: 0,

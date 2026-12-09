@@ -174,10 +174,15 @@ pub struct NodeConfigSection {
     /// `<data_dir>/reversible-wal`). Must be private to this node.
     pub reversible_wal_dir: Option<PathBuf>,
     /// Maximum unfinalized reversible blocks kept hot in RAM before older ones spill to the WAL
-    /// (default: `256`, must be `>= 1`). Validation never stops at this limit.
+    /// (default: `3600`, must be `>= 1`). Validation never stops at this limit.
     pub reversible_max_in_memory_blocks: Option<u32>,
-    /// Maximum resident RAM bytes for hot reversible blocks before spilling to the WAL
-    /// (default: `536870912` = 512 MiB, minimum 16 MiB).
+    /// Optional resident RAM byte cap for hot reversible blocks before spilling to the WAL.
+    ///
+    /// Default (unset) and `0`: no byte cap, matching `ReversibleLimits::unlimited_validation`
+    /// (hot blocks spill by count only and validation never stops on a memory bound). A
+    /// non-zero value (minimum 16 MiB) is an opt-in bound that also re-enables the state
+    /// layer's `4x` live-overlay guard: if unfinalized state in RAM outgrows four times this
+    /// value, block commits fail and validation halts until finality resumes.
     pub reversible_max_resident_bytes: Option<u64>,
 }
 
@@ -522,7 +527,8 @@ pub struct NodeStorageConfig {
     pub reversible_wal_dir: Option<PathBuf>,
     /// Maximum unfinalized reversible blocks kept hot in RAM before spilling to the WAL.
     pub reversible_max_in_memory_blocks: u32,
-    /// Maximum resident RAM bytes for hot reversible blocks before spilling to the WAL.
+    /// Resident RAM byte cap for hot reversible blocks before spilling to the WAL (`0` = no
+    /// cap and no `4x` live-overlay hard error; non-zero re-enables that guard).
     pub reversible_max_resident_bytes: u64,
 }
 
@@ -1407,9 +1413,12 @@ pub fn resolve_run_options(
         .node
         .reversible_max_resident_bytes
         .unwrap_or(DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES);
+    // `0` (the default) means no byte cap; a non-zero cap is an opt-in bound that re-enables
+    // the state layer's 4x live-overlay guard, so it must leave reasonable headroom.
     anyhow::ensure!(
-        reversible_max_resident_bytes >= MIN_REVERSIBLE_MAX_RESIDENT_BYTES,
-        "[node].reversible_max_resident_bytes ({reversible_max_resident_bytes}) must be >= {MIN_REVERSIBLE_MAX_RESIDENT_BYTES}"
+        reversible_max_resident_bytes == 0
+            || reversible_max_resident_bytes >= MIN_REVERSIBLE_MAX_RESIDENT_BYTES,
+        "[node].reversible_max_resident_bytes ({reversible_max_resident_bytes}) must be 0 (no byte cap) or >= {MIN_REVERSIBLE_MAX_RESIDENT_BYTES}"
     );
     let max_reversible_blocks = cfg
         .producer
@@ -1865,9 +1874,41 @@ data_dir = \"nd\"
         let storage = resolved.storage_config();
         let settings = storage.reversible_wal_settings(&resolved.data_dir);
         assert_eq!(settings.dir, PathBuf::from("nd").join("reversible-wal"));
-        assert_eq!(settings.max_in_memory_blocks, 256);
-        assert_eq!(settings.max_resident_bytes, 512 * 1024 * 1024);
+        assert_eq!(
+            settings.max_in_memory_blocks,
+            DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS
+        );
+        assert_eq!(
+            settings.max_resident_bytes,
+            DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES
+        );
+        assert_eq!(
+            settings.max_resident_bytes, 0,
+            "unset byte cap means unlimited (no 4x live-overlay hard error)"
+        );
+        assert_eq!(
+            settings.limits(),
+            antelope_state::ReversibleLimits::unlimited_validation(Some(settings.dir.clone()))
+        );
         assert!(settings.limits().wal_spill_dir.is_some());
+
+        // Explicit 0 is accepted and means unlimited.
+        let zero = "[chain]
+spec = \"specs/x.toml\"
+[node]
+data_dir = \"nd\"
+reversible_max_resident_bytes = 0
+";
+        let resolved_zero = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(zero).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .expect("explicit 0 byte cap means unlimited");
+        let zero_settings = resolved_zero
+            .storage_config()
+            .reversible_wal_settings(&resolved_zero.data_dir);
+        assert_eq!(zero_settings.max_resident_bytes, 0);
+        assert_eq!(zero_settings.limits(), settings.limits());
 
         // Explicit overrides.
         let custom = "[chain]
@@ -1904,6 +1945,11 @@ reversible_max_in_memory_blocks = 0
 spec = \"s\"
 [node]
 reversible_max_resident_bytes = 1024
+",
+            "[chain]
+spec = \"s\"
+[node]
+reversible_max_resident_bytes = 16777215
 ",
         ] {
             let err = resolve_run_options(
