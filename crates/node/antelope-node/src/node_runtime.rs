@@ -10178,7 +10178,10 @@ fn block_rejection_class(
 ) -> BlockRejectionClass {
     // PRR-041: Spring's `block_from_the_future` check runs before `accept_block` and closes the
     // connection at once, whatever the header checks say.
-    if err.chain().any(|cause| cause.is::<BlockFromTheFutureError>()) {
+    if err
+        .chain()
+        .any(|cause| cause.is::<BlockFromTheFutureError>())
+    {
         return BlockRejectionClass::Header;
     }
     if err.chain().any(|cause| cause.is::<BranchExecutionError>()) {
