@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use antelope_chain::TransactionTrace;
@@ -40,8 +40,13 @@ pub const DEFAULT_SHIP_MAX_CLIENTS: usize = 64;
 /// Default per-client bounded outbound frame queue capacity.
 pub const DEFAULT_SHIP_SEND_QUEUE_CAPACITY: usize = 64;
 
-/// Default number of recent blocks retained in [`ShipArchive`].
+/// Default number of recent blocks retained in RAM-only [`ShipArchive`].
 pub const DEFAULT_SHIP_ARCHIVE_CAPACITY: usize = 4_096;
+
+/// Default bounded hot in-memory tip cache capacity when [`ShipArchive`] is backed by a
+/// persistent on-disk [`ShipDiskStore`] (`[ship].dir` configured), avoiding multi-hundred-MiB
+/// duplication of payloads already served in `O(1)` from disk / OS page cache.
+pub const DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY: usize = 64;
 
 /// Hard upper bound on HTTP WebSocket upgrade request header bytes (`16 KiB`).
 const MAX_HTTP_HANDSHAKE_BYTES: usize = 16 * 1024;
@@ -1526,6 +1531,108 @@ struct ShipBlockEvent {
     is_rewind: bool,
 }
 
+/// Lock-minimal ordering and flush barrier linking a dedicated asynchronous SHiP writer thread
+/// (`antelope-ship-writer`) with synchronous (`disk_stats`, `sync_disk`, `truncate_from`,
+/// shutdown, snapshot export) and async (WebSocket `GetStatus` / `GetBlocks`) callers without
+/// ever blocking Tokio worker threads.
+#[derive(Debug)]
+pub(crate) struct ShipWriteBarrier {
+    enqueued_seq: AtomicU64,
+    completed_seq: AtomicU64,
+    writer_thread_id: OnceLock<std::thread::ThreadId>,
+    sync_state: Mutex<(u64, bool)>,
+    sync_cv: Condvar,
+    async_tx: watch::Sender<(u64, bool)>,
+}
+
+impl ShipWriteBarrier {
+    pub(crate) fn new() -> Arc<Self> {
+        let (async_tx, _) = watch::channel((0u64, false));
+        Arc::new(Self {
+            enqueued_seq: AtomicU64::new(0),
+            completed_seq: AtomicU64::new(0),
+            writer_thread_id: OnceLock::new(),
+            sync_state: Mutex::new((0u64, false)),
+            sync_cv: Condvar::new(),
+            async_tx,
+        })
+    }
+
+    pub(crate) fn register_writer_thread(&self) {
+        let _ = self.writer_thread_id.set(std::thread::current().id());
+    }
+
+    pub(crate) fn begin_enqueue(&self) -> u64 {
+        self.enqueued_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn mark_completed(&self, seq: u64) {
+        let mut guard = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seq > guard.0 {
+            guard.0 = seq;
+        }
+        self.completed_seq.store(guard.0, Ordering::Release);
+        let snapshot = *guard;
+        let _ = self.async_tx.send_replace(snapshot);
+        self.sync_cv.notify_all();
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        let mut guard = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = true;
+        let snapshot = *guard;
+        let _ = self.async_tx.send_replace(snapshot);
+        self.sync_cv.notify_all();
+    }
+
+    pub(crate) fn flush_sync(&self) {
+        if self
+            .writer_thread_id
+            .get()
+            .is_some_and(|&id| id == std::thread::current().id())
+        {
+            return;
+        }
+        let target = self.enqueued_seq.load(Ordering::Acquire);
+        if target == 0 || self.completed_seq.load(Ordering::Acquire) >= target {
+            return;
+        }
+        let mut guard = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.0 < target && !guard.1 {
+            guard = self
+                .sync_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) async fn flush_async(&self) {
+        let target = self.enqueued_seq.load(Ordering::Acquire);
+        if target == 0 || self.completed_seq.load(Ordering::Acquire) >= target {
+            return;
+        }
+        let mut rx = self.async_tx.subscribe();
+        loop {
+            let (done, closed) = *rx.borrow_and_update();
+            if done >= target || closed {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Bounded in-memory SHiP block ring (with optional persistent [`ShipDiskStore`] backing)
 /// + real-time tip broadcast feed.
 ///
@@ -1536,6 +1643,7 @@ pub struct ShipArchive {
     inner: Arc<RwLock<ShipArchiveInner>>,
     block_tx: broadcast::Sender<u32>,
     event_tx: broadcast::Sender<ShipBlockEvent>,
+    write_barrier: Option<Arc<ShipWriteBarrier>>,
 }
 
 const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
@@ -1575,6 +1683,7 @@ impl ShipArchive {
             })),
             block_tx,
             event_tx,
+            write_barrier: None,
         }
     }
 
@@ -1621,11 +1730,46 @@ impl ShipArchive {
             })),
             block_tx,
             event_tx,
+            write_barrier: None,
         }
+    }
+
+    /// Attaches an asynchronous background writer barrier to this [`ShipArchive`] before it is
+    /// shared with readers and servers.
+    #[must_use]
+    pub(crate) fn with_write_barrier(mut self, barrier: Arc<ShipWriteBarrier>) -> Self {
+        self.write_barrier = Some(barrier);
+        self
+    }
+
+    /// Blocks until every asynchronously queued SHiP block record (when a background writer is
+    /// attached) has been serialized, persisted, and published to this archive.
+    pub fn flush(&self) {
+        if let Some(barrier) = self.write_barrier.as_ref() {
+            barrier.flush_sync();
+        }
+    }
+
+    /// Non-blocking async equivalent of [`ShipArchive::flush`] for Tokio tasks.
+    pub(crate) async fn flush_async(&self) {
+        if let Some(barrier) = self.write_barrier.as_ref() {
+            barrier.flush_async().await;
+        }
+    }
+
+    /// Configured maximum hot in-memory block capacity.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn max_retained_blocks(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_retained_blocks
     }
 
     /// Initializes chain head & LIB positions (e.g. immediately after v8 snapshot load).
     pub fn set_initial_head(&self, head: BlockPosition, last_irreversible: BlockPosition) {
+        self.flush();
         let mut guard = self
             .inner
             .write()
@@ -1664,9 +1808,37 @@ impl ShipArchive {
         }
     }
 
+    /// Direct write entrypoint invoked exclusively by the dedicated `antelope-ship-writer`
+    /// background thread (never waits on its own flush barrier).
+    pub(crate) fn record_block_from_writer(
+        &self,
+        record: ShipBlockRecord,
+        head: BlockPosition,
+        last_irreversible: BlockPosition,
+    ) {
+        let block_num = record.block_num;
+        if let Err(err) = self.try_record_block_inner(record, head, last_irreversible) {
+            tracing::warn!(
+                block_num,
+                error = %err,
+                "failed to persist SHiP block record to disk store"
+            );
+        }
+    }
+
     /// Fallible variant of [`ShipArchive::record_block`] that propagates [`ShipStoreError`]
     /// from the optional backing [`ShipDiskStore`] without mutating in-memory state on error.
     pub fn try_record_block(
+        &self,
+        record: ShipBlockRecord,
+        head: BlockPosition,
+        last_irreversible: BlockPosition,
+    ) -> Result<(), ShipStoreError> {
+        self.flush();
+        self.try_record_block_inner(record, head, last_irreversible)
+    }
+
+    fn try_record_block_inner(
         &self,
         record: ShipBlockRecord,
         head: BlockPosition,
@@ -1700,19 +1872,8 @@ impl ShipArchive {
 
             // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
             if ram_rewind {
-                let stale_keys: Vec<u32> =
-                    guard.blocks.range(block_num..).map(|(&k, _)| k).collect();
-                for k in stale_keys {
-                    guard.blocks.remove(&k);
-                }
-                let stale_ids: Vec<u32> = guard
-                    .block_ids
-                    .range(block_num..)
-                    .map(|(&k, _)| k)
-                    .collect();
-                for k in stale_ids {
-                    guard.block_ids.remove(&k);
-                }
+                let _ = guard.blocks.split_off(&block_num);
+                let _ = guard.block_ids.split_off(&block_num);
             }
 
             guard.block_ids.insert(block_num, record.block_id);
@@ -1729,29 +1890,18 @@ impl ShipArchive {
 
             // Enforce bounded retention on in-memory block cache and disk retention window.
             while guard.blocks.len() > guard.max_retained_blocks {
-                let Some(oldest) = guard.blocks.keys().next().copied() else {
+                if guard.blocks.pop_first().is_none() {
                     break;
-                };
-                guard.blocks.remove(&oldest);
+                }
             }
             if disk_begin > 0 {
-                let expired_blocks: Vec<u32> =
-                    guard.blocks.range(..disk_begin).map(|(&k, _)| k).collect();
-                for k in expired_blocks {
-                    guard.blocks.remove(&k);
-                }
+                guard.blocks.retain(|&k, _| k >= disk_begin);
                 let id_floor = disk_begin.saturating_sub(1);
                 let head_bn = guard.head.block_num;
                 let lib_bn = guard.last_irreversible.block_num;
-                let expired_ids: Vec<u32> = guard
+                guard
                     .block_ids
-                    .range(..id_floor)
-                    .map(|(&k, _)| k)
-                    .filter(|&k| k != head_bn && k != lib_bn)
-                    .collect();
-                for k in expired_ids {
-                    guard.block_ids.remove(&k);
-                }
+                    .retain(|&k, _| k >= id_floor || k == head_bn || k == lib_bn);
             }
             let max_ids = guard.max_retained_blocks.saturating_add(64);
             while guard.block_ids.len() > max_ids {
@@ -1782,6 +1932,7 @@ impl ShipArchive {
     ///
     /// Returns the number of blocks removed from disk (or from RAM when no disk store is attached).
     pub fn truncate_from(&self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        self.flush();
         let removed = {
             let mut guard = self
                 .inner
@@ -1794,23 +1945,8 @@ impl ShipArchive {
                 None
             };
 
-            let stale_keys: Vec<u32> = guard
-                .blocks
-                .range(from_block_num..)
-                .map(|(&k, _)| k)
-                .collect();
-            let ram_removed = stale_keys.len() as u64;
-            for k in stale_keys {
-                guard.blocks.remove(&k);
-            }
-            let stale_ids: Vec<u32> = guard
-                .block_ids
-                .range(from_block_num..)
-                .map(|(&k, _)| k)
-                .collect();
-            for k in stale_ids {
-                guard.block_ids.remove(&k);
-            }
+            let ram_removed = guard.blocks.split_off(&from_block_num).len() as u64;
+            let _ = guard.block_ids.split_off(&from_block_num);
 
             if let Some((disk_head, disk_lib)) = guard
                 .disk
@@ -1851,6 +1987,7 @@ impl ShipArchive {
 
     /// Durably flushes the backing [`ShipDiskStore`] if one is configured.
     pub fn sync_disk(&self) -> Result<(), ShipStoreError> {
+        self.flush();
         let guard = self
             .inner
             .read()
@@ -1865,6 +2002,7 @@ impl ShipArchive {
     /// in-memory only.
     #[must_use]
     pub fn disk_stats(&self) -> Option<ShipStoreStats> {
+        self.flush();
         let guard = self
             .inner
             .read()
@@ -1875,6 +2013,11 @@ impl ShipArchive {
     /// Returns the current Spring SHiP `get_status_result_v1` snapshot.
     #[must_use]
     pub fn status_v1(&self) -> GetStatusResultV1 {
+        self.flush();
+        self.status_v1_now()
+    }
+
+    fn status_v1_now(&self) -> GetStatusResultV1 {
         let guard = self
             .inner
             .read()
@@ -1950,6 +2093,11 @@ impl ShipArchive {
     /// or, on cache miss, directly from the optional backing [`ShipDiskStore`] in `O(1)` time.
     #[must_use]
     pub fn get_block(&self, block_num: u32) -> Option<ShipBlockRecord> {
+        self.flush();
+        self.get_block_now(block_num)
+    }
+
+    fn get_block_now(&self, block_num: u32) -> Option<ShipBlockRecord> {
         let guard = self
             .inner
             .read()
@@ -1977,6 +2125,11 @@ impl ShipArchive {
     /// backing [`ShipDiskStore`] index.
     #[must_use]
     pub fn get_block_id(&self, block_num: u32) -> Option<Checksum256> {
+        self.flush();
+        self.get_block_id_now(block_num)
+    }
+
+    fn get_block_id_now(&self, block_num: u32) -> Option<Checksum256> {
         let guard = self
             .inner
             .read()
@@ -2016,6 +2169,7 @@ impl ShipArchive {
     /// Number of block records currently retained in memory.
     #[must_use]
     pub fn retained_len(&self) -> usize {
+        self.flush();
         let guard = self
             .inner
             .read()
@@ -2268,7 +2422,7 @@ fn reconcile_sent_reversible(req: &mut ActiveBlocksRequest, archive: &ShipArchiv
     let mut diverged_at: Option<u32> = None;
     let mut confirmed_finalized: Vec<u32> = Vec::new();
     for (&bn, &sent_id) in &req.sent_reversible {
-        if archive.get_block_id(bn) != Some(sent_id) {
+        if archive.get_block_id_now(bn) != Some(sent_id) {
             diverged_at = Some(bn);
             break;
         }
@@ -2700,7 +2854,7 @@ async fn handle_ship_connection(
             && let Some(req) = active_req.as_mut()
         {
             while req.send_credits > 0 && req.next_block_cursor < req.end_block_num {
-                let status = archive.status_v1();
+                let status = archive.status_v1_now();
                 let lib_num = status.base.last_irreversible.block_num;
                 // Reconcile any previously sent reversible blocks BEFORE checking bounds or
                 // pruning against `lib_num` so a burst fork followed by LIB advancement always
@@ -2768,7 +2922,7 @@ async fn handle_ship_connection(
                             && ev.block_num > req.finalized_sent_upto
                             && ev.block_num < req.next_block_cursor
                         {
-                            let current_id = archive.get_block_id(ev.block_num);
+                            let current_id = archive.get_block_id_now(ev.block_num);
                             let sent_id = req.sent_reversible.get(&ev.block_num).copied();
                             if !(current_id.is_some() && current_id == sent_id) {
                                 // Exact Spring fork cursor rewind (`session.hpp:53-54`).
@@ -2781,7 +2935,7 @@ async fn handle_ship_connection(
                         // Reconcile sent reversible blocks against archive in case a fork occurred
                         // while notifications lagged.
                         if let Some(req) = active_req.as_mut() {
-                            let lib_num = archive.status_v1().base.last_irreversible.block_num;
+                            let lib_num = archive.status_v1_now().base.last_irreversible.block_num;
                             reconcile_sent_reversible(req, &archive, lib_num);
                         }
                     }
@@ -2826,7 +2980,10 @@ async fn handle_ship_connection(
                                         "client status reply backlog exceeded".into(),
                                     ));
                                 }
-                                let bytes = ShipResult::GetStatusV0(archive.status_v0()).encode_fc()?;
+                                archive.flush_async().await;
+                                let bytes =
+                                    ShipResult::GetStatusV0(archive.status_v1_now().base)
+                                        .encode_fc()?;
                                 control_queue.push_back(WsOutboundFrame::Binary(bytes));
                             }
                             ShipRequest::GetStatusV1 => {
@@ -2836,7 +2993,8 @@ async fn handle_ship_connection(
                                         "client status reply backlog exceeded".into(),
                                     ));
                                 }
-                                let mut status = archive.status_v1();
+                                archive.flush_async().await;
+                                let mut status = archive.status_v1_now();
                                 if !config.finality_data_history {
                                     status.finality_data_begin_block = 0;
                                     status.finality_data_end_block = 0;
@@ -2845,6 +3003,7 @@ async fn handle_ship_connection(
                                 control_queue.push_back(WsOutboundFrame::Binary(bytes));
                             }
                             ShipRequest::GetBlocksV0(mut gbr) => {
+                                archive.flush_async().await;
                                 reconcile_have_positions(&archive, &mut gbr);
                                 active_req = Some(ActiveBlocksRequest {
                                     next_block_cursor: gbr.start_block_num,
@@ -2861,6 +3020,7 @@ async fn handle_ship_connection(
                                 });
                             }
                             ShipRequest::GetBlocksV1(mut gbr1) => {
+                                archive.flush_async().await;
                                 reconcile_have_positions(&archive, &mut gbr1.base);
                                 active_req = Some(ActiveBlocksRequest {
                                     next_block_cursor: gbr1.base.start_block_num,
@@ -2911,7 +3071,7 @@ fn reconcile_have_positions(archive: &ShipArchive, req: &mut GetBlocksRequestV0)
         if req.start_block_num <= have.block_num {
             continue;
         }
-        match archive.get_block_id(have.block_num) {
+        match archive.get_block_id_now(have.block_num) {
             Some(id) if id == have.block_id => {}
             _ => {
                 req.start_block_num = req.start_block_num.min(have.block_num);
@@ -2941,7 +3101,7 @@ fn build_blocks_result(
     };
     let mut finality_data: Option<Vec<u8>> = None;
 
-    if let Some(rec) = archive.get_block(block_num) {
+    if let Some(rec) = archive.get_block_now(block_num) {
         base.this_block = Some(BlockPosition {
             block_num,
             block_id: rec.block_id,
@@ -2949,7 +3109,7 @@ fn build_blocks_result(
         if block_num > 0 {
             let prev_id = rec
                 .prev_block_id
-                .or_else(|| archive.get_block_id(block_num - 1));
+                .or_else(|| archive.get_block_id_now(block_num - 1));
             if let Some(id) = prev_id {
                 base.prev_block = Some(BlockPosition {
                     block_num: block_num - 1,
@@ -2973,13 +3133,13 @@ fn build_blocks_result(
         {
             finality_data = rec.finality_data;
         }
-    } else if let Some(block_id) = archive.get_block_id(block_num) {
+    } else if let Some(block_id) = archive.get_block_id_now(block_num) {
         base.this_block = Some(BlockPosition {
             block_num,
             block_id,
         });
         if block_num > 0
-            && let Some(prev_id) = archive.get_block_id(block_num - 1)
+            && let Some(prev_id) = archive.get_block_id_now(block_num - 1)
         {
             base.prev_block = Some(BlockPosition {
                 block_num: block_num - 1,
@@ -3761,5 +3921,256 @@ mod tests {
 
         c1.close().await.expect("close");
         handle.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn ship_write_barrier_serializes_sync_and_async_flushes_and_wakes_on_close() {
+        let barrier = ShipWriteBarrier::new();
+        // Fast path: zero enqueued writes returns immediately.
+        barrier.flush_sync();
+        barrier.flush_async().await;
+
+        let seq1 = barrier.begin_enqueue();
+        let seq2 = barrier.begin_enqueue();
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 2);
+
+        let sync_barrier = Arc::clone(&barrier);
+        let sync_waiter = std::thread::spawn(move || {
+            sync_barrier.flush_sync();
+        });
+        let async_barrier = Arc::clone(&barrier);
+        let async_waiter = tokio::spawn(async move {
+            async_barrier.flush_async().await;
+        });
+
+        // Completing seq1 alone must NOT prematurely release waiters waiting for seq2.
+        barrier.mark_completed(seq1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), async {
+                while !async_waiter.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_err(),
+            "async waiter must stay blocked until seq2 completes"
+        );
+
+        // Completing seq2 wakes BOTH sync and async waiters immediately.
+        barrier.mark_completed(seq2);
+        tokio::time::timeout(Duration::from_secs(2), async_waiter)
+            .await
+            .expect("async waiter wakes on seq2")
+            .expect("async waiter ok");
+        tokio::task::spawn_blocking(move || sync_waiter.join().expect("sync waiter ok"))
+            .await
+            .expect("join sync waiter");
+
+        // Enqueue seq3 and simulate writer shutdown/panic (`mark_closed`) -> both already-waiting
+        // AND subsequently-arriving waiters wake immediately without hanging.
+        let _seq3 = barrier.begin_enqueue();
+        let closed_sync = Arc::clone(&barrier);
+        let sync_w2 = std::thread::spawn(move || closed_sync.flush_sync());
+        let closed_async = Arc::clone(&barrier);
+        let async_w2 = tokio::spawn(async move { closed_async.flush_async().await });
+        tokio::task::yield_now().await;
+
+        barrier.mark_closed();
+        tokio::time::timeout(Duration::from_secs(2), async_w2)
+            .await
+            .expect("already-waiting async waiter wakes on close")
+            .expect("async waiter 2 ok");
+        tokio::task::spawn_blocking(move || sync_w2.join().expect("sync waiter 2 ok"))
+            .await
+            .expect("join sync waiter 2");
+
+        // Fresh barrier closed with ZERO active watch receivers must also wake subsequent callers.
+        let closed_before_sub = ShipWriteBarrier::new();
+        let _seq_orphan = closed_before_sub.begin_enqueue();
+        closed_before_sub.mark_closed();
+        tokio::time::timeout(Duration::from_secs(2), closed_before_sub.flush_async())
+            .await
+            .expect("post-close async waiter returns immediately");
+        closed_before_sub.flush_sync();
+    }
+
+    #[tokio::test]
+    async fn ship_archive_async_writer_fork_rewind_ordering_and_disk_hot_ram_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chain_id = test_id(0x77);
+        let disk = ShipDiskStore::open_with_config(
+            tmp.path(),
+            crate::ship_store::ShipDiskStoreConfig {
+                retain_blocks: None,
+                sync_on_append: false,
+            },
+        )
+        .expect("open disk store");
+        let barrier = ShipWriteBarrier::new();
+        let archive = ShipArchive::with_disk_store(
+            chain_id,
+            DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY,
+            true,
+            true,
+            true,
+            disk,
+        )
+        .with_write_barrier(Arc::clone(&barrier));
+        assert_eq!(
+            archive.max_retained_blocks(),
+            DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY
+        );
+
+        // Spawn a bounded (128-item) ordered background writer mirroring `antelope-ship-writer`.
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(u64, ShipBlockRecord, BlockPosition, BlockPosition)>(
+                128,
+            );
+        let writer_archive = archive.clone();
+        let writer_barrier = Arc::clone(&barrier);
+        let writer_thread = std::thread::spawn(move || {
+            writer_barrier.register_writer_thread();
+            while let Ok((seq, rec, head, lib)) = rx.recv() {
+                // Confirm calling `flush()` from the writer thread never self-deadlocks.
+                writer_archive.flush();
+                writer_archive.record_block_from_writer(rec, head, lib);
+                writer_barrier.mark_completed(seq);
+            }
+            writer_barrier.mark_closed();
+        });
+
+        let make_rec = |bn: u32, salt: u8, prev_salt: u8| -> ShipBlockRecord {
+            let mut id_bytes = [salt; 32];
+            id_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+            let mut prev_bytes = [prev_salt; 32];
+            prev_bytes[0..4].copy_from_slice(&bn.saturating_sub(1).to_be_bytes());
+            ShipBlockRecord {
+                block_num: bn,
+                block_id: Checksum256::from_bytes(id_bytes),
+                prev_block_id: (bn > 1).then(|| Checksum256::from_bytes(prev_bytes)),
+                raw_block: Some(vec![salt; 128]),
+                traces: Some(vec![bn as u8; 64]),
+                deltas: Some(vec![salt ^ 0xFF; 64]),
+                finality_data: Some(vec![0xF0, salt]),
+            }
+        };
+
+        // Enqueue 100 blocks asynchronously (> DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY = 64).
+        for bn in 1u32..=100 {
+            let rec = make_rec(bn, 0x1A, 0x1A);
+            let head = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            let lib_bn = bn.saturating_sub(2).max(1);
+            let lib = BlockPosition {
+                block_num: lib_bn,
+                block_id: make_rec(lib_bn, 0x1A, 0x1A).block_id,
+            };
+            let seq = barrier.begin_enqueue();
+            tx.send((seq, rec, head, lib)).expect("enqueue");
+        }
+
+        // Immediate `disk_stats()` and `retained_len()` MUST drain the barrier deterministically.
+        let stats = archive.disk_stats().expect("disk stats");
+        assert_eq!(stats.total_block_count, 100);
+        assert_eq!(stats.last_block_num, 100);
+        assert_eq!(
+            archive.retained_len(),
+            DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY,
+            "disk-backed ShipArchive hot RAM must stay capped at 64 blocks"
+        );
+        // Evicted block #1 must still be served seamlessly from `ShipDiskStore`.
+        assert_eq!(archive.get_block(1), Some(make_rec(1, 0x1A, 0x1A)));
+
+        // Fork rewind consistency: enqueue fork A blocks 101..=105, immediately truncate at 102
+        // (flushes pending fork A writes first!), then enqueue fork B blocks 102..=104.
+        for bn in 101u32..=105 {
+            let rec = make_rec(bn, 0x1A, 0x1A);
+            let head = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            let lib = BlockPosition {
+                block_num: 100,
+                block_id: make_rec(100, 0x1A, 0x1A).block_id,
+            };
+            let seq = barrier.begin_enqueue();
+            tx.send((seq, rec, head, lib)).expect("enqueue fork A");
+        }
+        let removed = archive.truncate_from(102).expect("truncate fork A >= 102");
+        assert_eq!(removed, 4, "blocks 102..=105 must be truncated cleanly");
+        for bn in 102u32..=104 {
+            let prev_salt = if bn == 102 { 0x1A } else { 0x2B };
+            let rec = make_rec(bn, 0x2B, prev_salt);
+            let head = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            let lib = BlockPosition {
+                block_num: 101,
+                block_id: make_rec(101, 0x1A, 0x1A).block_id,
+            };
+            let seq = barrier.begin_enqueue();
+            tx.send((seq, rec, head, lib)).expect("enqueue fork B");
+        }
+
+        // Bind a live ShipServer and verify WebSocket GetStatusV1 + GetBlocksV1 flush cleanly
+        // and serve exact fork B blocks without stale fork A artifacts.
+        let cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let server = ShipServer::bind(cfg, archive.clone()).await.expect("bind");
+        let (mut client, _) =
+            ShipWsClient::connect(server.local_addr(), Duration::from_secs(5), 1024 * 1024)
+                .await
+                .expect("ws connect");
+        client
+            .send_request(&ShipRequest::GetStatusV1)
+            .await
+            .expect("status v1");
+        match client.recv_result().await.expect("status reply") {
+            ShipResult::GetStatusV1(st) => {
+                assert_eq!(st.base.head.block_num, 104);
+                assert_eq!(st.base.head.block_id, make_rec(104, 0x2B, 0x2B).block_id);
+                assert_eq!(st.base.trace_begin_block, 1);
+                assert_eq!(st.base.trace_end_block, 105);
+            }
+            other => panic!("expected GetStatusV1, got {other:?}"),
+        }
+        client
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 102,
+                    end_block_num: 105,
+                    max_messages_in_flight: 4,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("get_blocks_v1");
+        for bn in 102u32..=104 {
+            let prev_salt = if bn == 102 { 0x1A } else { 0x2B };
+            let expected = make_rec(bn, 0x2B, prev_salt);
+            match client.recv_result().await.expect("recv fork B block") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, bn);
+                    assert_eq!(r.base.this_block.unwrap().block_id, expected.block_id);
+                    assert_eq!(r.base.block, expected.raw_block);
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        assert!(archive.get_block(105).is_none());
+        archive.sync_disk().expect("sync disk");
+
+        client.close().await.expect("close ws");
+        server.wait_stopped().await;
+        drop(tx);
+        writer_thread.join().expect("join writer");
     }
 }

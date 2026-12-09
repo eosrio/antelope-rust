@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
-    BlockApplyOutcome, ChainController, ChainError, ChainInfoSnapshot, CurrencyStats,
-    DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
-    PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
-    ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
-    TableRowsRawResult, TableRowsRequest, TransactionTrace, speculative_advance_header_state,
+    BlockApplyOutcome, BlockExecutionProfile, BlockFinalityData, ChainController, ChainError,
+    ChainInfoSnapshot, CurrencyStats, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome,
+    ExecutionTier, HeadState, PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool,
+    ProduceBlockRequest, ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult,
+    RawCodeAndAbi, SavannaChainController, ShipBlockDeltas, TableRowsRawResult, TableRowsRequest,
+    TransactionTrace, speculative_advance_header_state,
 };
 use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
 use antelope_finality::{
@@ -89,8 +90,9 @@ use crate::producer::{
 use crate::replay::ReplayBackendKind;
 use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
-    BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, ShipArchive, ShipBlockRecord, ShipServer,
-    ShipServerConfig, ShipServerHandle, pack_ship_traces,
+    BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, ShipArchive,
+    ShipBlockRecord, ShipServer, ShipServerConfig, ShipServerHandle, ShipWriteBarrier,
+    pack_ship_traces,
 };
 use crate::ship_store::{ShipDiskStore, ShipDiskStoreConfig};
 use crate::wormwire::{
@@ -100,6 +102,10 @@ use crate::wormwire::{
 
 /// Bounded command channel depth between async networking/API tasks and the single chain writer.
 const WRITER_CHANNEL_CAPACITY: usize = 256;
+
+/// Bounded ordered queue depth between `antelope-chain-writer` and the dedicated background
+/// `antelope-ship-writer` serialization/compression/persistence thread.
+const SHIP_WRITER_CHANNEL_CAPACITY: usize = 128;
 
 /// Maximum buffered out-of-order blocks per outbound P2P peer sync session.
 const MAX_OUTBOUND_PENDING_BLOCKS: usize = 1_024;
@@ -314,8 +320,8 @@ impl FastPathCounters {
 #[derive(Debug, Default)]
 struct ReversibleBlockCache {
     head: ChainHeadInfo,
-    by_num: BTreeMap<u32, (Checksum256, Vec<u8>)>,
-    by_id: HashMap<Checksum256, Vec<u8>>,
+    by_num: BTreeMap<u32, (Checksum256, Arc<[u8]>)>,
+    by_id: HashMap<Checksum256, Arc<[u8]>>,
 }
 
 /// Per-block Savanna action-proof inputs cached in [`LightProofCache`] so
@@ -544,7 +550,7 @@ impl RuntimeBlockProvider {
         &self,
         block_num: u32,
         block_id: Checksum256,
-        raw_signed_block: Vec<u8>,
+        raw_signed_block: Arc<[u8]>,
         new_head: ChainHeadInfo,
     ) {
         let mut guard = self
@@ -560,7 +566,7 @@ impl RuntimeBlockProvider {
         }
         if let Some((old_id, _)) = guard
             .by_num
-            .insert(block_num, (block_id, raw_signed_block.clone()))
+            .insert(block_num, (block_id, Arc::clone(&raw_signed_block)))
             && old_id != block_id
         {
             guard.by_id.remove(&old_id);
@@ -770,7 +776,7 @@ impl BlockProvider for RuntimeBlockProvider {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, raw)) = guard.by_num.get(&block_num) {
-                return Some(raw.clone());
+                return Some(raw.to_vec());
             }
         }
         let log = self
@@ -787,7 +793,7 @@ impl BlockProvider for RuntimeBlockProvider {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(raw) = guard.by_id.get(block_id) {
-                return Some(raw.clone());
+                return Some(raw.to_vec());
             }
         }
         let log = self
@@ -1069,7 +1075,7 @@ struct WriterClient {
     chain_id: Checksum256,
     spec: Arc<ChainSpec>,
     fast_path_counters: Arc<FastPathCounters>,
-    latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
+    latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
 }
 
 /// Maximum in-flight P2P blocks pipelined through off-thread `PreRecoveryPool` ahead of the
@@ -1167,24 +1173,25 @@ impl WriterClient {
         &self,
         raw_signed_block: Vec<u8>,
         parsed: Option<SignedBlock>,
-        speculative_head: Option<&mut Option<SavannaBlockHeaderState>>,
+        speculative_head: Option<&mut Option<Arc<SavannaBlockHeaderState>>>,
     ) -> PreRecoverPending {
         let parsed_opt = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
         match parsed_opt {
             Some(sb) => {
                 let prev_id = sb.signed_header.header.previous;
                 let parent_header_state = match speculative_head.as_deref() {
-                    Some(Some(hs)) if hs.block_id() == prev_id => Some(hs.clone()),
-                    _ => self
-                        .latest_header_state
-                        .read()
-                        .ok()
-                        .and_then(|guard| (guard.block_id() == prev_id).then(|| guard.clone())),
+                    Some(Some(hs)) if hs.block_id() == prev_id => Some(Arc::clone(hs)),
+                    _ => self.latest_header_state.read().ok().and_then(|guard| {
+                        (guard.block_id() == prev_id).then(|| Arc::clone(&*guard))
+                    }),
                 };
                 if let Some(cursor) = speculative_head {
-                    *cursor = parent_header_state.as_ref().and_then(|parent| {
-                        speculative_advance_header_state(parent, &sb, &self.spec.timing)
-                    });
+                    *cursor = parent_header_state
+                        .as_deref()
+                        .and_then(|parent| {
+                            speculative_advance_header_state(parent, &sb, &self.spec.timing)
+                        })
+                        .map(Arc::new);
                 }
 
                 let has_packed_txs = sb
@@ -1203,7 +1210,7 @@ impl WriterClient {
                             chain_id,
                             &spec,
                             &sb,
-                            parent_header_state.as_ref(),
+                            parent_header_state.as_deref(),
                         );
                         (sb, pre)
                     });
@@ -1226,7 +1233,7 @@ impl WriterClient {
                                 chain_id,
                                 &spec,
                                 &sb,
-                                parent_header_state.as_ref(),
+                                parent_header_state.as_deref(),
                             );
                             (sb, pre)
                         });
@@ -2534,7 +2541,7 @@ struct WriterStartupState {
     initial_head: HeadState,
     boot_mode: BootMode,
     active_chain_id: Checksum256,
-    latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
+    latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
 }
 
 enum OpenedChainState {
@@ -3237,7 +3244,7 @@ impl NodeRuntime {
                         }
                     }
                 });
-                let mut inbound_speculative_head: Option<SavannaBlockHeaderState> = None;
+                let mut inbound_speculative_head: Option<Arc<SavannaBlockHeaderState>> = None;
                 loop {
                     let event = tokio::select! {
                         changed = pump_shutdown.changed() => {
@@ -3711,6 +3718,242 @@ fn run_writer_thread(
     }
 }
 
+/// Ordered background job sent from `antelope-chain-writer` to `antelope-ship-writer`
+/// so SHiP binary trace/delta/finality serialization, Zlib compression, and `ShipDiskStore`
+/// writes never burn consensus writer CPU.
+struct ShipWriterJob {
+    seq: u64,
+    block_num: u32,
+    block_id: Checksum256,
+    prev_block_id: Checksum256,
+    raw_block: Arc<[u8]>,
+    onblock_trace: Option<TransactionTrace>,
+    transaction_traces: Vec<TransactionTrace>,
+    ship_deltas: ShipBlockDeltas,
+    finality_data: Option<BlockFinalityData>,
+    head: BlockPosition,
+    last_irreversible: BlockPosition,
+}
+
+/// Dedicated bounded (`SHIP_WRITER_CHANNEL_CAPACITY = 128`), strictly-ordered background
+/// SHiP writer thread (`antelope-ship-writer`).
+struct ShipWriterHandle {
+    tx: Option<std_mpsc::SyncSender<ShipWriterJob>>,
+    barrier: Arc<ShipWriteBarrier>,
+    thread: Option<ThreadJoinHandle<()>>,
+}
+
+impl ShipWriterHandle {
+    fn spawn(archive: ShipArchive, barrier: Arc<ShipWriteBarrier>) -> Result<Self> {
+        let (tx, rx) = std_mpsc::sync_channel::<ShipWriterJob>(SHIP_WRITER_CHANNEL_CAPACITY);
+        let thread_barrier = Arc::clone(&barrier);
+        let thread = std::thread::Builder::new()
+            .name("antelope-ship-writer".to_owned())
+            .spawn(move || {
+                struct CloseBarrierOnExit(Arc<ShipWriteBarrier>);
+                impl Drop for CloseBarrierOnExit {
+                    fn drop(&mut self) {
+                        self.0.mark_closed();
+                    }
+                }
+                thread_barrier.register_writer_thread();
+                let _close_guard = CloseBarrierOnExit(Arc::clone(&thread_barrier));
+                while let Ok(job) = rx.recv() {
+                    let traces_bytes = pack_ship_traces(
+                        job.onblock_trace.as_ref(),
+                        &job.transaction_traces,
+                        false,
+                    )
+                    .ok();
+                    let deltas_bytes = job.ship_deltas.to_ship_bytes().ok();
+                    let finality_bytes = job
+                        .finality_data
+                        .and_then(|fd| fd.to_ship_finality_data_bytes().ok());
+                    let record = ShipBlockRecord {
+                        block_num: job.block_num,
+                        block_id: job.block_id,
+                        prev_block_id: Some(job.prev_block_id),
+                        raw_block: Some(job.raw_block.to_vec()),
+                        traces: traces_bytes,
+                        deltas: deltas_bytes,
+                        finality_data: finality_bytes,
+                    };
+                    archive.record_block_from_writer(record, job.head, job.last_irreversible);
+                    thread_barrier.mark_completed(job.seq);
+                }
+            })
+            .context("failed spawning dedicated antelope-ship-writer OS thread")?;
+        Ok(Self {
+            tx: Some(tx),
+            barrier,
+            thread: Some(thread),
+        })
+    }
+
+    fn enqueue(&self, mut job: ShipWriterJob) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let seq = self.barrier.begin_enqueue();
+        job.seq = seq;
+        if tx.send(job).is_err() {
+            self.barrier.mark_closed();
+        }
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ShipWriterHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Computes the bounded hot RAM tip cache capacity when `[ship].dir` is enabled on disk:
+/// `DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY` (`64`) for unlimited retention (`0`), or
+/// `ship_retain_blocks.min(DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY)` when finite.
+const fn ship_disk_hot_ram_capacity(ship_retain_blocks: usize) -> usize {
+    if ship_retain_blocks == 0 {
+        DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY
+    } else if ship_retain_blocks < DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY {
+        ship_retain_blocks
+    } else {
+        DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY
+    }
+}
+
+struct ShipSideEffectPayload {
+    onblock_trace: Option<TransactionTrace>,
+    transaction_traces: Vec<TransactionTrace>,
+    ship_deltas: ShipBlockDeltas,
+    finality_data: Option<BlockFinalityData>,
+}
+
+struct SideEffectDetailed {
+    outcome: BlockApplyOutcome,
+    qc_verified: bool,
+    finality_leaf: FinalityLeafNode,
+    validation_mroot: Checksum256,
+    pre_validation_tree: IncrementalMerkleTree,
+    action_receipt_digests: Vec<Checksum256>,
+    profile: BlockExecutionProfile,
+    included_ids: Vec<Checksum256>,
+    action_samples: Vec<ActionSample>,
+    ship_payload: Option<ShipSideEffectPayload>,
+}
+
+impl SideEffectDetailed {
+    fn collect_action_samples(
+        onblock_trace: Option<&TransactionTrace>,
+        transaction_traces: &[TransactionTrace],
+        actions_executed: u32,
+        monitor_enabled: bool,
+    ) -> Vec<ActionSample> {
+        let mut action_samples = Vec::new();
+        if monitor_enabled {
+            action_samples.reserve(actions_executed as usize);
+            if let Some(onb) = onblock_trace {
+                for at in &onb.action_traces {
+                    action_samples.push(ActionSample {
+                        contract: at.receiver.to_string(),
+                        action: at.act.name.to_string(),
+                        elapsed_us: at.elapsed_us,
+                        executed_wasm: at.executed_wasm,
+                    });
+                }
+            }
+            for tr in transaction_traces {
+                for at in &tr.action_traces {
+                    action_samples.push(ActionSample {
+                        contract: at.receiver.to_string(),
+                        action: at.act.name.to_string(),
+                        elapsed_us: at.elapsed_us,
+                        executed_wasm: at.executed_wasm,
+                    });
+                }
+            }
+        }
+        action_samples
+    }
+
+    fn from_owned(
+        detailed: DetailedBlockOutcome,
+        need_ship: bool,
+        need_finality: bool,
+        monitor_enabled: bool,
+    ) -> Self {
+        let included_ids: Vec<Checksum256> =
+            detailed.transaction_traces.iter().map(|t| t.id).collect();
+        let action_samples = Self::collect_action_samples(
+            detailed.onblock_trace.as_ref(),
+            &detailed.transaction_traces,
+            detailed.outcome.actions_executed,
+            monitor_enabled,
+        );
+        let ship_payload = need_ship.then(|| ShipSideEffectPayload {
+            onblock_trace: detailed.onblock_trace,
+            transaction_traces: detailed.transaction_traces,
+            ship_deltas: detailed.ship_deltas,
+            finality_data: need_finality.then_some(detailed.finality_data),
+        });
+        Self {
+            outcome: detailed.outcome,
+            qc_verified: detailed.qc_verified,
+            finality_leaf: detailed.finality_leaf,
+            validation_mroot: detailed.validation_mroot,
+            pre_validation_tree: detailed.pre_validation_tree,
+            action_receipt_digests: detailed.action_receipt_digests,
+            profile: detailed.profile,
+            included_ids,
+            action_samples,
+            ship_payload,
+        }
+    }
+
+    fn from_borrowed(
+        detailed: &DetailedBlockOutcome,
+        need_ship: bool,
+        need_finality: bool,
+        monitor_enabled: bool,
+    ) -> Self {
+        let included_ids: Vec<Checksum256> =
+            detailed.transaction_traces.iter().map(|t| t.id).collect();
+        let action_samples = Self::collect_action_samples(
+            detailed.onblock_trace.as_ref(),
+            &detailed.transaction_traces,
+            detailed.outcome.actions_executed,
+            monitor_enabled,
+        );
+        let ship_payload = need_ship.then(|| ShipSideEffectPayload {
+            onblock_trace: detailed.onblock_trace.clone(),
+            transaction_traces: detailed.transaction_traces.clone(),
+            ship_deltas: detailed.ship_deltas.clone(),
+            finality_data: need_finality.then(|| detailed.finality_data.clone()),
+        });
+        Self {
+            outcome: detailed.outcome.clone(),
+            qc_verified: detailed.qc_verified,
+            finality_leaf: detailed.finality_leaf,
+            validation_mroot: detailed.validation_mroot,
+            pre_validation_tree: detailed.pre_validation_tree.clone(),
+            action_receipt_digests: detailed.action_receipt_digests.clone(),
+            profile: detailed.profile,
+            included_ids,
+            action_samples,
+            ship_payload,
+        }
+    }
+}
+
 struct WriterContext<B: FinalizedBackend> {
     ctrl: SavannaChainController<B>,
     spec: ChainSpec,
@@ -3737,11 +3980,13 @@ struct WriterContext<B: FinalizedBackend> {
     monitor_enabled: bool,
     fast_path_counters: Arc<FastPathCounters>,
     ship_archive: Option<ShipArchive>,
+    ship_writer: Option<ShipWriterHandle>,
     ship_finality_data_history: bool,
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
     applied_since_boot: u64,
     finalized_since_durable_sync: u32,
+    fork_db_persist_after_snapshot_flush: bool,
     last_telemetry_schedule_version: Option<u32>,
     vote_only_when_live: bool,
     enable_stale_production: bool,
@@ -3749,7 +3994,7 @@ struct WriterContext<B: FinalizedBackend> {
     last_stale_prod_warn: Option<Instant>,
     replaying_startup_fork_db: bool,
     local_votes_emitted_total: u64,
-    latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
+    latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
 }
 
 /// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
@@ -3938,7 +4183,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctrl.header_state().to_bootstrap(),
         ));
 
-        let ship_archive = if config.ship_listen.is_some() || config.ship_dir.is_some() {
+        let (ship_archive, ship_writer) = if config.ship_listen.is_some()
+            || config.ship_dir.is_some()
+        {
             let archive = if let Some(ref ship_dir) = config.ship_dir {
                 let retain_blocks = if config.ship_retain_blocks == 0 {
                     None
@@ -3955,11 +4202,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 .with_context(|| {
                     format!("failed opening SHiP disk store at {}", ship_dir.display())
                 })?;
-                let hot_ram_cap = if config.ship_retain_blocks == 0 {
-                    DEFAULT_SHIP_ARCHIVE_CAPACITY
-                } else {
-                    config.ship_retain_blocks.min(DEFAULT_SHIP_ARCHIVE_CAPACITY)
-                };
+                let hot_ram_cap = ship_disk_hot_ram_capacity(config.ship_retain_blocks);
                 let archive = ShipArchive::with_disk_store(
                     config.chain_id,
                     hot_ram_cap,
@@ -4023,14 +4266,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 );
                 archive
             };
-            Some(archive)
+            let barrier = ShipWriteBarrier::new();
+            let archive = archive.with_write_barrier(Arc::clone(&barrier));
+            let writer = ShipWriterHandle::spawn(archive.clone(), barrier)?;
+            (Some(archive), Some(writer))
         } else {
-            None
+            (None, None)
         };
 
         let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
         let active_chain_id = ctrl.chain_id();
-        let latest_header_state = Arc::new(RwLock::new(ctrl.header_state().clone()));
+        let latest_header_state = Arc::new(RwLock::new(Arc::new(ctrl.header_state().clone())));
         let timing = config.spec.timing;
         let mut ctx = WriterContext {
             ctrl,
@@ -4061,11 +4307,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             monitor_enabled: config.monitor_listen.is_some(),
             fast_path_counters,
             ship_archive: ship_archive.clone(),
+            ship_writer,
             ship_finality_data_history: config.finality_data_history,
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
             applied_since_boot: 0,
             finalized_since_durable_sync: 0,
+            fork_db_persist_after_snapshot_flush: false,
             last_telemetry_schedule_version: None,
             vote_only_when_live: producer_cfg.vote_only_when_live,
             enable_stale_production: producer_cfg.enable_stale_production,
@@ -4155,6 +4403,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             ctx.replaying_startup_fork_db = false;
             ctx.applied_since_boot = 0;
+            if let Ok(mut guard) = ctx.latest_header_state.write() {
+                *guard = Arc::new(ctx.ctrl.header_state().clone());
+            }
             if ctx.finalized_since_durable_sync > 0 {
                 let _ = ctx.provider.sync_block_log();
                 if let Some(archive) = ctx.ship_archive.as_ref() {
@@ -4232,8 +4483,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WriterCommand::Shutdown => {
-                let _ = ctx.fork_db.persist();
-                let _ = ctx.ctrl.flush_irreversible();
                 break;
             }
             WriterCommand::HeadState { reply } => {
@@ -4370,6 +4619,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let _ = reply.send(res);
             }
             WriterCommand::ExportSnapshotAsync { output_path, reply } => {
+                if let Some(archive) = ctx.ship_archive.as_ref() {
+                    archive.flush();
+                }
+                let prev_committed_lib = ctx.ctrl.state().committed_lib_block_num();
                 let res = perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path)
                     .map(|(summary, _)| {
                         ctx.telemetry.record_snapshot_export(
@@ -4379,10 +4632,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         );
                         summary
                     });
+                if ctx.ctrl.state().committed_lib_block_num() > prev_committed_lib {
+                    ctx.fork_db_persist_after_snapshot_flush = true;
+                }
                 let _ = reply.send(res);
             }
             WriterCommand::ExportSnapshotSync { output_path, reply } => {
+                if let Some(archive) = ctx.ship_archive.as_ref() {
+                    archive.flush();
+                }
+                let prev_committed_lib = ctx.ctrl.state().committed_lib_block_num();
                 let res = perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path);
+                if ctx.ctrl.state().committed_lib_block_num() > prev_committed_lib {
+                    ctx.fork_db_persist_after_snapshot_flush = true;
+                }
                 if let Ok((ref summary, _)) = res {
                     ctx.telemetry.record_snapshot_export(
                         summary.block_num,
@@ -4472,14 +4735,19 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         }
     }
 
-    // Graceful shutdown: durably flush any coalesced MDBX pages, BlockLog buffers, SHiP disk
-    // store, and fork_db.dat so restarts resume cleanly at the exact pre-shutdown head with zero
-    // lost reversible blocks.
+    // Graceful shutdown: durably flush any coalesced MDBX pages, BlockLog buffers, async SHiP
+    // writer queue + disk store, and fork_db.dat so restarts resume cleanly at the exact
+    // pre-shutdown head with zero lost reversible blocks.
     let _ = ctx.ctrl.flush_irreversible();
     let _ = ctx.provider.sync_block_log();
+    if let Some(ship_writer) = ctx.ship_writer.take() {
+        ship_writer.shutdown_and_join();
+    }
     if let Some(archive) = ctx.ship_archive.as_ref() {
         let _ = archive.sync_disk();
     }
+    let committed_lib = ctx.ctrl.state().committed_lib_block_num();
+    let _ = ctx.fork_db.prune_irreversible(committed_lib);
     let _ = ctx.fork_db.persist();
 }
 
@@ -4594,19 +4862,16 @@ fn sync_telemetry_active_schedule<B: FinalizedBackend>(
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
-    detailed: &DetailedBlockOutcome,
-    header_state: &SavannaBlockHeaderState,
-    valid_state: &SavannaValidState,
+    detailed: SideEffectDetailed,
+    header_state: SavannaBlockHeaderState,
+    valid_state: SavannaValidState,
     prev_id: Checksum256,
     raw_signed_block: Vec<u8>,
     received_qc: Option<&antelope_primitives::Qc>,
     received_qc_proof: Option<&VerifiedQcProof>,
     produced_locally: bool,
-) -> Result<Vec<WireVoteMessage>> {
+) -> Result<(BlockApplyOutcome, Vec<WireVoteMessage>)> {
     let raw_bytes_len = raw_signed_block.len();
-    if let Ok(mut guard) = ctx.latest_header_state.write() {
-        *guard = header_state.clone();
-    }
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
     let lib_num = header_state.last_final_block_num();
@@ -4614,6 +4879,14 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         .core()
         .get_block_reference(lib_num)
         .map_or(block_id, |r| r.block_id);
+    let header_timestamp = header_state.timestamp();
+    let header_producer = header_state.header().producer;
+    let finalizer_policy_gen = header_state.active_finalizer_policy().generation;
+
+    // Extract bootstrap & publish active proposer schedule before moving `header_state` into
+    // `ctx.fork_tree` (eliminates redundant deep clones on the writer hot path).
+    let light_bootstrap = header_state.to_bootstrap();
+    sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
 
     // Prune any scheduled protocol feature activations that were already activated by this block
     // (including when activated by another producer) so local block production never stalls.
@@ -4622,19 +4895,34 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         ctx.scheduled_features.retain(|d| !activated.contains(d));
     }
 
+    let latest_hs = if ctx.replaying_startup_fork_db {
+        None
+    } else {
+        let hs_arc = Arc::new(header_state.clone());
+        if let Ok(mut guard) = ctx.latest_header_state.write() {
+            *guard = Arc::clone(&hs_arc);
+        }
+        Some(hs_arc)
+    };
+
+    // Share one immutable `Arc<[u8]>` across `RuntimeBlockProvider` (`by_num` + `by_id`) and the
+    // background `antelope-ship-writer` job, clone once for `fork_tree`, and move the original
+    // `Vec<u8>` straight into `fork_db` (eliminates 3 full-block copies per block on the writer).
+    let raw_shared: Arc<[u8]> = Arc::from(raw_signed_block.as_slice());
+    let fork_tree_raw = raw_signed_block.clone();
+
     // 1. Update multi-branch SavannaForkTree & drain any early-arriving BLS12-381 votes.
     let drained_votes = ctx.fork_tree.record_applied_block_with_qc_proof(
-        header_state.clone(),
-        valid_state.clone(),
-        raw_signed_block.clone(),
+        header_state,
+        valid_state,
+        fork_tree_raw,
         received_qc,
         received_qc_proof,
     )?;
 
     // 2. Mark included transaction IDs in the mempool.
-    let included_ids: Vec<Checksum256> = detailed.transaction_traces.iter().map(|t| t.id).collect();
-    if !included_ids.is_empty() {
-        ctx.mempool.mark_included(&included_ids);
+    if !detailed.included_ids.is_empty() {
+        ctx.mempool.mark_included(&detailed.included_ids);
     }
 
     // 3. Update reversible ForkDbStore and flush contiguous canonical finalized blocks into BlockLog.
@@ -4642,23 +4930,19 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         block_num,
         block_id,
         previous_id: prev_id,
-        raw_signed_block: raw_signed_block.clone(),
+        raw_signed_block,
     });
     let mut next_log_num = ctx.provider.block_log_last_num();
     // Walk strictly backwards along canonical ancestry (`block_id -> previous_id -> ...`) so an
     // abandoned fork block can NEVER be flushed into immutable `BlockLog`.
-    let mut ready_finalized: Vec<(u32, Checksum256, Vec<u8>)> = Vec::new();
+    let mut ready_finalized: Vec<(u32, Checksum256)> = Vec::new();
     let mut walk_id = block_id;
     while let Some(entry) = ctx.fork_db.get_by_id(&walk_id) {
         if next_log_num > 0 && entry.block_num <= next_log_num {
             break;
         }
         if entry.block_num <= lib_num {
-            ready_finalized.push((
-                entry.block_num,
-                entry.block_id,
-                entry.raw_signed_block.clone(),
-            ));
+            ready_finalized.push((entry.block_num, entry.block_id));
         }
         if entry.previous_id == walk_id {
             break;
@@ -4670,16 +4954,26 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     let next_since_sync = ctx
         .finalized_since_durable_sync
         .saturating_add(flushed_count);
-    for (num, id, bytes) in ready_finalized {
-        if next_log_num == 0 || num == next_log_num.saturating_add(1) {
-            let _ = ctx
-                .provider
-                .append_finalized_to_log_with_sync(num, id, &bytes, false);
+    for (num, id) in ready_finalized {
+        if (next_log_num == 0 || num == next_log_num.saturating_add(1))
+            && let Some(entry) = ctx.fork_db.get_by_id(&id)
+        {
+            let _ = ctx.provider.append_finalized_to_log_with_sync(
+                num,
+                id,
+                &entry.raw_signed_block,
+                false,
+            );
             next_log_num = num;
         }
     }
     // Never prune `fork_db` past the durable MDBX/Redb committed LIB watermark so an ungraceful
     // crash mid-batch never loses blocks above the persisted backend checkpoint.
+    // Keep pruning strictly in memory on every block and coalesce `fork_db.dat` atomic disk
+    // writes onto `do_durable_checkpoint` (every `RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS` finalized
+    // blocks), fork switches, snapshot flushes, and clean shutdown. If the process crashes before
+    // the 25-block barrier, startup already ignores `fork_db.dat` entries `<= committed_lib` and
+    // prunes them immediately.
     let committed_lib = ctx.ctrl.state().committed_lib_block_num();
     let pruned = ctx.fork_db.prune_irreversible(committed_lib);
     let do_durable_checkpoint =
@@ -4691,12 +4985,14 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         }
         let _ = ctx.fork_db.persist();
         ctx.finalized_since_durable_sync = 0;
+        ctx.fork_db_persist_after_snapshot_flush = false;
     } else {
         if flushed_count > 0 {
             ctx.finalized_since_durable_sync = next_since_sync;
         }
-        if pruned > 0 {
+        if pruned > 0 && ctx.fork_db_persist_after_snapshot_flush {
             let _ = ctx.fork_db.persist();
+            ctx.fork_db_persist_after_snapshot_flush = false;
         }
     }
 
@@ -4707,55 +5003,49 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         head_block_num: block_num,
         head_block_id: block_id,
     };
+    let ship_raw_block = ctx.ship_writer.is_some().then(|| Arc::clone(&raw_shared));
     ctx.provider
-        .record_applied_block(block_num, block_id, raw_signed_block.clone(), new_head_info);
+        .record_applied_block(block_num, block_id, raw_shared, new_head_info);
     ctx.provider.record_light_proof(
         new_head_info,
-        header_state.to_bootstrap(),
+        light_bootstrap,
         BlockActionProofRecord {
             block_num,
             block_id,
             action_mroot: detailed.finality_leaf.action_mroot,
             finality_mroot: detailed.validation_mroot,
             finality_leaf: detailed.finality_leaf,
-            pre_validation_tree: detailed.pre_validation_tree.clone(),
-            action_receipt_digests: detailed.action_receipt_digests.clone(),
+            pre_validation_tree: detailed.pre_validation_tree,
+            action_receipt_digests: detailed.action_receipt_digests,
         },
     );
 
-    // 5. Publish exact Spring SHiP v1 block, traces, 19-table LIFO deltas, and Savanna finality_data.
-    if let Some(archive) = ctx.ship_archive.as_ref() {
-        let traces_bytes = pack_ship_traces(
-            detailed.onblock_trace.as_ref(),
-            &detailed.transaction_traces,
-            false,
-        )
-        .ok();
-        let deltas_bytes = detailed.ship_deltas.to_ship_bytes().ok();
-        let finality_bytes = if ctx.ship_finality_data_history {
-            detailed.finality_data.to_ship_finality_data_bytes().ok()
-        } else {
-            None
-        };
-        archive.record_block(
-            ShipBlockRecord {
-                block_num,
-                block_id,
-                prev_block_id: Some(prev_id),
-                raw_block: Some(raw_signed_block),
-                traces: traces_bytes,
-                deltas: deltas_bytes,
-                finality_data: finality_bytes,
-            },
-            BlockPosition {
+    // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, Zlib compression, and
+    //    `ShipDiskStore` persistence onto the bounded ordered `antelope-ship-writer` thread.
+    if let (Some(ship_writer), Some(payload), Some(raw_block)) = (
+        ctx.ship_writer.as_ref(),
+        detailed.ship_payload,
+        ship_raw_block,
+    ) {
+        ship_writer.enqueue(ShipWriterJob {
+            seq: 0,
+            block_num,
+            block_id,
+            prev_block_id: prev_id,
+            raw_block,
+            onblock_trace: payload.onblock_trace,
+            transaction_traces: payload.transaction_traces,
+            ship_deltas: payload.ship_deltas,
+            finality_data: payload.finality_data,
+            head: BlockPosition {
                 block_num,
                 block_id,
             },
-            BlockPosition {
+            last_irreversible: BlockPosition {
                 block_num: lib_num,
                 block_id: lib_id,
             },
-        );
+        });
     }
 
     // 5b. Latch `synced_to_live` as soon as we accept a fresh canonical block while caught up
@@ -4764,7 +5054,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         && !ctx.replaying_startup_fork_db
         && ctx
             .timing
-            .slot_to_timestamp_us(header_state.timestamp())
+            .slot_to_timestamp_us(header_timestamp)
             .is_ok_and(|slot_us| {
                 current_unix_us().saturating_sub(slot_us) <= STARTUP_LIVE_HEAD_MAX_AGE_US
             })
@@ -4790,7 +5080,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
             && !produced_locally
             && ctx
                 .timing
-                .slot_to_timestamp_us(header_state.timestamp())
+                .slot_to_timestamp_us(header_timestamp)
                 .is_ok_and(|slot_us| current_unix_us().saturating_sub(slot_us) > 15_000_000);
         if ctx.replaying_startup_fork_db
             || block_too_old_to_vote
@@ -4804,9 +5094,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
                     .maybe_update_fsi_from_block_qc(qc, target_hs)
                     .context("Savanna finalizer FSI fast-forward failed")?;
             }
-        } else {
+        } else if let Some(hs_ref) = latest_hs.as_deref() {
             let local_votes = pool
-                .on_block_accepted(header_state, received_qc, qc_target_hs.as_ref())
+                .on_block_accepted(hs_ref, received_qc, qc_target_hs.as_ref())
                 .context("Savanna finalizer vote evaluation/persistence failed")?;
             if !local_votes.is_empty() {
                 let prev_total = ctx.local_votes_emitted_total;
@@ -4853,12 +5143,16 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         && ctx.applied_since_boot.is_multiple_of(interval)
         && ctx.ctrl.head().block_id == block_id
     {
+        if let Some(archive) = ctx.ship_archive.as_ref() {
+            archive.flush();
+        }
         ctx.ctrl.flush_irreversible().context(
             "failed flushing deferred irreversible blocks prior to periodic snapshot export",
         )?;
         let committed_lib = ctx.ctrl.state().committed_lib_block_num();
         if ctx.fork_db.prune_irreversible(committed_lib) > 0 {
             let _ = ctx.fork_db.persist();
+            ctx.fork_db_persist_after_snapshot_flush = false;
         }
         let id_hex = block_id.to_string();
         let short = &id_hex[..id_hex.len().min(12)];
@@ -4875,43 +5169,18 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     }
 
     // 9. Publish lock-minimal execution & profiler telemetry to the read-only monitor hub.
-    sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
-    let mut action_samples = Vec::new();
-    if ctx.monitor_enabled {
-        action_samples.reserve(detailed.outcome.actions_executed as usize);
-        if let Some(onb) = &detailed.onblock_trace {
-            for at in &onb.action_traces {
-                action_samples.push(ActionSample {
-                    contract: at.receiver.to_string(),
-                    action: at.act.name.to_string(),
-                    elapsed_us: at.elapsed_us,
-                    executed_wasm: at.executed_wasm,
-                });
-            }
-        }
-        for tr in &detailed.transaction_traces {
-            for at in &tr.action_traces {
-                action_samples.push(ActionSample {
-                    contract: at.receiver.to_string(),
-                    action: at.act.name.to_string(),
-                    elapsed_us: at.elapsed_us,
-                    executed_wasm: at.executed_wasm,
-                });
-            }
-        }
-    }
     let spill = ctx.ctrl.state().spillover_stats();
     ctx.telemetry.record_block(BlockTelemetryInput {
         block_num,
         block_id,
-        producer: header_state.header().producer.to_string(),
+        producer: header_producer.to_string(),
         slot: detailed.outcome.slot,
         lib_num,
         transactions: detailed.outcome.transactions_applied,
         actions: detailed.outcome.actions_executed,
         qc_verified: detailed.qc_verified,
         strong_qc: received_qc.is_some_and(antelope_primitives::Qc::is_strong),
-        finalizer_policy_gen: header_state.active_finalizer_policy().generation,
+        finalizer_policy_gen,
         reversible_depth: detailed.outcome.reversible_depth,
         raw_bytes: raw_bytes_len,
         profile: detailed.profile,
@@ -4923,10 +5192,10 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         mempool_len: ctx.mempool.len(),
         mempool_bytes: ctx.mempool.total_bytes(),
         produced_locally,
-        action_samples,
+        action_samples: detailed.action_samples,
     });
 
-    Ok(emitted_votes)
+    Ok((detailed.outcome, emitted_votes))
 }
 
 fn replay_saved_old_branch_with_qc_proofs<B: FinalizedBackend>(
@@ -5030,11 +5299,17 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 .as_ref()
                 .and_then(PreRecoveredBlock::verified_qc)
         });
-        let emitted_votes = record_canonical_block_side_effects(
+        let side_effects = SideEffectDetailed::from_owned(
+            detailed,
+            ctx.ship_writer.is_some(),
+            ctx.ship_finality_data_history,
+            ctx.monitor_enabled,
+        );
+        let (outcome, emitted_votes) = record_canonical_block_side_effects(
             ctx,
-            &detailed,
-            &hs_snap,
-            &valid_snap,
+            side_effects,
+            hs_snap,
+            valid_snap,
             prev_id,
             raw_signed_block,
             received_qc.as_ref(),
@@ -5042,7 +5317,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             false,
         )?;
         return Ok(WriterBlockApplyResult {
-            outcome: detailed.outcome,
+            outcome,
             applied_block_id: block_id,
             newly_applied: true,
             emitted_votes,
@@ -5267,7 +5542,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     }
                     replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch);
                     if let Ok(mut guard) = ctx.latest_header_state.write() {
-                        *guard = ctx.ctrl.header_state().clone();
+                        *guard = Arc::new(ctx.ctrl.header_state().clone());
                     }
                     ctx.fork_tree.set_canonical_head_id(old_head_id);
                     ctx.fork_tree.remove_branch(&prune_id);
@@ -5299,11 +5574,17 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                         }
                     }
                     for entry in applied_entries {
-                        if let Ok(votes) = record_canonical_block_side_effects(
+                        let side_effects = SideEffectDetailed::from_owned(
+                            entry.detailed,
+                            ctx.ship_writer.is_some(),
+                            ctx.ship_finality_data_history,
+                            ctx.monitor_enabled,
+                        );
+                        if let Ok((_, votes)) = record_canonical_block_side_effects(
                             ctx,
-                            &entry.detailed,
-                            &entry.header_state,
-                            &entry.valid_state,
+                            side_effects,
+                            entry.header_state,
+                            entry.valid_state,
                             entry.prev_id,
                             entry.raw_signed_block,
                             entry.received_qc.as_ref(),
@@ -5355,12 +5636,17 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             }
             let mut last_outcome: Option<BlockApplyOutcome> = None;
             for entry in applied_entries {
-                let outcome = entry.detailed.outcome.clone();
-                let votes = record_canonical_block_side_effects(
+                let side_effects = SideEffectDetailed::from_owned(
+                    entry.detailed,
+                    ctx.ship_writer.is_some(),
+                    ctx.ship_finality_data_history,
+                    ctx.monitor_enabled,
+                );
+                let (outcome, votes) = record_canonical_block_side_effects(
                     ctx,
-                    &entry.detailed,
-                    &entry.header_state,
-                    &entry.valid_state,
+                    side_effects,
+                    entry.header_state,
+                    entry.valid_state,
                     entry.prev_id,
                     entry.raw_signed_block,
                     entry.received_qc.as_ref(),
@@ -5750,11 +6036,17 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     let attached_qc_proof = attached_qc.as_ref().and(qc_proof.as_ref());
     let hs_snap = ctx.ctrl.header_state().clone();
     let valid_snap = ctx.ctrl.valid_state().clone();
-    let emitted_votes = record_canonical_block_side_effects(
-        ctx,
+    let side_effects = SideEffectDetailed::from_borrowed(
         &produced.detailed,
-        &hs_snap,
-        &valid_snap,
+        ctx.ship_writer.is_some(),
+        ctx.ship_finality_data_history,
+        ctx.monitor_enabled,
+    );
+    let (_, emitted_votes) = record_canonical_block_side_effects(
+        ctx,
+        side_effects,
+        hs_snap,
+        valid_snap,
         prev_id,
         produced.raw_signed_block.clone(),
         attached_qc.as_ref(),
@@ -6625,7 +6917,7 @@ async fn run_outbound_p2p_session(
         }
     });
 
-    let mut outbound_speculative_head: Option<SavannaBlockHeaderState> = None;
+    let mut outbound_speculative_head: Option<Arc<SavannaBlockHeaderState>> = None;
     let read_res: Result<()> = loop {
         let (msg, raw_payload) = tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -7878,5 +8170,150 @@ mod tests {
             )
             .expect("clamped after eviction");
         assert_eq!(oldest_clamped.block_num, earliest);
+    }
+
+    #[tokio::test]
+    async fn ship_disk_hot_ram_cap_and_arc_block_cache_sharing() {
+        // 1. Verify hot RAM cap formula: defaults to 64 on disk, honors finite < 64, caps > 64.
+        assert_eq!(
+            ship_disk_hot_ram_capacity(0),
+            DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY
+        );
+        assert_eq!(DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, 64);
+        assert_eq!(ship_disk_hot_ram_capacity(16), 16);
+        assert_eq!(
+            ship_disk_hot_ram_capacity(25_000),
+            DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY
+        );
+
+        let root = workspace_root();
+        let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
+            .expect("load telos-testnet spec");
+        let snap_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz",
+        );
+        let tmp = TempDir::new().expect("tempdir");
+
+        let make_cfg =
+            |name: &str, ship_dir: Option<PathBuf>, ship_retain_blocks: usize| NodeRuntimeConfig {
+                chain_id: spec.network.chain_id,
+                spec: spec.clone(),
+                allow_chain_id_override: false,
+                snapshot: Some(snap_path.display().to_string()),
+                reset_from_snapshot: false,
+                snapshot_sha256: None,
+                allow_insecure_http: false,
+                backend: ReplayBackendKind::Mem,
+                data_dir: tmp.path().join(name),
+                redb_path: None,
+                mdbx_path: None,
+                engine: ExecutionTier::Wasmi,
+                p2p_listen: None,
+                p2p_peers: Vec::new(),
+                p2p_suppress_tx_gossip: false,
+                p2p_tx_isolated_peers: Vec::new(),
+                http_listen: None,
+                ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                ship_dir,
+                monitor_listen: None,
+                deep_api: None,
+                wormdb: None,
+                state_commitment_hook: false,
+                finality_data_history: true,
+                ship_retain_blocks,
+                snapshot_dir: None,
+                snapshot_interval_blocks: None,
+                enable_admin_snapshot_api: false,
+                io_timeout: Duration::from_secs(10),
+                max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+                sync_batch_size: 16,
+                contracts_console: false,
+            };
+
+        // 2a. Disk-backed SHiP with unlimited retention (`0`) -> hot RAM capped at 64.
+        let disk_unlimited = NodeRuntime::start(make_cfg(
+            "disk-unlimited",
+            Some(tmp.path().join("ship-unlimited")),
+            0,
+        ))
+        .await
+        .expect("start disk-unlimited");
+        assert_eq!(
+            disk_unlimited
+                .ship_archive()
+                .expect("ship archive")
+                .max_retained_blocks(),
+            DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY
+        );
+        disk_unlimited.wait_stopped().await.expect("stop");
+
+        // 2b. Disk-backed SHiP with finite retention `16` -> hot RAM honors `16.min(64) == 16`.
+        let disk_finite = NodeRuntime::start(make_cfg(
+            "disk-finite",
+            Some(tmp.path().join("ship-finite")),
+            16,
+        ))
+        .await
+        .expect("start disk-finite");
+        assert_eq!(
+            disk_finite
+                .ship_archive()
+                .expect("ship archive")
+                .max_retained_blocks(),
+            16
+        );
+        disk_finite.wait_stopped().await.expect("stop");
+
+        // 2c. RAM-only SHiP (`ship_dir = None`, `ship_retain_blocks = 0`) -> keeps 4,096.
+        let ram_only = NodeRuntime::start(make_cfg("ram-only", None, 0))
+            .await
+            .expect("start ram-only");
+        assert_eq!(
+            ram_only
+                .ship_archive()
+                .expect("ship archive")
+                .max_retained_blocks(),
+            DEFAULT_SHIP_ARCHIVE_CAPACITY
+        );
+        ram_only.wait_stopped().await.expect("stop");
+
+        // 3. Verify `ReversibleBlockCache` shares a single `Arc<[u8]>` between `by_num` & `by_id`.
+        let block_log = BlockLog::open(tmp.path().join("arc-blocks")).expect("open block_log");
+        let bootstrap = {
+            let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+            st.load_from_v8_snapshot(SnapshotInput::Path(&snap_path))
+                .expect("load snap");
+            let ctrl =
+                SavannaChainController::from_chain_state_with_tier(spec, st, ExecutionTier::Wasmi)
+                    .expect("ctrl");
+            ctrl.header_state().to_bootstrap()
+        };
+        let provider = RuntimeBlockProvider::new(
+            Checksum256::from_bytes([0x11; 32]),
+            block_log,
+            ChainHeadInfo::default(),
+            bootstrap,
+        );
+        let blk_id = Checksum256::from_bytes([0x22; 32]);
+        let shared: Arc<[u8]> = Arc::from(&[1u8, 2, 3, 4][..]);
+        provider.record_applied_block(
+            10,
+            blk_id,
+            Arc::clone(&shared),
+            ChainHeadInfo {
+                head_block_num: 10,
+                head_block_id: blk_id,
+                lib_block_num: 8,
+                lib_block_id: Checksum256::ZERO,
+            },
+        );
+        let cache = provider.cache.read().expect("cache read");
+        let by_num_arc = &cache.by_num.get(&10).expect("by_num").1;
+        let by_id_arc = cache.by_id.get(&blk_id).expect("by_id");
+        assert!(
+            Arc::ptr_eq(by_num_arc, by_id_arc),
+            "ReversibleBlockCache must share one Arc<[u8]> between by_num and by_id"
+        );
+        assert!(Arc::ptr_eq(by_num_arc, &shared));
     }
 }
