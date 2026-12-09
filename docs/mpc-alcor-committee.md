@@ -501,9 +501,11 @@ curl -fsS -X POST http://127.0.0.1:8787/v1/mpc/sign \
   }'
 ```
 
-Optional Domain 3 request fields (same on `POST /v1/mpc/observe_and_sign`):
+Optional Domain 3 request fields (admin-authenticated `POST /v1/mpc/sign` **only**):
 - `"taproot_merkle_root_hex": "<64-hex>"` — spend key-path of a Tapscript-committed output.
 - `"taproot_untweaked": true` — sign raw untweaked BIP-340 Schnorr against `internal_public_key_hex`.
+
+> **Proof-Gated Security Rule:** `POST /v1/mpc/observe_and_sign` strictly enforces canonical BIP-341 `KeyPathOnly` mode and fails closed if `"taproot_merkle_root_hex"` or `"taproot_untweaked": true` is supplied, because the on-chain `mpc.signer::sign` action does not commit to custom TapTweak overrides.
 
 Every signature is verified fail-closed by `verify_schnorr_bip340` (`k256::schnorr::VerifyingKey::verify_raw`) before the MPC coordinator returns `output.kind = "taproot_bip340"`.
 

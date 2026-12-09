@@ -2233,7 +2233,12 @@ fn authorize_peer_rpc(ctx: &NodeContext, sender_id: u16, req: &PeerRequest) -> M
                 .reshare_sessions
                 .get(session_id)
                 .is_some_and(|s| s.all_participants.contains(&sender_id));
-            if in_committed || in_reshare_session {
+            let in_pending_session = in_pending
+                && st
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.session_id == *session_id);
+            if in_committed || in_reshare_session || in_pending_session {
                 Ok(())
             } else {
                 deny("CeremonyAbort")
@@ -4037,6 +4042,18 @@ fn handle_peer_rpc(
             taproot_tweak,
             proof_gate,
         } => {
+            // On-chain `mpc.signer::sign` does not commit to custom TapTweak parameters, so
+            // proof-gated Domain 3 signing strictly permits only canonical BIP-341 `KeyPathOnly`.
+            // Enforce this before consuming the R1 nonce or burning the observer's replay slot.
+            if (proof_gate.is_some() || !ctx.config.allow_direct_sign)
+                && taproot_tweak != TaprootTweakMode::KeyPathOnly
+            {
+                return Err(MpcError::Observer(
+                    "proof-gated Domain 3 Taproot signing only permits BIP-341 KeyPathOnly mode \
+                     (custom TapTweak requires admin-authenticated /v1/mpc/sign)"
+                        .into(),
+                ));
+            }
             let caller_name = Name::from_str(&caller)
                 .map_err(|e| MpcError::InvalidParameters(format!("caller: {e}")))?;
             let msg_bytes = hex::decode(&message_hex)
@@ -7303,33 +7320,39 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
         /// causes (`CanonicalRetryRecord`).
         #[serde(default)]
         eosio_canonical: bool,
-        /// Domain 3 only: optional 32-byte BIP-341 Tapscript Merkle root hex.
+        /// Domain 3 custom TapTweak overrides are refused on `/v1/mpc/observe_and_sign` because
+        /// on-chain `mpc.signer::sign` does not commit to them; present only to reject fail-closed.
         #[serde(default)]
         taproot_merkle_root_hex: Option<String>,
-        /// Domain 3 only: sign raw untweaked BIP-340 on internal key (default `false`).
         #[serde(default)]
         taproot_untweaked: bool,
     }
-    let (envelope, ed_msg_hex, ckd_pair, eosio_canonical, taproot_mode) = if let Ok(w) =
+    let (envelope, ed_msg_hex, ckd_pair, eosio_canonical) = if let Ok(w) =
         serde_json::from_slice::<Wrapper>(body)
     {
-        let taproot_mode = match parse_taproot_body_mode(
-            w.taproot_merkle_root_hex.as_deref(),
-            w.taproot_untweaked,
-        ) {
-            Ok(m) => m,
-            Err(e) => return (400, serde_json::json!({ "error": e })),
-        };
+        if w.taproot_merkle_root_hex
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || w.taproot_untweaked
+        {
+            return (
+                400,
+                serde_json::json!({
+                    "error": "custom Taproot tweak overrides (taproot_merkle_root_hex / \
+                              taproot_untweaked) are forbidden on /v1/mpc/observe_and_sign; \
+                              proof-gated Domain 3 strictly uses BIP-341 KeyPathOnly"
+                }),
+            );
+        }
         (
             w.envelope,
             w.ed25519_message_hex,
             w.ckd_a_g1_hex.zip(w.ckd_a_g2_hex),
             w.eosio_canonical,
-            taproot_mode,
         )
     } else {
         match serde_json::from_slice::<SignRequestProofEnvelope>(body) {
-            Ok(env) => (env, None, None, false, TaprootTweakMode::KeyPathOnly),
+            Ok(env) => (env, None, None, false),
             Err(e) => {
                 return (
                     400,
@@ -7387,7 +7410,7 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
         Some(gate),
         Some(req_key),
         eosio_canonical,
-        taproot_mode,
+        TaprootTweakMode::KeyPathOnly,
     ) {
         Ok(resp) => (200, serde_json::to_value(resp).expect("resp json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
@@ -9741,6 +9764,144 @@ mod tests {
             lock_state(&ctx).reshare_sessions.is_empty(),
             "expired reshare session was not pruned"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prr_audit_taproot_proof_gate_rejects_non_keypath_tweak_without_burning_replay_slot() {
+        let dir = test_dir("prr-audit-taproot-tweak-gate");
+        let chain_id = Checksum256([0x88; 32]);
+        let mut devnet = SavannaDevnet::new(chain_id).unwrap();
+        let boot = dir.join("bootstrap.json");
+        fs::write(&boot, &devnet.genesis_bootstrap_json).unwrap();
+
+        let mut cfg = test_config(&dir);
+        cfg.chain_id = chain_id.to_string();
+        cfg.allow_direct_sign = false;
+        cfg.bootstrap_json_path = Some(boot.to_string_lossy().into_owned());
+        let ctx = Arc::new(build_context(cfg, AdminAuth::Token(TOKEN.into())).unwrap());
+        let mut all = committee(0).into_iter();
+        let mine = all.next().unwrap();
+        let peer2 = all.next().unwrap();
+        let fp = hex::encode(key_fingerprint(&mine));
+        lock_state(&ctx).keys = Some(mine);
+
+        let sighash = Checksum256([0x5du8; 32]);
+        let payload = crate::observer::SignActionPayload {
+            caller: Name::from_str("alice").unwrap(),
+            domain_id: DOMAIN_TAPROOT_BIP340,
+            path: "btc/0".into(),
+            payload_hash: sighash,
+            callback_contract: Name::from_raw(0),
+            callback_action: Name::from_raw(0),
+        };
+        let b101 = devnet
+            .produce_block(
+                vec![(
+                    SavannaDevnet::build_sign_action(&payload).unwrap(),
+                    Vec::new(),
+                )],
+                false,
+            )
+            .unwrap();
+        let b102 = devnet.produce_block(Vec::new(), true).unwrap();
+        let b103 = devnet.produce_block(Vec::new(), true).unwrap();
+        for b in [&b101, &b102, &b103] {
+            handle_peer_rpc(
+                &ctx,
+                2,
+                PeerRequest::SyncBlock {
+                    raw_signed_block_hex: Some(hex::encode(&b.raw_signed_block)),
+                    block_num: None,
+                },
+            )
+            .unwrap();
+        }
+        let env = devnet.build_sign_proof_envelope(101, 0).unwrap();
+        let gate = WireProofGate {
+            envelope: env.clone(),
+            ed25519_message_hex: None,
+        };
+
+        // HTTP /v1/mpc/observe_and_sign must reject custom TapTweak overrides fail-closed.
+        let (c_untweaked, b_untweaked) = http_observe_and_sign(
+            &ctx,
+            serde_json::json!({ "envelope": env, "taproot_untweaked": true })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(c_untweaked, 400, "{b_untweaked}");
+        let (c_script, b_script) = http_observe_and_sign(
+            &ctx,
+            serde_json::json!({
+                "envelope": env,
+                "taproot_merkle_root_hex": hex::encode([0x11u8; 32]),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(c_script, 400, "{b_script}");
+
+        // Run TaprootR1 on peer 1 and prepare peer 2's commitment.
+        let PeerResponse::TaprootR1Reply(c1_wire) = handle_peer_rpc(
+            &ctx,
+            2,
+            PeerRequest::TaprootR1 {
+                session_id: "tr-gate".into(),
+                key_fingerprint_hex: fp.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected TaprootR1Reply");
+        };
+        let (_st2, c2) = frost_bip340_round1_commit(&peer2.ecdsa).unwrap();
+        let coms = vec![c1_wire, WireTaprootR1::from_com(&c2)];
+
+        // Malicious coordinator attempts Untweaked & ScriptTree with the valid proof_gate:
+        // both MUST fail closed without consuming the R1 nonce or burning the replay slot!
+        for bad_mode in [
+            TaprootTweakMode::Untweaked,
+            TaprootTweakMode::ScriptTree {
+                merkle_root: [0x22; 32],
+            },
+        ] {
+            let err = handle_peer_rpc(
+                &ctx,
+                2,
+                PeerRequest::TaprootR2 {
+                    session_id: "tr-gate".into(),
+                    key_fingerprint_hex: fp.clone(),
+                    commitments: coms.clone(),
+                    caller: "alice".into(),
+                    path: "btc/0".into(),
+                    message_hex: hex::encode(sighash.as_bytes()),
+                    taproot_tweak: bad_mode,
+                    proof_gate: Some(gate.clone()),
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("KeyPathOnly"), "{err}");
+        }
+
+        // Neither the R1 nonce state nor the observer replay slot was burned: legitimate
+        // KeyPathOnly signing succeeds on the exact same finalized request!
+        assert!(matches!(
+            handle_peer_rpc(
+                &ctx,
+                2,
+                PeerRequest::TaprootR2 {
+                    session_id: "tr-gate".into(),
+                    key_fingerprint_hex: fp,
+                    commitments: coms,
+                    caller: "alice".into(),
+                    path: "btc/0".into(),
+                    message_hex: hex::encode(sighash.as_bytes()),
+                    taproot_tweak: TaprootTweakMode::KeyPathOnly,
+                    proof_gate: Some(gate),
+                },
+            ),
+            Ok(PeerResponse::TaprootR2Reply { .. })
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

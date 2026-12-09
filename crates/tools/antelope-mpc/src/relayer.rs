@@ -1169,15 +1169,30 @@ impl MpcRelayer {
             .ok_or_else(|| RelayerError::Permanent("get_info missing chain_id".into()))?;
         let chain_id = Checksum256::from_str(chain_id_str)
             .map_err(|e| RelayerError::Permanent(format!("invalid get_info chain_id: {e}")))?;
-        let head_block_num = v["head_block_num"].as_u64().unwrap_or(0) as u32;
+        let head_block_num_u64 = v["head_block_num"].as_u64().ok_or_else(|| {
+            RelayerError::Transient("get_info missing numeric head_block_num".into())
+        })?;
+        let head_block_num = u32::try_from(head_block_num_u64).map_err(|_| {
+            RelayerError::Transient(format!(
+                "get_info head_block_num out of u32 range: {head_block_num_u64}"
+            ))
+        })?;
         let head_block_id_str = v["head_block_id"]
             .as_str()
             .ok_or_else(|| RelayerError::Permanent("get_info missing head_block_id".into()))?;
         let head_block_id = Checksum256::from_str(head_block_id_str)
             .map_err(|e| RelayerError::Permanent(format!("invalid head_block_id: {e}")))?;
-        let lib_num = v["last_irreversible_block_num"]
-            .as_u64()
-            .unwrap_or(u64::from(head_block_num)) as u32;
+        let lib_num_u64 = v["last_irreversible_block_num"].as_u64().ok_or_else(|| {
+            RelayerError::Transient(
+                "get_info missing numeric last_irreversible_block_num (refusing to fail open)"
+                    .into(),
+            )
+        })?;
+        let lib_num = u32::try_from(lib_num_u64).map_err(|_| {
+            RelayerError::Transient(format!(
+                "get_info last_irreversible_block_num out of u32 range: {lib_num_u64}"
+            ))
+        })?;
         let tapos_block_id = v["last_irreversible_block_id"]
             .as_str()
             .and_then(|s| Checksum256::from_str(s).ok())
@@ -1754,11 +1769,19 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, RelayerError> {
         if chunk_len == 0 {
             break;
         }
-        if data.len() < chunk_len + 2 {
+        let needed = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| RelayerError::Transient("chunk length overflow".into()))?;
+        if data.len() < needed {
             return Err(RelayerError::Transient("truncated chunk payload".into()));
         }
+        if &data[chunk_len..needed] != b"\r\n" {
+            return Err(RelayerError::Transient(
+                "malformed chunked HTTP body: missing CRLF terminator".into(),
+            ));
+        }
         out.extend_from_slice(&data[..chunk_len]);
-        data = &data[chunk_len + 2..];
+        data = &data[needed..];
     }
     Ok(out)
 }
@@ -2009,5 +2032,95 @@ mod tests {
         assert_eq!(loaded.cursor_next_request_id, 4);
         loaded.save_atomic(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_overflow_and_missing_crlf_without_panicking() {
+        // Valid multi-chunk payload with chunk extension.
+        assert_eq!(
+            decode_chunked_body(b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap(),
+            b"Wikipedia"
+        );
+        // Overflowing chunk sizes (>= usize::MAX - 1) must error cleanly, never panic!
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nabcd\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"fffffffffffffffe\r\nabcd\r\n0\r\n\r\n").is_err());
+        // Missing CRLF terminator after chunk payload must be rejected.
+        assert!(decode_chunked_body(b"4\r\nWikiXX0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"4\r\nWi").is_err());
+    }
+
+    #[test]
+    fn fetch_chain_info_fails_closed_when_lib_or_head_missing_or_overflows() {
+        let serve_info = |json_body: String| -> Result<AntelopeChainInfo, RelayerError> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            let sk = PrivateKey::from_k1_bytes([0x33; 32]).unwrap();
+            let cfg = RelayerConfig {
+                antelope_rpc_url: format!("http://{addr}"),
+                mpc_node_url: "http://127.0.0.1:1".into(),
+                mpc_contract: "mpc.signer".into(),
+                chain_id: None,
+                responder: "relayer.mpc".into(),
+                responder_permission: "active".into(),
+                relayer_key_file: None,
+                relayer_key_env: RELAYER_KEY_ENV.into(),
+                mpc_admin_token_file: None,
+                mpc_admin_token_env: ADMIN_TOKEN_ENV.into(),
+                state_path: None,
+                poll_interval_ms: 100,
+                table_batch_limit: 10,
+                require_irreversible: true,
+                use_action_proofs: false,
+                eosio_canonical: false,
+                tx_expiration_secs: 60,
+                max_retries: 0,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 1,
+                metrics_listen: None,
+                target_chain: TargetChainBroadcastConfig::default(),
+            };
+            let relayer = MpcRelayer::new(cfg, sk, "test-token".into()).unwrap();
+            relayer.fetch_chain_info()
+        };
+
+        let cid = Checksum256([0x11; 32]).to_string();
+        let hid = Checksum256([0x22; 32]).to_string();
+        // Missing last_irreversible_block_num MUST fail closed (never fall back to head!).
+        let err = serve_info(
+            serde_json::json!({
+                "chain_id": cid,
+                "head_block_num": 500,
+                "head_block_id": hid,
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(err.is_transient(), "expected transient error, got {err:?}");
+        assert!(err.to_string().contains("last_irreversible_block_num"));
+
+        // Overflowing u32 LIB MUST fail closed too.
+        let err_ovf = serve_info(
+            serde_json::json!({
+                "chain_id": cid,
+                "head_block_num": 500,
+                "head_block_id": hid,
+                "last_irreversible_block_num": u64::from(u32::MAX) + 1,
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(err_ovf.is_transient());
+        assert!(err_ovf.to_string().contains("out of u32 range"));
     }
 }
