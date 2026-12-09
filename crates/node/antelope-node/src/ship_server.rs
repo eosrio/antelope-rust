@@ -1426,6 +1426,10 @@ struct ShipArchiveInner {
     block_lookup: Option<DebugBlockLookup>,
     /// Wakes the background `NativeV1` compactor once retention compaction is due (PRR-081).
     compactor: Option<Arc<CompactorShared>>,
+    /// First block an empty disk store accepts (PRR-074): an empty store must start right
+    /// above the committed chain state, never above it with a hole. Cleared by the first
+    /// stored record.
+    expected_first_block: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1878,6 +1882,56 @@ struct ShipProgressCounters {
     compactions: AtomicU64,
     /// Background compactions that failed (PRR-081).
     compaction_failures: AtomicU64,
+    /// Per-bucket (non-cumulative) counts of the pre-commit SHiP durability waits (PRR-074),
+    /// bucketed by [`SHIP_DURABLE_WAIT_BUCKETS_SECONDS`].
+    durable_wait_buckets: [AtomicU64; SHIP_DURABLE_WAIT_BUCKETS],
+    /// Sum of the pre-commit SHiP durability waits, in microseconds (PRR-074).
+    durable_wait_sum_us: AtomicU64,
+    /// Number of pre-commit SHiP durability waits (PRR-074).
+    durable_wait_count: AtomicU64,
+    /// Blocks between the consensus LIB and the finalized-state commit target when the SHiP
+    /// durable tip held the last commit back (`0` when it did not, PRR-074).
+    commit_cap_lag_blocks: AtomicU32,
+    /// The chain_state history starts without an initial full-state entry (SHIP-FRESH-STATE).
+    chain_state_missing_base: AtomicBool,
+    /// Test failpoint: the next disk sync fails (PRR-074).
+    fail_next_sync: AtomicBool,
+}
+
+/// Number of finite buckets of `antelope_ship_durable_wait_seconds` (PRR-074).
+pub const SHIP_DURABLE_WAIT_BUCKETS: usize = 12;
+
+/// Upper bounds, in seconds, of the finite `antelope_ship_durable_wait_seconds` buckets.
+pub const SHIP_DURABLE_WAIT_BUCKETS_SECONDS: [f64; SHIP_DURABLE_WAIT_BUCKETS] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// How far the SHiP disk store is durable (PRR-074), as returned by
+/// [`ShipArchive::sync_disk_durable_cap`] right after the queue is drained and fsynced.
+///
+/// The node never commits finalized chain state past it, so a crash can never leave the
+/// committed state ahead of the SHiP history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipDurableCap {
+    /// Memory-only archive: SHiP history does not survive a restart and caps nothing.
+    NoDiskStore,
+    /// The disk store holds no block yet: the committed state must not advance.
+    Empty,
+    /// Every stored block up to and including this one is on disk and fsynced.
+    Through(u32),
+}
+
+impl ShipDurableCap {
+    /// Highest block the finalized state may be committed through, given the currently
+    /// committed LIB; `None` when SHiP imposes no cap.
+    #[must_use]
+    pub const fn commit_limit(self, committed_lib: u32) -> Option<u32> {
+        match self {
+            Self::NoDiskStore => None,
+            Self::Empty => Some(committed_lib),
+            Self::Through(tip) => Some(tip),
+        }
+    }
 }
 
 /// Point-in-time SHiP writer progress exported on Prometheus `/metrics` (PRR-062).
@@ -1903,6 +1957,19 @@ pub struct ShipWriterProgress {
     pub compactions_total: u64,
     /// Background compactions that failed (PRR-081).
     pub compaction_failures_total: u64,
+    /// Per-bucket (non-cumulative) counts of the pre-commit SHiP durability waits, bucketed
+    /// by [`SHIP_DURABLE_WAIT_BUCKETS_SECONDS`] (PRR-074).
+    pub durable_wait_bucket_counts: [u64; SHIP_DURABLE_WAIT_BUCKETS],
+    /// Sum of the pre-commit SHiP durability waits, in microseconds (PRR-074).
+    pub durable_wait_sum_us: u64,
+    /// Number of pre-commit SHiP durability waits (PRR-074).
+    pub durable_wait_count: u64,
+    /// Blocks the SHiP durable tip held the last finalized-state commit below the consensus
+    /// LIB (PRR-074).
+    pub commit_cap_lag_blocks: u32,
+    /// The chain_state history starts without an initial full-state entry
+    /// (SHIP-FRESH-STATE).
+    pub chain_state_missing_base: bool,
 }
 
 const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
@@ -2004,6 +2071,7 @@ impl ShipArchive {
             disk: None,
             block_lookup: None,
             compactor: None,
+            expected_first_block: None,
         };
         let (status_tx, _) = watch::channel(compute_status(&inner));
         Self {
@@ -2066,6 +2134,7 @@ impl ShipArchive {
             disk: Some(disk_store),
             block_lookup: None,
             compactor: None,
+            expected_first_block: None,
         };
         let (status_tx, _) = watch::channel(compute_status(&inner));
         Self {
@@ -2261,7 +2330,59 @@ impl ShipArchive {
                 .load(Ordering::Acquire),
             compactions_total: self.progress.compactions.load(Ordering::Acquire),
             compaction_failures_total: self.progress.compaction_failures.load(Ordering::Acquire),
+            durable_wait_bucket_counts: std::array::from_fn(|i| {
+                self.progress.durable_wait_buckets[i].load(Ordering::Acquire)
+            }),
+            durable_wait_sum_us: self.progress.durable_wait_sum_us.load(Ordering::Acquire),
+            durable_wait_count: self.progress.durable_wait_count.load(Ordering::Acquire),
+            commit_cap_lag_blocks: self.progress.commit_cap_lag_blocks.load(Ordering::Acquire),
+            chain_state_missing_base: self
+                .progress
+                .chain_state_missing_base
+                .load(Ordering::Acquire),
         }
+    }
+
+    /// Records one pre-commit SHiP durability wait (`antelope_ship_durable_wait_seconds`,
+    /// PRR-074).
+    pub fn record_durable_wait(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        if let Some(idx) = SHIP_DURABLE_WAIT_BUCKETS_SECONDS
+            .iter()
+            .position(|&bound| secs <= bound)
+        {
+            self.progress.durable_wait_buckets[idx].fetch_add(1, Ordering::AcqRel);
+        }
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.progress
+            .durable_wait_sum_us
+            .fetch_add(micros, Ordering::AcqRel);
+        self.progress
+            .durable_wait_count
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Publishes how many blocks the SHiP durable tip held the last finalized-state commit
+    /// below the consensus LIB (`antelope_ship_cap_lag_blocks`, PRR-074).
+    pub fn set_commit_cap_lag(&self, blocks: u32) {
+        self.progress
+            .commit_cap_lag_blocks
+            .store(blocks, Ordering::Release);
+    }
+
+    /// Marks whether the chain_state history lacks an initial full-state entry
+    /// (`antelope_ship_chain_state_missing_base`, SHIP-FRESH-STATE).
+    pub fn set_chain_state_missing_base(&self, missing: bool) {
+        self.progress
+            .chain_state_missing_base
+            .store(missing, Ordering::Release);
+    }
+
+    /// Fault-injection failpoint for SHiP durability tests (PRR-074): the next disk sync
+    /// fails with an I/O error. No effect on a memory-only archive.
+    #[doc(hidden)]
+    pub fn inject_sync_failure_for_test(&self) {
+        self.progress.fail_next_sync.store(true, Ordering::Release);
     }
 
     /// Fault-injection failpoint for SHiP fail-stop tests (PRR-062): the node's SHiP writer
@@ -2319,6 +2440,18 @@ impl ShipArchive {
             // RAM and disk mutually consistent and unmodified.
             let mut disk_begin = 0u32;
             let mut compaction_due = false;
+            if let Some(expected) = guard.expected_first_block
+                && expected != block_num
+                && guard
+                    .disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.last_block_num().is_none())
+            {
+                return Err(ShipStoreError::NonContiguous {
+                    expected,
+                    actual: block_num,
+                });
+            }
             let disk_rewind = if let Some(disk) = guard.disk.as_mut() {
                 let rewound = match prepared.as_ref() {
                     Some(prepared) => disk.commit_prepared(&record, prepared)?,
@@ -2330,6 +2463,7 @@ impl ShipArchive {
             } else {
                 false
             };
+            guard.expected_first_block = None;
 
             // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
             if ram_rewind {
@@ -2484,18 +2618,49 @@ impl ShipArchive {
 
     /// Durably flushes the backing [`ShipDiskStore`] if one is configured.
     pub fn sync_disk(&self) -> Result<(), ShipStoreError> {
+        self.sync_disk_durable_cap().map(|_| ())
+    }
+
+    /// Drains the SHiP writer queue, fsyncs the backing [`ShipDiskStore`], and returns how
+    /// far it is now durable (PRR-074). Only the chain writer, which is the sole producer of
+    /// SHiP jobs, uses the result as a commit cap: no job can move the tip underneath it.
+    pub fn sync_disk_durable_cap(&self) -> Result<ShipDurableCap, ShipStoreError> {
         self.flush();
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(disk) = guard.disk.as_ref() {
-            disk.sync_all()?;
-            self.progress
-                .durable_block_num
-                .store(disk.last_block_num().unwrap_or(0), Ordering::Release);
+        let Some(disk) = guard.disk.as_ref() else {
+            return Ok(ShipDurableCap::NoDiskStore);
+        };
+        if self.progress.fail_next_sync.swap(false, Ordering::AcqRel) {
+            return Err(ShipStoreError::Io(std::io::Error::other(
+                "injected SHiP sync failure",
+            )));
         }
-        Ok(())
+        disk.sync_all()?;
+        let last = disk.last_block_num();
+        self.progress
+            .durable_block_num
+            .store(last.unwrap_or(0), Ordering::Release);
+        Ok(last.map_or(ShipDurableCap::Empty, ShipDurableCap::Through))
+    }
+
+    /// Sets the only block an empty disk store accepts as its first record (PRR-074): the
+    /// block right above the committed chain state. Any other first record fails with
+    /// [`ShipStoreError::NonContiguous`] (fatal for the node), so an empty store can never
+    /// silently start above the state head. No effect on a non-empty or memory-only store.
+    pub fn set_expected_next_block(&self, block_num: u32) {
+        self.flush();
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empty = guard
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.last_block_num().is_none());
+        guard.expected_first_block = empty.then_some(block_num);
     }
 
     /// Returns statistics for the backing [`ShipDiskStore`], or `None` if this archive is
@@ -5587,7 +5752,13 @@ mod tests {
         // Fork rewind deep into the snapshot's kept range: the log is now shorter than the
         // snapshot, so the unlocked copy runs off its end.
         archive.truncate_from(begin + 1).unwrap();
-        prr081_append(&archive, begin + 1..=begin + 1, 0x19);
+        // The fork block links to the stored parent (PRR-074 linkage check).
+        let mut fork = prr081_record(begin + 1, 0x19);
+        fork.prev_block_id = Some(prr081_record(begin, 0x18).block_id);
+        let fork_pos = prr081_pos(&fork);
+        archive
+            .try_record_block(fork.clone(), fork_pos, fork_pos)
+            .expect("record fork block");
         gate.release();
         assert_eq!(
             run.join().unwrap(),
@@ -5597,10 +5768,7 @@ mod tests {
         assert_eq!(archive.writer_progress().compactions_total, 0);
         assert_eq!(archive.disk_stats().unwrap().first_block_num, 100);
         assert_eq!(archive.get_block(begin), Some(prr081_record(begin, 0x18)));
-        assert_eq!(
-            archive.get_block(begin + 1),
-            Some(prr081_record(begin + 1, 0x19))
-        );
+        assert_eq!(archive.get_block(begin + 1), Some(fork));
         // The next attempt compacts the new fork.
         prr081_append(&archive, begin + 2..=115, 0x19);
         assert!(matches!(
@@ -5645,5 +5813,101 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    // ---- PRR-074: durable cap and the expected first block of an empty store ----
+
+    #[test]
+    fn prr074_durable_cap_reports_memory_empty_and_synced_tip_and_sync_failures() {
+        assert_eq!(ShipDurableCap::NoDiskStore.commit_limit(50), None);
+        assert_eq!(ShipDurableCap::Empty.commit_limit(50), Some(50));
+        assert_eq!(ShipDurableCap::Through(42).commit_limit(50), Some(42));
+
+        let memory = ShipArchive::new(test_id(0x74), 4, true, true, true);
+        assert_eq!(
+            memory.sync_disk_durable_cap().unwrap(),
+            ShipDurableCap::NoDiskStore
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        assert_eq!(
+            archive.sync_disk_durable_cap().unwrap(),
+            ShipDurableCap::Empty
+        );
+        prr081_append(&archive, 10..=14, 0x74);
+        assert_eq!(archive.writer_progress().durable_block_num, 0);
+        assert_eq!(
+            archive.sync_disk_durable_cap().unwrap(),
+            ShipDurableCap::Through(14)
+        );
+        assert_eq!(archive.writer_progress().durable_block_num, 14);
+
+        // The failpoint fails exactly one sync and leaves the durable tip alone.
+        prr081_append(&archive, 15..=15, 0x74);
+        archive.inject_sync_failure_for_test();
+        let err = archive
+            .sync_disk_durable_cap()
+            .expect_err("injected failure");
+        assert!(
+            err.to_string().contains("injected SHiP sync failure"),
+            "{err}"
+        );
+        assert_eq!(archive.writer_progress().durable_block_num, 14);
+        assert_eq!(
+            archive.sync_disk_durable_cap().unwrap(),
+            ShipDurableCap::Through(15)
+        );
+    }
+
+    #[test]
+    fn prr074_empty_disk_store_accepts_only_the_expected_first_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        archive.set_expected_next_block(101);
+        let rec = prr081_record(105, 0x75);
+        let pos = prr081_pos(&rec);
+        let err = archive
+            .try_record_block(rec, pos, pos)
+            .expect_err("an empty store must not start above the expected block");
+        assert!(
+            matches!(
+                err,
+                ShipStoreError::NonContiguous {
+                    expected: 101,
+                    actual: 105
+                }
+            ),
+            "{err}"
+        );
+        assert!(archive.disk_stats().unwrap().total_block_count == 0);
+        prr081_append(&archive, 101..=102, 0x75);
+        assert_eq!(archive.disk_stats().unwrap().last_block_num, 102);
+
+        // A non-empty store ignores the expectation (the store's own contiguity applies).
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = prr081_disk_archive(tmp.path(), None);
+        prr081_append(&archive, 50..=51, 0x76);
+        archive.set_expected_next_block(101);
+        prr081_append(&archive, 52..=52, 0x76);
+        assert_eq!(archive.disk_stats().unwrap().last_block_num, 52);
+    }
+
+    #[test]
+    fn prr074_durable_wait_histogram_buckets_and_gauges() {
+        let archive = ShipArchive::new(test_id(0x77), 4, true, true, true);
+        archive.record_durable_wait(Duration::from_micros(500));
+        archive.record_durable_wait(Duration::from_millis(7));
+        archive.record_durable_wait(Duration::from_secs(60));
+        archive.set_commit_cap_lag(3);
+        archive.set_chain_state_missing_base(true);
+        let p = archive.writer_progress();
+        assert_eq!(p.durable_wait_count, 3);
+        assert_eq!(p.durable_wait_sum_us, 60_007_500);
+        assert_eq!(p.durable_wait_bucket_counts[0], 1);
+        assert_eq!(p.durable_wait_bucket_counts[2], 1);
+        assert_eq!(p.durable_wait_bucket_counts.iter().sum::<u64>(), 2);
+        assert_eq!(p.commit_cap_lag_blocks, 3);
+        assert!(p.chain_state_missing_base);
     }
 }

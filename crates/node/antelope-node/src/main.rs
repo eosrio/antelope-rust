@@ -950,8 +950,14 @@ pub struct RunNodeArgs {
     pub snapshot: Option<String>,
 
     /// Force wiping persisted state and re-importing `--snapshot` / `[chain].snapshot`.
+    /// The SHiP history is kept through the snapshot head (its block id must match).
     #[arg(long, default_value_t = false)]
     pub reset_from_snapshot: bool,
+
+    /// Delete the stored SHiP (state history) at startup, as Spring's `--delete-state-history`.
+    /// The only full SHiP wipe; command line only.
+    #[arg(long, default_value_t = false)]
+    pub delete_state_history: bool,
 
     /// Optional expected SHA-256 hex digest pinning `--snapshot`.
     #[arg(long, value_name = "HEX")]
@@ -1285,6 +1291,7 @@ impl RunNodeArgs {
             chain_id: self.chain_id,
             snapshot: self.snapshot,
             reset_from_snapshot: self.reset_from_snapshot,
+            delete_state_history: self.delete_state_history,
             snapshot_sha256: self.snapshot_sha256,
             allow_insecure_http: self.allow_insecure_http,
             backend: self.backend.map(Into::into),

@@ -2229,7 +2229,9 @@ async fn hybrid_spring_to_native_v2_seamless_ws_streaming_and_below_cutoff_rewin
                 cutoff: 24
             })
         ));
-        let bad_replace = make_realistic_record(24, 0x99, true, true);
+        // Links to the stored #23 (PRR-074 linkage), so only the cutoff guard refuses it.
+        let mut bad_replace = make_realistic_record(24, 0x99, true, true);
+        bad_replace.prev_block_id = Some(block_id(23, 0x71));
         assert!(matches!(
             archive.try_record_block(
                 bad_replace.clone(),
@@ -2441,7 +2443,7 @@ fn format_auto_detection_and_mismatch_fail_fast_across_all_formats() {
 mod prr082_node_startup {
     use super::*;
     use antelope_chain::ExecutionTier;
-    use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
+    use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig, NodeStorageConfig};
     use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
     use antelope_node::replay::ReplayBackendKind;
     use antelope_node::ship_store_spring::{
@@ -2594,7 +2596,7 @@ mod prr082_node_startup {
             format!("trace_history={}", BASE + 2),
             format!("chain_state_history={}", BASE - 3),
             format!("#{BASE}"),
-            "--reset-from-snapshot".to_owned(),
+            "--delete-state-history".to_owned(),
         ] {
             assert!(err.contains(&needle), "missing {needle:?} in: {err}");
         }
@@ -2604,13 +2606,30 @@ mod prr082_node_startup {
             "a refused reconcile must not trim any catalog"
         );
 
-        // `--reset-from-snapshot` clears the archive and starts.
+        // PRR-074: `--reset-from-snapshot` keeps the SHiP history, so it still refuses;
+        // `--delete-state-history` (Spring's flag) clears the archive and starts.
         let mut reset_cfg = cfg;
         reset_cfg.data_dir = tmp.path().join("node-a-reset");
         reset_cfg.reset_from_snapshot = true;
-        let reset = NodeRuntime::start(reset_cfg)
-            .await
-            .expect("--reset-from-snapshot recovers a lagging Spring catalog");
+        let err = match NodeRuntime::start(reset_cfg.clone()).await {
+            Ok(_) => panic!("--reset-from-snapshot must not wipe the SHiP history"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("--delete-state-history"), "{err}");
+        assert_eq!(
+            spring_tips(&lagging_dir),
+            [Some(BASE + 2), Some(BASE - 3), None],
+            "a refused reset must not trim any catalog"
+        );
+        let reset = NodeRuntime::start_with_storage_options(
+            reset_cfg,
+            NodeStorageConfig {
+                ship_delete_state_history: true,
+                ..NodeStorageConfig::legacy_default()
+            },
+        )
+        .await
+        .expect("--delete-state-history recovers a lagging Spring catalog");
         reset.wait_stopped().await.expect("reset node shutdown");
 
         // 2. Every catalog holds committed state but `trace_history` is ahead: startup trims

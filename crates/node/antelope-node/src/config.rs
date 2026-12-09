@@ -574,6 +574,10 @@ pub struct NodeStorageConfig {
     /// Minimum seconds between two background `NativeV1` SHiP retention compactions
     /// (default `300`, PRR-081).
     pub ship_compaction_min_interval_secs: u64,
+    /// Spring `--delete-state-history`: delete the stored SHiP history at startup (PRR-074).
+    /// It is the only full wipe; `--reset-from-snapshot` keeps the history through the
+    /// snapshot head. Default `false`.
+    pub ship_delete_state_history: bool,
     /// When `true` (used internally by legacy `NodeRuntime::start` / `start_with_producer`),
     /// empty directories opened under `Auto` default to `NativeV1` while existing directories
     /// still auto-detect `NativeV1` / `NativeV2` / `Spring` / `Hybrid`.
@@ -609,6 +613,7 @@ impl Default for NodeStorageConfig {
             ship_spring_retained_dir: None,
             ship_hybrid_cutoff_block: None,
             ship_compaction_min_interval_secs: DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS,
+            ship_delete_state_history: false,
             legacy_v1_empty_default: false,
             reversible_wal_dir: None,
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
@@ -997,6 +1002,9 @@ pub struct RunCliOverrides {
     pub chain_id: Option<String>,
     pub snapshot: Option<String>,
     pub reset_from_snapshot: bool,
+    /// `--delete-state-history` (PRR-074). Command line only, like Spring: a config file entry
+    /// would delete the SHiP history on every restart.
+    pub delete_state_history: bool,
     pub snapshot_sha256: Option<String>,
     pub allow_insecure_http: Option<bool>,
     pub backend: Option<ConfigBackend>,
@@ -1079,6 +1087,7 @@ impl fmt::Debug for RunCliOverrides {
             .field("spec", &self.spec)
             .field("chain_id", &self.chain_id)
             .field("snapshot", &self.snapshot)
+            .field("delete_state_history", &self.delete_state_history)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
             .field("blocks_format", &self.blocks_format)
@@ -1219,6 +1228,8 @@ pub struct ResolvedRunOptions {
     pub finality_data_history: bool,
     pub ship_retain_blocks: usize,
     pub ship_compaction_min_interval_secs: u64,
+    /// `--delete-state-history` (PRR-074).
+    pub ship_delete_state_history: bool,
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_interval_blocks: Option<u64>,
     pub enable_admin_snapshot_api: bool,
@@ -1285,6 +1296,7 @@ impl ResolvedRunOptions {
             ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
             ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
             ship_compaction_min_interval_secs: self.ship_compaction_min_interval_secs,
+            ship_delete_state_history: self.ship_delete_state_history,
             legacy_v1_empty_default: false,
             reversible_wal_dir: self.reversible_wal_dir.clone(),
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
@@ -1352,6 +1364,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 "ship_compaction_min_interval_secs",
                 &self.ship_compaction_min_interval_secs,
             )
+            .field("ship_delete_state_history", &self.ship_delete_state_history)
             .field("snapshot_dir", &self.snapshot_dir)
             .field("snapshot_interval_blocks", &self.snapshot_interval_blocks)
             .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
@@ -1783,6 +1796,7 @@ pub fn resolve_run_options(
             .ship_compaction_min_interval_secs
             .or(cfg.ship.compaction_min_interval_secs)
             .unwrap_or(DEFAULT_SHIP_COMPACTION_MIN_INTERVAL_SECS),
+        ship_delete_state_history: cli.delete_state_history,
         snapshot_dir: cli.snapshot_dir.or(cfg.snapshots.dir),
         snapshot_interval_blocks: cli
             .snapshot_interval_blocks
@@ -2875,6 +2889,51 @@ finality_data_history = false
         let err =
             resolve_toml("[http]\nmax_scanned_rows = 0\n", RunCliOverrides::default()).unwrap_err();
         assert!(format!("{err:#}").contains("max_scanned_rows"), "{err:#}");
+    }
+
+    /// PRR-074: `--delete-state-history` is the only SHiP wipe and is command line only;
+    /// `--reset-from-snapshot` no longer implies it.
+    #[test]
+    fn delete_state_history_flag_parses_and_reset_from_snapshot_no_longer_implies_wipe() {
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            snapshot: Some("snap.bin".to_owned()),
+            ..RunCliOverrides::default()
+        };
+        let defaults = resolve_run_options(Some(NodeConfigFile::default()), base()).unwrap();
+        assert!(!defaults.ship_delete_state_history);
+        assert!(!defaults.storage_config().ship_delete_state_history);
+        assert!(!NodeStorageConfig::default().ship_delete_state_history);
+
+        let reset = resolve_run_options(
+            Some(NodeConfigFile::default()),
+            RunCliOverrides {
+                reset_from_snapshot: true,
+                ..base()
+            },
+        )
+        .unwrap();
+        assert!(reset.reset_from_snapshot);
+        assert!(!reset.storage_config().ship_delete_state_history);
+
+        let delete = resolve_run_options(
+            Some(NodeConfigFile::default()),
+            RunCliOverrides {
+                delete_state_history: true,
+                ..base()
+            },
+        )
+        .unwrap();
+        assert!(delete.ship_delete_state_history);
+        assert!(delete.storage_config().ship_delete_state_history);
+        assert!(!delete.reset_from_snapshot);
+
+        let toml_err = NodeConfigFile::from_toml_str("[ship]\ndelete_state_history = true\n")
+            .expect_err("delete_state_history is not a config file option");
+        assert!(
+            format!("{toml_err:#}").contains("unknown field"),
+            "{toml_err:#}"
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ use antelope_finality::{
 use antelope_node::block_log::{
     BlockLog, BlockLogConfig, BlockLogFormat, ForkDbEntry, ForkDbStore,
 };
-use antelope_node::node_runtime::{BootMode, NodeRuntime, NodeRuntimeConfig};
+use antelope_node::node_runtime::{BootMode, NodeRuntime, NodeRuntimeConfig, NodeStorageConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::replay::ReplayBackendKind;
 use antelope_node::ship_server::ShipWriterFault;
@@ -2773,5 +2773,281 @@ async fn prr062_periodic_snapshot_flush_never_commits_past_a_failed_ship_record(
     assert!(
         read_checkpoint_block_num(&node_dir) < 105,
         "on-disk committed state must stay below the failed SHiP record"
+    );
+}
+
+// =============================================================================
+// PRR-074: the committed state never passes the durable SHiP tip
+// =============================================================================
+
+/// Starts a node on `node_dir` (genesis snapshot `#100` when `snapshot` is `None`) with an
+/// on-disk SHiP archive.
+async fn start_ship_node(
+    fixture: &TestChainFixture,
+    node_dir: &Path,
+    snapshot: Option<&Path>,
+    reset_from_snapshot: bool,
+    delete_state_history: bool,
+) -> anyhow::Result<antelope_node::node_runtime::NodeRuntimeHandle> {
+    let snapshot = snapshot.unwrap_or(&fixture.snapshot_path);
+    let mut cfg = fixture.mdbx_runtime_config(
+        node_dir.to_path_buf(),
+        Some(snapshot.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    cfg.ship_dir = Some(node_dir.join("ship"));
+    cfg.reset_from_snapshot = reset_from_snapshot;
+    NodeRuntime::start_with_storage_options(
+        cfg,
+        NodeStorageConfig {
+            ship_delete_state_history: delete_state_history,
+            ..NodeStorageConfig::legacy_default()
+        },
+    )
+    .await
+}
+
+/// Restarts `node_dir` without faults, applies the rest of `blocks`, and checks that SHiP holds
+/// every block with the block's id (no gap, no foreign record).
+async fn restart_and_check_ship_contiguous(
+    fixture: &TestChainFixture,
+    node_dir: &Path,
+    blocks: &[GeneratedBlock],
+) {
+    let mut cfg = fixture.mdbx_runtime_config(node_dir.to_path_buf(), None, None, None);
+    cfg.ship_dir = Some(node_dir.join("ship"));
+    let resumed = NodeRuntime::start(cfg)
+        .await
+        .expect("restart must not need --reset-from-snapshot or --delete-state-history");
+    let head = resumed.head_state().await.expect("head").block_num;
+    for blk in blocks.iter().filter(|b| b.block_num > head) {
+        resumed
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block after restart");
+    }
+    let archive = resumed.ship_archive().expect("SHiP enabled").clone();
+    archive.flush();
+    for blk in blocks {
+        let rec = archive
+            .get_block(blk.block_num)
+            .unwrap_or_else(|| panic!("SHiP record #{} missing after restart", blk.block_num));
+        assert_eq!(rec.block_id, blk.block_id, "SHiP record #{}", blk.block_num);
+    }
+    assert!(resumed.critical_failure().is_none());
+    drop(archive);
+    resumed.wait_stopped().await.expect("clean stop");
+}
+
+/// PRR-074: a SHiP fsync failure before a checkpoint commit stops the node, and the finalized
+/// state is never committed past the durable SHiP tip. Before the fix the checkpoint committed
+/// the state first and then ignored the SHiP sync error, so the node kept running with
+/// committed state ahead of what SHiP had made durable.
+#[tokio::test]
+async fn prr074_ship_sync_failure_stops_node_before_the_state_commit() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7E);
+    let blocks = fixture.produce_blocks(40, |bn| bn >= 102, |_| None);
+    let node_dir = tmp.path().join("ship-sync-fail");
+    let handle = start_ship_node(&fixture, &node_dir, None, false, false)
+        .await
+        .expect("start node");
+    let committed_at_start = handle.committed_lib_block_num();
+    assert_eq!(committed_at_start, 100);
+    let archive = handle.ship_archive().expect("SHiP enabled").clone();
+    archive.inject_sync_failure_for_test();
+
+    let (failed_at, err) = apply_until_failure(&handle, &blocks).await;
+    assert!(
+        format!("{err:#}").contains("injected SHiP sync failure"),
+        "#{failed_at}: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("chain writer"),
+        "a local SHiP failure, not a block validation error: {err:#}"
+    );
+    assert_eq!(
+        handle.committed_lib_block_num(),
+        committed_at_start,
+        "committed state passed the durable SHiP tip #{}",
+        archive.writer_progress().durable_block_num
+    );
+    let failure = handle
+        .critical_failure()
+        .expect("critical failure recorded");
+    assert_eq!(failure.thread, "antelope-chain-writer");
+
+    let stop_err = handle
+        .wait_stopped()
+        .await
+        .expect_err("wait_stopped must report the SHiP sync failure");
+    assert!(
+        format!("{stop_err:#}").contains("injected SHiP sync failure"),
+        "{stop_err:#}"
+    );
+    assert_eq!(read_checkpoint_block_num(&node_dir), committed_at_start);
+    // The archive clone keeps the block log open through its block lookup.
+    drop(archive);
+
+    restart_and_check_ship_contiguous(&fixture, &node_dir, &blocks).await;
+}
+
+/// PRR-074: graceful shutdown makes SHiP durable before it flushes the finalized state. With a
+/// SHiP sync failure pending, `wait_stopped()` fails and the state stays at the last commit.
+/// Before the fix shutdown flushed the state through LIB first and discarded the SHiP error.
+#[tokio::test]
+async fn prr074_shutdown_makes_ship_durable_before_flushing_state() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7F);
+    let blocks = fixture.produce_blocks(20, |bn| bn >= 102, |_| None);
+    let node_dir = tmp.path().join("ship-shutdown");
+    let handle = start_ship_node(&fixture, &node_dir, None, false, false)
+        .await
+        .expect("start node");
+    for blk in &blocks[..10] {
+        handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block");
+    }
+    let head = handle.head_state().await.expect("head");
+    assert!(
+        head.last_irreversible_block_num > 100,
+        "LIB #{} must be ahead of the committed state for the shutdown flush to matter",
+        head.last_irreversible_block_num
+    );
+    assert_eq!(handle.committed_lib_block_num(), 100, "no checkpoint yet");
+    handle
+        .ship_archive()
+        .expect("SHiP enabled")
+        .inject_sync_failure_for_test();
+    let stop_err = tokio::time::timeout(Duration::from_secs(60), handle.wait_stopped())
+        .await
+        .expect("shutdown must not hang")
+        .expect_err("a SHiP sync failure on shutdown is reported");
+    assert!(
+        format!("{stop_err:#}").contains("injected SHiP sync failure"),
+        "{stop_err:#}"
+    );
+    assert_eq!(
+        read_checkpoint_block_num(&node_dir),
+        100,
+        "shutdown must not flush state past a SHiP tip that failed to sync"
+    );
+
+    restart_and_check_ship_contiguous(&fixture, &node_dir, &blocks).await;
+}
+
+/// PRR-074: `--reset-from-snapshot` keeps the SHiP history through the snapshot head (Spring
+/// keeps its state history; only `--delete-state-history` removes it) after checking that the
+/// stored block at the snapshot head has the snapshot's id. Before the fix the reset wiped all
+/// SHiP history (`truncate_from(1)`).
+#[tokio::test]
+async fn prr074_reset_from_snapshot_keeps_ship_history_up_to_snapshot_head() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x80);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    // Another branch of the same chain: identical up to #104, different from #105 on.
+    let fork_blocks = fixture.produce_blocks(
+        20,
+        |bn| bn >= 102,
+        |bn| (bn == 105).then(|| acct_for_block("forkacct", bn)),
+    );
+    assert_ne!(blocks[19].block_id, fork_blocks[19].block_id);
+
+    // Node A: SHiP holds #101..=#130; snapshot at #120.
+    let node_dir = tmp.path().join("ship-reset");
+    let snap_a = tmp.path().join("snapshot-a-120.bin");
+    let node = start_ship_node(&fixture, &node_dir, None, false, false)
+        .await
+        .expect("start node A");
+    for blk in &blocks[..20] {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply");
+    }
+    let summary = node
+        .export_snapshot_now(Some(snap_a.clone()))
+        .await
+        .expect("export snapshot A");
+    assert_eq!(summary.block_num, 120);
+    for blk in &blocks[20..] {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply");
+    }
+    node.wait_stopped().await.expect("stop node A");
+
+    // Node B on the other branch: snapshot at #120 with a different id.
+    let fork_dir = tmp.path().join("ship-reset-fork");
+    let snap_b = tmp.path().join("snapshot-b-120.bin");
+    let fork_node = start_ship_node(&fixture, &fork_dir, None, false, false)
+        .await
+        .expect("start node B");
+    for blk in &fork_blocks {
+        fork_node
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply fork block");
+    }
+    fork_node
+        .export_snapshot_now(Some(snap_b.clone()))
+        .await
+        .expect("export snapshot B");
+    fork_node.wait_stopped().await.expect("stop node B");
+
+    let ship_tip = |dir: &Path| {
+        let store = antelope_node::ship_store::ShipDiskStore::open(dir.join("ship"))
+            .expect("open SHiP store");
+        (store.first_block_num(), store.last_block_num())
+    };
+    assert_eq!(ship_tip(&node_dir), (Some(101), Some(130)));
+
+    // A snapshot whose #120 differs from SHiP's #120 refuses without touching the history.
+    let err = match start_ship_node(&fixture, &node_dir, Some(&snap_b), true, false).await {
+        Ok(_) => panic!("a foreign snapshot head must not reuse the SHiP history"),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(err.contains("different fork or chain"), "{err}");
+    assert!(err.contains("--delete-state-history"), "{err}");
+    assert_eq!(ship_tip(&node_dir), (Some(101), Some(130)));
+
+    // The matching snapshot keeps #101..=#120 and regenerates the rest.
+    let node = start_ship_node(&fixture, &node_dir, Some(&snap_a), true, false)
+        .await
+        .expect("reset from the matching snapshot");
+    assert_eq!(node.boot_mode(), &BootMode::Snapshot { block_num: 120 });
+    let head = node.head_state().await.expect("head").block_num;
+    for blk in blocks.iter().filter(|b| b.block_num > head) {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply after reset");
+    }
+    let archive = node.ship_archive().expect("SHiP enabled").clone();
+    archive.flush();
+    for blk in &blocks {
+        let rec = archive
+            .get_block(blk.block_num)
+            .unwrap_or_else(|| panic!("SHiP record #{} missing after reset", blk.block_num));
+        assert_eq!(rec.block_id, blk.block_id, "SHiP record #{}", blk.block_num);
+    }
+    drop(archive);
+    node.wait_stopped().await.expect("stop reset node");
+
+    // `--delete-state-history` is the only full wipe.
+    let node = start_ship_node(&fixture, &node_dir, Some(&snap_a), true, true)
+        .await
+        .expect("reset with --delete-state-history");
+    let archive = node.ship_archive().expect("SHiP enabled").clone();
+    archive.flush();
+    assert!(archive.get_block(101).is_none(), "history must be deleted");
+    assert!(archive.get_block(120).is_none(), "history must be deleted");
+    drop(archive);
+    node.wait_stopped().await.expect("stop deleted node");
+    let (first, _) = ship_tip(&node_dir);
+    assert!(
+        first.is_none_or(|first| first > 120),
+        "only blocks above the snapshot head may be regenerated, first #{first:?}"
     );
 }

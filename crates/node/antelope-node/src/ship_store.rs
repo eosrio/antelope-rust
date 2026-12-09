@@ -355,6 +355,20 @@ pub enum ShipStoreError {
     /// Invalid storage configuration option.
     #[error("invalid SHiP disk store configuration: {0}")]
     InvalidConfig(String),
+    /// The record's `prev_block_id` does not link to the stored block below it (PRR-074,
+    /// Spring `pack_and_write_entry` "missed a fork change"): the caller skipped a fork switch.
+    #[error(
+        "SHiP block #{block_num} does not link to the stored block #{}: stored id {expected}, record prev_block_id {actual} (missed a fork change)",
+        block_num.saturating_sub(1)
+    )]
+    ForkMismatch {
+        /// Block number of the rejected record.
+        block_num: u32,
+        /// Stored id of `block_num - 1`.
+        expected: Checksum256,
+        /// The record's `prev_block_id`.
+        actual: Checksum256,
+    },
 }
 
 impl From<ZstdSegmentError> for ShipStoreError {
@@ -2293,6 +2307,34 @@ impl NativeV1ShipStore {
         Ok(ShipIndexEntry::decode(&buf))
     }
 
+    /// `true` when the stored block `block_num` has id `block_id` and its index flags carry
+    /// every stream of `streams` that this store keeps (PRR-074 dedupe).
+    fn holds_block(
+        &self,
+        block_num: u32,
+        block_id: Checksum256,
+        streams: ShipStreamMask,
+    ) -> Result<bool, ShipStoreError> {
+        let Some(entry) = self.read_retained_index_entry(block_num)? else {
+            return Ok(false);
+        };
+        let keeps =
+            |wanted: bool, enabled: bool, flag: u32| !(wanted && enabled) || entry.has_flag(flag);
+        Ok(entry.block_id == block_id
+            && keeps(
+                streams.raw_block,
+                self.enabled_streams.raw_block,
+                FLAG_HAS_RAW_BLOCK,
+            )
+            && keeps(streams.traces, self.enabled_streams.traces, FLAG_HAS_TRACES)
+            && keeps(streams.deltas, self.enabled_streams.deltas, FLAG_HAS_DELTAS)
+            && keeps(
+                streams.finality_data,
+                self.enabled_streams.finality_data,
+                FLAG_HAS_FINALITY_DATA,
+            ))
+    }
+
     fn read_retained_index_entry(
         &self,
         block_num: u32,
@@ -2875,6 +2917,71 @@ impl RawShipRead {
 // ============================================================================
 // Unified Multi-Format Backend Trait & Implementations
 // ============================================================================
+
+/// Streams a record carries, for the PRR-074 dedupe completeness check.
+const fn record_stream_mask(record: &ShipBlockRecord) -> ShipStreamMask {
+    ShipStreamMask {
+        raw_block: record.raw_block.is_some(),
+        traces: record.traces.is_some(),
+        deltas: record.deltas.is_some(),
+        finality_data: record.finality_data.is_some(),
+    }
+}
+
+/// Generic PRR-074 dedupe check: reads the stored block with `streams` and requires the same id
+/// and every requested stream (`NativeV2` and the `Hybrid` native side; both decode in memory).
+fn backend_holds_block(
+    backend: &dyn ShipHistoryBackend,
+    block_num: u32,
+    block_id: Checksum256,
+    streams: ShipStreamMask,
+) -> Result<bool, ShipStoreError> {
+    if backend.get_block_id(block_num)? != Some(block_id) {
+        return Ok(false);
+    }
+    let Some(stored) = backend.get_block_filtered(block_num, streams)? else {
+        return Ok(false);
+    };
+    Ok(stored.block_id == block_id
+        && (!streams.raw_block || stored.raw_block.is_some())
+        && (!streams.traces || stored.traces.is_some())
+        && (!streams.deltas || stored.deltas.is_some())
+        && (!streams.finality_data || stored.finality_data.is_some()))
+}
+
+/// Spring PRR-074 dedupe check, per catalog: every open catalog of a requested stream must
+/// hold `block_num` with `block_id`. A block only some catalogs hold (an interrupted append)
+/// is not complete, so it is rewound and rewritten.
+fn spring_store_holds_block(
+    store: &SpringShipStore,
+    block_num: u32,
+    block_id: Checksum256,
+    streams: ShipStreamMask,
+) -> Result<bool, ShipStoreError> {
+    let wanted = [
+        (SpringShipStream::TraceHistory, streams.traces),
+        (SpringShipStream::ChainStateHistory, streams.deltas),
+        (SpringShipStream::FinalityDataHistory, streams.finality_data),
+    ];
+    let mut checked = false;
+    for (stream, want) in wanted {
+        if !want {
+            continue;
+        }
+        let Some(cat) = store.catalog(stream) else {
+            continue;
+        };
+        if cat.get_block_id(block_num)? != Some(block_id) {
+            return Ok(false);
+        }
+        checked = true;
+    }
+    if checked {
+        Ok(true)
+    } else {
+        Ok(store.get_block_id(block_num)? == Some(block_id))
+    }
+}
 
 trait ShipHistoryBackend: Send + Sync + std::fmt::Debug {
     fn format(&self) -> ShipStorageFormat;
@@ -4645,8 +4752,89 @@ impl ShipDiskStore {
         last_irreversible: BlockPosition,
     ) -> Result<bool, ShipStoreError> {
         Self::validate_record(record)?;
+        if self.already_holds_or_check_link(record)? {
+            return Ok(false);
+        }
         self.backend_mut()
             .replace_or_append_with_lib(record, last_irreversible)
+    }
+
+    /// Spring `pack_and_write_entry` append rules (PRR-074), run before a rewind or append:
+    ///
+    /// - Returns `Ok(true)` (skip the write) when the store already holds `record`'s block
+    ///   with the same id and every stream the record carries ("we don't want to re-write
+    ///   blocks that we already have"), so a replay after a restart keeps the stored suffix
+    ///   instead of truncating and rewriting it.
+    /// - Returns [`ShipStoreError::ForkMismatch`] when `record.prev_block_id` does not match
+    ///   the stored id of `block_num - 1` ("missed a fork change").
+    fn already_holds_or_check_link(
+        &self,
+        record: &ShipBlockRecord,
+    ) -> Result<bool, ShipStoreError> {
+        let Some(last) = self.backend().last_block_num() else {
+            return Ok(false);
+        };
+        let block_num = record.block_num;
+        if block_num <= last {
+            let streams = self.dedupe_streams(record, block_num);
+            let holds = match &self.backend {
+                ShipBackend::NativeV1(v1) => v1.holds_block(block_num, record.block_id, streams)?,
+                ShipBackend::NativeV2(v2) => {
+                    backend_holds_block(v2.as_ref(), block_num, record.block_id, streams)?
+                }
+                ShipBackend::Spring(b) => {
+                    spring_store_holds_block(b.inner_ref()?, block_num, record.block_id, streams)?
+                }
+                ShipBackend::Hybrid(h) => {
+                    if block_num <= h.cutoff_block {
+                        spring_store_holds_block(&h.spring, block_num, record.block_id, streams)?
+                    } else {
+                        backend_holds_block(&h.native, block_num, record.block_id, streams)?
+                    }
+                }
+            };
+            if holds {
+                return Ok(true);
+            }
+        }
+        if block_num > 1
+            && block_num <= last.saturating_add(1)
+            && let Some(prev) = record.prev_block_id
+            && let Some(stored) = self.backend().get_block_id(block_num - 1)?
+            && stored != prev
+        {
+            return Err(ShipStoreError::ForkMismatch {
+                block_num,
+                expected: stored,
+                actual: prev,
+            });
+        }
+        Ok(false)
+    }
+
+    /// Streams the dedupe check requires: those `record` carries that this store keeps.
+    fn dedupe_streams(&self, record: &ShipBlockRecord, block_num: u32) -> ShipStreamMask {
+        let carried = record_stream_mask(record);
+        let kept = match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.enabled_streams,
+            ShipBackend::NativeV2(v2) => v2.options.streams,
+            // Spring catalogs never hold `raw_block`.
+            ShipBackend::Spring(b) => ShipStreamMask {
+                raw_block: false,
+                ..b.options.streams
+            },
+            ShipBackend::Hybrid(h) if block_num <= h.cutoff_block => ShipStreamMask {
+                raw_block: false,
+                ..ShipStreamMask::ALL
+            },
+            ShipBackend::Hybrid(h) => h.native.options.streams,
+        };
+        ShipStreamMask {
+            raw_block: carried.raw_block && kept.raw_block,
+            traces: carried.traces && kept.traces,
+            deltas: carried.deltas && kept.deltas,
+            finality_data: carried.finality_data && kept.finality_data,
+        }
     }
 
     /// Captures the configuration [`ShipPrepareContext::prepare`] needs, so records can be
@@ -4680,6 +4868,9 @@ impl ShipDiskStore {
         prepared: &PreparedShipRecord,
     ) -> Result<bool, ShipStoreError> {
         Self::validate_record(record)?;
+        if self.already_holds_or_check_link(record)? {
+            return Ok(false);
+        }
         let lib = prepared.last_irreversible;
         if prepared.block_num != record.block_num || prepared.block_id != record.block_id {
             return self.backend_mut().replace_or_append_with_lib(record, lib);
@@ -7207,9 +7398,12 @@ mod tests {
                 ));
             }
             for bad_bn in [15u32, 30] {
+                // Links to the stored parent (PRR-074), so only the cutoff guard refuses it.
+                let mut fork = make_realistic_ship_record(bad_bn, 0x99);
+                fork.prev_block_id = Some(fake_id(bad_bn - 1, 0x21));
                 assert!(matches!(
                     store.replace_or_append_with_lib(
-                        &make_realistic_ship_record(bad_bn, 0x99),
+                        &fork,
                         BlockPosition {
                             block_num: 30,
                             block_id: fake_id(30, 0x21),
@@ -7731,9 +7925,12 @@ mod tests {
             }
             feed(&rec, lib_for(bn, 0x21));
         }
-        // Fork switch: 26..=32 on a new branch.
+        // Fork switch: 26..=32 on a new branch that forks off the stored #25.
         for bn in 26u32..=32 {
-            let rec = make_realistic_ship_record(bn, 0x77);
+            let mut rec = make_realistic_ship_record(bn, 0x77);
+            if bn == 26 {
+                rec.prev_block_id = Some(fake_id(25, 0x21));
+            }
             feed(&rec, lib_for(bn, 0x21));
         }
         for bn in 1u32..=32 {
@@ -7858,6 +8055,34 @@ mod tests {
         }
     }
 
+    /// A fork record of `salt` at `bn` that links to the stored parent of `parent_salt`
+    /// (PRR-074 linkage).
+    fn fork_record(bn: u32, salt: u8, parent_salt: u8) -> ShipBlockRecord {
+        let mut rec = make_realistic_ship_record(bn, salt);
+        rec.prev_block_id = Some(fake_id(bn - 1, parent_salt));
+        rec
+    }
+
+    /// Writes the fork `range` of `salt` whose first block links to `parent_salt`.
+    fn fork_range(
+        store: &mut ShipDiskStore,
+        range: std::ops::RangeInclusive<u32>,
+        salt: u8,
+        parent_salt: u8,
+    ) {
+        let first = *range.start();
+        for bn in range {
+            let rec = if bn == first {
+                fork_record(bn, salt, parent_salt)
+            } else {
+                make_realistic_ship_record(bn, salt)
+            };
+            store
+                .replace_or_append_with_lib(&rec, lib_for(bn, salt))
+                .unwrap();
+        }
+    }
+
     fn bg_tmp_files_exist(dir: &Path) -> bool {
         dir.join(SHIP_LOG_BG_COMPACT_TMP_FILENAME).exists()
             || dir.join(SHIP_INDEX_BG_COMPACT_TMP_FILENAME).exists()
@@ -7961,20 +8186,20 @@ mod tests {
             .expect("not stopped");
         assert!(bg_tmp_files_exist(tmp.path()));
         // Fork rewind while the copy is staged: the same offsets now hold other records.
-        append_range(&mut store, 110..=112, 0x44);
+        fork_range(&mut store, 110..=112, 0x44, 0x33);
         let outcome = store.finish_background_compaction(staged).unwrap();
         assert_eq!(outcome, ShipCompactionOutcome::Aborted);
         assert!(!bg_tmp_files_exist(tmp.path()));
         assert_eq!(store.first_block_num(), Some(100));
         assert_eq!(
             store.get_block(110).unwrap(),
-            Some(make_realistic_ship_record(110, 0x44))
+            Some(fork_record(110, 0x44, 0x33))
         );
 
         // A truncate between the snapshot and the copy is caught as well.
         let snapshot = store.begin_background_compaction().unwrap().expect("due");
         store.truncate_from(112).unwrap();
-        append_range(&mut store, 112..=112, 0x55);
+        fork_range(&mut store, 112..=112, 0x55, 0x44);
         let staged = snapshot.copy(&AtomicBool::new(false));
         if let Ok(Some(staged)) = staged {
             assert_eq!(
@@ -7997,7 +8222,7 @@ mod tests {
         assert_eq!(store.first_block_num(), Some(107));
         assert_eq!(
             store.get_block(112).unwrap(),
-            Some(make_realistic_ship_record(112, 0x55))
+            Some(fork_record(112, 0x55, 0x44))
         );
     }
 
@@ -8029,6 +8254,285 @@ mod tests {
         assert!(snapshot.copy(&AtomicBool::new(true)).unwrap().is_none());
         assert!(!bg_tmp_files_exist(tmp.path()));
         assert_eq!(store.first_block_num(), Some(100));
+    }
+
+    // ---- PRR-074: Spring `pack_and_write_entry` dedupe and prev-id linkage ----
+
+    /// Writes 1..=20 (salt 0x31) through the node's prepared path, then checks the Spring
+    /// append rules: an identical replay of a stored block (through both entry points) changes
+    /// no file and keeps the suffix; a record that does not link to the stored block below it
+    /// fails with `ForkMismatch` and changes nothing; a different block at a stored height
+    /// still rewinds.
+    fn prr074_check_dedupe_and_linkage(opts: &ShipDiskStoreOptions, replay_bn: u32) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ShipDiskStore::open_with_options(tmp.path(), opts.clone()).unwrap();
+        let ctx = store.prepare_context();
+        for bn in 1u32..=20 {
+            let rec = make_realistic_ship_record(bn, 0x31);
+            let prepared = ctx.prepare(&rec, lib_for(bn, 0x31)).unwrap();
+            assert!(!store.commit_prepared(&rec, &prepared).unwrap());
+        }
+        store.sync_all().unwrap();
+        let before = dir_bytes(tmp.path());
+
+        // Identical replay: no rewrite, no truncation of 11..=20.
+        let same = make_realistic_ship_record(replay_bn, 0x31);
+        let prepared = ctx.prepare(&same, lib_for(replay_bn, 0x31)).unwrap();
+        assert!(!store.commit_prepared(&same, &prepared).unwrap());
+        assert!(
+            !store
+                .replace_or_append_with_lib(&same, lib_for(replay_bn, 0x31))
+                .unwrap()
+        );
+        store.sync_all().unwrap();
+        assert_eq!(store.last_block_num(), Some(20));
+        assert_eq!(
+            dir_bytes(tmp.path()),
+            before,
+            "identical replay rewrote files"
+        );
+
+        // Missed fork change: #21 whose prev is not the stored #20.
+        let mut unlinked = make_realistic_ship_record(21, 0x31);
+        unlinked.prev_block_id = Some(fake_id(20, 0x99));
+        let err = store
+            .replace_or_append_with_lib(&unlinked, lib_for(21, 0x31))
+            .expect_err("unlinked record must be refused");
+        assert!(
+            matches!(
+                err,
+                ShipStoreError::ForkMismatch { block_num: 21, expected, actual }
+                    if expected == fake_id(20, 0x31) && actual == fake_id(20, 0x99)
+            ),
+            "{err}"
+        );
+        let prepared = ctx.prepare(&unlinked, lib_for(21, 0x31)).unwrap();
+        assert!(matches!(
+            store.commit_prepared(&unlinked, &prepared),
+            Err(ShipStoreError::ForkMismatch { .. })
+        ));
+        // A rewind must link to the stored block below it too.
+        let mut bad_rewind = make_realistic_ship_record(18, 0x32);
+        bad_rewind.prev_block_id = Some(fake_id(17, 0x32));
+        assert!(matches!(
+            store.replace_or_append_with_lib(&bad_rewind, lib_for(18, 0x31)),
+            Err(ShipStoreError::ForkMismatch { block_num: 18, .. })
+        ));
+        store.sync_all().unwrap();
+        assert_eq!(store.last_block_num(), Some(20));
+        assert_eq!(
+            dir_bytes(tmp.path()),
+            before,
+            "a refused record changed files"
+        );
+
+        // A different block at a stored height still rewinds (fork switch).
+        let mut fork = make_realistic_ship_record(18, 0x32);
+        fork.prev_block_id = Some(fake_id(17, 0x31));
+        assert!(
+            store
+                .replace_or_append_with_lib(&fork, lib_for(18, 0x31))
+                .unwrap()
+        );
+        assert_eq!(store.last_block_num(), Some(18));
+        assert_eq!(store.get_block_id(18).unwrap(), Some(fake_id(18, 0x32)));
+    }
+
+    #[test]
+    fn prr074_native_v1_replace_or_append_identical_block_is_noop_and_checks_linkage() {
+        prr074_check_dedupe_and_linkage(
+            &ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV1,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            },
+            10,
+        );
+    }
+
+    #[test]
+    fn prr074_native_v2_replace_or_append_identical_block_is_noop_and_checks_linkage() {
+        prr074_check_dedupe_and_linkage(
+            &ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                sync_on_append: false,
+                stride: 16,
+                frame_blocks: 8,
+                ..ShipDiskStoreOptions::default()
+            },
+            19,
+        );
+    }
+
+    #[test]
+    fn prr074_spring_replace_or_append_identical_block_is_noop_and_checks_linkage() {
+        prr074_check_dedupe_and_linkage(
+            &ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                sync_on_append: false,
+                stride: 10,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            },
+            10,
+        );
+    }
+
+    /// PRR-074: a record whose stored copy lacks a stream the record carries (written before
+    /// PRR-062, or an interrupted append) is rewritten, never kept.
+    #[test]
+    fn prr074_missing_stream_at_existing_height_rewinds_and_rewrites() {
+        // NativeV1: the index flags of #10 lack the deltas stream.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ShipDiskStore::open_with_options(
+            tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV1,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap();
+        for bn in 1u32..=12 {
+            let mut rec = make_realistic_ship_record(bn, 0x41);
+            if bn == 10 {
+                rec.deltas = None;
+            }
+            store
+                .replace_or_append_with_lib(&rec, lib_for(bn, 0x41))
+                .unwrap();
+        }
+        let full = make_realistic_ship_record(10, 0x41);
+        assert!(
+            store
+                .replace_or_append_with_lib(&full, lib_for(10, 0x41))
+                .unwrap(),
+            "an incomplete stored block must be rewound and rewritten"
+        );
+        assert_eq!(store.last_block_num(), Some(10));
+        assert_eq!(store.get_block(10).unwrap(), Some(full));
+
+        // Spring: the trace catalog is ahead (an interrupted append left #13 only there).
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ShipDiskStoreOptions {
+            format: ShipStorageFormat::Spring,
+            sync_on_append: false,
+            stride: 10,
+            streams: ShipStreamMask::ALL,
+            ..ShipDiskStoreOptions::default()
+        };
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), opts.clone()).unwrap();
+            for bn in 1u32..=12 {
+                store
+                    .replace_or_append_with_lib(
+                        &make_realistic_ship_record(bn, 0x42),
+                        lib_for(bn, 0x42),
+                    )
+                    .unwrap();
+            }
+            let mut partial = make_realistic_ship_record(13, 0x42);
+            partial.deltas = None;
+            partial.finality_data = None;
+            store
+                .replace_or_append_with_lib(&partial, lib_for(13, 0x42))
+                .unwrap();
+            assert_eq!(store.last_block_num(), Some(12), "common tip");
+            let full = make_realistic_ship_record(13, 0x42);
+            assert!(
+                store
+                    .replace_or_append_with_lib(&full, lib_for(13, 0x42))
+                    .unwrap(),
+                "a block only some catalogs hold must be rewound"
+            );
+            assert_eq!(store.last_block_num(), Some(13));
+            assert_eq!(store.get_block(13).unwrap().unwrap().deltas, full.deltas);
+        }
+    }
+
+    /// PRR-074: on a `Hybrid` store, an identical replay of a read-only Spring block at or
+    /// below the cutoff is a no-op instead of a `RewindBelowCutoff` failure, and the native
+    /// side dedupes and checks linkage like the other formats.
+    #[test]
+    fn prr074_hybrid_identical_replay_is_noop_on_both_sides_and_checks_linkage() {
+        let spring_tmp = tempfile::tempdir().unwrap();
+        let hybrid_tmp = tempfile::tempdir().unwrap();
+        {
+            let mut spring = ShipDiskStore::open_with_options(
+                spring_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 16,
+                    sync_on_append: false,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            for bn in 1u32..=30 {
+                spring
+                    .append(&make_realistic_ship_record(bn, 0x51))
+                    .unwrap();
+            }
+            spring.sync_all().unwrap();
+        }
+        let _ = fs::remove_file(spring_tmp.path().join(".antelope.lock"));
+        let mut store = ShipDiskStore::open_with_options(
+            hybrid_tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Hybrid,
+                spring_dir: Some(spring_tmp.path().to_path_buf()),
+                hybrid_cutoff_block: Some(30),
+                chain_id: Some(fake_id(0, 0xCC)),
+                stride: 16,
+                frame_blocks: 8,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap();
+        for bn in 31u32..=40 {
+            store
+                .replace_or_append_with_lib(
+                    &make_realistic_ship_record(bn, 0x51),
+                    lib_for(bn, 0x51),
+                )
+                .unwrap();
+        }
+        store.sync_all().unwrap();
+        let before = dir_bytes(hybrid_tmp.path());
+
+        // Read-only Spring side: the stored record carries no raw block, which Spring never
+        // stores, so an identical replay is still complete.
+        let below = make_realistic_ship_record(29, 0x51);
+        assert!(
+            !store
+                .replace_or_append_with_lib(&below, lib_for(29, 0x51))
+                .unwrap()
+        );
+        // Native side.
+        let native = make_realistic_ship_record(35, 0x51);
+        assert!(
+            !store
+                .replace_or_append_with_lib(&native, lib_for(35, 0x51))
+                .unwrap()
+        );
+        store.sync_all().unwrap();
+        assert_eq!(store.last_block_num(), Some(40));
+        assert_eq!(dir_bytes(hybrid_tmp.path()), before);
+
+        let mut unlinked = make_realistic_ship_record(41, 0x51);
+        unlinked.prev_block_id = Some(fake_id(40, 0x52));
+        assert!(matches!(
+            store.replace_or_append_with_lib(&unlinked, lib_for(41, 0x51)),
+            Err(ShipStoreError::ForkMismatch { block_num: 41, .. })
+        ));
+        // A different block below the cutoff is still refused.
+        let mut other = make_realistic_ship_record(29, 0x53);
+        other.prev_block_id = Some(fake_id(28, 0x51));
+        assert!(matches!(
+            store.replace_or_append_with_lib(&other, lib_for(29, 0x51)),
+            Err(ShipStoreError::RewindBelowCutoff { .. })
+        ));
     }
 }
 

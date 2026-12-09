@@ -2082,6 +2082,47 @@ fn render_ship_writer_metrics(out: &mut String, p: &ShipWriterProgress) {
     );
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name} {last_compaction_secs}");
+    render_ship_durability_metrics(out, p);
+}
+
+/// Renders the PRR-074 SHiP durability series and the SHIP-FRESH-STATE gauge.
+fn render_ship_durability_metrics(out: &mut String, p: &ShipWriterProgress) {
+    let name = "antelope_ship_durable_wait_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Time the chain writer waited for the SHiP writer queue to drain and the SHiP disk store to fsync before committing finalized state (PRR-074)."
+    );
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    let mut cumulative = 0u64;
+    for (bound, count) in crate::ship_server::SHIP_DURABLE_WAIT_BUCKETS_SECONDS
+        .iter()
+        .zip(p.durable_wait_bucket_counts)
+    {
+        cumulative = cumulative.saturating_add(count);
+        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", p.durable_wait_count);
+    #[allow(clippy::cast_precision_loss)]
+    let sum_secs = p.durable_wait_sum_us as f64 / 1_000_000.0;
+    let _ = writeln!(out, "{name}_sum {sum_secs}");
+    let _ = writeln!(out, "{name}_count {}", p.durable_wait_count);
+    let gauges: [(&str, &str, u64); 2] = [
+        (
+            "antelope_ship_cap_lag_blocks",
+            "Blocks between the consensus LIB and the finalized-state commit target when the SHiP durable tip held the last commit back (0 when it did not, PRR-074).",
+            u64::from(p.commit_cap_lag_blocks),
+        ),
+        (
+            "antelope_ship_chain_state_missing_base",
+            "1 when the SHiP chain_state history started empty in this run and its first entry carries no initial full-state deltas (Spring-compatible indexers must bootstrap from a snapshot).",
+            u64::from(p.chain_state_missing_base),
+        ),
+    ];
+    for (name, help, value) in gauges {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 /// Renders the P2P resource-guard series (PRR-050 inbound byte budget, PRR-051 outbound
@@ -5666,6 +5707,32 @@ mod tests {
         assert!(prom.contains("antelope_ship_compaction_failures_total 0"));
         assert!(prom.contains("# TYPE antelope_ship_compaction_last_duration_seconds gauge"));
         assert!(prom.contains("antelope_ship_compaction_last_duration_seconds 0"));
+    }
+
+    /// PRR-074 / SHIP-FRESH-STATE: the SHiP durability histogram, the commit cap lag and the
+    /// missing chain_state base gauges are exported with the SHiP series.
+    #[test]
+    fn prr074_prometheus_exports_ship_durable_wait_histogram_and_cap_gauges() {
+        let hub = TelemetryHub::new(test_init());
+        let archive = ShipArchive::new(Checksum256::from_bytes([0x11; 32]), 8, true, true, true);
+        archive.record_durable_wait(std::time::Duration::from_micros(800));
+        archive.record_durable_wait(std::time::Duration::from_millis(30));
+        archive.record_durable_wait(std::time::Duration::from_secs(20));
+        archive.set_commit_cap_lag(7);
+        archive.set_chain_state_missing_base(true);
+        hub.attach_ship_archive(archive);
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_ship_durable_wait_seconds histogram"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_bucket{le=\"0.001\"} 1"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_bucket{le=\"0.025\"} 1"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_bucket{le=\"0.05\"} 2"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_bucket{le=\"10\"} 2"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_bucket{le=\"+Inf\"} 3"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_count 3"));
+        assert!(prom.contains("antelope_ship_durable_wait_seconds_sum 20.0308"));
+        assert!(prom.contains("# TYPE antelope_ship_cap_lag_blocks gauge"));
+        assert!(prom.contains("antelope_ship_cap_lag_blocks 7"));
+        assert!(prom.contains("antelope_ship_chain_state_missing_base 1"));
     }
 }
 

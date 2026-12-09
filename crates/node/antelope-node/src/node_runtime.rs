@@ -127,8 +127,8 @@ use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node
 use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, ShipArchive,
-    ShipBlockLookup, ShipBlockRecord, ShipCompactorFatalHook, ShipCompactorHandle, ShipServer,
-    ShipServerConfig, ShipServerHandle, ShipWriteBarrier, ShipWriterFault,
+    ShipBlockLookup, ShipBlockRecord, ShipCompactorFatalHook, ShipCompactorHandle, ShipDurableCap,
+    ShipServer, ShipServerConfig, ShipServerHandle, ShipWriteBarrier, ShipWriterFault,
 };
 use crate::ship_store::{
     HYBRID_CUTOFF_FILENAME as SHIP_HYBRID_CUTOFF_FILENAME, ShipDiskStore, ShipDiskStoreOptions,
@@ -7922,17 +7922,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     .with_context(|| {
                         format!("failed opening SHiP disk store at {}", ship_dir.display())
                     })?;
-                // PRR-082: a crash between Spring catalog appends can leave the per-stream
-                // catalogs at different tips. Trim catalogs that are ahead back to the common
-                // tip (replay regenerates those blocks), or refuse to start when the common
-                // tip is below committed state. `--reset-from-snapshot` clears the archive
-                // below, so it needs no reconcile.
-                if !config.reset_from_snapshot {
+                // PRR-074: `--delete-state-history` (Spring's flag) is the only full wipe of the
+                // SHiP history; `--reset-from-snapshot` keeps it (see below).
+                if storage_cfg.ship_delete_state_history {
+                    delete_ship_state_history(&mut disk_store, ship_dir)?;
+                } else {
+                    // PRR-082: a crash between Spring catalog appends can leave the per-stream
+                    // catalogs at different tips. Trim catalogs that are ahead back to the
+                    // common tip (replay regenerates those blocks), or refuse to start when the
+                    // common tip is below committed state.
                     disk_store
                         .reconcile_streams(base_head.block_num)
                         .with_context(|| {
                             format!(
-                                "SHiP disk archive at {} cannot be reconciled with committed chain state #{}; pass --reset-from-snapshot (this clears the SHiP history), remove the lagging catalog's files so that stream restarts empty at the next block, or point --ship-dir at a fresh directory",
+                                "SHiP disk archive at {} cannot be reconciled with committed chain state #{}; pass --delete-state-history (this deletes the SHiP history), remove the lagging catalog's files so that stream restarts empty at the next block, or point --ship-dir at a fresh directory",
                                 ship_dir.display(),
                                 base_head.block_num,
                             )
@@ -7960,23 +7963,31 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     config.finality_data_history,
                     disk_store,
                 );
-                if config.reset_from_snapshot {
-                    archive
-                        .truncate_from(1)
-                        .context("failed resetting SHiP disk store on --reset-from-snapshot")?;
+                if config.reset_from_snapshot && !storage_cfg.ship_delete_state_history {
+                    keep_ship_history_through_snapshot_head(
+                        &archive,
+                        ship_dir,
+                        base_head.block_num,
+                        base_head.block_id,
+                    )?;
                 }
                 if let Some(st) = archive.disk_stats()
                     && st.total_block_count > 0
                     && st.last_block_num < base_head.block_num
                 {
                     bail!(
-                        "SHiP disk archive at {} ends at block #{} which is behind committed chain state #{} (non-contiguous gap would block appending #{}); point --ship-dir at a fresh directory or pass --reset-from-snapshot",
+                        "SHiP disk archive at {} ends at block #{} which is behind committed chain state #{} (non-contiguous gap would block appending #{}). Restart with --snapshot <snapshot at or below #{}> --reset-from-snapshot to regenerate #{}.. without losing history, or pass --delete-state-history (this deletes the SHiP history)",
                         ship_dir.display(),
                         st.last_block_num,
                         base_head.block_num,
                         base_head.block_num.saturating_add(1),
+                        st.last_block_num,
+                        st.last_block_num.saturating_add(1),
                     );
                 }
+                // PRR-074: an empty store accepts only the block right above the committed
+                // state as its first record, so it can never start above it with a hole.
+                archive.set_expected_next_block(base_head.block_num.saturating_add(1));
                 if archive.status_v1().base.head.block_num < base_head.block_num {
                     archive.set_initial_head(
                         BlockPosition {
@@ -7991,6 +8002,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 }
                 archive
             } else {
+                if storage_cfg.ship_delete_state_history {
+                    tracing::warn!(
+                        "--delete-state-history has no effect: SHiP keeps its history only in memory (no SHiP directory)"
+                    );
+                }
                 let cap = if config.ship_retain_blocks == 0 {
                     DEFAULT_SHIP_ARCHIVE_CAPACITY
                 } else {
@@ -8038,6 +8054,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 &archive,
                 Duration::from_secs(storage_cfg.ship_compaction_min_interval_secs),
             )?;
+            // SHIP-FRESH-STATE: Spring places every table row of the state in the first entry
+            // of an empty chain_state log; this node does not yet, so say so.
+            if storage_cfg.ship_chain_state_history {
+                let status = archive.status_v1().base;
+                let missing_base = status.chain_state_begin_block >= status.chain_state_end_block;
+                archive.set_chain_state_missing_base(missing_base);
+                if missing_base {
+                    tracing::warn!(
+                        first_block = base_head.block_num.saturating_add(1),
+                        "SHiP chain_state_history starts at #{} without an initial full-state entry; Spring-compatible indexers that need a base state must bootstrap from a snapshot",
+                        base_head.block_num.saturating_add(1),
+                    );
+                }
+            }
             (Some(archive), Some(writer))
         } else {
             (None, None)
@@ -8183,7 +8213,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         // PRR-054 strict ordering: the runtime always owns a block log, so the controller never
         // commits finalized state on its own. After every applied/produced block the writer
         // appends the newly finalized blocks to the block log, fsyncs it, and only then commits
-        // the finalized state up to the durable block log tip (`commit_finalized_state_through_block_log`),
+        // the finalized state up to the durable block log and SHiP tips (`commit_finalized_state_through_durable_logs`),
         // so a crash can never leave committed state ahead of the block log. Enabled before the
         // startup replay below so replayed blocks follow the same order.
         ctx.ctrl.set_defer_lib_commit(true);
@@ -8326,7 +8356,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             {
                 // PRR-054: block log durable before the backend LIB that covers it.
                 ctx.provider.sync_block_log()?;
-                flush_state_through_durable_block_log(&mut ctx).context(
+                flush_state_through_durable_logs(&mut ctx).context(
                     "failed flushing replayed irreversible blocks for Hybrid cutoff guard",
                 )?;
             }
@@ -8704,9 +8734,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 run_deferred_local_votes(&mut ctx);
             }
             WriterCommand::ExportSnapshotAsync { output_path, reply } => {
-                if let Some(archive) = ctx.ship_archive.as_ref() {
-                    archive.flush();
-                }
                 let prev_committed_lib = ctx.ctrl.state().committed_lib_block_num();
                 let res = flush_block_log_then_state(&mut ctx)
                     .and_then(|()| {
@@ -8726,9 +8753,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let _ = reply.send(res);
             }
             WriterCommand::ExportSnapshotSync { output_path, reply } => {
-                if let Some(archive) = ctx.ship_archive.as_ref() {
-                    archive.flush();
-                }
                 let prev_committed_lib = ctx.ctrl.state().committed_lib_block_num();
                 let res = flush_block_log_then_state(&mut ctx).and_then(|()| {
                     perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path)
@@ -8783,14 +8807,24 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // After a fatal block log failure the backend LIB is NOT advanced, and fork_db.dat keeps
     // every block above the committed state and the durable block log tip so the next startup
     // replays (or repairs the log from) it.
-    // PRR-062: wait for the queued SHiP records first; a SHiP failure keeps the state below it.
-    if ctx.fatal_error.is_none() && drain_ship_writer_then_check(&mut ctx).is_err() {
-        let _ = latch_ship_writer_failure(&mut ctx, &critical_failure);
+    // PRR-062 / PRR-074: make the queued SHiP records durable first (drain, latch check,
+    // fsync); a SHiP failure keeps the state below the SHiP tip and stops with an error.
+    if ctx.fatal_error.is_none()
+        && let Err(err) = make_ship_durable(&mut ctx)
+        && !latch_ship_writer_failure(&mut ctx, &critical_failure)
+    {
+        let msg = format!("{err:#}");
+        critical_failure.record("antelope-chain-writer", msg.clone());
+        if ctx.fatal_error.is_none() {
+            ctx.fatal_error = Some(msg);
+        }
     }
     if ctx.fatal_error.is_none() {
         match ctx.provider.sync_block_log() {
             Ok(()) => {
-                if let Err(err) = flush_state_through_durable_block_log(&mut ctx) {
+                // Repeats the (now cheap) SHiP drain + fsync and caps the flush at the durable
+                // block log and SHiP tips.
+                if let Err(err) = flush_state_through_durable_logs(&mut ctx) {
                     tracing::error!(
                         "failed flushing finalized state on shutdown (the next startup replays the block log above the committed state): {err:#}"
                     );
@@ -8810,12 +8844,112 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     }
     let committed_lib = ctx.ctrl.state().committed_lib_block_num();
     if let Some(archive) = ctx.ship_archive.as_ref() {
-        let _ = archive.flush_irreversible(committed_lib);
-        let _ = archive.sync_disk();
+        // Sealing follows the commit (PRR-074); a failure is reported, not discarded.
+        let sealed = archive
+            .flush_irreversible(committed_lib)
+            .and_then(|_| archive.sync_disk());
+        if let Err(err) = sealed {
+            let msg = format!(
+                "failed sealing and syncing SHiP history through committed LIB #{committed_lib} on shutdown: {err}"
+            );
+            tracing::error!("{msg}");
+            critical_failure.record("antelope-chain-writer", msg.clone());
+            if ctx.fatal_error.is_none() {
+                ctx.fatal_error = Some(msg);
+            }
+        }
     }
     let prune_floor = fork_db_prune_floor(&ctx);
     let _ = ctx.fork_db.prune_irreversible(prune_floor);
     let _ = ctx.fork_db.persist();
+}
+
+/// `--delete-state-history` (PRR-074, Spring `state_history_plugin`): removes every stored SHiP
+/// block. The read-only Spring side of a `Hybrid` store cannot be deleted; only its writable
+/// tail above the cutoff is removed.
+fn delete_ship_state_history(disk_store: &mut ShipDiskStore, ship_dir: &Path) -> Result<()> {
+    let removed = match disk_store.truncate_from(1) {
+        Err(crate::ship_store::ShipStoreError::RewindBelowCutoff { cutoff, .. }) => {
+            tracing::warn!(
+                cutoff,
+                "--delete-state-history keeps the read-only Spring SHiP history at or below the Hybrid cutoff"
+            );
+            disk_store.truncate_from(cutoff.saturating_add(1))
+        }
+        other => other,
+    }
+    .with_context(|| {
+        format!(
+            "failed deleting the SHiP history at {} on --delete-state-history",
+            ship_dir.display()
+        )
+    })?;
+    disk_store.sync_all().with_context(|| {
+        format!(
+            "failed syncing the SHiP history at {} after --delete-state-history",
+            ship_dir.display()
+        )
+    })?;
+    tracing::warn!(
+        dir = %ship_dir.display(),
+        removed_blocks = removed,
+        "deleted the SHiP history (--delete-state-history)"
+    );
+    Ok(())
+}
+
+/// `--reset-from-snapshot` keeps the SHiP history up to the snapshot head `S` (PRR-074,
+/// Spring: only `--delete-state-history` removes history). When the store holds `#S`, its id
+/// must be the snapshot head's id, otherwise the history belongs to another fork or chain and
+/// startup fails without changing it. Blocks above `S` are removed (the replay regenerates
+/// them). A store that ends below `S` is left to the gap check.
+fn keep_ship_history_through_snapshot_head(
+    archive: &ShipArchive,
+    ship_dir: &Path,
+    snapshot_block_num: u32,
+    snapshot_block_id: Checksum256,
+) -> Result<()> {
+    let Some(stats) = archive.disk_stats() else {
+        return Ok(());
+    };
+    if stats.total_block_count == 0 || stats.last_block_num < snapshot_block_num {
+        return Ok(());
+    }
+    if let Some(stored) = archive.get_block_id(snapshot_block_num)
+        && stored != snapshot_block_id
+    {
+        bail!(
+            "SHiP history at {} holds block #{snapshot_block_num} with id {stored}, but the snapshot head #{snapshot_block_num} is {snapshot_block_id}: the SHiP history belongs to a different fork or chain; pass --delete-state-history to delete it or point --ship-dir at a fresh directory",
+            ship_dir.display(),
+        );
+    }
+    if stats.max_catalog_last_block_num <= snapshot_block_num {
+        return Ok(());
+    }
+    match archive.truncate_from(snapshot_block_num.saturating_add(1)) {
+        Ok(removed) => {
+            tracing::info!(
+                snapshot_block_num,
+                removed_blocks = removed,
+                "--reset-from-snapshot kept the SHiP history through the snapshot head and removed the blocks above it"
+            );
+            Ok(())
+        }
+        Err(crate::ship_store::ShipStoreError::RewindBelowCutoff { cutoff, .. })
+            if stats.max_catalog_last_block_num <= cutoff =>
+        {
+            tracing::warn!(
+                snapshot_block_num,
+                cutoff,
+                "--reset-from-snapshot keeps read-only Spring SHiP history above the snapshot head (at or below the Hybrid cutoff)"
+            );
+            Ok(())
+        }
+        Err(err) => Err(anyhow::Error::new(err).context(format!(
+            "failed trimming the SHiP history at {} to the snapshot head #{snapshot_block_num} on --reset-from-snapshot",
+            ship_dir.display()
+        ))),
+    }
 }
 
 /// Rewinds the SHiP archive to `from_block_num` for a fork switch. A failure is fatal for the
@@ -8863,11 +8997,12 @@ fn latch_ship_writer_failure<B: FinalizedBackend>(
 /// sync failure is fatal; a state flush failure fails only the export.
 fn flush_block_log_then_state<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<()> {
     ensure_writer_not_halted(ctx)?;
-    drain_ship_writer_then_check(ctx)?;
+    ensure_ship_writer_healthy(ctx)?;
     ctx.provider
         .sync_block_log()
         .map_err(|err| mark_writer_fatal(ctx, err))?;
-    flush_state_through_durable_block_log(ctx)
+    // PRR-074: makes SHiP durable first and never commits past its durable tip.
+    flush_state_through_durable_logs(ctx)
         .context("failed flushing deferred irreversible blocks prior to snapshot export")?;
     Ok(())
 }
@@ -9420,44 +9555,112 @@ fn deferred_lib_commit_due<B: FinalizedBackend>(
     !produced_locally && pending >= interval
 }
 
+/// Makes every queued SHiP record durable before a finalized-state commit (PRR-074): halts the
+/// writer if the SHiP writer has latched a failure, drains its queue, checks the latch again,
+/// fsyncs the SHiP disk store, and returns how far it is durable. Seals nothing: sealing runs
+/// after the commit, so sealed chunks never pass the committed state. A sync failure is fatal.
+/// The wait is recorded in `antelope_ship_durable_wait_seconds`.
+fn make_ship_durable<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<ShipDurableCap> {
+    ensure_ship_writer_healthy(ctx)?;
+    let Some(archive) = ctx.ship_archive.clone() else {
+        return Ok(ShipDurableCap::NoDiskStore);
+    };
+    let t0 = Instant::now();
+    archive.flush();
+    ensure_ship_writer_healthy(ctx)?;
+    let cap = archive.sync_disk_durable_cap().map_err(|err| {
+        mark_writer_fatal(
+            ctx,
+            anyhow::Error::new(err).context("failed syncing the SHiP disk store before a commit"),
+        )
+    })?;
+    archive.record_durable_wait(t0.elapsed());
+    Ok(cap)
+}
+
+/// Highest block the finalized state may be committed through: the durable block log tip
+/// (PRR-054) and the durable SHiP tip (PRR-074).
+fn durable_commit_limit<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    ship_cap: ShipDurableCap,
+) -> u32 {
+    let block_log_tip = ctx.provider.block_log_durable_tip();
+    ship_cap
+        .commit_limit(ctx.ctrl.committed_lib_block_num())
+        .map_or(block_log_tip, |ship_tip| block_log_tip.min(ship_tip))
+}
+
+/// Publishes how far the SHiP durable tip held a commit for `lib_num` back (PRR-074).
+fn observe_ship_commit_cap<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    lib_num: u32,
+    ship_cap: ShipDurableCap,
+) {
+    let Some(archive) = ctx.ship_archive.as_ref() else {
+        return;
+    };
+    let lag = ship_cap
+        .commit_limit(ctx.ctrl.committed_lib_block_num())
+        .map_or(0, |ship_tip| lib_num.saturating_sub(ship_tip));
+    if lag > 0 {
+        tracing::warn!(
+            lib_num,
+            ?ship_cap,
+            lag_blocks = lag,
+            "finalized state commit held below LIB by the durable SHiP tip"
+        );
+    }
+    archive.set_commit_cap_lag(lag);
+}
+
 /// Commits the deferred finalized state up to `lib_num`, clamped to the durable block log tip
-/// (PRR-054): the caller must have fsynced the block log first. `allow_periodic_sync` keeps the
-/// existing periodic (async) backend `fsync` cadence; `false` defers that barrier as well.
-/// Returns the new committed LIB, also published to the provider and the monitor.
-fn commit_finalized_state_through_block_log<B: FinalizedBackend>(
+/// (PRR-054) and to the durable SHiP tip `ship_cap` (PRR-074): the caller must have fsynced
+/// the block log and made SHiP durable ([`make_ship_durable`]) first. `allow_periodic_sync`
+/// keeps the existing periodic (async) backend `fsync` cadence; `false` defers that barrier
+/// as well. Returns the new committed LIB, also published to the provider and the monitor.
+fn commit_finalized_state_through_durable_logs<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     lib_num: u32,
+    ship_cap: ShipDurableCap,
     allow_periodic_sync: bool,
 ) -> Result<u32> {
-    let target = lib_num.min(ctx.provider.block_log_durable_tip());
+    observe_ship_commit_cap(ctx, lib_num, ship_cap);
+    let target = lib_num.min(durable_commit_limit(ctx, ship_cap));
     let committed = ctx
         .ctrl
         .commit_irreversible_up_to(target, allow_periodic_sync)
         .with_context(|| {
-            format!("failed committing finalized state through block #{target} after the block log")
+            format!(
+                "failed committing finalized state through block #{target} after the block log and SHiP"
+            )
         })?;
     publish_committed_lib(ctx, committed);
     Ok(committed)
 }
 
 /// Durable finalized-state flush for graceful shutdown, snapshot exports, and the Hybrid cutoff
-/// guard (PRR-054). The caller must have fsynced the block log first; this commits every
-/// deferred finalized block up to the consensus LIB (never past the durable block log tip) and
+/// guard (PRR-054, PRR-074). The caller must have fsynced the block log first; this makes the
+/// SHiP records durable ([`make_ship_durable`], a failure is fatal), then commits every deferred
+/// finalized block up to the consensus LIB (never past the durable block log or SHiP tip) and
 /// syncs the state backend. Returns the new committed LIB.
-fn flush_state_through_durable_block_log<B: FinalizedBackend>(
+fn flush_state_through_durable_logs<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
 ) -> Result<u32> {
+    let ship_cap = make_ship_durable(ctx)?;
     let lib = ctx.ctrl.head().last_irreversible_block_num;
-    let durable_tip = ctx.provider.block_log_durable_tip();
-    if lib <= durable_tip {
+    observe_ship_commit_cap(ctx, lib, ship_cap);
+    let cap = durable_commit_limit(ctx, ship_cap);
+    if lib <= cap {
         ctx.ctrl.flush_irreversible()?;
     } else {
         tracing::warn!(
             lib,
-            durable_tip,
-            "finalized state flush stops at the durable block log tip, below LIB"
+            durable_cap = cap,
+            block_log_durable_tip = ctx.provider.block_log_durable_tip(),
+            ?ship_cap,
+            "finalized state flush stops at the durable block log / SHiP tip, below LIB"
         );
-        ctx.ctrl.commit_irreversible_up_to(durable_tip, true)?;
+        ctx.ctrl.commit_irreversible_up_to(cap, true)?;
         ctx.ctrl.sync_state_backend()?;
     }
     let committed = ctx.ctrl.committed_lib_block_num();
@@ -9492,6 +9695,33 @@ fn publish_chain_info<B: FinalizedBackend>(ctx: &WriterContext<B>) {
             error = %e,
             "failed refreshing the get_info snapshot; serving the previous one"
         ),
+    }
+}
+
+/// Seals the SHiP chunks up to the committed LIB after a commit (PRR-074: never before it, so
+/// sealed chunks never pass the committed state) and fsyncs what sealing wrote. A failure is
+/// fatal for the writer.
+fn seal_ship_through_committed_lib<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<()> {
+    let Some(archive) = ctx.ship_archive.clone() else {
+        return Ok(());
+    };
+    let committed_lib = ctx.ctrl.committed_lib_block_num();
+    let sealed = archive
+        .flush_irreversible(committed_lib)
+        .and_then(|sealed| {
+            if sealed > 0 {
+                archive.sync_disk()?;
+            }
+            Ok(sealed)
+        });
+    match sealed {
+        Ok(_) => Ok(()),
+        Err(err) => Err(mark_writer_fatal(
+            ctx,
+            anyhow::Error::new(err).context(format!(
+                "failed sealing SHiP history through committed LIB #{committed_lib}"
+            )),
+        )),
     }
 }
 
@@ -9841,30 +10071,28 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         || state_ahead_of_block_log
         || (!produced_locally && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
     if do_durable_checkpoint {
-        // Block log first (fsync), then the finalized state that it covers.
+        // PRR-054 / PRR-074: the block log (fsync), then SHiP (drain + latch check + fsync),
+        // then the finalized state both cover; the finalized read view follows that commit.
+        // Every queued SHiP record (blocks below this one) is persisted before the commit, and
+        // the commit never passes the durable SHiP tip. This block's own job is queued in
+        // step 5, so the cap stops a block that is final on itself (the Savanna
+        // genesis/transition block) until the next checkpoint.
         ctx.provider
             .sync_block_log()
             .map_err(|err| mark_writer_fatal(ctx, err))?;
+        let ship_cap = make_ship_durable(ctx)?;
         if lib_commit_due {
-            // PRR-062: every queued SHiP record (blocks below this one) is persisted before
-            // the commit. This block's own job is queued in step 5, so the drain cannot cover
-            // it; only the Savanna genesis/transition block can be final on itself
-            // (`lib_num == block_num`); a SHiP failure on that block still stops the node at
-            // the next block, but its state is already committed.
-            drain_ship_writer_then_check(ctx)?;
             let commit_t0 = Instant::now();
-            commit_finalized_state_through_block_log(ctx, lib_num, !produced_locally)
+            commit_finalized_state_through_durable_logs(ctx, lib_num, ship_cap, !produced_locally)
                 .map_err(|err| mark_writer_fatal(ctx, err))?;
             let commit_us = u64::try_from(commit_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
             detailed.profile.lib_flush_us = detailed.profile.lib_flush_us.saturating_add(commit_us);
         }
-        let committed_lib = ctx.ctrl.committed_lib_block_num();
         let prune_floor = fork_db_prune_floor(ctx);
         let _ = ctx.fork_db.prune_irreversible(prune_floor);
-        if let Some(archive) = ctx.ship_archive.as_ref() {
-            let _ = archive.flush_irreversible(committed_lib);
-            let _ = archive.sync_disk();
-        }
+        // Sealing follows the commit (PRR-074), so sealed SHiP chunks never pass committed
+        // state and a crash before the commit never re-appends into a sealed chunk.
+        seal_ship_through_committed_lib(ctx)?;
         let _ = ctx.fork_db.persist();
         ctx.finalized_since_durable_sync = 0;
         ctx.fork_db_persist_after_snapshot_flush = false;
@@ -10028,14 +10256,14 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         && ctx.applied_since_boot.is_multiple_of(interval)
         && ctx.ctrl.head().block_id == block_id
     {
-        // PRR-062: the state flush below commits up to LIB, so every queued SHiP record must
-        // be persisted (and none failed) first.
-        drain_ship_writer_then_check(ctx)?;
-        // PRR-054: the block log must be durable before the backend LIB covering it is.
+        // PRR-062 / PRR-074: the state flush below commits up to LIB, so it first makes every
+        // queued SHiP record durable (and fails if one failed). PRR-054: the block log must be
+        // durable before the backend LIB covering it is.
+        ensure_ship_writer_healthy(ctx)?;
         ctx.provider
             .sync_block_log()
             .map_err(|err| mark_writer_fatal(ctx, err))?;
-        flush_state_through_durable_block_log(ctx)
+        flush_state_through_durable_logs(ctx)
             .context(
                 "failed flushing deferred irreversible blocks prior to periodic snapshot export",
             )
@@ -15276,8 +15504,9 @@ mod tests {
         resumed.wait_stopped().await.expect("second clean shutdown");
 
         // Verify a non-contiguous older `ship_dir` (last_block_num < committed base_head)
-        // fails startup fast with an actionable error instead of silently bricking SHiP,
-        // and recovers cleanly when `reset_from_snapshot = true`.
+        // fails startup fast with an actionable error instead of silently bricking SHiP. PRR-074:
+        // `--reset-from-snapshot` keeps the SHiP history, so it still refuses; only
+        // `--delete-state-history` wipes it.
         let gapped_ship_dir = tmp.path().join("ship-gapped");
         {
             let mut stale_store =
@@ -15336,15 +15565,29 @@ mod tests {
         };
         let gap_msg = format!("{gap_err:#}");
         assert!(
-            gap_msg.contains("non-contiguous gap") && gap_msg.contains("--reset-from-snapshot"),
+            gap_msg.contains("non-contiguous gap")
+                && gap_msg
+                    .contains("--snapshot <snapshot at or below #458494100> --reset-from-snapshot")
+                && gap_msg.contains("--delete-state-history"),
             "unexpected gapped ship_dir error: {gap_msg}"
         );
 
         let mut reset_gapped_cfg = gapped_cfg;
         reset_gapped_cfg.reset_from_snapshot = true;
-        let recovered = NodeRuntime::start(reset_gapped_cfg)
-            .await
-            .expect("reset_from_snapshot must reset stale gapped ship_dir cleanly");
+        let reset_msg = match NodeRuntime::start(reset_gapped_cfg.clone()).await {
+            Ok(_) => panic!("--reset-from-snapshot keeps the SHiP history, so the gap remains"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(reset_msg.contains("non-contiguous gap"), "{reset_msg}");
+        let recovered = NodeRuntime::start_with_storage_options(
+            reset_gapped_cfg,
+            NodeStorageConfig {
+                ship_delete_state_history: true,
+                ..NodeStorageConfig::legacy_default()
+            },
+        )
+        .await
+        .expect("--delete-state-history must wipe the stale gapped ship_dir");
         recovered
             .apply_raw_block(raw_blocks[0].clone())
             .await
