@@ -1,16 +1,22 @@
-//! Companion CLI for `antelope-mpc`: `keygen`, `dkg`, `sign-demo`, `serve`, `node`, and
-//! `trust-anchor`.
+//! Companion CLI for `antelope-mpc`: `keygen`, `dkg`, `reshare-demo`, `reshare-arm`,
+//! `reshare-exec`, `sign-demo`, `serve`, `peer-keygen`, `node`, and `trust-anchor`.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use antelope_crypto::MeshIdentitySecret;
 use antelope_mpc::ckd_bls::CkdEphemeralKeypair;
+use antelope_mpc::cross_chain::{
+    ed25519_to_solana_address, eth_address_eip55, secp256k1_to_eth_address,
+};
 use antelope_mpc::curve::{Bls12381G2, Ed25519, MpcCurve, Secp256k1};
 use antelope_mpc::devnet::SavannaDevnet;
-use antelope_mpc::dkg::{dealer_keygen, proactive_refresh, run_pedersen_dkg};
-use antelope_mpc::net_node::{MpcNetNode, NetNodeConfig};
+use antelope_mpc::dkg::{dealer_keygen, proactive_refresh, reshare_shares, run_pedersen_dkg};
+use antelope_mpc::kdf::{derive_ed25519_child_pk, derive_secp256k1_child_pk, derive_tweak};
+use antelope_mpc::net_node::{ADMIN_TOKEN_ENV, MpcNetNode, NetNodeConfig, ResharePlan};
 use antelope_mpc::observer::{ObserverConfig, SavannaMpcObserver, SignActionPayload, TrustAnchor};
 use antelope_mpc::service::{
     DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, MpcCoordinator,
@@ -119,6 +125,54 @@ enum Command {
         /// Path to the verified bootstrap JSON (`/v1/chain/get_light_bootstrap` response).
         #[arg(long)]
         bootstrap_json: String,
+    },
+    /// Offline demonstration of dynamic committee resharing `(t_old, n_old) -> (t_new, n_new)`
+    /// across all 3 active curves, proving bit-for-bit root key and derived address preservation.
+    ReshareDemo {
+        /// Initial reconstruction threshold `t_old`.
+        #[arg(long, default_value_t = 2)]
+        old_threshold: u16,
+        /// Initial committee size `n_old`.
+        #[arg(long, default_value_t = 3)]
+        old_total: u16,
+        /// Target reconstruction threshold `t_new`.
+        #[arg(long, default_value_t = 3)]
+        new_threshold: u16,
+        /// Target committee size `n_new`.
+        #[arg(long, default_value_t = 5)]
+        new_total: u16,
+    },
+    /// Arm a live `antelope-mpc node` for a planned dynamic committee reshare
+    /// (`POST /v1/mpc/reshare/arm`).
+    ReshareArm {
+        /// Target node HTTP admin URL (e.g. `http://127.0.0.1:8787`).
+        #[arg(long)]
+        node_url: String,
+        /// Path to the shared TOML or JSON reshare plan file.
+        #[arg(long)]
+        plan: String,
+        /// Admin bearer token (falls back to `ANTELOPE_MPC_ADMIN_TOKEN` env var).
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Explicit operator confirmation flag (required; sets `confirm = true` on the request).
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+    },
+    /// Trigger a live dynamic committee reshare on the coordinating `antelope-mpc node`
+    /// (`POST /v1/mpc/reshare`) after every participating operator has armed their node.
+    ReshareExec {
+        /// Coordinating node HTTP admin URL (e.g. `http://127.0.0.1:8787`).
+        #[arg(long)]
+        node_url: String,
+        /// Path to the shared TOML or JSON reshare plan file.
+        #[arg(long)]
+        plan: String,
+        /// Admin bearer token (falls back to `ANTELOPE_MPC_ADMIN_TOKEN` env var).
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Explicit operator confirmation flag (required; sets `confirm = true` on the request).
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
     },
 }
 
@@ -373,6 +427,162 @@ fn main() -> Result<()> {
                 })?
             );
         }
+        Command::ReshareDemo {
+            old_threshold,
+            old_total,
+            new_threshold,
+            new_total,
+        } => {
+            let old_p: Vec<u16> = (1..=old_total).collect();
+            let new_p: Vec<u16> = (1..=new_total).collect();
+            let k1_old = run_pedersen_dkg::<Secp256k1>(old_threshold, &old_p, 0)?;
+            let ed_old = run_pedersen_dkg::<Ed25519>(old_threshold, &old_p, 0)?;
+            let bls_old = run_pedersen_dkg::<Bls12381G2>(old_threshold, &old_p, 0)?;
+
+            let k1_new = reshare_shares(&k1_old, new_threshold, &new_p)?;
+            let ed_new = reshare_shares(&ed_old, new_threshold, &new_p)?;
+            let bls_new = reshare_shares(&bls_old, new_threshold, &new_p)?;
+
+            if k1_new[0].group_public_key != k1_old[0].group_public_key
+                || ed_new[0].group_public_key != ed_old[0].group_public_key
+                || bls_new[0].group_public_key != bls_old[0].group_public_key
+            {
+                bail!("dynamic reshare failed to preserve group root public keys");
+            }
+
+            let chain_id = Checksum256([0xaa; 32]);
+            let caller = Name::from_str("alice")?;
+            let tweak = derive_tweak(&chain_id, caller, "alcor/0");
+            let child_k1_sec1: [u8; 33] = Secp256k1::point_to_bytes(&derive_secp256k1_child_pk(
+                &k1_new[0].group_public_key,
+                &tweak,
+            ))
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("derived secp256k1 key is identity"))?;
+            let eth_addr = eth_address_eip55(&secp256k1_to_eth_address(&child_k1_sec1)?);
+            let sol_pk = derive_ed25519_child_pk(&ed_new[0].group_public_key, &tweak)
+                .compress()
+                .to_bytes();
+            let sol_addr = ed25519_to_solana_address(&sol_pk);
+
+            let out = serde_json::json!({
+                "mode": "verifiable_dynamic_reshare",
+                "from": { "threshold": old_threshold, "participants": old_p, "epoch": 0 },
+                "to": { "threshold": new_threshold, "participants": new_p, "epoch": k1_new[0].epoch },
+                "root_keys_preserved": true,
+                "domains": {
+                    "0_secp256k1": Secp256k1::point_to_hex(&k1_new[0].group_public_key),
+                    "1_ed25519": Ed25519::point_to_hex(&ed_new[0].group_public_key),
+                    "2_bls12381_g2": Bls12381G2::point_to_hex(&bls_new[0].group_public_key),
+                },
+                "sample_derived_addresses": {
+                    "caller": "alice",
+                    "path": "alcor/0",
+                    "ethereum_eip55": eth_addr,
+                    "solana_base58": sol_addr,
+                    "antelope_k1_sec1_hex": hex::encode(child_k1_sec1),
+                }
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Command::ReshareArm {
+            node_url,
+            plan,
+            admin_token,
+            confirm,
+        } => {
+            let mut parsed = load_reshare_plan(&plan)?;
+            if confirm {
+                parsed.confirm = true;
+            }
+            if !parsed.confirm {
+                bail!("refusing to arm reshare without --confirm (or confirm = true in plan)");
+            }
+            let token = resolve_cli_admin_token(admin_token)?;
+            let resp = post_admin_json(&node_url, "/v1/mpc/reshare/arm", &token, &parsed)?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Command::ReshareExec {
+            node_url,
+            plan,
+            admin_token,
+            confirm,
+        } => {
+            let mut parsed = load_reshare_plan(&plan)?;
+            if confirm {
+                parsed.confirm = true;
+            }
+            if !parsed.confirm {
+                bail!("refusing to execute reshare without --confirm (or confirm = true in plan)");
+            }
+            let token = resolve_cli_admin_token(admin_token)?;
+            let resp = post_admin_json(&node_url, "/v1/mpc/reshare", &token, &parsed)?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
     }
     Ok(())
+}
+
+fn load_reshare_plan(path: &str) -> Result<ResharePlan> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read reshare plan {path}"))?;
+    if raw.trim_start().starts_with('{') {
+        serde_json::from_str(&raw).with_context(|| format!("invalid reshare plan JSON {path}"))
+    } else {
+        toml::from_str(&raw).with_context(|| format!("invalid reshare plan TOML {path}"))
+    }
+}
+
+fn resolve_cli_admin_token(flag: Option<String>) -> Result<String> {
+    match flag {
+        Some(t) if !t.is_empty() => Ok(t),
+        _ => std::env::var(ADMIN_TOKEN_ENV).with_context(|| {
+            format!("missing --admin-token and {ADMIN_TOKEN_ENV} environment variable is unset")
+        }),
+    }
+}
+
+fn post_admin_json<T: serde::Serialize>(
+    node_url: &str,
+    path: &str,
+    admin_token: &str,
+    body: &T,
+) -> Result<serde_json::Value> {
+    let host_port = node_url
+        .strip_prefix("http://")
+        .unwrap_or(node_url)
+        .trim_end_matches('/');
+    if host_port.starts_with("https://") {
+        bail!(
+            "direct HTTPS is not supported by the built-in CLI client; terminate TLS at a local proxy or target the loopback http_listen address"
+        );
+    }
+    let payload = serde_json::to_string(body)?;
+    let mut stream = TcpStream::connect(host_port)
+        .with_context(|| format!("failed to connect to MPC node at {host_port}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {admin_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8(raw).context("non-UTF-8 HTTP response from MPC node")?;
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .context("malformed HTTP response from MPC node")?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .context("missing HTTP status code in MPC node response")?;
+    let val: serde_json::Value =
+        serde_json::from_str(resp_body).unwrap_or_else(|_| serde_json::json!({ "raw": resp_body }));
+    if status != 200 {
+        bail!("MPC node returned HTTP {status}: {val}");
+    }
+    Ok(val)
 }

@@ -10,6 +10,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use antelope_crypto::MeshIdentityPublic;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -25,6 +26,17 @@ const VAULT_VERSION: u32 = 1;
 const VAULT_AAD: &[u8] = b"antelope-mpc-encrypted-vault/v1";
 const PBKDF2_ITERS: u32 = 100_000;
 
+/// Peer directory entry for one committee member (`AMPC01` address + pinned Ed25519 identity key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    /// 1-based committee participant identifier (`1..=n`).
+    pub participant_id: u16,
+    /// Peer TCP address (`host:port`) for encrypted `AMPC01` peer RPCs.
+    pub addr: String,
+    /// Pinned static Ed25519 identity public key (`ed25519:<64-hex>`).
+    pub public_key: String,
+}
+
 /// In-memory bundle of a single MPC node's 3-domain threshold shares at one epoch.
 pub struct NodeKeyBundle {
     /// Participant ID (`1..=n`).
@@ -35,6 +47,10 @@ pub struct NodeKeyBundle {
     pub participants: Vec<u16>,
     /// Key epoch.
     pub epoch: u64,
+    /// Authenticated committee peer directory active at this epoch (empty for legacy vaults or
+    /// standalone in-process tests; populated by networked nodes so dynamic reshares survive
+    /// restarts without stale TOML peer lists).
+    pub committee_peers: Vec<PeerEntry>,
     /// Domain 0 secp256k1 share.
     pub ecdsa: KeyShare<Secp256k1>,
     /// Domain 1 Ed25519 share.
@@ -44,7 +60,8 @@ pub struct NodeKeyBundle {
 }
 
 impl NodeKeyBundle {
-    /// Validates internal consistency and Feldman VSS across all 3 shares.
+    /// Validates internal consistency, Feldman VSS across all 3 shares, and (when present)
+    /// committee peer directory alignment.
     pub fn verify(&self) -> MpcResult<()> {
         self.ecdsa.verify_feldman()?;
         self.ed25519.verify_feldman()?;
@@ -81,6 +98,48 @@ impl NodeKeyBundle {
                 "vault shares have mismatched epochs".into(),
             ));
         }
+        if !self.committee_peers.is_empty() {
+            let peer_ids: Vec<u16> = self
+                .committee_peers
+                .iter()
+                .map(|p| p.participant_id)
+                .collect();
+            if peer_ids != self.participants {
+                return Err(MpcError::Verification(
+                    "vault committee_peers IDs do not match participants list".into(),
+                ));
+            }
+            for peer in &self.committee_peers {
+                MeshIdentityPublic::from_str_hex(&peer.public_key).map_err(|e| {
+                    MpcError::Verification(format!(
+                        "invalid peer {} public_key in vault: {e}",
+                        peer.participant_id
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies that `self` is a valid reshare / refresh successor of `previous`:
+    /// strictly higher epoch, Feldman-valid shares, and bit-for-bit identical group root public
+    /// keys across all three domains.
+    pub fn verify_reshare_continuity(&self, previous: &Self) -> MpcResult<()> {
+        self.verify()?;
+        if self.epoch <= previous.epoch {
+            return Err(MpcError::Verification(format!(
+                "reshare epoch {} must be strictly greater than previous epoch {}",
+                self.epoch, previous.epoch
+            )));
+        }
+        if self.ecdsa.group_public_key != previous.ecdsa.group_public_key
+            || self.ed25519.group_public_key != previous.ed25519.group_public_key
+            || self.bls.group_public_key != previous.bls.group_public_key
+        {
+            return Err(MpcError::Verification(
+                "reshare continuity violated: group root public key changed".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -95,6 +154,12 @@ struct SerializedShare {
     feldman_commitments_hex: Vec<String>,
     public_key_shares_hex: BTreeMap<u16, String>,
     secret_share_hex: String,
+}
+
+impl Drop for SerializedShare {
+    fn drop(&mut self) {
+        self.secret_share_hex.zeroize();
+    }
 }
 
 impl SerializedShare {
@@ -115,7 +180,7 @@ impl SerializedShare {
         }
     }
 
-    fn into_key_share<C: MpcCurve>(mut self) -> MpcResult<KeyShare<C>> {
+    fn take_key_share<C: MpcCurve>(&mut self) -> MpcResult<KeyShare<C>> {
         let group_public_key = C::point_from_hex(&self.group_public_key_hex)?;
         let feldman_commitments = self
             .feldman_commitments_hex
@@ -131,7 +196,7 @@ impl SerializedShare {
         KeyShare::from_parts(
             self.participant_id,
             self.threshold,
-            self.participants,
+            std::mem::take(&mut self.participants),
             self.epoch,
             group_public_key,
             feldman_commitments,
@@ -147,6 +212,8 @@ struct PlainVaultPayload {
     threshold: u16,
     participants: Vec<u16>,
     epoch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    committee_peers: Vec<PeerEntry>,
     ecdsa: SerializedShare,
     ed25519: SerializedShare,
     bls: SerializedShare,
@@ -193,12 +260,14 @@ pub fn save_encrypted_vault(
         threshold: bundle.threshold,
         participants: bundle.participants.clone(),
         epoch: bundle.epoch,
+        committee_peers: bundle.committee_peers.clone(),
         ecdsa: SerializedShare::from_key_share(&bundle.ecdsa),
         ed25519: SerializedShare::from_key_share(&bundle.ed25519),
         bls: SerializedShare::from_key_share(&bundle.bls),
     };
-    let mut plaintext = serde_json::to_vec(&payload)
+    let mut in_out = serde_json::to_vec(&payload)
         .map_err(|e| MpcError::Encoding(format!("serialize vault payload: {e}")))?;
+    drop(payload);
 
     let mut salt = [0u8; 32];
     let mut nonce_bytes = [0u8; 12];
@@ -211,14 +280,17 @@ pub fn save_encrypted_vault(
     key_bytes.zeroize();
     let key = LessSafeKey::new(unbound);
 
-    let mut in_out = plaintext.clone();
-    plaintext.zeroize();
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce_bytes),
-        Aad::from(VAULT_AAD),
-        &mut in_out,
-    )
-    .map_err(|_| MpcError::Protocol("vault AEAD seal failed".into()))?;
+    if key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(VAULT_AAD),
+            &mut in_out,
+        )
+        .is_err()
+    {
+        in_out.zeroize();
+        return Err(MpcError::Protocol("vault AEAD seal failed".into()));
+    }
 
     let env = VaultEnvelopeFile {
         version: VAULT_VERSION,
@@ -309,19 +381,44 @@ pub fn load_encrypted_vault(path: &Path, passphrase: &str) -> MpcResult<NodeKeyB
         .len();
     let parsed: Result<PlainVaultPayload, _> = serde_json::from_slice(&ciphertext[..plain_len]);
     ciphertext.zeroize();
-    let payload = parsed.map_err(|e| MpcError::Encoding(format!("vault payload JSON: {e}")))?;
+    let mut payload = parsed.map_err(|e| MpcError::Encoding(format!("vault payload JSON: {e}")))?;
 
     let bundle = NodeKeyBundle {
         participant_id: payload.participant_id,
         threshold: payload.threshold,
         participants: payload.participants,
         epoch: payload.epoch,
-        ecdsa: payload.ecdsa.into_key_share()?,
-        ed25519: payload.ed25519.into_key_share()?,
-        bls: payload.bls.into_key_share()?,
+        committee_peers: payload.committee_peers,
+        ecdsa: payload.ecdsa.take_key_share()?,
+        ed25519: payload.ed25519.take_key_share()?,
+        bls: payload.bls.take_key_share()?,
     };
     bundle.verify()?;
     Ok(bundle)
+}
+
+/// Overwrites `path` with zeros, fsyncs, and removes it (used when a departed committee member
+/// verifies the commit certificate of a reshare that removed it).
+pub fn secure_wipe_vault_file(path: &Path) -> MpcResult<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let len = fs::metadata(path)
+        .map_err(|e| MpcError::Protocol(format!("stat vault for wipe: {e}")))?
+        .len() as usize;
+    if len > 0 {
+        use std::io::Write;
+        let zeros = vec![0u8; len];
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| MpcError::Protocol(format!("open vault for wipe: {e}")))?;
+        f.write_all(&zeros)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| MpcError::Protocol(format!("zero-overwrite vault: {e}")))?;
+    }
+    fs::remove_file(path).map_err(|e| MpcError::Protocol(format!("remove wiped vault: {e}")))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,6 +438,7 @@ mod tests {
             threshold: 2,
             participants: p.to_vec(),
             epoch: 0,
+            committee_peers: Vec::new(),
             ecdsa: k1[0].clone(),
             ed25519: ed[0].clone(),
             bls: bls[0].clone(),
@@ -376,6 +474,92 @@ mod tests {
         fs::write(&path, raw).unwrap();
         assert!(load_encrypted_vault(&path, "strong-test-passphrase!").is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_vault_persists_reshared_committee_metadata_and_verifies_continuity() {
+        use antelope_crypto::MeshIdentitySecret;
+
+        use crate::dkg::reshare_shares;
+
+        let p3 = [1u16, 2, 3];
+        let p5 = [1u16, 2, 3, 4, 5];
+        let k1_0 = run_pedersen_dkg::<Secp256k1>(2, &p3, 0).unwrap();
+        let ed_0 = run_pedersen_dkg::<Ed25519>(2, &p3, 0).unwrap();
+        let bls_0 = run_pedersen_dkg::<Bls12381G2>(2, &p3, 0).unwrap();
+
+        let peers5: Vec<PeerEntry> = p5
+            .iter()
+            .map(|&id| PeerEntry {
+                participant_id: id,
+                addr: format!("127.0.0.1:{}", 19000 + id),
+                public_key: MeshIdentitySecret::from_bytes([id as u8; 32])
+                    .public_key()
+                    .to_prefixed_hex(),
+            })
+            .collect();
+
+        let old_bundle = NodeKeyBundle {
+            participant_id: 1,
+            threshold: 2,
+            participants: p3.to_vec(),
+            epoch: 0,
+            committee_peers: peers5[..3].to_vec(),
+            ecdsa: k1_0[0].clone(),
+            ed25519: ed_0[0].clone(),
+            bls: bls_0[0].clone(),
+        };
+
+        let k1_1 = reshare_shares(&k1_0, 3, &p5).unwrap();
+        let ed_1 = reshare_shares(&ed_0, 3, &p5).unwrap();
+        let bls_1 = reshare_shares(&bls_0, 3, &p5).unwrap();
+
+        let new_bundle = NodeKeyBundle {
+            participant_id: 1,
+            threshold: 3,
+            participants: p5.to_vec(),
+            epoch: 1,
+            committee_peers: peers5.clone(),
+            ecdsa: k1_1[0].clone(),
+            ed25519: ed_1[0].clone(),
+            bls: bls_1[0].clone(),
+        };
+        new_bundle.verify_reshare_continuity(&old_bundle).unwrap();
+
+        // A freshly DKG'd epoch-1 bundle with different root keys MUST fail continuity check!
+        let k1_other = run_pedersen_dkg::<Secp256k1>(3, &p5, 1).unwrap();
+        let bad_bundle = NodeKeyBundle {
+            participant_id: 1,
+            threshold: 3,
+            participants: p5.to_vec(),
+            epoch: 1,
+            committee_peers: peers5.clone(),
+            ecdsa: k1_other[0].clone(),
+            ed25519: ed_1[0].clone(),
+            bls: bls_1[0].clone(),
+        };
+        assert!(bad_bundle.verify_reshare_continuity(&old_bundle).is_err());
+
+        // Encrypted vault round-trips committee_peers & epoch bump without leaking plaintext secrets.
+        let dir = std::env::temp_dir().join(format!(
+            "antelope-mpc-vault-reshare-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("node1.vault.json");
+        save_encrypted_vault(&path, "strong-reshare-passphrase!", &new_bundle).unwrap();
+        let loaded = load_encrypted_vault(&path, "strong-reshare-passphrase!").unwrap();
+        assert_eq!(loaded.epoch, 1);
+        assert_eq!(loaded.threshold, 3);
+        assert_eq!(loaded.participants, p5);
+        assert_eq!(loaded.committee_peers, peers5);
+        assert_eq!(
+            loaded.ecdsa.group_public_key,
+            old_bundle.ecdsa.group_public_key
+        );
+
+        secure_wipe_vault_file(&path).unwrap();
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

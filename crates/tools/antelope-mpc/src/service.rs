@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::ckd_bls::{
     CkdEncryptedOutput, CkdPublicBlindingKey, CkdWireOutput, g1_to_spring_le, run_threshold_ckd,
 };
-use crate::curve::{Bls12381G2, CurveKind, Ed25519, MpcCurve, Secp256k1};
-use crate::dkg::{KeyShare, proactive_refresh, run_pedersen_dkg, validate_committee};
+use crate::curve::{Bls12381G2, CurveKind, Ed25519, MpcCurve, Secp256k1, validate_signer_set};
+use crate::dkg::{
+    KeyShare, proactive_refresh, reshare_shares, run_pedersen_dkg, validate_committee,
+};
 use crate::ecdsa_threshold::{
     BeaverTripleShare, EcdsaSignature, MAX_EOSIO_CANONICAL_ATTEMPTS, generate_beaver_triple_pair,
     is_eosio_canonical, retry_signing, sign_threshold_ecdsa,
@@ -285,6 +287,77 @@ impl MpcCoordinator {
         self.ed25519_shares = ed_new.into_iter().map(|s| (s.participant_id, s)).collect();
         self.bls_shares = bls_new.into_iter().map(|s| (s.participant_id, s)).collect();
         self.epoch += 1;
+        Ok(self.epoch)
+    }
+
+    /// Runs verifiable dynamic committee resharing `(t_old, old_participants) -> (new_threshold,
+    /// new_participants)` across all 3 domains using `dealers` (`|dealers| >= old_threshold`),
+    /// preserving all three group root public keys bit-for-bit, bumping `epoch`, and clearing
+    /// stale Beaver triples tied to the previous committee.
+    pub fn reshare_all(
+        &mut self,
+        dealers: &[u16],
+        new_threshold: u16,
+        new_participants: &[u16],
+    ) -> MpcResult<u64> {
+        validate_signer_set(dealers, self.threshold, &self.participants)?;
+        validate_committee(new_threshold, new_participants)?;
+
+        let orig_ecdsa = self.ecdsa_root_pk();
+        let orig_ed = self.ed25519_root_pk();
+        let orig_bls = self.bls_root_pk();
+
+        let ecdsa_old: Vec<_> = dealers
+            .iter()
+            .map(|id| {
+                self.ecdsa_shares
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| MpcError::InvalidParameters(format!("missing ecdsa share {id}")))
+            })
+            .collect::<MpcResult<Vec<_>>>()?;
+        let ed_old: Vec<_> = dealers
+            .iter()
+            .map(|id| {
+                self.ed25519_shares.get(id).cloned().ok_or_else(|| {
+                    MpcError::InvalidParameters(format!("missing ed25519 share {id}"))
+                })
+            })
+            .collect::<MpcResult<Vec<_>>>()?;
+        let bls_old: Vec<_> = dealers
+            .iter()
+            .map(|id| {
+                self.bls_shares
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| MpcError::InvalidParameters(format!("missing bls share {id}")))
+            })
+            .collect::<MpcResult<Vec<_>>>()?;
+
+        let ecdsa_new = reshare_shares(&ecdsa_old, new_threshold, new_participants)?;
+        let ed_new = reshare_shares(&ed_old, new_threshold, new_participants)?;
+        let bls_new = reshare_shares(&bls_old, new_threshold, new_participants)?;
+
+        if ecdsa_new[0].group_public_key != orig_ecdsa
+            || ed_new[0].group_public_key != orig_ed
+            || bls_new[0].group_public_key != orig_bls
+        {
+            return Err(MpcError::Verification(
+                "dynamic reshare mutated a group root public key".into(),
+            ));
+        }
+
+        let next_epoch = ecdsa_new[0].epoch;
+        self.ecdsa_shares = ecdsa_new
+            .into_iter()
+            .map(|s| (s.participant_id, s))
+            .collect();
+        self.ed25519_shares = ed_new.into_iter().map(|s| (s.participant_id, s)).collect();
+        self.bls_shares = bls_new.into_iter().map(|s| (s.participant_id, s)).collect();
+        self.threshold = new_threshold;
+        self.participants = new_participants.to_vec();
+        self.epoch = next_epoch;
+        self.beaver_pool.clear();
         Ok(self.epoch)
     }
 
@@ -791,6 +864,7 @@ fn handle_http_connection(
         }
         ("POST", "/v1/mpc/observe_and_sign") => handle_observe_and_sign(coordinator, &body),
         ("POST", "/v1/mpc/refresh") => handle_refresh(coordinator, &body),
+        ("POST", "/v1/mpc/reshare") => handle_reshare(coordinator, &body),
         _ => (
             404,
             serde_json::json!({ "error": format!("unknown route {method} {path}") }),
@@ -965,6 +1039,76 @@ fn handle_refresh(
         Ok(epoch) => (
             200,
             serde_json::json!({ "refreshed": true, "epoch": epoch }),
+        ),
+        Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReshareHttpRequest {
+    expected_epoch: u64,
+    new_threshold: u16,
+    new_participants: Vec<u16>,
+    #[serde(default)]
+    dealers: Option<Vec<u16>>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+fn handle_reshare(
+    coordinator: &Arc<Mutex<MpcCoordinator>>,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    let req: ReshareHttpRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({ "error": format!("invalid reshare JSON: {e}") }),
+            );
+        }
+    };
+    if !req.confirm {
+        return (
+            400,
+            serde_json::json!({ "error": "reshare requires explicit confirmation (\"confirm\": true)" }),
+        );
+    }
+    let mut guard = match coordinator.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                500,
+                serde_json::json!({ "error": "coordinator lock poisoned" }),
+            );
+        }
+    };
+    if guard.epoch != req.expected_epoch {
+        return (
+            400,
+            serde_json::json!({
+                "error": format!(
+                    "reshare epoch guard failed: expected_epoch {} != current epoch {}",
+                    req.expected_epoch, guard.epoch
+                )
+            }),
+        );
+    }
+    let dealers = req.dealers.unwrap_or_else(|| guard.participants.clone());
+    match guard.reshare_all(&dealers, req.new_threshold, &req.new_participants) {
+        Ok(epoch) => (
+            200,
+            serde_json::json!({
+                "reshared": true,
+                "epoch": epoch,
+                "threshold": guard.threshold,
+                "participants": guard.participants,
+                "domains": {
+                    "0_secp256k1": Secp256k1::point_to_hex(&guard.ecdsa_root_pk()),
+                    "1_ed25519": Ed25519::point_to_hex(&guard.ed25519_root_pk()),
+                    "2_bls12381_g2": Bls12381G2::point_to_hex(&guard.bls_root_pk()),
+                }
+            }),
         ),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
     }

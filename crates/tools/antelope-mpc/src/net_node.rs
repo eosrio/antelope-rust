@@ -49,7 +49,9 @@ use crate::curve::{
 };
 use crate::dkg::{
     DkgParticipant, DkgRound1Package, DkgRound2Package, KeyShare, RefreshParticipant,
-    RefreshRound1Package, SchnorrPok, eval_commitments, eval_polynomial, validate_committee,
+    RefreshRound1Package, ReshareDealer, ReshareParams, ReshareRecipient, ReshareRound1Package,
+    ReshareRound2Package, SchnorrPok, eval_commitments, eval_polynomial, validate_committee,
+    verify_reshare_round1,
 };
 use crate::ecdsa_threshold::{
     BeaverTripleShare, EcdsaRound1Msg, EcdsaRound1State, EcdsaRound2Msg, EcdsaRound2State,
@@ -67,7 +69,10 @@ use crate::frost_ed25519::{
 use crate::kdf::{
     ckd_hash_to_g1, derive_app_id, derive_ed25519_child_pk, derive_secp256k1_child_pk, derive_tweak,
 };
-use crate::keystore::{NodeKeyBundle, load_encrypted_vault, save_encrypted_vault};
+pub use crate::keystore::PeerEntry;
+use crate::keystore::{
+    NodeKeyBundle, load_encrypted_vault, save_encrypted_vault, secure_wipe_vault_file,
+};
 use crate::observer::{ObserverConfig, SavannaMpcObserver, SignRequestProofEnvelope, TrustAnchor};
 use crate::peer_transport::{
     EncryptedPeerStream, PEER_CONNECT_TIMEOUT, PEER_PROBE_CONNECT_TIMEOUT,
@@ -94,6 +99,7 @@ const KEY_FINGERPRINT_DST: &[u8] = b"antelope-mpc/key-fingerprint/v1";
 /// Signed round kinds (bound into every round signature and transcript digest).
 const KIND_DKG_R1: &str = "dkg-r1";
 const KIND_REFRESH_R1: &str = "refresh-r1";
+const KIND_RESHARE_R1: &str = "reshare-r1";
 const KIND_TRIPLE_COMMITS: &str = "triple-commits";
 const KIND_TRIPLE_RHO: &str = "triple-rho";
 const KIND_EPOCH_PREPARE: &str = "epoch-prepare";
@@ -114,18 +120,51 @@ pub const ADMIN_TOKEN_ENV: &str = "ANTELOPE_MPC_ADMIN_TOKEN";
 const REKEY_ARM_TTL: Duration = Duration::from_secs(600);
 
 // ===============================================================================================
-// Node configuration (TOML)
+// Node configuration (TOML) & dynamic reshare plans
 // ===============================================================================================
 
-/// Peer directory entry for one committee member.
+/// Pinned group root public keys across all 3 active domains, used to verify root-key continuity
+/// during dynamic committee resharing (required when arming brand-new joining operators).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerEntry {
-    /// 1-based committee participant identifier (`1..=n`).
-    pub participant_id: u16,
-    /// Peer TCP address (`host:port`) for encrypted `AMPC01` peer RPCs.
-    pub addr: String,
-    /// Pinned static Ed25519 identity public key (`ed25519:<64-hex>`).
-    pub public_key: String,
+pub struct ReshareRootKeys {
+    /// Domain 0 secp256k1 compressed SEC1 root public key (33-byte hex).
+    #[serde(rename = "0_secp256k1")]
+    pub ecdsa_hex: String,
+    /// Domain 1 Ed25519 compressed root public key (32-byte hex).
+    #[serde(rename = "1_ed25519")]
+    pub ed25519_hex: String,
+    /// Domain 2 BLS12-381 G2 compressed root public key (96-byte hex).
+    #[serde(rename = "2_bls12381_g2")]
+    pub bls_hex: String,
+}
+
+/// Shared TOML / JSON dynamic committee reshare plan consumed by `POST /v1/mpc/reshare/arm`,
+/// `POST /v1/mpc/reshare`, and the `antelope-mpc reshare-arm` / `reshare-exec` CLI commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResharePlan {
+    /// Target key epoch (`old_epoch + 1`; prevents replay across epochs).
+    pub target_epoch: u64,
+    /// Old committee reconstruction threshold `t_old` (required for brand-new joining nodes that
+    /// hold no vault yet; verified against the local vault when provided on existing nodes).
+    #[serde(default)]
+    pub old_threshold: Option<u16>,
+    /// Qualifying subset of old committee participants dealing sub-shares (`|dealers| >= t_old`).
+    pub dealers: Vec<u16>,
+    /// New committee reconstruction threshold `t_new`.
+    pub new_threshold: u16,
+    /// Full new committee peer directory (`participant_id`, `addr`, `public_key`).
+    pub new_peers: Vec<PeerEntry>,
+    /// Optional old committee peer directory (allows brand-new joining nodes to authenticate
+    /// departing dealers not present in `new_peers`).
+    #[serde(default)]
+    pub old_peers: Vec<PeerEntry>,
+    /// Pinned invariant root public keys (required for brand-new joining nodes; verified against
+    /// the local vault on existing nodes when supplied).
+    #[serde(default)]
+    pub expected_root_keys: Option<ReshareRootKeys>,
+    /// Explicit confirmation guard; MUST be `true` for arm or execute to proceed.
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 /// Complete configuration for one independent OS-process MPC node.
@@ -355,6 +394,43 @@ struct WireRefreshR1Triple {
     ecdsa: WireRefreshR1Single,
     ed25519: WireRefreshR1Single,
     bls: WireRefreshR1Single,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireReshareR1Single {
+    sender: u16,
+    commitments_hex: Vec<String>,
+    pok: WirePok,
+}
+
+impl WireReshareR1Single {
+    fn from_pkg<C: MpcCurve>(p: &ReshareRound1Package<C>) -> Self {
+        Self {
+            sender: p.sender,
+            commitments_hex: p.commitments.iter().map(C::point_to_hex).collect(),
+            pok: WirePok::from_pok(&p.pok),
+        }
+    }
+
+    fn to_pkg<C: MpcCurve>(&self) -> MpcResult<ReshareRound1Package<C>> {
+        Ok(ReshareRound1Package {
+            sender: self.sender,
+            commitments: self
+                .commitments_hex
+                .iter()
+                .map(|h| C::point_from_hex(h))
+                .collect::<MpcResult<Vec<_>>>()?,
+            pok: self.pok.to_pok()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireReshareR1Triple {
+    sender: u16,
+    ecdsa: WireReshareR1Single,
+    ed25519: WireReshareR1Single,
+    bls: WireReshareR1Single,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -601,7 +677,37 @@ enum PeerRequest {
     RefreshFinalize {
         session_id: String,
     },
-    // Two-phase epoch switch shared by DKG and refresh
+    // Dynamic committee resharing
+    ReshareStart {
+        session_id: String,
+        target_epoch: u64,
+        old_threshold: u16,
+        old_participants: Vec<u16>,
+        dealers: Vec<u16>,
+        new_threshold: u16,
+        new_peers: Vec<PeerEntry>,
+        old_ecdsa_commitments_hex: Vec<String>,
+        old_ed25519_commitments_hex: Vec<String>,
+        old_bls_commitments_hex: Vec<String>,
+    },
+    ReshareDistribute {
+        session_id: String,
+        r1_all: Vec<SignedMsg<WireReshareR1Triple>>,
+    },
+    ReshareEchoConfirm {
+        session_id: String,
+        echoes: Vec<WireEcho>,
+    },
+    DeliverReshareShare {
+        session_id: String,
+        ecdsa_share_hex: String,
+        ed25519_share_hex: String,
+        bls_share_hex: String,
+    },
+    ReshareFinalize {
+        session_id: String,
+    },
+    // Two-phase epoch switch shared by DKG, refresh, and reshare
     CeremonyCommit {
         session_id: String,
         fingerprint_hex: String,
@@ -721,6 +827,7 @@ enum PeerResponse {
     },
     DkgR1(SignedMsg<WireDkgR1Triple>),
     RefreshR1(SignedMsg<WireRefreshR1Triple>),
+    ReshareR1(Option<SignedMsg<WireReshareR1Triple>>),
     Echo(WireEcho),
     Prepared(WirePrepared),
     Committed {
@@ -789,6 +896,89 @@ struct RefreshSession {
     inbox_ecdsa: Vec<DkgRound2Package<Secp256k1>>,
     inbox_ed25519: Vec<DkgRound2Package<Ed25519>>,
     inbox_bls: Vec<DkgRound2Package<Bls12381G2>>,
+}
+
+/// Active committee membership & pinned `AMPC01` peer directory (updated atomically on reshare
+/// commit and restored from the encrypted vault on restart).
+#[derive(Debug, Clone)]
+struct CommitteeView {
+    threshold: u16,
+    participants: Vec<u16>,
+    peer_entries: Vec<PeerEntry>,
+    peer_addrs: BTreeMap<u16, String>,
+    peer_pubkeys: BTreeMap<u16, MeshIdentityPublic>,
+}
+
+impl CommitteeView {
+    fn from_peers(threshold: u16, peers: Vec<PeerEntry>) -> MpcResult<Self> {
+        let participants: Vec<u16> = peers.iter().map(|p| p.participant_id).collect();
+        validate_committee(threshold, &participants)?;
+        let mut peer_addrs = BTreeMap::new();
+        let mut peer_pubkeys = BTreeMap::new();
+        for p in &peers {
+            let pk = MeshIdentityPublic::from_str_hex(&p.public_key).map_err(|e| {
+                MpcError::InvalidParameters(format!(
+                    "invalid peer {} public_key: {e}",
+                    p.participant_id
+                ))
+            })?;
+            peer_addrs.insert(p.participant_id, p.addr.clone());
+            peer_pubkeys.insert(p.participant_id, pk);
+        }
+        Ok(Self {
+            threshold,
+            participants,
+            peer_entries: peers,
+            peer_addrs,
+            peer_pubkeys,
+        })
+    }
+}
+
+/// One-shot local operator authorization for a dynamic committee reshare (`POST /v1/mpc/reshare/arm`).
+struct ReshareArm {
+    target_epoch: u64,
+    old_threshold: u16,
+    dealers: Vec<u16>,
+    new_threshold: u16,
+    new_peers: Vec<PeerEntry>,
+    all_peer_addrs: BTreeMap<u16, String>,
+    all_peer_pubkeys: BTreeMap<u16, MeshIdentityPublic>,
+    expected_root_k1: K1Point,
+    expected_root_ed: curve25519_dalek::edwards::EdwardsPoint,
+    expected_root_bls: bls12_381::G2Projective,
+    expires_at: Instant,
+}
+
+struct ReshareSession {
+    started: Instant,
+    target_epoch: u64,
+    base_fingerprint: Option<[u8; 32]>,
+    dealers: Vec<u16>,
+    new_participants: Vec<u16>,
+    all_participants: Vec<u16>,
+    new_threshold: u16,
+    new_peers: Vec<PeerEntry>,
+    peer_addrs: BTreeMap<u16, String>,
+    peer_pubkeys: BTreeMap<u16, MeshIdentityPublic>,
+    expected_root_k1: K1Point,
+    expected_root_ed: curve25519_dalek::edwards::EdwardsPoint,
+    expected_root_bls: bls12_381::G2Projective,
+    params_ecdsa: ReshareParams<Secp256k1>,
+    params_ed25519: ReshareParams<Ed25519>,
+    params_bls: ReshareParams<Bls12381G2>,
+    dealer_ecdsa: Option<ReshareDealer<Secp256k1>>,
+    dealer_ed25519: Option<ReshareDealer<Ed25519>>,
+    dealer_bls: Option<ReshareDealer<Bls12381G2>>,
+    recipient_ecdsa: Option<ReshareRecipient<Secp256k1>>,
+    recipient_ed25519: Option<ReshareRecipient<Ed25519>>,
+    recipient_bls: Option<ReshareRecipient<Bls12381G2>>,
+    r1_all: Option<Vec<SignedMsg<WireReshareR1Triple>>>,
+    transcript: Option<[u8; 32]>,
+    echo_confirmed: bool,
+    inbox_ecdsa: Vec<ReshareRound2Package<Secp256k1>>,
+    inbox_ed25519: Vec<ReshareRound2Package<Ed25519>>,
+    inbox_bls: Vec<ReshareRound2Package<Bls12381G2>>,
 }
 
 struct TripleSession {
@@ -880,10 +1070,12 @@ enum CeremonyKind {
     Dkg,
     Rekey,
     Refresh,
+    Reshare,
 }
 
-/// A new key epoch staged (prepared) by a DKG or refresh but not yet committed. The committed
-/// vault and in-memory keys stay untouched until every participant acknowledged the same epoch.
+/// A new key epoch staged (prepared) by a DKG, refresh, or reshare but not yet committed. The
+/// committed vault and in-memory keys stay untouched until every target participant acknowledged
+/// the same epoch.
 struct PendingEpoch {
     session_id: String,
     kind: CeremonyKind,
@@ -927,6 +1119,7 @@ enum AdminAuth {
 }
 
 struct NodeState {
+    committee: CommitteeView,
     keys: Option<NodeKeyBundle>,
     triples: BTreeMap<[u8; 32], BeaverTripleShare>,
     triple_order: VecDeque<[u8; 32]>,
@@ -937,6 +1130,7 @@ struct NodeState {
     // Active multi-round protocol sessions
     dkg_sessions: BTreeMap<String, DkgSession>,
     refresh_sessions: BTreeMap<String, RefreshSession>,
+    reshare_sessions: BTreeMap<String, ReshareSession>,
     triple_sessions: BTreeMap<String, TripleSession>,
     ecdsa_r1: BTreeMap<String, (EcdsaRound1State, EcdsaSessionGate)>,
     ecdsa_r2: BTreeMap<String, (EcdsaRound2State, EcdsaSessionGate)>,
@@ -945,6 +1139,7 @@ struct NodeState {
     canonical_retry_order: VecDeque<(u32, u64)>,
     frost_r1: BTreeMap<String, FrostNonceState>,
     rekey_arm: Option<RekeyArm>,
+    reshare_arm: Option<ReshareArm>,
     /// Staged-but-uncommitted key epoch (persisted; survives restarts and lock poisoning).
     pending: Option<PendingEpoch>,
     /// Certificate of the most recent epoch commit.
@@ -952,8 +1147,13 @@ struct NodeState {
 }
 
 impl NodeState {
-    fn new(keys: Option<NodeKeyBundle>, observer: Option<SavannaMpcObserver>) -> Self {
+    fn new(
+        committee: CommitteeView,
+        keys: Option<NodeKeyBundle>,
+        observer: Option<SavannaMpcObserver>,
+    ) -> Self {
         Self {
+            committee,
             keys,
             triples: BTreeMap::new(),
             triple_order: VecDeque::new(),
@@ -963,6 +1163,7 @@ impl NodeState {
             direct_counter: 0,
             dkg_sessions: BTreeMap::new(),
             refresh_sessions: BTreeMap::new(),
+            reshare_sessions: BTreeMap::new(),
             triple_sessions: BTreeMap::new(),
             ecdsa_r1: BTreeMap::new(),
             ecdsa_r2: BTreeMap::new(),
@@ -970,6 +1171,7 @@ impl NodeState {
             canonical_retry_order: VecDeque::new(),
             frost_r1: BTreeMap::new(),
             rekey_arm: None,
+            reshare_arm: None,
             pending: None,
             last_commit: None,
         }
@@ -977,34 +1179,116 @@ impl NodeState {
 
     /// Drops every in-flight multi-round session (used after recovering a poisoned lock, when a
     /// half-applied protocol step may have left a session inconsistent). Long-lived state (keys,
-    /// verified triples, observer, cached responses) is only ever replaced by whole-value
-    /// assignment and stays valid.
+    /// committee, verified triples, observer, cached responses) is only ever replaced by
+    /// whole-value assignment and stays valid.
     fn abort_inflight_sessions(&mut self) {
         self.dkg_sessions.clear();
         self.refresh_sessions.clear();
+        self.reshare_sessions.clear();
         self.triple_sessions.clear();
         self.ecdsa_r1.clear();
         self.ecdsa_r2.clear();
         self.frost_r1.clear();
         self.rekey_arm = None;
+        self.reshare_arm = None;
     }
 }
 
 struct NodeContext {
     config: NetNodeConfig,
     chain_id: Checksum256,
-    participants: Vec<u16>,
     identity_secret: MeshIdentitySecret,
-    peer_addrs: BTreeMap<u16, String>,
-    peer_pubkeys: BTreeMap<u16, MeshIdentityPublic>,
     vault_path: PathBuf,
     vault_passphrase: String,
     observer_state_path: PathBuf,
     admin_auth: AdminAuth,
     peer_backoff: Mutex<BTreeMap<u16, Instant>>,
-    /// Serializes the key ceremonies (DKG / re-key / refresh) this node coordinates.
+    /// Serializes the key ceremonies (DKG / re-key / refresh / reshare) this node coordinates.
     ceremony_lock: Mutex<()>,
     state: Mutex<NodeState>,
+}
+
+/// Returns a cloned snapshot of this node's currently committed committee view.
+fn committee_snapshot(ctx: &NodeContext) -> CommitteeView {
+    lock_state(ctx).committee.clone()
+}
+
+/// Returns the union of committed committee peer keys and any peer keys authorized by an active,
+/// non-expired reshare arm, reshare session, or staged reshare epoch.
+fn effective_peer_allowlist(ctx: &NodeContext) -> BTreeMap<u16, MeshIdentityPublic> {
+    let st = lock_state(ctx);
+    let mut allow = st.committee.peer_pubkeys.clone();
+    if let Some(arm) = &st.reshare_arm
+        && arm.expires_at > Instant::now()
+    {
+        for (&id, &pk) in &arm.all_peer_pubkeys {
+            allow.entry(id).or_insert(pk);
+        }
+    }
+    for sess in st.reshare_sessions.values() {
+        for (&id, &pk) in &sess.peer_pubkeys {
+            allow.entry(id).or_insert(pk);
+        }
+    }
+    if let Some(p) = &st.pending
+        && !p.bundle.committee_peers.is_empty()
+        && let Ok(cv) =
+            CommitteeView::from_peers(p.bundle.threshold, p.bundle.committee_peers.clone())
+    {
+        for (&id, &pk) in &cv.peer_pubkeys {
+            allow.entry(id).or_insert(pk);
+        }
+    }
+    allow
+}
+
+/// Resolves `(addr, pubkey)` for `target_id` across the committed committee and any active
+/// reshare arm / session / staged epoch.
+fn lookup_peer_endpoint(
+    ctx: &NodeContext,
+    target_id: u16,
+) -> MpcResult<(String, MeshIdentityPublic)> {
+    let st = lock_state(ctx);
+    for sess in st.reshare_sessions.values() {
+        if let (Some(addr), Some(&pk)) = (
+            sess.peer_addrs.get(&target_id),
+            sess.peer_pubkeys.get(&target_id),
+        ) {
+            return Ok((addr.clone(), pk));
+        }
+    }
+    if let Some(arm) = &st.reshare_arm
+        && arm.expires_at > Instant::now()
+        && let (Some(addr), Some(&pk)) = (
+            arm.all_peer_addrs.get(&target_id),
+            arm.all_peer_pubkeys.get(&target_id),
+        )
+    {
+        return Ok((addr.clone(), pk));
+    }
+    if let Some(p) = &st.pending
+        && !p.bundle.committee_peers.is_empty()
+        && let Ok(cv) =
+            CommitteeView::from_peers(p.bundle.threshold, p.bundle.committee_peers.clone())
+        && let (Some(addr), Some(&pk)) = (
+            cv.peer_addrs.get(&target_id),
+            cv.peer_pubkeys.get(&target_id),
+        )
+    {
+        return Ok((addr.clone(), pk));
+    }
+    let addr = st
+        .committee
+        .peer_addrs
+        .get(&target_id)
+        .ok_or_else(|| MpcError::InvalidParameters(format!("unknown peer {target_id}")))?;
+    let pk = st
+        .committee
+        .peer_pubkeys
+        .get(&target_id)
+        .copied()
+        .ok_or_else(|| MpcError::InvalidParameters(format!("missing pubkey for {target_id}")))?;
+    Ok((addr.clone(), pk))
 }
 
 /// Locks the node state, recovering from a poisoned mutex instead of failing every later request.
@@ -1042,9 +1326,8 @@ fn check_admin_exposure(admin_auth: &AdminAuth, http_addr: SocketAddr) -> MpcRes
 fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<NodeContext> {
     let chain_id = Checksum256::from_str(&config.chain_id)
         .map_err(|e| MpcError::InvalidParameters(format!("invalid chain_id hex: {e}")))?;
-    let participants: Vec<u16> = config.peers.iter().map(|p| p.participant_id).collect();
-    validate_committee(config.threshold, &participants)?;
-    if !participants.contains(&config.participant_id) {
+    let mut committee = CommitteeView::from_peers(config.threshold, config.peers.clone())?;
+    if !committee.participants.contains(&config.participant_id) {
         return Err(MpcError::InvalidParameters(format!(
             "participant_id {} not present in peers list",
             config.participant_id
@@ -1052,19 +1335,7 @@ fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<Node
     }
     let identity_secret = MeshIdentitySecret::from_str_hex(&config.identity_secret)
         .map_err(|e| MpcError::InvalidParameters(format!("invalid identity_secret: {e}")))?;
-    let mut peer_addrs = BTreeMap::new();
-    let mut peer_pubkeys = BTreeMap::new();
-    for p in &config.peers {
-        let pk = MeshIdentityPublic::from_str_hex(&p.public_key).map_err(|e| {
-            MpcError::InvalidParameters(format!(
-                "invalid peer {} public_key: {e}",
-                p.participant_id
-            ))
-        })?;
-        peer_addrs.insert(p.participant_id, p.addr.clone());
-        peer_pubkeys.insert(p.participant_id, pk);
-    }
-    if peer_pubkeys.get(&config.participant_id) != Some(&identity_secret.public_key()) {
+    if committee.peer_pubkeys.get(&config.participant_id) != Some(&identity_secret.public_key()) {
         return Err(MpcError::InvalidParameters(
             "local identity_secret does not match self entry in peers table".into(),
         ));
@@ -1077,6 +1348,23 @@ fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<Node
     } else {
         None
     };
+    // If an encrypted vault records a reshared committee directory, restore it automatically so
+    // restarts survive dynamic membership / threshold changes even before TOML configs are edited.
+    if let Some(ref bundle) = keys
+        && !bundle.committee_peers.is_empty()
+    {
+        let mut vault_committee =
+            CommitteeView::from_peers(bundle.threshold, bundle.committee_peers.clone())?;
+        // If the operator updated TOML addresses for the exact same reshared committee & pubkeys,
+        // honour the updated addresses while keeping pinned identity pubkeys intact.
+        if committee.participants == vault_committee.participants
+            && committee.threshold == vault_committee.threshold
+            && committee.peer_pubkeys == vault_committee.peer_pubkeys
+        {
+            vault_committee = committee;
+        }
+        committee = vault_committee;
+    }
     let last_commit = load_commit_record(&vault_path)?;
     let pending = recover_staged_epoch(&vault_path, &vault_passphrase, keys.as_ref())?;
 
@@ -1094,10 +1382,7 @@ fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<Node
     Ok(NodeContext {
         config,
         chain_id,
-        participants,
         identity_secret,
-        peer_addrs,
-        peer_pubkeys,
         vault_path,
         vault_passphrase,
         observer_state_path,
@@ -1105,7 +1390,7 @@ fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<Node
         peer_backoff: Mutex::new(BTreeMap::new()),
         ceremony_lock: Mutex::new(()),
         state: Mutex::new({
-            let mut st = NodeState::new(keys, observer);
+            let mut st = NodeState::new(committee, keys, observer);
             st.pending = pending;
             st.last_commit = last_commit;
             st
@@ -1622,14 +1907,21 @@ fn call_peer_with_timeout(
     if target_id == ctx.config.participant_id {
         return handle_peer_rpc(ctx, target_id, req);
     }
-    let addr = ctx
-        .peer_addrs
-        .get(&target_id)
-        .ok_or_else(|| MpcError::InvalidParameters(format!("unknown peer {target_id}")))?;
-    let pk = ctx
-        .peer_pubkeys
-        .get(&target_id)
-        .ok_or_else(|| MpcError::InvalidParameters(format!("missing pubkey for {target_id}")))?;
+    let (addr, pk) = lookup_peer_endpoint(ctx, target_id)?;
+    call_peer_at(ctx, target_id, &addr, &pk, req, connect_timeout)
+}
+
+fn call_peer_at(
+    ctx: &Arc<NodeContext>,
+    target_id: u16,
+    addr: &str,
+    pk: &MeshIdentityPublic,
+    req: PeerRequest,
+    connect_timeout: Duration,
+) -> MpcResult<PeerResponse> {
+    if target_id == ctx.config.participant_id {
+        return handle_peer_rpc(ctx, target_id, req);
+    }
     let mut ch = match EncryptedPeerStream::connect_with_timeout(
         addr,
         &ctx.config.cluster_id,
@@ -1686,13 +1978,58 @@ where
     })
 }
 
+/// Fans out one RPC per target peer concurrently using an explicit `(addr, pubkey)` directory
+/// (used during dynamic reshare and staged-epoch recovery across committee transitions).
+fn call_peers_parallel_with_dir<F>(
+    ctx: &Arc<NodeContext>,
+    targets: &[u16],
+    addrs: &BTreeMap<u16, String>,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
+    connect_timeout: Duration,
+    make_req: F,
+) -> Vec<(u16, MpcResult<PeerResponse>)>
+where
+    F: Fn(u16) -> PeerRequest + Sync,
+{
+    thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|&id| {
+                let req = make_req(id);
+                let c = Arc::clone(ctx);
+                let ep = addrs.get(&id).cloned().zip(pubkeys.get(&id).copied());
+                let h = scope.spawn(move || {
+                    if id == c.config.participant_id {
+                        return handle_peer_rpc(&c, id, req);
+                    }
+                    let (addr, pk) = ep.ok_or_else(|| {
+                        MpcError::InvalidParameters(format!("missing peer endpoint for {id}"))
+                    })?;
+                    call_peer_at(&c, id, &addr, &pk, req, connect_timeout)
+                });
+                (id, h)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(id, h)| {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err(MpcError::Protocol(format!("peer {id} worker panic"))));
+                (id, res)
+            })
+            .collect()
+    })
+}
+
 fn handle_peer_conn(stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> {
+    let allowlist = effective_peer_allowlist(ctx);
     let mut ch = EncryptedPeerStream::accept(
         stream,
         &ctx.config.cluster_id,
         ctx.config.participant_id,
         &ctx.identity_secret,
-        &ctx.peer_pubkeys,
+        &allowlist,
     )?;
     let req: PeerRequest = ch.read_json()?;
     let resp = match handle_peer_rpc(ctx, ch.peer_id, req) {
@@ -1756,8 +2093,8 @@ fn handle_peer_rpc(
             admit_key_ceremony(&mut st)?;
             let rekey = admit_dkg_start(ctx, &mut st, epoch)?;
             let id = ctx.config.participant_id;
-            let t = ctx.config.threshold;
-            let p = ctx.participants.clone();
+            let t = st.committee.threshold;
+            let p = st.committee.participants.clone();
             let ecdsa = DkgParticipant::<Secp256k1>::new(id, t, p.clone(), epoch)?;
             let ed25519 = DkgParticipant::<Ed25519>::new(id, t, p.clone(), epoch)?;
             let bls = DkgParticipant::<Bls12381G2>::new(id, t, p, epoch)?;
@@ -1794,8 +2131,11 @@ fn handle_peer_rpc(
         PeerRequest::DkgDistribute { session_id, r1_all } => {
             // Every relayed round-1 message must be signed by its sender: the coordinator can
             // neither forge nor alter another participant's commitments.
-            verify_signed_round(
+            let committee = committee_snapshot(ctx);
+            verify_signed_round_with(
                 ctx,
+                &committee.peer_pubkeys,
+                &committee.participants,
                 KIND_DKG_R1,
                 &session_id,
                 &r1_all,
@@ -1832,8 +2172,9 @@ fn handle_peer_rpc(
             )))
         }
         PeerRequest::DkgEchoConfirm { session_id, echoes } => {
-            let (pkgs_k1, pkgs_ed, pkgs_bls) = {
+            let (participants, pkgs_k1, pkgs_ed, pkgs_bls) = {
                 let mut st = lock_state(ctx);
+                let committee = st.committee.clone();
                 let (rekey, epoch) = st
                     .dkg_sessions
                     .get(&session_id)
@@ -1852,7 +2193,15 @@ fn handle_peer_rpc(
                     .ok_or_else(|| MpcError::Protocol("DKG round 1 not relayed yet".into()))?;
                 // Echo broadcast: no secret share leaves this node unless the whole committee
                 // signed the identical round-1 transcript.
-                verify_echoes(ctx, KIND_DKG_R1, &session_id, &digest, &echoes)?;
+                verify_echoes_with(
+                    ctx,
+                    &committee.peer_pubkeys,
+                    &committee.participants,
+                    KIND_DKG_R1,
+                    &session_id,
+                    &digest,
+                    &echoes,
+                )?;
                 let (r1_k1, r1_ed, r1_bls) = dkg_r1_pkgs(
                     sess.r1_all
                         .as_ref()
@@ -1862,11 +2211,10 @@ fn handle_peer_rpc(
                 let ped = sess.ed25519.round2_packages(&r1_ed)?;
                 let pbls = sess.bls.round2_packages(&r1_bls)?;
                 sess.echo_confirmed = true;
-                (pk1, ped, pbls)
+                (committee.participants, pk1, ped, pbls)
             };
             // Deliver every peer's secret share DIRECTLY peer-to-peer over encrypted TCP!
-            for idx in 0..ctx.participants.len() {
-                let recipient = ctx.participants[idx];
+            for (idx, &recipient) in participants.iter().enumerate() {
                 let req = PeerRequest::DeliverDkgShare {
                     session_id: session_id.clone(),
                     ecdsa_share_hex: Secp256k1::scalar_to_hex(&pkgs_k1[idx].share),
@@ -1941,9 +2289,10 @@ fn handle_peer_rpc(
             let bls = sess.bls.finalize(&r1_bls, &sess.inbox_bls)?;
             let bundle = NodeKeyBundle {
                 participant_id: ctx.config.participant_id,
-                threshold: ctx.config.threshold,
-                participants: ctx.participants.clone(),
+                threshold: st.committee.threshold,
+                participants: st.committee.participants.clone(),
                 epoch: k1.epoch,
+                committee_peers: st.committee.peer_entries.clone(),
                 ecdsa: k1,
                 ed25519: ed,
                 bls,
@@ -2010,8 +2359,11 @@ fn handle_peer_rpc(
             Ok(PeerResponse::RefreshR1(r1))
         }
         PeerRequest::RefreshDistribute { session_id, r1_all } => {
-            verify_signed_round(
+            let committee = committee_snapshot(ctx);
+            verify_signed_round_with(
                 ctx,
+                &committee.peer_pubkeys,
+                &committee.participants,
                 KIND_REFRESH_R1,
                 &session_id,
                 &r1_all,
@@ -2048,8 +2400,9 @@ fn handle_peer_rpc(
             )))
         }
         PeerRequest::RefreshEchoConfirm { session_id, echoes } => {
-            let (pkgs_k1, pkgs_ed, pkgs_bls) = {
+            let (participants, pkgs_k1, pkgs_ed, pkgs_bls) = {
                 let mut st = lock_state(ctx);
+                let committee = st.committee.clone();
                 let base = st
                     .refresh_sessions
                     .get(&session_id)
@@ -2066,7 +2419,15 @@ fn handle_peer_rpc(
                 let digest = sess
                     .transcript
                     .ok_or_else(|| MpcError::Protocol("refresh round 1 not relayed yet".into()))?;
-                verify_echoes(ctx, KIND_REFRESH_R1, &session_id, &digest, &echoes)?;
+                verify_echoes_with(
+                    ctx,
+                    &committee.peer_pubkeys,
+                    &committee.participants,
+                    KIND_REFRESH_R1,
+                    &session_id,
+                    &digest,
+                    &echoes,
+                )?;
                 let (r1_k1, r1_ed, r1_bls) = refresh_r1_pkgs(
                     sess.r1_all
                         .as_ref()
@@ -2076,10 +2437,9 @@ fn handle_peer_rpc(
                 let ped = sess.ed25519.round2_packages(&r1_ed)?;
                 let pbls = sess.bls.round2_packages(&r1_bls)?;
                 sess.echo_confirmed = true;
-                (pk1, ped, pbls)
+                (committee.participants, pk1, ped, pbls)
             };
-            for idx in 0..ctx.participants.len() {
-                let recipient = ctx.participants[idx];
+            for (idx, &recipient) in participants.iter().enumerate() {
                 let req = PeerRequest::DeliverRefreshShare {
                     session_id: session_id.clone(),
                     ecdsa_share_hex: Secp256k1::scalar_to_hex(&pkgs_k1[idx].share),
@@ -2156,15 +2516,442 @@ fn handle_peer_rpc(
             let bls = sess.bls.finalize(&r1_bls, &sess.inbox_bls)?;
             let bundle = NodeKeyBundle {
                 participant_id: ctx.config.participant_id,
-                threshold: ctx.config.threshold,
-                participants: ctx.participants.clone(),
+                threshold: st.committee.threshold,
+                participants: st.committee.participants.clone(),
                 epoch: k1.epoch,
+                committee_peers: st.committee.peer_entries.clone(),
                 ecdsa: k1,
                 ed25519: ed,
                 bls,
             };
             let prepared =
                 stage_pending_epoch(ctx, &mut st, session_id, CeremonyKind::Refresh, bundle)?;
+            Ok(PeerResponse::Prepared(prepared))
+        }
+        // ----------------------- Dynamic Committee Resharing -----------------------
+        PeerRequest::ReshareStart {
+            session_id,
+            target_epoch,
+            old_threshold,
+            old_participants,
+            dealers,
+            new_threshold,
+            new_peers,
+            old_ecdsa_commitments_hex,
+            old_ed25519_commitments_hex,
+            old_bls_commitments_hex,
+        } => {
+            let mut st = lock_state(ctx);
+            admit_key_ceremony(&mut st)?;
+            let arm = admit_reshare_start(
+                ctx,
+                &mut st,
+                target_epoch,
+                old_threshold,
+                &dealers,
+                new_threshold,
+                &new_peers,
+            )?;
+            let old_epoch = target_epoch.checked_sub(1).ok_or_else(|| {
+                MpcError::InvalidParameters("reshare target_epoch must be >= 1".into())
+            })?;
+            let old_k1_commits = parse_curve_points::<Secp256k1>(
+                &old_ecdsa_commitments_hex,
+                usize::from(old_threshold),
+            )?;
+            let old_ed_commits = parse_curve_points::<Ed25519>(
+                &old_ed25519_commitments_hex,
+                usize::from(old_threshold),
+            )?;
+            let old_bls_commits = parse_curve_points::<Bls12381G2>(
+                &old_bls_commitments_hex,
+                usize::from(old_threshold),
+            )?;
+            if old_k1_commits[0] != arm.expected_root_k1
+                || old_ed_commits[0] != arm.expected_root_ed
+                || old_bls_commits[0] != arm.expected_root_bls
+            {
+                return Err(MpcError::Verification(
+                    "reshare refused: old Feldman C_0 does not match armed expected_root_keys"
+                        .into(),
+                ));
+            }
+            let base_fingerprint = if let Some(keys) = &st.keys {
+                if keys.epoch != old_epoch
+                    || keys.threshold != old_threshold
+                    || keys.participants != old_participants
+                    || keys.ecdsa.feldman_commitments != old_k1_commits
+                    || keys.ed25519.feldman_commitments != old_ed_commits
+                    || keys.bls.feldman_commitments != old_bls_commits
+                {
+                    return Err(MpcError::Verification(
+                        "reshare refused: old committee commitments mismatch this node's committed \
+                         vault"
+                            .into(),
+                    ));
+                }
+                Some(key_fingerprint(keys))
+            } else {
+                if dealers.contains(&ctx.config.participant_id) {
+                    return Err(MpcError::Protocol(
+                        "reshare refused: keyless node cannot act as an old dealer".into(),
+                    ));
+                }
+                None
+            };
+
+            let new_participants: Vec<u16> = new_peers.iter().map(|p| p.participant_id).collect();
+            let params_ecdsa = ReshareParams::<Secp256k1> {
+                old_threshold,
+                old_participants: old_participants.clone(),
+                old_epoch,
+                old_group_public_key: old_k1_commits[0],
+                old_feldman_commitments: old_k1_commits,
+                dealers: dealers.clone(),
+                new_threshold,
+                new_participants: new_participants.clone(),
+            };
+            let params_ed25519 = ReshareParams::<Ed25519> {
+                old_threshold,
+                old_participants: old_participants.clone(),
+                old_epoch,
+                old_group_public_key: old_ed_commits[0],
+                old_feldman_commitments: old_ed_commits,
+                dealers: dealers.clone(),
+                new_threshold,
+                new_participants: new_participants.clone(),
+            };
+            let params_bls = ReshareParams::<Bls12381G2> {
+                old_threshold,
+                old_participants,
+                old_epoch,
+                old_group_public_key: old_bls_commits[0],
+                old_feldman_commitments: old_bls_commits,
+                dealers: dealers.clone(),
+                new_threshold,
+                new_participants: new_participants.clone(),
+            };
+            params_ecdsa.validate()?;
+            params_ed25519.validate()?;
+            params_bls.validate()?;
+
+            let my_id = ctx.config.participant_id;
+            let (dealer_ecdsa, dealer_ed25519, dealer_bls, r1_opt) = if dealers.contains(&my_id) {
+                let keys = st
+                    .keys
+                    .as_ref()
+                    .ok_or_else(|| MpcError::Protocol("dealer node holds no keys".into()))?;
+                let d_k1 = ReshareDealer::new(keys.ecdsa.clone(), params_ecdsa.clone())?;
+                let d_ed = ReshareDealer::new(keys.ed25519.clone(), params_ed25519.clone())?;
+                let d_bls = ReshareDealer::new(keys.bls.clone(), params_bls.clone())?;
+                let signed = sign_round(
+                    ctx,
+                    KIND_RESHARE_R1,
+                    &session_id,
+                    WireReshareR1Triple {
+                        sender: my_id,
+                        ecdsa: WireReshareR1Single::from_pkg(&d_k1.round1_package()),
+                        ed25519: WireReshareR1Single::from_pkg(&d_ed.round1_package()),
+                        bls: WireReshareR1Single::from_pkg(&d_bls.round1_package()),
+                    },
+                )?;
+                (Some(d_k1), Some(d_ed), Some(d_bls), Some(signed))
+            } else {
+                (None, None, None, None)
+            };
+
+            let (recipient_ecdsa, recipient_ed25519, recipient_bls) =
+                if new_participants.contains(&my_id) {
+                    (
+                        Some(ReshareRecipient::new(my_id, params_ecdsa.clone())?),
+                        Some(ReshareRecipient::new(my_id, params_ed25519.clone())?),
+                        Some(ReshareRecipient::new(my_id, params_bls.clone())?),
+                    )
+                } else {
+                    (None, None, None)
+                };
+
+            let all_participants = union_sorted(&dealers, &new_participants);
+            st.reshare_sessions.insert(
+                session_id,
+                ReshareSession {
+                    started: Instant::now(),
+                    target_epoch,
+                    base_fingerprint,
+                    dealers,
+                    new_participants,
+                    all_participants,
+                    new_threshold,
+                    new_peers,
+                    peer_addrs: arm.all_peer_addrs,
+                    peer_pubkeys: arm.all_peer_pubkeys,
+                    expected_root_k1: arm.expected_root_k1,
+                    expected_root_ed: arm.expected_root_ed,
+                    expected_root_bls: arm.expected_root_bls,
+                    params_ecdsa,
+                    params_ed25519,
+                    params_bls,
+                    dealer_ecdsa,
+                    dealer_ed25519,
+                    dealer_bls,
+                    recipient_ecdsa,
+                    recipient_ed25519,
+                    recipient_bls,
+                    r1_all: None,
+                    transcript: None,
+                    echo_confirmed: false,
+                    inbox_ecdsa: Vec::new(),
+                    inbox_ed25519: Vec::new(),
+                    inbox_bls: Vec::new(),
+                },
+            );
+            Ok(PeerResponse::ReshareR1(r1_opt))
+        }
+        PeerRequest::ReshareDistribute { session_id, r1_all } => {
+            let mut st = lock_state(ctx);
+            let (base_fp, dealers, pubkeys, params_k1, params_ed, params_bls) = {
+                let sess = st
+                    .reshare_sessions
+                    .get(&session_id)
+                    .ok_or_else(|| MpcError::Protocol("unknown reshare session".into()))?;
+                (
+                    sess.base_fingerprint,
+                    sess.dealers.clone(),
+                    sess.peer_pubkeys.clone(),
+                    sess.params_ecdsa.clone(),
+                    sess.params_ed25519.clone(),
+                    sess.params_bls.clone(),
+                )
+            };
+            ensure_reshare_base_current(&st, base_fp.as_ref())?;
+            verify_signed_round_with(
+                ctx,
+                &pubkeys,
+                &dealers,
+                KIND_RESHARE_R1,
+                &session_id,
+                &r1_all,
+                |m| m.sender,
+                |m| [m.ecdsa.sender, m.ed25519.sender, m.bls.sender],
+            )?;
+            let (r1_k1, r1_ed, r1_bls) = reshare_r1_pkgs(&r1_all)?;
+            verify_reshare_round1(&r1_k1, &params_k1)?;
+            verify_reshare_round1(&r1_ed, &params_ed)?;
+            verify_reshare_round1(&r1_bls, &params_bls)?;
+            let digest = transcript_digest(KIND_RESHARE_R1, &session_id, &r1_all)?;
+            let sess = st
+                .reshare_sessions
+                .get_mut(&session_id)
+                .ok_or_else(|| MpcError::Protocol("unknown reshare session".into()))?;
+            if sess.transcript.is_some() {
+                return Err(MpcError::Protocol(
+                    "reshare round 1 was already relayed for this session; refusing to echo a \
+                     second transcript"
+                        .into(),
+                ));
+            }
+            sess.r1_all = Some(r1_all);
+            sess.transcript = Some(digest);
+            Ok(PeerResponse::Echo(make_echo(
+                ctx,
+                KIND_RESHARE_R1,
+                &session_id,
+                &digest,
+            )))
+        }
+        PeerRequest::ReshareEchoConfirm { session_id, echoes } => {
+            let deliveries = {
+                let mut st = lock_state(ctx);
+                let base_fp = st
+                    .reshare_sessions
+                    .get(&session_id)
+                    .ok_or_else(|| MpcError::Protocol("unknown reshare session".into()))?
+                    .base_fingerprint;
+                ensure_reshare_base_current(&st, base_fp.as_ref())?;
+                let sess = st
+                    .reshare_sessions
+                    .get_mut(&session_id)
+                    .ok_or_else(|| MpcError::Protocol("unknown reshare session".into()))?;
+                if sess.echo_confirmed {
+                    return Err(MpcError::Protocol("reshare echo already confirmed".into()));
+                }
+                let digest = sess
+                    .transcript
+                    .ok_or_else(|| MpcError::Protocol("reshare round 1 not relayed yet".into()))?;
+                verify_echoes_with(
+                    ctx,
+                    &sess.peer_pubkeys,
+                    &sess.all_participants,
+                    KIND_RESHARE_R1,
+                    &session_id,
+                    &digest,
+                    &echoes,
+                )?;
+                let (r1_k1, r1_ed, r1_bls) = reshare_r1_pkgs(
+                    sess.r1_all
+                        .as_ref()
+                        .ok_or_else(|| MpcError::Protocol("reshare round 1 missing".into()))?,
+                )?;
+                let out = if let (Some(d_k1), Some(d_ed), Some(d_bls)) = (
+                    sess.dealer_ecdsa.as_ref(),
+                    sess.dealer_ed25519.as_ref(),
+                    sess.dealer_bls.as_ref(),
+                ) {
+                    let pk1 = d_k1.round2_packages(&r1_k1)?;
+                    let ped = d_ed.round2_packages(&r1_ed)?;
+                    let pbls = d_bls.round2_packages(&r1_bls)?;
+                    Some((
+                        sess.new_participants.clone(),
+                        sess.peer_addrs.clone(),
+                        sess.peer_pubkeys.clone(),
+                        pk1,
+                        ped,
+                        pbls,
+                    ))
+                } else {
+                    None
+                };
+                sess.echo_confirmed = true;
+                out
+            };
+            // Deliver every new committee member's private sub-share DIRECTLY peer-to-peer over
+            // mutually authenticated forward-secret AMPC01 TCP!
+            if let Some((new_participants, addrs, pubkeys, pkgs_k1, pkgs_ed, pkgs_bls)) = deliveries
+            {
+                for (idx, &recipient) in new_participants.iter().enumerate() {
+                    let req = PeerRequest::DeliverReshareShare {
+                        session_id: session_id.clone(),
+                        ecdsa_share_hex: Secp256k1::scalar_to_hex(&pkgs_k1[idx].share),
+                        ed25519_share_hex: Ed25519::scalar_to_hex(&pkgs_ed[idx].share),
+                        bls_share_hex: Bls12381G2::scalar_to_hex(&pkgs_bls[idx].share),
+                    };
+                    if recipient == ctx.config.participant_id {
+                        handle_peer_rpc(ctx, recipient, req)?;
+                    } else {
+                        let addr = addrs.get(&recipient).ok_or_else(|| {
+                            MpcError::Protocol(format!(
+                                "missing addr for reshare recipient {recipient}"
+                            ))
+                        })?;
+                        let pk = pubkeys.get(&recipient).ok_or_else(|| {
+                            MpcError::Protocol(format!(
+                                "missing pubkey for reshare recipient {recipient}"
+                            ))
+                        })?;
+                        call_peer_at(ctx, recipient, addr, pk, req, PEER_CONNECT_TIMEOUT)?;
+                    }
+                }
+            }
+            Ok(PeerResponse::Ack)
+        }
+        PeerRequest::DeliverReshareShare {
+            session_id,
+            mut ecdsa_share_hex,
+            mut ed25519_share_hex,
+            mut bls_share_hex,
+        } => {
+            let s_k1 = Secp256k1::scalar_from_hex(&ecdsa_share_hex)?;
+            let s_ed = Ed25519::scalar_from_hex(&ed25519_share_hex)?;
+            let s_bls = Bls12381G2::scalar_from_hex(&bls_share_hex)?;
+            ecdsa_share_hex.zeroize();
+            ed25519_share_hex.zeroize();
+            bls_share_hex.zeroize();
+
+            let my_id = ctx.config.participant_id;
+            let mut st = lock_state(ctx);
+            let sess = st.reshare_sessions.get_mut(&session_id).ok_or_else(|| {
+                MpcError::Protocol("unknown reshare session on share delivery".into())
+            })?;
+            if sess.recipient_ecdsa.is_none() {
+                return Err(MpcError::Protocol(
+                    "this node is not a recipient in the reshare session".into(),
+                ));
+            }
+            if !sess.dealers.contains(&sender_id) {
+                return Err(MpcError::Misbehavior {
+                    participant: sender_id,
+                    reason: "reshare share delivered by non-dealer".into(),
+                });
+            }
+            if sess.inbox_ecdsa.iter().any(|p| p.sender == sender_id) {
+                return Err(MpcError::Misbehavior {
+                    participant: sender_id,
+                    reason: "duplicate reshare share delivery".into(),
+                });
+            }
+            sess.inbox_ecdsa.push(DkgRound2Package {
+                sender: sender_id,
+                recipient: my_id,
+                share: s_k1,
+            });
+            sess.inbox_ed25519.push(DkgRound2Package {
+                sender: sender_id,
+                recipient: my_id,
+                share: s_ed,
+            });
+            sess.inbox_bls.push(DkgRound2Package {
+                sender: sender_id,
+                recipient: my_id,
+                share: s_bls,
+            });
+            Ok(PeerResponse::Ack)
+        }
+        PeerRequest::ReshareFinalize { session_id } => {
+            // Phase 1 of the reshare epoch switch: Feldman-verify every dealer sub-share and stage
+            // the new vault; the committed vault & committee stay untouched until commit certificate.
+            let mut st = lock_state(ctx);
+            let sess = st
+                .reshare_sessions
+                .remove(&session_id)
+                .ok_or_else(|| MpcError::Protocol("unknown reshare session on finalize".into()))?;
+            ensure_reshare_base_current(&st, sess.base_fingerprint.as_ref())?;
+            if !sess.echo_confirmed {
+                return Err(MpcError::Protocol(
+                    "reshare round 1 transcript was not echo-confirmed by all participants".into(),
+                ));
+            }
+            let (Some(rec_k1), Some(rec_ed), Some(rec_bls)) = (
+                sess.recipient_ecdsa.as_ref(),
+                sess.recipient_ed25519.as_ref(),
+                sess.recipient_bls.as_ref(),
+            ) else {
+                return Err(MpcError::Protocol(
+                    "ReshareFinalize called on non-recipient node".into(),
+                ));
+            };
+            let (r1_k1, r1_ed, r1_bls) = reshare_r1_pkgs(
+                sess.r1_all
+                    .as_ref()
+                    .ok_or_else(|| MpcError::Protocol("reshare round 1 missing".into()))?,
+            )?;
+            let k1 = rec_k1.finalize(&r1_k1, &sess.inbox_ecdsa)?;
+            let ed = rec_ed.finalize(&r1_ed, &sess.inbox_ed25519)?;
+            let bls = rec_bls.finalize(&r1_bls, &sess.inbox_bls)?;
+            if k1.group_public_key != sess.expected_root_k1
+                || ed.group_public_key != sess.expected_root_ed
+                || bls.group_public_key != sess.expected_root_bls
+            {
+                return Err(MpcError::Verification(
+                    "reshared group root public key mismatches armed expected_root_keys".into(),
+                ));
+            }
+            let bundle = NodeKeyBundle {
+                participant_id: ctx.config.participant_id,
+                threshold: sess.new_threshold,
+                participants: sess.new_participants,
+                epoch: sess.target_epoch,
+                committee_peers: sess.new_peers,
+                ecdsa: k1,
+                ed25519: ed,
+                bls,
+            };
+            if let Some(prev) = st.keys.as_ref() {
+                bundle.verify_reshare_continuity(prev)?;
+            } else {
+                bundle.verify()?;
+            }
+            let prepared =
+                stage_pending_epoch(ctx, &mut st, session_id, CeremonyKind::Reshare, bundle)?;
             Ok(PeerResponse::Prepared(prepared))
         }
         // ----------------------- Two-phase epoch switch -----------------------
@@ -2175,31 +2962,68 @@ fn handle_peer_rpc(
         } => {
             let fingerprint = decode_hex_32(&fingerprint_hex)?;
             let mut st = lock_state(ctx);
-            let staged_here = st
+            let staged_target = st
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.session_id == session_id && p.fingerprint == fingerprint);
-            if !staged_here {
-                // Idempotent retry of an already applied commit.
-                if let (Some(rec), Some(keys)) = (&st.last_commit, &st.keys)
-                    && rec.session_id == session_id
-                    && rec.fingerprint_hex == fingerprint_hex
-                {
-                    return Ok(PeerResponse::Committed {
-                        epoch: keys.epoch,
-                        fingerprint_hex,
-                    });
-                }
-                return Err(MpcError::Protocol(format!(
-                    "no staged epoch for session {session_id} with fingerprint {fingerprint_hex}"
-                )));
+                .filter(|p| p.session_id == session_id && p.fingerprint == fingerprint)
+                .map(|p| {
+                    let (participants, pubkeys) = pending_committee_keys(&st.committee, p)?;
+                    Ok::<_, MpcError>((participants, pubkeys))
+                })
+                .transpose()?;
+            if let Some((participants, pubkeys)) = staged_target {
+                verify_commit_certificate_with(
+                    ctx,
+                    &pubkeys,
+                    &participants,
+                    &session_id,
+                    &fingerprint,
+                    &acks,
+                )?;
+                let epoch = commit_pending_epoch(ctx, &mut st, acks)?;
+                return Ok(PeerResponse::Committed {
+                    epoch,
+                    fingerprint_hex,
+                });
             }
-            verify_commit_certificate(ctx, &session_id, &fingerprint, &acks)?;
-            let epoch = commit_pending_epoch(ctx, &mut st, acks)?;
-            Ok(PeerResponse::Committed {
-                epoch,
-                fingerprint_hex,
-            })
+            // Cooperative departing dealer in a reshare: verify the new committee's full commit
+            // certificate before retiring local shares and wiping the old vault.
+            if let Some(sess) = st.reshare_sessions.get(&session_id)
+                && sess.recipient_ecdsa.is_none()
+                && sess.echo_confirmed
+            {
+                verify_commit_certificate_with(
+                    ctx,
+                    &sess.peer_pubkeys,
+                    &sess.new_participants,
+                    &session_id,
+                    &fingerprint,
+                    &acks,
+                )?;
+                let target_epoch = sess.target_epoch;
+                st.reshare_sessions.remove(&session_id);
+                st.keys = None;
+                st.triples.clear();
+                st.triple_order.clear();
+                secure_wipe_vault_file(&ctx.vault_path)?;
+                return Ok(PeerResponse::Committed {
+                    epoch: target_epoch,
+                    fingerprint_hex,
+                });
+            }
+            // Idempotent retry of an already applied commit.
+            if let (Some(rec), Some(keys)) = (&st.last_commit, &st.keys)
+                && rec.session_id == session_id
+                && rec.fingerprint_hex == fingerprint_hex
+            {
+                return Ok(PeerResponse::Committed {
+                    epoch: keys.epoch,
+                    fingerprint_hex,
+                });
+            }
+            Err(MpcError::Protocol(format!(
+                "no staged epoch for session {session_id} with fingerprint {fingerprint_hex}"
+            )))
         }
         PeerRequest::CeremonyAbort { session_id } => {
             let mut st = lock_state(ctx);
@@ -2208,6 +3032,7 @@ fn handle_peer_rpc(
             // it asks the committee for the outcome instead.
             st.dkg_sessions.remove(&session_id);
             st.refresh_sessions.remove(&session_id);
+            st.reshare_sessions.remove(&session_id);
             if let Some(p) = st.pending.as_mut()
                 && p.session_id == session_id
             {
@@ -2265,18 +3090,18 @@ fn handle_peer_rpc(
             Ok(PeerResponse::Ack)
         }
         PeerRequest::TripleRunOt { session_id } => {
-            let (mut a_add, mut ap_add) = {
+            let (participants, mut a_add, mut ap_add) = {
                 let st = lock_state(ctx);
                 let sess = st
                     .triple_sessions
                     .get(&session_id)
                     .ok_or_else(|| MpcError::Protocol("unknown triple session".into()))?;
-                (sess.a_add, sess.ap_add)
+                (st.committee.participants.clone(), sess.a_add, sess.ap_add)
             };
             let my_id = ctx.config.participant_id;
             let mut delta_c = K1Scalar::ZERO;
             let mut delta_cp = K1Scalar::ZERO;
-            for &peer_id in &ctx.participants {
+            for &peer_id in &participants {
                 if peer_id == my_id {
                     continue;
                 }
@@ -2397,21 +3222,28 @@ fn handle_peer_rpc(
             Ok(PeerResponse::Ack)
         }
         PeerRequest::TripleShareDistribute { session_id } => {
-            let (a0, ap0, b0, c0, cp0) = {
+            let (t, participants, a0, ap0, b0, c0, cp0) = {
                 let st = lock_state(ctx);
                 let sess = st
                     .triple_sessions
                     .get(&session_id)
                     .ok_or_else(|| MpcError::Protocol("unknown triple session".into()))?;
-                (sess.a_add, sess.ap_add, sess.b_add, sess.c_add, sess.cp_add)
+                (
+                    st.committee.threshold,
+                    st.committee.participants.clone(),
+                    sess.a_add,
+                    sess.ap_add,
+                    sess.b_add,
+                    sess.c_add,
+                    sess.cp_add,
+                )
             };
-            let t = ctx.config.threshold;
             let (mut ca, comm_a) = make_poly(a0, t)?;
             let (mut cap, comm_ap) = make_poly(ap0, t)?;
             let (mut cb, comm_b) = make_poly(b0, t)?;
             let (mut cc, comm_c) = make_poly(c0, t)?;
             let (mut ccp, comm_cp) = make_poly(cp0, t)?;
-            for &recipient in &ctx.participants {
+            for &recipient in &participants {
                 let req = PeerRequest::DeliverTripleEval {
                     session_id: session_id.clone(),
                     a_hex: Secp256k1::scalar_to_hex(&eval_polynomial::<Secp256k1>(&ca, recipient)),
@@ -2478,8 +3310,9 @@ fn handle_peer_rpc(
             all_commits,
         } => {
             let my_id = ctx.config.participant_id;
-            let t = usize::from(ctx.config.threshold);
             let mut st = lock_state(ctx);
+            let committee = st.committee.clone();
+            let t = usize::from(committee.threshold);
             let sess = st
                 .triple_sessions
                 .get_mut(&session_id)
@@ -2489,17 +3322,24 @@ fn handle_peer_rpc(
             validate_round_senders(
                 "triple commitments",
                 all_commits.iter().map(|wc| wc.body.sender),
-                &ctx.participants,
+                &committee.participants,
             )?;
             validate_round_senders(
                 "triple evaluations",
                 sess.inbox_evals.keys().copied(),
-                &ctx.participants,
+                &committee.participants,
             )?;
             // Each relayed commitment vector is signed by its sender (coordinator cannot forge
             // it), and this node opens exactly one commitment transcript per session.
             for wc in &all_commits {
-                verify_signed(ctx, KIND_TRIPLE_COMMITS, &session_id, wc.body.sender, wc)?;
+                verify_signed_with(
+                    ctx,
+                    &committee.peer_pubkeys,
+                    KIND_TRIPLE_COMMITS,
+                    &session_id,
+                    wc.body.sender,
+                    wc,
+                )?;
             }
             if sess.transcript.is_some() {
                 return Err(MpcError::Protocol(
@@ -2550,11 +3390,11 @@ fn handle_peer_rpc(
                 cp_all.insert(wc.sender, ccp);
             }
             let _ = cp_tot;
-            let comb_a = combine_commitments(&a_all, &ctx.participants, t)?;
-            let comb_ap = combine_commitments(&ap_all, &ctx.participants, t)?;
-            let comb_b = combine_commitments(&b_all, &ctx.participants, t)?;
-            let comb_c = combine_commitments(&c_all, &ctx.participants, t)?;
-            let comb_cp = combine_commitments(&cp_all, &ctx.participants, t)?;
+            let comb_a = combine_commitments(&a_all, &committee.participants, t)?;
+            let comb_ap = combine_commitments(&ap_all, &committee.participants, t)?;
+            let comb_b = combine_commitments(&b_all, &committee.participants, t)?;
+            let comb_c = combine_commitments(&c_all, &committee.participants, t)?;
+            let comb_cp = combine_commitments(&cp_all, &committee.participants, t)?;
 
             let r_chal = Secp256k1::hash_to_scalar(
                 TRIPLE_SACRIFICE_DST,
@@ -2569,7 +3409,7 @@ fn handle_peer_rpc(
             );
             let rho_i = r_chal * a_tot + ap_tot;
 
-            for &id in &ctx.participants {
+            for &id in &committee.participants {
                 sess.a_pub_shares
                     .insert(id, eval_commitments::<Secp256k1>(&comb_a, id));
                 sess.b_pub_shares
@@ -2608,6 +3448,7 @@ fn handle_peer_rpc(
             echoes,
         } => {
             let mut st = lock_state(ctx);
+            let committee = st.committee.clone();
             let sess = st
                 .triple_sessions
                 .remove(&session_id)
@@ -2619,9 +3460,19 @@ fn handle_peer_rpc(
             // Echo broadcast: the triple is only stored if the whole committee opened the
             // identical commitment transcript, and every rho share is signed by its sender.
             let digest = sess.transcript.ok_or_else(missing)?;
-            verify_echoes(ctx, KIND_TRIPLE_COMMITS, &session_id, &digest, &echoes)?;
-            verify_signed_round(
+            verify_echoes_with(
                 ctx,
+                &committee.peer_pubkeys,
+                &committee.participants,
+                KIND_TRIPLE_COMMITS,
+                &session_id,
+                &digest,
+                &echoes,
+            )?;
+            verify_signed_round_with(
+                ctx,
+                &committee.peer_pubkeys,
+                &committee.participants,
                 KIND_TRIPLE_RHO,
                 &session_id,
                 &rho_shares,
@@ -2637,7 +3488,7 @@ fn handle_peer_rpc(
             let b_pub = sess.b_pub.ok_or_else(missing)?;
             let c_pub = sess.c_pub.ok_or_else(missing)?;
             let cp_pub = sess.cp_pub.ok_or_else(missing)?;
-            let check_set = &ctx.participants[..usize::from(ctx.config.threshold)];
+            let check_set = &committee.participants[..usize::from(committee.threshold)];
             let mut rho = K1Scalar::ZERO;
             for &id in check_set {
                 let rho_hex = rho_shares_hex
@@ -2656,8 +3507,8 @@ fn handle_peer_rpc(
             }
             let share = BeaverTripleShare::new_verified(
                 ctx.config.participant_id,
-                ctx.config.threshold,
-                ctx.participants.clone(),
+                committee.threshold,
+                committee.participants,
                 a_pub,
                 b_pub,
                 c_pub,
@@ -3069,8 +3920,8 @@ fn staged_refusal(p: &PendingEpoch) -> MpcError {
     ))
 }
 
-/// Admits a new DKG / re-key / refresh session only if this node has no staged epoch and no
-/// other (non-expired) key ceremony in progress: one key-changing ceremony at a time per node.
+/// Admits a new DKG / re-key / refresh / reshare session only if this node has no staged epoch
+/// and no other (non-expired) key ceremony in progress: one key-changing ceremony at a time.
 fn admit_key_ceremony(st: &mut NodeState) -> MpcResult<()> {
     if let Some(p) = &st.pending {
         return Err(staged_refusal(p));
@@ -3079,18 +3930,71 @@ fn admit_key_ceremony(st: &mut NodeState) -> MpcResult<()> {
         .retain(|_, s| s.started.elapsed() < CEREMONY_SESSION_TTL);
     st.refresh_sessions
         .retain(|_, s| s.started.elapsed() < CEREMONY_SESSION_TTL);
+    st.reshare_sessions
+        .retain(|_, s| s.started.elapsed() < CEREMONY_SESSION_TTL);
     if let Some(active) = st
         .dkg_sessions
         .keys()
         .chain(st.refresh_sessions.keys())
+        .chain(st.reshare_sessions.keys())
         .next()
     {
         return Err(MpcError::Protocol(format!(
             "key ceremony refused: session {active} is still in progress on this participant (one \
-             DKG/refresh at a time); retry after it completes, aborts, or expires"
+             DKG/refresh/reshare at a time); retry after it completes, aborts, or expires"
         )));
     }
     Ok(())
+}
+
+fn reshare_refusal(ctx: &NodeContext, target_epoch: u64) -> MpcError {
+    MpcError::Protocol(format!(
+        "reshare refused on participant {}: this node has not been locally armed for target_epoch \
+         {target_epoch} with the requested committee plan; its operator must first call \
+         POST /v1/mpc/reshare/arm with confirm=true",
+        ctx.config.participant_id
+    ))
+}
+
+/// Consumes this node's one-shot local reshare arm only when unexpired and matching the exact
+/// `(target_epoch, old_threshold, dealers, new_threshold, new_peers)` plan.
+fn admit_reshare_start(
+    ctx: &NodeContext,
+    st: &mut NodeState,
+    target_epoch: u64,
+    old_threshold: u16,
+    dealers: &[u16],
+    new_threshold: u16,
+    new_peers: &[PeerEntry],
+) -> MpcResult<ReshareArm> {
+    match st.reshare_arm.take() {
+        Some(arm) if arm.expires_at <= Instant::now() => Err(reshare_refusal(ctx, target_epoch)),
+        Some(arm)
+            if arm.target_epoch == target_epoch
+                && arm.old_threshold == old_threshold
+                && arm.dealers == dealers
+                && arm.new_threshold == new_threshold
+                && arm.new_peers == new_peers =>
+        {
+            Ok(arm)
+        }
+        Some(arm) => {
+            st.reshare_arm = Some(arm);
+            Err(reshare_refusal(ctx, target_epoch))
+        }
+        None => Err(reshare_refusal(ctx, target_epoch)),
+    }
+}
+
+/// Ensures the committed key snapshot did not change mid-reshare.
+fn ensure_reshare_base_current(st: &NodeState, base: Option<&[u8; 32]>) -> MpcResult<()> {
+    match (base, &st.keys) {
+        (Some(expected), Some(k)) if key_fingerprint(k) == *expected => Ok(()),
+        (None, None) => Ok(()),
+        _ => Err(MpcError::Protocol(
+            "reshare session is stale: the committed key epoch changed since it started".into(),
+        )),
+    }
 }
 
 /// A refresh session may only progress while the committed keys are still the ones it started
@@ -3182,8 +4086,9 @@ fn round_sig_hex(
     hex::encode(secret.sign(&round_sig_input(ctx, kind, session_id, sender, digest)))
 }
 
-fn verify_round_sig(
+fn verify_round_sig_with(
     ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
     kind: &str,
     session_id: &str,
     sender: u16,
@@ -3194,8 +4099,7 @@ fn verify_round_sig(
         participant: sender,
         reason: format!("{what} {kind} identity signature"),
     };
-    let pk = ctx
-        .peer_pubkeys
+    let pk = pubkeys
         .get(&sender)
         .ok_or_else(|| bad("unknown signer for"))?;
     let sig: [u8; 64] = hex::decode(sig_hex)
@@ -3207,6 +4111,27 @@ fn verify_round_sig(
         &sig,
     )
     .map_err(|_| bad("invalid (forged or altered relayed message)"))
+}
+
+#[cfg(test)]
+fn verify_round_sig(
+    ctx: &NodeContext,
+    kind: &str,
+    session_id: &str,
+    sender: u16,
+    digest: &[u8; 32],
+    sig_hex: &str,
+) -> MpcResult<()> {
+    let committee = committee_snapshot(ctx);
+    verify_round_sig_with(
+        ctx,
+        &committee.peer_pubkeys,
+        kind,
+        session_id,
+        sender,
+        digest,
+        sig_hex,
+    )
 }
 
 fn body_digest<T: Serialize>(body: &T) -> MpcResult<[u8; 32]> {
@@ -3233,15 +4158,17 @@ fn sign_round<T: Serialize>(
     Ok(SignedMsg { body, sig_hex })
 }
 
-fn verify_signed<T: Serialize>(
+fn verify_signed_with<T: Serialize>(
     ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
     kind: &str,
     session_id: &str,
     sender: u16,
     msg: &SignedMsg<T>,
 ) -> MpcResult<()> {
-    verify_round_sig(
+    verify_round_sig_with(
         ctx,
+        pubkeys,
         kind,
         session_id,
         sender,
@@ -3250,10 +4177,25 @@ fn verify_signed<T: Serialize>(
     )
 }
 
-/// Validates a relayed round: every committee member exactly once, consistent sender fields,
-/// and a valid identity signature by each sender over its own message.
-fn verify_signed_round<T: Serialize, const N: usize>(
+#[cfg(test)]
+fn verify_signed<T: Serialize>(
     ctx: &NodeContext,
+    kind: &str,
+    session_id: &str,
+    sender: u16,
+    msg: &SignedMsg<T>,
+) -> MpcResult<()> {
+    let committee = committee_snapshot(ctx);
+    verify_signed_with(ctx, &committee.peer_pubkeys, kind, session_id, sender, msg)
+}
+
+/// Validates a relayed round against `expected_senders` and `pubkeys`: every expected sender
+/// exactly once, consistent inner sender fields, and a valid identity signature per sender.
+#[allow(clippy::too_many_arguments)]
+fn verify_signed_round_with<T: Serialize, const N: usize>(
+    ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
+    expected_senders: &[u16],
     kind: &str,
     session_id: &str,
     msgs: &[SignedMsg<T>],
@@ -3263,7 +4205,7 @@ fn verify_signed_round<T: Serialize, const N: usize>(
     validate_round_senders(
         kind,
         msgs.iter().map(|m| sender_of(&m.body)),
-        &ctx.participants,
+        expected_senders,
     )?;
     for m in msgs {
         let sender = sender_of(&m.body);
@@ -3273,7 +4215,7 @@ fn verify_signed_round<T: Serialize, const N: usize>(
                 reason: format!("inconsistent sender fields in relayed {kind}"),
             });
         }
-        verify_signed(ctx, kind, session_id, sender, m)?;
+        verify_signed_with(ctx, pubkeys, kind, session_id, sender, m)?;
     }
     Ok(())
 }
@@ -3312,20 +4254,24 @@ fn make_echo(ctx: &NodeContext, kind: &str, session_id: &str, digest: &[u8; 32])
     }
 }
 
-/// Echo-broadcast consistency check: every committee member must have signed an echo of exactly
-/// the transcript digest this node received, otherwise the relaying coordinator equivocated.
-fn verify_echoes(
+/// Echo-broadcast consistency check against `expected_senders` and `pubkeys`: every expected
+/// participant must have signed an echo of exactly `own_digest`.
+fn verify_echoes_with(
     ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
+    expected_senders: &[u16],
     kind: &str,
     session_id: &str,
     own_digest: &[u8; 32],
     echoes: &[WireEcho],
 ) -> MpcResult<()> {
     let ek = echo_kind(kind);
-    validate_round_senders(&ek, echoes.iter().map(|e| e.sender), &ctx.participants)?;
+    validate_round_senders(&ek, echoes.iter().map(|e| e.sender), expected_senders)?;
     for e in echoes {
         let claimed = decode_hex_32(&e.digest_hex)?;
-        verify_round_sig(ctx, &ek, session_id, e.sender, &claimed, &e.sig_hex)?;
+        verify_round_sig_with(
+            ctx, pubkeys, &ek, session_id, e.sender, &claimed, &e.sig_hex,
+        )?;
         if claimed != *own_digest {
             return Err(MpcError::Verification(format!(
                 "echo-broadcast mismatch in {kind}: participant {} received a different relayed \
@@ -3335,6 +4281,26 @@ fn verify_echoes(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn verify_echoes(
+    ctx: &NodeContext,
+    kind: &str,
+    session_id: &str,
+    own_digest: &[u8; 32],
+    echoes: &[WireEcho],
+) -> MpcResult<()> {
+    let committee = committee_snapshot(ctx);
+    verify_echoes_with(
+        ctx,
+        &committee.peer_pubkeys,
+        &committee.participants,
+        kind,
+        session_id,
+        own_digest,
+        echoes,
+    )
 }
 
 type DkgR1Pkgs = (
@@ -3347,6 +4313,12 @@ type RefreshR1Pkgs = (
     Vec<RefreshRound1Package<Secp256k1>>,
     Vec<RefreshRound1Package<Ed25519>>,
     Vec<RefreshRound1Package<Bls12381G2>>,
+);
+
+type ReshareR1Pkgs = (
+    Vec<ReshareRound1Package<Secp256k1>>,
+    Vec<ReshareRound1Package<Ed25519>>,
+    Vec<ReshareRound1Package<Bls12381G2>>,
 );
 
 fn dkg_r1_pkgs(r1_all: &[SignedMsg<WireDkgR1Triple>]) -> MpcResult<DkgR1Pkgs> {
@@ -3383,6 +4355,43 @@ fn refresh_r1_pkgs(r1_all: &[SignedMsg<WireRefreshR1Triple>]) -> MpcResult<Refre
     ))
 }
 
+fn reshare_r1_pkgs(r1_all: &[SignedMsg<WireReshareR1Triple>]) -> MpcResult<ReshareR1Pkgs> {
+    Ok((
+        r1_all
+            .iter()
+            .map(|m| m.body.ecdsa.to_pkg::<Secp256k1>())
+            .collect::<MpcResult<Vec<_>>>()?,
+        r1_all
+            .iter()
+            .map(|m| m.body.ed25519.to_pkg::<Ed25519>())
+            .collect::<MpcResult<Vec<_>>>()?,
+        r1_all
+            .iter()
+            .map(|m| m.body.bls.to_pkg::<Bls12381G2>())
+            .collect::<MpcResult<Vec<_>>>()?,
+    ))
+}
+
+fn parse_curve_points<C: MpcCurve>(
+    hexes: &[String],
+    expected_len: usize,
+) -> MpcResult<Vec<C::Point>> {
+    if hexes.len() != expected_len {
+        return Err(MpcError::Protocol(format!(
+            "expected {expected_len} commitments, got {}",
+            hexes.len()
+        )));
+    }
+    hexes.iter().map(|h| C::point_from_hex(h)).collect()
+}
+
+fn union_sorted(a: &[u16], b: &[u16]) -> Vec<u16> {
+    let mut set = BTreeSet::new();
+    set.extend(a.iter().copied());
+    set.extend(b.iter().copied());
+    set.into_iter().collect()
+}
+
 // ===============================================================================================
 // Two-phase epoch switch (prepare / commit / cooperative termination)
 // ===============================================================================================
@@ -3403,8 +4412,9 @@ fn prepare_ack(ctx: &NodeContext, session_id: &str, fingerprint: &[u8; 32]) -> W
     }
 }
 
-fn verify_prepare_ack(
+fn verify_prepare_ack_with(
     ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
     session_id: &str,
     fingerprint: &[u8; 32],
     ack: &WirePrepareAck,
@@ -3415,8 +4425,9 @@ fn verify_prepare_ack(
             ack.sender
         )));
     }
-    verify_round_sig(
+    verify_round_sig_with(
         ctx,
+        pubkeys,
         KIND_EPOCH_PREPARE,
         session_id,
         ack.sender,
@@ -3425,10 +4436,23 @@ fn verify_prepare_ack(
     )
 }
 
-/// A commit certificate is a valid signed prepare acknowledgement of the same epoch from every
-/// committee member; no participant switches epochs without one.
-fn verify_commit_certificate(
+#[cfg(test)]
+fn verify_prepare_ack(
     ctx: &NodeContext,
+    session_id: &str,
+    fingerprint: &[u8; 32],
+    ack: &WirePrepareAck,
+) -> MpcResult<()> {
+    let committee = committee_snapshot(ctx);
+    verify_prepare_ack_with(ctx, &committee.peer_pubkeys, session_id, fingerprint, ack)
+}
+
+/// A commit certificate is a valid signed prepare acknowledgement of the same epoch from every
+/// target committee member; no participant switches epochs without one.
+fn verify_commit_certificate_with(
+    ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
+    expected_participants: &[u16],
     session_id: &str,
     fingerprint: &[u8; 32],
     acks: &[WirePrepareAck],
@@ -3436,12 +4460,46 @@ fn verify_commit_certificate(
     validate_round_senders(
         "epoch prepare acknowledgements",
         acks.iter().map(|a| a.sender),
-        &ctx.participants,
+        expected_participants,
     )?;
     for ack in acks {
-        verify_prepare_ack(ctx, session_id, fingerprint, ack)?;
+        verify_prepare_ack_with(ctx, pubkeys, session_id, fingerprint, ack)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn verify_commit_certificate(
+    ctx: &NodeContext,
+    session_id: &str,
+    fingerprint: &[u8; 32],
+    acks: &[WirePrepareAck],
+) -> MpcResult<()> {
+    let committee = committee_snapshot(ctx);
+    verify_commit_certificate_with(
+        ctx,
+        &committee.peer_pubkeys,
+        &committee.participants,
+        session_id,
+        fingerprint,
+        acks,
+    )
+}
+
+/// Returns the `(participants, pubkeys)` expected to sign the commit certificate of `pending`.
+fn pending_committee_keys(
+    current: &CommitteeView,
+    pending: &PendingEpoch,
+) -> MpcResult<(Vec<u16>, BTreeMap<u16, MeshIdentityPublic>)> {
+    if !pending.bundle.committee_peers.is_empty() {
+        let cv = CommitteeView::from_peers(
+            pending.bundle.threshold,
+            pending.bundle.committee_peers.clone(),
+        )?;
+        Ok((cv.participants, cv.peer_pubkeys))
+    } else {
+        Ok((current.participants.clone(), current.peer_pubkeys.clone()))
+    }
 }
 
 /// Phase 1: persists `bundle` as a staged epoch next to the untouched committed vault and returns
@@ -3494,12 +4552,20 @@ fn commit_pending_epoch(
     st: &mut NodeState,
     acks: Vec<WirePrepareAck>,
 ) -> MpcResult<u64> {
-    let (session_id, kind, fingerprint) = {
+    let (session_id, kind, fingerprint, next_committee) = {
         let p = st
             .pending
             .as_ref()
             .ok_or_else(|| MpcError::Protocol("no staged epoch to commit".into()))?;
-        (p.session_id.clone(), p.kind, p.fingerprint)
+        let next_cv = if !p.bundle.committee_peers.is_empty() {
+            Some(CommitteeView::from_peers(
+                p.bundle.threshold,
+                p.bundle.committee_peers.clone(),
+            )?)
+        } else {
+            None
+        };
+        (p.session_id.clone(), p.kind, p.fingerprint, next_cv)
     };
     let record = CommitRecord {
         session_id,
@@ -3520,9 +4586,12 @@ fn commit_pending_epoch(
         .ok_or_else(|| MpcError::Protocol("no staged epoch to commit".into()))?;
     let epoch = p.bundle.epoch;
     if p.kind != CeremonyKind::Refresh {
-        // A freshly (re-)keyed committee starts with an empty Beaver triple pool.
+        // A freshly (re-)keyed or reshared committee starts with an empty Beaver triple pool.
         st.triples.clear();
         st.triple_order.clear();
+    }
+    if let Some(cv) = next_committee {
+        st.committee = cv;
     }
     st.keys = Some(p.bundle);
     st.last_commit = Some(record);
@@ -3566,6 +4635,7 @@ fn ceremony_vote(
     }
     st.dkg_sessions.remove(session_id);
     st.refresh_sessions.remove(session_id);
+    st.reshare_sessions.remove(session_id);
     CeremonyVote::Aborted
 }
 
@@ -3578,9 +4648,11 @@ enum Resolution {
 }
 
 /// Deterministic cooperative termination: commit if anyone proves a commit (certificate) or all
-/// `n` participants are prepared; abort if any participant never prepared; otherwise wait.
-fn resolve_from_votes(
+/// target participants are prepared; abort if any participant never prepared; otherwise wait.
+fn resolve_from_votes_with(
     ctx: &NodeContext,
+    pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
+    expected_participants: &[u16],
     session_id: &str,
     fingerprint: &[u8; 32],
     own_ack: WirePrepareAck,
@@ -3591,14 +4663,23 @@ fn resolve_from_votes(
     for (id, vote) in votes {
         match vote {
             Ok(PeerResponse::Vote(CeremonyVote::Committed { acks: cert })) => {
-                if verify_commit_certificate(ctx, session_id, fingerprint, &cert).is_ok() {
+                if verify_commit_certificate_with(
+                    ctx,
+                    pubkeys,
+                    expected_participants,
+                    session_id,
+                    fingerprint,
+                    &cert,
+                )
+                .is_ok()
+                {
                     return Resolution::Commit(cert);
                 }
             }
             Ok(PeerResponse::Vote(CeremonyVote::Prepared { ack })) => {
                 if ack.sender == id
                     && !acks.iter().any(|a| a.sender == id)
-                    && verify_prepare_ack(ctx, session_id, fingerprint, &ack).is_ok()
+                    && verify_prepare_ack_with(ctx, pubkeys, session_id, fingerprint, &ack).is_ok()
                 {
                     acks.push(ack);
                 }
@@ -3610,17 +4691,46 @@ fn resolve_from_votes(
     if aborted {
         return Resolution::Abort;
     }
-    if verify_commit_certificate(ctx, session_id, fingerprint, &acks).is_ok() {
+    if verify_commit_certificate_with(
+        ctx,
+        pubkeys,
+        expected_participants,
+        session_id,
+        fingerprint,
+        &acks,
+    )
+    .is_ok()
+    {
         return Resolution::Commit(acks);
     }
     Resolution::Undecided
 }
 
-/// Resolves this node's staged epoch with the committee. Returns `Some(true)` if committed,
+#[cfg(test)]
+fn resolve_from_votes(
+    ctx: &NodeContext,
+    session_id: &str,
+    fingerprint: &[u8; 32],
+    own_ack: WirePrepareAck,
+    votes: Vec<(u16, MpcResult<PeerResponse>)>,
+) -> Resolution {
+    let committee = committee_snapshot(ctx);
+    resolve_from_votes_with(
+        ctx,
+        &committee.peer_pubkeys,
+        &committee.participants,
+        session_id,
+        fingerprint,
+        own_ack,
+        votes,
+    )
+}
+
+/// Resolves this node's staged epoch with the target committee. Returns `Some(true)` if committed,
 /// `Some(false)` if aborted, `None` if there is nothing to resolve or the outcome is not yet
 /// decidable (some participants unreachable).
 fn try_resolve_pending(ctx: &Arc<NodeContext>) -> MpcResult<Option<bool>> {
-    let (session_id, fingerprint, own_ack) = {
+    let (session_id, fingerprint, own_ack, target_committee) = {
         let mut st = lock_state(ctx);
         let Some(p) = st.pending.as_ref() else {
             return Ok(None);
@@ -3634,23 +4744,41 @@ fn try_resolve_pending(ctx: &Arc<NodeContext>) -> MpcResult<Option<bool>> {
             commit_pending_epoch(ctx, &mut st, rec.acks)?;
             return Ok(Some(true));
         }
+        let target = if !p.bundle.committee_peers.is_empty() {
+            CommitteeView::from_peers(p.bundle.threshold, p.bundle.committee_peers.clone())?
+        } else {
+            st.committee.clone()
+        };
         let ack = prepare_ack(ctx, &sid, &fp);
-        (sid, fp, ack)
+        (sid, fp, ack, target)
     };
-    let others: Vec<u16> = ctx
+    let others: Vec<u16> = target_committee
         .participants
         .iter()
         .copied()
         .filter(|&id| id != ctx.config.participant_id)
         .collect();
     let fingerprint_hex = hex::encode(fingerprint);
-    let votes = call_peers_parallel(ctx, &others, PEER_PROBE_CONNECT_TIMEOUT, |_| {
-        PeerRequest::CeremonyStatus {
+    let votes = call_peers_parallel_with_dir(
+        ctx,
+        &others,
+        &target_committee.peer_addrs,
+        &target_committee.peer_pubkeys,
+        PEER_PROBE_CONNECT_TIMEOUT,
+        |_| PeerRequest::CeremonyStatus {
             session_id: session_id.clone(),
             fingerprint_hex: fingerprint_hex.clone(),
-        }
-    });
-    let resolution = resolve_from_votes(ctx, &session_id, &fingerprint, own_ack, votes);
+        },
+    );
+    let resolution = resolve_from_votes_with(
+        ctx,
+        &target_committee.peer_pubkeys,
+        &target_committee.participants,
+        &session_id,
+        &fingerprint,
+        own_ack,
+        votes,
+    );
     let mut st = lock_state(ctx);
     let still_staged = st
         .pending
@@ -3856,7 +4984,8 @@ struct LivePeer {
 }
 
 fn discover_live_peers(ctx: &Arc<NodeContext>) -> Vec<LivePeer> {
-    let results = call_peers_parallel(ctx, &ctx.participants, PEER_PROBE_CONNECT_TIMEOUT, |_| {
+    let participants = committee_snapshot(ctx).participants;
+    let results = call_peers_parallel(ctx, &participants, PEER_PROBE_CONNECT_TIMEOUT, |_| {
         PeerRequest::Ping
     });
     let mut live = Vec::new();
@@ -3894,20 +5023,21 @@ fn begin_coordinated_ceremony(ctx: &NodeContext) -> MpcResult<MutexGuard<'_, ()>
             Ok(p.into_inner())
         }
         Err(TryLockError::WouldBlock) => Err(MpcError::Protocol(
-            "another key ceremony (DKG / re-key / refresh) is already being coordinated by this \
-             node; retry after it finishes"
+            "another key ceremony (DKG / re-key / refresh / reshare) is already being coordinated \
+             by this node; retry after it finishes"
                 .into(),
         )),
     }
 }
 
-/// Relays one round to every participant and collects each participant's signed echo.
+/// Relays one round to every participant in `targets` and collects each participant's signed echo.
 fn collect_echoes(
     ctx: &Arc<NodeContext>,
+    targets: &[u16],
     make_req: impl Fn() -> PeerRequest,
 ) -> MpcResult<Vec<WireEcho>> {
-    let mut echoes = Vec::with_capacity(ctx.participants.len());
-    for &id in &ctx.participants {
+    let mut echoes = Vec::with_capacity(targets.len());
+    for &id in targets {
         match call_peer(ctx, id, make_req())? {
             PeerResponse::Echo(e) if e.sender == id => echoes.push(e),
             _ => return Err(MpcError::Protocol(format!("unexpected echo from {id}"))),
@@ -3926,13 +5056,14 @@ struct PreparedEpoch {
     acks: Vec<WirePrepareAck>,
 }
 
-/// Phase 1 across the committee: every participant must stage the identical epoch.
+/// Phase 1 across `targets`: every participant must stage the identical epoch.
 fn prepare_all(
     ctx: &Arc<NodeContext>,
+    targets: &[u16],
     make_req: impl Fn() -> PeerRequest,
 ) -> MpcResult<PreparedEpoch> {
     let mut agreed: Option<PreparedEpoch> = None;
-    for &id in &ctx.participants {
+    for &id in targets {
         let PeerResponse::Prepared(p) = call_peer(ctx, id, make_req())? else {
             return Err(MpcError::Protocol(format!(
                 "unexpected prepare response from {id}"
@@ -3973,10 +5104,15 @@ fn prepare_all(
     agreed.ok_or_else(|| MpcError::Protocol("empty committee".into()))
 }
 
-/// Phase 2 across the committee. Returns participants that did not confirm the commit (they
-/// hold the staged epoch and finish it themselves once reachable).
-fn commit_all(ctx: &Arc<NodeContext>, session_id: &str, prepared: &PreparedEpoch) -> Vec<u16> {
-    call_peers_parallel(ctx, &ctx.participants, PEER_CONNECT_TIMEOUT, |_| {
+/// Phase 2 across `targets`. Returns participants that did not confirm the commit (they hold the
+/// staged epoch and finish it themselves once reachable).
+fn commit_all(
+    ctx: &Arc<NodeContext>,
+    targets: &[u16],
+    session_id: &str,
+    prepared: &PreparedEpoch,
+) -> Vec<u16> {
+    call_peers_parallel(ctx, targets, PEER_CONNECT_TIMEOUT, |_| {
         PeerRequest::CeremonyCommit {
             session_id: session_id.to_owned(),
             fingerprint_hex: prepared.fingerprint_hex.clone(),
@@ -3991,8 +5127,8 @@ fn commit_all(ctx: &Arc<NodeContext>, session_id: &str, prepared: &PreparedEpoch
 
 /// Best-effort abort: unprepared participants drop the session; prepared ones resolve the
 /// outcome with the committee.
-fn abort_ceremony(ctx: &Arc<NodeContext>, session_id: &str) {
-    let _ = call_peers_parallel(ctx, &ctx.participants, PEER_PROBE_CONNECT_TIMEOUT, |_| {
+fn abort_ceremony(ctx: &Arc<NodeContext>, targets: &[u16], session_id: &str) {
+    let _ = call_peers_parallel(ctx, targets, PEER_PROBE_CONNECT_TIMEOUT, |_| {
         PeerRequest::CeremonyAbort {
             session_id: session_id.to_owned(),
         }
@@ -4004,7 +5140,7 @@ fn abort_ceremony(ctx: &Arc<NodeContext>, session_id: &str) {
 /// accepts after its own operator armed it (`POST /v1/mpc/rekey/arm`).
 fn orchestrate_dkg(ctx: &Arc<NodeContext>, rekey: bool) -> MpcResult<serde_json::Value> {
     let _ceremony = begin_coordinated_ceremony(ctx)?;
-    let local_epoch = {
+    let (committee, local_epoch) = {
         let st = lock_state(ctx);
         if let Some(p) = &st.pending {
             return Err(staged_refusal(p));
@@ -4012,7 +5148,7 @@ fn orchestrate_dkg(ctx: &Arc<NodeContext>, rekey: bool) -> MpcResult<serde_json:
         if !rekey {
             ensure_no_existing_keys(ctx, &st)?;
         }
-        st.keys.as_ref().map(|k| k.epoch)
+        (st.committee.clone(), st.keys.as_ref().map(|k| k.epoch))
     };
     let epoch = match (rekey, local_epoch) {
         (false, _) => 0,
@@ -4041,19 +5177,19 @@ fn orchestrate_dkg(ctx: &Arc<NodeContext>, rekey: bool) -> MpcResult<serde_json:
         }
     }
     let session_id = random_session_id("dkg")?;
-    let prepared = match run_dkg_rounds(ctx, &session_id, epoch) {
+    let prepared = match run_dkg_rounds(ctx, &committee.participants, &session_id, epoch) {
         Ok(p) => p,
         Err(e) => {
-            abort_ceremony(ctx, &session_id);
+            abort_ceremony(ctx, &committee.participants, &session_id);
             return Err(e);
         }
     };
-    let commit_pending_on = commit_all(ctx, &session_id, &prepared);
+    let commit_pending_on = commit_all(ctx, &committee.participants, &session_id, &prepared);
     Ok(serde_json::json!({
         "dkg": true,
         "epoch": prepared.epoch,
-        "threshold": ctx.config.threshold,
-        "participants": ctx.participants,
+        "threshold": committee.threshold,
+        "participants": committee.participants,
         "key_fingerprint": prepared.fingerprint_hex,
         "commit_pending_on": commit_pending_on,
         "domains": {
@@ -4068,11 +5204,12 @@ fn orchestrate_dkg(ctx: &Arc<NodeContext>, rekey: bool) -> MpcResult<serde_json:
 /// and staging on every participant.
 fn run_dkg_rounds(
     ctx: &Arc<NodeContext>,
+    participants: &[u16],
     session_id: &str,
     epoch: u64,
 ) -> MpcResult<PreparedEpoch> {
-    let mut r1_all = Vec::with_capacity(ctx.participants.len());
-    for &id in &ctx.participants {
+    let mut r1_all = Vec::with_capacity(participants.len());
+    for &id in participants {
         match call_peer(
             ctx,
             id,
@@ -4085,11 +5222,11 @@ fn run_dkg_rounds(
             _ => return Err(MpcError::Protocol("unexpected DkgStart response".into())),
         }
     }
-    let echoes = collect_echoes(ctx, || PeerRequest::DkgDistribute {
+    let echoes = collect_echoes(ctx, participants, || PeerRequest::DkgDistribute {
         session_id: session_id.to_owned(),
         r1_all: r1_all.clone(),
     })?;
-    for &id in &ctx.participants {
+    for &id in participants {
         call_peer(
             ctx,
             id,
@@ -4099,21 +5236,21 @@ fn run_dkg_rounds(
             },
         )?;
     }
-    prepare_all(ctx, || PeerRequest::DkgFinalize {
+    prepare_all(ctx, participants, || PeerRequest::DkgFinalize {
         session_id: session_id.to_owned(),
     })
 }
 
 fn orchestrate_refresh(ctx: &Arc<NodeContext>, new_threshold: u16) -> MpcResult<serde_json::Value> {
-    if new_threshold != ctx.config.threshold {
-        return Err(MpcError::ThresholdChangeRejected {
-            old: ctx.config.threshold,
-            new: new_threshold,
-        });
-    }
     let _ceremony = begin_coordinated_ceremony(ctx)?;
-    let base_fingerprint_hex = {
+    let (committee, base_fingerprint_hex) = {
         let st = lock_state(ctx);
+        if new_threshold != st.committee.threshold {
+            return Err(MpcError::ThresholdChangeRejected {
+                old: st.committee.threshold,
+                new: new_threshold,
+            });
+        }
         if let Some(p) = &st.pending {
             return Err(staged_refusal(p));
         }
@@ -4121,18 +5258,23 @@ fn orchestrate_refresh(ctx: &Arc<NodeContext>, new_threshold: u16) -> MpcResult<
             .keys
             .as_ref()
             .ok_or_else(|| MpcError::Protocol("node has no keys to refresh".into()))?;
-        hex::encode(key_fingerprint(keys))
+        (st.committee.clone(), hex::encode(key_fingerprint(keys)))
     };
     let session_id = random_session_id("refresh")?;
-    let prepared = match run_refresh_rounds(ctx, &session_id, new_threshold, &base_fingerprint_hex)
-    {
+    let prepared = match run_refresh_rounds(
+        ctx,
+        &committee.participants,
+        &session_id,
+        new_threshold,
+        &base_fingerprint_hex,
+    ) {
         Ok(p) => p,
         Err(e) => {
-            abort_ceremony(ctx, &session_id);
+            abort_ceremony(ctx, &committee.participants, &session_id);
             return Err(e);
         }
     };
-    let commit_pending_on = commit_all(ctx, &session_id, &prepared);
+    let commit_pending_on = commit_all(ctx, &committee.participants, &session_id, &prepared);
     Ok(serde_json::json!({
         "refreshed": true,
         "epoch": prepared.epoch,
@@ -4149,12 +5291,13 @@ fn orchestrate_refresh(ctx: &Arc<NodeContext>, new_threshold: u16) -> MpcResult<
 /// Refresh rounds up to (and including) phase 1, all from the same committed base epoch.
 fn run_refresh_rounds(
     ctx: &Arc<NodeContext>,
+    participants: &[u16],
     session_id: &str,
     new_threshold: u16,
     base_fingerprint_hex: &str,
 ) -> MpcResult<PreparedEpoch> {
-    let mut r1_all = Vec::with_capacity(ctx.participants.len());
-    for &id in &ctx.participants {
+    let mut r1_all = Vec::with_capacity(participants.len());
+    for &id in participants {
         match call_peer(
             ctx,
             id,
@@ -4172,11 +5315,11 @@ fn run_refresh_rounds(
             }
         }
     }
-    let echoes = collect_echoes(ctx, || PeerRequest::RefreshDistribute {
+    let echoes = collect_echoes(ctx, participants, || PeerRequest::RefreshDistribute {
         session_id: session_id.to_owned(),
         r1_all: r1_all.clone(),
     })?;
-    for &id in &ctx.participants {
+    for &id in participants {
         call_peer(
             ctx,
             id,
@@ -4186,14 +5329,385 @@ fn run_refresh_rounds(
             },
         )?;
     }
-    prepare_all(ctx, || PeerRequest::RefreshFinalize {
+    prepare_all(ctx, participants, || PeerRequest::RefreshFinalize {
         session_id: session_id.to_owned(),
     })
 }
 
+/// Merges peer endpoints across the current committee, `old_peers`, and `new_peers`, ensuring
+/// pinned dealer public keys are never silently substituted and every member of `required_ids`
+/// resolves to a valid `(addr, MeshIdentityPublic)`.
+fn build_reshare_peer_dir(
+    current: &CommitteeView,
+    old_peers: &[PeerEntry],
+    new_peers: &[PeerEntry],
+    dealers: &[u16],
+    required_ids: &[u16],
+) -> MpcResult<(BTreeMap<u16, String>, BTreeMap<u16, MeshIdentityPublic>)> {
+    let mut addrs = current.peer_addrs.clone();
+    let mut pubkeys = current.peer_pubkeys.clone();
+    for entry in old_peers.iter().chain(new_peers.iter()) {
+        let pk = MeshIdentityPublic::from_str_hex(&entry.public_key).map_err(|e| {
+            MpcError::InvalidParameters(format!(
+                "invalid reshare peer {} public_key: {e}",
+                entry.participant_id
+            ))
+        })?;
+        if dealers.contains(&entry.participant_id)
+            && let Some(pinned) = current.peer_pubkeys.get(&entry.participant_id)
+            && pinned != &pk
+        {
+            return Err(MpcError::Verification(format!(
+                "reshare plan mismatches pinned identity public key for dealer {}",
+                entry.participant_id
+            )));
+        }
+        if let Some(existing) = pubkeys.get(&entry.participant_id)
+            && existing != &pk
+        {
+            return Err(MpcError::InvalidParameters(format!(
+                "conflicting identity public key for participant {} in reshare plan",
+                entry.participant_id
+            )));
+        }
+        addrs.insert(entry.participant_id, entry.addr.clone());
+        pubkeys.insert(entry.participant_id, pk);
+    }
+    for &id in required_ids {
+        if !addrs.contains_key(&id) || !pubkeys.contains_key(&id) {
+            return Err(MpcError::InvalidParameters(format!(
+                "reshare plan missing peer endpoint/public_key for participant {id}"
+            )));
+        }
+    }
+    Ok((addrs, pubkeys))
+}
+
+/// Coordinates a live dynamic committee reshare `(t_old, old_committee) -> (t_new, new_committee)`
+/// preserving all 3 group root public keys bit-for-bit across membership and threshold changes.
+///
+/// Requires `plan.confirm == true`, `plan.target_epoch == current_epoch + 1`, and every
+/// participating peer in `dealers ∪ new_participants` to have been locally armed via
+/// `POST /v1/mpc/reshare/arm`.
+fn orchestrate_reshare(ctx: &Arc<NodeContext>, plan: &ResharePlan) -> MpcResult<serde_json::Value> {
+    if !plan.confirm {
+        return Err(MpcError::InvalidParameters(
+            "reshare requires explicit confirmation (\"confirm\": true)".into(),
+        ));
+    }
+    let _ceremony = begin_coordinated_ceremony(ctx)?;
+    let new_committee = CommitteeView::from_peers(plan.new_threshold, plan.new_peers.clone())?;
+
+    let (
+        old_committee,
+        old_threshold,
+        old_participants,
+        old_ecdsa_commits,
+        old_ed_commits,
+        old_bls_commits,
+        orig_k1_hex,
+        orig_ed_hex,
+        orig_bls_hex,
+    ) = {
+        let st = lock_state(ctx);
+        if let Some(p) = &st.pending {
+            return Err(staged_refusal(p));
+        }
+        let keys = st.keys.as_ref().ok_or_else(|| {
+            MpcError::Protocol("coordinator node holds no keys to reshare".into())
+        })?;
+        if keys.epoch.checked_add(1) != Some(plan.target_epoch) {
+            return Err(MpcError::InvalidParameters(format!(
+                "reshare epoch guard failed: target_epoch {} != current epoch + 1 ({})",
+                plan.target_epoch,
+                keys.epoch.saturating_add(1)
+            )));
+        }
+        if let Some(ot) = plan.old_threshold
+            && ot != keys.threshold
+        {
+            return Err(MpcError::InvalidParameters(format!(
+                "reshare old_threshold {ot} != committed threshold {}",
+                keys.threshold
+            )));
+        }
+        crate::curve::validate_signer_set(&plan.dealers, keys.threshold, &keys.participants)?;
+        let orig_k1_hex = Secp256k1::point_to_hex(&keys.ecdsa.group_public_key);
+        let orig_ed_hex = Ed25519::point_to_hex(&keys.ed25519.group_public_key);
+        let orig_bls_hex = Bls12381G2::point_to_hex(&keys.bls.group_public_key);
+        if let Some(rk) = &plan.expected_root_keys
+            && (rk.ecdsa_hex != orig_k1_hex
+                || rk.ed25519_hex != orig_ed_hex
+                || rk.bls_hex != orig_bls_hex)
+        {
+            return Err(MpcError::Verification(
+                "reshare expected_root_keys do not match committed group root public keys".into(),
+            ));
+        }
+        (
+            st.committee.clone(),
+            keys.threshold,
+            keys.participants.clone(),
+            keys.ecdsa
+                .feldman_commitments
+                .iter()
+                .map(Secp256k1::point_to_hex)
+                .collect::<Vec<_>>(),
+            keys.ed25519
+                .feldman_commitments
+                .iter()
+                .map(Ed25519::point_to_hex)
+                .collect::<Vec<_>>(),
+            keys.bls
+                .feldman_commitments
+                .iter()
+                .map(Bls12381G2::point_to_hex)
+                .collect::<Vec<_>>(),
+            orig_k1_hex,
+            orig_ed_hex,
+            orig_bls_hex,
+        )
+    };
+
+    let all_participants = union_sorted(&plan.dealers, &new_committee.participants);
+    let (all_addrs, all_pubkeys) = build_reshare_peer_dir(
+        &old_committee,
+        &plan.old_peers,
+        &plan.new_peers,
+        &plan.dealers,
+        &all_participants,
+    )?;
+
+    let session_id = random_session_id("reshare")?;
+    let prepared = match run_reshare_rounds(
+        ctx,
+        &session_id,
+        plan,
+        old_threshold,
+        &old_participants,
+        &new_committee.participants,
+        &all_participants,
+        &all_addrs,
+        &all_pubkeys,
+        &old_ecdsa_commits,
+        &old_ed_commits,
+        &old_bls_commits,
+    ) {
+        Ok(p) => {
+            if p.ecdsa_pk_hex != orig_k1_hex
+                || p.ed25519_pk_hex != orig_ed_hex
+                || p.bls_pk_hex != orig_bls_hex
+            {
+                let _ = call_peers_parallel_with_dir(
+                    ctx,
+                    &all_participants,
+                    &all_addrs,
+                    &all_pubkeys,
+                    PEER_PROBE_CONNECT_TIMEOUT,
+                    |_| PeerRequest::CeremonyAbort {
+                        session_id: session_id.clone(),
+                    },
+                );
+                return Err(MpcError::Verification(
+                    "reshare staged divergent group root public keys; aborted".into(),
+                ));
+            }
+            p
+        }
+        Err(e) => {
+            let _ = call_peers_parallel_with_dir(
+                ctx,
+                &all_participants,
+                &all_addrs,
+                &all_pubkeys,
+                PEER_PROBE_CONNECT_TIMEOUT,
+                |_| PeerRequest::CeremonyAbort {
+                    session_id: session_id.clone(),
+                },
+            );
+            return Err(e);
+        }
+    };
+
+    let commit_pending_on: Vec<u16> = call_peers_parallel_with_dir(
+        ctx,
+        &all_participants,
+        &all_addrs,
+        &all_pubkeys,
+        PEER_CONNECT_TIMEOUT,
+        |_| PeerRequest::CeremonyCommit {
+            session_id: session_id.clone(),
+            fingerprint_hex: prepared.fingerprint_hex.clone(),
+            acks: prepared.acks.clone(),
+        },
+    )
+    .into_iter()
+    .filter(|(_, r)| !matches!(r, Ok(PeerResponse::Committed { .. })))
+    .map(|(id, _)| id)
+    .collect();
+
+    Ok(serde_json::json!({
+        "reshared": true,
+        "epoch": prepared.epoch,
+        "old_threshold": old_threshold,
+        "new_threshold": plan.new_threshold,
+        "dealers": plan.dealers,
+        "participants": new_committee.participants,
+        "key_fingerprint": prepared.fingerprint_hex,
+        "commit_pending_on": commit_pending_on,
+        "domains": {
+            "0_secp256k1": prepared.ecdsa_pk_hex,
+            "1_ed25519": prepared.ed25519_pk_hex,
+            "2_bls12381_g2": prepared.bls_pk_hex,
+        }
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reshare_rounds(
+    ctx: &Arc<NodeContext>,
+    session_id: &str,
+    plan: &ResharePlan,
+    old_threshold: u16,
+    old_participants: &[u16],
+    new_participants: &[u16],
+    all_participants: &[u16],
+    all_addrs: &BTreeMap<u16, String>,
+    all_pubkeys: &BTreeMap<u16, MeshIdentityPublic>,
+    old_ecdsa_commits: &[String],
+    old_ed_commits: &[String],
+    old_bls_commits: &[String],
+) -> MpcResult<PreparedEpoch> {
+    let call_one = |id: u16, req: PeerRequest| -> MpcResult<PeerResponse> {
+        if id == ctx.config.participant_id {
+            handle_peer_rpc(ctx, id, req)
+        } else {
+            let addr = all_addrs
+                .get(&id)
+                .ok_or_else(|| MpcError::Protocol(format!("missing addr for peer {id}")))?;
+            let pk = all_pubkeys
+                .get(&id)
+                .ok_or_else(|| MpcError::Protocol(format!("missing pubkey for peer {id}")))?;
+            call_peer_at(ctx, id, addr, pk, req, PEER_CONNECT_TIMEOUT)
+        }
+    };
+
+    // Round 1: start reshare on all participants in dealers ∪ new_participants; collect signed
+    // dealer commitments from every dealer.
+    let mut r1_all = Vec::with_capacity(plan.dealers.len());
+    for &id in all_participants {
+        let resp = call_one(
+            id,
+            PeerRequest::ReshareStart {
+                session_id: session_id.to_owned(),
+                target_epoch: plan.target_epoch,
+                old_threshold,
+                old_participants: old_participants.to_vec(),
+                dealers: plan.dealers.clone(),
+                new_threshold: plan.new_threshold,
+                new_peers: plan.new_peers.clone(),
+                old_ecdsa_commitments_hex: old_ecdsa_commits.to_vec(),
+                old_ed25519_commitments_hex: old_ed_commits.to_vec(),
+                old_bls_commitments_hex: old_bls_commits.to_vec(),
+            },
+        )?;
+        match (plan.dealers.contains(&id), resp) {
+            (true, PeerResponse::ReshareR1(Some(m))) if m.body.sender == id => r1_all.push(m),
+            (false, PeerResponse::ReshareR1(None)) => {}
+            _ => {
+                return Err(MpcError::Protocol(format!(
+                    "unexpected ReshareStart response from participant {id}"
+                )));
+            }
+        }
+    }
+
+    // Echo broadcast of Round 1 commitments across dealers ∪ new_participants.
+    let mut echoes = Vec::with_capacity(all_participants.len());
+    for &id in all_participants {
+        match call_one(
+            id,
+            PeerRequest::ReshareDistribute {
+                session_id: session_id.to_owned(),
+                r1_all: r1_all.clone(),
+            },
+        )? {
+            PeerResponse::Echo(e) if e.sender == id => echoes.push(e),
+            _ => {
+                return Err(MpcError::Protocol(format!(
+                    "unexpected reshare echo from {id}"
+                )));
+            }
+        }
+    }
+
+    // Confirm echoes on all participants; dealers deliver private sub-shares directly P2P to
+    // every member of new_participants.
+    for &id in all_participants {
+        call_one(
+            id,
+            PeerRequest::ReshareEchoConfirm {
+                session_id: session_id.to_owned(),
+                echoes: echoes.clone(),
+            },
+        )?;
+    }
+
+    // Phase 1 Prepare: every new committee member Feldman-verifies all dealer sub-shares, stages
+    // the new encrypted vault, and returns its signed prepare ack.
+    let mut agreed: Option<PreparedEpoch> = None;
+    for &id in new_participants {
+        let PeerResponse::Prepared(p) = call_one(
+            id,
+            PeerRequest::ReshareFinalize {
+                session_id: session_id.to_owned(),
+            },
+        )?
+        else {
+            return Err(MpcError::Protocol(format!(
+                "unexpected reshare prepare response from {id}"
+            )));
+        };
+        if p.ack.sender != id {
+            return Err(MpcError::Protocol(format!(
+                "reshare prepare ack from {id} names {}",
+                p.ack.sender
+            )));
+        }
+        match &mut agreed {
+            None => {
+                agreed = Some(PreparedEpoch {
+                    epoch: p.epoch,
+                    fingerprint_hex: p.ack.fingerprint_hex.clone(),
+                    ecdsa_pk_hex: p.ecdsa_pk_hex,
+                    ed25519_pk_hex: p.ed25519_pk_hex,
+                    bls_pk_hex: p.bls_pk_hex,
+                    acks: vec![p.ack],
+                });
+            }
+            Some(a) => {
+                if a.epoch != p.epoch
+                    || a.fingerprint_hex != p.ack.fingerprint_hex
+                    || a.ecdsa_pk_hex != p.ecdsa_pk_hex
+                    || a.ed25519_pk_hex != p.ed25519_pk_hex
+                    || a.bls_pk_hex != p.bls_pk_hex
+                {
+                    return Err(MpcError::Verification(
+                        "new committee participants staged divergent reshared key epochs; aborting"
+                            .into(),
+                    ));
+                }
+                a.acks.push(p.ack);
+            }
+        }
+    }
+    agreed.ok_or_else(|| MpcError::Protocol("empty new committee".into()))
+}
+
 fn orchestrate_one_triple(ctx: &Arc<NodeContext>) -> MpcResult<[u8; 32]> {
+    let participants = committee_snapshot(ctx).participants;
     let session_id = random_session_id("triple")?;
-    for &id in &ctx.participants {
+    for &id in &participants {
         call_peer(
             ctx,
             id,
@@ -4202,7 +5716,7 @@ fn orchestrate_one_triple(ctx: &Arc<NodeContext>) -> MpcResult<[u8; 32]> {
             },
         )?;
     }
-    for &id in &ctx.participants {
+    for &id in &participants {
         call_peer(
             ctx,
             id,
@@ -4211,8 +5725,8 @@ fn orchestrate_one_triple(ctx: &Arc<NodeContext>) -> MpcResult<[u8; 32]> {
             },
         )?;
     }
-    let mut all_commits = Vec::with_capacity(ctx.participants.len());
-    for &id in &ctx.participants {
+    let mut all_commits = Vec::with_capacity(participants.len());
+    for &id in &participants {
         match call_peer(
             ctx,
             id,
@@ -4228,9 +5742,9 @@ fn orchestrate_one_triple(ctx: &Arc<NodeContext>) -> MpcResult<[u8; 32]> {
             }
         }
     }
-    let mut rho_shares = Vec::with_capacity(ctx.participants.len());
-    let mut echoes = Vec::with_capacity(ctx.participants.len());
-    for &id in &ctx.participants {
+    let mut rho_shares = Vec::with_capacity(participants.len());
+    let mut echoes = Vec::with_capacity(participants.len());
+    for &id in &participants {
         match call_peer(
             ctx,
             id,
@@ -4251,7 +5765,7 @@ fn orchestrate_one_triple(ctx: &Arc<NodeContext>) -> MpcResult<[u8; 32]> {
         }
     }
     let mut committed_id: Option<[u8; 32]> = None;
-    for &id in &ctx.participants {
+    for &id in &participants {
         match call_peer(
             ctx,
             id,
@@ -4362,13 +5876,25 @@ fn orchestrate_sign(
     request_key: Option<String>,
     eosio_canonical: bool,
 ) -> MpcResult<SignedResponse> {
-    let (epoch, fingerprint_hex, root_k1, root_ed, ed_pks, root_bls, bls_pks) = {
+    let (
+        committee_threshold,
+        committee_participants,
+        epoch,
+        fingerprint_hex,
+        root_k1,
+        root_ed,
+        ed_pks,
+        root_bls,
+        bls_pks,
+    ) = {
         let st = lock_state(ctx);
         let keys = st
             .keys
             .as_ref()
             .ok_or_else(|| MpcError::Protocol("coordinator node has no keys".into()))?;
         (
+            keys.threshold,
+            keys.participants.clone(),
             keys.epoch,
             hex::encode(key_fingerprint(keys)),
             keys.ecdsa.group_public_key,
@@ -4387,7 +5913,7 @@ fn orchestrate_sign(
             p.has_keys && p.key_fingerprint_hex.as_deref() == Some(fingerprint_hex.as_str())
         })
         .collect();
-    let t = usize::from(ctx.config.threshold);
+    let t = usize::from(committee_threshold);
     if ready.len() < t {
         return Err(MpcError::Protocol(format!(
             "only {} live peers hold this node's key epoch {epoch}, need threshold {t}",
@@ -4530,8 +6056,8 @@ fn orchestrate_sign(
             let sig = frost_aggregate_and_verify(
                 &root_ed,
                 &ed_pks,
-                ctx.config.threshold,
-                &ctx.participants,
+                committee_threshold,
+                &committee_participants,
                 &coms,
                 &sig_shares,
                 payload_bytes,
@@ -4593,8 +6119,8 @@ fn orchestrate_sign(
             let enc = ckd_combine_and_verify(
                 &root_bls,
                 &bls_pks,
-                ctx.config.threshold,
-                &ctx.participants,
+                committee_threshold,
+                &committee_participants,
                 &signers,
                 &app_id,
                 &caller_key,
@@ -4708,6 +6234,17 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
             }
         }
         ("POST", "/v1/mpc/rekey/arm") => http_rekey_arm(ctx, &body),
+        ("POST", "/v1/mpc/reshare/arm") => http_reshare_arm(ctx, &body),
+        ("POST", "/v1/mpc/reshare") => match serde_json::from_slice::<ResharePlan>(&body) {
+            Ok(plan) => match orchestrate_reshare(ctx, &plan) {
+                Ok(v) => (200, v),
+                Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+            },
+            Err(e) => (
+                400,
+                serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+            ),
+        },
         ("POST", "/v1/mpc/refresh") => {
             #[derive(Deserialize)]
             struct Req {
@@ -4765,10 +6302,9 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
             }
             match serde_json::from_slice::<Req>(&body) {
                 Ok(r) => {
-                    let targets: Vec<u16> = ctx
-                        .participants
-                        .iter()
-                        .copied()
+                    let participants = committee_snapshot(ctx).participants;
+                    let targets: Vec<u16> = participants
+                        .into_iter()
                         .filter(|&id| !peer_in_backoff(ctx, id))
                         .collect();
                     let replies =
@@ -4865,6 +6401,220 @@ fn http_rekey_arm(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_json::Valu
     )
 }
 
+/// `POST /v1/mpc/reshare/arm`: the local operator authorizes this node to participate in exactly
+/// one dynamic committee reshare matching the supplied [`ResharePlan`] (requiring `confirm: true`,
+/// monotonic `target_epoch == current + 1` on keyed nodes, and pinned `expected_root_keys` on
+/// brand-new joining nodes).
+fn http_reshare_arm(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_json::Value) {
+    let plan: ResharePlan = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+            );
+        }
+    };
+    if !plan.confirm {
+        return (
+            400,
+            serde_json::json!({ "error": "reshare arm requires explicit confirmation (\"confirm\": true)" }),
+        );
+    }
+    let new_committee = match CommitteeView::from_peers(plan.new_threshold, plan.new_peers.clone())
+    {
+        Ok(cv) => cv,
+        Err(e) => return (400, serde_json::json!({ "error": e.to_string() })),
+    };
+    let my_id = ctx.config.participant_id;
+    if new_committee.participants.contains(&my_id)
+        && new_committee.peer_pubkeys.get(&my_id) != Some(&ctx.identity_secret.public_key())
+    {
+        return (
+            400,
+            serde_json::json!({
+                "error": "local identity_secret does not match self entry in reshare new_peers"
+            }),
+        );
+    }
+
+    let mut st = lock_state(ctx);
+    if let Some(p) = &st.pending {
+        return (
+            400,
+            serde_json::json!({ "error": staged_refusal(p).to_string() }),
+        );
+    }
+
+    let (old_threshold, expected_root_k1, expected_root_ed, expected_root_bls) = if let Some(keys) =
+        &st.keys
+    {
+        if keys.epoch.checked_add(1) != Some(plan.target_epoch) {
+            return (
+                400,
+                serde_json::json!({
+                    "error": format!(
+                        "reshare target_epoch must be current epoch + 1 ({})",
+                        keys.epoch.saturating_add(1)
+                    )
+                }),
+            );
+        }
+        if let Some(ot) = plan.old_threshold
+            && ot != keys.threshold
+        {
+            return (
+                400,
+                serde_json::json!({
+                    "error": format!(
+                        "reshare old_threshold {ot} != current threshold {}",
+                        keys.threshold
+                    )
+                }),
+            );
+        }
+        if let Err(e) =
+            crate::curve::validate_signer_set(&plan.dealers, keys.threshold, &keys.participants)
+        {
+            return (400, serde_json::json!({ "error": e.to_string() }));
+        }
+        let rk_k1 = keys.ecdsa.group_public_key;
+        let rk_ed = keys.ed25519.group_public_key;
+        let rk_bls = keys.bls.group_public_key;
+        if let Some(rk) = &plan.expected_root_keys {
+            let parsed_ok = Secp256k1::point_from_hex(&rk.ecdsa_hex).ok() == Some(rk_k1)
+                && Ed25519::point_from_hex(&rk.ed25519_hex).ok() == Some(rk_ed)
+                && Bls12381G2::point_from_hex(&rk.bls_hex).ok() == Some(rk_bls);
+            if !parsed_ok {
+                return (
+                    400,
+                    serde_json::json!({
+                        "error": "reshare expected_root_keys mismatch this node's committed root public keys"
+                    }),
+                );
+            }
+        }
+        (keys.threshold, rk_k1, rk_ed, rk_bls)
+    } else {
+        if ctx.vault_path.exists() {
+            return (
+                400,
+                serde_json::json!({
+                    "error": "refusing to arm reshare as joining node: an unloaded vault file exists on disk"
+                }),
+            );
+        }
+        if plan.target_epoch == 0 {
+            return (
+                400,
+                serde_json::json!({ "error": "reshare target_epoch must be >= 1" }),
+            );
+        }
+        if !new_committee.participants.contains(&my_id) || plan.dealers.contains(&my_id) {
+            return (
+                400,
+                serde_json::json!({
+                    "error": "joining node without existing vault must be a non-dealer member of new_peers"
+                }),
+            );
+        }
+        let Some(ot) = plan.old_threshold else {
+            return (
+                400,
+                serde_json::json!({
+                    "error": "joining node requires old_threshold in reshare arm plan"
+                }),
+            );
+        };
+        if let Err(e) = validate_committee(ot, &plan.dealers) {
+            return (400, serde_json::json!({ "error": e.to_string() }));
+        }
+        let Some(rk) = &plan.expected_root_keys else {
+            return (
+                400,
+                serde_json::json!({
+                    "error": "joining node requires pinned expected_root_keys in reshare arm plan"
+                }),
+            );
+        };
+        let (k1, ed, bls) = match (
+            Secp256k1::point_from_hex(&rk.ecdsa_hex),
+            Ed25519::point_from_hex(&rk.ed25519_hex),
+            Bls12381G2::point_from_hex(&rk.bls_hex),
+        ) {
+            (Ok(k1), Ok(ed), Ok(bls))
+                if k1 != Secp256k1::identity()
+                    && ed != Ed25519::identity()
+                    && bls != Bls12381G2::identity() =>
+            {
+                (k1, ed, bls)
+            }
+            _ => {
+                return (
+                    400,
+                    serde_json::json!({ "error": "invalid or identity expected_root_keys" }),
+                );
+            }
+        };
+        (ot, k1, ed, bls)
+    };
+
+    let is_dealer = plan.dealers.contains(&my_id);
+    let is_recipient = new_committee.participants.contains(&my_id);
+    if !is_dealer && !is_recipient {
+        return (
+            400,
+            serde_json::json!({
+                "error": format!("participant {my_id} is neither a dealer nor a new_peers member in this reshare plan")
+            }),
+        );
+    }
+
+    let all_participants = union_sorted(&plan.dealers, &new_committee.participants);
+    let (all_peer_addrs, all_peer_pubkeys) = match build_reshare_peer_dir(
+        &st.committee,
+        &plan.old_peers,
+        &plan.new_peers,
+        &plan.dealers,
+        &all_participants,
+    ) {
+        Ok(dir) => dir,
+        Err(e) => return (400, serde_json::json!({ "error": e.to_string() })),
+    };
+
+    let role = match (is_dealer, is_recipient) {
+        (true, true) => "dealer_and_recipient",
+        (true, false) => "dealer_only",
+        (false, true) => "recipient_only",
+        (false, false) => unreachable!(),
+    };
+    st.reshare_arm = Some(ReshareArm {
+        target_epoch: plan.target_epoch,
+        old_threshold,
+        dealers: plan.dealers.clone(),
+        new_threshold: plan.new_threshold,
+        new_peers: plan.new_peers.clone(),
+        all_peer_addrs,
+        all_peer_pubkeys,
+        expected_root_k1,
+        expected_root_ed,
+        expected_root_bls,
+        expires_at: Instant::now() + REKEY_ARM_TTL,
+    });
+    (
+        200,
+        serde_json::json!({
+            "armed": true,
+            "target_epoch": plan.target_epoch,
+            "role": role,
+            "dealers": plan.dealers,
+            "new_threshold": plan.new_threshold,
+            "new_participants": new_committee.participants,
+            "expires_in_secs": REKEY_ARM_TTL.as_secs(),
+        }),
+    )
+}
+
 fn http_status(ctx: &Arc<NodeContext>) -> (u16, serde_json::Value) {
     let reachable_peers: Vec<u16> = discover_live_peers(ctx).into_iter().map(|p| p.id).collect();
     let st = lock_state(ctx);
@@ -4905,8 +6655,8 @@ fn http_status(ctx: &Arc<NodeContext>) -> (u16, serde_json::Value) {
         participant_id: ctx.config.participant_id,
         cluster_id: ctx.config.cluster_id.clone(),
         chain_id: ctx.chain_id.to_string(),
-        threshold: ctx.config.threshold,
-        participants: ctx.participants.clone(),
+        threshold: st.committee.threshold,
+        participants: st.committee.participants.clone(),
         has_keys,
         epoch,
         domains,
@@ -5380,6 +7130,7 @@ mod tests {
             threshold: 2,
             participants: p.to_vec(),
             epoch,
+            committee_peers: Vec::new(),
             ecdsa: k1[0].clone(),
             ed25519: ed[0].clone(),
             bls: bls[0].clone(),
@@ -5615,10 +7366,11 @@ mod tests {
         session: &str,
     ) -> Vec<SignedMsg<WireTripleCommits>> {
         let my_id = ctx.config.participant_id;
-        let t = ctx.config.threshold;
+        let committee = committee_snapshot(ctx);
+        let t = committee.threshold;
         let mut sess = new_triple_session();
         let mut commits = Vec::new();
-        for &sender in &ctx.participants {
+        for &sender in &committee.participants {
             let mut polys = Vec::new();
             let mut hexes = Vec::new();
             for _ in 0..5 {
@@ -6158,6 +7910,7 @@ mod tests {
                 threshold: 2,
                 participants: vec![1, 2, 3],
                 epoch: k1.epoch,
+                committee_peers: Vec::new(),
                 ecdsa: k1,
                 ed25519: ed,
                 bls,
@@ -6528,10 +8281,11 @@ mod tests {
         // This node's own votes.
         {
             let mut st = lock_state(&ctx);
+            let pubkeys = st.committee.peer_pubkeys.clone();
             let CeremonyVote::Prepared { ack } = ceremony_vote(&ctx, &mut st, "r1", &fp_new) else {
                 panic!("expected prepared vote");
             };
-            assert!(verify_prepare_ack(&ctx, "r1", &fp_new, &ack).is_ok());
+            assert!(verify_prepare_ack_with(&ctx, &pubkeys, "r1", &fp_new, &ack).is_ok());
             assert!(matches!(
                 ceremony_vote(&ctx, &mut st, "r1", &fp_old),
                 CeremonyVote::Aborted
@@ -6959,6 +8713,348 @@ mod tests {
             assert!(err.to_string().contains("budget exhausted"), "{err}");
         }
         assert!(saw_canonical_first && saw_noncanonical_first);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------- Dynamic Committee Resharing -------------------------
+
+    fn five_peers() -> Vec<PeerEntry> {
+        (1u16..=5)
+            .map(|id| PeerEntry {
+                participant_id: id,
+                addr: format!("127.0.0.1:{}", 21000 + id),
+                public_key: peer_secret(id).public_key().to_prefixed_hex(),
+            })
+            .collect()
+    }
+
+    fn root_keys_of(b: &NodeKeyBundle) -> ReshareRootKeys {
+        ReshareRootKeys {
+            ecdsa_hex: Secp256k1::point_to_hex(&b.ecdsa.group_public_key),
+            ed25519_hex: Ed25519::point_to_hex(&b.ed25519.group_public_key),
+            bls_hex: Bls12381G2::point_to_hex(&b.bls.group_public_key),
+        }
+    }
+
+    #[test]
+    fn reshare_control_routes_require_bearer_auth_confirm_epoch_guard_and_toml_plan_roundtrip() {
+        let dir = test_dir("reshare-guards");
+        let ctx = test_ctx(&dir);
+        assert!(route_requires_admin(&ctx, "POST", "/v1/mpc/reshare/arm"));
+        assert!(route_requires_admin(&ctx, "POST", "/v1/mpc/reshare"));
+
+        let c = committee(0);
+        let rk = root_keys_of(&c[0]);
+        let mine = c.into_iter().next().unwrap();
+        save_encrypted_vault(&ctx.vault_path, &ctx.vault_passphrase, &mine).unwrap();
+        lock_state(&ctx).keys = Some(mine);
+
+        let peers5 = five_peers();
+        let mut plan = ResharePlan {
+            target_epoch: 1,
+            old_threshold: Some(2),
+            dealers: vec![1, 2, 3],
+            new_threshold: 3,
+            new_peers: peers5.clone(),
+            old_peers: Vec::new(),
+            expected_root_keys: Some(rk.clone()),
+            confirm: false,
+        };
+
+        // TOML serialization round-trip used by `antelope-mpc reshare-arm/exec --plan`.
+        let toml_text = toml::to_string_pretty(&plan).unwrap();
+        let from_toml: ResharePlan = toml::from_str(&toml_text).unwrap();
+        assert_eq!(from_toml, plan);
+
+        // Missing confirm=true is rejected on both arm and execute.
+        let (code, body) = http_reshare_arm(&ctx, &serde_json::to_vec(&plan).unwrap());
+        assert_eq!(code, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("confirm"));
+        assert!(orchestrate_reshare(&ctx, &plan).is_err());
+
+        // Wrong target_epoch (replay of 0 or skip to 2) is rejected.
+        plan.confirm = true;
+        plan.target_epoch = 0;
+        assert_eq!(
+            http_reshare_arm(&ctx, &serde_json::to_vec(&plan).unwrap()).0,
+            400
+        );
+        plan.target_epoch = 2;
+        assert_eq!(
+            http_reshare_arm(&ctx, &serde_json::to_vec(&plan).unwrap()).0,
+            400
+        );
+
+        // Mismatched expected_root_keys is rejected.
+        plan.target_epoch = 1;
+        let mut bad_rk = rk.clone();
+        bad_rk.ecdsa_hex = Secp256k1::point_to_hex(&Secp256k1::generator());
+        plan.expected_root_keys = Some(bad_rk);
+        assert_eq!(
+            http_reshare_arm(&ctx, &serde_json::to_vec(&plan).unwrap()).0,
+            400
+        );
+
+        // Valid plan arms once cleanly.
+        plan.expected_root_keys = Some(rk);
+        let (code, resp) = http_reshare_arm(&ctx, &serde_json::to_vec(&plan).unwrap());
+        assert_eq!(code, 200, "{resp}");
+        assert_eq!(resp["armed"], true);
+        assert_eq!(resp["role"], "dealer_and_recipient");
+
+        // Unarmed peer refuses ReshareStart without touching state or vault.
+        lock_state(&ctx).reshare_arm = None;
+        let err = handle_peer_rpc(
+            &ctx,
+            2,
+            PeerRequest::ReshareStart {
+                session_id: "unarmed".into(),
+                target_epoch: 1,
+                old_threshold: 2,
+                old_participants: vec![1, 2, 3],
+                dealers: vec![1, 2, 3],
+                new_threshold: 3,
+                new_peers: peers5,
+                old_ecdsa_commitments_hex: Vec::new(),
+                old_ed25519_commitments_hex: Vec::new(),
+                old_bls_commitments_hex: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not been locally armed"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cheating_reshare_dealer_subshare_is_caught_and_rejected_without_mutating_vault() {
+        let dir = test_dir("reshare-cheat");
+        let ctx = test_ctx(&dir);
+        let c = committee(0);
+        let rk = root_keys_of(&c[0]);
+        save_encrypted_vault(&ctx.vault_path, &ctx.vault_passphrase, &c[0]).unwrap();
+        let vault_bytes_before = fs::read(&ctx.vault_path).unwrap();
+        let old_fp = key_fingerprint(&c[0]);
+        lock_state(&ctx).keys = Some(NodeKeyBundle {
+            participant_id: 1,
+            threshold: 2,
+            participants: vec![1, 2, 3],
+            epoch: 0,
+            committee_peers: five_peers()[..3].to_vec(),
+            ecdsa: c[0].ecdsa.clone(),
+            ed25519: c[0].ed25519.clone(),
+            bls: c[0].bls.clone(),
+        });
+
+        let peers5 = five_peers();
+        let plan = ResharePlan {
+            target_epoch: 1,
+            old_threshold: Some(2),
+            dealers: vec![1, 2, 3],
+            new_threshold: 3,
+            new_peers: peers5.clone(),
+            old_peers: Vec::new(),
+            expected_root_keys: Some(rk),
+            confirm: true,
+        };
+        let (code, resp) = http_reshare_arm(&ctx, &serde_json::to_vec(&plan).unwrap());
+        assert_eq!(code, 200, "{resp}");
+
+        let session = "reshare-cheat-session";
+        let old_k1_c: Vec<String> = c[0]
+            .ecdsa
+            .feldman_commitments
+            .iter()
+            .map(Secp256k1::point_to_hex)
+            .collect();
+        let old_ed_c: Vec<String> = c[0]
+            .ed25519
+            .feldman_commitments
+            .iter()
+            .map(Ed25519::point_to_hex)
+            .collect();
+        let old_bls_c: Vec<String> = c[0]
+            .bls
+            .feldman_commitments
+            .iter()
+            .map(Bls12381G2::point_to_hex)
+            .collect();
+
+        // Start reshare on participant 1.
+        let PeerResponse::ReshareR1(Some(r1_p1)) = handle_peer_rpc(
+            &ctx,
+            2,
+            PeerRequest::ReshareStart {
+                session_id: session.into(),
+                target_epoch: 1,
+                old_threshold: 2,
+                old_participants: vec![1, 2, 3],
+                dealers: vec![1, 2, 3],
+                new_threshold: 3,
+                new_peers: peers5,
+                old_ecdsa_commitments_hex: old_k1_c,
+                old_ed25519_commitments_hex: old_ed_c,
+                old_bls_commitments_hex: old_bls_c,
+            },
+        )
+        .unwrap() else {
+            panic!("expected ReshareR1 from dealer 1");
+        };
+
+        // Construct honest dealers 2 and 3 in-process to produce valid signed Round 1 broadcasts.
+        let params_k1 =
+            ReshareParams::from_old_share(&c[0].ecdsa, vec![1, 2, 3], 3, vec![1, 2, 3, 4, 5])
+                .unwrap();
+        let params_ed =
+            ReshareParams::from_old_share(&c[0].ed25519, vec![1, 2, 3], 3, vec![1, 2, 3, 4, 5])
+                .unwrap();
+        let params_bls =
+            ReshareParams::from_old_share(&c[0].bls, vec![1, 2, 3], 3, vec![1, 2, 3, 4, 5])
+                .unwrap();
+
+        let d2_k1 = ReshareDealer::new(c[1].ecdsa.clone(), params_k1.clone()).unwrap();
+        let d2_ed = ReshareDealer::new(c[1].ed25519.clone(), params_ed.clone()).unwrap();
+        let d2_bls = ReshareDealer::new(c[1].bls.clone(), params_bls.clone()).unwrap();
+        let d3_k1 = ReshareDealer::new(c[2].ecdsa.clone(), params_k1).unwrap();
+        let d3_ed = ReshareDealer::new(c[2].ed25519.clone(), params_ed).unwrap();
+        let d3_bls = ReshareDealer::new(c[2].bls.clone(), params_bls).unwrap();
+
+        let r1_p2 = sign_as(
+            &ctx,
+            2,
+            KIND_RESHARE_R1,
+            session,
+            WireReshareR1Triple {
+                sender: 2,
+                ecdsa: WireReshareR1Single::from_pkg(&d2_k1.round1_package()),
+                ed25519: WireReshareR1Single::from_pkg(&d2_ed.round1_package()),
+                bls: WireReshareR1Single::from_pkg(&d2_bls.round1_package()),
+            },
+        );
+        let r1_p3 = sign_as(
+            &ctx,
+            3,
+            KIND_RESHARE_R1,
+            session,
+            WireReshareR1Triple {
+                sender: 3,
+                ecdsa: WireReshareR1Single::from_pkg(&d3_k1.round1_package()),
+                ed25519: WireReshareR1Single::from_pkg(&d3_ed.round1_package()),
+                bls: WireReshareR1Single::from_pkg(&d3_bls.round1_package()),
+            },
+        );
+        let r1_all = vec![r1_p1, r1_p2, r1_p3];
+
+        // Relay Round 1 and collect participant 1's echo.
+        let PeerResponse::Echo(echo1) = handle_peer_rpc(
+            &ctx,
+            2,
+            PeerRequest::ReshareDistribute {
+                session_id: session.into(),
+                r1_all: r1_all.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected echo");
+        };
+        let digest = decode_hex_32(&echo1.digest_hex).unwrap();
+        let echoes = vec![
+            echo1,
+            echo_as(&ctx, 2, KIND_RESHARE_R1, session, &digest),
+            echo_as(&ctx, 3, KIND_RESHARE_R1, session, &digest),
+            echo_as(&ctx, 4, KIND_RESHARE_R1, session, &digest),
+            echo_as(&ctx, 5, KIND_RESHARE_R1, session, &digest),
+        ];
+
+        // Confirm echoes on participant 1 (it will self-deliver its own sub-share, and fail on
+        // remote TCP to 2..5 since no servers listen, so instead simulate echo confirmation +
+        // deliver dealer 1, 2, 3 sub-shares directly with dealer 2 corrupting its ECDSA sub-share!).
+        let (r1_k1, r1_ed, r1_bls) = reshare_r1_pkgs(&r1_all).unwrap();
+        let (p1_k1, p1_ed, p1_bls) = {
+            let mut st = lock_state(&ctx);
+            let sess = st.reshare_sessions.get_mut(session).unwrap();
+            verify_echoes_with(
+                &ctx,
+                &sess.peer_pubkeys,
+                &sess.all_participants,
+                KIND_RESHARE_R1,
+                session,
+                &digest,
+                &echoes,
+            )
+            .unwrap();
+            sess.echo_confirmed = true;
+            let pk1 = sess
+                .dealer_ecdsa
+                .as_ref()
+                .unwrap()
+                .round2_packages(&r1_k1)
+                .unwrap();
+            let ped = sess
+                .dealer_ed25519
+                .as_ref()
+                .unwrap()
+                .round2_packages(&r1_ed)
+                .unwrap();
+            let pbls = sess
+                .dealer_bls
+                .as_ref()
+                .unwrap()
+                .round2_packages(&r1_bls)
+                .unwrap();
+            (pk1[0].share, ped[0].share, pbls[0].share)
+        };
+        let p2_k1 = d2_k1.round2_packages(&r1_k1).unwrap()[0].share + Secp256k1::scalar_one(); // CHEATING!
+        let p2_ed = d2_ed.round2_packages(&r1_ed).unwrap()[0].share;
+        let p2_bls = d2_bls.round2_packages(&r1_bls).unwrap()[0].share;
+        let p3_k1 = d3_k1.round2_packages(&r1_k1).unwrap()[0].share;
+        let p3_ed = d3_ed.round2_packages(&r1_ed).unwrap()[0].share;
+        let p3_bls = d3_bls.round2_packages(&r1_bls).unwrap()[0].share;
+
+        for (sender, sk1, sed, sbls) in [
+            (1u16, p1_k1, p1_ed, p1_bls),
+            (2u16, p2_k1, p2_ed, p2_bls),
+            (3u16, p3_k1, p3_ed, p3_bls),
+        ] {
+            handle_peer_rpc(
+                &ctx,
+                sender,
+                PeerRequest::DeliverReshareShare {
+                    session_id: session.into(),
+                    ecdsa_share_hex: Secp256k1::scalar_to_hex(&sk1),
+                    ed25519_share_hex: Ed25519::scalar_to_hex(&sed),
+                    bls_share_hex: Bls12381G2::scalar_to_hex(&sbls),
+                },
+            )
+            .unwrap();
+        }
+
+        // ReshareFinalize MUST catch cheating dealer 2 and leave vault & keys completely untouched!
+        let err = handle_peer_rpc(
+            &ctx,
+            2,
+            PeerRequest::ReshareFinalize {
+                session_id: session.into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, MpcError::Misbehavior { participant: 2, ref reason } if reason.contains("Feldman")),
+            "expected Feldman misbehavior blame on dealer 2, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&ctx.vault_path).unwrap(),
+            vault_bytes_before,
+            "cheating dealer MUST NOT mutate vault on disk"
+        );
+        assert!(!pending_vault_path(&ctx.vault_path).exists());
+        assert!(!pending_meta_path(&ctx.vault_path).exists());
+        {
+            let st = lock_state(&ctx);
+            assert!(st.pending.is_none());
+            assert_eq!(st.committee.threshold, 2);
+            assert_eq!(st.committee.participants, vec![1, 2, 3]);
+            assert_eq!(st.keys.as_ref().map(key_fingerprint), Some(old_fp));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,7 +6,7 @@
 //! | Module | Purpose |
 //! | --- | --- |
 //! | [`kdf`] | Chain-ID-bound, caller-isolated SHA3-256 tweak / `app_id` derivation + child keys |
-//! | [`dkg`] | Shamir/Feldman dealer split, dealerless 2-round Pedersen DKG, proactive refresh |
+//! | [`dkg`] | Shamir/Feldman split, 2-round Pedersen DKG, proactive refresh, dynamic resharing |
 //! | [`ecdsa_threshold`] | Domain 0: presignature-free 3-round `t-of-n` secp256k1 ECDSA (Beaver triples) |
 //! | [`frost_ed25519`] | Domain 1: RFC 9591 FROST(Ed25519, SHA-512) 2-round `t-of-n` signing |
 //! | [`ckd_bls`] | Domain 2: 1-round BLS12-381 publicly verifiable confidential key derivation |

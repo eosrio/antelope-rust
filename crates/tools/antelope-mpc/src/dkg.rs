@@ -1,13 +1,14 @@
 //! `t-of-n` Shamir/Feldman split, dealerless 2-round Pedersen DKG (with Schnorr PoK),
-//! and proactive key share refresh (`GHSA-wgq8-vr6r-mqxm` compliant).
+//! proactive key share refresh (`GHSA-wgq8-vr6r-mqxm` compliant), and verifiable dynamic
+//! committee resharing `(t_old, old_committee) -> (t_new, new_committee)`.
 //!
 //! Generic over [`MpcCurve`] so `Secp256k1`, `Ed25519`, and `Bls12381G2` share the exact
-//! same verified polynomial, Feldman commitment, and proactive refresh logic.
+//! same verified polynomial, Feldman commitment, proactive refresh, and resharing logic.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::curve::{MpcCurve, lagrange_at_zero, sum_points};
+use crate::curve::{MpcCurve, lagrange_at_zero, sum_points, validate_signer_set};
 use crate::error::{MpcError, MpcResult};
 
 /// Maximum committee size supported (`1..=255`).
@@ -15,6 +16,7 @@ pub const MAX_COMMITTEE_SIZE: usize = 255;
 
 const DKG_POK_DST: &[u8] = b"antelope-mpc/dkg/pok/v1";
 const REFRESH_POK_DST: &[u8] = b"antelope-mpc/refresh/pok/v1";
+const RESHARE_POK_DST: &[u8] = b"antelope-mpc/reshare/pok/v1";
 
 /// Validates `(threshold, participants)`: `1 <= threshold <= participants.len() <= 255`,
 /// all IDs non-zero and strictly ascending.
@@ -956,6 +958,639 @@ pub fn proactive_refresh<C: MpcCurve>(
         .collect()
 }
 
+// ===============================================================================================
+// Dynamic committee resharing: (t_old, old_committee) -> (t_new, new_committee)
+// ===============================================================================================
+
+fn reshare_pok_context<C: MpcCurve>(
+    old_group_pk: &C::Point,
+    dealers: &[u16],
+    new_threshold: u16,
+    new_participants: &[u16],
+) -> Vec<u8> {
+    let pk_bytes = C::point_to_bytes(old_group_pk);
+    let mut ctx = Vec::with_capacity(
+        RESHARE_POK_DST.len() + pk_bytes.len() + 6 + (dealers.len() + new_participants.len()) * 2,
+    );
+    ctx.extend_from_slice(RESHARE_POK_DST);
+    ctx.extend_from_slice(&pk_bytes);
+    ctx.extend_from_slice(&(dealers.len() as u16).to_be_bytes());
+    for &d in dealers {
+        ctx.extend_from_slice(&d.to_be_bytes());
+    }
+    ctx.extend_from_slice(&new_threshold.to_be_bytes());
+    ctx.extend_from_slice(&(new_participants.len() as u16).to_be_bytes());
+    for &p in new_participants {
+        ctx.extend_from_slice(&p.to_be_bytes());
+    }
+    ctx
+}
+
+/// Public parameters agreed by all old dealers and new recipients of a dynamic committee reshare
+/// `(old_threshold, old_participants, old_epoch) -> (new_threshold, new_participants, old_epoch + 1)`.
+///
+/// The group root public key `old_group_public_key == old_feldman_commitments[0]` is preserved
+/// bit-for-bit across the membership and threshold transition while all newly issued shares lie on
+/// a fresh, cryptographically independent degree-`(new_threshold - 1)` polynomial.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReshareParams<C: MpcCurve> {
+    /// Old committee reconstruction threshold `t_old`.
+    pub old_threshold: u16,
+    /// Ordered old committee participant IDs.
+    pub old_participants: Vec<u16>,
+    /// Old key epoch (`target_epoch = old_epoch + 1`).
+    pub old_epoch: u64,
+    /// Invariant root group public key `Y = x * G`.
+    pub old_group_public_key: C::Point,
+    /// Authoritative Feldman commitments of the old epoch (`len == old_threshold`, `C_0 == Y`).
+    pub old_feldman_commitments: Vec<C::Point>,
+    /// Qualifying subset of old committee members dealing sub-shares (`|dealers| >= old_threshold`).
+    pub dealers: Vec<u16>,
+    /// New committee reconstruction threshold `t_new`.
+    pub new_threshold: u16,
+    /// Ordered new committee participant IDs.
+    pub new_participants: Vec<u16>,
+}
+
+impl<C: MpcCurve> fmt::Debug for ReshareParams<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReshareParams")
+            .field("curve", &C::KIND)
+            .field("old_threshold", &self.old_threshold)
+            .field("old_participants", &self.old_participants)
+            .field("old_epoch", &self.old_epoch)
+            .field(
+                "old_group_public_key",
+                &C::point_to_hex(&self.old_group_public_key),
+            )
+            .field("dealers", &self.dealers)
+            .field("new_threshold", &self.new_threshold)
+            .field("new_participants", &self.new_participants)
+            .finish()
+    }
+}
+
+impl<C: MpcCurve> ReshareParams<C> {
+    /// Builds and validates [`ReshareParams`] from an existing committee member's verified share.
+    pub fn from_old_share(
+        old_share: &KeyShare<C>,
+        dealers: Vec<u16>,
+        new_threshold: u16,
+        new_participants: Vec<u16>,
+    ) -> MpcResult<Self> {
+        old_share.verify_feldman()?;
+        let params = Self {
+            old_threshold: old_share.threshold,
+            old_participants: old_share.participants.clone(),
+            old_epoch: old_share.epoch,
+            old_group_public_key: old_share.group_public_key,
+            old_feldman_commitments: old_share.feldman_commitments.clone(),
+            dealers,
+            new_threshold,
+            new_participants,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Target epoch produced by this reshare (`old_epoch + 1`).
+    pub fn target_epoch(&self) -> MpcResult<u64> {
+        self.old_epoch
+            .checked_add(1)
+            .ok_or_else(|| MpcError::Protocol("epoch overflow during reshare".into()))
+    }
+
+    /// Validates committee bounds, dealer quorum, subgroup validity, and Lagrange consistency
+    /// `Σ_{i ∈ dealers} λ_i(0) * Y_i == old_group_public_key`.
+    pub fn validate(&self) -> MpcResult<u64> {
+        validate_committee(self.old_threshold, &self.old_participants)?;
+        validate_committee(self.new_threshold, &self.new_participants)?;
+        validate_signer_set(&self.dealers, self.old_threshold, &self.old_participants)?;
+        let target_epoch = self.target_epoch()?;
+
+        if self.old_feldman_commitments.len() != usize::from(self.old_threshold) {
+            return Err(MpcError::Verification(format!(
+                "expected {} old Feldman commitments, got {}",
+                self.old_threshold,
+                self.old_feldman_commitments.len()
+            )));
+        }
+        if self.old_group_public_key == C::identity()
+            || !C::is_valid_subgroup_point(&self.old_group_public_key)
+        {
+            return Err(MpcError::Verification(
+                "old group public key must be a valid non-identity subgroup element".into(),
+            ));
+        }
+        for (idx, pt) in self.old_feldman_commitments.iter().enumerate() {
+            if !C::is_valid_subgroup_point(pt) {
+                return Err(MpcError::Verification(format!(
+                    "old Feldman commitment C_{idx} is not in prime-order subgroup"
+                )));
+            }
+        }
+        if self.old_feldman_commitments[0] != self.old_group_public_key {
+            return Err(MpcError::Verification(
+                "old Feldman commitment C_0 != old_group_public_key".into(),
+            ));
+        }
+        let mut recon = C::identity();
+        for &dealer_id in &self.dealers {
+            let lambda = lagrange_at_zero::<C>(dealer_id, &self.dealers)?;
+            let y_i = eval_commitments::<C>(&self.old_feldman_commitments, dealer_id);
+            recon = recon + y_i * lambda;
+        }
+        if recon != self.old_group_public_key {
+            return Err(MpcError::Verification(
+                "Lagrange combination of old dealer public shares mismatches old_group_public_key"
+                    .into(),
+            ));
+        }
+        Ok(target_epoch)
+    }
+
+    /// Evaluates dealer `dealer_id`'s old public key share `Y_i` from `old_feldman_commitments`.
+    pub fn old_public_key_share(&self, dealer_id: u16) -> MpcResult<C::Point> {
+        if !self.old_participants.contains(&dealer_id) {
+            return Err(MpcError::InvalidParameters(format!(
+                "participant {dealer_id} is not in old committee {:?}",
+                self.old_participants
+            )));
+        }
+        Ok(eval_commitments::<C>(
+            &self.old_feldman_commitments,
+            dealer_id,
+        ))
+    }
+}
+
+/// Round 1 broadcast package emitted by an old committee dealer `sender ∈ dealers` during dynamic
+/// committee resharing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReshareRound1Package<C: MpcCurve> {
+    /// Old dealer participant ID.
+    pub sender: u16,
+    /// Feldman commitments `C_{i,0} .. C_{i,new_threshold-1}` where `C_{i,0} = λ_i^D(0) * Y_i`.
+    pub commitments: Vec<C::Point>,
+    /// Schnorr PoK of `a_{i,0} = λ_i^D(0) * s_i` bound to all reshare parameters and `target_epoch`.
+    pub pok: SchnorrPok<C>,
+}
+
+/// Round 2 private point-to-point sub-share package `g_sender(recipient)` delivered from an old
+/// dealer to a new committee recipient (secret scalar zeroized on `Drop`).
+pub type ReshareRound2Package<C> = DkgRound2Package<C>;
+
+/// Verifies every old dealer's Round 1 resharing commitments, Lagrange-weighted constant term
+/// `C_{i,0} == λ_i^D(0) * Y_i`, subgroup validity, degree preservation, and Schnorr PoK.
+pub fn verify_reshare_round1<'a, C: MpcCurve>(
+    round1: &'a [ReshareRound1Package<C>],
+    params: &ReshareParams<C>,
+) -> MpcResult<BTreeMap<u16, &'a ReshareRound1Package<C>>> {
+    let target_epoch = params.validate()?;
+    if round1.len() != params.dealers.len() {
+        return Err(MpcError::Protocol(format!(
+            "expected {} reshare round-1 dealer broadcasts, got {}",
+            params.dealers.len(),
+            round1.len()
+        )));
+    }
+    let pok_dst = reshare_pok_context::<C>(
+        &params.old_group_public_key,
+        &params.dealers,
+        params.new_threshold,
+        &params.new_participants,
+    );
+    let mut map = BTreeMap::new();
+    for pkg in round1 {
+        if !params.dealers.contains(&pkg.sender) {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: "unknown dealer in reshare round 1".into(),
+            });
+        }
+        if map.insert(pkg.sender, pkg).is_some() {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: "duplicate reshare round-1 broadcast".into(),
+            });
+        }
+        if pkg.commitments.len() != usize::from(params.new_threshold) {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: format!(
+                    "expected {} reshare commitments, got {}",
+                    params.new_threshold,
+                    pkg.commitments.len()
+                ),
+            });
+        }
+        for (idx, pt) in pkg.commitments.iter().enumerate() {
+            if !C::is_valid_subgroup_point(pt) {
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: format!("reshare commitment C_{idx} has small-order/invalid subgroup"),
+                });
+            }
+        }
+        let lambda = lagrange_at_zero::<C>(pkg.sender, &params.dealers)?;
+        let expected_c0 =
+            eval_commitments::<C>(&params.old_feldman_commitments, pkg.sender) * lambda;
+        if pkg.commitments[0] != expected_c0 {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: "reshare commitment C_0 does not match Lagrange-weighted old public share"
+                    .into(),
+            });
+        }
+        if params.new_threshold >= 2
+            && pkg
+                .commitments
+                .last()
+                .is_some_and(|last| *last == C::identity())
+        {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: "reshare highest-degree commitment is identity (degree collapse)".into(),
+            });
+        }
+        if !pkg
+            .pok
+            .verify(&pok_dst, target_epoch, pkg.sender, &pkg.commitments[0])
+        {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: "invalid Schnorr proof of knowledge on reshare C_0".into(),
+            });
+        }
+    }
+
+    let combined_c0 = sum_points::<C>(params.dealers.iter().map(|id| map[id].commitments[0]));
+    if combined_c0 != params.old_group_public_key {
+        return Err(MpcError::Verification(
+            "combined reshare C_0 mismatches old_group_public_key".into(),
+        ));
+    }
+    if params.new_threshold >= 2 {
+        let top = usize::from(params.new_threshold) - 1;
+        let combined_top =
+            sum_points::<C>(params.dealers.iter().map(|id| map[id].commitments[top]));
+        if combined_top == C::identity() {
+            return Err(MpcError::Verification(
+                "combined reshare highest-degree commitment collapsed to identity".into(),
+            ));
+        }
+    }
+    Ok(map)
+}
+
+/// Stateful old-committee dealer (`dealer_id ∈ params.dealers`) dealing verified degree-`(t_new-1)`
+/// sub-shares of its Lagrange-weighted secret `λ_i^D(0) * s_i` to every new committee participant.
+pub struct ReshareDealer<C: MpcCurve> {
+    dealer_id: u16,
+    params: ReshareParams<C>,
+    coeffs: Vec<C::Scalar>,
+    commitments: Vec<C::Point>,
+    pok: SchnorrPok<C>,
+}
+
+impl<C: MpcCurve> Drop for ReshareDealer<C> {
+    fn drop(&mut self) {
+        for c in &mut self.coeffs {
+            C::zeroize_scalar(c);
+        }
+    }
+}
+
+impl<C: MpcCurve> ReshareDealer<C> {
+    /// Initializes an old dealer from its verified `old_share` and agreed `params`.
+    pub fn new(old_share: KeyShare<C>, params: ReshareParams<C>) -> MpcResult<Self> {
+        let target_epoch = params.validate()?;
+        old_share.verify_feldman()?;
+        if old_share.threshold != params.old_threshold
+            || old_share.participants != params.old_participants
+            || old_share.epoch != params.old_epoch
+            || old_share.group_public_key != params.old_group_public_key
+            || old_share.feldman_commitments != params.old_feldman_commitments
+        {
+            return Err(MpcError::InvalidParameters(
+                "old key share metadata does not match reshare parameters".into(),
+            ));
+        }
+        if !params.dealers.contains(&old_share.participant_id) {
+            return Err(MpcError::InvalidParameters(format!(
+                "participant {} is not in reshare dealer set {:?}",
+                old_share.participant_id, params.dealers
+            )));
+        }
+
+        let lambda = lagrange_at_zero::<C>(old_share.participant_id, &params.dealers)?;
+        let a0 = lambda * old_share.secret_share();
+        let mut coeffs = Vec::with_capacity(usize::from(params.new_threshold));
+        coeffs.push(a0);
+        for _ in 1..params.new_threshold {
+            coeffs.push(C::random_nonzero_scalar()?);
+        }
+        let commitments: Vec<C::Point> = coeffs.iter().map(|c| C::mul_base(c)).collect();
+        let expected_c0 =
+            eval_commitments::<C>(&params.old_feldman_commitments, old_share.participant_id)
+                * lambda;
+        if commitments[0] != expected_c0 {
+            for c in &mut coeffs {
+                C::zeroize_scalar(c);
+            }
+            return Err(MpcError::Verification(
+                "dealer weighted share commitment C_0 failed self-check".into(),
+            ));
+        }
+
+        let pok_dst = reshare_pok_context::<C>(
+            &params.old_group_public_key,
+            &params.dealers,
+            params.new_threshold,
+            &params.new_participants,
+        );
+        let pok = match SchnorrPok::<C>::prove(
+            &pok_dst,
+            target_epoch,
+            old_share.participant_id,
+            coeffs[0],
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                for c in &mut coeffs {
+                    C::zeroize_scalar(c);
+                }
+                return Err(e);
+            }
+        };
+
+        Ok(Self {
+            dealer_id: old_share.participant_id,
+            params,
+            coeffs,
+            commitments,
+            pok,
+        })
+    }
+
+    /// Dealer participant identifier.
+    #[must_use]
+    pub const fn dealer_id(&self) -> u16 {
+        self.dealer_id
+    }
+
+    /// Agreed reshare parameters.
+    #[must_use]
+    pub const fn params(&self) -> &ReshareParams<C> {
+        &self.params
+    }
+
+    /// Round 1 broadcast package (Feldman commitments + Schnorr PoK).
+    #[must_use]
+    pub fn round1_package(&self) -> ReshareRound1Package<C> {
+        ReshareRound1Package {
+            sender: self.dealer_id,
+            commitments: self.commitments.clone(),
+            pok: self.pok.clone(),
+        }
+    }
+
+    /// Verifies all dealers' Round 1 broadcasts before releasing private Round 2 sub-shares
+    /// `g_i(j)` for every `j ∈ params.new_participants`.
+    pub fn round2_packages(
+        &self,
+        round1: &[ReshareRound1Package<C>],
+    ) -> MpcResult<Vec<ReshareRound2Package<C>>> {
+        verify_reshare_round1(round1, &self.params)?;
+        Ok(self
+            .params
+            .new_participants
+            .iter()
+            .map(|&recipient| DkgRound2Package {
+                sender: self.dealer_id,
+                recipient,
+                share: eval_polynomial::<C>(&self.coeffs, recipient),
+            })
+            .collect())
+    }
+}
+
+/// Stateful new-committee recipient (`participant_id ∈ params.new_participants`) verifying every
+/// old dealer's Feldman commitments and sub-shares and deriving its new epoch [`KeyShare`].
+pub struct ReshareRecipient<C: MpcCurve> {
+    participant_id: u16,
+    target_epoch: u64,
+    params: ReshareParams<C>,
+}
+
+impl<C: MpcCurve> ReshareRecipient<C> {
+    /// Initializes a recipient for `participant_id` under agreed `params`.
+    pub fn new(participant_id: u16, params: ReshareParams<C>) -> MpcResult<Self> {
+        let target_epoch = params.validate()?;
+        if !params.new_participants.contains(&participant_id) {
+            return Err(MpcError::InvalidParameters(format!(
+                "participant {participant_id} is not in new committee {:?}",
+                params.new_participants
+            )));
+        }
+        Ok(Self {
+            participant_id,
+            target_epoch,
+            params,
+        })
+    }
+
+    /// New committee participant identifier.
+    #[must_use]
+    pub const fn participant_id(&self) -> u16 {
+        self.participant_id
+    }
+
+    /// Agreed reshare parameters.
+    #[must_use]
+    pub const fn params(&self) -> &ReshareParams<C> {
+        &self.params
+    }
+
+    /// Verifies Round 1 dealer broadcasts ahead of echo confirmation / share delivery.
+    pub fn verify_round1(&self, round1: &[ReshareRound1Package<C>]) -> MpcResult<()> {
+        verify_reshare_round1(round1, &self.params).map(|_| ())
+    }
+
+    /// Verifies every dealer's Round 1 broadcast and Round 2 private sub-share against Feldman
+    /// commitments, asserts bit-for-bit root public key preservation, and returns the new
+    /// [`KeyShare`] at `old_epoch + 1`.
+    pub fn finalize(
+        &self,
+        round1: &[ReshareRound1Package<C>],
+        round2_for_me: &[ReshareRound2Package<C>],
+    ) -> MpcResult<KeyShare<C>> {
+        let r1_map = verify_reshare_round1(round1, &self.params)?;
+        if round2_for_me.len() != self.params.dealers.len() {
+            return Err(MpcError::Protocol(format!(
+                "expected {} reshare sub-shares for participant {}, got {}",
+                self.params.dealers.len(),
+                self.participant_id,
+                round2_for_me.len()
+            )));
+        }
+
+        let mut seen = BTreeMap::new();
+        let mut s_total = C::scalar_zero();
+        for pkg in round2_for_me {
+            if pkg.recipient != self.participant_id {
+                C::zeroize_scalar(&mut s_total);
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: format!(
+                        "delivered reshare sub-share for recipient {} to participant {}",
+                        pkg.recipient, self.participant_id
+                    ),
+                });
+            }
+            if seen.insert(pkg.sender, ()).is_some() {
+                C::zeroize_scalar(&mut s_total);
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: "duplicate reshare sub-share".into(),
+                });
+            }
+            let Some(dealer_r1) = r1_map.get(&pkg.sender) else {
+                C::zeroize_scalar(&mut s_total);
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: "reshare sub-share from unknown dealer".into(),
+                });
+            };
+            let expected = eval_commitments::<C>(&dealer_r1.commitments, self.participant_id);
+            if C::mul_base(&pkg.share) != expected {
+                C::zeroize_scalar(&mut s_total);
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: "reshare sub-share failed Feldman commitment verification".into(),
+                });
+            }
+            s_total = s_total + pkg.share;
+        }
+        if seen.len() != self.params.dealers.len() {
+            C::zeroize_scalar(&mut s_total);
+            return Err(MpcError::Protocol(
+                "missing one or more dealer reshare sub-shares".into(),
+            ));
+        }
+
+        let combined_commitments: Vec<C::Point> = (0..usize::from(self.params.new_threshold))
+            .map(|k| {
+                sum_points::<C>(
+                    self.params
+                        .dealers
+                        .iter()
+                        .map(|id| r1_map[id].commitments[k]),
+                )
+            })
+            .collect();
+
+        // Invariant: dynamic resharing MUST preserve group_public_key bit-for-bit.
+        if combined_commitments[0] != self.params.old_group_public_key {
+            C::zeroize_scalar(&mut s_total);
+            return Err(MpcError::Verification(
+                "reshare mutated group_public_key".into(),
+            ));
+        }
+
+        let mut public_key_shares = BTreeMap::new();
+        for &id in &self.params.new_participants {
+            public_key_shares.insert(id, eval_commitments::<C>(&combined_commitments, id));
+        }
+
+        let new_share = KeyShare {
+            participant_id: self.participant_id,
+            threshold: self.params.new_threshold,
+            participants: self.params.new_participants.clone(),
+            epoch: self.target_epoch,
+            group_public_key: self.params.old_group_public_key,
+            feldman_commitments: combined_commitments,
+            public_key_shares,
+            secret_share: s_total,
+        };
+        new_share.verify_feldman()?;
+        Ok(new_share)
+    }
+}
+
+/// Runs a complete in-process dynamic committee reshare from a qualifying subset of old dealer
+/// shares (`old_dealer_shares.len() >= old_threshold`) to `(new_threshold, new_participants)`,
+/// returning verified [`KeyShare`]s in `new_participants` order at `old_epoch + 1`.
+pub fn reshare_shares<C: MpcCurve>(
+    old_dealer_shares: &[KeyShare<C>],
+    new_threshold: u16,
+    new_participants: &[u16],
+) -> MpcResult<Vec<KeyShare<C>>> {
+    if old_dealer_shares.is_empty() {
+        return Err(MpcError::InvalidParameters(
+            "reshare requires at least old_threshold dealer shares".into(),
+        ));
+    }
+    let first = &old_dealer_shares[0];
+    first.verify_feldman()?;
+
+    let mut dealer_map: BTreeMap<u16, KeyShare<C>> = BTreeMap::new();
+    for share in old_dealer_shares {
+        share.verify_feldman()?;
+        if share.threshold != first.threshold
+            || share.participants != first.participants
+            || share.epoch != first.epoch
+            || share.group_public_key != first.group_public_key
+            || share.feldman_commitments != first.feldman_commitments
+        {
+            return Err(MpcError::InvalidParameters(
+                "inconsistent committee metadata across reshare dealer shares".into(),
+            ));
+        }
+        if dealer_map
+            .insert(share.participant_id, share.clone())
+            .is_some()
+        {
+            return Err(MpcError::InvalidParameters(format!(
+                "duplicate dealer share for participant {}",
+                share.participant_id
+            )));
+        }
+    }
+    let dealer_ids: Vec<u16> = dealer_map.keys().copied().collect();
+    let params =
+        ReshareParams::from_old_share(first, dealer_ids, new_threshold, new_participants.to_vec())?;
+
+    let dealers: Vec<ReshareDealer<C>> = dealer_map
+        .into_values()
+        .map(|s| ReshareDealer::new(s, params.clone()))
+        .collect::<MpcResult<Vec<_>>>()?;
+    let recipients: Vec<ReshareRecipient<C>> = new_participants
+        .iter()
+        .map(|&id| ReshareRecipient::new(id, params.clone()))
+        .collect::<MpcResult<Vec<_>>>()?;
+
+    let r1: Vec<ReshareRound1Package<C>> =
+        dealers.iter().map(ReshareDealer::round1_package).collect();
+
+    let mut inbox: BTreeMap<u16, Vec<ReshareRound2Package<C>>> = BTreeMap::new();
+    for dealer in &dealers {
+        for pkg in dealer.round2_packages(&r1)? {
+            inbox.entry(pkg.recipient).or_default().push(pkg);
+        }
+    }
+
+    recipients
+        .iter()
+        .map(|recipient| {
+            let mine = inbox
+                .remove(&recipient.participant_id())
+                .unwrap_or_default();
+            recipient.finalize(&r1, &mine)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1670,170 @@ mod tests {
         }
         let err = nodes[0].finalize(&r1, p1_inbox).unwrap_err();
         assert!(matches!(err, MpcError::Misbehavior { participant: 2, .. }));
+    }
+
+    fn test_dynamic_reshare_for<C: MpcCurve>() {
+        // Epoch 0: 2-of-3 DKG on {1, 2, 3}.
+        let old_p = [1u16, 2, 3];
+        let epoch0 = run_pedersen_dkg::<C>(2, &old_p, 0).unwrap();
+        let pk = epoch0[0].group_public_key;
+        let master_sk =
+            KeyShare::reconstruct_secret(&[epoch0[0].clone(), epoch0[2].clone()]).unwrap();
+        assert_eq!(C::mul_base(&master_sk), pk);
+
+        // Epoch 0 -> Epoch 1: 2-of-3 -> 3-of-5 using ONLY a qualifying subset of 2 dealers {1, 3}.
+        let new_p5 = [1u16, 2, 3, 4, 5];
+        let epoch1 = reshare_shares(&[epoch0[0].clone(), epoch0[2].clone()], 3, &new_p5).unwrap();
+        assert_eq!(epoch1.len(), 5);
+        for (idx, s) in epoch1.iter().enumerate() {
+            assert_eq!(s.participant_id, new_p5[idx]);
+            assert_eq!(s.threshold, 3);
+            assert_eq!(s.participants, new_p5);
+            assert_eq!(s.epoch, 1);
+            assert_eq!(s.group_public_key, pk);
+            s.verify_feldman().unwrap();
+        }
+        // Shares for surviving members 1, 2, 3 MUST be freshly rotated.
+        for i in 0..3 {
+            assert!(epoch0[i].secret_share() != epoch1[i].secret_share());
+        }
+        // Any 3-of-5 subset (including brand-new operators 4 and 5!) reconstructs exact master_sk.
+        for subset in [
+            [0usize, 1, 2],
+            [0, 3, 4],
+            [1, 3, 4],
+            [2, 3, 4],
+            [0, 1, 4],
+            [1, 2, 3],
+        ] {
+            let rec = KeyShare::reconstruct_secret(&[
+                epoch1[subset[0]].clone(),
+                epoch1[subset[1]].clone(),
+                epoch1[subset[2]].clone(),
+            ])
+            .unwrap();
+            assert!(rec == master_sk);
+        }
+        // Below-threshold 2-of-5 subset MUST fail reconstruction.
+        assert!(KeyShare::reconstruct_secret(&[epoch1[3].clone(), epoch1[4].clone()]).is_err());
+        // Mixing old epoch-0 share with new epoch-1 shares MUST NOT reconstruct master_sk!
+        let mixed_ids = [1u16, 4, 5];
+        let mut mixed_acc = C::scalar_zero();
+        for (id, share) in [
+            (1u16, epoch0[0].secret_share()),
+            (4u16, epoch1[3].secret_share()),
+            (5u16, epoch1[4].secret_share()),
+        ] {
+            mixed_acc = mixed_acc + lagrange_at_zero::<C>(id, &mixed_ids).unwrap() * share;
+        }
+        assert!(mixed_acc != master_sk);
+
+        // Epoch 1 -> Epoch 2: 3-of-5 -> 2-of-3 removing operators 4 and 5 (dealers {1, 2, 3}).
+        let epoch2 = reshare_shares(
+            &[epoch1[0].clone(), epoch1[1].clone(), epoch1[2].clone()],
+            2,
+            &old_p,
+        )
+        .unwrap();
+        assert_eq!(epoch2.len(), 3);
+        for (idx, s) in epoch2.iter().enumerate() {
+            assert_eq!(s.participant_id, old_p[idx]);
+            assert_eq!(s.threshold, 2);
+            assert_eq!(s.participants, old_p);
+            assert_eq!(s.epoch, 2);
+            assert_eq!(s.group_public_key, pk);
+        }
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            let rec =
+                KeyShare::reconstruct_secret(&[epoch2[a].clone(), epoch2[b].clone()]).unwrap();
+            assert!(rec == master_sk);
+        }
+        // Removed members {4, 5} from epoch 1 cannot combine with each other (2 < 3) nor with any
+        // new epoch-2 share!
+        let mixed_removed_ids = [1u16, 4];
+        let mixed_removed = lagrange_at_zero::<C>(1, &mixed_removed_ids).unwrap()
+            * epoch2[0].secret_share()
+            + lagrange_at_zero::<C>(4, &mixed_removed_ids).unwrap() * epoch1[3].secret_share();
+        assert!(mixed_removed != master_sk);
+
+        // Epoch 2 -> Epoch 3: 100% disjoint committee swap {1, 2, 3} -> {4, 5, 6}.
+        let disjoint_p = [4u16, 5, 6];
+        let epoch3 = reshare_shares(&epoch2, 2, &disjoint_p).unwrap();
+        assert_eq!(epoch3[0].epoch, 3);
+        assert_eq!(epoch3[0].group_public_key, pk);
+        let rec_disjoint =
+            KeyShare::reconstruct_secret(&[epoch3[0].clone(), epoch3[2].clone()]).unwrap();
+        assert!(rec_disjoint == master_sk);
+    }
+
+    #[test]
+    fn dynamic_reshare_all_three_curves_preserves_root_key_and_rotates_shares() {
+        test_dynamic_reshare_for::<Secp256k1>();
+        test_dynamic_reshare_for::<Ed25519>();
+        test_dynamic_reshare_for::<Bls12381G2>();
+    }
+
+    #[test]
+    fn cheating_reshare_dealer_caught_on_subshare_c0_pok_degree_collapse_and_quorum() {
+        let old_p = vec![1u16, 2, 3];
+        let new_p = vec![1u16, 2, 3, 4, 5];
+        let epoch0 = run_pedersen_dkg::<Secp256k1>(2, &old_p, 0).unwrap();
+
+        // Below-threshold dealers (1 < 2) MUST be rejected.
+        assert!(reshare_shares(&[epoch0[0].clone()], 3, &new_p).is_err());
+
+        let params = ReshareParams::from_old_share(&epoch0[0], vec![1, 2, 3], 3, new_p).unwrap();
+        let dealers: Vec<ReshareDealer<Secp256k1>> = epoch0
+            .iter()
+            .cloned()
+            .map(|s| ReshareDealer::new(s, params.clone()).unwrap())
+            .collect();
+        let r1: Vec<_> = dealers.iter().map(ReshareDealer::round1_package).collect();
+
+        // 1. Cheating dealer 2 sends corrupt sub-share to brand-new recipient 4 -> blamed!
+        let mut inbox4 = Vec::new();
+        for d in &dealers {
+            for mut pkg in d.round2_packages(&r1).unwrap() {
+                if pkg.recipient == 4 {
+                    if pkg.sender == 2 {
+                        pkg.share += Secp256k1::scalar_one();
+                    }
+                    inbox4.push(pkg);
+                }
+            }
+        }
+        let rec4 = ReshareRecipient::new(4, params.clone()).unwrap();
+        let err = rec4.finalize(&r1, &inbox4).unwrap_err();
+        assert!(
+            matches!(err, MpcError::Misbehavior { participant: 2, ref reason } if reason.contains("Feldman")),
+            "expected Feldman blame on dealer 2, got {err:?}"
+        );
+
+        // 2. Cheating dealer 2 alters C_0 -> blamed in Round 1!
+        let mut bad_c0 = r1.clone();
+        bad_c0[1].commitments[0] += Secp256k1::generator();
+        let err = verify_reshare_round1(&bad_c0, &params).unwrap_err();
+        assert!(
+            matches!(err, MpcError::Misbehavior { participant: 2, .. }),
+            "expected C_0 blame on dealer 2, got {err:?}"
+        );
+
+        // 3. Cheating dealer 2 forges Schnorr PoK -> blamed in Round 1!
+        let mut bad_pok = r1.clone();
+        bad_pok[1].pok.z += Secp256k1::scalar_one();
+        let err = verify_reshare_round1(&bad_pok, &params).unwrap_err();
+        assert!(
+            matches!(err, MpcError::Misbehavior { participant: 2, .. }),
+            "expected PoK blame on dealer 2, got {err:?}"
+        );
+
+        // 4. Cheating dealer 2 collapses highest-degree commitment to identity -> blamed!
+        let mut collapsed = r1.clone();
+        collapsed[1].commitments[2] = Secp256k1::identity();
+        let err = verify_reshare_round1(&collapsed, &params).unwrap_err();
+        assert!(
+            matches!(err, MpcError::Misbehavior { participant: 2, ref reason } if reason.contains("degree collapse")),
+            "expected degree-collapse blame on dealer 2, got {err:?}"
+        );
     }
 }
