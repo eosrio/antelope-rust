@@ -6,10 +6,19 @@
 
 - Every configuration section enforces `#[serde(deny_unknown_fields)]`: typos or unsupported keys fail fast at startup instead of silently falling back to defaults.
 - **Scalar precedence:** Explicit CLI flags override scalar values from `--config`.
-- **List precedence:** Repeatable flags (`--p2p-peer`, `--producer-name`, `--signature-provider`) append after entries in the config file with order-preserving deduplication.
+- **List precedence:** Repeatable flags (`--p2p-peer`, `--p2p-tx-isolated-peer`, `--producer-name`, `--signature-provider`) append after entries in the config file with order-preserving deduplication.
+- **CLI-only destructive flags:** `--reset-from-snapshot` and `--delete-state-history` are command-line only (matching Spring) and are rejected in TOML so a config file cannot wipe state or SHiP history on every restart.
 - **Relative paths:** Resolve against the current working directory, matching CLI flags verbatim.
-- **Secret redaction:** `signature_providers` entries are redacted in all `Debug` output and TOML parse errors omit raw source lines so secrets never leak to logs.
+- **Secret redaction:** `signature_providers`, `[deep_api].auth_token`, and `[wormdb].auth_token` are redacted in all `Debug` output and TOML parse errors omit raw source lines so secrets never leak to logs.
 - **Local configs:** Name environment-specific configs `*.local.toml` (ignored by `.gitignore`). Start from [`docs/examples/node-config.example.toml`](./examples/node-config.example.toml).
+
+## Structured Logging (`RUST_LOG`)
+
+`antelope-node` installs a process-wide `tracing` subscriber that writes structured log lines to `stderr` (leaving `stdout` clean for command output and JSON reports) and bridges `log`-crate records from dependencies:
+
+- Set `RUST_LOG` using standard `EnvFilter` directives (for example `RUST_LOG=info`, `RUST_LOG=warn,antelope_node=debug`, or `RUST_LOG=info,ha_mesh=debug`).
+- When `RUST_LOG` is unset or empty, the default filter is `info`.
+- An invalid `RUST_LOG` directive falls back to `info` with a startup `WARN`.
 
 ## TOML Configuration Reference
 
@@ -17,79 +26,217 @@
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `spec` | Path | Required | Path to a public chain specification TOML file (e.g. `specs/alcor-testnet.toml`). |
-| `chain_id` | String | From spec | Optional 64-char hex chain ID override. |
-| `snapshot` | String | None | Local Spring v8 snapshot path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL. Used only on initial bootstrap or with `--reset-from-snapshot`. |
-| `snapshot_sha256` | String | None | Optional 64-char hex SHA-256 digest pinning `snapshot`. |
-| `allow_insecure_http` | Bool | `false` | Explicitly allow plain `http://` URLs for `snapshot`. |
+| `spec` | Path | Required | CLI `--spec`. Path to a public chain specification TOML file (e.g. `specs/alcor-testnet.toml`). |
+| `chain_id` | String | From spec | CLI `--chain-id`. Optional 64-char hex chain ID override. |
+| `snapshot` | String | None | CLI `--snapshot`. Local Spring v8 snapshot path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL. Used only on initial bootstrap or with `--reset-from-snapshot` (which preserves SHiP history through the snapshot head and fails closed if the stored block ID at that height disagrees). |
+| `snapshot_sha256` | String | None | CLI `--snapshot-sha256`. Optional 64-char hex SHA-256 digest pinning `snapshot`. |
+| `allow_insecure_http` | Bool | `false` | CLI `--allow-insecure-http[=true\|false]`. Explicitly allow plain `http://` URLs for `snapshot`. |
+| `abi_serializer_max_time_ms` | Integer (`u64`) | `15` | CLI `--abi-serializer-max-time-ms <MS>`. Per-call ABI (de)serialization deadline in milliseconds for all HTTP API endpoints and Deep API `decode_abi` (Spring `abi-serializer-max-time-ms`; must be `>= 1`, `0` fails startup). |
 
 ### `[node]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `data_dir` | Path | `node-data` | Root directory for `blocks/`, `fork_db.dat`, default state DB, `safety.dat`, and snapshots. |
-| `backend` | String | `mdbx` | Finalized state backend: `"mem"`, `"redb"`, or `"mdbx"`. |
-| `engine` | String | `winch` | WASM execution tier: `"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"` (Winch cold start + background OOP Cranelift promotion cached in `<data_dir>/cranelift-cache`), or `"lockstep"`. |
-| `redb_path` | Path | `<data_dir>/state.redb` | Explicit file path when `backend = "redb"`. |
-| `mdbx_path` | Path | `<data_dir>/state-mdbx` | Explicit directory path when `backend = "mdbx"`. |
-| `timeout_secs` | Integer | `15` | Per-socket network I/O timeout in seconds. |
-| `contracts_console` | Bool | `false` | Capture contract `prints*` debug console output. |
+| `data_dir` | Path | `node-data` | CLI `--data-dir`. Root directory for `blocks/`, `fork_db.dat`, `reversible-wal/`, default state DB, `safety.dat`, and snapshots. |
+| `backend` | String | `mdbx` | CLI `--backend`. Finalized state backend: `"mem"`, `"redb"`, or `"mdbx"`. |
+| `engine` | String | `winch` | CLI `--engine`. WASM execution tier: `"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"` (Winch cold start + background OOP Cranelift promotion cached in `<data_dir>/cranelift-cache`), or `"lockstep"`. |
+| `redb_path` | Path | `<data_dir>/state.redb` | CLI `--redb-path`. Explicit file path when `backend = "redb"`. |
+| `mdbx_path` | Path | `<data_dir>/state-mdbx` | CLI `--mdbx-path`. Explicit directory path when `backend = "mdbx"`. |
+| `timeout_secs` | Integer (`u64`) | `15` | CLI `--timeout-secs`. Per-socket network I/O timeout in seconds (`>= 1`). |
+| `contracts_console` | Bool | `false` | CLI `--contracts-console[=true\|false]`. Capture contract `prints*` debug console output. |
+| `state_commitment_hook` | Bool | `false` | CLI `--state-commitment-hook[=true\|false]`. Enable deterministic rolling SHA-256 finalized state commitments at LIB. |
+| `reversible_wal_dir` | Path | `<data_dir>/reversible-wal` | TOML-only. Directory for unfinalized reversible-block WAL spillover (must be private to this node). WAL spillover is always active so finality stalls never halt validation. |
+| `reversible_max_in_memory_blocks` | Integer (`u32`) | `3600` | TOML-only. Maximum unfinalized reversible blocks kept hot in RAM before older blocks spill to the WAL (`>= 1`). Validation never stops at this limit. |
+| `reversible_max_resident_bytes` | Integer (`u64`) | `0` | TOML-only. Optional resident RAM byte cap for hot reversible blocks before spilling (`0` = no byte cap, spill by block count only). A non-zero value must be `>= 16777216` (16 MiB) and re-enables the state layer's `4x` live-overlay hard error guard. |
+| `vote_threads` | Integer (`u16`) | `4` | CLI `--vote-threads <N>`. Off-writer threads verifying peer Savanna BLS12-381 votes (Spring `vote-threads` / `default_vote_thread_pool_size = 4`). `0` disables peer vote processing: incoming peer votes are dropped on arrival and never relayed. |
+
+### `[blocks]`
+
+Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) for format migration, cold tiering, and `antelope-node blocks repack` / `blocks repair`).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | String | `"auto"` | CLI `--blocks-format`. `"auto"`, `"native-v2"`, `"spring"`, `"hybrid"`, or `"native-v1"`. Auto-detects existing directories and defaults empty directories to `"native-v2"`. |
+| `stride` | Integer (`u32`) | `1000000` | CLI `--blocks-stride`. Segment rotation stride in blocks (`0` disables automatic rotation). |
+| `max_retained_files` | Integer (`u32`) | None | CLI `--blocks-max-retained-files`. Optional cap on locally retained rotated segments (`None` = unlimited). |
+| `archive_dir` | Path | None | CLI `--blocks-archive-dir`. Optional cold archive directory for evicted rotated segments (omit for `O(1)` unlink). |
+| `spring_dir` | Path | None | CLI `--blocks-spring-dir`. Existing Spring `blocks/` directory mounted strictly read-only (`hybrid` only). |
+| `spring_retained_dir` | Path | None | CLI `--blocks-spring-retained-dir`. Optional Spring retained-segment directory override (`hybrid` only). |
+| `hybrid_cutoff_block` | Integer (`u32`) | None | CLI `--blocks-hybrid-cutoff-block`. Optional explicit inclusive cutoff block (`>= 1`) for initial `hybrid` mount. |
 
 ### `[p2p]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `listen` | SocketAddr | None | Optional local TCP address for inbound Antelope binary P2P connections (e.g. `"0.0.0.0:9876"`). |
-| `peers` | Array of String | `[]` | Outbound Antelope P2P peers (`"host:port"`) to sync and follow. |
-| `max_frame_bytes` | Integer | `33554432` | Maximum accepted incoming P2P message frame in bytes (`SB-06`). |
-| `sync_batch_size` | Integer | `50` | Maximum consecutive blocks requested per P2P `sync_request_message` batch. |
-| `pq_tls` | Bool | `false` | Enable opt-in Stage 0 hybrid post-quantum TLS 1.3 (`X25519MLKEM768`) on P2P transport. |
-| `tls_cert` | Path | None | PEM certificate chain path when `pq_tls = true` (must be paired with `tls_key`). |
-| `tls_key` | Path | None | PEM private key path when `pq_tls = true` (must be paired with `tls_cert`). |
+| `listen` | SocketAddr | None | CLI `--p2p-listen`. Optional local TCP address for inbound Antelope binary P2P connections (e.g. `"0.0.0.0:9876"`). |
+| `peers` | Array of String | `[]` | CLI `--p2p-peer` (repeatable). Outbound Antelope P2P peers (`"host:port"`) to sync and follow. |
+| `max_frame_bytes` | Integer (`usize`) | `33554432` | CLI `--max-frame-bytes`. Maximum accepted incoming P2P message frame in bytes (`SB-06`, `>= 1024`). |
+| `sync_batch_size` | Integer (`u32`) | `50` | CLI `--sync-batch-size`. Maximum consecutive blocks requested per P2P `sync_request_message` batch (`>= 1`). |
+| `keepalive_interval_ms` | Integer (`u64`) | `10000` | CLI `--p2p-keepalive-interval-ms <MS>`. Interval in milliseconds of `time_message` keepalive pings (Spring `p2p-keepalive-interval-ms`; must be `> 0`). Peers silent for twice this interval are disconnected. |
+| `pq_tls` | Bool | `false` | CLI `--p2p-pq-tls[=true\|false]`. Enable opt-in hybrid post-quantum TLS 1.3 (`X25519MLKEM768`) on P2P transport. |
+| `tls_cert` | Path | None | CLI `--p2p-tls-cert`. PEM certificate chain path when `pq_tls = true` (must be paired with `tls_key`). |
+| `tls_key` | Path | None | CLI `--p2p-tls-key`. PEM private key path when `pq_tls = true` (must be paired with `tls_cert`). |
+| `suppress_tx_gossip` | Bool | `false` | CLI `--p2p-suppress-tx-gossip[=true\|false]`. Suppress outbound `packed_transaction` gossip to all peers while blocks and Savanna votes keep full priority. |
+| `tx_isolated_peers` | Array of String | `[]` | CLI `--p2p-tx-isolated-peer` (repeatable). Peer IPv4/IPv6 addresses or CIDR ranges isolated from outbound `packed_transaction` gossip (e.g. `["198.51.100.0/24", "203.0.113.10"]`). |
+
+**Linux host TCP tuning:** Under Linux CUBIC, set `net.ipv4.tcp_slow_start_after_idle = 0` — or switch to BBR (`net.core.default_qdisc = fq` and `net.ipv4.tcp_congestion_control = bbr`, which is unaffected by `tcp_slow_start_after_idle`). Otherwise CUBIC shrinks a peer connection's congestion window after idling past RTO, adding slow-start ramp-up delay when a large block arrives after quiet intervals — especially on dedicated block-only (`:blk` or `tx_isolated_peers` / `suppress_tx_gossip`) BP-to-BP links lacking continuous transaction chatter.
 
 ### `[http]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `listen` | SocketAddr | None | Optional local TCP address for the off-thread HTTP/1.1 Chain API server (e.g. `"127.0.0.1:8888"`). |
-| `enable_admin_snapshot_api` | Bool | `false` | Enable `POST /v1/producer/create_snapshot` over HTTP. Returns `403` when disabled. |
-| `enable_producer_api` | Bool | `false` | Enable `/v1/producer/*` pause, resume, runtime option, and protocol activation endpoints. Returns `403` when disabled. |
+| `listen` | SocketAddr | None | CLI `--http-listen`. Optional local TCP address for the off-thread HTTP/1.1 Chain API server (e.g. `"127.0.0.1:8888"`). |
+| `enable_admin_snapshot_api` | Bool | `false` | CLI `--enable-admin-snapshot-api[=true\|false]`. Enable `POST /v1/producer/create_snapshot` over HTTP. Returns `403` when disabled. |
+| `enable_producer_api` | Bool | `false` | CLI `--enable-producer-api[=true\|false]`. Enable `/v1/producer/*` and `/v1/ha/*` control endpoints over HTTP. Returns `403` when disabled. |
+| `enable_account_queries` | Bool | `false` | CLI `--enable-account-queries[=true\|false]` (`=` required for explicit value). Enable `POST /v1/chain/get_accounts_by_authorizers` backed by an off-writer finalized (LIB) authorizer index (Spring `enable-account-queries`). Returns `404` and is omitted from `get_supported_apis` when `false`; returns `503` while seeding or rebuilding. |
+| `read_only_threads` | Integer (`u32`) | `3` (API non-producer) / `0` (otherwise) | CLI `--read-only-threads <N>`. Spring `read-only-threads` (max `128`; non-zero rejected on producer nodes). `0` keeps `/v1/chain/send_read_only_transaction` listed but returns HTTP `500` error `3100008` (`unsupported_feature`). Values `> 0` enable read-only execution in Spring-style read windows (executed serially on the chain writer; `read_only` lane capacity `4 * read_only_threads`). |
+| `read_only_write_window_time_us` | Integer (`u32`) | `200000` | CLI `--read-only-write-window-time-us <US>`. Spring `read-only-write-window-time-us` write window between read-only windows. |
+| `read_only_read_window_time_us` | Integer (`u32`) | `60000` | CLI `--read-only-read-window-time-us <US>`. Spring `read-only-read-window-time-us` (must be `> 10000` when `read_only_threads > 0`). Read-only transaction execution limit is computed once at startup as `min(max_transaction_time_ms, read_window - 10 ms)`. |
+| `max_response_time_ms` | Integer (`i64`) | `15` | CLI `--http-max-response-time-ms <MS>`. Spring `http-max-response-time-ms` (`-1` = unlimited, `0` accepted, `< -1` rejected). Bounds the row walk of `get_table_rows` and `get_producers`; in `read_mode = "head"` it also bounds chain-writer time for `get_currency_balance` and `get_currency_stats`, floored at `15 ms` so `max_response_time_ms = 0` still answers them as Spring does (`> 15 ms` is kept, `-1` remains unlimited; `max_scanned_rows` and the request deadline still apply). |
+| `max_scanned_rows` | Integer (`u64`) | `100000` | CLI `--http-max-scanned-rows <ROWS>`. Maximum rows `get_currency_balance` and `get_currency_stats` may scan in one request (`>= 1`). |
+| `read_mode` | String | `"head"` | CLI `--http-read-mode <head\|irreversible>`. Source for HTTP chain reads: `"head"` runs on the chain writer's API query lane; `"irreversible"` serves chain reads off-writer from pinned finalized (committed LIB) MVCC snapshots (requires `mdbx` or `redb`; rejected with `mem`). Does not change block validation, P2P, production, or transaction submission behavior. |
+| `read_view_concurrency` | Integer (`u32`) | `8` | TOML-only (`1..=31`). Maximum concurrent HTTP reads holding a pinned finalized MVCC snapshot in `read_mode = "irreversible"` (caps pinned MDBX reader slots so page reuse is not starved). |
 
 ### `[ship]`
 
+See [`docs/storage.md`](./storage.md) and [`docs/apis-and-monitoring.md`](./apis-and-monitoring.md) for format details, durability guarantees, and `antelope-node ship repair` / `repack` / `diff`. Passing `--delete-state-history` (CLI-only, matching Spring; rejected in TOML) is the only full wipe of stored SHiP history.
+
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `listen` | SocketAddr | None | Optional local TCP address for the pure-Rust RFC 6455 SHiP v1 WebSocket server. |
-| `finality_data_history` | Bool | `true` | Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1`. |
-| `retain_blocks` | Integer | `4096` | Maximum recent blocks retained in memory by the SHiP archive ring. |
+| `listen` | SocketAddr | None | CLI `--ship-listen`. Optional local TCP address for the pure-Rust RFC 6455 SHiP v1 WebSocket server. |
+| `dir` | Path | None | CLI `--ship-dir`. Optional persistent crash-safe indexed on-disk SHiP archive directory (omit for RAM-only ring). |
+| `format` | String | `"auto"` | CLI `--ship-format`. `"auto"`, `"native-v2"`, `"spring"`, `"hybrid"`, or `"native-v1"`. |
+| `stride` | Integer (`u32`) | `1000000` | CLI `--ship-stride`. Segment rotation stride in blocks (`0` disables automatic rotation). |
+| `max_retained_files` | Integer (`u32`) | None | CLI `--ship-max-retained-files`. Optional cap on locally retained rotated segments (`None` = unlimited). |
+| `archive_dir` | Path | None | CLI `--ship-archive-dir`. Optional cold archive directory for evicted rotated segments. |
+| `zlib_level` | Integer (`u32`) | `1` | CLI `--ship-zlib-level`. RFC 1950 zlib compression level (`0..=9`) for `"spring"` SHiP writes. |
+| `trace_history` | Bool | `true` | CLI `--no-ship-trace-history` disables. Capture and serve SHiP transaction/action traces. |
+| `trace_history_debug_mode` | Bool | `false` | CLI `--trace-history-debug-mode`. Spring `trace-history-debug-mode`: write measured `elapsed` times, action console output, full exception text, and uncapped error codes into SHiP traces (when `false`, matches Spring defaults: `elapsed = 0`, empty console, `except = "Y"`, `error_code` capped at `10000000000000000000`). |
+| `chain_state_history` | Bool | `true` | CLI `--no-ship-chain-state-history` disables. Capture and serve SHiP chain state table deltas. |
+| `initial_state` | String | `"full"` | CLI `--ship-initial-state <full\|none>` (case-insensitive). Controls whether an empty `chain_state_history` log writes the initial full-state entry of committed state at the startup head (Spring parity): `"full"` streams every SHiP table row into entry `0` of `chain_state_history` (`spring` format) or a zlib sidecar `ship_initial_state-<block>-<nonce>.bin` + `ship_initial_state.toml` (`native-v1`/`native-v2`/`hybrid`); `"none"` skips it with a `WARN` (`antelope_ship_chain_state_missing_base = 1`). |
+| `finality_data_history` | Bool | `true` | CLI `--finality-data-history[=true\|false]`. Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1`. |
+| `retain_blocks` | String or Integer | `"unlimited"` (disk) / `4096` (RAM) | CLI `--ship-retain-blocks`. `"unlimited"`, `"all"`, `-1`, legacy `0` (all unlimited on disk), or positive block count `N` (`<= u32::MAX` on disk). |
+| `compaction_min_interval_secs` | Integer (`u64`) | `300` | CLI `--ship-compaction-min-interval-secs <SECS>`. Minimum seconds between two background `native-v1` retention compactions (capped at 10 years; `0` compacts as soon as retention slack is reached). |
+| `max_concurrent_reads` | Integer (`usize`) | `0` (`min(CPUs, 4)`) | CLI `--ship-max-concurrent-reads <N>`. Maximum concurrent SHiP session read batches running across all clients on the blocking pool (`0` = automatic `min(available CPUs, 4)`). |
+| `read_batch_max_blocks` | Integer (`u32`) | `16` | CLI `--ship-read-batch-max-blocks <N>`. Maximum `get_blocks_result` frames built per session read batch (`>= 1`; lower for tighter `get_status` latency). |
+| `read_batch_max_bytes` | Integer (`usize`) | `8388608` | CLI `--ship-read-batch-max-bytes <BYTES>`. Byte cap (default `8 MiB`, `>= 1`) at which a session read batch stops adding frames (always emits at least one frame). |
+| `spring_dir` | Path | None | CLI `--ship-spring-dir`. Existing Spring `state-history/` directory mounted strictly read-only (`hybrid` only). |
+| `spring_retained_dir` | Path | None | CLI `--ship-spring-retained-dir`. Optional Spring retained-segment directory override (`hybrid` only). |
+| `hybrid_cutoff_block` | Integer (`u32`) | None | CLI `--ship-hybrid-cutoff-block`. Optional explicit inclusive cutoff block (`>= 1`) for initial `hybrid` mount. |
 
 ### `[monitor]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `listen` | SocketAddr | None | Optional isolated local TCP address for the read-only Monitor WebUI (`/`), SSE stream (`/api/stream`), JSON snapshot (`/api/snapshot`), and Prometheus `/metrics`. Bind to loopback (`127.0.0.1`). |
+| `listen` | SocketAddr | None | CLI `--monitor-listen`. Optional isolated local TCP address for the read-only Monitor WebUI (`/`), SSE stream (`/api/stream`), JSON snapshot (`/api/snapshot`), health probe (`/healthz`), and Prometheus `/metrics`. Bind to loopback (`127.0.0.1`). |
 
 ### `[snapshots]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `dir` | Path | `<data_dir>/snapshots` | Directory for periodic and on-demand atomic Spring v8 snapshot exports. |
-| `interval_blocks` | Integer | None | Automatically export an atomic v8 snapshot every `N` applied blocks. |
+| `dir` | Path | `<data_dir>/snapshots` | CLI `--snapshot-dir`. Directory for periodic and on-demand atomic Spring v8 snapshot exports. |
+| `interval_blocks` | Integer (`u64`) | None | CLI `--snapshot-interval-blocks`. Automatically export an atomic v8 snapshot every `N` applied blocks. |
 
 ### `[producer]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `names` | Array of String | `[]` | Scheduled producer account name(s) authorized to produce blocks on this node. |
-| `signature_provider_file` | Path | None | Preferred: line-oriented file containing `PUB=KEY:<SECRET>` entries (`#` comments allowed). |
-| `signature_providers` | Array of String | `[]` | Inline Spring-compatible `PUB=KEY:<SECRET>` block-signing or BLS12-381 finalizer keys. |
-| `safety_file` | Path | `<data_dir>/safety.dat` | Path to Savanna finalizer `SB-04` persist-before-vote safety database. |
-| `allow_non_durable_safety_store` | Bool | `false` | Allow `FileSafetyStore` on platforms without parent-directory `fsync` (for Windows dev/test runs only). |
-| `start_paused` | Bool | `false` | Start block production paused until resumed via `POST /v1/producer/resume`. |
-| `max_mempool_trxs` | Integer | `4096` | Maximum pending transactions retained in the mempool. |
-| `cpu_effort_percent` | Integer | `80` | Percentage (`1..=100`) of the block interval spent packing transactions. |
-| `produce_time_offset_us` | Integer | `0` | Block production finish offset in microseconds (negative leads slot boundary; clamped `>= -450000`). |
-| `last_block_time_offset_us` | Integer | `0` | Final round-block finish offset in microseconds (negative leads handoff block; clamped `>= -450000`). |
+| `names` | Array of String | `[]` | CLI `--producer-name` (repeatable). Scheduled producer account name(s) authorized to produce blocks on this node. |
+| `signature_provider_file` | Path | None | CLI `--signature-provider-file`. Preferred: line-oriented file containing `PUB=KEY:<SECRET>` entries (`#` comments allowed). |
+| `signature_providers` | Array of String | `[]` | CLI `--signature-provider` (repeatable). Inline Spring-compatible `PUB=KEY:<SECRET>` block-signing or BLS12-381 finalizer keys. |
+| `safety_file` | Path | `<data_dir>/safety.dat` | CLI `--safety-file`. Path to Savanna finalizer `SB-04` persist-before-vote safety database. |
+| `allow_non_durable_safety_store` | Bool | `false` | CLI `--allow-non-durable-safety-store[=true\|false]`. Allow `FileSafetyStore` on platforms without parent-directory `fsync` (for Windows dev/test runs only). |
+| `start_paused` | Bool | `false` | CLI `--start-paused[=true\|false]`. Start block production paused until resumed via `POST /v1/producer/resume`. |
+| `enable_stale_production` | Bool | `false` | CLI `--enable-stale-production[=true\|false]`. Spring `enable-stale-production` (`-e`). Allow producing without first observing a live network block (required for single-BP devnets and cold network restarts). |
+| `max_mempool_trxs` | Integer (`usize`) | `4096` | CLI `--max-mempool-trxs`. Maximum pending transactions retained in the mempool. |
+| `max_reversible_blocks` | Integer (`u32`) | `3600` | TOML-only. Spring `max-reversible-blocks` (`0` disables). Pause local block production (never validation) while `head - LIB` exceeds this many blocks. |
+| `max_transaction_time_ms` | Integer (`i32`) | `30` | CLI `--max-transaction-time <MS>`. Speculative transaction time limit in milliseconds (Spring `max-transaction-time`, whose default is `block_interval_ms - 1` = `499` ms; `antelope-node` keeps `30` ms until subjective billing lands). Negative means unlimited (still bounded by chain `max_transaction_cpu_usage` and block deadline); `0` is rejected. |
+| `produce_block_offset_ms` | Integer (`u32`) | `450` | CLI `--produce-block-offset-ms <MS>`. Spring `produce-block-offset-ms`: release the last block of a round this many milliseconds before its timestamp. Must be in `[0, blocks_per_round * block_interval_ms)`, validated against the chain spec at startup. |
+| `production_pause_vote_timeout_ms` | Integer (`u32`) | `6000` | CLI `--production-pause-vote-timeout-ms <MS>`. Spring `production-pause-vote-timeout-ms` (`0` disables; defaults to `6000 ms` in `antelope-node run`, while the library struct `ProducerNodeConfig::default()` is `0`). Pause block production when no validated vote from the relevant finalizers arrived within this many milliseconds of a block received after the last vote. |
+| `cpu_effort_percent` | Integer (`u32`) | `80` | **Deprecated** (CLI `--cpu-effort-percent`). Still parsed (`1..=100`) with a startup `WARN` when non-default, but no longer affects timing. |
+| `produce_time_offset_us` | Integer (`i32`) | `0` | **Deprecated** (CLI `--produce-time-offset-us`). Still parsed (`>= -450000`) with a startup `WARN` when non-default, but no longer affects timing; use `produce_block_offset_ms`. |
+| `last_block_time_offset_us` | Integer (`i32`) | `0` | **Deprecated** (CLI `--last-block-time-offset-us`). Still parsed (`>= -450000`) with a startup `WARN` when non-default, but no longer affects timing; use `produce_block_offset_ms`. |
+
+### `[deep_api]`
+
+Opt-in `ADEP` v1 binary TCP server for pinned-LIB MVCC scans and gapless live delta streaming (see [`docs/deep-api.md`](./deep-api.md)). All keys except `listen` (CLI `--deep-api-listen`) are TOML-only.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `listen` | SocketAddr | None | CLI `--deep-api-listen`. Local TCP bind address (e.g. `"127.0.0.1:9091"`). Non-loopback binds (`0.0.0.0`, `::`, LAN IP) without `auth_token` fail startup unless `allow_unauthenticated_remote = true`. |
+| `auth_token` | String | None | Bearer token required in the initial `AUTH` frame (non-empty; redacted in `Debug`). |
+| `max_clients` | Integer (`usize`) | `64` | Maximum simultaneous connected `ADEP` v1 clients (`>= 1`). A client slot and its scan byte reservation stay held after disconnect until any in-flight blocking scan finishes. |
+| `max_frame_bytes` | Integer (`usize`) | `16777216` | Hard frame payload ceiling in bytes (`16 MiB`, `>= 1024`). |
+| `retain_blocks` | Integer (`usize`) | `4096` | Maximum canonical blocks retained in the in-memory delta archive (`>= 1`). |
+| `io_timeout_secs` | Integer (`u64`) | `15` | Handshake and per-frame I/O timeout in seconds (`>= 1`). |
+| `max_scan_limit` | Integer (`usize`) | `10000` | Server-side upper bound on rows returned per scan page (`>= 1`). |
+| `scan_page_max_bytes` | Integer (`usize`) | `min(4 MiB, max_frame_bytes)` | Upper bound on encoded `SCAN_PAGE` bytes (`1..=max_frame_bytes`). |
+| `scan_slots` | Array of String | Contract tables only | Extra storage slots `SCAN_PREFIX` may read, by storage table name (e.g. `["account", "code", "permission_link"]`), SHiP aliases, or `["*"]` alone. Contract-table slots and `SCAN_CONTRACT_ROWS` are always allowed. |
+| `max_buffered_bytes_per_client` | Integer (`usize`) | `2 * scan_page_max_bytes` | Outbound bytes queued per connection (`>= scan_page_max_bytes`). |
+| `max_total_buffered_bytes` | Integer (`usize`) | `max(256 MiB, max_frame_bytes)` | Global outbound byte budget across all connections (`max_frame_bytes..=u32::MAX`). |
+| `allow_unauthenticated_remote` | Bool | `false` | Explicitly allow a non-loopback `listen` bind without `auth_token` (logs a startup `ERROR` security warning). |
+
+### `[wormdb]`
+
+Opt-in native `WormWire v1` asynchronous push sink (see [`docs/deep-api.md`](./deep-api.md)). All keys except `endpoint` (CLI `--wormdb-endpoint`) are TOML-only.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `endpoint` | String | None | CLI `--wormdb-endpoint`. WormDB TCP endpoint (`"host:port"`, e.g. `"127.0.0.1:6389"`). |
+| `auth_token` | String | None | Optional WormWire authentication token (non-empty; redacted in `Debug`). |
+| `auth_opcode` | Integer (`u8`) | `12` | Optional WormWire `AUTH` command opcode (`0x0C`). |
+| `key_prefix` | String | `"antelope:"` | Key namespace prefix written in `kv` and `kv_and_exec` modes. |
+| `mode` | String | `"kv"` | Delivery mode: `"kv"`, `"exec"`, or `"kv_and_exec"`. |
+| `exec_proc` | String | None | Stored procedure name required when `mode` is `"exec"` or `"kv_and_exec"`. |
+| `pub_channel` | String | None | Optional `PUB` channel for block, revert, LIB, and gap JSON notifications. |
+| `tables` | Array of String | `[]` | Optional table allowlist (canonical snake_case chainbase names or SHiP aliases; empty = all). |
+| `contract_codes` | Array of String | `[]` | Optional contract code account allowlist (e.g. `["eosio.token"]`). |
+| `action_filters` | Array of String | `[]` | Optional action filter allowlist (`"account::action"`, `"account::*"`, or `"*::action"`). |
+| `irreversible_only` | Bool | `true` | Hold reversible blocks until LIB before pushing. Defaults to `true` in `antelope-node run` (both TOML config and `--wormdb-endpoint` CLI; the Rust library `WormDbPushConfig::default()` remains `false`). Set `false` explicitly for reversible delivery (KV modes then maintain `<prefix>undo:{n}` rollback records; `exec` procedures must handle `BlockReverted`). |
+| `set_worm_flag` | Bool | `false` | Set `SET_FLAG_WORM (0x01)` on row/action `SET` commands. Refused at startup with `irreversible_only = false` in `kv` / `kv_and_exec` modes. |
+| `queue_capacity` | Integer (`usize`) | `65536` | Bounded async push queue capacity in events. |
+| `queue_max_bytes` | Integer (`usize`) | `268435456` | Approximate byte budget (`256 MiB`, `>= 1`) for queued, gated, and undelivered events. |
+| `on_gap` | String | `"halt"` (`kv`/`kv_and_exec`) / `"continue"` (`exec`) | Gap handling policy: `"halt"` writes `<prefix>meta:gap` and stops pushing; `"continue"` records in `<prefix>meta:gaps` (capped at `64`) and resumes. |
+| `overflow` | String | `"latch"` | Queue overflow behavior: `"latch"` (never blocks consensus) or `"block"` (waits up to `block_timeout_ms`; refused at startup on producer nodes). |
+| `block_timeout_ms` | Integer (`u64`) | `2000` | Maximum wait in milliseconds for queue space when `overflow = "block"`. |
+| `clear_gap_on_start` | Bool | `false` | Delete a persisted `<prefix>meta:gap` at startup instead of staying halted (set only after re-seeding). |
+| `exec_notify_gap` | Bool | `false` | Invoke `EXEC` with event kind `0x04` on gap latch (valid only in `exec` / `kv_and_exec` modes). |
+| `connect_timeout_ms` | Integer (`u64`) | `5000` | TCP connect + `"WW"` handshake timeout in milliseconds. |
+| `io_timeout_ms` | Integer (`u64`) | `5000` | Per-frame socket read/write timeout in milliseconds. |
+| `initial_backoff_ms` | Integer (`u64`) | `100` | Initial exponential reconnect backoff in milliseconds. |
+| `max_backoff_ms` | Integer (`u64`) | `5000` | Maximum capped exponential reconnect backoff in milliseconds. |
+| `max_frame_bytes` | Integer (`usize`) | `16777216` | Maximum WormWire frame payload size in bytes (`16 MiB`). |
+
+### `[ha_mesh]`
+
+Opt-in encrypted active/standby failover mesh, witness, and Threshold BLS12-381 DVT (see [`docs/block-production.md`](./block-production.md)). All keys are TOML-only (also accepted flat or under `[ha_mesh]` by `antelope-node witness --config`).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | Bool | `false` | Enable the `[ha_mesh]` service. When `false`, node runs standalone with zero HA overhead. |
+| `cluster_id` | String | `"antelope-ha"` | Shared cluster identifier bound into handshake transcripts. |
+| `node_id` | String | Required | Unique identifier of this node within the HA cluster. |
+| `role` | String | `"producer"` | Static node role: `"producer"` or `"witness"`. |
+| `listen` | String | Required | TCP bind address for inbound encrypted `[ha_mesh]` connections (e.g. `"0.0.0.0:19443"`). |
+| `identity_key_file` | Path | Required | Path to this node's Ed25519 identity secret file (`ed25519-priv:<64-hex>`). |
+| `state_file` | Path | Required | Durable atomic-`fsync` epoch/vote fence state file (`ha_state.dat`). |
+| `safety_mirror_file` | Path | None | Path where a witness or standby mirror stores replicated `safety.dat` bytes. |
+| `priority` | Integer (`u32`) | `100` | Election preference priority (lower value = preferred primary). |
+| `heartbeat_interval_ms` | Integer (`u64`) | `150` | Active leader heartbeat cadence in milliseconds. |
+| `lease_ttl_ms` | Integer (`u64`) | `1200` | Quorum lease TTL in milliseconds (`<= 60000`). Must be identical on every node in the cluster. |
+| `election_timeout_ms` | Integer (`u64`) | `1500` | Standby election timeout in milliseconds (`>= lease_ttl_ms + heartbeat_interval_ms`). Must be identical on every node. |
+| `lease_safety_margin_ms` | Integer (`u64`) | `heartbeat_interval_ms` | Base safety margin subtracted from `lease_ttl_ms` when computing the leader's signing deadline; effective margin adds `ceil(2 * lease_ttl_ms * max_clock_drift_ppm / 1e6)`. |
+| `max_clock_drift_ppm` | Integer (`u64`) | `1000` | Assumed worst-case clock-rate drift between mesh hosts in ppm (`<= 100000`). |
+| `fsi_sync_mode` | String | `"quorum"` | Savanna `safety.dat` replication mode: `"quorum"` (synchronous quorum `fsync` before vote) or `"async"`. |
+| `fsi_sync_timeout_ms` | Integer (`u64`) | `120` | Synchronous timeout (`>= 10 ms`) waiting for quorum `safety.dat` ACKs in `"quorum"` mode. |
+| `max_head_lag_ms` | Integer (`u64`) | `5000` | Maximum local chain head age in milliseconds eligible for automatic standby promotion. |
+| `allow_non_durable_state` | Bool | `false` | Allow non-durable `ha_state.dat` / `safety.dat` directory sync on Windows dev/test hosts. |
+| `threshold_bls_share_file` | Path | None | Optional Feldman-verified Threshold BLS12-381 share JSON file (`share-i.json`). |
+| `threshold_sign_timeout_ms` | Integer (`u64`) | `0` (derived) | Leader-side timeout for collecting `t - 1` remote cosigner partial shares. `0` (default) derives `threshold_cosign_wait_ms + 200 ms` (two `100 ms` RTT hops); an explicit non-zero value must be `>= 10 ms`. Logs a startup `WARN` if `<= threshold_cosign_wait_ms`. |
+| `threshold_cosign_wait_ms` | Integer (`u64`) | `2 * block_interval_ms` | How long a validating cosigner (standby producer) waits for the requested block to be validated locally before refusing (`1..=60000`; defaults to `min(2 * chain_timing.block_interval_ms, 60000)`, or `1000 ms` without `chain_timing`). |
+| `chain_timing` | Table | Auto on producer / None on witness | `{ block_timestamp_epoch_ms, block_interval_ms }` (`block_interval_ms` in `1..=60000`). Auto-filled from the chain spec on producers (an explicit value must match the spec); **required** on a witness holding `threshold_bls_share_file`. |
+| `max_future_vote_ms` | Integer (`u64`) | `5000` | Maximum distance (`1..=600000`, and `>= 2 * block_interval_ms` when `chain_timing` is set) a cosigned or replicated vote timestamp may lie ahead of local wall-clock time. |
+| `peers` | Array of Table (`[[ha_mesh.peers]]`) | `[]` | Pinned peer list excluding self (`id`, `address`, `public_key = "ed25519:<64-hex>"`, `role`). |
 
 ## Built-In Chain Specifications (`specs/`)
 

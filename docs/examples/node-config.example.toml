@@ -4,18 +4,23 @@
 # your target chain spec, bootstrap snapshot, and public/private peer addresses.
 #
 # Precedence: explicit CLI flags override scalar values in this file.
-# Repeatable list flags (`--p2p-peer`, `--producer-name`, `--signature-provider`) append
-# after entries listed here with order-preserving deduplication.
+# Repeatable list flags (`--p2p-peer`, `--p2p-tx-isolated-peer`, `--producer-name`,
+# `--signature-provider`) append after entries listed here with order-preserving deduplication.
 # Relative paths resolve against the current working directory (matching CLI flags).
+# Destructive flags (`--reset-from-snapshot`, `--delete-state-history`) are CLI-only.
+# Structured logging to stderr is controlled via `RUST_LOG` (default: `info`).
 
 [chain]
 spec = "specs/alcor-testnet.toml"
 # Used only on initial bootstrap when `data_dir` has no persisted state yet (or with `--reset-from-snapshot`).
+# `--reset-from-snapshot` keeps SHiP history through the snapshot head (use CLI `--delete-state-history` to wipe SHiP).
 # On subsequent restarts with `mdbx` / `redb`, the node resumes automatically from persisted state + `fork_db.dat`.
 snapshot = "snapshots/bootstrap.bin"
 # chain_id = "<64-char hex chain ID override>"
 # snapshot_sha256 = "<64-char hex SHA-256 pinning the snapshot>"
 # allow_insecure_http = false
+# Per-call ABI (de)serialization deadline in ms for HTTP API and Deep API `decode_abi` (Spring `abi-serializer-max-time-ms`, >= 1):
+# abi_serializer_max_time_ms = 15
 
 [node]
 data_dir = "data/node-run"
@@ -27,6 +32,12 @@ timeout_secs = 15
 contracts_console = false
 # Enable opt-in Layer-2 rolling SHA-256 finalized state commitments at LIB (default: false):
 # state_commitment_hook = false
+# Reversible-block WAL spillover (always active so finality stalls never halt validation):
+# reversible_wal_dir = "data/node-run/reversible-wal"
+# reversible_max_in_memory_blocks = 3600    # Hot reversible blocks in RAM before spilling (>= 1)
+# reversible_max_resident_bytes = 0         # 0 = no byte cap; non-zero must be >= 16777216 (16 MiB)
+# Off-writer Savanna peer vote verification threads (Spring `vote-threads`; 0 disables peer vote intake/relay):
+# vote_threads = 4
 
 [p2p]
 listen = "127.0.0.1:9876"
@@ -36,6 +47,12 @@ peers = [
 ]
 # max_frame_bytes = 33554432
 # sync_batch_size = 50
+# Interval in ms for P2P `time_message` keepalive pings (Spring `p2p-keepalive-interval-ms`, > 0; timeout = 2x):
+# keepalive_interval_ms = 10000
+# Optional hybrid post-quantum TLS 1.3 (X25519MLKEM768) on P2P links:
+# pq_tls = false
+# tls_cert = "certs/p2p.pem"
+# tls_key = "certs/p2p.key"
 # Suppress outbound packed_transaction gossip to all peers (blocks & Savanna votes still flow at full priority):
 # suppress_tx_gossip = false
 # Isolate specific BP peer IPs or IPv4/IPv6 CIDR ranges from outbound packed_transaction gossip:
@@ -45,6 +62,20 @@ peers = [
 listen = "127.0.0.1:8888"
 enable_admin_snapshot_api = false
 enable_producer_api = false
+# Opt-in `POST /v1/chain/get_accounts_by_authorizers` backed by off-writer finalized (LIB) index (Spring `enable-account-queries`):
+# enable_account_queries = false
+# Spring `read-only-threads` (defaults to 3 on non-producer API nodes, 0 otherwise; max 128; rejected on producers):
+# read_only_threads = 3
+# read_only_write_window_time_us = 200000
+# read_only_read_window_time_us = 60000     # Must be > 10000 when read_only_threads > 0
+# Spring `http-max-response-time-ms` for row walks (-1 = unlimited; floored at 15 ms on head currency scans):
+# max_response_time_ms = 15
+# Row cap for `get_currency_balance` and `get_currency_stats` (>= 1):
+# max_scanned_rows = 100000
+# HTTP chain read source: "head" (default, writer query lane) or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
+# read_mode = "head"
+# Max concurrent pinned finalized snapshots in `read_mode = "irreversible"` (1..=31):
+# read_view_concurrency = 8
 
 # [blocks]
 # Multi-TB block log storage (`docs/storage.md`).
@@ -68,12 +99,22 @@ listen = "127.0.0.1:8080"
 # zlib_level = 1                 # RFC 1950 zlib level (0..=9) for `spring` writes (0 = Spring L0, 1 = ~5-8x smaller)
 # Per-stream toggles (disabled streams are skipped on the hot path with zero packing overhead):
 # trace_history = true
+# Spring `trace-history-debug-mode` (measured elapsed, action console, full exception text, uncapped error codes):
+# trace_history_debug_mode = false
 # chain_state_history = true
+# Initial full-state chain_state_history entry on an empty log: "full" (default, Spring parity) | "none":
+# initial_state = "full"
 finality_data_history = true
 # Maximum blocks retained: numeric limit, or "unlimited" / "all" / -1 for unbounded history on disk.
 # Omitting `retain_blocks` when `dir` is set defaults to unlimited on disk (64-block hot RAM window;
 # 4096-block default when running in-memory without `dir`); numeric `0` remains accepted for compatibility.
 # retain_blocks = "unlimited"
+# Background `native-v1` retention compaction rate limit in seconds (0 = immediate at slack):
+# compaction_min_interval_secs = 300
+# Off-async-worker session read concurrency and batching:
+# max_concurrent_reads = 0       # 0 = auto = min(available CPUs, 4)
+# read_batch_max_blocks = 16     # >= 1
+# read_batch_max_bytes = 8388608 # 8 MiB, >= 1
 # Hybrid-only options (mount an existing Spring `state-history/` directory strictly read-only <= cutoff):
 # spring_dir = "/var/lib/spring/data/state-history"
 # spring_retained_dir = "/var/lib/spring/data/state-history/retained"
@@ -81,7 +122,7 @@ finality_data_history = true
 
 [monitor]
 # Isolated read-only operator WebUI (`/`), live SSE stream (`/api/stream`),
-# JSON snapshot (`/api/snapshot`), and Prometheus exposition (`/metrics`).
+# JSON snapshot (`/api/snapshot`), health probe (`/healthz`), and Prometheus exposition (`/metrics`).
 # Bind to loopback (`127.0.0.1`) so internal profiler telemetry is never exposed publicly.
 listen = "127.0.0.1:9090"
 
@@ -97,15 +138,25 @@ listen = "127.0.0.1:9090"
 # safety_file = "data/node-run/safety.dat"
 # allow_non_durable_safety_store = false
 # start_paused = false
+# Required for single-BP devnets and cold network restarts (Spring `enable-stale-production`):
+# enable_stale_production = false
 # max_mempool_trxs = 4096
+# Pause local production (never validation) while `head - LIB` exceeds this count (0 disables):
+# max_reversible_blocks = 3600
+# Speculative transaction time limit in ms (Spring `max-transaction-time`; negative = unlimited; 0 rejected):
+# max_transaction_time_ms = 30
+# Spring `produce-block-offset-ms`: release the last block of a round this many ms before its timestamp:
+# produce_block_offset_ms = 450
+# Spring `production-pause-vote-timeout-ms`: pause production without recent finalizer votes (0 disables):
+# production_pause_vote_timeout_ms = 6000
+# Deprecated timing keys (still parsed with a startup WARN, no effect on production timing):
 # cpu_effort_percent = 80
-# Spring-compatible lead offsets in microseconds (negative leads slot/handoff boundary; >= -450000):
-# produce_time_offset_us = -150000
-# last_block_time_offset_us = -250000
+# produce_time_offset_us = 0
+# last_block_time_offset_us = 0
 
 # [deep_api]
 # Opt-in generic ADEP v1 binary TCP server for pinned-LIB MVCC bulk scanning + gapless live delta streaming.
-# Bind to loopback or a private network interface and set `auth_token` before exposing beyond localhost.
+# Non-loopback `listen` without `auth_token` refuses startup unless `allow_unauthenticated_remote = true`.
 # listen = "127.0.0.1:9091"
 # auth_token = "replace-with-strong-secret"
 # max_clients = 64
@@ -113,6 +164,11 @@ listen = "127.0.0.1:9090"
 # retain_blocks = 4096
 # io_timeout_secs = 15
 # max_scan_limit = 10000
+# scan_page_max_bytes = 4194304            # Default: min(4 MiB, max_frame_bytes)
+# scan_slots = ["account", "code"]         # Default: contract-table slots only; or ["*"] for all slots
+# max_buffered_bytes_per_client = 8388608  # Default: 2 * scan_page_max_bytes
+# max_total_buffered_bytes = 268435456     # Default: max(256 MiB, max_frame_bytes)
+# allow_unauthenticated_remote = false
 
 # [wormdb]
 # Opt-in non-blocking native WormWire v1 ("WW") binary TCP push sink directly to WormDB.
@@ -126,11 +182,49 @@ listen = "127.0.0.1:9090"
 # tables = ["key_value", "account"]
 # contract_codes = ["eosio.token"]
 # action_filters = ["eosio.token::transfer"]
-# irreversible_only = false
-# set_worm_flag = false
-# queue_capacity = 512
+# irreversible_only = true     # Default true; set false explicitly for reversible delivery + undo journal
+# set_worm_flag = false        # Refused with irreversible_only = false in kv / kv_and_exec modes
+# queue_capacity = 65536       # Bounded queue capacity in events
+# queue_max_bytes = 268435456  # 256 MiB approximate byte budget
+# on_gap = "halt"              # "halt" (default in kv / kv_and_exec) | "continue" (default in exec)
+# overflow = "latch"           # "latch" (default, never blocks) | "block" (refused on producer nodes)
+# block_timeout_ms = 2000
+# clear_gap_on_start = false
+# exec_notify_gap = false
 # connect_timeout_ms = 5000
 # io_timeout_ms = 5000
 # initial_backoff_ms = 100
 # max_backoff_ms = 5000
 # max_frame_bytes = 16777216
+
+# [ha_mesh]
+# Opt-in encrypted active/standby failover mesh, witness, and Threshold BLS12-381 DVT (`docs/block-production.md`).
+# enabled = true
+# cluster_id = "antelope-ha"
+# node_id = "prod-primary"
+# role = "producer"            # "producer" | "witness"
+# listen = "0.0.0.0:19443"
+# identity_key_file = "keys/mesh.key"
+# state_file = "data/node-run/ha_state.dat"
+# priority = 10
+# heartbeat_interval_ms = 150
+# lease_ttl_ms = 1200          # Must be identical across all cluster nodes (<= 60000)
+# election_timeout_ms = 1500   # Must be >= lease_ttl_ms + heartbeat_interval_ms
+# lease_safety_margin_ms = 150 # Default: heartbeat_interval_ms (+ 2x clock drift allowance)
+# max_clock_drift_ppm = 1000
+# fsi_sync_mode = "quorum"     # "quorum" | "async"
+# fsi_sync_timeout_ms = 120
+# max_head_lag_ms = 5000
+# threshold_bls_share_file = "keys/share-1.json"
+# threshold_sign_timeout_ms = 0    # 0 = derived (threshold_cosign_wait_ms + 200 ms); explicit >= 10
+# threshold_cosign_wait_ms = 1000  # Default: 2 * block_interval_ms (1..=60000)
+# max_future_vote_ms = 5000        # 1..=600000; must be >= 2 * block_interval_ms when chain_timing is set
+# Auto-filled from the chain spec on producers; REQUIRED on witnesses with `threshold_bls_share_file`:
+# [ha_mesh.chain_timing]
+# block_timestamp_epoch_ms = 946684800000
+# block_interval_ms = 500
+# [[ha_mesh.peers]]
+# id = "prod-standby"
+# address = "standby.example.net:19443"
+# public_key = "ed25519:<64-hex>"
+# role = "producer"
