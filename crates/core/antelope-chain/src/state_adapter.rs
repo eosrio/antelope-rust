@@ -21,8 +21,8 @@ use antelope_state::types::{
 };
 
 use crate::authority::{
-    Authority, PermissionLevelWeight, PermissionLookup, PermissionRecord, WaitWeight,
-    well_known_name,
+    Authority, DeferredTxLookupRecord, PermissionLevelWeight, PermissionLookup, PermissionRecord,
+    WaitWeight, well_known_name,
 };
 use crate::controller::ChainError;
 
@@ -321,6 +321,16 @@ impl<B: FinalizedBackend> PermissionLookup for StatePermissionLookup<'_, B> {
             .ok()??;
         Some(Name::from_raw(row.required_permission))
     }
+
+    fn find_deferred_transaction(&self, trx_id: &Checksum256) -> Option<DeferredTxLookupRecord> {
+        let row = self.0.get_generated_transaction(trx_id.as_bytes()).ok()??;
+        Some(DeferredTxLookupRecord {
+            sender: Name::from_raw(row.sender),
+            published_us: row.published,
+            delay_until_us: row.delay_until,
+            packed_trx: row.packed_trx,
+        })
+    }
 }
 
 /// Updates `eosio.prods@active`, `eosio.prods@prod.major`, and `eosio.prods@prod.minor`
@@ -457,8 +467,23 @@ pub fn verify_account_ram_usage<B: FinalizedBackend>(
     account: Name,
     block_num: u32,
 ) -> Result<(), ChainError> {
-    let Some(limits) = state.get_resource_limits(account.as_u64())? else {
-        return Ok(());
+    verify_account_ram_usage_with_pending(state, account, None, block_num)
+}
+
+/// Verifies `account`'s RAM usage against its pending (if modified in the current block) or
+/// committed `resource_limits_object::ram_bytes` quota (`resource_limits.cpp:242-252, 313-325`).
+pub fn verify_account_ram_usage_with_pending<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    pending_limits: Option<&antelope_state::types::ResourceLimitsRow>,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let limits = match pending_limits {
+        Some(row) => *row,
+        None => match state.get_resource_limits(account.as_u64())? {
+            Some(row) => row,
+            None => return Ok(()),
+        },
     };
     if limits.ram_bytes < 0 {
         return Ok(());
@@ -727,15 +752,26 @@ pub fn compute_account_cpu_limit<B: FinalizedBackend>(
     pending_slot: u32,
     block_num: u32,
 ) -> Result<Option<u64>, ChainError> {
+    let limits = state.get_resource_limits(account.as_u64())?;
+    compute_account_cpu_limit_with_row(state, account, limits, pending_slot, block_num)
+}
+
+/// Pending-aware variant of [`compute_account_cpu_limit`] accepting an already-resolved
+/// (pending-first) `ResourceLimitsRow` (PRR-002 / PRR-012 / PRR-039).
+pub fn compute_account_cpu_limit_with_row<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    limits: Option<antelope_state::types::ResourceLimitsRow>,
+    pending_slot: u32,
+    block_num: u32,
+) -> Result<Option<u64>, ChainError> {
     let (Some(rls), Some(rl_cfg)) = (
         state.get_resource_limits_state()?,
         state.get_resource_limits_config()?,
     ) else {
         return Ok(None);
     };
-    let cpu_weight = state
-        .get_resource_limits(account.as_u64())?
-        .map_or(-1, |l| l.cpu_weight);
+    let cpu_weight = limits.map_or(-1, |l| l.cpu_weight);
     if cpu_weight < 0 || rls.total_cpu_weight == 0 {
         return Ok(None);
     }
@@ -772,15 +808,26 @@ pub fn compute_account_net_limit<B: FinalizedBackend>(
     pending_slot: u32,
     block_num: u32,
 ) -> Result<Option<u64>, ChainError> {
+    let limits = state.get_resource_limits(account.as_u64())?;
+    compute_account_net_limit_with_row(state, account, limits, pending_slot, block_num)
+}
+
+/// Pending-aware variant of [`compute_account_net_limit`] accepting an already-resolved
+/// (pending-first) `ResourceLimitsRow` (PRR-002).
+pub fn compute_account_net_limit_with_row<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    limits: Option<antelope_state::types::ResourceLimitsRow>,
+    pending_slot: u32,
+    block_num: u32,
+) -> Result<Option<u64>, ChainError> {
     let (Some(rls), Some(rl_cfg)) = (
         state.get_resource_limits_state()?,
         state.get_resource_limits_config()?,
     ) else {
         return Ok(None);
     };
-    let net_weight = state
-        .get_resource_limits(account.as_u64())?
-        .map_or(-1, |l| l.net_weight);
+    let net_weight = limits.map_or(-1, |l| l.net_weight);
     if net_weight < 0 || rls.total_net_weight == 0 {
         return Ok(None);
     }
@@ -1049,18 +1096,60 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         return Ok(());
     }
 
-    // General multi-account fallback
-    validate_transaction_cpu_net_limits(
-        state,
-        cfg,
-        trx,
-        billed_accounts,
-        billed_cpu_us,
-        check_min_cpu,
-        rounded_net_usage,
-        pending_slot,
-        block_num,
-    )?;
+    // General multi-account fallback (uses `get_rl_limits` so block-pending limits apply!).
+    let mut net_limit = block_net_limit.min(u64::from(cfg.max_transaction_net_usage));
+    if trx.header.max_net_usage_words.0 > 0 {
+        let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
+        net_limit = net_limit.min(trx_net_limit);
+    }
+    for &acct in billed_accounts {
+        let limits = get_rl_limits(state, acct.as_u64())?;
+        if let Some(acct_net) =
+            compute_account_net_limit_with_row(state, acct, limits, pending_slot, block_num)?
+        {
+            net_limit = net_limit.min(acct_net);
+        }
+    }
+    if rounded_net_usage > net_limit {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
+            ),
+        });
+    }
+    if check_min_cpu && billed_cpu_us < u64::from(cfg.min_transaction_cpu_usage) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "cannot bill CPU time ({billed_cpu_us} us) less than minimum ({} us)",
+                cfg.min_transaction_cpu_usage
+            ),
+        });
+    }
+    if billed_cpu_us > 0 {
+        let mut cpu_limit = block_cpu_limit.min(u64::from(cfg.max_transaction_cpu_usage));
+        if trx.header.max_cpu_usage_ms > 0 {
+            let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
+            cpu_limit = cpu_limit.min(trx_cpu_limit);
+        }
+        for &acct in billed_accounts {
+            let limits = get_rl_limits(state, acct.as_u64())?;
+            if let Some(acct_cpu) =
+                compute_account_cpu_limit_with_row(state, acct, limits, pending_slot, block_num)?
+            {
+                cpu_limit = cpu_limit.min(acct_cpu);
+            }
+        }
+        if billed_cpu_us > cpu_limit {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
+                ),
+            });
+        }
+    }
     add_transaction_resource_usage(
         state,
         billed_accounts,
@@ -1110,6 +1199,152 @@ pub fn add_transaction_resource_usage<B: FinalizedBackend>(
         rls.pending_net_usage = rls.pending_net_usage.saturating_add(net_usage_bytes);
         state.put_resource_limits_state(&rls)?;
     }
+    Ok(())
+}
+
+/// Exact Spring `EOS_PERCENT(value, percentage)` (`config.hpp:163-165`).
+#[inline]
+#[must_use]
+pub const fn eos_percent(value: u64, percentage: u32) -> u64 {
+    ((value as u128).saturating_mul(percentage as u128) / 10_000u128) as u64
+}
+
+/// Folds all block-scoped pending `set_resource_limits` updates into committed
+/// `resource_limits_object` rows and `resource_limits_state_object` totals, matching
+/// Spring `resource_limits_manager::process_account_limit_updates()`
+/// (`resource_limits.cpp:335-378`, PRR-002).
+pub fn process_account_limit_updates<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    pending_updates: &std::collections::BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if pending_updates.is_empty() {
+        return Ok(());
+    }
+    let mut rls = state.get_resource_limits_state()?;
+    let update_state_and_value = |total: &mut u64,
+                                  value: &mut i64,
+                                  pending_value: i64,
+                                  which: &str|
+     -> Result<(), ChainError> {
+        if *value > 0 {
+            let old_u64 = *value as u64;
+            *total = total
+                .checked_sub(old_u64)
+                .ok_or_else(|| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "resource_limits_state underflow reverting old {which} ({old_u64})"
+                    ),
+                })?;
+        }
+        if pending_value > 0 {
+            let new_u64 = pending_value as u64;
+            *total = total
+                .checked_add(new_u64)
+                .ok_or_else(|| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "resource_limits_state overflow applying new {which} ({new_u64})"
+                    ),
+                })?;
+        }
+        *value = pending_value;
+        Ok(())
+    };
+
+    for (&owner, pending_row) in pending_updates {
+        let mut actual =
+            state
+                .get_resource_limits(owner)?
+                .unwrap_or(antelope_state::types::ResourceLimitsRow {
+                    owner,
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                });
+        if let Some(ref mut rso) = rls {
+            update_state_and_value(
+                &mut rso.total_ram_bytes,
+                &mut actual.ram_bytes,
+                pending_row.ram_bytes,
+                "ram_bytes",
+            )?;
+            update_state_and_value(
+                &mut rso.total_cpu_weight,
+                &mut actual.cpu_weight,
+                pending_row.cpu_weight,
+                "cpu_weight",
+            )?;
+            update_state_and_value(
+                &mut rso.total_net_weight,
+                &mut actual.net_weight,
+                pending_row.net_weight,
+                "net_weight",
+            )?;
+        } else {
+            actual.ram_bytes = pending_row.ram_bytes;
+            actual.cpu_weight = pending_row.cpu_weight;
+            actual.net_weight = pending_row.net_weight;
+        }
+        state.put_resource_limits(&actual)?;
+    }
+
+    if let Some(ref rso) = rls {
+        state.put_resource_limits_state(rso)?;
+    }
+    Ok(())
+}
+
+/// Synchronizes `resource_limits_config_object` elastic CPU/NET block parameters from
+/// `global_property_object.configuration`, matching Spring `controller.cpp:3439-3449` and
+/// `resource_limits_manager::set_block_parameters` (`resource_limits.cpp:120-136`, PRR-018).
+///
+/// Writes `ResourceLimitsConfigRow` only when parameters actually differ so unchanged blocks
+/// emit zero spurious state/SHiP deltas.
+pub fn sync_resource_limits_block_parameters<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    cfg: &ChainConfig,
+    block_interval_ms: u64,
+) -> Result<(), ChainError> {
+    let Some(mut rl_cfg) = state.get_resource_limits_config()? else {
+        return Ok(());
+    };
+    let interval_ms = block_interval_ms.max(1);
+    let periods = u32::try_from(60_000u64 / interval_ms).unwrap_or(120).max(1);
+    let contract_rate = antelope_state::types::Ratio {
+        numerator: 99,
+        denominator: 100,
+    };
+    let expand_rate = antelope_state::types::Ratio {
+        numerator: 1000,
+        denominator: 999,
+    };
+    let cpu_params = ElasticLimitParameters {
+        target: eos_percent(
+            u64::from(cfg.max_block_cpu_usage),
+            cfg.target_block_cpu_usage_pct,
+        ),
+        max: u64::from(cfg.max_block_cpu_usage),
+        periods,
+        max_multiplier: 1000,
+        contract_rate,
+        expand_rate,
+    };
+    let net_params = ElasticLimitParameters {
+        target: eos_percent(cfg.max_block_net_usage, cfg.target_block_net_usage_pct),
+        max: cfg.max_block_net_usage,
+        periods,
+        max_multiplier: 1000,
+        contract_rate,
+        expand_rate,
+    };
+    if rl_cfg.cpu_limit_parameters == cpu_params && rl_cfg.net_limit_parameters == net_params {
+        return Ok(());
+    }
+    rl_cfg.cpu_limit_parameters = cpu_params;
+    rl_cfg.net_limit_parameters = net_params;
+    state.put_resource_limits_config(&rl_cfg)?;
     Ok(())
 }
 

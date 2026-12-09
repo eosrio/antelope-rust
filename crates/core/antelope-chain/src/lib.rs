@@ -18,11 +18,12 @@ pub mod state_adapter;
 pub mod trx;
 
 pub use authority::{
-    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, MAX_PQ_SIG_VERIFICATIONS_PER_TX,
-    PermissionLevelWeight, PermissionLookup, PermissionRecord, WaitWeight,
-    check_actions_authorization, check_permission_authorization, collect_candidate_pq_keys,
-    lookup_linked_permission, lookup_minimum_permission, permission_satisfies, pq_key_hint,
-    recover_transaction_keys, recover_transaction_keys_for_spec, resolve_transaction_keys_for_spec,
+    AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
+    MAX_PQ_SIG_VERIFICATIONS_PER_TX, PermissionLevelWeight, PermissionLookup, PermissionRecord,
+    WaitWeight, check_actions_authorization, check_actions_authorization_for_host,
+    check_permission_authorization, collect_candidate_pq_keys, lookup_linked_permission,
+    lookup_minimum_permission, permission_satisfies, pq_key_hint, recover_transaction_keys,
+    recover_transaction_keys_for_spec, resolve_transaction_keys_for_spec,
     validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
@@ -31,8 +32,9 @@ pub use deep_hooks::{
     extract_block_deep_actions, extract_deep_actions,
 };
 pub use exec::{
-    BlockExecutionProfile, DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest,
-    ProducedBlockOutcome, RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,
+    BlockExecutionProfile, DEFAULT_READ_ONLY_TRX_TIME_US, DEFAULT_SPECULATIVE_TRX_TIME_US,
+    DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest, ProducedBlockOutcome,
+    RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,
     verify_block_body_integrity,
 };
 pub use features::{
@@ -41,7 +43,7 @@ pub use features::{
 };
 pub use host_adapter::{
     ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, MAX_FINALIZER_DESCRIPTION_SIZE,
-    MAX_FINALIZERS, state_wasm_config_to_frontend,
+    MAX_FINALIZERS, ScheduledHostEvent, state_wasm_config_to_frontend,
 };
 pub use native::{
     NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,
@@ -73,13 +75,15 @@ pub use state_adapter::{
     apply_protocol_feature_activations, apply_protocol_feature_activations_checked,
     chain_authority_billable_size, chain_authority_to_state, chain_newaccount_ram_delta,
     chain_permission_billable_size, compute_account_cpu_limit, compute_account_net_limit,
-    encode_blockchain_parameters_v0, get_chain_permission, is_account_privileged,
-    process_block_resource_usage, put_chain_permission, record_input_transaction,
-    state_authority_to_chain, state_pubkey_to_wire, try_wire_pubkey_to_state, update_elastic_limit,
+    encode_blockchain_parameters_v0, eos_percent, get_chain_permission, is_account_privileged,
+    process_account_limit_updates, process_block_resource_usage, put_chain_permission,
+    record_input_transaction, state_authority_to_chain, state_pubkey_to_wire,
+    sync_resource_limits_block_parameters, try_wire_pubkey_to_state, update_elastic_limit,
     update_producers_authority, usage_accumulator_add, usage_accumulator_average,
     validate_chain_config_v0, validate_chain_config_v1, validate_referenced_accounts,
     validate_transaction_cpu_net_limits, validate_transaction_expiration,
-    validate_transaction_tapos, verify_account_ram_usage, wire_pubkey_to_state,
+    validate_transaction_tapos, verify_account_ram_usage, verify_account_ram_usage_with_pending,
+    wire_pubkey_to_state,
 };
 pub use trx::{
     ActionTrace, NetBillingConfig, TRANSACTION_ID_NET_USAGE, TransactionTrace,

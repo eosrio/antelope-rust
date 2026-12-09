@@ -15,7 +15,7 @@ use crate::builtins::{
 };
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
 use crate::registry::{
-    FLAG_CF_ALLOWED, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
+    FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
     lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
 };
 
@@ -117,6 +117,9 @@ impl<B: HostBackend> HostRuntime<B> {
         if self.backend.is_context_free() && !meta.context_free_allowed {
             return Err(HostError::ContextFreeViolation { name: meta.name });
         }
+        if meta.context_free_only && !self.backend.is_context_free() {
+            return Err(HostError::ContextFreeViolation { name: meta.name });
+        }
         if meta.privileged_only && !self.backend.is_privileged_receiver() {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.backend.receiver(),
@@ -152,8 +155,11 @@ impl<B: HostBackend> HostRuntime<B> {
 
         let flags = INTRINSIC_FLAGS[id.as_usize()];
 
-        // Precondition 2: context-free action restriction
+        // Precondition 2: context-free action restrictions
         if self.backend.is_context_free() && (flags & FLAG_CF_ALLOWED) == 0 {
+            return Err(HostError::ContextFreeViolation { name: id.name() });
+        }
+        if (flags & FLAG_CF_ONLY) != 0 && !self.backend.is_context_free() {
             return Err(HostError::ContextFreeViolation { name: id.name() });
         }
 
@@ -894,6 +900,14 @@ impl<B: HostBackend> HostRuntime<B> {
                 let index = args[1] as u32;
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                // Spring `apply_context::get_action` only returns `-1` on out-of-range `index`
+                // for valid `action_type` in `{0, 1}`; any other type reaches
+                // `EOS_ASSERT(act_ptr, action_not_found_exception, "action is not found")`.
+                if action_type > 1 {
+                    return Err(HostError::Execution {
+                        reason: format!("unknown action type {action_type}"),
+                    });
+                }
                 match self.backend.get_action_bytes(action_type, index)? {
                     None => Ok(Some(u64::from((-1i32) as u32))),
                     Some(packed) => {
@@ -973,21 +987,52 @@ impl<B: HostBackend> HostRuntime<B> {
                 let net_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 8)?;
                 let cpu_r = GuardPageSemantics::validate_legacy_ptr(view, args[3] as u32, 8)?;
                 let (ram, net, cpu) = self.backend.get_resource_limits(Name::from_raw(args[0]))?;
-                mem[ram_r].copy_from_slice(&ram.to_le_bytes());
-                mem[net_r].copy_from_slice(&net.to_le_bytes());
-                mem[cpu_r].copy_from_slice(&cpu.to_le_bytes());
+                let ram_bytes = ram.to_le_bytes();
+                let net_bytes = net.to_le_bytes();
+                let cpu_bytes = cpu.to_le_bytes();
+                // Spring `privileged.cpp:get_resource_limits` assigns `ram`, `net`, `cpu` in
+                // order, then explicitly destroys misaligned `legacy_ptr<int64_t>` proxies in
+                // `ram`, `net`, `cpu` order.
+                write_legacy_outputs(
+                    mem,
+                    [
+                        LegacyOutput {
+                            range: ram_r,
+                            align: 8,
+                            bytes: &ram_bytes,
+                        },
+                        LegacyOutput {
+                            range: net_r,
+                            align: 8,
+                            bytes: &net_bytes,
+                        },
+                        LegacyOutput {
+                            range: cpu_r,
+                            align: 8,
+                            bytes: &cpu_bytes,
+                        },
+                    ],
+                    [0, 1, 2],
+                    [0, 1, 2],
+                );
                 Ok(None)
             }
             IntrinsicId::GetActiveProducers => {
-                let dst_r =
-                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let ptr = args[0] as u32;
+                let len = args[1] as u32;
+                // Spring `producer.cpp`: `get_active_producers(legacy_span<account_name> producers)`
+                // validates `len` elements of `sizeof(account_name) == 8` bytes (`ptr + len * 8`,
+                // including `len <= u32::MAX / 8` overflow check), then copies
+                // `min(producers.size(), s)` bytes (historical Spring quirk).
+                let validated_r = GuardPageSemantics::validate_span(view, ptr, len, 8)?;
                 let prods = self.backend.get_active_producers()?;
                 let total_bytes = prods.len() * 8;
-                if dst_r.is_empty() {
+                let byte_cap = len as usize;
+                if byte_cap == 0 {
                     return Ok(Some(u64::from(total_bytes as u32)));
                 }
-                let copy_len = dst_r.len().min(total_bytes);
-                let dst = &mut mem[dst_r.start..dst_r.start + copy_len];
+                let copy_len = byte_cap.min(total_bytes);
+                let dst = &mut mem[validated_r.start..validated_r.start + copy_len];
                 let mut written = 0usize;
                 for p in prods {
                     let rem = copy_len - written;
@@ -1239,8 +1284,31 @@ impl<B: HostBackend> HostRuntime<B> {
                     self.backend.db_sec_upperbound(code, scope, table, key)?
                 };
                 if let Some((pk, found_sec)) = found {
-                    mem[pk_r].copy_from_slice(&pk.to_le_bytes());
-                    write_sec_bytes(&mut mem[sec_r], found_sec);
+                    let pk_bytes = pk.to_le_bytes();
+                    let mut sec_buf = [0u8; 32];
+                    let sec_len = sec_byte_len(kind) as usize;
+                    write_sec_bytes(&mut sec_buf[..sec_len], found_sec);
+                    // Spring `apply_context.hpp:lowerbound_secondary` / `upperbound_secondary`
+                    // writes `primary` first, then `secondary` (aligned body order `[1, 0]`).
+                    // Spring `database.cpp` then explicitly destroys misaligned proxies in
+                    // `secondary` then `primary` order (misaligned writeback order `[0, 1]`).
+                    write_legacy_outputs(
+                        mem,
+                        [
+                            LegacyOutput {
+                                range: sec_r,
+                                align: sec_align(kind),
+                                bytes: &sec_buf[..sec_len],
+                            },
+                            LegacyOutput {
+                                range: pk_r,
+                                align: 8,
+                                bytes: &pk_bytes,
+                            },
+                        ],
+                        [1, 0],
+                        [0, 1],
+                    );
                 }
                 Ok(Some(u64::from(itr as u32)))
             }
@@ -1429,12 +1497,59 @@ impl<B: HostBackend> HostContext for HostRuntime<B> {
     }
 }
 
+/// Typed output descriptor modeling Spring `eos-vm` `legacy_ptr<T>` / `legacy_span<T>`
+/// (`argument_proxy<T*, alignof(T)>` / `argument_proxy<span<T>, alignof(T)>`) direct-write
+/// vs misaligned temporary copyback semantics.
+struct LegacyOutput<'a> {
+    range: core::ops::Range<usize>,
+    align: usize,
+    bytes: &'a [u8],
+}
+
+/// Writes multiple `legacy_ptr<T>` / `legacy_span<T>` outputs into linear memory matching
+/// Spring `eos-vm` proxy semantics byte-for-byte when output buffers overlap:
+/// 1. Every aligned output (`range.start % align == 0`) writes directly to `mem` in `body_order`.
+/// 2. Every misaligned output (`range.start % align != 0`) wrote to a stack temporary during
+///    the callee body and copies back into `mem` on proxy destruction in `writeback_order`.
+#[inline]
+fn write_legacy_outputs<const N: usize>(
+    mem: &mut [u8],
+    outputs: [LegacyOutput<'_>; N],
+    body_order: [usize; N],
+    writeback_order: [usize; N],
+) {
+    for idx in body_order {
+        let out = &outputs[idx];
+        if out.range.start.is_multiple_of(out.align) {
+            mem[out.range.clone()].copy_from_slice(out.bytes);
+        }
+    }
+    for idx in writeback_order {
+        let out = &outputs[idx];
+        if !out.range.start.is_multiple_of(out.align) {
+            mem[out.range.clone()].copy_from_slice(out.bytes);
+        }
+    }
+}
+
 #[inline(always)]
 const fn sec_byte_len(kind: DbSecondaryKind) -> u32 {
     match kind {
         DbSecondaryKind::Idx64 | DbSecondaryKind::IdxDouble => 8,
         DbSecondaryKind::Idx128 | DbSecondaryKind::IdxLongDouble => 16,
         DbSecondaryKind::Idx256 => 32,
+    }
+}
+
+/// Exact Spring `alignof(T)` for secondary-key `legacy_ptr<T>` / `legacy_span<T>` proxies:
+/// - `uint64_t` / `double`: `8`
+/// - `float128_t` (`struct { uint64_t v[2]; }` in Berkeley SoftFloat): `8`
+/// - `uint128_t` (`unsigned __int128`, including `legacy_span<uint128_t>` for `idx256`): `16`
+#[inline(always)]
+const fn sec_align(kind: DbSecondaryKind) -> usize {
+    match kind {
+        DbSecondaryKind::Idx64 | DbSecondaryKind::IdxDouble | DbSecondaryKind::IdxLongDouble => 8,
+        DbSecondaryKind::Idx128 | DbSecondaryKind::Idx256 => 16,
     }
 }
 
@@ -2611,5 +2726,675 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+    }
+
+    /// Minimal wrapper backend overriding `get_action_bytes`, `get_context_free_data`, and
+    /// all 5 secondary-index `lowerbound`/`upperbound` queries so PRR-024/025/028 tests exercise
+    /// the exact `HostRuntime` dispatch paths without modifying `InMemoryHostBackend`.
+    struct PrrTestBackend {
+        inner: InMemoryHostBackend,
+        cf_actions: Vec<Vec<u8>>,
+        actions: Vec<Vec<u8>>,
+        cfd: Vec<Vec<u8>>,
+        sec_bound_hit: Option<(i32, u64, DbSecondaryKey)>,
+    }
+
+    impl PrrTestBackend {
+        fn new(receiver: Name) -> Self {
+            Self {
+                inner: InMemoryHostBackend::new(receiver),
+                cf_actions: Vec::new(),
+                actions: Vec::new(),
+                cfd: Vec::new(),
+                sec_bound_hit: None,
+            }
+        }
+    }
+
+    impl HostBackend for PrrTestBackend {
+        fn receiver(&self) -> Name {
+            self.inner.receiver()
+        }
+        fn action_data(&self) -> &[u8] {
+            self.inner.action_data()
+        }
+        fn set_action_return_value(&mut self, data: &[u8]) -> Result<(), HostError> {
+            self.inner.set_action_return_value(data)
+        }
+        fn current_time_us(&self) -> u64 {
+            self.inner.current_time_us()
+        }
+        fn publication_time_us(&self) -> u64 {
+            self.inner.publication_time_us()
+        }
+        fn block_num(&self) -> u32 {
+            self.inner.block_num()
+        }
+        fn sender(&self) -> Name {
+            self.inner.sender()
+        }
+        fn is_feature_activated(&self, feature_digest: &Checksum256) -> bool {
+            self.inner.is_feature_activated(feature_digest)
+        }
+        fn get_code_hash(&self, account: Name) -> Result<crate::backend::CodeHashInfo, HostError> {
+            self.inner.get_code_hash(account)
+        }
+        fn is_context_free(&self) -> bool {
+            self.inner.is_context_free()
+        }
+        fn is_privileged_receiver(&self) -> bool {
+            self.inner.is_privileged_receiver()
+        }
+        fn require_auth(&mut self, account: Name) -> Result<(), HostError> {
+            self.inner.require_auth(account)
+        }
+        fn require_auth2(&mut self, account: Name, permission: Name) -> Result<(), HostError> {
+            self.inner.require_auth2(account, permission)
+        }
+        fn has_auth(&self, account: Name) -> bool {
+            self.inner.has_auth(account)
+        }
+        fn require_recipient(&mut self, recipient: Name) -> Result<(), HostError> {
+            self.inner.require_recipient(recipient)
+        }
+        fn is_account(&self, account: Name) -> bool {
+            self.inner.is_account(account)
+        }
+        fn send_inline(&mut self, packed_action: &[u8]) -> Result<(), HostError> {
+            self.inner.send_inline(packed_action)
+        }
+        fn send_context_free_inline(&mut self, packed_action: &[u8]) -> Result<(), HostError> {
+            self.inner.send_context_free_inline(packed_action)
+        }
+        fn get_action_bytes(
+            &self,
+            action_type: u32,
+            index: u32,
+        ) -> Result<Option<Vec<u8>>, HostError> {
+            let slice = match action_type {
+                0 => &self.cf_actions,
+                1 => &self.actions,
+                _ => return Ok(None),
+            };
+            Ok(slice.get(index as usize).cloned())
+        }
+        fn get_context_free_data(&self, index: u32) -> Result<Option<Vec<u8>>, HostError> {
+            Ok(self.cfd.get(index as usize).cloned())
+        }
+        fn get_active_producers(&self) -> Result<Vec<Name>, HostError> {
+            self.inner.get_active_producers()
+        }
+        fn get_resource_limits(&self, account: Name) -> Result<(i64, i64, i64), HostError> {
+            self.inner.get_resource_limits(account)
+        }
+        fn db_store_i64(
+            &mut self,
+            scope: Name,
+            table: Name,
+            payer: Name,
+            id: u64,
+            data: &[u8],
+        ) -> Result<i32, HostError> {
+            self.inner.db_store_i64(scope, table, payer, id, data)
+        }
+        fn db_update_i64(
+            &mut self,
+            iterator: i32,
+            payer: Name,
+            data: &[u8],
+        ) -> Result<(), HostError> {
+            self.inner.db_update_i64(iterator, payer, data)
+        }
+        fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
+            self.inner.db_remove_i64(iterator)
+        }
+        fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
+            self.inner.db_get_i64(iterator)
+        }
+        fn db_next_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
+            self.inner.db_next_i64(iterator)
+        }
+        fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
+            self.inner.db_previous_i64(iterator)
+        }
+        fn db_find_i64(
+            &mut self,
+            code: Name,
+            scope: Name,
+            table: Name,
+            id: u64,
+        ) -> Result<i32, HostError> {
+            self.inner.db_find_i64(code, scope, table, id)
+        }
+        fn db_lowerbound_i64(
+            &mut self,
+            code: Name,
+            scope: Name,
+            table: Name,
+            id: u64,
+        ) -> Result<i32, HostError> {
+            self.inner.db_lowerbound_i64(code, scope, table, id)
+        }
+        fn db_upperbound_i64(
+            &mut self,
+            code: Name,
+            scope: Name,
+            table: Name,
+            id: u64,
+        ) -> Result<i32, HostError> {
+            self.inner.db_upperbound_i64(code, scope, table, id)
+        }
+        fn db_end_i64(&mut self, code: Name, scope: Name, table: Name) -> Result<i32, HostError> {
+            self.inner.db_end_i64(code, scope, table)
+        }
+        fn db_sec_store(
+            &mut self,
+            scope: Name,
+            table: Name,
+            payer: Name,
+            id: u64,
+            secondary: DbSecondaryKey,
+        ) -> Result<i32, HostError> {
+            self.inner.db_sec_store(scope, table, payer, id, secondary)
+        }
+        fn db_sec_update(
+            &mut self,
+            kind: DbSecondaryKind,
+            iterator: i32,
+            payer: Name,
+            secondary: DbSecondaryKey,
+        ) -> Result<(), HostError> {
+            self.inner.db_sec_update(kind, iterator, payer, secondary)
+        }
+        fn db_sec_remove(&mut self, kind: DbSecondaryKind, iterator: i32) -> Result<(), HostError> {
+            self.inner.db_sec_remove(kind, iterator)
+        }
+        fn db_sec_find_primary(
+            &mut self,
+            kind: DbSecondaryKind,
+            code: Name,
+            scope: Name,
+            table: Name,
+            primary: u64,
+        ) -> Result<(i32, Option<DbSecondaryKey>), HostError> {
+            self.inner
+                .db_sec_find_primary(kind, code, scope, table, primary)
+        }
+        fn db_sec_find_secondary(
+            &mut self,
+            code: Name,
+            scope: Name,
+            table: Name,
+            secondary: DbSecondaryKey,
+        ) -> Result<(i32, Option<u64>), HostError> {
+            self.inner
+                .db_sec_find_secondary(code, scope, table, secondary)
+        }
+        fn db_sec_lowerbound(
+            &mut self,
+            _code: Name,
+            _scope: Name,
+            _table: Name,
+            _secondary: DbSecondaryKey,
+        ) -> Result<(i32, Option<(u64, DbSecondaryKey)>), HostError> {
+            Ok(match self.sec_bound_hit {
+                Some((itr, pk, sec)) => (itr, Some((pk, sec))),
+                None => (-2, None),
+            })
+        }
+        fn db_sec_upperbound(
+            &mut self,
+            _code: Name,
+            _scope: Name,
+            _table: Name,
+            _secondary: DbSecondaryKey,
+        ) -> Result<(i32, Option<(u64, DbSecondaryKey)>), HostError> {
+            Ok(match self.sec_bound_hit {
+                Some((itr, pk, sec)) => (itr, Some((pk, sec))),
+                None => (-2, None),
+            })
+        }
+        fn db_sec_end(
+            &mut self,
+            kind: DbSecondaryKind,
+            code: Name,
+            scope: Name,
+            table: Name,
+        ) -> Result<i32, HostError> {
+            self.inner.db_sec_end(kind, code, scope, table)
+        }
+        fn db_sec_next(
+            &mut self,
+            kind: DbSecondaryKind,
+            iterator: i32,
+        ) -> Result<(i32, Option<u64>), HostError> {
+            self.inner.db_sec_next(kind, iterator)
+        }
+        fn db_sec_previous(
+            &mut self,
+            kind: DbSecondaryKind,
+            iterator: i32,
+        ) -> Result<(i32, Option<u64>), HostError> {
+            self.inner.db_sec_previous(kind, iterator)
+        }
+    }
+
+    #[test]
+    fn prr024_get_context_free_data_traps_in_normal_action_and_succeeds_in_cf_action() {
+        let alice = Name::from_str("alice").unwrap();
+        let mut backend = PrrTestBackend::new(alice);
+        backend.cfd = vec![b"cfd-blob-0".to_vec()];
+        let mut mem = vec![0u8; 4096];
+
+        // 1. Normal (non-context-free) action MUST trap with ContextFreeViolation.
+        backend.inner.context_free = false;
+        let mut rt = HostRuntime::new(backend);
+        assert!(matches!(
+            rt.dispatch("get_context_free_data", &[0, 64, 32], Some(&mut mem)),
+            Err(HostError::ContextFreeViolation {
+                name: "get_context_free_data"
+            })
+        ));
+        assert!(matches!(
+            rt.dispatch_id(
+                IntrinsicId::GetContextFreeData,
+                &[0, 64, 32],
+                Some(&mut mem)
+            ),
+            Err(HostError::ContextFreeViolation {
+                name: "get_context_free_data"
+            })
+        ));
+
+        // 2. Context-free action succeeds and reads CFD blob (and returns -1 for OOB index).
+        rt.backend_mut().inner.context_free = true;
+        let n = rt
+            .dispatch("get_context_free_data", &[0, 64, 32], Some(&mut mem))
+            .unwrap();
+        assert_eq!(n, Some(10));
+        assert_eq!(&mem[64..74], b"cfd-blob-0");
+        assert_eq!(
+            rt.dispatch("get_context_free_data", &[1, 64, 32], Some(&mut mem))
+                .unwrap(),
+            Some(u64::from((-1i32) as u32))
+        );
+    }
+
+    #[test]
+    fn prr025_get_action_traps_on_unknown_type_and_returns_neg1_on_oob_index() {
+        let alice = Name::from_str("alice").unwrap();
+        let mut backend = PrrTestBackend::new(alice);
+        backend.cf_actions = vec![b"cf0".to_vec()];
+        backend.actions = vec![b"act0".to_vec()];
+        let mut rt = HostRuntime::new(backend);
+        let mut mem = vec![0u8; 4096];
+
+        // Valid types 0 and 1 return packed bytes on hit and -1 on OOB index.
+        assert_eq!(
+            rt.dispatch("get_action", &[0, 0, 64, 32], Some(&mut mem))
+                .unwrap(),
+            Some(3)
+        );
+        assert_eq!(&mem[64..67], b"cf0");
+        assert_eq!(
+            rt.dispatch("get_action", &[0, 1, 64, 32], Some(&mut mem))
+                .unwrap(),
+            Some(u64::from((-1i32) as u32))
+        );
+        assert_eq!(
+            rt.dispatch("get_action", &[1, 0, 128, 32], Some(&mut mem))
+                .unwrap(),
+            Some(4)
+        );
+        assert_eq!(&mem[128..132], b"act0");
+        assert_eq!(
+            rt.dispatch("get_action", &[1, 9, 128, 32], Some(&mut mem))
+                .unwrap(),
+            Some(u64::from((-1i32) as u32))
+        );
+
+        // Any action_type outside {0, 1} MUST trap (matching Spring action_not_found_exception).
+        for bad_type in [2u64, 3, 255, u64::from(u32::MAX)] {
+            assert!(
+                matches!(
+                    rt.dispatch("get_action", &[bad_type, 0, 64, 32], Some(&mut mem)),
+                    Err(HostError::Execution { ref reason }) if reason.contains("unknown action type")
+                ),
+                "expected trap for action_type={bad_type}"
+            );
+        }
+
+        // Buffer bounds are still validated before action_type (eos-vm marshaling order).
+        assert!(matches!(
+            rt.dispatch("get_action", &[2, 0, 4090, 32], Some(&mut mem)),
+            Err(HostError::Pointer(
+                crate::memory::PointerError::OutOfBounds { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn prr026_get_active_producers_validates_len_times_8_bytes_and_copies_min_len() {
+        let alice = Name::from_str("alice").unwrap();
+        let mut backend = InMemoryHostBackend::new(alice);
+        backend.active_producers = (1..=21u64).map(Name::from_raw).collect();
+        let mut rt = HostRuntime::new(backend);
+        let mut mem = vec![0u8; 4096];
+
+        // 21 producers = 168 bytes. Buffer at 4096 - 200 has room for 168 bytes, NOT 168*8=1344!
+        assert!(matches!(
+            rt.dispatch("get_active_producers", &[4096 - 200, 168], Some(&mut mem)),
+            Err(HostError::Pointer(
+                crate::memory::PointerError::OutOfBounds { .. }
+            ))
+        ));
+
+        // Length overflow: len > u32::MAX / 8 traps cleanly.
+        let overflow_len = u64::from((u32::MAX / 8) + 1);
+        assert!(matches!(
+            rt.dispatch("get_active_producers", &[0, overflow_len], Some(&mut mem)),
+            Err(HostError::Pointer(
+                crate::memory::PointerError::LengthOverflow { .. }
+            ))
+        ));
+
+        // Exact boundary: ptr = 4096 - 1344, len = 168 -> 168 * 8 == 1344 fits!
+        // Copies 168 bytes (21 * 8) and returns 168.
+        let start = 4096 - 1344;
+        assert_eq!(
+            rt.dispatch("get_active_producers", &[start as u64, 168], Some(&mut mem))
+                .unwrap(),
+            Some(168)
+        );
+        assert_eq!(
+            u64::from_le_bytes(mem[start..start + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(mem[start + 160..start + 168].try_into().unwrap()),
+            21
+        );
+
+        // Partial copy quirk: len = 20 validates 20 * 8 = 160 bytes, copies min(20, 168) = 20 bytes.
+        let p_start = 4096 - 160;
+        mem[p_start..].fill(0xAA);
+        assert_eq!(
+            rt.dispatch(
+                "get_active_producers",
+                &[p_start as u64, 20],
+                Some(&mut mem)
+            )
+            .unwrap(),
+            Some(20)
+        );
+        assert_eq!(
+            u64::from_le_bytes(mem[p_start..p_start + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(mem[p_start + 8..p_start + 16].try_into().unwrap()),
+            2
+        );
+        assert_eq!(&mem[p_start + 16..p_start + 20], &3u64.to_le_bytes()[..4]);
+        // Byte 20 untouched!
+        assert_eq!(mem[p_start + 20], 0xAA);
+
+        // len = 0 at exact end-of-memory guard boundary returns total_bytes (168).
+        assert_eq!(
+            rt.dispatch("get_active_producers", &[4096, 0], Some(&mut mem))
+                .unwrap(),
+            Some(168)
+        );
+    }
+
+    #[test]
+    fn prr028_overlapping_misaligned_legacy_ptr_outputs_match_spring_writeback_order() {
+        let alice = Name::from_str("alice").unwrap();
+        let pk_val: u64 = 0x1122_3344_5566_7788;
+        let sec64_val: u64 = 0xAABB_CCDD_EEFF_0011;
+        let pk_b = pk_val.to_le_bytes();
+        let sec64_b = sec64_val.to_le_bytes();
+
+        // --- 1. db_idx64_lowerbound / upperbound: all 4 aligned/misaligned overlap cases ---
+        for intr in ["db_idx64_lowerbound", "db_idx64_upperbound"] {
+            let mut backend = PrrTestBackend::new(alice);
+            backend.sec_bound_hit = Some((0, pk_val, DbSecondaryKey::Idx64(sec64_val)));
+            let mut rt = HostRuntime::new(backend);
+            let mut mem = vec![0u8; 8192];
+
+            // Case A (PRR-028 report scenario): sec=0x1000 (aligned), pk=0x1004 (misaligned).
+            // Aligned sec writes [0x1000..0x1008], then misaligned pk copies back [0x1004..0x100C].
+            // Expected final bytes: sec_lo4 || pk(8).
+            mem[0x1000..0x1010].fill(0);
+            rt.dispatch(
+                intr,
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1000,
+                    0x1004,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(
+                &mem[0x1000..0x1004],
+                &sec64_b[0..4],
+                "{intr} case A sec_lo4"
+            );
+            assert_eq!(&mem[0x1004..0x100C], &pk_b[0..8], "{intr} case A pk");
+
+            // Case B: pk=0x1000 (aligned), sec=0x1004 (misaligned).
+            // Aligned pk writes [0x1000..0x1008], then misaligned sec copies back [0x1004..0x100C].
+            // Expected final bytes: pk_lo4 || sec(8).
+            mem[0x1000..0x1010].fill(0);
+            rt.dispatch(
+                intr,
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1004,
+                    0x1000,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1000..0x1004], &pk_b[0..4], "{intr} case B pk_lo4");
+            assert_eq!(&mem[0x1004..0x100C], &sec64_b[0..8], "{intr} case B sec");
+
+            // Case C: both aligned and identical (sec=0x1000, pk=0x1000).
+            // Callee writes primary then secondary -> secondary wins.
+            mem[0x1000..0x1010].fill(0);
+            rt.dispatch(
+                intr,
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1000,
+                    0x1000,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(
+                &mem[0x1000..0x1008],
+                &sec64_b[0..8],
+                "{intr} case C both aligned"
+            );
+
+            // Case D: both misaligned (sec=0x1001, pk=0x1005).
+            // Explicit destruction order in Spring database.cpp: secondary THEN primary -> primary wins!
+            mem[0x1000..0x1010].fill(0);
+            rt.dispatch(
+                intr,
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1001,
+                    0x1005,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(
+                &mem[0x1001..0x1005],
+                &sec64_b[0..4],
+                "{intr} case D sec_lo4"
+            );
+            assert_eq!(&mem[0x1005..0x100D], &pk_b[0..8], "{intr} case D pk wins");
+        }
+
+        // --- 2. idx128 (alignof(uint128_t)==16) vs idx_long_double (alignof(float128_t)==8) ---
+        // At ptr = 0x1008: uint128_t is MISALIGNED (0x1008 % 16 != 0), while uint64_t pk=0x1008
+        // is ALIGNED (0x1008 % 8 == 0)! So for idx128, sec copies back AFTER pk (sec wins).
+        // For idx_long_double, float128_t has alignof==8 (struct { uint64_t v[2]; }), so BOTH
+        // 0x1008 (sec) and 0x1008 (pk) are ALIGNED -> callee writes pk then sec -> sec wins;
+        // whereas with sec=0x1008 (aligned for float128_t!) and pk=0x100C (misaligned),
+        // pk copies back AFTER sec -> pk wins on overlap!
+        {
+            let sec128_val: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+            let sec128_b = sec128_val.to_le_bytes();
+            let mut backend = PrrTestBackend::new(alice);
+            backend.sec_bound_hit = Some((0, pk_val, DbSecondaryKey::Idx128(sec128_val)));
+            let mut rt = HostRuntime::new(backend);
+            let mut mem = vec![0u8; 8192];
+
+            // sec=0x1008 (misaligned for u128!), pk=0x100C (misaligned for u64!):
+            // Both misaligned -> destruction writes sec then pk -> pk overwrites [0x100C..0x1014]!
+            rt.dispatch(
+                "db_idx128_lowerbound",
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1008,
+                    0x100C,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1008..0x100C], &sec128_b[0..4]);
+            assert_eq!(&mem[0x100C..0x1014], &pk_b[0..8]);
+            assert_eq!(&mem[0x1014..0x1018], &sec128_b[12..16]);
+
+            // sec=0x1008 (misaligned for u128!), pk=0x1010 (aligned for u64!):
+            // Aligned pk writes [0x1010..0x1018], then misaligned sec writes [0x1008..0x1018] -> sec wins!
+            mem[0x1000..0x1020].fill(0);
+            rt.dispatch(
+                "db_idx128_lowerbound",
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1008,
+                    0x1010,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1008..0x1018], &sec128_b[0..16]);
+        }
+        {
+            // idx256 (legacy_span<uint128_t>, align=16): sec=0x1008 (misaligned!), pk=0x1020 (aligned)
+            let sec256_val = [
+                0x1111_2222_3333_4444_5555_6666_7777_8888u128,
+                0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000u128,
+            ];
+            let mut sec256_b = [0u8; 32];
+            sec256_b[0..16].copy_from_slice(&sec256_val[0].to_le_bytes());
+            sec256_b[16..32].copy_from_slice(&sec256_val[1].to_le_bytes());
+            let mut backend = PrrTestBackend::new(alice);
+            backend.sec_bound_hit = Some((0, pk_val, DbSecondaryKey::Idx256(sec256_val)));
+            let mut rt = HostRuntime::new(backend);
+            let mut mem = vec![0u8; 8192];
+
+            rt.dispatch(
+                "db_idx256_lowerbound",
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1008,
+                    2,
+                    0x1020,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1008..0x1028], &sec256_b);
+        }
+        {
+            // idx_long_double (alignof(float128_t) == 8):
+            // sec=0x1008 IS aligned (8-byte), pk=0x1010 IS aligned (8-byte) -> callee writes pk
+            // then sec -> sec wins at [0x1010..0x1018].
+            // With sec=0x1008 (aligned!) and pk=0x100C (misaligned!), aligned sec writes
+            // [0x1008..0x1018], then misaligned pk copies back over [0x100C..0x1014]!
+            let ld_val = [0x0102_0304_0506_0708u64, 0x3FFF_0000_0000_0000u64];
+            let mut ld_b = [0u8; 16];
+            ld_b[0..8].copy_from_slice(&ld_val[0].to_le_bytes());
+            ld_b[8..16].copy_from_slice(&ld_val[1].to_le_bytes());
+            let mut backend = PrrTestBackend::new(alice);
+            backend.sec_bound_hit = Some((0, pk_val, DbSecondaryKey::IdxLongDouble(ld_val)));
+            let mut rt = HostRuntime::new(backend);
+            let mut mem = vec![0u8; 8192];
+
+            rt.dispatch(
+                "db_idx_long_double_upperbound",
+                &[
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    alice.as_u64(),
+                    0x1008,
+                    0x100C,
+                ],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1008..0x100C], &ld_b[0..4]);
+            assert_eq!(&mem[0x100C..0x1014], &pk_b[0..8]);
+            assert_eq!(&mem[0x1014..0x1018], &ld_b[12..16]);
+        }
+
+        // --- 3. get_resource_limits: overlapping misaligned/aligned (ram, net, cpu) ---
+        {
+            let mut backend = PrrTestBackend::new(alice);
+            backend.inner.privileged_receiver = true;
+            let ram: i64 = 0x1111_2222_3333_4444;
+            let net: i64 = 0x5555_6666_7777_8888;
+            let cpu: i64 = 0x2222_3333_4444_5555;
+            backend.inner.resource_limits.insert(alice, (ram, net, cpu));
+            let mut rt = HostRuntime::new(backend);
+            let mut mem = vec![0u8; 8192];
+
+            // ram=0x1004 (misaligned), net=0x1008 (aligned), cpu=0x1000 (aligned):
+            // Aligned writes net [0x1008..0x1010] and cpu [0x1000..0x1008] run first;
+            // misaligned ram copies back LAST over [0x1004..0x100C]!
+            rt.dispatch(
+                "get_resource_limits",
+                &[alice.as_u64(), 0x1004, 0x1008, 0x1000],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1000..0x1004], &cpu.to_le_bytes()[0..4]);
+            assert_eq!(&mem[0x1004..0x100C], &ram.to_le_bytes()[0..8]);
+            assert_eq!(&mem[0x100C..0x1010], &net.to_le_bytes()[4..8]);
+
+            // All 3 misaligned and overlapping: ram=0x1001, net=0x1005, cpu=0x1009.
+            // Destruction order: ram, then net, then cpu!
+            mem[0x1000..0x1020].fill(0);
+            rt.dispatch(
+                "get_resource_limits",
+                &[alice.as_u64(), 0x1001, 0x1005, 0x1009],
+                Some(&mut mem),
+            )
+            .unwrap();
+            assert_eq!(&mem[0x1001..0x1005], &ram.to_le_bytes()[0..4]);
+            assert_eq!(&mem[0x1005..0x1009], &net.to_le_bytes()[0..4]);
+            assert_eq!(&mem[0x1009..0x1011], &cpu.to_le_bytes()[0..8]);
+        }
     }
 }

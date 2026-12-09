@@ -139,15 +139,10 @@ mod ffi_bridge {
         Transaction as MdbxTransaction,
     };
 
-    /// On Windows, `libmdbx` compiles with `MDBX_AVOID_MSYNC=1` and `MDBX_MMAP_NEEDS_JOLT=1`,
-    /// causing `WriteMap` + `UtterlyNoSync` commits to still call `FlushViewOfFile` across the
-    /// entire mapped file on every commit (~250+ ms stalls). `NoWriteMap` + `UtterlyNoSync` skips
-    /// both `FlushViewOfFile` and `FlushFileBuffers` cleanly while Linux/Unix gets true zero-copy
-    /// `WriteMap` + `UtterlyNoSync` without `msync`.
-    #[cfg(target_os = "windows")]
+    /// Always use `NoWriteMap` (read-only mmap + explicit write syscalls) across all platforms so
+    /// wild pointers can never corrupt mapped DB pages and commits avoid whole-file `msync`/
+    /// `FlushViewOfFile` stalls while retaining atomic CoW steady-commit crash safety.
     pub(super) type MdbxWriteKind = libmdbx::NoWriteMap;
-    #[cfg(not(target_os = "windows"))]
-    pub(super) type MdbxWriteKind = libmdbx::WriteMap;
 
     use super::{MdbxRoPoolStats, RO_POOL_SHARDS, map_mdbx_err};
     use crate::store::StateError;
@@ -417,6 +412,35 @@ mod ffi_bridge {
             &self.db
         }
 
+        /// Performs a real non-blocking MDBX flush (`mdbx_env_sync_ex(env, force, true)`),
+        /// syncing pending data/meta pages to a steady state without blocking on `lck_txn_lock`.
+        pub(super) fn sync_nonblock(&self, force: bool) -> Result<(), StateError> {
+            // SAFETY: `self.db.ptr().0` is a valid, open `MDBX_env*` owned by `self.db`.
+            // `mdbx_env_sync_ex(env, force, true)` returns `MDBX_SUCCESS` (synced),
+            // `MDBX_RESULT_TRUE` (already steady), or `MDBX_BUSY` (writer lock currently held).
+            let rc = unsafe { mdbx_sys::mdbx_env_sync_ex(self.db.ptr().0, force, true) };
+            if rc == mdbx_sys::MDBX_SUCCESS
+                || rc == mdbx_sys::MDBX_RESULT_TRUE
+                || rc == mdbx_sys::MDBX_BUSY
+            {
+                Ok(())
+            } else {
+                Err(map_mdbx_err("sync_async", MdbxError::from_err_code(rc)))
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn env_flags(&self) -> Result<u32, StateError> {
+            let mut flags: std::ffi::c_uint = 0;
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*` and `flags` is valid writable memory.
+            let rc = unsafe { mdbx_sys::mdbx_env_get_flags(self.db.ptr().0, &mut flags) };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(flags)
+            } else {
+                Err(map_mdbx_err("env_get_flags", MdbxError::from_err_code(rc)))
+            }
+        }
+
         #[inline]
         pub(super) fn table_for(&self, slot: StorageSlot) -> &Table<'_> {
             &self.tables[slot as usize]
@@ -517,15 +541,17 @@ impl MdbxBackend {
             StateError::Backend(format!("create mdbx db dir '{}': {e}", dir_path.display()))
         })?;
 
-        // `Durable` enforces per-commit `fdatasync`/`FlushViewOfFile` of both data and meta pages.
-        // `NoMetaSync` / `Deferred` pair `WriteMap` (`MDBX_WRITEMAP`) with `SyncMode::UtterlyNoSync`
-        // + `LIFORECLAIM` + `NOMEMINIT` + `NORDAHEAD` so LIB commits write directly into the OS
-        // page-cache mmap with zero `WriteFile` syscalls and zero steady-reclaim `FlushFileBuffers`
-        // stalls (matching Spring Chainbase's writable mmap model while retaining atomic CoW
-        // process-crash safety and explicit steady `sync()` barriers on shutdown/snapshots).
+        // Map `DurabilityMode` strictly to crash-safe MDBX sync modes (never `UtterlyNoSync`,
+        // which overwrites pages of the last steady commit and can corrupt the DB on host crash):
+        // - `Durable`: full per-commit sync of data and meta pages (`MDBX_SYNC_DURABLE`).
+        // - `NoMetaSync`: per-commit data flush without waiting for meta-page sync
+        //   (`MDBX_NOMETASYNC`); power loss rolls back at most the last unsynced meta update.
+        // - `Deferred`: bulk-load / deferred sync (`MDBX_SAFE_NOSYNC`), preserving pages of the
+        //   last steady commit until an explicit `sync()` or `sync_async()` barrier advances it.
         let sync_mode = match durability {
             DurabilityMode::Durable => SyncMode::Durable,
-            DurabilityMode::NoMetaSync | DurabilityMode::Deferred => SyncMode::UtterlyNoSync,
+            DurabilityMode::NoMetaSync => SyncMode::NoMetaSync,
+            DurabilityMode::Deferred => SyncMode::SafeNoSync,
         };
 
         let min_size = isize::try_from(options.min_size_bytes)
@@ -556,7 +582,7 @@ impl MdbxBackend {
             }),
             no_rdahead: true,
             no_meminit: true,
-            liforeclaim: true,
+            liforeclaim: false,
             ..DatabaseOptions::default()
         };
 
@@ -1253,13 +1279,15 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn sync_async(&self) -> Result<(), StateError> {
-        if self.durability == DurabilityMode::Durable {
-            self.sync()
-        } else {
-            // In `WriteMap + UtterlyNoSync` mode, dirty mmap pages flush asynchronously via the
-            // OS kernel without contending on `lck_txn_lock`; explicit `sync()` on shutdown,
-            // snapshots, or `DurabilityMode::Durable` barriers writes a steady checkpoint.
-            Ok(())
+        match self.durability {
+            DurabilityMode::Durable => self.sync(),
+            // Non-blocking steady flush via `mdbx_env_sync_ex(env, false, true)`: clears
+            // `MDBX_NOMETASYNC` and flushes any unsynced meta/data pages to a steady commit
+            // without blocking if a concurrent write transaction holds `lck_txn_lock`.
+            DurabilityMode::NoMetaSync => self.env.sync_nonblock(false),
+            // In `SafeNoSync` (`Deferred`) mode, `force = true` promotes the latest commit to a
+            // steady checkpoint on disk while remaining non-blocking on `lck_txn_lock`.
+            DurabilityMode::Deferred => self.env.sync_nonblock(true),
         }
     }
 
@@ -1631,6 +1659,130 @@ mod tests {
             mdbx.backend().disk_bytes() as f64 / (1024.0 * 1024.0),
             exp.uncompressed_sha256,
             mdbx.backend().ro_pool_stats(),
+        );
+    }
+
+    #[test]
+    fn prr077_mdbx_durability_modes_avoid_utterly_nosync_and_sync_async_flushes() {
+        // 1. `DurabilityMode::NoMetaSync` -> `MDBX_NOMETASYNC`, never `UTTERLY_NOSYNC`,
+        //    `SAFE_NOSYNC`, `LIFORECLAIM`, or `WRITEMAP`; `sync_async()` actually flushes to disk.
+        let tmp_nometasync = TempDir::new().unwrap();
+        {
+            let mdbx =
+                MdbxBackend::open_or_create(tmp_nometasync.path(), DurabilityMode::NoMetaSync)
+                    .unwrap();
+            let flags = mdbx.env.env_flags().unwrap();
+            assert_ne!(
+                flags & (mdbx_sys::MDBX_NOMETASYNC as u32),
+                0,
+                "NoMetaSync must set MDBX_NOMETASYNC (got flags={flags:#x})"
+            );
+            assert_eq!(
+                flags & (mdbx_sys::MDBX_SAFE_NOSYNC as u32),
+                0,
+                "NoMetaSync must not set MDBX_SAFE_NOSYNC (got flags={flags:#x})"
+            );
+            assert_eq!(
+                flags & (mdbx_sys::MDBX_UTTERLY_NOSYNC as u32),
+                0,
+                "NoMetaSync must NEVER set MDBX_UTTERLY_NOSYNC (got flags={flags:#x})"
+            );
+            assert_eq!(
+                flags & (mdbx_sys::MDBX_LIFORECLAIM as u32),
+                0,
+                "Production profile must not set MDBX_LIFORECLAIM (got flags={flags:#x})"
+            );
+            assert_eq!(
+                flags & (mdbx_sys::MDBX_WRITEMAP as u32),
+                0,
+                "Production profile must not set MDBX_WRITEMAP (got flags={flags:#x})"
+            );
+
+            mdbx.apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: b"prr077_k1".to_vec(),
+                    value: b"prr077_v1".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+            // `sync_async()` must actually flush pending meta/data pages to a steady state
+            // rather than returning a no-op `Ok(())`.
+            mdbx.sync_async().unwrap();
+            let already_steady = mdbx.env.db().sync(false).unwrap();
+            assert!(
+                already_steady,
+                "after sync_async(), MDBX must already be steady (sync(false) == true)"
+            );
+        }
+        let reopened_nometasync =
+            MdbxBackend::open_or_create(tmp_nometasync.path(), DurabilityMode::Durable).unwrap();
+        assert_eq!(
+            reopened_nometasync
+                .get(StorageSlot::KeyValue, b"prr077_k1")
+                .unwrap(),
+            Some(b"prr077_v1".to_vec())
+        );
+
+        // 2. `DurabilityMode::Deferred` -> `MDBX_SAFE_NOSYNC` (never `UTTERLY_NOSYNC`), and
+        //    `sync_async()` promotes the commit to a steady checkpoint on disk.
+        let tmp_deferred = TempDir::new().unwrap();
+        {
+            let mdbx =
+                MdbxBackend::open_or_create(tmp_deferred.path(), DurabilityMode::Deferred).unwrap();
+            let flags = mdbx.env.env_flags().unwrap();
+            assert_ne!(
+                flags & (mdbx_sys::MDBX_SAFE_NOSYNC as u32),
+                0,
+                "Deferred must set MDBX_SAFE_NOSYNC (got flags={flags:#x})"
+            );
+            assert_ne!(
+                flags & (mdbx_sys::MDBX_UTTERLY_NOSYNC as u32),
+                mdbx_sys::MDBX_UTTERLY_NOSYNC as u32,
+                "Deferred must NEVER set full MDBX_UTTERLY_NOSYNC (got flags={flags:#x})"
+            );
+            assert_eq!(flags & (mdbx_sys::MDBX_LIFORECLAIM as u32), 0);
+            assert_eq!(flags & (mdbx_sys::MDBX_WRITEMAP as u32), 0);
+
+            mdbx.apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: b"prr077_def".to_vec(),
+                    value: b"prr077_def_v".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+            mdbx.sync_async().unwrap();
+            let already_steady = mdbx.env.db().sync(false).unwrap();
+            assert!(
+                already_steady,
+                "after Deferred sync_async(), MDBX must already be steady"
+            );
+        }
+        let reopened_deferred =
+            MdbxBackend::open_or_create(tmp_deferred.path(), DurabilityMode::Durable).unwrap();
+        assert_eq!(
+            reopened_deferred
+                .get(StorageSlot::KeyValue, b"prr077_def")
+                .unwrap(),
+            Some(b"prr077_def_v".to_vec())
+        );
+
+        // 3. `DurabilityMode::Durable` -> strict synchronous durable mode.
+        let tmp_durable = TempDir::new().unwrap();
+        let mdbx_dur =
+            MdbxBackend::open_or_create(tmp_durable.path(), DurabilityMode::Durable).unwrap();
+        let flags = mdbx_dur.env.env_flags().unwrap();
+        assert_eq!(
+            flags
+                & ((mdbx_sys::MDBX_NOMETASYNC
+                    | mdbx_sys::MDBX_SAFE_NOSYNC
+                    | mdbx_sys::MDBX_LIFORECLAIM
+                    | mdbx_sys::MDBX_WRITEMAP) as u32),
+            0,
+            "Durable must run with zero relaxed sync/writemap/liforeclaim flags (got {flags:#x})"
         );
     }
 }

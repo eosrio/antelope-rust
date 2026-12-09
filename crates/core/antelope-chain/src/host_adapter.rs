@@ -3,8 +3,7 @@
 //! authority, resource-limit, and producer/finalizer state adapters.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
@@ -16,14 +15,15 @@ use antelope_primitives::{
 };
 use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
-use antelope_state::iterators::{ActionIteratorCaches, TableIteratorCache};
+use antelope_state::iterators::{ActionIteratorCaches, EndIteratorTarget, TableIteratorCache};
 use antelope_state::keys::{Float64Key, Float128Key, Key256};
 use antelope_state::ram::RamDeltaList;
 use antelope_state::state::{ChainState, StackRamDeltas};
 use antelope_state::types::{ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
 use crate::authority::{
-    AuthCheckConfig, PermissionLookup, PermissionRecord, check_actions_authorization,
+    AuthCheckConfig, DeferredTxLookupRecord, PermissionLookup, PermissionRecord,
+    check_actions_authorization, check_actions_authorization_for_host,
     check_permission_authorization, lookup_minimum_permission, permission_satisfies,
     well_known_name,
 };
@@ -35,61 +35,27 @@ use crate::state_adapter::{
     validate_chain_config_v1,
 };
 
-#[derive(Debug, Default, Clone, Copy)]
-struct AuthFastBuildHasher;
-
-struct AuthFastHasher(u64);
-
-impl BuildHasher for AuthFastBuildHasher {
-    type Hasher = AuthFastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        AuthFastHasher(0)
-    }
-}
-
-impl Hasher for AuthFastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
-    }
-}
-
-type PermCacheMap = HashMap<(u64, u64), Option<Arc<PermissionRecord>>, AuthFastBuildHasher>;
-type PermLinkCacheMap = HashMap<(u64, u64, u64), Option<Name>, AuthFastBuildHasher>;
+type PermCacheMap = HashMap<(u64, u64), Option<Arc<PermissionRecord>>>;
+type PermLinkCacheMap = HashMap<(u64, u64, u64), Option<Name>>;
 
 /// Block-scoped shared read-through cache for `Account`, `Permission` (zero-clone `Arc`),
 /// and `PermissionLink` lookups, shared between [`crate::exec`] transaction validation and
 /// [`ApplyHostBackend`] (`is_account` / `send_inline`).
+///
+/// Uses `std::collections::hash_map::RandomState` (keyed SipHash) to prevent adversarial
+/// contract-chosen hash-collision DoS (PRR-036).
 pub(crate) struct BlockAuthCache {
     permissions: RefCell<PermCacheMap>,
     perm_links: RefCell<PermLinkCacheMap>,
-    existing_accounts: RefCell<HashSet<u64, AuthFastBuildHasher>>,
+    existing_accounts: RefCell<HashSet<u64>>,
 }
 
 impl BlockAuthCache {
     pub(crate) fn new() -> Self {
         Self {
-            permissions: RefCell::new(HashMap::with_hasher(AuthFastBuildHasher)),
-            perm_links: RefCell::new(HashMap::with_hasher(AuthFastBuildHasher)),
-            existing_accounts: RefCell::new(HashSet::with_hasher(AuthFastBuildHasher)),
+            permissions: RefCell::new(HashMap::new()),
+            perm_links: RefCell::new(HashMap::new()),
+            existing_accounts: RefCell::new(HashSet::new()),
         }
     }
 
@@ -225,6 +191,19 @@ impl<B: FinalizedBackend> PermissionLookup for CachedStatePermissionLookup<'_, B
         self.cache
             .find_linked_permission(self.state, authorizer, code, action)
     }
+
+    fn find_deferred_transaction(&self, trx_id: &Checksum256) -> Option<DeferredTxLookupRecord> {
+        self.state
+            .get_generated_transaction(trx_id.as_bytes())
+            .ok()
+            .flatten()
+            .map(|row| DeferredTxLookupRecord {
+                sender: Name::from_raw(row.sender),
+                published_us: row.published,
+                delay_until_us: row.delay_until,
+                packed_trx: row.packed_trx,
+            })
+    }
 }
 
 fn state_err(err: antelope_state::StateError) -> HostError {
@@ -340,6 +319,11 @@ impl InlineTableCache {
     ) -> &mut TableCacheSlot {
         if let Some(idx) = self.find_idx(key) {
             self.slots[idx].info = info;
+            if info.is_none() {
+                // Table was deleted (`count == 0`); clear stale cached end iterators so any
+                // subsequent re-creation allocates a fresh incarnation end iterator (PRR-004).
+                self.slots[idx].end_itrs = [0; 6];
+            }
             return &mut self.slots[idx];
         }
         let idx = if usize::from(self.len) < INLINE_TABLE_CACHE_SLOTS {
@@ -507,6 +491,20 @@ impl CacheBacking<'_> {
 
 type KvRowKey = (u64, u64, u64, u64);
 
+/// Chronological action-scheduling event emitted during a single WASM `apply()` execution,
+/// preserving exact Spring call interleaving between `require_recipient`,
+/// `send_context_free_inline`, and `send_inline` so action ordinals match Spring bit-for-bit
+/// (`apply_context.cpp:289-299, 390-416, 646-664`, PRR-020).
+#[derive(Debug, Clone)]
+pub enum ScheduledHostEvent {
+    /// Newly added notification recipient via `require_recipient`.
+    Notify(Name),
+    /// Queued context-free inline action via `send_context_free_inline`.
+    CfaInline(Action),
+    /// Queued regular inline action via `send_inline`.
+    Inline(Action),
+}
+
 /// Per-action execution context implementing [`HostBackend`] over live [`ChainState`].
 pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     state: &'a mut ChainState<B>,
@@ -533,7 +531,12 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     max_transaction_delay_sec: u32,
     contracts_console: bool,
     is_speculative_block: bool,
+    execution_deadline: Option<std::time::Instant>,
     cached_num_supported_key_types: Option<u32>,
+    // Pending `set_resource_limits` overrides (deferred to `finish_block` totals, PRR-002):
+    tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
+    block_pending_limits: Option<&'a BTreeMap<u64, ResourceLimitsRow>>,
+    local_pending_limits: BTreeMap<u64, ResourceLimitsRow>,
     // Mutable execution outputs drained after `apply()` completes:
     return_value: Vec<u8>,
     console: String,
@@ -542,6 +545,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     new_notified: Vec<Name>,
     inline_actions: Vec<Action>,
     cfa_inline_actions: Vec<Action>,
+    scheduled_events: Vec<ScheduledHostEvent>,
     ram_deltas: RamDeltaList,
     validate_ram_usage: BTreeSet<Name>,
     proposed_schedule: Option<Vec<ProducerAuthority>>,
@@ -617,6 +621,9 @@ pub struct ApplyHostOutputs {
     pub inline_actions: Vec<Action>,
     /// Queued context-free inline actions in exact dispatch order.
     pub cfa_inline_actions: Vec<Action>,
+    /// Chronological interleaved schedule of notifications, CFA inlines, and regular inlines
+    /// matching Spring `apply_context::schedule_action` call order (PRR-020).
+    pub scheduled_events: Vec<ScheduledHostEvent>,
     /// Signed RAM deltas emitted by DB mutations in this action.
     pub ram_deltas: RamDeltaList,
     /// Accounts whose RAM quota must be verified at transaction finalize.
@@ -680,6 +687,27 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Attaches an absolute per-transaction execution deadline checked by `checktime` and
+    /// long-running host intrinsics like interruptible `mod_exp` (`PRR-012` / `PRR-039` / `PRR-040`).
+    #[must_use]
+    pub const fn with_execution_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.execution_deadline = Some(deadline);
+        self
+    }
+
+    /// Attaches transaction-scoped and block-scoped pending `set_resource_limits` maps so
+    /// quota updates remain pending until `finish_block` (`process_account_limit_updates`, PRR-002).
+    #[must_use]
+    pub fn with_pending_limits(
+        mut self,
+        tx_pending_limits: &'a mut BTreeMap<u64, ResourceLimitsRow>,
+        block_pending_limits: &'a BTreeMap<u64, ResourceLimitsRow>,
+    ) -> Self {
+        self.tx_pending_limits = Some(tx_pending_limits);
+        self.block_pending_limits = Some(block_pending_limits);
+        self
+    }
+
     /// Returns `true` iff executing inside a speculative block.
     #[must_use]
     pub const fn is_speculative_block(&self) -> bool {
@@ -716,7 +744,11 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             max_transaction_delay_sec: params.max_transaction_delay_sec,
             contracts_console: params.contracts_console,
             is_speculative_block: params.is_speculative_block,
+            execution_deadline: None,
             cached_num_supported_key_types: None,
+            tx_pending_limits: None,
+            block_pending_limits: None,
+            local_pending_limits: BTreeMap::new(),
             return_value: Vec::new(),
             console: String::new(),
             already_notified: params.already_notified,
@@ -724,6 +756,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             new_notified: Vec::new(),
             inline_actions: Vec::new(),
             cfa_inline_actions: Vec::new(),
+            scheduled_events: Vec::new(),
             ram_deltas: RamDeltaList::new(),
             validate_ram_usage: BTreeSet::new(),
             proposed_schedule: None,
@@ -744,6 +777,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             new_notified: self.new_notified,
             inline_actions: self.inline_actions,
             cfa_inline_actions: self.cfa_inline_actions,
+            scheduled_events: self.scheduled_events,
             ram_deltas: self.ram_deltas,
             validate_ram_usage: self.validate_ram_usage,
             proposed_schedule: self.proposed_schedule,
@@ -756,6 +790,8 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         if slice.is_empty() {
             return Ok(());
         }
+        let enforce_pre_ram_restrictions =
+            !self.privileged && !self.features.is_activated(ProtocolFeature::RamRestrictions);
         // Coalesce `add_pending_ram_usage` when both deltas apply to the exact same account
         // (same-sign table create or table erase), while preserving both individual events in
         // `self.ram_deltas`.
@@ -765,6 +801,9 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             && let Some(combined) = slice[0].delta.checked_add(slice[1].delta)
         {
             let acct = Name::from_raw(slice[0].account);
+            if enforce_pre_ram_restrictions && slice[0].delta > 0 && acct != self.receiver {
+                self.require_auth(acct)?;
+            }
             add_pending_ram_usage(self.state, acct, combined, self.block_num).map_err(|e| {
                 HostError::Execution {
                     reason: e.to_string(),
@@ -780,6 +819,9 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         }
         for entry in slice {
             let acct = Name::from_raw(entry.account);
+            if enforce_pre_ram_restrictions && entry.delta > 0 && acct != self.receiver {
+                self.require_auth(acct)?;
+            }
             add_pending_ram_usage(self.state, acct, entry.delta, self.block_num).map_err(|e| {
                 HostError::Execution {
                     reason: e.to_string(),
@@ -977,6 +1019,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .map_or(3, |ps| ps.num_supported_key_types)
     }
 
+    fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {
+        if let Some(deadline) = self.execution_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
     fn contracts_console(&self) -> bool {
         self.contracts_console
     }
@@ -1018,11 +1069,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 && !self.new_notified.contains(&recipient)
             {
                 self.new_notified.push(recipient);
+                self.scheduled_events
+                    .push(ScheduledHostEvent::Notify(recipient));
             }
             return Ok(());
         }
         if self.already_notified.insert(recipient) {
             self.new_notified.push(recipient);
+            self.scheduled_events
+                .push(ScheduledHostEvent::Notify(recipient));
         }
         Ok(())
     }
@@ -1049,16 +1104,26 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let trx = Transaction::fc_decode(&mut tr).map_err(|e| HostError::Execution {
             reason: format!("unpack transaction in check_transaction_authorization: {e}"),
         })?;
+        let num_supported_keys = self.num_supported_key_types();
         let provided_keys: BTreeSet<WirePublicKey> = if pubkeys_bytes.is_empty() {
             BTreeSet::new()
         } else {
             let mut r = FcReader::new(pubkeys_bytes);
-            Vec::<WirePublicKey>::fc_decode(&mut r)
-                .map_err(|e| HostError::Execution {
+            let keys =
+                Vec::<WirePublicKey>::fc_decode(&mut r).map_err(|e| HostError::Execution {
                     reason: format!("unpack provided_keys: {e}"),
-                })?
-                .into_iter()
-                .collect()
+                })?;
+            for pk in &keys {
+                if pk.key_type_tag() >= num_supported_keys {
+                    return Err(HostError::Execution {
+                        reason: format!(
+                            "unsupported public key type tag {} in check_transaction_authorization (max < {num_supported_keys})",
+                            pk.key_type_tag()
+                        ),
+                    });
+                }
+            }
+            keys.into_iter().collect()
         };
         let provided_perms: BTreeSet<PermissionLevel> = if perms_bytes.is_empty() {
             BTreeSet::new()
@@ -1082,7 +1147,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .is_activated(ProtocolFeature::FixLinkauthRestriction),
             block_num: self.block_num,
         };
-        Ok(check_actions_authorization(
+        check_actions_authorization_for_host(
             &lookup,
             &trx.actions,
             &provided_keys,
@@ -1090,7 +1155,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             &BTreeSet::new(),
             &cfg,
         )
-        .is_ok())
+        .map_err(|e| HostError::Execution {
+            reason: e.to_string(),
+        })
     }
 
     fn check_permission_authorization(
@@ -1104,16 +1171,26 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let delay_i64 = i64::try_from(delay_us).map_err(|_| HostError::Execution {
             reason: "provided delay is too large".into(),
         })?;
+        let num_supported_keys = self.num_supported_key_types();
         let provided_keys: BTreeSet<WirePublicKey> = if pubkeys_bytes.is_empty() {
             BTreeSet::new()
         } else {
             let mut r = FcReader::new(pubkeys_bytes);
-            Vec::<WirePublicKey>::fc_decode(&mut r)
-                .map_err(|e| HostError::Execution {
+            let keys =
+                Vec::<WirePublicKey>::fc_decode(&mut r).map_err(|e| HostError::Execution {
                     reason: format!("unpack provided_keys: {e}"),
-                })?
-                .into_iter()
-                .collect()
+                })?;
+            for pk in &keys {
+                if pk.key_type_tag() >= num_supported_keys {
+                    return Err(HostError::Execution {
+                        reason: format!(
+                            "unsupported public key type tag {} in check_permission_authorization (max < {num_supported_keys})",
+                            pk.key_type_tag()
+                        ),
+                    });
+                }
+            }
+            keys.into_iter().collect()
         };
         let provided_perms: BTreeSet<PermissionLevel> = if perms_bytes.is_empty() {
             BTreeSet::new()
@@ -1181,7 +1258,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn send_inline(&mut self, serialized_action: &[u8]) -> Result<(), HostError> {
-        if serialized_action.len() > self.max_inline_action_size as usize {
+        // Spring `webassembly/transaction.cpp:send_inline`: strictly `< max_inline_action_size` (PRR-023).
+        if serialized_action.len() >= self.max_inline_action_size as usize {
             return Err(HostError::Execution {
                 reason: format!(
                     "inline action size {} exceeds max {}",
@@ -1302,12 +1380,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 })?;
             }
         }
+        self.scheduled_events
+            .push(ScheduledHostEvent::Inline(a.clone()));
         self.inline_actions.push(a);
         Ok(())
     }
 
     fn send_context_free_inline(&mut self, serialized_action: &[u8]) -> Result<(), HostError> {
-        if serialized_action.len() > self.max_inline_action_size as usize {
+        // Spring `webassembly/transaction.cpp:send_context_free_inline`: strictly `< max_inline_action_size` (PRR-023).
+        if serialized_action.len() >= self.max_inline_action_size as usize {
             return Err(HostError::Execution {
                 reason: "context-free inline action exceeds max_inline_action_size".into(),
             });
@@ -1329,6 +1410,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "context-free actions cannot have authorizations".into(),
             });
         }
+        self.scheduled_events
+            .push(ScheduledHostEvent::CfaInline(a.clone()));
         self.cfa_inline_actions.push(a);
         Ok(())
     }
@@ -1448,42 +1531,39 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "invalid negative resource limit (expected >= -1)".into(),
             });
         }
+        let owner = account.as_u64();
         let existing = self
-            .state
-            .get_resource_limits(account.as_u64())
-            .map_err(state_err)?
+            .tx_pending_limits
+            .as_deref()
+            .and_then(|m| m.get(&owner).copied())
+            .or_else(|| self.local_pending_limits.get(&owner).copied())
+            .or_else(|| {
+                self.block_pending_limits
+                    .and_then(|m| m.get(&owner).copied())
+            })
+            .or(self.state.get_resource_limits(owner).map_err(state_err)?)
             .unwrap_or(ResourceLimitsRow {
-                owner: account.as_u64(),
+                owner,
                 net_weight: -1,
                 cpu_weight: -1,
                 ram_bytes: -1,
             });
         let decreased_ram =
             ram_bytes >= 0 && (existing.ram_bytes < 0 || ram_bytes < existing.ram_bytes);
-        if let Some(mut rls) = self.state.get_resource_limits_state().map_err(state_err)? {
-            let update_total = |total: &mut u64, old: i64, new: i64| {
-                if old > 0 {
-                    *total = total.saturating_sub(old as u64);
-                }
-                if new > 0 {
-                    *total = total.saturating_add(new as u64);
-                }
-            };
-            update_total(&mut rls.total_ram_bytes, existing.ram_bytes, ram_bytes);
-            update_total(&mut rls.total_net_weight, existing.net_weight, net_weight);
-            update_total(&mut rls.total_cpu_weight, existing.cpu_weight, cpu_weight);
-            self.state
-                .put_resource_limits_state(&rls)
-                .map_err(state_err)?;
+        // Exact Spring `resource_limits_manager::set_account_limits` (`resource_limits.cpp:259-290`,
+        // PRR-002): stage a pending row WITHOUT mutating `resource_limits_state_object::total_*`
+        // or the committed `pending=false` row until `finish_block::process_account_limit_updates()`.
+        let updated = ResourceLimitsRow {
+            owner,
+            net_weight,
+            cpu_weight,
+            ram_bytes,
+        };
+        if let Some(tx_map) = self.tx_pending_limits.as_deref_mut() {
+            tx_map.insert(owner, updated);
+        } else {
+            self.local_pending_limits.insert(owner, updated);
         }
-        self.state
-            .put_resource_limits(&ResourceLimitsRow {
-                owner: account.as_u64(),
-                net_weight,
-                cpu_weight,
-                ram_bytes,
-            })
-            .map_err(state_err)?;
         if decreased_ram {
             self.validate_ram_usage.insert(account);
         }
@@ -1491,10 +1571,17 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn get_resource_limits(&self, account: Name) -> Result<(i64, i64, i64), HostError> {
+        let owner = account.as_u64();
         let row = self
-            .state
-            .get_resource_limits(account.as_u64())
-            .map_err(state_err)?
+            .tx_pending_limits
+            .as_deref()
+            .and_then(|m| m.get(&owner).copied())
+            .or_else(|| self.local_pending_limits.get(&owner).copied())
+            .or_else(|| {
+                self.block_pending_limits
+                    .and_then(|m| m.get(&owner).copied())
+            })
+            .or(self.state.get_resource_limits(owner).map_err(state_err)?)
             .ok_or_else(|| HostError::Execution {
                 reason: format!("resource limits not found for {account}"),
             })?;
@@ -2002,6 +2089,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             (code, scope, table),
             remaining_tab.map(|t| (t.payer, t.count)),
         );
+        if remaining_tab.is_none() {
+            // Table incarnation removed (`count == 0`): retire end iterators across all 6 caches
+            // so a re-created table gets a new end iterator (Spring `apply_context.cpp:886-921`, PRR-004).
+            self.caches.as_mut().retire_table((code, scope, table));
+        }
         self.caches
             .as_mut()
             .kv
@@ -2082,17 +2174,24 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
         if iterator < -1 {
-            let tab = self
+            let tab = match self
                 .caches
                 .as_ref()
                 .kv
-                .find_table_by_end_iterator(iterator)
+                .resolve_end_iterator(iterator)
                 .map_err(state_err)?
-                .ok_or_else(|| {
-                    state_err(StateError::InvalidIterator(
+            {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => {
+                    self.last_kv_key = None;
+                    return Ok((-1, None));
+                }
+                None => {
+                    return Err(state_err(StateError::InvalidIterator(
                         "not a valid end iterator".to_owned(),
-                    ))
-                })?;
+                    )));
+                }
+            };
             let Some(last_pk) = self
                 .state
                 .kv_last_pk_into_buf(
@@ -2398,6 +2497,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             (row.0, row.1, row.2),
             remaining_tab.map(|t| (t.payer, t.count)),
         );
+        if remaining_tab.is_none() {
+            // Table incarnation removed (`count == 0`): retire end iterators across all 6 caches
+            // so a re-created table gets a new end iterator (Spring `apply_context.cpp:886-921`, PRR-004).
+            self.caches.as_mut().retire_table((row.0, row.1, row.2));
+        }
         family_cache_mut(self.caches.as_mut(), family)
             .remove(iterator)
             .map_err(state_err)?;
@@ -2789,14 +2893,20 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     ) -> Result<(i32, Option<u64>), HostError> {
         let family = sec_kind_family(kind);
         if iterator < -1 {
-            let tab = family_cache_ref(self.caches.as_ref(), family)
-                .find_table_by_end_iterator(iterator)
+            let tab = match family_cache_ref(self.caches.as_ref(), family)
+                .resolve_end_iterator(iterator)
                 .map_err(state_err)?
-                .ok_or_else(|| {
-                    state_err(StateError::InvalidIterator(
+            {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => {
+                    return Ok((-1, None));
+                }
+                None => {
+                    return Err(state_err(StateError::InvalidIterator(
                         "not a valid end iterator".to_owned(),
-                    ))
-                })?;
+                    )));
+                }
+            };
             let last: Option<(u64, DbSecondaryKey)> = match kind {
                 DbSecondaryKind::Idx64 => self
                     .state

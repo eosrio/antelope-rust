@@ -105,6 +105,8 @@ pub struct HostIntrinsic {
     pub category: IntrinsicCategory,
     /// `true` if callable inside context-free actions (`REGISTER_CF_*` / `REGISTER_LEGACY_CF_*`).
     pub context_free_allowed: bool,
+    /// `true` if callable ONLY inside context-free actions (`REGISTER_LEGACY_CF_ONLY_*`).
+    pub context_free_only: bool,
     /// `true` if guarded by `privileged_check`.
     pub privileged_only: bool,
 }
@@ -121,7 +123,23 @@ const fn entry(
         gate,
         category,
         context_free_allowed,
+        context_free_only: false,
         privileged_only,
+    }
+}
+
+const fn cf_only_entry(
+    name: &'static str,
+    gate: ActivationGate,
+    category: IntrinsicCategory,
+) -> HostIntrinsic {
+    HostIntrinsic {
+        name,
+        gate,
+        category,
+        context_free_allowed: true,
+        context_free_only: true,
+        privileged_only: false,
     }
 }
 
@@ -1286,13 +1304,11 @@ pub const HOST_INTRINSICS: [HostIntrinsic; TOTAL_INTRINSIC_COUNT] = [
         false,
         false,
     ),
-    // 1 context-free data function
-    entry(
+    // 1 context-free data function (`REGISTER_LEGACY_CF_ONLY_HOST_FUNCTION` in Spring)
+    cf_only_entry(
         "get_context_free_data",
         ActivationGate::Genesis,
         IntrinsicCategory::ContextFreeData,
-        true,
-        false,
     ),
     // 4 memory functions
     entry(
@@ -1656,6 +1672,9 @@ const _: () = {
 pub(crate) const FLAG_CF_ALLOWED: u8 = 1 << 0;
 /// Bitflag indicating an intrinsic requires a privileged receiver account.
 pub(crate) const FLAG_PRIVILEGED: u8 = 1 << 1;
+/// Bitflag indicating an intrinsic is callable ONLY inside a context-free action
+/// (`REGISTER_LEGACY_CF_ONLY_HOST_FUNCTION` / `context_free_check` in Spring).
+pub(crate) const FLAG_CF_ONLY: u8 = 1 << 2;
 
 const fn build_intrinsic_flags() -> [u8; INTRINSIC_ID_COUNT] {
     let mut flags = [0u8; INTRINSIC_ID_COUNT];
@@ -1668,6 +1687,9 @@ const fn build_intrinsic_flags() -> [u8; INTRINSIC_ID_COUNT] {
         }
         if item.privileged_only {
             f |= FLAG_PRIVILEGED;
+        }
+        if item.context_free_only {
+            f |= FLAG_CF_ONLY;
         }
         flags[i] = f;
         i += 1;
@@ -1831,6 +1853,8 @@ mod tests {
             let flags = INTRINSIC_FLAGS[idx];
             assert_eq!((flags & FLAG_CF_ALLOWED) != 0, item.context_free_allowed);
             assert_eq!((flags & FLAG_PRIVILEGED) != 0, item.privileged_only);
+            assert_eq!((flags & FLAG_CF_ONLY) != 0, item.context_free_only);
+            assert_eq!(item.context_free_only, item.name == "get_context_free_data");
         }
         assert_eq!(IntrinsicId::from_u16(UNKNOWN_INTRINSIC_ID), None);
         assert_eq!(lookup_intrinsic_id("nonexistent_host_fn"), None);

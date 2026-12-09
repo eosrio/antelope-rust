@@ -914,7 +914,9 @@ fn pq_devnet_hybrid_k1_plus_mldsa_pure_pq_2of3_lms_and_dos_cap_end_to_end() {
                 candidate_transactions: vec![hyb_packed, pq_packed, lms_packed, parent_packed],
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
-                max_transaction_time_us: None,
+                // Debug-mode ML-DSA-87 + LMS multi-sig verification can take ~35-50 ms unoptimized
+                // (sub-millisecond in release), so give the debug test full chain objective CPU cap.
+                max_transaction_time_us: Some(150_000),
                 production_deadline: None,
             },
             &signer,
@@ -1033,7 +1035,9 @@ fn pq_devnet_pure_pq_2of3_and_hybrid_wtmsig_block_production_and_peer_apply() {
                 candidate_transactions: vec![],
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
-                max_transaction_time_us: None,
+                // Debug-mode ML-DSA-87 + LMS multi-sig verification can take ~35-50 ms unoptimized
+                // (sub-millisecond in release), so give the debug test full chain objective CPU cap.
+                max_transaction_time_us: Some(150_000),
                 production_deadline: None,
             },
             &keystore,
@@ -1151,7 +1155,9 @@ fn pq_devnet_pure_pq_2of3_and_hybrid_wtmsig_block_production_and_peer_apply() {
                 candidate_transactions: vec![],
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
-                max_transaction_time_us: None,
+                // Debug-mode ML-DSA-87 + LMS multi-sig verification can take ~35-50 ms unoptimized
+                // (sub-millisecond in release), so give the debug test full chain objective CPU cap.
+                max_transaction_time_us: Some(150_000),
                 production_deadline: None,
             },
             &h_ks,
@@ -1731,7 +1737,9 @@ fn pq_devnet_wasm_contract_executes_mldsa_verify_and_lms_verify_end_to_end() {
                 candidate_transactions: vec![pack_signed(setcode_trx, vec![sc_sig])],
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
-                max_transaction_time_us: None,
+                // Debug-mode ML-DSA-87 + LMS multi-sig verification can take ~35-50 ms unoptimized
+                // (sub-millisecond in release), so give the debug test full chain objective CPU cap.
+                max_transaction_time_us: Some(150_000),
                 production_deadline: None,
             },
             &ks,
@@ -1813,7 +1821,9 @@ fn pq_devnet_wasm_contract_executes_mldsa_verify_and_lms_verify_end_to_end() {
                 ],
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
-                max_transaction_time_us: None,
+                // Debug-mode ML-DSA-87 + LMS multi-sig verification can take ~35-50 ms unoptimized
+                // (sub-millisecond in release), so give the debug test full chain objective CPU cap.
+                max_transaction_time_us: Some(150_000),
                 production_deadline: None,
             },
             &ks,

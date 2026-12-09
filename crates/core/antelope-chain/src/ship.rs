@@ -297,7 +297,31 @@ pub fn build_ship_block_deltas_ordered(
         for diff in entries {
             match (diff.pre_value.as_deref(), diff.post_value.as_deref()) {
                 (Some(old_val), Some(new_val)) => {
-                    if include_delta_for_table(table, old_val, new_val, block_num)? {
+                    if let Some(rm_seq) = diff.remove_seq {
+                        // Spring `chainbase::undo_index` same-block remove+recreate (`PRR-060`):
+                        // old object (`id < old_next_id`) stays in `removed_values` (`present=false`)
+                        // and the recreated object gets a fresh id in `new_values` (`present=true`)!
+                        let old_data = encode_ship_row(table, &diff.key, old_val, block_num)?;
+                        removed.push((
+                            Reverse(rm_seq),
+                            diff.key.as_slice(),
+                            ShipRowDelta {
+                                present: false,
+                                data: old_data,
+                            },
+                        ));
+                        let new_data = encode_ship_row(table, &diff.key, new_val, block_num)?;
+                        created.push((
+                            diff.recreate_seq
+                                .or(diff.first_modify_seq)
+                                .unwrap_or(u64::MAX),
+                            diff.key.as_slice(),
+                            ShipRowDelta {
+                                present: true,
+                                data: new_data,
+                            },
+                        ));
+                    } else if include_delta_for_table(table, old_val, new_val, block_num)? {
                         let data = encode_ship_row(table, &diff.key, new_val, block_num)?;
                         modified.push((
                             Reverse(diff.first_modify_seq.unwrap_or(0)),
@@ -323,7 +347,9 @@ pub fn build_ship_block_deltas_ordered(
                 (None, Some(new_val)) => {
                     let data = encode_ship_row(table, &diff.key, new_val, block_num)?;
                     created.push((
-                        diff.first_modify_seq.unwrap_or(u64::MAX),
+                        diff.recreate_seq
+                            .or(diff.first_modify_seq)
+                            .unwrap_or(u64::MAX),
                         diff.key.as_slice(),
                         ShipRowDelta {
                             present: true,

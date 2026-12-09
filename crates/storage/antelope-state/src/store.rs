@@ -76,18 +76,26 @@ pub enum UndoLevel {
     Transaction,
 }
 
+/// Default in-memory reversible block capacity before WAL spillover, matching Spring's
+/// `config::default_max_reversible_blocks = 3600` (30 minutes at 0.5 s blocks, PRR-052).
+pub const DEFAULT_MAX_REVERSIBLE_BLOCKS: u32 = 3_600;
+
+/// Default resident RAM ceiling for unfinalized reversible state before WAL spillover (2 GiB, PRR-052).
+pub const DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Bounded-RAM reversible state configuration preventing fleet-wide OOM during
 /// prolonged Savanna finality stalls.
 ///
 /// Spring's `default_max_reversible_blocks = 3600` only pauses block production,
-/// not block ingestion; combined with Spring's `O(N^2)` `finality_core.refs` copies,
-/// unbounded in-memory reversible state is a severe availability hazard.
+/// not block ingestion; setting `max_in_memory_blocks = 0` and `max_resident_bytes = 0`
+/// disables local rejection caps for validation nodes, while configuring `wal_spill_dir`
+/// spills older reversible blocks to a checksummed disk WAL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReversibleLimits {
     /// Maximum resident memory in bytes for the in-memory reversible overlay before
-    /// spilling older reversible blocks to disk WAL.
+    /// spilling older reversible blocks to disk WAL (`0` = unlimited).
     pub max_resident_bytes: u64,
-    /// Maximum number of reversible blocks kept hot in RAM before WAL spillover.
+    /// Maximum number of reversible blocks kept hot in RAM before WAL spillover (`0` = unlimited).
     pub max_in_memory_blocks: u32,
     /// Optional disk directory for reversible WAL spillover (configured via CLI/env).
     pub wal_spill_dir: Option<PathBuf>,
@@ -95,11 +103,32 @@ pub struct ReversibleLimits {
     pub shared_finality_refs: bool,
 }
 
+impl ReversibleLimits {
+    /// Attaches a disk directory for reversible WAL spillover (`PRR-052`).
+    #[must_use]
+    pub fn with_wal_spill_dir(mut self, dir: PathBuf) -> Self {
+        self.wal_spill_dir = Some(dir);
+        self
+    }
+
+    /// Returns a validation-only configuration that never rejects consensus-valid blocks
+    /// due to local reversible block/RAM caps (`PRR-052`).
+    #[must_use]
+    pub fn unlimited_validation(wal_spill_dir: Option<PathBuf>) -> Self {
+        Self {
+            max_resident_bytes: 0,
+            max_in_memory_blocks: 0,
+            wal_spill_dir,
+            shared_finality_refs: true,
+        }
+    }
+}
+
 impl Default for ReversibleLimits {
     fn default() -> Self {
         Self {
-            max_resident_bytes: 512 * 1024 * 1024, // 512 MiB default resident cap
-            max_in_memory_blocks: 256,
+            max_resident_bytes: DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
+            max_in_memory_blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS,
             wal_spill_dir: None,
             shared_finality_refs: true,
         }

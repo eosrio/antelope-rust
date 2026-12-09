@@ -1626,12 +1626,18 @@ fn produce_block_with_pre_recovered_and_speculative_pre_recovered_parity_and_fai
         .collect();
 
     // Speculative RPC parity & fail-closed tamper test:
-    let spec_sync = peer_sync
+    let mut spec_sync = peer_sync
         .push_transaction_speculative(&valid_txs[0], false)
         .expect("speculative sync");
-    let spec_hint = peer_sync
+    let mut spec_hint = peer_sync
         .push_transaction_speculative_pre_recovered(&valid_txs[0], Some(&pre_txs[0]), false)
         .expect("speculative pre_recovered");
+    // PRR-012: signed speculative runs now bill real measured wall-clock CPU (>= min_cpu_us),
+    // which naturally varies between sync ECDSA recovery and pre-recovered execution.
+    assert!(spec_sync.receipt.unwrap().cpu_usage_us >= 100);
+    assert!(spec_hint.receipt.unwrap().cpu_usage_us >= 100);
+    spec_sync.receipt.as_mut().unwrap().cpu_usage_us = 0;
+    spec_hint.receipt.as_mut().unwrap().cpu_usage_us = 0;
     assert_eq!(
         strip_wall_clock_elapsed(&[spec_sync]),
         strip_wall_clock_elapsed(&[spec_hint])

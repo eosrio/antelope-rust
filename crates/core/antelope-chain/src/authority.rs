@@ -117,6 +117,19 @@ pub struct PermissionRecord {
     pub auth: Authority,
 }
 
+/// Lightweight deferred/generated transaction summary returned by [`PermissionLookup::find_deferred_transaction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredTxLookupRecord {
+    /// Sender account (`Name::EMPTY` for delayed transactions cancellable by `eosio::canceldelay`).
+    pub sender: Name,
+    /// Transaction publish timestamp (microseconds).
+    pub published_us: i64,
+    /// Scheduled execution timestamp (microseconds).
+    pub delay_until_us: i64,
+    /// Packed `Transaction` bytes.
+    pub packed_trx: Vec<u8>,
+}
+
 /// Read-only permission and permission-link lookup contract decoupled from concrete state backends.
 pub trait PermissionLookup {
     /// Resolves `(level.actor, level.permission)` from `permission_object`.
@@ -124,6 +137,11 @@ pub trait PermissionLookup {
 
     /// Looks up a linked minimum permission in `permission_link_object` for `(authorizer, code, action)`.
     fn find_linked_permission(&self, authorizer: Name, code: Name, action: Name) -> Option<Name>;
+
+    /// Looks up a pending deferred/generated transaction by `trx_id` (used by `eosio::canceldelay`).
+    fn find_deferred_transaction(&self, _trx_id: &Checksum256) -> Option<DeferredTxLookupRecord> {
+        None
+    }
 
     /// Zero-clone `Arc` variant of [`Self::find_permission`] for hot cached lookups.
     fn find_permission_arc(&self, level: PermissionLevel) -> Option<Arc<PermissionRecord>> {
@@ -383,19 +401,27 @@ impl<'a> AuthorityChecker<'a> {
                 }
                 return false;
             }
-            let saved_used = self.used_keys.clone();
-            let mut total_weight = 0u32;
-            for kw in &authority.keys {
-                if let Some(pos) = self.provided_keys.iter().position(|pk| pk == &kw.key) {
-                    self.used_keys[pos] = true;
-                    total_weight = total_weight.saturating_add(u32::from(kw.weight));
-                    if total_weight >= authority.threshold {
-                        return true;
+            // Only scan in stored order when weights are already non-increasing;
+            // otherwise fall through to the exact Spring descending-weight sort path (PRR-021).
+            if authority
+                .keys
+                .windows(2)
+                .all(|w| w[0].weight >= w[1].weight)
+            {
+                let saved_used = self.used_keys.clone();
+                let mut total_weight = 0u32;
+                for kw in &authority.keys {
+                    if let Some(pos) = self.provided_keys.iter().position(|pk| pk == &kw.key) {
+                        self.used_keys[pos] = true;
+                        total_weight = total_weight.saturating_add(u32::from(kw.weight));
+                        if total_weight >= authority.threshold {
+                            return true;
+                        }
                     }
                 }
+                self.used_keys = saved_used;
+                return false;
             }
-            self.used_keys = saved_used;
-            return false;
         }
 
         // Save used_keys; revert if this authority is not satisfied (`authority_checker.hpp:158`).
@@ -498,13 +524,34 @@ pub struct AuthCheckConfig {
     pub block_num: u32,
 }
 
+/// Distinguishes Spring `authorization_exception` failures (which host intrinsics like
+/// `check_transaction_authorization` / `check_permission_authorization` map to `false`)
+/// from database / query / validation / unpack errors (which MUST trap, PRR-027).
+#[derive(Debug)]
+enum AuthCheckError {
+    /// Spring `authorization_exception` (`irrelevant_auth_exception`,
+    /// `unsatisfied_authorization`, `tx_irrelevant_sig`).
+    Authorization(ChainError),
+    /// Non-authorization error (`permission_query_exception`, `action_validate_exception`,
+    /// `unlinkable_min_permission_action`, `tx_not_found`, unpack failure).
+    Trap(ChainError),
+}
+
+impl AuthCheckError {
+    fn into_chain_error(self) -> ChainError {
+        match self {
+            Self::Authorization(e) | Self::Trap(e) => e,
+        }
+    }
+}
+
 fn assert_permission_satisfies(
     lookup: &dyn PermissionLookup,
     declared: PermissionLevel,
     minimum: PermissionLevel,
     block_num: u32,
     context: &str,
-) -> Result<(), ChainError> {
+) -> Result<(), AuthCheckError> {
     assert_permission_satisfies_lazy(lookup, declared, minimum, block_num, || context.to_owned())
 }
 
@@ -514,39 +561,41 @@ fn assert_permission_satisfies_lazy(
     minimum: PermissionLevel,
     block_num: u32,
     context: impl FnOnce() -> String,
-) -> Result<(), ChainError> {
+) -> Result<(), AuthCheckError> {
     if !lookup.has_permission(declared) {
         let ctx = context();
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "{ctx}: declared permission {}@{} does not exist",
                 declared.actor, declared.permission
             ),
-        });
+        }));
     }
     if declared == minimum {
         return Ok(());
     }
     if !lookup.has_permission(minimum) {
         let ctx = context();
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "{ctx}: minimum permission {}@{} does not exist",
                 minimum.actor, minimum.permission
             ),
-        });
+        }));
     }
     if !permission_satisfies(lookup, declared, minimum) {
         let ctx = context();
-        return Err(ChainError::ValidationFailed {
-            block_num,
-            reason: format!(
-                "{ctx} declares irrelevant authority {}@{}; minimum authority is {}@{}",
-                declared.actor, declared.permission, minimum.actor, minimum.permission
-            ),
-        });
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "{ctx} declares irrelevant authority {}@{}; minimum authority is {}@{}",
+                    declared.actor, declared.permission, minimum.actor, minimum.permission
+                ),
+            },
+        ));
     }
     Ok(())
 }
@@ -556,11 +605,13 @@ fn check_updateauth_authorization(
     lookup: &dyn PermissionLookup,
     act: &Action,
     block_num: u32,
-) -> Result<(), ChainError> {
+) -> Result<(), AuthCheckError> {
     let mut r = FcReader::new(&act.data);
-    let err = |e: CodecError| ChainError::ValidationFailed {
-        block_num,
-        reason: format!("failed decoding eosio::updateauth payload during auth check: {e}"),
+    let err = |e: CodecError| {
+        AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed decoding eosio::updateauth payload during auth check: {e}"),
+        })
     };
     let account = Name::fc_decode(&mut r).map_err(err)?;
     let permission = Name::fc_decode(&mut r).map_err(err)?;
@@ -568,17 +619,17 @@ fn check_updateauth_authorization(
     let _auth = Authority::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "updateauth action should only have one declared authorization".into(),
-        });
+        }));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the affected permission needs to be the actor of the declared authorization".into(),
-        });
+        }));
     }
     let target = PermissionLevel {
         actor: account,
@@ -600,27 +651,29 @@ fn check_deleteauth_authorization(
     lookup: &dyn PermissionLookup,
     act: &Action,
     block_num: u32,
-) -> Result<(), ChainError> {
+) -> Result<(), AuthCheckError> {
     let mut r = FcReader::new(&act.data);
-    let err = |e: CodecError| ChainError::ValidationFailed {
-        block_num,
-        reason: format!("failed decoding eosio::deleteauth payload during auth check: {e}"),
+    let err = |e: CodecError| {
+        AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed decoding eosio::deleteauth payload during auth check: {e}"),
+        })
     };
     let account = Name::fc_decode(&mut r).map_err(err)?;
     let permission = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "deleteauth action should only have one declared authorization".into(),
-        });
+        }));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the permission to delete needs to be the actor of the declared authorization".into(),
-        });
+        }));
     }
     let min_level = PermissionLevel {
         actor: account,
@@ -635,11 +688,13 @@ fn check_linkauth_authorization(
     act: &Action,
     fix_linkauth_restriction_activated: bool,
     block_num: u32,
-) -> Result<(), ChainError> {
+) -> Result<(), AuthCheckError> {
     let mut r = FcReader::new(&act.data);
-    let err = |e: CodecError| ChainError::ValidationFailed {
-        block_num,
-        reason: format!("failed decoding eosio::linkauth payload during auth check: {e}"),
+    let err = |e: CodecError| {
+        AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed decoding eosio::linkauth payload during auth check: {e}"),
+        })
     };
     let account = Name::fc_decode(&mut r).map_err(err)?;
     let code = Name::fc_decode(&mut r).map_err(err)?;
@@ -647,17 +702,17 @@ fn check_linkauth_authorization(
     let _requirement = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "linkauth action should only have one declared authorization".into(),
-        });
+        }));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
-        });
+        }));
     }
     let eosio = well_known_name("eosio");
     if (code == eosio || !fix_linkauth_restriction_activated)
@@ -667,18 +722,18 @@ fn check_linkauth_authorization(
             || msg_type == well_known_name("unlinkauth")
             || msg_type == well_known_name("canceldelay"))
     {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: format!("cannot link eosio::{msg_type} to a minimum permission"),
-        });
+        }));
     }
 
     let linked_perm =
         lookup_minimum_permission(lookup, account, code, msg_type).map_err(|e| match e {
             ChainError::ValidationFailed { reason, .. } => {
-                ChainError::ValidationFailed { block_num, reason }
+                AuthCheckError::Trap(ChainError::ValidationFailed { block_num, reason })
             }
-            other => other,
+            other => AuthCheckError::Trap(other),
         })?;
     let Some(min_perm_name) = linked_perm else {
         return Ok(());
@@ -695,36 +750,38 @@ fn check_unlinkauth_authorization(
     lookup: &dyn PermissionLookup,
     act: &Action,
     block_num: u32,
-) -> Result<(), ChainError> {
+) -> Result<(), AuthCheckError> {
     let mut r = FcReader::new(&act.data);
-    let err = |e: CodecError| ChainError::ValidationFailed {
-        block_num,
-        reason: format!("failed decoding eosio::unlinkauth payload during auth check: {e}"),
+    let err = |e: CodecError| {
+        AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed decoding eosio::unlinkauth payload during auth check: {e}"),
+        })
     };
     let account = Name::fc_decode(&mut r).map_err(err)?;
     let code = Name::fc_decode(&mut r).map_err(err)?;
     let msg_type = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "unlinkauth action should only have one declared authorization".into(),
-        });
+        }));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
-        });
+        }));
     }
     let Some(unlinked_perm_name) = lookup_linked_permission(lookup, account, code, msg_type) else {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "cannot unlink non-existent permission link of account '{account}' for actions matching '{code}::{msg_type}'"
             ),
-        });
+        }));
     };
     if unlinked_perm_name == well_known_name("eosio.any") {
         return Ok(());
@@ -736,25 +793,30 @@ fn check_unlinkauth_authorization(
     assert_permission_satisfies(lookup, declared, min_level, block_num, "unlinkauth action")
 }
 
-/// Checks `eosio::canceldelay` authorization (`authorization_manager.cpp:432-445`).
+/// Checks `eosio::canceldelay` authorization (`authorization_manager.cpp:432-472`),
+/// verifying `generated_transaction_object` existence (`sender == Name::EMPTY`),
+/// `canceling_auth` membership in the deferred transaction's authorizations, and returning
+/// the deferred transaction's delay `(delay_until - published)` in microseconds (PRR-022).
 fn check_canceldelay_authorization(
     lookup: &dyn PermissionLookup,
     act: &Action,
     block_num: u32,
-) -> Result<(), ChainError> {
+) -> Result<i64, AuthCheckError> {
     let mut r = FcReader::new(&act.data);
-    let err = |e: CodecError| ChainError::ValidationFailed {
-        block_num,
-        reason: format!("failed decoding eosio::canceldelay payload during auth check: {e}"),
+    let err = |e: CodecError| {
+        AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed decoding eosio::canceldelay payload during auth check: {e}"),
+        })
     };
     let canceling_auth = PermissionLevel::fc_decode(&mut r).map_err(err)?;
-    let _trx_id = Checksum256::fc_decode(&mut r).map_err(err)?;
+    let trx_id = Checksum256::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
             reason: "canceldelay action should only have one declared authorization".into(),
-        });
+        }));
     }
     let declared = act.authorization[0];
     assert_permission_satisfies(
@@ -763,7 +825,44 @@ fn check_canceldelay_authorization(
         canceling_auth,
         block_num,
         "canceldelay action",
-    )
+    )?;
+
+    let Some(gto) = lookup.find_deferred_transaction(&trx_id) else {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "cannot cancel trx_id={trx_id}, there is no deferred transaction with that transaction id"
+            ),
+        }));
+    };
+    if gto.sender != Name::EMPTY {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "cannot cancel trx_id={trx_id}, there is no deferred transaction with that transaction id"
+            ),
+        }));
+    }
+
+    let mut tr = FcReader::new(&gto.packed_trx);
+    let orig_trx = Transaction::fc_decode(&mut tr).map_err(|e| {
+        AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed unpacking deferred transaction {trx_id} in canceldelay: {e}"),
+        })
+    })?;
+    let found = orig_trx
+        .actions
+        .iter()
+        .any(|a| a.authorization.contains(&canceling_auth));
+    if !found {
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: "canceling_auth in canceldelay action was not found as authorization in the original delayed transaction".into(),
+        }));
+    }
+
+    Ok(gto.delay_until_us.saturating_sub(gto.published_us))
 }
 
 /// Verifies that all declared authorizations on `actions` are relevant (equal or superior
@@ -778,6 +877,55 @@ pub fn check_actions_authorization(
     satisfied_authorizations: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
 ) -> Result<(), ChainError> {
+    check_actions_authorization_classified(
+        lookup,
+        actions,
+        provided_keys,
+        provided_permissions,
+        satisfied_authorizations,
+        cfg,
+    )
+    .map_err(AuthCheckError::into_chain_error)
+}
+
+/// Host-intrinsic variant of [`check_actions_authorization`] matching Spring
+/// `webassembly/permission.cpp:check_transaction_authorization` (PRR-027):
+/// - Returns `Ok(true)` when authorization succeeds.
+/// - Returns `Ok(false)` ONLY for Spring `authorization_exception` failures
+///   (`irrelevant_auth_exception`, `unsatisfied_authorization`, `tx_irrelevant_sig`).
+/// - Returns `Err(ChainError)` (causing a WASM trap) for missing permissions
+///   (`permission_query_exception`), unpack errors, `action_validate_exception`,
+///   `unlinkable_min_permission_action`, and `tx_not_found`.
+pub fn check_actions_authorization_for_host(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+) -> Result<bool, ChainError> {
+    match check_actions_authorization_classified(
+        lookup,
+        actions,
+        provided_keys,
+        provided_permissions,
+        satisfied_authorizations,
+        cfg,
+    ) {
+        Ok(()) => Ok(true),
+        Err(AuthCheckError::Authorization(_)) => Ok(false),
+        Err(AuthCheckError::Trap(err)) => Err(err),
+    }
+}
+
+fn check_actions_authorization_classified(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+) -> Result<(), AuthCheckError> {
     let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
     let effective_delay_us = if cfg.provided_delay_us >= delay_max_us {
         i64::MAX
@@ -799,11 +947,13 @@ pub fn check_actions_authorization(
         if let Some(min_perm_name) =
             lookup_minimum_permission(lookup, declared.actor, act.account, act.name).map_err(
                 |e| match e {
-                    ChainError::ValidationFailed { reason, .. } => ChainError::ValidationFailed {
-                        block_num: cfg.block_num,
-                        reason,
-                    },
-                    other => other,
+                    ChainError::ValidationFailed { reason, .. } => {
+                        AuthCheckError::Trap(ChainError::ValidationFailed {
+                            block_num: cfg.block_num,
+                            reason,
+                        })
+                    }
+                    other => AuthCheckError::Trap(other),
                 },
             )?
         {
@@ -814,6 +964,14 @@ pub fn check_actions_authorization(
             assert_permission_satisfies_lazy(lookup, declared, min_level, cfg.block_num, || {
                 format!("action {}::{}", act.account, act.name)
             })?;
+        } else if !lookup.has_permission(declared) {
+            return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+                block_num: cfg.block_num,
+                reason: format!(
+                    "action {}::{}: declared permission {}@{} does not exist",
+                    act.account, act.name, declared.actor, declared.permission
+                ),
+            }));
         }
 
         // Ultra-fast zero-allocation check for top-level signed transactions:
@@ -898,22 +1056,26 @@ pub fn check_actions_authorization(
             effective_delay_us,
         );
         if !checker.satisfied_permission_with_delay(declared, effective_delay_us) {
-            return Err(ChainError::ValidationFailed {
-                block_num: cfg.block_num,
-                reason: format!(
-                    "unsatisfied authorization {}@{}",
-                    declared.actor, declared.permission
-                ),
-            });
+            return Err(AuthCheckError::Authorization(
+                ChainError::ValidationFailed {
+                    block_num: cfg.block_num,
+                    reason: format!(
+                        "unsatisfied authorization {}@{}",
+                        declared.actor, declared.permission
+                    ),
+                },
+            ));
         }
         if !cfg.allow_unused_keys && !checker.all_keys_used() {
-            return Err(ChainError::ValidationFailed {
-                block_num: cfg.block_num,
-                reason: format!(
-                    "transaction bears {} irrelevant unused signature(s)",
-                    checker.unused_keys().len()
-                ),
-            });
+            return Err(AuthCheckError::Authorization(
+                ChainError::ValidationFailed {
+                    block_num: cfg.block_num,
+                    reason: format!(
+                        "transaction bears {} irrelevant unused signature(s)",
+                        checker.unused_keys().len()
+                    ),
+                },
+            ));
         }
         return Ok(());
     }
@@ -930,6 +1092,7 @@ pub fn check_actions_authorization(
 
     for act in actions {
         let mut special_case = false;
+        let mut action_delay_us = effective_delay_us;
         if act.account == eosio {
             special_case = true;
             if act.name == well_known_name("updateauth") {
@@ -946,72 +1109,86 @@ pub fn check_actions_authorization(
             } else if act.name == well_known_name("unlinkauth") {
                 check_unlinkauth_authorization(lookup, act, cfg.block_num)?;
             } else if act.name == well_known_name("canceldelay") {
-                check_canceldelay_authorization(lookup, act, cfg.block_num)?;
+                let cancel_delay = check_canceldelay_authorization(lookup, act, cfg.block_num)?;
+                action_delay_us = action_delay_us.max(cancel_delay);
             } else {
                 special_case = false;
             }
         }
 
         for &declared in &act.authorization {
-            if !special_case
-                && let Some(min_perm_name) =
+            if !special_case {
+                if let Some(min_perm_name) =
                     lookup_minimum_permission(lookup, declared.actor, act.account, act.name)
                         .map_err(|e| match e {
                             ChainError::ValidationFailed { reason, .. } => {
-                                ChainError::ValidationFailed {
+                                AuthCheckError::Trap(ChainError::ValidationFailed {
                                     block_num: cfg.block_num,
                                     reason,
-                                }
+                                })
                             }
-                            other => other,
+                            other => AuthCheckError::Trap(other),
                         })?
-            {
-                let min_level = PermissionLevel {
-                    actor: declared.actor,
-                    permission: min_perm_name,
-                };
-                assert_permission_satisfies_lazy(
-                    lookup,
-                    declared,
-                    min_level,
-                    cfg.block_num,
-                    || format!("action {}::{}", act.account, act.name),
-                )?;
+                {
+                    let min_level = PermissionLevel {
+                        actor: declared.actor,
+                        permission: min_perm_name,
+                    };
+                    assert_permission_satisfies_lazy(
+                        lookup,
+                        declared,
+                        min_level,
+                        cfg.block_num,
+                        || format!("action {}::{}", act.account, act.name),
+                    )?;
+                } else if !lookup.has_permission(declared) {
+                    return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+                        block_num: cfg.block_num,
+                        reason: format!(
+                            "action {}::{}: declared permission {}@{} does not exist",
+                            act.account, act.name, declared.actor, declared.permission
+                        ),
+                    }));
+                }
             }
 
             if !satisfied_authorizations.contains(&declared) {
                 permissions_to_satisfy
                     .entry(declared)
                     .and_modify(|existing| {
-                        if *existing > effective_delay_us {
-                            *existing = effective_delay_us;
+                        if *existing > action_delay_us {
+                            *existing = action_delay_us;
                         }
                     })
-                    .or_insert(effective_delay_us);
+                    .or_insert(action_delay_us);
             }
         }
     }
 
     for (perm, delay_us) in permissions_to_satisfy {
         if !checker.satisfied_permission_with_delay(perm, delay_us) {
-            return Err(ChainError::ValidationFailed {
-                block_num: cfg.block_num,
-                reason: format!(
-                    "unsatisfied authorization {}@{}",
-                    perm.actor, perm.permission
-                ),
-            });
+            return Err(AuthCheckError::Authorization(
+                ChainError::ValidationFailed {
+                    block_num: cfg.block_num,
+                    reason: format!(
+                        "unsatisfied authorization {}@{}",
+                        perm.actor, perm.permission
+                    ),
+                },
+            ));
         }
     }
 
     if !cfg.allow_unused_keys && !checker.all_keys_used() {
-        return Err(ChainError::ValidationFailed {
-            block_num: cfg.block_num,
-            reason: format!(
-                "transaction bears {} irrelevant unused signature(s)",
-                checker.unused_keys().len()
-            ),
-        });
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num: cfg.block_num,
+                reason: format!(
+                    "transaction bears {} irrelevant unused signature(s)",
+                    checker.unused_keys().len()
+                ),
+            },
+        ));
     }
 
     Ok(())
@@ -1019,6 +1196,10 @@ pub fn check_actions_authorization(
 
 /// Checks single-permission satisfaction matching `authorization_manager::check_authorization(account, permission, ...)`
 /// (`authorization_manager.cpp:588-630`), used by `check_permission_authorization` host intrinsic.
+///
+/// Mirrors Spring `webassembly/permission.cpp:58-77` (PRR-027): throws (`Err`) when
+/// `(account, permission)` does not exist (`permission_query_exception`), and returns `Ok(false)`
+/// only on authorization failure (`unsatisfied_authorization` / `tx_irrelevant_sig`).
 pub fn check_permission_authorization(
     lookup: &dyn PermissionLookup,
     account: Name,
@@ -1027,6 +1208,17 @@ pub fn check_permission_authorization(
     provided_permissions: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
 ) -> Result<bool, ChainError> {
+    let target = PermissionLevel {
+        actor: account,
+        permission,
+    };
+    if !lookup.has_permission(target) {
+        return Err(ChainError::ValidationFailed {
+            block_num: cfg.block_num,
+            reason: format!("permission {account}@{permission} does not exist"),
+        });
+    }
+
     let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
     let effective_delay_us = if cfg.provided_delay_us >= delay_max_us {
         i64::MAX
@@ -1042,10 +1234,7 @@ pub fn check_permission_authorization(
         effective_delay_us,
     );
 
-    if !checker.satisfied_permission(PermissionLevel {
-        actor: account,
-        permission,
-    }) {
+    if !checker.satisfied_permission(target) {
         return Ok(false);
     }
 

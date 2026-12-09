@@ -284,11 +284,14 @@ fn empty_table_creation_deletion_mixed_counts_and_eviction_cache_invalidation() 
         (-1, None)
     );
 
-    // 5. Recreate table in the exact same action -> cache MUST flip back to present and
-    //    preserve the stable negative end iterator (-2).
+    // 5. Recreate table in the exact same action -> cache MUST flip back to present with a
+    //    FRESH incarnation end iterator (-3), while the retired end iterator (-2) yields (-1, None)
+    //    on `db_previous_i64` (exact Spring `table_id_object` identity, PRR-004).
     let kv_itr2 = host.db_store_i64(scope, tbl, alice, 20, b"reborn").unwrap();
     assert_eq!(host.db_find_i64(alice, scope, tbl, 20).unwrap(), kv_itr2);
-    assert_eq!(host.db_find_i64(alice, scope, tbl, 99).unwrap(), -2);
+    assert_eq!(host.db_find_i64(alice, scope, tbl, 99).unwrap(), -3);
+    assert_eq!(host.db_previous_i64(-2).unwrap(), (-1, None));
+    assert_eq!(host.db_previous_i64(-3).unwrap(), (kv_itr2, Some(20)));
     assert_eq!(host.db_get_i64(kv_itr2).unwrap(), b"reborn");
 
     // 6. Exercise >8 distinct tables to force inline cache eviction & re-probe correctness.

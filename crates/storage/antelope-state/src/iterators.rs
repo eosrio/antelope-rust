@@ -5,61 +5,7 @@
 //! `apply_context.cpp:783-1035`).
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
-
-/// Zero-dependency fast non-cryptographic hasher (`FxHash` multiply-xor) for short-lived,
-/// trusted internal lookup maps (iterator caches and per-block dirty-key indices).
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct FastBuildHasher;
-
-pub(crate) struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        let mut h = self.0;
-        while bytes.len() >= 8 {
-            let word = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
-            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let word = u64::from(u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes")));
-            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
+use std::collections::hash_map::RandomState;
 
 /// Threshold below which `TableIteratorCache` scans its compact `Vec` linearly with zero
 /// `HashMap` bucket allocation (covers >99% of Antelope actions).
@@ -78,18 +24,33 @@ pub type SecondaryBoundResult<K> = Result<(i32, Option<(u64, K)>), StateError>;
 type TableTuple = (u64, u64, u64);
 type RowTuple = (u64, u64, u64, u64);
 
+/// Resolution result for a negative end iterator (`ei < -1`) inside [`TableIteratorCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndIteratorTarget {
+    /// Active table incarnation currently mapped to this end iterator.
+    Active(TableTuple),
+    /// Previously allocated end iterator whose `table_id_object` incarnation was removed
+    /// when its row count reached zero (Spring `apply_context.cpp:886-921`).
+    ///
+    /// In Spring, `db_previous_*` on a retired end iterator sees zero rows for the old
+    /// `table_id_object::id` and returns `(-1, None)` without trapping.
+    Retired,
+}
+
 /// Mirrors Spring's `apply_context::iterator_cache<T>` (`apply_context.hpp:23-103`).
 ///
 /// Invariants:
 /// - `-1` is the invalid / non-existent table iterator.
-/// - `-2, -3, -4, ...` (`-(idx + 2)`) are deterministic per-table end iterators.
+/// - `-2, -3, -4, ...` (`-(idx + 2)`) are deterministic per-table-incarnation end iterators.
+///   Retiring a table when its row count reaches zero leaves a `None` tombstone in `end_to_table`
+///   so indices never shift and any subsequent re-creation allocates a fresh end iterator.
 /// - `0, 1, 2, ...` are deterministic row iterators deduplicated by `(code, scope, table, pk)`.
 #[derive(Debug, Default, Clone)]
 pub struct TableIteratorCache {
-    table_to_end: HashMap<TableTuple, i32, FastBuildHasher>,
-    end_to_table: Vec<TableTuple>,
+    table_to_end: HashMap<TableTuple, i32, RandomState>,
+    end_to_table: Vec<Option<TableTuple>>,
     itr_to_row: Vec<Option<RowTuple>>,
-    row_to_itr: HashMap<RowTuple, i32, FastBuildHasher>,
+    row_to_itr: HashMap<RowTuple, i32, RandomState>,
     table_map_active: bool,
     row_map_active: bool,
 }
@@ -125,26 +86,53 @@ impl TableIteratorCache {
             }
             let idx = self.end_to_table.len();
             let ei = -((idx as i32) + 2);
-            self.end_to_table.push(table);
+            self.end_to_table.push(Some(table));
             self.table_to_end.insert(table, ei);
             return ei;
         }
-        for (idx, &t) in self.end_to_table.iter().enumerate() {
-            if t == table {
+        for (idx, &slot) in self.end_to_table.iter().enumerate() {
+            if slot == Some(table) {
                 return -((idx as i32) + 2);
             }
         }
         let idx = self.end_to_table.len();
         let ei = -((idx as i32) + 2);
-        self.end_to_table.push(table);
+        self.end_to_table.push(Some(table));
         if self.end_to_table.len() > LINEAR_SCAN_THRESHOLD {
             self.table_to_end.clear();
-            for (i, &t) in self.end_to_table.iter().enumerate() {
-                self.table_to_end.insert(t, -((i as i32) + 2));
+            for (i, &slot) in self.end_to_table.iter().enumerate() {
+                if let Some(t) = slot {
+                    self.table_to_end.insert(t, -((i as i32) + 2));
+                }
             }
             self.table_map_active = true;
         }
         ei
+    }
+
+    /// Retires the active end-iterator mapping for `table` when its `table_id_object` is removed
+    /// (`count == 0`). Preserves the slot index in `end_to_table` as `None` (retired marker) so
+    /// existing end iterators never shift, stale end iterators never resolve to a re-created
+    /// table incarnation, and a subsequent [`Self::cache_table`] allocates a fresh end iterator.
+    #[inline]
+    pub fn retire_table(&mut self, table: TableTuple) {
+        if self.table_map_active {
+            if let Some(ei) = self.table_to_end.remove(&table)
+                && let Some(neg) = ei.checked_neg()
+            {
+                let idx = (neg - 2) as usize;
+                if let Some(slot) = self.end_to_table.get_mut(idx) {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+        for slot in &mut self.end_to_table {
+            if *slot == Some(table) {
+                *slot = None;
+                break;
+            }
+        }
     }
 
     /// Returns the cached negative end iterator for `table`, erroring if not yet cached.
@@ -155,8 +143,8 @@ impl TableIteratorCache {
                 StateError::InvalidIterator("table not in iterator cache".to_owned())
             });
         }
-        for (idx, &t) in self.end_to_table.iter().enumerate() {
-            if t == table {
+        for (idx, &slot) in self.end_to_table.iter().enumerate() {
+            if slot == Some(table) {
                 return Ok(-((idx as i32) + 2));
             }
         }
@@ -165,7 +153,29 @@ impl TableIteratorCache {
         ))
     }
 
-    /// Resolves a negative end iterator (`ei < -1`) back to its `(code, scope, table)`.
+    /// Resolves a negative end iterator (`ei < -1`), distinguishing an active table incarnation
+    /// ([`EndIteratorTarget::Active`]), a retired table incarnation ([`EndIteratorTarget::Retired`]),
+    /// and an out-of-range / never-allocated end iterator (`Ok(None)`).
+    #[inline]
+    pub fn resolve_end_iterator(&self, ei: i32) -> Result<Option<EndIteratorTarget>, StateError> {
+        if ei >= -1 {
+            return Err(StateError::InvalidIterator(
+                "not an end iterator".to_owned(),
+            ));
+        }
+        // Guard against i32::MIN overflow on negation.
+        let Some(neg) = ei.checked_neg() else {
+            return Ok(None);
+        };
+        let idx = (neg - 2) as usize;
+        Ok(self.end_to_table.get(idx).map(|slot| match *slot {
+            Some(tab) => EndIteratorTarget::Active(tab),
+            None => EndIteratorTarget::Retired,
+        }))
+    }
+
+    /// Resolves a negative end iterator (`ei < -1`) back to its active `(code, scope, table)`,
+    /// returning `Ok(None)` for both unallocated and retired end iterators.
     #[inline]
     pub fn find_table_by_end_iterator(&self, ei: i32) -> Result<Option<TableTuple>, StateError> {
         if ei >= -1 {
@@ -178,7 +188,7 @@ impl TableIteratorCache {
             return Ok(None);
         };
         let idx = (neg - 2) as usize;
-        Ok(self.end_to_table.get(idx).copied())
+        Ok(self.end_to_table.get(idx).copied().flatten())
     }
 
     /// Adds or deduplicates `row = (code, scope, table, primary_key)` and returns its `i32` iterator `>= 0`.
@@ -298,6 +308,18 @@ impl ActionIteratorCaches {
         self.idx_long_double.clear();
         self.kv_scratch_buf.clear();
     }
+
+    /// Retires `table = (code, scope, table)` across all 6 per-action iterator caches when its
+    /// shared `table_id_object` is deleted (`count == 0`).
+    #[inline]
+    pub fn retire_table(&mut self, table: TableTuple) {
+        self.kv.retire_table(table);
+        self.idx64.retire_table(table);
+        self.idx128.retire_table(table);
+        self.idx256.retire_table(table);
+        self.idx_double.retire_table(table);
+        self.idx_long_double.retire_table(table);
+    }
 }
 
 /// Per-action contract database execution context wiring [`ChainState`] + [`ActionIteratorCaches`]
@@ -394,9 +416,12 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     pub fn db_remove_i64(&mut self, iterator: i32) -> Result<(), StateError> {
         let (code, scope, table, pk) = self.caches.kv.get(iterator)?;
         self.check_owner(code)?;
-        let deltas = self.state.kv_remove(code, scope, table, pk)?;
-        self.ram_deltas.extend_from(&deltas);
+        let (deltas, remaining_tab) = self.state.kv_remove_fast(code, scope, table, pk)?;
+        self.ram_deltas.extend_from(&deltas.to_delta_list());
         self.caches.kv.remove(iterator)?;
+        if remaining_tab.is_none() {
+            self.caches.retire_table((code, scope, table));
+        }
         Ok(())
     }
 
@@ -488,13 +513,15 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     /// `db_previous_i64(iterator)` (`apply_context.cpp:950-980`), returning `(prev_itr, Option<primary>)`.
     pub fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), StateError> {
         if iterator < -1 {
-            let tab = self
-                .caches
-                .kv
-                .find_table_by_end_iterator(iterator)?
-                .ok_or_else(|| {
-                    StateError::InvalidIterator("not a valid end iterator".to_owned())
-                })?;
+            let tab = match self.caches.kv.resolve_end_iterator(iterator)? {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => return Ok((-1, None)),
+                None => {
+                    return Err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ));
+                }
+            };
             let Some(last) = self.state.kv_last(tab.0, tab.1, tab.2)? else {
                 return Ok((-1, None));
             };
@@ -551,9 +578,12 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     pub fn db_idx64_remove(&mut self, iterator: i32) -> Result<(), StateError> {
         let (code, scope, table, pk) = self.caches.idx64.get(iterator)?;
         self.check_owner(code)?;
-        let deltas = self.state.idx64_remove(code, scope, table, pk)?;
-        self.ram_deltas.extend_from(&deltas);
+        let (deltas, remaining_tab) = self.state.idx64_remove_fast(code, scope, table, pk)?;
+        self.ram_deltas.extend_from(&deltas.to_delta_list());
         self.caches.idx64.remove(iterator)?;
+        if remaining_tab.is_none() {
+            self.caches.retire_table((code, scope, table));
+        }
         Ok(())
     }
 
@@ -675,13 +705,15 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     /// `db_idx64_previous(iterator)` -> `(prev_itr, Option<primary>)`.
     pub fn db_idx64_previous(&mut self, iterator: i32) -> Result<(i32, Option<u64>), StateError> {
         if iterator < -1 {
-            let tab = self
-                .caches
-                .idx64
-                .find_table_by_end_iterator(iterator)?
-                .ok_or_else(|| {
-                    StateError::InvalidIterator("not a valid end iterator".to_owned())
-                })?;
+            let tab = match self.caches.idx64.resolve_end_iterator(iterator)? {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => return Ok((-1, None)),
+                None => {
+                    return Err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ));
+                }
+            };
             let Some((pk, _)) = self.state.idx64_last(tab.0, tab.1, tab.2)? else {
                 return Ok((-1, None));
             };
@@ -746,9 +778,12 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     pub fn db_idx128_remove(&mut self, iterator: i32) -> Result<(), StateError> {
         let (code, scope, table, pk) = self.caches.idx128.get(iterator)?;
         self.check_owner(code)?;
-        let deltas = self.state.idx128_remove(code, scope, table, pk)?;
-        self.ram_deltas.extend_from(&deltas);
+        let (deltas, remaining_tab) = self.state.idx128_remove_fast(code, scope, table, pk)?;
+        self.ram_deltas.extend_from(&deltas.to_delta_list());
         self.caches.idx128.remove(iterator)?;
+        if remaining_tab.is_none() {
+            self.caches.retire_table((code, scope, table));
+        }
         Ok(())
     }
 
@@ -881,13 +916,15 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     /// `db_idx128_previous(iterator)`.
     pub fn db_idx128_previous(&mut self, iterator: i32) -> Result<(i32, Option<u64>), StateError> {
         if iterator < -1 {
-            let tab = self
-                .caches
-                .idx128
-                .find_table_by_end_iterator(iterator)?
-                .ok_or_else(|| {
-                    StateError::InvalidIterator("not a valid end iterator".to_owned())
-                })?;
+            let tab = match self.caches.idx128.resolve_end_iterator(iterator)? {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => return Ok((-1, None)),
+                None => {
+                    return Err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ));
+                }
+            };
             let Some((pk, _)) = self.state.idx128_last(tab.0, tab.1, tab.2)? else {
                 return Ok((-1, None));
             };
@@ -952,9 +989,12 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     pub fn db_idx256_remove(&mut self, iterator: i32) -> Result<(), StateError> {
         let (code, scope, table, pk) = self.caches.idx256.get(iterator)?;
         self.check_owner(code)?;
-        let deltas = self.state.idx256_remove(code, scope, table, pk)?;
-        self.ram_deltas.extend_from(&deltas);
+        let (deltas, remaining_tab) = self.state.idx256_remove_fast(code, scope, table, pk)?;
+        self.ram_deltas.extend_from(&deltas.to_delta_list());
         self.caches.idx256.remove(iterator)?;
+        if remaining_tab.is_none() {
+            self.caches.retire_table((code, scope, table));
+        }
         Ok(())
     }
 
@@ -1087,13 +1127,15 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     /// `db_idx256_previous(iterator)`.
     pub fn db_idx256_previous(&mut self, iterator: i32) -> Result<(i32, Option<u64>), StateError> {
         if iterator < -1 {
-            let tab = self
-                .caches
-                .idx256
-                .find_table_by_end_iterator(iterator)?
-                .ok_or_else(|| {
-                    StateError::InvalidIterator("not a valid end iterator".to_owned())
-                })?;
+            let tab = match self.caches.idx256.resolve_end_iterator(iterator)? {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => return Ok((-1, None)),
+                None => {
+                    return Err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ));
+                }
+            };
             let Some((pk, _)) = self.state.idx256_last(tab.0, tab.1, tab.2)? else {
                 return Ok((-1, None));
             };
@@ -1160,9 +1202,12 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     pub fn db_idx_double_remove(&mut self, iterator: i32) -> Result<(), StateError> {
         let (code, scope, table, pk) = self.caches.idx_double.get(iterator)?;
         self.check_owner(code)?;
-        let deltas = self.state.idx_double_remove(code, scope, table, pk)?;
-        self.ram_deltas.extend_from(&deltas);
+        let (deltas, remaining_tab) = self.state.idx_double_remove_fast(code, scope, table, pk)?;
+        self.ram_deltas.extend_from(&deltas.to_delta_list());
         self.caches.idx_double.remove(iterator)?;
+        if remaining_tab.is_none() {
+            self.caches.retire_table((code, scope, table));
+        }
         Ok(())
     }
 
@@ -1307,13 +1352,15 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
         iterator: i32,
     ) -> Result<(i32, Option<u64>), StateError> {
         if iterator < -1 {
-            let tab = self
-                .caches
-                .idx_double
-                .find_table_by_end_iterator(iterator)?
-                .ok_or_else(|| {
-                    StateError::InvalidIterator("not a valid end iterator".to_owned())
-                })?;
+            let tab = match self.caches.idx_double.resolve_end_iterator(iterator)? {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => return Ok((-1, None)),
+                None => {
+                    return Err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ));
+                }
+            };
             let Some((pk, _)) = self.state.idx_double_last(tab.0, tab.1, tab.2)? else {
                 return Ok((-1, None));
             };
@@ -1387,9 +1434,14 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
     pub fn db_idx_long_double_remove(&mut self, iterator: i32) -> Result<(), StateError> {
         let (code, scope, table, pk) = self.caches.idx_long_double.get(iterator)?;
         self.check_owner(code)?;
-        let deltas = self.state.idx_long_double_remove(code, scope, table, pk)?;
-        self.ram_deltas.extend_from(&deltas);
+        let (deltas, remaining_tab) = self
+            .state
+            .idx_long_double_remove_fast(code, scope, table, pk)?;
+        self.ram_deltas.extend_from(&deltas.to_delta_list());
         self.caches.idx_long_double.remove(iterator)?;
+        if remaining_tab.is_none() {
+            self.caches.retire_table((code, scope, table));
+        }
         Ok(())
     }
 
@@ -1562,13 +1614,15 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
         iterator: i32,
     ) -> Result<(i32, Option<u64>), StateError> {
         if iterator < -1 {
-            let tab = self
-                .caches
-                .idx_long_double
-                .find_table_by_end_iterator(iterator)?
-                .ok_or_else(|| {
-                    StateError::InvalidIterator("not a valid end iterator".to_owned())
-                })?;
+            let tab = match self.caches.idx_long_double.resolve_end_iterator(iterator)? {
+                Some(EndIteratorTarget::Active(tab)) => tab,
+                Some(EndIteratorTarget::Retired) => return Ok((-1, None)),
+                None => {
+                    return Err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ));
+                }
+            };
             let Some((pk, _)) = self.state.idx_long_double_last(tab.0, tab.1, tab.2)? else {
                 return Ok((-1, None));
             };
@@ -1596,5 +1650,265 @@ impl<'a, B: FinalizedBackend> ActionDbContext<'a, B> {
                 .add((code, scope, table, prev_pk)),
             Some(prev_pk),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::store::ReversibleLimits;
+
+    fn mod_inv_u64(k: u64) -> u64 {
+        debug_assert!(k & 1 == 1);
+        let mut inv = 1u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(k.wrapping_mul(inv)));
+        }
+        debug_assert_eq!(k.wrapping_mul(inv), 1);
+        inv
+    }
+
+    fn fxhash_row_tuple(row: RowTuple) -> u64 {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = 0u64;
+        for word in [row.0, row.1, row.2, row.3] {
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        h
+    }
+
+    #[test]
+    fn prr004_retire_table_allocates_fresh_end_iterator_across_all_6_families() {
+        let code = 100u64;
+        let scope = 200u64;
+        let payer = 100u64;
+
+        // 1. Primary KV: store -> remove last row -> re-store must allocate -3, and
+        //    db_previous_i64(-2) on retired end iterator returns (-1, None) without trapping.
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut caches = ActionIteratorCaches::new();
+            let mut ctx = ActionDbContext::new(&mut state, &mut caches, code);
+            let tbl = 1u64;
+
+            let itr1 = ctx.db_store_i64(scope, tbl, payer, 10, b"v1").unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -2);
+            ctx.db_remove_i64(itr1).unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -1);
+
+            let itr2 = ctx.db_store_i64(scope, tbl, payer, 20, b"v2").unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -3);
+            assert_eq!(ctx.db_find_i64(code, scope, tbl, 999).unwrap(), -3);
+            assert_eq!(ctx.db_next_i64(itr2).unwrap(), (-3, None));
+
+            // Retired end iterator (-2) behaves like Spring's empty old table_id_object: (-1, None).
+            assert_eq!(ctx.db_previous_i64(-2).unwrap(), (-1, None));
+            // Active end iterator (-3) resolves to the recreated table's row (pk = 20).
+            assert_eq!(ctx.db_previous_i64(-3).unwrap(), (itr2, Some(20)));
+            // Unallocated end iterator (-99) still traps as invalid.
+            assert!(matches!(
+                ctx.db_previous_i64(-99),
+                Err(StateError::InvalidIterator(_))
+            ));
+        }
+
+        // 2. All 5 secondary index families: store -> remove last row -> re-store gives -3,
+        //    previous(-2) returns (-1, None), previous(-3) returns recreated pk, previous(-99) errs.
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut caches = ActionIteratorCaches::new();
+            let mut ctx = ActionDbContext::new(&mut state, &mut caches, code);
+
+            // idx64
+            let t64 = 10u64;
+            let i1 = ctx.db_idx64_store(scope, t64, payer, 1, 100).unwrap();
+            assert_eq!(ctx.db_idx64_end(code, scope, t64).unwrap(), -2);
+            ctx.db_idx64_remove(i1).unwrap();
+            let i2 = ctx.db_idx64_store(scope, t64, payer, 2, 200).unwrap();
+            assert_eq!(ctx.db_idx64_end(code, scope, t64).unwrap(), -3);
+            assert_eq!(ctx.db_idx64_previous(-2).unwrap(), (-1, None));
+            assert_eq!(ctx.db_idx64_previous(-3).unwrap(), (i2, Some(2)));
+            assert!(matches!(
+                ctx.db_idx64_previous(-99),
+                Err(StateError::InvalidIterator(_))
+            ));
+
+            // idx128
+            let t128 = 11u64;
+            let i1 = ctx.db_idx128_store(scope, t128, payer, 1, 1000).unwrap();
+            assert_eq!(ctx.db_idx128_end(code, scope, t128).unwrap(), -2);
+            ctx.db_idx128_remove(i1).unwrap();
+            let i2 = ctx.db_idx128_store(scope, t128, payer, 2, 2000).unwrap();
+            assert_eq!(ctx.db_idx128_end(code, scope, t128).unwrap(), -3);
+            assert_eq!(ctx.db_idx128_previous(-2).unwrap(), (-1, None));
+            assert_eq!(ctx.db_idx128_previous(-3).unwrap(), (i2, Some(2)));
+            assert!(matches!(
+                ctx.db_idx128_previous(-99),
+                Err(StateError::InvalidIterator(_))
+            ));
+
+            // idx256
+            let t256 = 12u64;
+            let i1 = ctx
+                .db_idx256_store(scope, t256, payer, 1, Key256([1, 2]))
+                .unwrap();
+            assert_eq!(ctx.db_idx256_end(code, scope, t256).unwrap(), -2);
+            ctx.db_idx256_remove(i1).unwrap();
+            let i2 = ctx
+                .db_idx256_store(scope, t256, payer, 2, Key256([3, 4]))
+                .unwrap();
+            assert_eq!(ctx.db_idx256_end(code, scope, t256).unwrap(), -3);
+            assert_eq!(ctx.db_idx256_previous(-2).unwrap(), (-1, None));
+            assert_eq!(ctx.db_idx256_previous(-3).unwrap(), (i2, Some(2)));
+            assert!(matches!(
+                ctx.db_idx256_previous(-99),
+                Err(StateError::InvalidIterator(_))
+            ));
+
+            // idx_double
+            let tdbl = 13u64;
+            let i1 = ctx
+                .db_idx_double_store(scope, tdbl, payer, 1, 1.5f64.to_bits())
+                .unwrap();
+            assert_eq!(ctx.db_idx_double_end(code, scope, tdbl).unwrap(), -2);
+            ctx.db_idx_double_remove(i1).unwrap();
+            let i2 = ctx
+                .db_idx_double_store(scope, tdbl, payer, 2, 2.5f64.to_bits())
+                .unwrap();
+            assert_eq!(ctx.db_idx_double_end(code, scope, tdbl).unwrap(), -3);
+            assert_eq!(ctx.db_idx_double_previous(-2).unwrap(), (-1, None));
+            assert_eq!(ctx.db_idx_double_previous(-3).unwrap(), (i2, Some(2)));
+            assert!(matches!(
+                ctx.db_idx_double_previous(-99),
+                Err(StateError::InvalidIterator(_))
+            ));
+
+            // idx_long_double
+            let tld = 14u64;
+            let f1 = [0u8; 16];
+            let mut f2 = [0u8; 16];
+            f2[15] = 0x3f;
+            f2[14] = 0xff; // +1.0f128
+            let i1 = ctx
+                .db_idx_long_double_store(scope, tld, payer, 1, f1)
+                .unwrap();
+            assert_eq!(ctx.db_idx_long_double_end(code, scope, tld).unwrap(), -2);
+            ctx.db_idx_long_double_remove(i1).unwrap();
+            let i2 = ctx
+                .db_idx_long_double_store(scope, tld, payer, 2, f2)
+                .unwrap();
+            assert_eq!(ctx.db_idx_long_double_end(code, scope, tld).unwrap(), -3);
+            assert_eq!(ctx.db_idx_long_double_previous(-2).unwrap(), (-1, None));
+            assert_eq!(ctx.db_idx_long_double_previous(-3).unwrap(), (i2, Some(2)));
+            assert!(matches!(
+                ctx.db_idx_long_double_previous(-99),
+                Err(StateError::InvalidIterator(_))
+            ));
+        }
+
+        // 3. Shared table_id_object across KV + idx64: only retires when count reaches 0,
+        //    then retires across ALL 6 caches together.
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut caches = ActionIteratorCaches::new();
+            let mut ctx = ActionDbContext::new(&mut state, &mut caches, code);
+            let tbl = 42u64;
+
+            let kv_itr = ctx.db_store_i64(scope, tbl, payer, 1, b"a").unwrap();
+            let idx_itr = ctx.db_idx64_store(scope, tbl, payer, 1, 77).unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -2);
+            assert_eq!(ctx.db_idx64_end(code, scope, tbl).unwrap(), -2);
+
+            // Removing only KV leaves count == 1 (idx64 row remains) -> NOT retired.
+            ctx.db_remove_i64(kv_itr).unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -2);
+            assert_eq!(ctx.db_idx64_end(code, scope, tbl).unwrap(), -2);
+
+            // Removing the last idx64 row drops count -> 0 -> BOTH kv & idx64 retire -2!
+            ctx.db_idx64_remove(idx_itr).unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -1);
+            assert_eq!(ctx.db_idx64_end(code, scope, tbl).unwrap(), -1);
+
+            ctx.db_store_i64(scope, tbl, payer, 2, b"b").unwrap();
+            ctx.db_idx64_store(scope, tbl, payer, 2, 88).unwrap();
+            assert_eq!(ctx.db_end_i64(code, scope, tbl).unwrap(), -3);
+            assert_eq!(ctx.db_idx64_end(code, scope, tbl).unwrap(), -3);
+        }
+
+        // 4. HashMap path (> LINEAR_SCAN_THRESHOLD tables): retiring an earlier table does not
+        //    shift other tables' end iterators, and re-caching allocates a fresh end iterator.
+        {
+            let mut cache = TableIteratorCache::new();
+            for t in 0..12u64 {
+                assert_eq!(cache.cache_table((code, scope, t)), -((t as i32) + 2));
+            }
+            assert!(cache.table_map_active);
+            cache.retire_table((code, scope, 3));
+            assert_eq!(
+                cache.resolve_end_iterator(-5).unwrap(),
+                Some(EndIteratorTarget::Retired)
+            );
+            assert_eq!(cache.find_table_by_end_iterator(-5).unwrap(), None);
+            // Neighboring active tables keep their exact end iterators.
+            assert_eq!(cache.end_iterator_for((code, scope, 2)).unwrap(), -4);
+            assert_eq!(cache.end_iterator_for((code, scope, 4)).unwrap(), -6);
+            // Re-caching table 3 allocates a brand-new end iterator (-14).
+            assert_eq!(cache.cache_table((code, scope, 3)), -14);
+            assert_eq!(
+                cache.find_table_by_end_iterator(-14).unwrap(),
+                Some((code, scope, 3))
+            );
+            assert_eq!(cache.find_table_by_end_iterator(-5).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn prr036_iterator_cache_resists_20k_fxhash_colliding_keys() {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        const N: usize = 20_000;
+        let k_inv = mod_inv_u64(K);
+        let (code, scope, table) = (100u64, 200u64, 300u64);
+
+        // Compute prefix hash after (code, scope, table) under unseeded FxHash.
+        let mut h3 = 0u64;
+        for w in [code, scope, table] {
+            h3 = (h3.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+        let h3_rot = h3.rotate_left(5);
+
+        // Construct 20,000 primary keys that ALL share the exact same low 20 bucket bits AND
+        // top 7 SwissTable tag bits under unseeded FxHash (forcing 100% bucket+tag collisions).
+        let base_target = 0xAA00_0000_0001_2345u64;
+        let mask = 0xFE00_0000_000F_FFFFu64;
+        let mut pks = Vec::with_capacity(N);
+        for j in 0..N {
+            let target_h = base_target | ((j as u64) << 20);
+            let pk = target_h.wrapping_mul(k_inv) ^ h3_rot;
+            assert_eq!(
+                fxhash_row_tuple((code, scope, table, pk)) & mask,
+                base_target & mask
+            );
+            pks.push(pk);
+        }
+
+        let mut cache = TableIteratorCache::new();
+        let t0 = Instant::now();
+        for (idx, &pk) in pks.iter().enumerate() {
+            let itr = cache.add((code, scope, table, pk));
+            assert_eq!(itr, idx as i32);
+        }
+        // Lookup pass: every existing key deduplicates cleanly in O(1) expected time.
+        for (idx, &pk) in pks.iter().enumerate() {
+            let itr = cache.add((code, scope, table, pk));
+            assert_eq!(itr, idx as i32);
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "20k FxHash-colliding keys took {:.3}s (expected linear sub-second with RandomState)",
+            elapsed.as_secs_f64()
+        );
     }
 }

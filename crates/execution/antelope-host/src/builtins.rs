@@ -1505,6 +1505,147 @@ const fn ceil_log2(n: u32) -> u32 {
     }
 }
 
+/// Fast-path thresholds below which a single `BigUint::modpow` finishes in sub-millisecond time.
+const MODPOW_FAST_SMALL_EXP_BITS: u64 = 64;
+const MODPOW_FAST_SMALL_EXP_MOD_BITS: u64 = 4096;
+const MODPOW_FAST_MEDIUM_EXP_BITS: u64 = 256;
+const MODPOW_FAST_MEDIUM_MOD_BITS: u64 = 512;
+
+/// Above this modulus bit-width, switch from 4-bit windowed to 1-bit binary square-and-multiply
+/// so we pay zero table-precomputation cost and poll `check_deadline()` before every single
+/// squaring/multiplication.
+const MODPOW_BINARY_MOD_BITS_THRESHOLD: u64 = 4096;
+
+/// Deadline-aware MSB-first 1-bit binary square-and-multiply modular exponentiation
+/// (`b_red^exp mod modulus`, requiring `modulus > 1`, `exp > 0`, `b_red < modulus`).
+fn modpow_binary_with_deadline<B: HostBackend>(
+    b_red: &BigUint,
+    exp: &BigUint,
+    modulus: &BigUint,
+    backend: &B,
+) -> Result<BigUint, HostError> {
+    let e_bytes = exp.to_bytes_be();
+    let mut acc = BigUint::from(1u8);
+    let mut started = false;
+    for byte in e_bytes {
+        for shift in (0..8).rev() {
+            let bit = ((byte >> shift) & 1) != 0;
+            if !started {
+                if !bit {
+                    continue;
+                }
+                acc = b_red.clone();
+                started = true;
+            } else {
+                backend
+                    .check_deadline()
+                    .map_err(|_| HostError::DeadlineExceeded)?;
+                acc = (&acc * &acc) % modulus;
+                if bit {
+                    backend
+                        .check_deadline()
+                        .map_err(|_| HostError::DeadlineExceeded)?;
+                    acc = (&acc * b_red) % modulus;
+                }
+            }
+        }
+    }
+    Ok(acc)
+}
+
+/// Deadline-aware MSB-first 4-bit fixed-window modular exponentiation
+/// (`b_red^exp mod modulus`, requiring `modulus > 1`, `exp > 0`, `b_red < modulus`).
+fn modpow_window4_with_deadline<B: HostBackend>(
+    b_red: &BigUint,
+    exp: &BigUint,
+    modulus: &BigUint,
+    backend: &B,
+) -> Result<BigUint, HostError> {
+    let mut table: Vec<BigUint> = Vec::with_capacity(16);
+    table.push(BigUint::from(1u8));
+    table.push(b_red.clone());
+    for i in 2..16 {
+        backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+        let next = (&table[i - 1] * b_red) % modulus;
+        table.push(next);
+    }
+
+    let check_stride: usize = if modulus.bits() >= 1024 { 1 } else { 4 };
+    let e_bytes = exp.to_bytes_be();
+    let mut acc = BigUint::from(1u8);
+    let mut started = false;
+    let mut nibbles_since_check = 0usize;
+
+    for byte in e_bytes {
+        for nib in [(byte >> 4) & 0x0f, byte & 0x0f] {
+            if !started {
+                if nib == 0 {
+                    continue;
+                }
+                acc = table[usize::from(nib)].clone();
+                started = true;
+            } else {
+                nibbles_since_check += 1;
+                if nibbles_since_check >= check_stride {
+                    nibbles_since_check = 0;
+                    backend
+                        .check_deadline()
+                        .map_err(|_| HostError::DeadlineExceeded)?;
+                }
+                for _ in 0..4 {
+                    acc = (&acc * &acc) % modulus;
+                }
+                if nib != 0 {
+                    acc = (&acc * &table[usize::from(nib)]) % modulus;
+                }
+            }
+        }
+    }
+    Ok(acc)
+}
+
+/// Computes `base^exp mod modulus` (`modulus > 1`, `exp > 0`), using `BigUint::modpow` directly
+/// for small fast-path inputs and polling `backend.check_deadline()` periodically on large
+/// inputs so a single `mod_exp` host call can never stall a block producer or validator past
+/// its transaction deadline.
+fn modpow_with_deadline<B: HostBackend>(
+    base: &BigUint,
+    exp: &BigUint,
+    modulus: &BigUint,
+    backend: &B,
+) -> Result<BigUint, HostError> {
+    let e_bits = exp.bits();
+    let m_bits = modulus.bits();
+    if (e_bits <= MODPOW_FAST_SMALL_EXP_BITS && m_bits <= MODPOW_FAST_SMALL_EXP_MOD_BITS)
+        || (e_bits <= MODPOW_FAST_MEDIUM_EXP_BITS && m_bits <= MODPOW_FAST_MEDIUM_MOD_BITS)
+    {
+        backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+        return Ok(base.modpow(exp, modulus));
+    }
+
+    backend
+        .check_deadline()
+        .map_err(|_| HostError::DeadlineExceeded)?;
+    let b_red = base % modulus;
+    if b_red == BigUint::ZERO {
+        return Ok(BigUint::ZERO);
+    }
+    let one = BigUint::from(1u8);
+    if b_red == one {
+        return Ok(one);
+    }
+
+    if m_bits >= MODPOW_BINARY_MOD_BITS_THRESHOLD {
+        modpow_binary_with_deadline(&b_red, exp, modulus, backend)
+    } else {
+        modpow_window4_with_deadline(&b_red, exp, modulus, backend)
+    }
+}
+
 /// Pure-Rust big-endian arbitrary-precision modular exponentiation (`base^exp mod modulus`)
 /// matching Spring `libfc/src/crypto/modular_arithmetic.cpp:7-45` and speculative production
 /// guards in `libraries/chain/webassembly/crypto.cpp:160-176`:
@@ -1514,6 +1655,8 @@ const fn ceil_log2(n: u32) -> u32 {
 /// - Empty `modulus` -> `None` (`-1`).
 /// - All-zero `modulus` -> `modulus.len()` zero bytes (`0`).
 /// - Result is right-aligned big-endian in `modulus.len()` bytes with leading zero padding.
+/// - Polls `backend.check_deadline()` periodically on large operands so non-speculative
+///   validation or production cannot hang uninterruptibly inside `mod_exp`.
 pub fn mod_exp_checked<B: HostBackend>(
     base: &[u8],
     exp: &[u8],
@@ -1550,12 +1693,19 @@ pub fn mod_exp_checked<B: HostBackend>(
         .map_err(|_| HostError::DeadlineExceeded)?;
 
     let m = BigUint::from_bytes_be(modulus);
-    if m == BigUint::ZERO {
+    if m == BigUint::ZERO || m == BigUint::from(1u8) {
         return Ok(Some(vec![0u8; modulus.len()]));
     }
-    let b = BigUint::from_bytes_be(base);
     let e = BigUint::from_bytes_be(exp);
-    let r = b.modpow(&e, &m);
+    if e == BigUint::ZERO {
+        let mut out = vec![0u8; modulus.len()];
+        if let Some(last) = out.last_mut() {
+            *last = 1;
+        }
+        return Ok(Some(out));
+    }
+    let b = BigUint::from_bytes_be(base);
+    let r = modpow_with_deadline(&b, &e, &m, backend)?;
     let raw = r.to_bytes_be();
     let mut out = vec![0u8; modulus.len()];
     if r != BigUint::ZERO {
@@ -1781,5 +1931,364 @@ mod tests {
             ),
             Err(HostError::Crypto { .. })
         ));
+    }
+
+    #[test]
+    fn prr040_mod_exp_interruptible_equivalence_and_deadline_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        use antelope_wasm_engine::TrapKind;
+
+        /// Non-speculative backend whose `check_deadline()` fails after `allow_checks` calls.
+        struct CountdownDeadlineBackend {
+            inner: InMemoryHostBackend,
+            remaining: AtomicUsize,
+            checks: AtomicUsize,
+        }
+
+        impl CountdownDeadlineBackend {
+            fn new(allow_checks: usize) -> Self {
+                Self {
+                    inner: InMemoryHostBackend::new(Name::from_str("alice").unwrap()),
+                    remaining: AtomicUsize::new(allow_checks),
+                    checks: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl HostBackend for CountdownDeadlineBackend {
+            fn receiver(&self) -> Name {
+                self.inner.receiver()
+            }
+            fn action_data(&self) -> &[u8] {
+                self.inner.action_data()
+            }
+            fn set_action_return_value(&mut self, data: &[u8]) -> Result<(), HostError> {
+                self.inner.set_action_return_value(data)
+            }
+            fn current_time_us(&self) -> u64 {
+                self.inner.current_time_us()
+            }
+            fn publication_time_us(&self) -> u64 {
+                self.inner.publication_time_us()
+            }
+            fn block_num(&self) -> u32 {
+                self.inner.block_num()
+            }
+            fn sender(&self) -> Name {
+                self.inner.sender()
+            }
+            fn is_feature_activated(&self, feature_digest: &Checksum256) -> bool {
+                self.inner.is_feature_activated(feature_digest)
+            }
+            fn get_code_hash(
+                &self,
+                account: Name,
+            ) -> Result<crate::backend::CodeHashInfo, HostError> {
+                self.inner.get_code_hash(account)
+            }
+            fn check_deadline(&self) -> Result<(), TrapKind> {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                let prev = self.remaining.load(Ordering::Relaxed);
+                if prev == 0 {
+                    return Err(TrapKind::DeadlineExceeded);
+                }
+                self.remaining.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn require_auth(&mut self, account: Name) -> Result<(), HostError> {
+                self.inner.require_auth(account)
+            }
+            fn require_auth2(&mut self, account: Name, permission: Name) -> Result<(), HostError> {
+                self.inner.require_auth2(account, permission)
+            }
+            fn has_auth(&self, account: Name) -> bool {
+                self.inner.has_auth(account)
+            }
+            fn require_recipient(&mut self, recipient: Name) -> Result<(), HostError> {
+                self.inner.require_recipient(recipient)
+            }
+            fn is_account(&self, account: Name) -> bool {
+                self.inner.is_account(account)
+            }
+            fn send_inline(&mut self, packed_action: &[u8]) -> Result<(), HostError> {
+                self.inner.send_inline(packed_action)
+            }
+            fn send_context_free_inline(&mut self, packed_action: &[u8]) -> Result<(), HostError> {
+                self.inner.send_context_free_inline(packed_action)
+            }
+            fn db_store_i64(
+                &mut self,
+                scope: Name,
+                table: Name,
+                payer: Name,
+                id: u64,
+                data: &[u8],
+            ) -> Result<i32, HostError> {
+                self.inner.db_store_i64(scope, table, payer, id, data)
+            }
+            fn db_update_i64(
+                &mut self,
+                iterator: i32,
+                payer: Name,
+                data: &[u8],
+            ) -> Result<(), HostError> {
+                self.inner.db_update_i64(iterator, payer, data)
+            }
+            fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
+                self.inner.db_remove_i64(iterator)
+            }
+            fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
+                self.inner.db_get_i64(iterator)
+            }
+            fn db_next_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
+                self.inner.db_next_i64(iterator)
+            }
+            fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
+                self.inner.db_previous_i64(iterator)
+            }
+            fn db_find_i64(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+                id: u64,
+            ) -> Result<i32, HostError> {
+                self.inner.db_find_i64(code, scope, table, id)
+            }
+            fn db_lowerbound_i64(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+                id: u64,
+            ) -> Result<i32, HostError> {
+                self.inner.db_lowerbound_i64(code, scope, table, id)
+            }
+            fn db_upperbound_i64(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+                id: u64,
+            ) -> Result<i32, HostError> {
+                self.inner.db_upperbound_i64(code, scope, table, id)
+            }
+            fn db_end_i64(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+            ) -> Result<i32, HostError> {
+                self.inner.db_end_i64(code, scope, table)
+            }
+            fn db_sec_store(
+                &mut self,
+                scope: Name,
+                table: Name,
+                payer: Name,
+                id: u64,
+                secondary: crate::backend::DbSecondaryKey,
+            ) -> Result<i32, HostError> {
+                self.inner.db_sec_store(scope, table, payer, id, secondary)
+            }
+            fn db_sec_update(
+                &mut self,
+                kind: crate::backend::DbSecondaryKind,
+                iterator: i32,
+                payer: Name,
+                secondary: crate::backend::DbSecondaryKey,
+            ) -> Result<(), HostError> {
+                self.inner.db_sec_update(kind, iterator, payer, secondary)
+            }
+            fn db_sec_remove(
+                &mut self,
+                kind: crate::backend::DbSecondaryKind,
+                iterator: i32,
+            ) -> Result<(), HostError> {
+                self.inner.db_sec_remove(kind, iterator)
+            }
+            fn db_sec_find_primary(
+                &mut self,
+                kind: crate::backend::DbSecondaryKind,
+                code: Name,
+                scope: Name,
+                table: Name,
+                primary: u64,
+            ) -> Result<(i32, Option<crate::backend::DbSecondaryKey>), HostError> {
+                self.inner
+                    .db_sec_find_primary(kind, code, scope, table, primary)
+            }
+            fn db_sec_find_secondary(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+                secondary: crate::backend::DbSecondaryKey,
+            ) -> Result<(i32, Option<u64>), HostError> {
+                self.inner
+                    .db_sec_find_secondary(code, scope, table, secondary)
+            }
+            fn db_sec_lowerbound(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+                secondary: crate::backend::DbSecondaryKey,
+            ) -> Result<(i32, Option<(u64, crate::backend::DbSecondaryKey)>), HostError>
+            {
+                self.inner.db_sec_lowerbound(code, scope, table, secondary)
+            }
+            fn db_sec_upperbound(
+                &mut self,
+                code: Name,
+                scope: Name,
+                table: Name,
+                secondary: crate::backend::DbSecondaryKey,
+            ) -> Result<(i32, Option<(u64, crate::backend::DbSecondaryKey)>), HostError>
+            {
+                self.inner.db_sec_upperbound(code, scope, table, secondary)
+            }
+            fn db_sec_end(
+                &mut self,
+                kind: crate::backend::DbSecondaryKind,
+                code: Name,
+                scope: Name,
+                table: Name,
+            ) -> Result<i32, HostError> {
+                self.inner.db_sec_end(kind, code, scope, table)
+            }
+            fn db_sec_next(
+                &mut self,
+                kind: crate::backend::DbSecondaryKind,
+                iterator: i32,
+            ) -> Result<(i32, Option<u64>), HostError> {
+                self.inner.db_sec_next(kind, iterator)
+            }
+            fn db_sec_previous(
+                &mut self,
+                kind: crate::backend::DbSecondaryKind,
+                iterator: i32,
+            ) -> Result<(i32, Option<u64>), HostError> {
+                self.inner.db_sec_previous(kind, iterator)
+            }
+        }
+
+        let ok_backend = InMemoryHostBackend::new(Name::from_str("alice").unwrap());
+
+        // 1. Edge cases: empty modulus, zero modulus, modulus=1, exp=0, base=0/1.
+        assert_eq!(mod_exp_checked(&[2], &[3], &[], &ok_backend).unwrap(), None);
+        assert_eq!(
+            mod_exp_checked(&[2], &[3], &[0, 0, 0], &ok_backend).unwrap(),
+            Some(vec![0, 0, 0])
+        );
+        assert_eq!(
+            mod_exp_checked(&[0], &[0], &[0, 1], &ok_backend).unwrap(),
+            Some(vec![0, 0])
+        );
+        assert_eq!(
+            mod_exp_checked(&[0], &[0], &[0, 7], &ok_backend).unwrap(),
+            Some(vec![0, 1])
+        );
+
+        // 2. Direct mathematical equivalence of BOTH window4 AND binary paths against
+        //    `BigUint::modpow` across odd & even moduli and varied exponents.
+        let make_bytes = |len: usize, seed: u8, make_odd: bool| -> Vec<u8> {
+            let mut v = vec![0u8; len];
+            let mut x = seed.wrapping_add(17);
+            for b in &mut v {
+                x = x.wrapping_mul(131).wrapping_add(53);
+                *b = x;
+            }
+            v[0] |= 0x80; // full bit width
+            if make_odd {
+                *v.last_mut().unwrap() |= 1;
+            } else {
+                *v.last_mut().unwrap() &= !1;
+            }
+            v
+        };
+
+        for (mod_len, exp_len, odd) in [
+            (16, 1, true),
+            (16, 2, false),
+            (32, 17, true),
+            (64, 48, false),
+            (128, 96, true),
+            (256, 128, true),
+            (256, 128, false),
+        ] {
+            let base_bytes = make_bytes(mod_len + 4, mod_len as u8, true);
+            let exp_bytes = make_bytes(exp_len, (exp_len * 3) as u8, true);
+            let mod_bytes = make_bytes(mod_len, (mod_len * 7) as u8, odd);
+
+            let b = BigUint::from_bytes_be(&base_bytes);
+            let e = BigUint::from_bytes_be(&exp_bytes);
+            let m = BigUint::from_bytes_be(&mod_bytes);
+            let expected = b.modpow(&e, &m);
+            let b_red = &b % &m;
+
+            assert_eq!(
+                modpow_window4_with_deadline(&b_red, &e, &m, &ok_backend).unwrap(),
+                expected,
+                "window4 mismatch for mod_len={mod_len} exp_len={exp_len} odd={odd}"
+            );
+            assert_eq!(
+                modpow_binary_with_deadline(&b_red, &e, &m, &ok_backend).unwrap(),
+                expected,
+                "binary mismatch for mod_len={mod_len} exp_len={exp_len} odd={odd}"
+            );
+
+            // End-to-end `mod_exp_checked` byte-for-byte parity.
+            let got_bytes = mod_exp_checked(&base_bytes, &exp_bytes, &mod_bytes, &ok_backend)
+                .unwrap()
+                .unwrap();
+            let raw = expected.to_bytes_be();
+            let mut exp_padded = vec![0u8; mod_len];
+            if expected != BigUint::ZERO {
+                let start = mod_len - raw.len();
+                exp_padded[start..].copy_from_slice(&raw);
+            }
+            assert_eq!(got_bytes, exp_padded);
+        }
+
+        // 3. Adversarial deadline abort on huge 16 KiB operands (binary path, m_bits >= 4096):
+        //    even with `is_speculative_block == false`, a non-speculative deadline MUST abort
+        //    promptly instead of hanging inside `BigUint::modpow`.
+        let huge_base = make_bytes(16_384, 1, true);
+        let huge_exp = make_bytes(16_384, 2, true);
+        let huge_mod = make_bytes(16_384, 3, true);
+        let countdown_binary = CountdownDeadlineBackend::new(4);
+        let t0 = Instant::now();
+        let res = mod_exp_checked(&huge_base, &huge_exp, &huge_mod, &countdown_binary);
+        let elapsed_bin = t0.elapsed();
+        assert!(
+            matches!(res, Err(HostError::DeadlineExceeded)),
+            "expected DeadlineExceeded on huge 16 KiB mod_exp, got {res:?}"
+        );
+        assert!(
+            elapsed_bin.as_secs_f64() < 2.0,
+            "16 KiB binary mod_exp deadline abort took {:.3}s (expected fast abort)",
+            elapsed_bin.as_secs_f64()
+        );
+        assert!(countdown_binary.checks.load(Ordering::Relaxed) >= 4);
+
+        // 4. Adversarial deadline abort on window4 path (1024-bit modulus, 16 KiB exponent).
+        let med_mod = make_bytes(128, 9, true);
+        let countdown_w4 = CountdownDeadlineBackend::new(20);
+        let t1 = Instant::now();
+        let res_w4 = mod_exp_checked(&huge_base, &huge_exp, &med_mod, &countdown_w4);
+        let elapsed_w4 = t1.elapsed();
+        assert!(
+            matches!(res_w4, Err(HostError::DeadlineExceeded)),
+            "expected DeadlineExceeded on window4 mod_exp, got {res_w4:?}"
+        );
+        assert!(
+            elapsed_w4.as_secs_f64() < 2.0,
+            "window4 mod_exp deadline abort took {:.3}s",
+            elapsed_w4.as_secs_f64()
+        );
+        assert!(countdown_w4.checks.load(Ordering::Relaxed) >= 20);
     }
 }

@@ -372,10 +372,19 @@ fn audit08_state1_failed_commit_block_leaves_zero_leaked_writes_in_live_overlay(
     }
     assert_all_34_slots_identical(&state, &reference, "after_clean_block_3_recovery");
 
-    // Also reproduce the Audit #08 default-cap (256 unfinalized blocks without WAL) scenario!
-    let mut def_state = ChainState::new_in_memory(ReversibleLimits::default());
+    // Default cap raised to Spring's 3600 reversible blocks (PRR-052); test explicit 256-block
+    // tight cap atomicity here so the unit test stays fast while verifying the new default!
+    let def_limits = ReversibleLimits::default();
+    assert_eq!(
+        def_limits.max_in_memory_blocks, 3_600,
+        "default max_in_memory_blocks matches Spring's 3600 (PRR-052)"
+    );
+    let mut def_state = ChainState::new_in_memory(ReversibleLimits {
+        max_in_memory_blocks: 256,
+        ..def_limits
+    });
     let cap = def_state.reversible_limits().max_in_memory_blocks;
-    assert_eq!(cap, 256, "default max_in_memory_blocks is 256");
+    assert_eq!(cap, 256, "explicit tight cap is 256");
     for bn in 1..=cap {
         let mut blk = def_state.open_block_session().unwrap();
         blk.next_global_action_sequence().unwrap();
@@ -393,9 +402,27 @@ fn audit08_state1_failed_commit_block_leaves_zero_leaked_writes_in_live_overlay(
     }
     assert!(
         def_state.kv_get(c, s, t, 12345).unwrap().is_none(),
-        "block 257 rejection at default 256 cap MUST leave ZERO writes in live_overlay"
+        "block 257 rejection at tight 256 cap MUST leave ZERO writes in live_overlay"
     );
     assert_eq!(def_state.reversible_head_block_num(), Some(cap));
+
+    // PRR-052 recovery check: when block 257 carries a QC that advances LIB (`allow_over_cap = true`),
+    // it MUST commit cleanly and allow `commit_irreversible(257)` to drain all 257 blocks!
+    {
+        let mut blk_recover = def_state.open_block_session().unwrap();
+        blk_recover
+            .kv_store(c, s, t, payer, 54321, b"LIB_RECOVERY")
+            .unwrap();
+        blk_recover
+            .commit_block_with_options(cap + 1, block_id_for(cap + 1), None, false, true)
+            .expect("finality-restoring block advancing LIB must commit even at cap");
+    }
+    def_state.commit_irreversible(cap + 1).unwrap();
+    assert_eq!(def_state.reversible_block_count(), 0);
+    assert_eq!(
+        def_state.kv_get(c, s, t, 54321).unwrap().unwrap().value,
+        b"LIB_RECOVERY"
+    );
 }
 
 // =============================================================================

@@ -43,7 +43,8 @@ pub use deep_pipeline::{
     decode_contract_mutation_key, is_contract_table,
 };
 pub use iterators::{
-    ActionDbContext, ActionIteratorCaches, SecondaryBoundResult, TableIteratorCache,
+    ActionDbContext, ActionIteratorCaches, EndIteratorTarget, SecondaryBoundResult,
+    TableIteratorCache,
 };
 pub use keys::{
     Float64Key, Float128Key, INLINE_KEY_MAX_LEN, Key256, SINGLETON_KEY, SecondaryKeyError,
@@ -82,7 +83,8 @@ pub use state::{
     META_CHECKPOINT_KEY, OrderedTableDiff, SecondaryIndexRecord, StackRamDeltas, StateUndoSession,
 };
 pub use store::{
-    BlockWriteSet, DeltaSink, KeyValuePair, NoopCommitmentHook, ReversibleLimits,
-    StateCommitmentHook, StateError, StateStore, TableMutation, UndoLevel, UndoSession,
+    BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,
+    KeyValuePair, NoopCommitmentHook, ReversibleLimits, StateCommitmentHook, StateError,
+    StateStore, TableMutation, UndoLevel, UndoSession,
 };
 pub use tables::{ChainbaseTable, IndexSet, NUM_STORAGE_SLOTS, ShipCoverage, StorageSlot};

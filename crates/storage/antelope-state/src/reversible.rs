@@ -200,18 +200,39 @@ impl ReversibleOverlay {
 
     /// Appends one committed reversible block while accounting for `live_overlay_bytes`
     /// in total unfinalized RAM enforcement:
-    /// - When `wal_spill_dir` is `None`, enforces `hot_blocks < max_in_memory_blocks` AND
-    ///   `current_ram_bytes + block.approx_bytes + live_overlay_bytes <= max_resident_bytes`.
-    /// - When `wal_spill_dir` is `Some`, hard-caps `live_overlay_bytes <= 4 * max_resident_bytes`
-    ///   and spills older hot reversible blocks to WAL whenever total RAM or block count exceeds
-    ///   `limits`.
+    /// - When `max_in_memory_blocks == 0` (or `max_resident_bytes == 0`), that dimension is unlimited.
+    /// - When `wal_spill_dir` is `None`, enforces configured caps unless `allow_over_cap` is set
+    ///   (used when the incoming block carries a QC that immediately advances LIB and drains
+    ///   stalled reversible blocks, PRR-052).
+    /// - When `wal_spill_dir` is `Some`, spills older hot reversible blocks to WAL whenever RAM
+    ///   or block count exceeds `limits`.
     pub fn push_block_with_overlay_bytes(
         &mut self,
         block: ReversibleBlock,
         live_overlay_bytes: usize,
     ) -> Result<(), StateError> {
-        let max_blocks = (self.limits.max_in_memory_blocks as usize).max(1);
-        let max_bytes = usize::try_from(self.limits.max_resident_bytes).unwrap_or(usize::MAX);
+        self.push_block_with_options(block, live_overlay_bytes, false)
+    }
+
+    /// Variant of [`Self::push_block_with_overlay_bytes`] allowing an incoming block that
+    /// immediately advances LIB (`allow_over_cap = true`) to push even if the reversible buffer
+    /// reached its cap during a finality stall (PRR-052).
+    pub fn push_block_with_options(
+        &mut self,
+        block: ReversibleBlock,
+        live_overlay_bytes: usize,
+        allow_over_cap: bool,
+    ) -> Result<(), StateError> {
+        let max_blocks = if self.limits.max_in_memory_blocks == 0 {
+            usize::MAX
+        } else {
+            self.limits.max_in_memory_blocks as usize
+        };
+        let max_bytes = if self.limits.max_resident_bytes == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(self.limits.max_resident_bytes).unwrap_or(usize::MAX)
+        };
 
         let needs_spill = |hot_len: usize, cur_bytes: usize, incoming_bytes: usize| {
             hot_len >= max_blocks
@@ -222,11 +243,13 @@ impl ReversibleOverlay {
         };
 
         if self.limits.wal_spill_dir.is_none() {
-            if needs_spill(
-                self.hot_blocks.len(),
-                self.current_ram_bytes,
-                block.approx_bytes,
-            ) {
+            if !allow_over_cap
+                && needs_spill(
+                    self.hot_blocks.len(),
+                    self.current_ram_bytes,
+                    block.approx_bytes,
+                )
+            {
                 return Err(StateError::ReversibleLimitExceeded {
                     detail: format!(
                         "hot_blocks={} (max={}), ram_bytes={} + incoming={} + live_overlay_bytes={} (max={}) and wal_spill_dir is None",
@@ -240,10 +263,10 @@ impl ReversibleOverlay {
                 });
             }
         } else {
-            // Hard ceiling on resident live_overlay growth even when reversible block history
-            // spills to disk WAL, preventing unbounded OOM under prolonged Savanna finality stalls.
+            // Hard ceiling on resident live_overlay growth when an explicit tight byte cap is
+            // configured (skipped when `max_resident_bytes == 0` or `allow_over_cap == true`).
             let max_overlay_bytes = max_bytes.saturating_mul(4);
-            if live_overlay_bytes > max_overlay_bytes {
+            if !allow_over_cap && live_overlay_bytes > max_overlay_bytes {
                 return Err(StateError::ReversibleLimitExceeded {
                     detail: format!(
                         "live_overlay_bytes={} exceeds WAL-mode overlay ceiling {} (4x max_resident_bytes={})",

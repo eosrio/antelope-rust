@@ -2,8 +2,10 @@
 //! ([`StateUndoSession`], [`BlockSession`]), exact ordered overlay+backend queries, and full
 //! typed accessors for all 25 Spring chainbase tables + non-chainbase `block_state`.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Bound, Deref, DerefMut};
 use std::path::Path;
 
@@ -18,7 +20,6 @@ use hyperion_snapshot::types::{
 use hyperion_snapshot::{BinReader, BinWriter};
 
 use crate::backend::{DurabilityMode, FinalizedBackend, MemBackend, RedbBackend, StorageWriteOp};
-use crate::iterators::FastBuildHasher;
 use crate::keys::{
     Float64Key, Float128Key, Key256, SINGLETON_KEY, StackKey, decode_primary_row_key,
     encode_block_summary_key, encode_code_key, encode_gen_tx_sender_key,
@@ -220,9 +221,9 @@ const INITIAL_UNDO_JOURNAL_CAP: usize = 256;
 /// Initial pre-allocated capacity for the reusable per-block dirty-key buffer.
 const INITIAL_DIRTY_ENTRIES_CAP: usize = 256;
 
-/// Single uncommitted chainbase table diff carrying exact chronological first-modification
-/// and removal sequence numbers matching Spring `chainbase::undo_index` `on_modify` /
-/// `on_remove` `push_front` LIFO ordering (`undo_index.hpp:768, 852`).
+/// Single uncommitted chainbase table diff carrying exact chronological first-modification,
+/// removal, and same-block recreation sequence numbers matching Spring `chainbase::undo_index`
+/// `on_modify` / `on_remove` / `emplace` semantics (`undo_index.hpp:755-855`, PRR-060).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedTableDiff {
     /// Target chainbase table.
@@ -238,7 +239,12 @@ pub struct OrderedTableDiff {
     pub first_modify_seq: Option<u64>,
     /// Monotonic block-local sequence number of the removal of this key
     /// (descending `remove_seq` reproduces Spring `_removed_values` LIFO order).
+    /// When `pre_value.is_some()`, `post_value.is_some()`, and `remove_seq.is_some()`, the
+    /// pre-existing object was removed and a new object was created in the same block!
     pub remove_seq: Option<u64>,
+    /// Monotonic block-local sequence number of a creation following a same-block removal
+    /// (ascending `recreate_seq` reproduces Spring `new_values` object-ID creation order).
+    pub recreate_seq: Option<u64>,
 }
 
 /// Single flat undo journal record capturing the prior overlay entry before one mutation.
@@ -249,6 +255,7 @@ struct UndoEntry {
     prev_overlay: Option<OverlayEntry>,
     prev_first_modify_seq: Option<u64>,
     prev_remove_seq: Option<u64>,
+    prev_recreate_seq: Option<u64>,
     prev_last_undo_id: u64,
 }
 
@@ -262,7 +269,7 @@ struct UndoFrameMark {
 }
 
 /// Per-block unique dirty key entry recording the pre-block `live_overlay` entry and
-/// chronological first-modification / removal sequence numbers.
+/// chronological first-modification / removal / recreation sequence numbers.
 #[derive(Debug, Clone)]
 struct DirtyEntry {
     slot: StorageSlot,
@@ -270,6 +277,7 @@ struct DirtyEntry {
     prev_at_start: Option<OverlayEntry>,
     first_modify_seq: Option<u64>,
     remove_seq: Option<u64>,
+    recreate_seq: Option<u64>,
     last_undo_id: u64,
 }
 
@@ -281,13 +289,19 @@ struct DirtyEntry {
 pub struct ChainState<B: FinalizedBackend> {
     pub(crate) backend: B,
     pub(crate) live_overlay: [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    /// Live-only (`entry.value.is_some()`) mirror of `live_overlay` for O(log N) range queries
+    /// with zero tombstone scanning.
+    live_overlay_live: [BTreeSet<StackKey>; NUM_STORAGE_SLOTS],
+    /// Sound lazy cache of disjoint coalesced `[start, end]` key intervals where every finalized
+    /// backend key in `[start, end]` is known tombstoned in `live_overlay[slot]`.
+    tombstone_skips: RefCell<[BTreeMap<StackKey, StackKey>; NUM_STORAGE_SLOTS]>,
     live_overlay_tombstones: [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: usize,
     peak_live_overlay_bytes: usize,
     undo_frames: Vec<UndoFrameMark>,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
-    dirty_index: [HashMap<StackKey, usize, FastBuildHasher>; NUM_STORAGE_SLOTS],
+    dirty_index: [HashMap<StackKey, usize, RandomState>; NUM_STORAGE_SLOTS],
     dirty_slot_mask: u64,
     dirty_op_seq: u64,
     next_undo_id: u64,
@@ -307,8 +321,57 @@ fn overlay_kv_bytes(key: &[u8], entry: &OverlayEntry) -> usize {
         .saturating_add(entry.approx_bytes())
 }
 
+#[inline]
+fn invalidate_tombstone_skip_key(skips: &mut BTreeMap<StackKey, StackKey>, key: &[u8]) {
+    if skips.is_empty() {
+        return;
+    }
+    let cover_start = skips
+        .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+        .next_back()
+        .and_then(|(s, e)| (key <= e.as_slice()).then(|| s.clone()));
+    if let Some(start) = cover_start {
+        skips.remove(&start);
+    }
+}
+
+fn merge_tombstone_skip_interval(
+    skips: &mut BTreeMap<StackKey, StackKey>,
+    mut lo: StackKey,
+    mut hi: StackKey,
+) {
+    debug_assert!(lo <= hi);
+    if let Some((ps, pe)) = skips
+        .range::<[u8], _>((Bound::Unbounded, Bound::Included(lo.as_slice())))
+        .next_back()
+        && pe >= &lo
+    {
+        lo = ps.clone();
+        if pe > &hi {
+            hi = pe.clone();
+        }
+    }
+    let mut to_remove: Vec<StackKey> = Vec::new();
+    for (s, e) in skips.range::<[u8], _>((
+        Bound::Included(lo.as_slice()),
+        Bound::Included(hi.as_slice()),
+    )) {
+        if e > &hi {
+            hi = e.clone();
+        }
+        to_remove.push(s.clone());
+    }
+    for s in to_remove {
+        skips.remove(&s);
+    }
+    skips.insert(lo, hi);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn overlay_insert_tracked(
     live_overlay: &mut [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_live: &mut [BTreeSet<StackKey>; NUM_STORAGE_SLOTS],
+    tombstone_skips: &mut [BTreeMap<StackKey, StackKey>; NUM_STORAGE_SLOTS],
     live_overlay_tombstones: &mut [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: &mut usize,
     peak_live_overlay_bytes: &mut usize,
@@ -325,8 +388,13 @@ fn overlay_insert_tracked(
         let old_is_tomb = existing.value.is_none();
         if new_is_tomb && !old_is_tomb {
             live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_add(1);
+            live_overlay_live[slot_idx].remove(key_slice);
         } else if !new_is_tomb && old_is_tomb {
             live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_sub(1);
+            live_overlay_live[slot_idx].insert(key.clone());
+            invalidate_tombstone_skip_key(&mut tombstone_skips[slot_idx], key_slice);
+        } else if !new_is_tomb {
+            invalidate_tombstone_skip_key(&mut tombstone_skips[slot_idx], key_slice);
         }
         let removed = overlay_kv_bytes(key_slice, existing);
         *live_overlay_bytes = live_overlay_bytes
@@ -336,6 +404,9 @@ fn overlay_insert_tracked(
     } else {
         if new_is_tomb {
             live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_add(1);
+        } else {
+            live_overlay_live[slot_idx].insert(key.clone());
+            invalidate_tombstone_skip_key(&mut tombstone_skips[slot_idx], key_slice);
         }
         *live_overlay_bytes = live_overlay_bytes.saturating_add(added);
         map.insert(key, entry);
@@ -349,6 +420,8 @@ fn overlay_insert_tracked(
 
 fn overlay_remove_tracked(
     live_overlay: &mut [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_live: &mut [BTreeSet<StackKey>; NUM_STORAGE_SLOTS],
+    tombstone_skips: &mut [BTreeMap<StackKey, StackKey>; NUM_STORAGE_SLOTS],
     live_overlay_tombstones: &mut [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: &mut usize,
     slot: StorageSlot,
@@ -359,6 +432,9 @@ fn overlay_remove_tracked(
     if let Some(ref old) = prev {
         if old.value.is_none() {
             live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_sub(1);
+            invalidate_tombstone_skip_key(&mut tombstone_skips[slot_idx], key);
+        } else {
+            live_overlay_live[slot_idx].remove(key);
         }
         *live_overlay_bytes = live_overlay_bytes.saturating_sub(overlay_kv_bytes(key, old));
     }
@@ -427,13 +503,15 @@ impl<B: FinalizedBackend> ChainState<B> {
         Self {
             backend,
             live_overlay: std::array::from_fn(|_| BTreeMap::new()),
+            live_overlay_live: std::array::from_fn(|_| BTreeSet::new()),
+            tombstone_skips: RefCell::new(std::array::from_fn(|_| BTreeMap::new())),
             live_overlay_tombstones: [0usize; NUM_STORAGE_SLOTS],
             live_overlay_bytes: 0,
             peak_live_overlay_bytes: 0,
             undo_frames: Vec::with_capacity(8),
             undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
-            dirty_index: std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher)),
+            dirty_index: std::array::from_fn(|_| HashMap::with_hasher(RandomState::new())),
             dirty_slot_mask: 0,
             dirty_op_seq: 0,
             next_undo_id: 1,
@@ -444,6 +522,13 @@ impl<B: FinalizedBackend> ChainState<B> {
             async_periodic_sync: false,
             capture_last_write_set: false,
             last_write_set: None,
+        }
+    }
+
+    #[inline]
+    fn clear_tombstone_skips(&mut self) {
+        for map in self.tombstone_skips.get_mut() {
+            map.clear();
         }
     }
 
@@ -609,15 +694,25 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Returns uncommitted chainbase table diffs enriched with exact block-local
-    /// `first_modify_seq` and `remove_seq` sequence numbers so Layer 4 SHiP emission can
-    /// reproduce Spring `chainbase::undo_index` LIFO ordering (`undo_index.hpp:768, 852`),
-    /// skipping no-op mutations (`pre == post`).
+    /// `first_modify_seq`, `remove_seq`, and `recreate_seq` sequence numbers so Layer 4 SHiP
+    /// emission reproduces Spring `chainbase::undo_index` semantics (`undo_index.hpp:755-855`,
+    /// PRR-060):
+    /// - Preserves surviving no-op writes (`pre == post` with `first_modify_seq.is_some()`),
+    /// - Preserves same-block remove+recreate (`pre.is_some() && post.is_some() && remove_seq.is_some()`),
+    /// - Skips keys created and removed in the same block (`pre.is_none() && post.is_none()`), and
+    /// - Skips keys whose every mutation was undone by nested `undo_session()` rollbacks.
     pub fn uncommitted_table_diffs_ordered(&self) -> Result<Vec<OrderedTableDiff>, StateError> {
         let mut diffs = Vec::with_capacity(self.dirty_entries.len());
         for entry in &self.dirty_entries {
             let Some(table) = entry.slot.as_chainbase_table() else {
                 continue;
             };
+            if entry.first_modify_seq.is_none()
+                && entry.remove_seq.is_none()
+                && entry.recreate_seq.is_none()
+            {
+                continue;
+            }
             let pre_value = match &entry.prev_at_start {
                 Some(ov) => ov.value.clone(),
                 None => self.backend.get(entry.slot, entry.key.as_slice())?,
@@ -627,7 +722,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 Some(ov) => ov.value.clone(),
                 None => self.backend.get(entry.slot, entry.key.as_slice())?,
             };
-            if pre_value == post_value {
+            if pre_value.is_none() && post_value.is_none() {
                 continue;
             }
             diffs.push(OrderedTableDiff {
@@ -637,6 +732,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 post_value,
                 first_modify_seq: entry.first_modify_seq,
                 remove_seq: entry.remove_seq,
+                recreate_seq: entry.recreate_seq,
             });
         }
         diffs.sort_unstable_by(|a, b| a.table.cmp(&b.table).then_with(|| a.key.cmp(&b.key)));
@@ -715,6 +811,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         if mark.level == UndoLevel::Block && mark.dirty_start == 0 && self.undo_frames.is_empty() {
             // Clean root block session rolled back: restore every key modified during the block
             // directly from `dirty_entries[..].prev_at_start`.
+            let skips = self.tombstone_skips.get_mut();
             for DirtyEntry {
                 slot,
                 key,
@@ -726,6 +823,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                     Some(prev) => {
                         overlay_insert_tracked(
                             &mut self.live_overlay,
+                            &mut self.live_overlay_live,
+                            skips,
                             &mut self.live_overlay_tombstones,
                             &mut self.live_overlay_bytes,
                             &mut self.peak_live_overlay_bytes,
@@ -737,6 +836,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                     None => {
                         overlay_remove_tracked(
                             &mut self.live_overlay,
+                            &mut self.live_overlay_live,
+                            skips,
                             &mut self.live_overlay_tombstones,
                             &mut self.live_overlay_bytes,
                             slot,
@@ -745,42 +846,53 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                 }
             }
+            self.clear_tombstone_skips();
             self.clear_dirty_tracking();
             self.undo_journal.clear();
             return Ok(());
         }
-        for rec in self.undo_journal.drain(mark.journal_start..).rev() {
-            if let Some(&dirty_idx) = self.dirty_index[rec.slot as usize].get(rec.key.as_slice())
-                && dirty_idx < mark.dirty_start
-            {
-                let d = &mut self.dirty_entries[dirty_idx];
-                d.first_modify_seq = rec.prev_first_modify_seq;
-                d.remove_seq = rec.prev_remove_seq;
-                d.last_undo_id = rec.prev_last_undo_id;
-            }
-            match rec.prev_overlay {
-                Some(prev) => {
-                    overlay_insert_tracked(
-                        &mut self.live_overlay,
-                        &mut self.live_overlay_tombstones,
-                        &mut self.live_overlay_bytes,
-                        &mut self.peak_live_overlay_bytes,
-                        rec.slot,
-                        rec.key,
-                        prev,
-                    );
+        {
+            let skips = self.tombstone_skips.get_mut();
+            for rec in self.undo_journal.drain(mark.journal_start..).rev() {
+                if let Some(&dirty_idx) =
+                    self.dirty_index[rec.slot as usize].get(rec.key.as_slice())
+                    && dirty_idx < mark.dirty_start
+                {
+                    let d = &mut self.dirty_entries[dirty_idx];
+                    d.first_modify_seq = rec.prev_first_modify_seq;
+                    d.remove_seq = rec.prev_remove_seq;
+                    d.recreate_seq = rec.prev_recreate_seq;
+                    d.last_undo_id = rec.prev_last_undo_id;
                 }
-                None => {
-                    overlay_remove_tracked(
-                        &mut self.live_overlay,
-                        &mut self.live_overlay_tombstones,
-                        &mut self.live_overlay_bytes,
-                        rec.slot,
-                        rec.key.as_slice(),
-                    );
+                match rec.prev_overlay {
+                    Some(prev) => {
+                        overlay_insert_tracked(
+                            &mut self.live_overlay,
+                            &mut self.live_overlay_live,
+                            skips,
+                            &mut self.live_overlay_tombstones,
+                            &mut self.live_overlay_bytes,
+                            &mut self.peak_live_overlay_bytes,
+                            rec.slot,
+                            rec.key,
+                            prev,
+                        );
+                    }
+                    None => {
+                        overlay_remove_tracked(
+                            &mut self.live_overlay,
+                            &mut self.live_overlay_live,
+                            skips,
+                            &mut self.live_overlay_tombstones,
+                            &mut self.live_overlay_bytes,
+                            rec.slot,
+                            rec.key.as_slice(),
+                        );
+                    }
                 }
             }
         }
+        self.clear_tombstone_skips();
         for dirty in self.dirty_entries.drain(mark.dirty_start..) {
             let slot_idx = dirty.slot as usize;
             let idx_map = &mut self.dirty_index[slot_idx];
@@ -805,6 +917,9 @@ impl<B: FinalizedBackend> ChainState<B> {
                 let entry = &self.dirty_entries[read_idx];
                 self.live_overlay[entry.slot as usize].get(&entry.key)
                     != entry.prev_at_start.as_ref()
+                    || entry.first_modify_seq.is_some()
+                    || entry.remove_seq.is_some()
+                    || entry.recreate_seq.is_some()
             };
             if is_dirty {
                 if write_idx != read_idx {
@@ -860,7 +975,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         block_id: Checksum256,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<BlockWriteSet, StateError> {
-        self.commit_block_inner(block_num, block_id, sink, false, true)
+        self.commit_block_inner(block_num, block_id, sink, false, true, false)
     }
 
     fn commit_block_inner(
@@ -870,6 +985,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         sink: Option<&mut dyn DeltaSink>,
         from_open_block_session: bool,
         emit_write_set: bool,
+        allow_over_cap_for_lib_advance: bool,
     ) -> Result<BlockWriteSet, StateError> {
         if from_open_block_session {
             if self.undo_frames.len() != 1 {
@@ -965,12 +1081,14 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
 
         let rev_block = ReversibleBlock::new(block_num, block_id, forward_ops, reverse_ops);
-        if let Err(err) = self
-            .reversible
-            .push_block_with_overlay_bytes(rev_block, self.live_overlay_bytes)
-        {
+        if let Err(err) = self.reversible.push_block_with_options(
+            rev_block,
+            self.live_overlay_bytes,
+            allow_over_cap_for_lib_advance,
+        ) {
             if !from_open_block_session {
                 // Revert all uncommitted mutations back to pre-block `live_overlay` state.
+                let skips = self.tombstone_skips.get_mut();
                 for DirtyEntry {
                     slot,
                     key,
@@ -982,6 +1100,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                         Some(prev) => {
                             overlay_insert_tracked(
                                 &mut self.live_overlay,
+                                &mut self.live_overlay_live,
+                                skips,
                                 &mut self.live_overlay_tombstones,
                                 &mut self.live_overlay_bytes,
                                 &mut self.peak_live_overlay_bytes,
@@ -993,6 +1113,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                         None => {
                             overlay_remove_tracked(
                                 &mut self.live_overlay,
+                                &mut self.live_overlay_live,
+                                skips,
                                 &mut self.live_overlay_tombstones,
                                 &mut self.live_overlay_bytes,
                                 slot,
@@ -1001,6 +1123,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         }
                     }
                 }
+                self.clear_tombstone_skips();
                 self.clear_dirty_tracking();
                 self.undo_journal.clear();
             }
@@ -1053,45 +1176,55 @@ impl<B: FinalizedBackend> ChainState<B> {
         let Some(blk) = self.reversible.pop_head_block()? else {
             return Ok(None);
         };
-        for rec in blk.reverse_ops.into_iter().rev() {
-            match rec.prev_entry {
-                None => {
-                    overlay_remove_tracked(
-                        &mut self.live_overlay,
-                        &mut self.live_overlay_tombstones,
-                        &mut self.live_overlay_bytes,
-                        rec.slot,
-                        &rec.key,
-                    );
-                }
-                Some(prev) => {
-                    // If `prev` belonged to an already-finalized block (<= committed_lib),
-                    // `backend` already holds that exact state, so remove from live overlay.
-                    if prev
-                        .modified_at_block
-                        .is_some_and(|bn| bn <= self.committed_lib)
-                    {
+        {
+            let skips = self.tombstone_skips.get_mut();
+            for rec in blk.reverse_ops.into_iter().rev() {
+                match rec.prev_entry {
+                    None => {
                         overlay_remove_tracked(
                             &mut self.live_overlay,
+                            &mut self.live_overlay_live,
+                            skips,
                             &mut self.live_overlay_tombstones,
                             &mut self.live_overlay_bytes,
                             rec.slot,
                             &rec.key,
                         );
-                    } else {
-                        overlay_insert_tracked(
-                            &mut self.live_overlay,
-                            &mut self.live_overlay_tombstones,
-                            &mut self.live_overlay_bytes,
-                            &mut self.peak_live_overlay_bytes,
-                            rec.slot,
-                            StackKey::from_vec(rec.key),
-                            prev,
-                        );
+                    }
+                    Some(prev) => {
+                        // If `prev` belonged to an already-finalized block (<= committed_lib),
+                        // `backend` already holds that exact state, so remove from live overlay.
+                        if prev
+                            .modified_at_block
+                            .is_some_and(|bn| bn <= self.committed_lib)
+                        {
+                            overlay_remove_tracked(
+                                &mut self.live_overlay,
+                                &mut self.live_overlay_live,
+                                skips,
+                                &mut self.live_overlay_tombstones,
+                                &mut self.live_overlay_bytes,
+                                rec.slot,
+                                &rec.key,
+                            );
+                        } else {
+                            overlay_insert_tracked(
+                                &mut self.live_overlay,
+                                &mut self.live_overlay_live,
+                                skips,
+                                &mut self.live_overlay_tombstones,
+                                &mut self.live_overlay_bytes,
+                                &mut self.peak_live_overlay_bytes,
+                                rec.slot,
+                                StackKey::from_vec(rec.key),
+                                prev,
+                            );
+                        }
                     }
                 }
             }
         }
+        self.clear_tombstone_skips();
         Ok(Some((blk.block_num, blk.block_id)))
     }
 
@@ -1140,6 +1273,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         let lib_commits_since_sync = &mut self.lib_commits_since_sync;
         let async_periodic_sync = self.async_periodic_sync;
         let live_overlay = &mut self.live_overlay;
+        let live_overlay_live = &mut self.live_overlay_live;
+        let tombstone_skips = self.tombstone_skips.get_mut();
         let live_overlay_tombstones = &mut self.live_overlay_tombstones;
         let live_overlay_bytes = &mut self.live_overlay_bytes;
         let committed_lib_ref = &self.committed_lib;
@@ -1282,11 +1417,13 @@ impl<B: FinalizedBackend> ChainState<B> {
                             if count == 0 {
                                 continue;
                             }
+                            tombstone_skips[slot_idx].clear();
                             let map = &mut live_overlay[slot_idx];
                             if map.is_empty() {
                                 continue;
                             }
                             if count.saturating_mul(4) >= map.len() {
+                                let live_set = &mut live_overlay_live[slot_idx];
                                 let tombstones = &mut live_overlay_tombstones[slot_idx];
                                 map.retain(|k, entry| {
                                     if entry
@@ -1295,6 +1432,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                                     {
                                         if entry.value.is_none() {
                                             *tombstones = tombstones.saturating_sub(1);
+                                        } else {
+                                            live_set.remove(k.as_slice());
                                         }
                                         *live_overlay_bytes = live_overlay_bytes
                                             .saturating_sub(overlay_kv_bytes(k.as_slice(), entry));
@@ -1318,6 +1457,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                                     {
                                         overlay_remove_tracked(
                                             live_overlay,
+                                            live_overlay_live,
+                                            tombstone_skips,
                                             live_overlay_tombstones,
                                             live_overlay_bytes,
                                             slot,
@@ -1350,10 +1491,12 @@ impl<B: FinalizedBackend> ChainState<B> {
                 if count == 0 {
                     continue;
                 }
+                self.tombstone_skips.get_mut()[slot_idx].clear();
                 let map = &mut self.live_overlay[slot_idx];
                 if map.is_empty() {
                     continue;
                 }
+                let live_set = &mut self.live_overlay_live[slot_idx];
                 let tombstones = &mut self.live_overlay_tombstones[slot_idx];
                 let overlay_bytes = &mut self.live_overlay_bytes;
                 map.retain(|k, entry| {
@@ -1363,6 +1506,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                     {
                         if entry.value.is_none() {
                             *tombstones = tombstones.saturating_sub(1);
+                        } else {
+                            live_set.remove(k.as_slice());
                         }
                         *overlay_bytes =
                             overlay_bytes.saturating_sub(overlay_kv_bytes(k.as_slice(), entry));
@@ -1373,6 +1518,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 });
             }
         }
+        self.clear_tombstone_skips();
         if max_finalized_bn > self.committed_lib {
             self.committed_lib = max_finalized_bn;
         }
@@ -1555,8 +1701,11 @@ impl<B: FinalizedBackend> ChainState<B> {
             value: Some(value),
             modified_at_block: None,
         };
+        let skips = self.tombstone_skips.get_mut();
         let prev = overlay_insert_tracked(
             &mut self.live_overlay,
+            &mut self.live_overlay_live,
+            skips,
             &mut self.live_overlay_tombstones,
             &mut self.live_overlay_bytes,
             &mut self.peak_live_overlay_bytes,
@@ -1585,8 +1734,11 @@ impl<B: FinalizedBackend> ChainState<B> {
             modified_at_block: None,
         };
         let stack_key = StackKey::from_slice(key);
+        let skips = self.tombstone_skips.get_mut();
         let prev = overlay_insert_tracked(
             &mut self.live_overlay,
+            &mut self.live_overlay_live,
+            skips,
             &mut self.live_overlay_tombstones,
             &mut self.live_overlay_bytes,
             &mut self.peak_live_overlay_bytes,
@@ -1614,14 +1766,24 @@ impl<B: FinalizedBackend> ChainState<B> {
             let entry = &mut self.dirty_entries[entry_idx];
             let prev_first_modify_seq = entry.first_modify_seq;
             let prev_remove_seq = entry.remove_seq;
+            let prev_recreate_seq = entry.recreate_seq;
             let prev_last_undo_id = entry.last_undo_id;
             if is_delete {
-                entry.remove_seq = Some(seq);
-            } else {
-                if entry.first_modify_seq.is_none() {
-                    entry.first_modify_seq = Some(seq);
+                // Preserve the FIRST removal seq of a pre-existing object (Spring `on_remove`),
+                // while clearing any prior same-block recreation (erased from `new_values`).
+                if entry.remove_seq.is_none() {
+                    entry.remove_seq = Some(seq);
                 }
-                entry.remove_seq = None;
+                entry.recreate_seq = None;
+            } else if entry.remove_seq.is_some() {
+                // Re-creating a key that was removed earlier in this block allocates a fresh
+                // chainbase object (`new_values`) while keeping the pre-existing object in
+                // `removed_values` (`PRR-060`).
+                if entry.recreate_seq.is_none() {
+                    entry.recreate_seq = Some(seq);
+                }
+            } else if entry.first_modify_seq.is_none() {
+                entry.first_modify_seq = Some(seq);
             }
             if !self.undo_frames.is_empty() {
                 let uid = self.next_undo_id;
@@ -1634,6 +1796,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         prev_overlay: prev,
                         prev_first_modify_seq,
                         prev_remove_seq,
+                        prev_recreate_seq,
                         prev_last_undo_id,
                     });
                 }
@@ -1663,6 +1826,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 prev_at_start: prev,
                 first_modify_seq,
                 remove_seq,
+                recreate_seq: None,
                 last_undo_id: uid,
             });
         } else {
@@ -1674,6 +1838,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 prev_at_start: prev.clone(),
                 first_modify_seq,
                 remove_seq,
+                recreate_seq: None,
                 last_undo_id: uid,
             });
             self.undo_journal.push(UndoEntry {
@@ -1682,9 +1847,319 @@ impl<B: FinalizedBackend> ChainState<B> {
                 prev_overlay: prev,
                 prev_first_modify_seq: None,
                 prev_remove_seq: None,
+                prev_recreate_seq: None,
                 prev_last_undo_id: 0,
             });
         }
+    }
+
+    #[inline]
+    fn find_tombstone_skip(&self, slot_idx: usize, key: &[u8]) -> Option<(StackKey, StackKey)> {
+        let skips_all = self.tombstone_skips.borrow();
+        let skips = &skips_all[slot_idx];
+        if skips.is_empty() {
+            return None;
+        }
+        skips
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+            .next_back()
+            .and_then(|(s, e)| (key <= e.as_slice()).then(|| (s.clone(), e.clone())))
+    }
+
+    #[inline]
+    fn has_tombstone_skips(&self, slot_idx: usize) -> bool {
+        !self.tombstone_skips.borrow()[slot_idx].is_empty()
+    }
+
+    #[inline]
+    fn record_tombstone_skip(&self, slot_idx: usize, lo: StackKey, hi: StackKey) {
+        let mut skips_all = self.tombstone_skips.borrow_mut();
+        merge_tombstone_skip_interval(&mut skips_all[slot_idx], lo, hi);
+    }
+
+    #[inline]
+    fn overlay_live_forward(
+        &self,
+        slot_idx: usize,
+        target: &[u8],
+        inclusive: bool,
+    ) -> Option<(&[u8], &[u8])> {
+        let live_set = &self.live_overlay_live[slot_idx];
+        if live_set.is_empty() {
+            return None;
+        }
+        let lower = if inclusive {
+            Bound::Included(target)
+        } else {
+            Bound::Excluded(target)
+        };
+        let k = live_set
+            .range::<[u8], _>((lower, Bound::Unbounded))
+            .next()?;
+        let ks = k.as_slice();
+        let ov_val = self.live_overlay[slot_idx]
+            .get(ks)
+            .and_then(|e| e.value.as_deref())
+            .expect("live_overlay_live invariant: key must be live in live_overlay");
+        Some((ks, ov_val))
+    }
+
+    #[inline]
+    fn overlay_live_backward(
+        &self,
+        slot_idx: usize,
+        target: &[u8],
+        inclusive: bool,
+    ) -> Option<(&[u8], &[u8])> {
+        let live_set = &self.live_overlay_live[slot_idx];
+        if live_set.is_empty() {
+            return None;
+        }
+        let upper = if inclusive {
+            Bound::Included(target)
+        } else {
+            Bound::Excluded(target)
+        };
+        let k = live_set
+            .range::<[u8], _>((Bound::Unbounded, upper))
+            .next_back()?;
+        let ks = k.as_slice();
+        let ov_val = self.live_overlay[slot_idx]
+            .get(ks)
+            .and_then(|e| e.value.as_deref())
+            .expect("live_overlay_live invariant: key must be live in live_overlay");
+        Some((ks, ov_val))
+    }
+
+    #[inline]
+    fn backend_forward_live<R>(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        inclusive: bool,
+        ov_stop: Option<&[u8]>,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        let slot_idx = slot as usize;
+        let ov_map = &self.live_overlay[slot_idx];
+        let has_tombstones = self.live_overlay_tombstones[slot_idx] > 0;
+        let mut f_opt = Some(f);
+
+        if !has_tombstones {
+            let mut out: Option<Result<R, StateError>> = None;
+            let mut visitor = |bk: &[u8], bv: &[u8]| {
+                if ov_stop.is_some_and(|ok| ok <= bk) {
+                    return;
+                }
+                if let Some(cb) = f_opt.take() {
+                    out = Some(cb(bk, bv));
+                }
+            };
+            if inclusive {
+                let _ = self
+                    .backend
+                    .lower_bound_with_bytes(slot, target, &mut visitor)?;
+            } else {
+                let _ = self
+                    .backend
+                    .upper_bound_with_bytes(slot, target, &mut visitor)?;
+            }
+            return out.transpose();
+        }
+
+        let mut cursor: Option<StackKey> = None;
+        let mut strict_after = !inclusive;
+        let mut proven_lo: Option<StackKey> = None;
+        let mut overall_hi: Option<StackKey> = None;
+        let mut dirty_skip = false;
+
+        if let Some((s, e)) = self.find_tombstone_skip(slot_idx, target) {
+            if ov_stop.is_some_and(|ok| ok <= e.as_slice()) {
+                return Ok(None);
+            }
+            proven_lo = Some(s);
+            cursor = Some(e);
+            strict_after = true;
+        } else if inclusive {
+            proven_lo = Some(StackKey::from_slice(target));
+        }
+
+        let has_skips = self.has_tombstone_skips(slot_idx);
+        let mut out: Option<Result<R, StateError>> = None;
+
+        loop {
+            let mut jump_target: Option<(StackKey, StackKey)> = None;
+            let cur_slice = cursor.as_deref().unwrap_or(target);
+            {
+                let mut visitor = |bk: &[u8], bv: &[u8]| {
+                    if ov_stop.is_some_and(|ok| ok <= bk) {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
+                        if proven_lo.is_none() {
+                            proven_lo = Some(StackKey::from_slice(bk));
+                        }
+                        if has_skips && let Some((s, e)) = self.find_tombstone_skip(slot_idx, bk) {
+                            jump_target = Some((s, e));
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        overall_hi = Some(StackKey::from_slice(bk));
+                        dirty_skip = true;
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    if let Some(cb) = f_opt.take() {
+                        out = Some(cb(bk, bv));
+                    }
+                    std::ops::ControlFlow::Break(())
+                };
+                if strict_after {
+                    self.backend
+                        .upper_bound_while(slot, cur_slice, &mut visitor)?;
+                } else {
+                    self.backend
+                        .lower_bound_while(slot, cur_slice, &mut visitor)?;
+                }
+            }
+
+            if let Some((skip_s, skip_e)) = jump_target {
+                let prev_lo_lt_s = proven_lo.as_ref().is_some_and(|lo| lo < &skip_s);
+                if prev_lo_lt_s {
+                    dirty_skip = true;
+                }
+                proven_lo = Some(match proven_lo.take() {
+                    Some(lo) if lo < skip_s => lo,
+                    _ => skip_s,
+                });
+                overall_hi = Some(skip_e.clone());
+                if ov_stop.is_some_and(|ok| ok <= skip_e.as_slice()) {
+                    break;
+                }
+                cursor = Some(skip_e);
+                strict_after = true;
+            } else {
+                break;
+            }
+        }
+
+        if dirty_skip && let (Some(lo), Some(hi)) = (proven_lo, overall_hi) {
+            self.record_tombstone_skip(slot_idx, lo, hi);
+        }
+        out.transpose()
+    }
+
+    #[inline]
+    fn backend_backward_live<R>(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        inclusive: bool,
+        ov_stop: Option<&[u8]>,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        let slot_idx = slot as usize;
+        let ov_map = &self.live_overlay[slot_idx];
+        let has_tombstones = self.live_overlay_tombstones[slot_idx] > 0;
+        let mut f_opt = Some(f);
+
+        if !has_tombstones {
+            let mut out: Option<Result<R, StateError>> = None;
+            let mut visitor = |bk: &[u8], bv: &[u8]| {
+                if ov_stop.is_some_and(|ok| ok >= bk) {
+                    return;
+                }
+                if let Some(cb) = f_opt.take() {
+                    out = Some(cb(bk, bv));
+                }
+            };
+            if inclusive {
+                let _ = self
+                    .backend
+                    .prev_le_with_bytes(slot, target, &mut visitor)?;
+            } else {
+                let _ = self
+                    .backend
+                    .prev_before_with_bytes(slot, target, &mut visitor)?;
+            }
+            return out.transpose();
+        }
+
+        let mut cursor: Option<StackKey> = None;
+        let mut strict_before = !inclusive;
+        let mut proven_hi: Option<StackKey> = None;
+        let mut overall_lo: Option<StackKey> = None;
+        let mut dirty_skip = false;
+
+        if let Some((s, e)) = self.find_tombstone_skip(slot_idx, target) {
+            if ov_stop.is_some_and(|ok| ok >= s.as_slice()) {
+                return Ok(None);
+            }
+            proven_hi = Some(e);
+            cursor = Some(s);
+            strict_before = true;
+        } else if inclusive {
+            proven_hi = Some(StackKey::from_slice(target));
+        }
+
+        let has_skips = self.has_tombstone_skips(slot_idx);
+        let mut out: Option<Result<R, StateError>> = None;
+
+        loop {
+            let mut jump_target: Option<(StackKey, StackKey)> = None;
+            let cur_slice = cursor.as_deref().unwrap_or(target);
+            {
+                let mut visitor = |bk: &[u8], bv: &[u8]| {
+                    if ov_stop.is_some_and(|ok| ok >= bk) {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
+                        if proven_hi.is_none() {
+                            proven_hi = Some(StackKey::from_slice(bk));
+                        }
+                        if has_skips && let Some((s, e)) = self.find_tombstone_skip(slot_idx, bk) {
+                            jump_target = Some((s, e));
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        overall_lo = Some(StackKey::from_slice(bk));
+                        dirty_skip = true;
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    if let Some(cb) = f_opt.take() {
+                        out = Some(cb(bk, bv));
+                    }
+                    std::ops::ControlFlow::Break(())
+                };
+                if strict_before {
+                    self.backend
+                        .prev_before_while(slot, cur_slice, &mut visitor)?;
+                } else {
+                    self.backend.prev_le_while(slot, cur_slice, &mut visitor)?;
+                }
+            }
+
+            if let Some((skip_s, skip_e)) = jump_target {
+                let prev_hi_gt_e = proven_hi.as_ref().is_some_and(|hi| hi > &skip_e);
+                if prev_hi_gt_e {
+                    dirty_skip = true;
+                }
+                proven_hi = Some(match proven_hi.take() {
+                    Some(hi) if hi > skip_e => hi,
+                    _ => skip_e,
+                });
+                overall_lo = Some(skip_s.clone());
+                if ov_stop.is_some_and(|ok| ok >= skip_s.as_slice()) {
+                    break;
+                }
+                cursor = Some(skip_s);
+                strict_before = true;
+            } else {
+                break;
+            }
+        }
+
+        if dirty_skip && let (Some(lo), Some(hi)) = (overall_lo, proven_hi) {
+            self.record_tombstone_skip(slot_idx, lo, hi);
+        }
+        out.transpose()
     }
 
     fn find_lower_bound_slot(
@@ -1692,47 +2167,27 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        if ov_map.is_empty() {
+        let slot_idx = slot as usize;
+        if self.live_overlay[slot_idx].is_empty() {
             return Ok(self
                 .backend
                 .lower_bound(slot, target)?
                 .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Included(target), Bound::Unbounded))
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
+        let ov_live = self.overlay_live_forward(slot_idx, target, true);
         if let Some((ok, ov)) = ov_live
             && ok == target
         {
             return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
         }
-
-        let mut be_entry = self.backend.lower_bound(slot, target)?;
-        loop {
-            match (ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok <= bk.as_slice() {
-                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
-                    }
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
+        if let Some((bk, bv)) =
+            self.backend_forward_live(slot, target, true, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                Ok((bk.to_vec(), bv.to_vec()))
+            })?
+        {
+            return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
         }
+        Ok(ov_live.map(|(ok, ov)| SlotBoundMatch::Overlay(ok, ov)))
     }
 
     fn find_upper_bound_slot(
@@ -1740,41 +2195,22 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        if ov_map.is_empty() {
+        let slot_idx = slot as usize;
+        if self.live_overlay[slot_idx].is_empty() {
             return Ok(self
                 .backend
                 .upper_bound(slot, target)?
                 .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Excluded(target), Bound::Unbounded))
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
-        let mut be_entry = self.backend.upper_bound(slot, target)?;
-        loop {
-            match (ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok <= bk.as_slice() {
-                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
-                    }
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
+        let ov_live = self.overlay_live_forward(slot_idx, target, false);
+        if let Some((bk, bv)) =
+            self.backend_forward_live(slot, target, false, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                Ok((bk.to_vec(), bv.to_vec()))
+            })?
+        {
+            return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
         }
+        Ok(ov_live.map(|(ok, ov)| SlotBoundMatch::Overlay(ok, ov)))
     }
 
     fn find_prev_before_slot(
@@ -1782,42 +2218,22 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        if ov_map.is_empty() {
+        let slot_idx = slot as usize;
+        if self.live_overlay[slot_idx].is_empty() {
             return Ok(self
                 .backend
                 .prev_before(slot, target)?
                 .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(target)))
-            .rev()
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
-        let mut be_entry = self.backend.prev_before(slot, target)?;
-        loop {
-            match (ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok >= bk.as_slice() {
-                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
-                    }
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
+        let ov_live = self.overlay_live_backward(slot_idx, target, false);
+        if let Some((bk, bv)) =
+            self.backend_backward_live(slot, target, false, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                Ok((bk.to_vec(), bv.to_vec()))
+            })?
+        {
+            return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
         }
+        Ok(ov_live.map(|(ok, ov)| SlotBoundMatch::Overlay(ok, ov)))
     }
 
     fn find_prev_le_slot(
@@ -1825,48 +2241,27 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        if ov_map.is_empty() {
+        let slot_idx = slot as usize;
+        if self.live_overlay[slot_idx].is_empty() {
             return Ok(self
                 .backend
                 .prev_le(slot, target)?
                 .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(target)))
-            .rev()
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
+        let ov_live = self.overlay_live_backward(slot_idx, target, true);
         if let Some((ok, ov)) = ov_live
             && ok == target
         {
             return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
         }
-
-        let mut be_entry = self.backend.prev_le(slot, target)?;
-        loop {
-            match (ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok >= bk.as_slice() {
-                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
-                    }
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
+        if let Some((bk, bv)) =
+            self.backend_backward_live(slot, target, true, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                Ok((bk.to_vec(), bv.to_vec()))
+            })?
+        {
+            return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
         }
+        Ok(ov_live.map(|(ok, ov)| SlotBoundMatch::Overlay(ok, ov)))
     }
 
     /// First live `(key, value)` with `key >= target` across `(live_overlay ∪ backend)`,
@@ -1878,10 +2273,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let slot_idx = slot as usize;
         let mut f_opt = Some(f);
-        if ov_map.is_empty() {
+        if self.live_overlay[slot_idx].is_empty() {
             let mut out: Option<Result<R, StateError>> = None;
             let _ = self
                 .backend
@@ -1892,34 +2286,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                 })?;
             return out.transpose();
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Included(target), Bound::Unbounded))
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
+        let ov_live = self.overlay_live_forward(slot_idx, target, true);
         if let Some((ok, ov)) = ov_live
             && ok == target
         {
             return Ok(Some((f_opt.take().expect("once"))(ok, ov)?));
         }
-
-        let mut out: Option<Result<R, StateError>> = None;
-        self.backend
-            .lower_bound_while(slot, target, &mut |bk, bv| {
-                if let Some((ok, _)) = ov_live
-                    && ok <= bk
-                {
-                    return std::ops::ControlFlow::Break(());
-                }
-                if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
-                    return std::ops::ControlFlow::Continue(());
-                }
-                if let Some(cb) = f_opt.take() {
-                    out = Some(cb(bk, bv));
-                }
-                std::ops::ControlFlow::Break(())
-            })?;
-        if let Some(res) = out {
-            return Ok(Some(res?));
+        if let Some(res) =
+            self.backend_forward_live(slot, target, true, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                (f_opt.take().expect("once"))(bk, bv)
+            })?
+        {
+            return Ok(Some(res));
         }
         match ov_live {
             Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
@@ -1936,10 +2314,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let slot_idx = slot as usize;
         let mut f_opt = Some(f);
-        if ov_map.is_empty() {
+        if self.live_overlay[slot_idx].is_empty() {
             let mut out: Option<Result<R, StateError>> = None;
             let _ = self
                 .backend
@@ -1950,28 +2327,13 @@ impl<B: FinalizedBackend> ChainState<B> {
                 })?;
             return out.transpose();
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Excluded(target), Bound::Unbounded))
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
-        let mut out: Option<Result<R, StateError>> = None;
-        self.backend
-            .upper_bound_while(slot, target, &mut |bk, bv| {
-                if let Some((ok, _)) = ov_live
-                    && ok <= bk
-                {
-                    return std::ops::ControlFlow::Break(());
-                }
-                if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
-                    return std::ops::ControlFlow::Continue(());
-                }
-                if let Some(cb) = f_opt.take() {
-                    out = Some(cb(bk, bv));
-                }
-                std::ops::ControlFlow::Break(())
-            })?;
-        if let Some(res) = out {
-            return Ok(Some(res?));
+        let ov_live = self.overlay_live_forward(slot_idx, target, false);
+        if let Some(res) =
+            self.backend_forward_live(slot, target, false, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                (f_opt.take().expect("once"))(bk, bv)
+            })?
+        {
+            return Ok(Some(res));
         }
         match ov_live {
             Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
@@ -1988,10 +2350,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let slot_idx = slot as usize;
         let mut f_opt = Some(f);
-        if ov_map.is_empty() {
+        if self.live_overlay[slot_idx].is_empty() {
             let mut out: Option<Result<R, StateError>> = None;
             let _ = self
                 .backend
@@ -2002,29 +2363,13 @@ impl<B: FinalizedBackend> ChainState<B> {
                 })?;
             return out.transpose();
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(target)))
-            .rev()
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
-        let mut out: Option<Result<R, StateError>> = None;
-        self.backend
-            .prev_before_while(slot, target, &mut |bk, bv| {
-                if let Some((ok, _)) = ov_live
-                    && ok >= bk
-                {
-                    return std::ops::ControlFlow::Break(());
-                }
-                if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
-                    return std::ops::ControlFlow::Continue(());
-                }
-                if let Some(cb) = f_opt.take() {
-                    out = Some(cb(bk, bv));
-                }
-                std::ops::ControlFlow::Break(())
-            })?;
-        if let Some(res) = out {
-            return Ok(Some(res?));
+        let ov_live = self.overlay_live_backward(slot_idx, target, false);
+        if let Some(res) =
+            self.backend_backward_live(slot, target, false, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                (f_opt.take().expect("once"))(bk, bv)
+            })?
+        {
+            return Ok(Some(res));
         }
         match ov_live {
             Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
@@ -2041,10 +2386,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let slot_idx = slot as usize;
         let mut f_opt = Some(f);
-        if ov_map.is_empty() {
+        if self.live_overlay[slot_idx].is_empty() {
             let mut out: Option<Result<R, StateError>> = None;
             let _ = self
                 .backend
@@ -2055,34 +2399,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                 })?;
             return out.transpose();
         }
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(target)))
-            .rev()
-            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
-
+        let ov_live = self.overlay_live_backward(slot_idx, target, true);
         if let Some((ok, ov)) = ov_live
             && ok == target
         {
             return Ok(Some((f_opt.take().expect("once"))(ok, ov)?));
         }
-
-        let mut out: Option<Result<R, StateError>> = None;
-        self.backend.prev_le_while(slot, target, &mut |bk, bv| {
-            if let Some((ok, _)) = ov_live
-                && ok >= bk
-            {
-                return std::ops::ControlFlow::Break(());
-            }
-            if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
-                return std::ops::ControlFlow::Continue(());
-            }
-            if let Some(cb) = f_opt.take() {
-                out = Some(cb(bk, bv));
-            }
-            std::ops::ControlFlow::Break(())
-        })?;
-        if let Some(res) = out {
-            return Ok(Some(res?));
+        if let Some(res) =
+            self.backend_backward_live(slot, target, true, ov_live.map(|(ok, _)| ok), |bk, bv| {
+                (f_opt.take().expect("once"))(bk, bv)
+            })?
+        {
+            return Ok(Some(res));
         }
         match ov_live {
             Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
@@ -2181,6 +2509,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         for map in &mut self.live_overlay {
             map.clear();
         }
+        for set in &mut self.live_overlay_live {
+            set.clear();
+        }
+        self.clear_tombstone_skips();
         self.live_overlay_tombstones = [0usize; NUM_STORAGE_SLOTS];
         self.live_overlay_bytes = 0;
         self.peak_live_overlay_bytes = 0;
@@ -3056,13 +3388,17 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// to the finalized backend (clearing any stale overlay entry) without creating an
     /// uncommitted block write set.
     pub fn set_block_state_raw(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
+        let skips = self.tombstone_skips.get_mut();
         overlay_remove_tracked(
             &mut self.live_overlay,
+            &mut self.live_overlay_live,
+            skips,
             &mut self.live_overlay_tombstones,
             &mut self.live_overlay_bytes,
             StorageSlot::BlockState,
             &SINGLETON_KEY[..],
         );
+        skips[StorageSlot::BlockState as usize].clear();
         self.backend.apply_batch(
             &[StorageWriteOp::Put {
                 slot: StorageSlot::BlockState,
@@ -5347,7 +5683,7 @@ impl<B: FinalizedBackend> BlockSession<'_, B> {
     ) -> Result<BlockWriteSet, StateError> {
         let res = self
             .state
-            .commit_block_inner(block_num, block_id, None, true, true);
+            .commit_block_inner(block_num, block_id, None, true, true, false);
         if res.is_ok() {
             self.finished = true;
         }
@@ -5364,7 +5700,7 @@ impl<B: FinalizedBackend> BlockSession<'_, B> {
     ) -> Result<BlockWriteSet, StateError> {
         let res = self
             .state
-            .commit_block_inner(block_num, block_id, None, true, false);
+            .commit_block_inner(block_num, block_id, None, true, false, false);
         if res.is_ok() {
             self.finished = true;
         }
@@ -5383,7 +5719,32 @@ impl<B: FinalizedBackend> BlockSession<'_, B> {
     ) -> Result<BlockWriteSet, StateError> {
         let res = self
             .state
-            .commit_block_inner(block_num, block_id, Some(sink), true, true);
+            .commit_block_inner(block_num, block_id, Some(sink), true, true, false);
+        if res.is_ok() {
+            self.finished = true;
+        }
+        res
+    }
+
+    /// Full-options variant of [`Self::commit_block`] supporting `allow_over_cap_for_lib_advance`
+    /// so a finality-restoring block whose QC advances LIB can always commit and immediately
+    /// drain stalled reversible blocks (`PRR-052`).
+    pub fn commit_block_with_options(
+        mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        sink: Option<&mut dyn DeltaSink>,
+        emit_write_set: bool,
+        allow_over_cap_for_lib_advance: bool,
+    ) -> Result<BlockWriteSet, StateError> {
+        let res = self.state.commit_block_inner(
+            block_num,
+            block_id,
+            sink,
+            true,
+            emit_write_set,
+            allow_over_cap_for_lib_advance,
+        );
         if res.is_ok() {
             self.finished = true;
         }
@@ -7151,5 +7512,373 @@ mod tests {
             None
         );
         assert!(limited.dirty_entries.is_empty());
+    }
+
+    #[test]
+    fn prr036_dirty_index_resists_20k_fxhash_colliding_primary_keys() {
+        use std::time::Instant;
+
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        const N: usize = 20_000;
+        let mut k_inv = 1u64;
+        for _ in 0..6 {
+            k_inv = k_inv.wrapping_mul(2u64.wrapping_sub(K.wrapping_mul(k_inv)));
+        }
+        assert_eq!(K.wrapping_mul(k_inv), 1);
+
+        let fxhash_bytes = |bytes: &[u8]| -> u64 {
+            // Matches Rust `Hash::hash(&[u8])` -> `write_length_prefix(len)` then `write(bytes)`.
+            let mut h = (0u64.rotate_left(5) ^ (bytes.len() as u64)).wrapping_mul(K);
+            let mut rest = bytes;
+            while rest.len() >= 8 {
+                let w = u64::from_ne_bytes(rest[..8].try_into().unwrap());
+                h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+                rest = &rest[8..];
+            }
+            h
+        };
+
+        let (code, scope, table, payer) = (100u64, 200u64, 300u64, 100u64);
+        // Compute unseeded FxHash state after length prefix (32) + first 24 bytes of StackKey.
+        let sample = encode_primary_row_key(code, scope, table, 0);
+        let mut h_prefix = (0u64.rotate_left(5) ^ 32u64).wrapping_mul(K);
+        for &chunk in sample[..24].as_chunks::<8>().0 {
+            let w = u64::from_ne_bytes(chunk);
+            h_prefix = (h_prefix.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+        let h_prefix_rot = h_prefix.rotate_left(5);
+
+        let base_target = 0xCC00_0000_0005_4321u64;
+        let mask = 0xFE00_0000_000F_FFFFu64;
+        let mut pks = Vec::with_capacity(N);
+        for j in 0..N {
+            let target_h = base_target | ((j as u64) << 20);
+            let last_word_ne = target_h.wrapping_mul(k_inv) ^ h_prefix_rot;
+            // `encode_primary_row_key` writes `pk.to_be_bytes()` in bytes 24..32.
+            let pk = u64::from_be_bytes(last_word_ne.to_ne_bytes());
+            let key = encode_primary_row_key(code, scope, table, pk);
+            assert_eq!(fxhash_bytes(&key) & mask, base_target & mask);
+            pks.push(pk);
+        }
+
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+        let t0 = Instant::now();
+        {
+            let mut blk = st.open_block_session().unwrap();
+            for &pk in &pks {
+                blk.kv_store(code, scope, table, payer, pk, &pk.to_le_bytes())
+                    .unwrap();
+            }
+            // Second pass updates every colliding key in `dirty_index`.
+            for &pk in &pks {
+                blk.kv_update(code, scope, table, pk, payer, &(!pk).to_le_bytes())
+                    .unwrap();
+            }
+            blk.commit_block(1, Checksum256([1; 32])).unwrap();
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 10.0,
+            "20k FxHash-colliding dirty_index ops took {:.3}s (expected linear with RandomState)",
+            elapsed.as_secs_f64()
+        );
+        // Spot-check stored updated rows.
+        for &pk in [pks[0], pks[N / 2], pks[N - 1]].iter() {
+            let row = st.kv_get(code, scope, table, pk).unwrap().unwrap();
+            assert_eq!(row.value, (!pk).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn prr037_tombstone_skip_erase_from_front_back_and_reinsert_soundness() {
+        use std::time::Instant;
+
+        const N: u64 = 5_000;
+        let (code, scope, table, payer) = (10u64, 20u64, 30u64, 10u64);
+
+        // 1. Finalize 5,000 rows in backend, then erase ALL 5,000 from the front via
+        //    `kv_lowerbound(0)` -> `kv_remove` (exercises `find_lower_bound_slot`) AND verify
+        //    exact ascending order + sub-second completion!
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+        {
+            let mut blk = st.open_block_session().unwrap();
+            for pk in 0..N {
+                blk.kv_store(code, scope, table, payer, pk, &pk.to_le_bytes())
+                    .unwrap();
+            }
+            blk.commit_block(1, Checksum256([1; 32])).unwrap();
+        }
+        st.commit_irreversible(1).unwrap();
+        assert_eq!(st.live_overlay_bytes(), 0);
+
+        let t0 = Instant::now();
+        let mut erased = 0u64;
+        while let Some(row) = st.kv_lowerbound(code, scope, table, 0).unwrap() {
+            assert_eq!(row.primary_key, erased);
+            st.kv_remove(code, scope, table, row.primary_key).unwrap();
+            erased += 1;
+        }
+        let front_elapsed = t0.elapsed();
+        assert_eq!(erased, N);
+        assert!(st.kv_lowerbound(code, scope, table, 0).unwrap().is_none());
+        assert!(st.kv_last(code, scope, table).unwrap().is_none());
+        assert!(
+            front_elapsed.as_secs_f64() < 5.0,
+            "5,000 erase-from-front took {:.3}s (should be sub-second O(N log N))",
+            front_elapsed.as_secs_f64()
+        );
+
+        // 2. Re-insert soundness after tombstone skip intervals have coalesced:
+        //    re-inserting at front (0), middle (2500), and back (4999) MUST invalidate
+        //    covering skip intervals and become immediately visible across all bound queries.
+        for &pk in &[0u64, 2_500u64, N - 1] {
+            st.kv_store(code, scope, table, payer, pk, b"revived")
+                .unwrap();
+        }
+        assert_eq!(
+            st.kv_lowerbound(code, scope, table, 0)
+                .unwrap()
+                .map(|r| (r.primary_key, r.value)),
+            Some((0, b"revived".to_vec()))
+        );
+        assert_eq!(
+            st.kv_upperbound(code, scope, table, 0)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(2_500)
+        );
+        assert_eq!(
+            st.kv_upperbound(code, scope, table, 2_500)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(N - 1)
+        );
+        assert_eq!(
+            st.kv_last(code, scope, table)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(N - 1)
+        );
+        assert_eq!(
+            st.kv_previous(code, scope, table, N - 1)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(2_500)
+        );
+        assert_eq!(
+            st.kv_previous(code, scope, table, 2_500)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(0)
+        );
+        // Also verify `with_lower_bound_slot` / `kv_lowerbound_pk_into_buf` zero-copy path!
+        let mut scratch = Vec::new();
+        assert_eq!(
+            st.kv_lowerbound_pk_into_buf(code, scope, table, 1, &mut scratch)
+                .unwrap(),
+            Some(2_500)
+        );
+        assert_eq!(&scratch[8..], b"revived");
+
+        // 3. Undo-session soundness: delete 2_500 inside a nested transaction, trigger a
+        //    tombstone skip past 2_500, roll back the transaction, and verify 2_500 reappears!
+        {
+            let mut tx = st.begin_undo_session(UndoLevel::Transaction).unwrap();
+            tx.kv_remove(code, scope, table, 2_500).unwrap();
+            assert_eq!(
+                tx.kv_upperbound(code, scope, table, 0)
+                    .unwrap()
+                    .map(|r| r.primary_key),
+                Some(N - 1)
+            );
+            // drop `tx` rolls back!
+        }
+        assert_eq!(
+            st.kv_upperbound(code, scope, table, 0)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(2_500)
+        );
+        assert_eq!(
+            st.kv_previous(code, scope, table, N - 1)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(2_500)
+        );
+
+        // 4. Erase-from-back loop over 5,000 finalized rows using `kv_last` + `kv_remove`,
+        //    plus verify `upper_bound` / `prev_before` never falsely skip live boundary keys!
+        let mut st_back = ChainState::new_in_memory(ReversibleLimits::default());
+        {
+            let mut blk = st_back.open_block_session().unwrap();
+            for pk in 0..N {
+                blk.kv_store(code, scope, table, payer, pk, &pk.to_le_bytes())
+                    .unwrap();
+            }
+            blk.commit_block(1, Checksum256([2; 32])).unwrap();
+        }
+        st_back.commit_irreversible(1).unwrap();
+
+        // Keep pk=0 and pk=N-1 live while deleting 1..N-1 to check upper_bound(0) and
+        // prev_before(N-1) do not include live boundary keys 0 or N-1 in tombstone skips.
+        for pk in 1..50u64 {
+            st_back.kv_remove(code, scope, table, pk).unwrap();
+        }
+        assert_eq!(
+            st_back
+                .kv_upperbound(code, scope, table, 0)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(50)
+        );
+        // pk=0 MUST still be visible to lower_bound(0)!
+        assert_eq!(
+            st_back
+                .kv_lowerbound(code, scope, table, 0)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(0)
+        );
+        for pk in (N - 50)..(N - 1) {
+            st_back.kv_remove(code, scope, table, pk).unwrap();
+        }
+        assert_eq!(
+            st_back
+                .kv_previous(code, scope, table, N - 1)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(N - 51)
+        );
+        // pk=N-1 MUST still be visible to kv_last!
+        assert_eq!(
+            st_back
+                .kv_last(code, scope, table)
+                .unwrap()
+                .map(|r| r.primary_key),
+            Some(N - 1)
+        );
+
+        // Now erase all remaining rows from the back via `kv_last` (exercising `prev_le` skips).
+        let t1 = Instant::now();
+        let mut back_count = 0u64;
+        let mut prev_pk = u64::MAX;
+        while let Some(row) = st_back.kv_last(code, scope, table).unwrap() {
+            assert!(row.primary_key < prev_pk);
+            prev_pk = row.primary_key;
+            st_back
+                .kv_remove(code, scope, table, row.primary_key)
+                .unwrap();
+            back_count += 1;
+        }
+        let back_elapsed = t1.elapsed();
+        assert_eq!(back_count, N - 98);
+        assert!(
+            st_back
+                .kv_lowerbound(code, scope, table, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            back_elapsed.as_secs_f64() < 5.0,
+            "5,000 erase-from-back took {:.3}s (should be sub-second O(N log N))",
+            back_elapsed.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn prr052_frozen_lib_soak_exceeds_1000_blocks_with_wal_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = ReversibleLimits::default().with_wal_spill_dir(dir.path().join("wal"));
+        assert_eq!(limits.max_in_memory_blocks, 3_600);
+        let mut st = ChainState::new_in_memory(ReversibleLimits {
+            max_in_memory_blocks: 64,
+            ..limits
+        });
+        let (code, scope, table, payer) = (0x1111, 0x2222, 0x3333, 0x4444);
+        // Simulate 1,200 consecutive blocks with LIB completely frozen (finality stall > 10 min).
+        for bn in 1..=1_200u32 {
+            let mut blk = st.open_block_session().unwrap();
+            blk.kv_store(code, scope, table, payer, u64::from(bn), &bn.to_le_bytes())
+                .unwrap();
+            let mut id = [0u8; 32];
+            id[0..4].copy_from_slice(&bn.to_be_bytes());
+            blk.commit_block(bn, Checksum256(id)).unwrap();
+        }
+        assert_eq!(st.reversible_block_count(), 1_200);
+        assert!(st.spillover_stats().blocks_spilled_to_wal > 1_000);
+        // Finality restores at block 1200 -> flush all 1200 blocks to finalized backend cleanly!
+        st.commit_irreversible(1_200).unwrap();
+        assert_eq!(st.reversible_block_count(), 0);
+        assert_eq!(
+            st.kv_get(code, scope, table, 1_200).unwrap().unwrap().value,
+            1_200u32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn prr060_uncommitted_diffs_preserve_noop_writes_and_same_block_recreate() {
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+        let (code, scope, table, payer) = (10, 20, 30, 40);
+        // Block 1: seed 3 rows (pk=1 no-op target, pk=2 remove+recreate target, pk=3 rolled-back target).
+        {
+            let mut b1 = st.open_block_session().unwrap();
+            b1.kv_store(code, scope, table, payer, 1, b"same").unwrap();
+            b1.kv_store(code, scope, table, payer, 2, b"old2").unwrap();
+            b1.kv_store(code, scope, table, payer, 3, b"keep3").unwrap();
+            b1.commit_block(1, Checksum256([1u8; 32])).unwrap();
+        }
+
+        // Block 2:
+        let mut b2 = st.open_block_session().unwrap();
+        // 1. No-op update to pk=1 (`b"same"` -> `b"same"`) MUST still emit a modified diff!
+        {
+            let mut tx = b2.begin_transaction().unwrap();
+            tx.kv_update(code, scope, table, 1, payer, b"same").unwrap();
+            tx.squash().unwrap();
+        }
+        // 2. Remove pk=2 then recreate pk=2 (`b"old2"` -> removed -> `b"old2"` / `b"new2"`):
+        //    MUST keep `remove_seq.is_some()` AND `recreate_seq.is_some()`!
+        {
+            let mut tx = b2.begin_transaction().unwrap();
+            tx.kv_remove(code, scope, table, 2).unwrap();
+            tx.kv_store(code, scope, table, payer, 2, b"old2").unwrap();
+            tx.squash().unwrap();
+        }
+        // 3. Rolled-back transaction touching pk=3 MUST NOT emit a ghost no-op diff!
+        {
+            let mut tx = b2.begin_transaction().unwrap();
+            tx.kv_update(code, scope, table, 3, payer, b"reverted")
+                .unwrap();
+            tx.undo().unwrap();
+        }
+        // 4. Newly created and deleted in same block (pk=4) MUST NOT emit any diff!
+        {
+            let mut tx = b2.begin_transaction().unwrap();
+            tx.kv_store(code, scope, table, payer, 4, b"temp").unwrap();
+            tx.kv_remove(code, scope, table, 4).unwrap();
+            tx.squash().unwrap();
+        }
+
+        let diffs = b2.uncommitted_table_diffs_ordered().unwrap();
+        let kv_diffs: Vec<_> = diffs
+            .iter()
+            .filter(|d| d.table == ChainbaseTable::KeyValue)
+            .collect();
+        assert_eq!(
+            kv_diffs.len(),
+            2,
+            "expected pk=1 and pk=2 only, got {kv_diffs:?}"
+        );
+        // pk=1: no-op modify preserved
+        assert!(kv_diffs[0].pre_value.is_some());
+        assert_eq!(kv_diffs[0].pre_value, kv_diffs[0].post_value);
+        assert!(kv_diffs[0].first_modify_seq.is_some());
+        assert!(kv_diffs[0].remove_seq.is_none());
+        // pk=2: remove + recreate tracked separately even when new bytes == old bytes!
+        assert!(kv_diffs[1].pre_value.is_some());
+        assert!(kv_diffs[1].post_value.is_some());
+        assert!(kv_diffs[1].remove_seq.is_some());
+        assert!(kv_diffs[1].recreate_seq.is_some());
+        assert!(kv_diffs[1].recreate_seq.unwrap() > kv_diffs[1].remove_seq.unwrap());
     }
 }
