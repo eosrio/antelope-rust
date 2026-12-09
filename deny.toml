@@ -25,6 +25,7 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
+    "Unlicense",
 ]
 confidence-threshold = 0.8
 

@@ -396,6 +396,24 @@ pub const WIRE_MLDSA87_PUBLIC_KEY_LEN: usize = 2592;
 /// Wire byte length of a FIPS 204 `ML-DSA-87` signature (`4,627` bytes).
 pub const WIRE_MLDSA87_SIGNATURE_LEN: usize = 4627;
 
+/// Wire byte length of a FIPS 204 `ML-DSA-65` public key (`1,952` bytes).
+pub const WIRE_MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+
+/// Wire byte length of a FIPS 204 `ML-DSA-65` signature (`3,309` bytes).
+pub const WIRE_MLDSA65_SIGNATURE_LEN: usize = 3309;
+
+/// Wire byte length of a draft FIPS 206 `FN-DSA-512` (Falcon-512) public key (`897` bytes).
+pub const WIRE_FNDSA512_PUBLIC_KEY_LEN: usize = 897;
+
+/// Wire byte length of a draft FIPS 206 `FN-DSA-512` (Falcon-512) signature (`666` bytes).
+pub const WIRE_FNDSA512_SIGNATURE_LEN: usize = 666;
+
+/// Wire byte length of a draft FIPS 206 `FN-DSA-1024` (Falcon-1024) public key (`1,793` bytes).
+pub const WIRE_FNDSA1024_PUBLIC_KEY_LEN: usize = 1793;
+
+/// Wire byte length of a draft FIPS 206 `FN-DSA-1024` (Falcon-1024) signature (`1,280` bytes).
+pub const WIRE_FNDSA1024_SIGNATURE_LEN: usize = 1280;
+
 /// Wire byte length of a single-tree RFC 8554 `LMS_SHA256_M32_*` public key (`56` bytes).
 pub const WIRE_LMS_PUBLIC_KEY_LEN: usize = 56;
 
@@ -436,10 +454,17 @@ pub enum WirePublicKey {
     MlDsa(#[serde(with = "serde_boxed_bytes_2592")] Box<[u8; WIRE_MLDSA87_PUBLIC_KEY_LEN]>),
     /// Variant index 6 (PQ extension): 56-byte RFC 8554 LMS public key (`PUB_LMS_`).
     Lms(#[serde(with = "serde_boxed_bytes_56")] Box<[u8; WIRE_LMS_PUBLIC_KEY_LEN]>),
+    /// Variant index 7 (PQ extension): 1,952-byte FIPS 204 ML-DSA-65 public key (`PUB_MLDSA65_`).
+    MlDsa65(#[serde(with = "serde_boxed_bytes_1952")] Box<[u8; WIRE_MLDSA65_PUBLIC_KEY_LEN]>),
+    /// Variant index 8 (experimental PQ devnet extension): 897-byte draft FIPS 206 FN-DSA-512 public key (`PUB_FNDSA512_`).
+    FnDsa512(#[serde(with = "serde_boxed_bytes_897")] Box<[u8; WIRE_FNDSA512_PUBLIC_KEY_LEN]>),
+    /// Variant index 9 (experimental PQ devnet extension): 1,793-byte draft FIPS 206 FN-DSA-1024 public key (`PUB_FNDSA1024_`).
+    FnDsa1024(#[serde(with = "serde_boxed_bytes_1793")] Box<[u8; WIRE_FNDSA1024_PUBLIC_KEY_LEN]>),
 }
 
 impl WirePublicKey {
-    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS`).
+    /// Returns the wire `std::variant` index
+    /// (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS, 7=MLDSA65, 8=FNDSA512, 9=FNDSA1024`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
@@ -450,11 +475,14 @@ impl WirePublicKey {
             Self::Ed(_) => 4,
             Self::MlDsa(_) => 5,
             Self::Lms(_) => 6,
+            Self::MlDsa65(_) => 7,
+            Self::FnDsa512(_) => 8,
+            Self::FnDsa1024(_) => 9,
         }
     }
 
     /// Returns the canonical `ChainSpec.extensions.key_types` name
-    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`).
+    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
@@ -465,6 +493,9 @@ impl WirePublicKey {
             Self::Ed(_) => "ED",
             Self::MlDsa(_) => "MLDSA",
             Self::Lms(_) => "LMS",
+            Self::MlDsa65(_) => "MLDSA65",
+            Self::FnDsa512(_) => "FNDSA512",
+            Self::FnDsa1024(_) => "FNDSA1024",
         }
     }
 
@@ -479,6 +510,9 @@ impl WirePublicKey {
             }
             Self::MlDsa(_) => 1 + WIRE_MLDSA87_PUBLIC_KEY_LEN,
             Self::Lms(_) => 1 + WIRE_LMS_PUBLIC_KEY_LEN,
+            Self::MlDsa65(_) => 1 + WIRE_MLDSA65_PUBLIC_KEY_LEN,
+            Self::FnDsa512(_) => 1 + WIRE_FNDSA512_PUBLIC_KEY_LEN,
+            Self::FnDsa1024(_) => 1 + WIRE_FNDSA1024_PUBLIC_KEY_LEN,
         }
     }
 }
@@ -520,6 +554,21 @@ impl FcEncode for WirePublicKey {
                 writer.write_raw(bytes.as_slice());
                 Ok(())
             }
+            Self::MlDsa65(bytes) => {
+                writer.write_varuint32(7);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
+            Self::FnDsa512(bytes) => {
+                writer.write_varuint32(8);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
+            Self::FnDsa1024(bytes) => {
+                writer.write_varuint32(9);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
         }
     }
 }
@@ -537,6 +586,15 @@ impl FcDecode for WirePublicKey {
             ))),
             6 => Ok(Self::Lms(Box::new(
                 reader.read_exact_array::<WIRE_LMS_PUBLIC_KEY_LEN>()?,
+            ))),
+            7 => Ok(Self::MlDsa65(Box::new(
+                reader.read_exact_array::<WIRE_MLDSA65_PUBLIC_KEY_LEN>()?,
+            ))),
+            8 => Ok(Self::FnDsa512(Box::new(
+                reader.read_exact_array::<WIRE_FNDSA512_PUBLIC_KEY_LEN>()?,
+            ))),
+            9 => Ok(Self::FnDsa1024(Box::new(
+                reader.read_exact_array::<WIRE_FNDSA1024_PUBLIC_KEY_LEN>()?,
             ))),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WirePublicKey",
@@ -613,10 +671,35 @@ pub enum WireSignature {
         /// Length-prefixed RFC 8554 LMS (or HSS) signature bytes (capped at [`MAX_WIRE_LMS_SIGNATURE_LEN`]).
         sig: Vec<u8>,
     },
+    /// Variant index 7 (PQ extension): non-recoverable FIPS 204 ML-DSA-65 signature (`SIG_MLDSA65_`).
+    MlDsa65 {
+        /// `SHA-256(ml_dsa_65_pubkey)` for O(1) candidate lookup in `AuthorityChecker`.
+        key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+        /// Raw 3,309-byte FIPS 204 ML-DSA-65 signature.
+        #[serde(with = "serde_boxed_bytes_3309")]
+        sig: Box<[u8; WIRE_MLDSA65_SIGNATURE_LEN]>,
+    },
+    /// Variant index 8 (experimental PQ devnet extension): non-recoverable draft FIPS 206 FN-DSA-512 signature (`SIG_FNDSA512_`).
+    FnDsa512 {
+        /// `SHA-256(fn_dsa_512_pubkey)` for O(1) candidate lookup in `AuthorityChecker`.
+        key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+        /// Raw 666-byte draft FIPS 206 FN-DSA-512 signature.
+        #[serde(with = "serde_boxed_bytes_666")]
+        sig: Box<[u8; WIRE_FNDSA512_SIGNATURE_LEN]>,
+    },
+    /// Variant index 9 (experimental PQ devnet extension): non-recoverable draft FIPS 206 FN-DSA-1024 signature (`SIG_FNDSA1024_`).
+    FnDsa1024 {
+        /// `SHA-256(fn_dsa_1024_pubkey)` for O(1) candidate lookup in `AuthorityChecker`.
+        key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+        /// Raw 1,280-byte draft FIPS 206 FN-DSA-1024 signature.
+        #[serde(with = "serde_boxed_bytes_1280")]
+        sig: Box<[u8; WIRE_FNDSA1024_SIGNATURE_LEN]>,
+    },
 }
 
 impl WireSignature {
-    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS`).
+    /// Returns the wire `std::variant` index
+    /// (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS, 7=MLDSA65, 8=FNDSA512, 9=FNDSA1024`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
@@ -627,11 +710,14 @@ impl WireSignature {
             Self::Ed(_) => 4,
             Self::MlDsa { .. } => 5,
             Self::Lms { .. } => 6,
+            Self::MlDsa65 { .. } => 7,
+            Self::FnDsa512 { .. } => 8,
+            Self::FnDsa1024 { .. } => 9,
         }
     }
 
     /// Returns the canonical `ChainSpec.extensions.key_types` name
-    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`).
+    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
@@ -642,6 +728,9 @@ impl WireSignature {
             Self::Ed(_) => "ED",
             Self::MlDsa { .. } => "MLDSA",
             Self::Lms { .. } => "LMS",
+            Self::MlDsa65 { .. } => "MLDSA65",
+            Self::FnDsa512 { .. } => "FNDSA512",
+            Self::FnDsa1024 { .. } => "FNDSA1024",
         }
     }
 
@@ -662,6 +751,9 @@ impl WireSignature {
             Self::Lms { sig, .. } => {
                 1 + WIRE_PQ_KEY_HINT_LEN + varuint32_encoded_len(sig.len() as u32) + sig.len()
             }
+            Self::MlDsa65 { .. } => 1 + WIRE_PQ_KEY_HINT_LEN + WIRE_MLDSA65_SIGNATURE_LEN,
+            Self::FnDsa512 { .. } => 1 + WIRE_PQ_KEY_HINT_LEN + WIRE_FNDSA512_SIGNATURE_LEN,
+            Self::FnDsa1024 { .. } => 1 + WIRE_PQ_KEY_HINT_LEN + WIRE_FNDSA1024_SIGNATURE_LEN,
         }
     }
 
@@ -705,6 +797,24 @@ impl WireSignature {
                 writer.write_varuint32(6);
                 writer.write_raw(key_hint);
                 writer.write_bytes(sig)
+            }
+            Self::MlDsa65 { key_hint, sig } => {
+                writer.write_varuint32(7);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::FnDsa512 { key_hint, sig } => {
+                writer.write_varuint32(8);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::FnDsa1024 { key_hint, sig } => {
+                writer.write_varuint32(9);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
             }
         }
     }
@@ -761,6 +871,24 @@ impl FcEncode for WireSignature {
                 writer.write_raw(key_hint);
                 writer.write_bytes(sig)
             }
+            Self::MlDsa65 { key_hint, sig } => {
+                writer.write_varuint32(7);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::FnDsa512 { key_hint, sig } => {
+                writer.write_varuint32(8);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::FnDsa1024 { key_hint, sig } => {
+                writer.write_varuint32(9);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
         }
     }
 }
@@ -784,6 +912,21 @@ impl FcDecode for WireSignature {
                 validate_wire_lms_sig_len(sig_len)?;
                 let sig = reader.read_exact(sig_len)?.to_vec();
                 Ok(Self::Lms { key_hint, sig })
+            }
+            7 => {
+                let key_hint = reader.read_exact_array::<WIRE_PQ_KEY_HINT_LEN>()?;
+                let sig = Box::new(reader.read_exact_array::<WIRE_MLDSA65_SIGNATURE_LEN>()?);
+                Ok(Self::MlDsa65 { key_hint, sig })
+            }
+            8 => {
+                let key_hint = reader.read_exact_array::<WIRE_PQ_KEY_HINT_LEN>()?;
+                let sig = Box::new(reader.read_exact_array::<WIRE_FNDSA512_SIGNATURE_LEN>()?);
+                Ok(Self::FnDsa512 { key_hint, sig })
+            }
+            9 => {
+                let key_hint = reader.read_exact_array::<WIRE_PQ_KEY_HINT_LEN>()?;
+                let sig = Box::new(reader.read_exact_array::<WIRE_FNDSA1024_SIGNATURE_LEN>()?);
+                Ok(Self::FnDsa1024 { key_hint, sig })
             }
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WireSignature",
@@ -1667,26 +1810,40 @@ pub enum WireFinalizerPublicKey {
     /// Variant index 2: 56-byte RFC 8554 LMS or 60-byte HSS public key
     /// (bounded to `WIRE_LMS_PUBLIC_KEY_LEN..=MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN`).
     LmsHss(Vec<u8>),
+    /// Variant index 3: 1,952-byte FIPS 204 ML-DSA-65 public key.
+    MlDsa65(#[serde(with = "serde_boxed_bytes_1952")] Box<[u8; WIRE_MLDSA65_PUBLIC_KEY_LEN]>),
+    /// Variant index 4: 897-byte draft FIPS 206 FN-DSA-512 (Falcon-512) public key.
+    FnDsa512(#[serde(with = "serde_boxed_bytes_897")] Box<[u8; WIRE_FNDSA512_PUBLIC_KEY_LEN]>),
+    /// Variant index 5: 1,793-byte draft FIPS 206 FN-DSA-1024 (Falcon-1024) public key.
+    FnDsa1024(#[serde(with = "serde_boxed_bytes_1793")] Box<[u8; WIRE_FNDSA1024_PUBLIC_KEY_LEN]>),
 }
 
 impl WireFinalizerPublicKey {
-    /// Returns the variant discriminant (`0=Bls, 1=MlDsa87, 2=LmsHss`).
+    /// Returns the variant discriminant
+    /// (`0=Bls, 1=MlDsa87, 2=LmsHss, 3=MlDsa65, 4=FnDsa512, 5=FnDsa1024`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
             Self::Bls(_) => 0,
             Self::MlDsa87(_) => 1,
             Self::LmsHss(_) => 2,
+            Self::MlDsa65(_) => 3,
+            Self::FnDsa512(_) => 4,
+            Self::FnDsa1024(_) => 5,
         }
     }
 
-    /// Returns the canonical `ChainSpec.extensions.key_types` name (`"BLS"`, `"MLDSA"`, `"LMS"`).
+    /// Returns the canonical `ChainSpec.extensions.key_types` name
+    /// (`"BLS"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
             Self::Bls(_) => "BLS",
             Self::MlDsa87(_) => "MLDSA",
             Self::LmsHss(_) => "LMS",
+            Self::MlDsa65(_) => "MLDSA65",
+            Self::FnDsa512(_) => "FNDSA512",
+            Self::FnDsa1024(_) => "FNDSA1024",
         }
     }
 
@@ -1697,6 +1854,9 @@ impl WireFinalizerPublicKey {
             Self::Bls(bytes) => bytes,
             Self::MlDsa87(bytes) => bytes.as_slice(),
             Self::LmsHss(bytes) => bytes.as_slice(),
+            Self::MlDsa65(bytes) => bytes.as_slice(),
+            Self::FnDsa512(bytes) => bytes.as_slice(),
+            Self::FnDsa1024(bytes) => bytes.as_slice(),
         }
     }
 
@@ -1714,7 +1874,7 @@ impl WireFinalizerPublicKey {
     pub fn validate_wire_encoding(&self) -> Result<(), CodecError> {
         match self {
             Self::Bls(bytes) => WireBlsPublicKey(*bytes).validate_wire_encoding(),
-            Self::MlDsa87(_) => Ok(()),
+            Self::MlDsa87(_) | Self::MlDsa65(_) | Self::FnDsa512(_) | Self::FnDsa1024(_) => Ok(()),
             Self::LmsHss(bytes) => validate_wire_lms_hss_pk_len(bytes.len()),
         }
     }
@@ -1750,6 +1910,21 @@ impl FcEncode for WireFinalizerPublicKey {
                 writer.write_varuint32(2);
                 writer.write_bytes(bytes)
             }
+            Self::MlDsa65(bytes) => {
+                writer.write_varuint32(3);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
+            Self::FnDsa512(bytes) => {
+                writer.write_varuint32(4);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
+            Self::FnDsa1024(bytes) => {
+                writer.write_varuint32(5);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
         }
     }
 }
@@ -1766,6 +1941,15 @@ impl FcDecode for WireFinalizerPublicKey {
                 validate_wire_lms_hss_pk_len(len)?;
                 Ok(Self::LmsHss(reader.read_exact(len)?.to_vec()))
             }
+            3 => Ok(Self::MlDsa65(Box::new(
+                reader.read_exact_array::<WIRE_MLDSA65_PUBLIC_KEY_LEN>()?,
+            ))),
+            4 => Ok(Self::FnDsa512(Box::new(
+                reader.read_exact_array::<WIRE_FNDSA512_PUBLIC_KEY_LEN>()?,
+            ))),
+            5 => Ok(Self::FnDsa1024(Box::new(
+                reader.read_exact_array::<WIRE_FNDSA1024_PUBLIC_KEY_LEN>()?,
+            ))),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WireFinalizerPublicKey",
                 tag,
@@ -1783,6 +1967,12 @@ pub enum PqQcVoteSignature {
     MlDsa87(#[serde(with = "serde_boxed_bytes_4627")] Box<[u8; WIRE_MLDSA87_SIGNATURE_LEN]>),
     /// Variant index 2: RFC 8554 LMS or 2-level HSS vote signature.
     LmsHss(Vec<u8>),
+    /// Variant index 3: 3,309-byte FIPS 204 ML-DSA-65 vote signature.
+    MlDsa65(#[serde(with = "serde_boxed_bytes_3309")] Box<[u8; WIRE_MLDSA65_SIGNATURE_LEN]>),
+    /// Variant index 4: 666-byte draft FIPS 206 FN-DSA-512 (Falcon-512) vote signature.
+    FnDsa512(#[serde(with = "serde_boxed_bytes_666")] Box<[u8; WIRE_FNDSA512_SIGNATURE_LEN]>),
+    /// Variant index 5: 1,280-byte draft FIPS 206 FN-DSA-1024 (Falcon-1024) vote signature.
+    FnDsa1024(#[serde(with = "serde_boxed_bytes_1280")] Box<[u8; WIRE_FNDSA1024_SIGNATURE_LEN]>),
 }
 
 impl FcEncode for PqQcVoteSignature {
@@ -1802,6 +1992,21 @@ impl FcEncode for PqQcVoteSignature {
                 writer.write_varuint32(2);
                 writer.write_bytes(sig)
             }
+            Self::MlDsa65(sig) => {
+                writer.write_varuint32(3);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::FnDsa512(sig) => {
+                writer.write_varuint32(4);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::FnDsa1024(sig) => {
+                writer.write_varuint32(5);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
         }
     }
 }
@@ -1818,6 +2023,15 @@ impl FcDecode for PqQcVoteSignature {
                 validate_wire_lms_sig_len(len)?;
                 Ok(Self::LmsHss(reader.read_exact(len)?.to_vec()))
             }
+            3 => Ok(Self::MlDsa65(Box::new(
+                reader.read_exact_array::<WIRE_MLDSA65_SIGNATURE_LEN>()?,
+            ))),
+            4 => Ok(Self::FnDsa512(Box::new(
+                reader.read_exact_array::<WIRE_FNDSA512_SIGNATURE_LEN>()?,
+            ))),
+            5 => Ok(Self::FnDsa1024(Box::new(
+                reader.read_exact_array::<WIRE_FNDSA1024_SIGNATURE_LEN>()?,
+            ))),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "PqQcVoteSignature",
                 tag,
@@ -2463,7 +2677,13 @@ macro_rules! define_serde_boxed_bytes {
 }
 
 define_serde_boxed_bytes!(serde_boxed_bytes_56, 56, "56 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_666, 666, "666 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_897, 897, "897 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_1280, 1280, "1280 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_1793, 1793, "1793 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_1952, 1952, "1952 bytes");
 define_serde_boxed_bytes!(serde_boxed_bytes_2592, 2592, "2592 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_3309, 3309, "3309 bytes");
 define_serde_boxed_bytes!(serde_boxed_bytes_4627, 4627, "4627 bytes");
 
 #[cfg(test)]

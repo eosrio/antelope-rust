@@ -24,22 +24,35 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use antelope_crypto::{
+    ANTELOPE_FNDSA512_POP_CTX, ANTELOPE_FNDSA1024_POP_CTX, ANTELOPE_MLDSA65_POP_CTX,
     ANTELOPE_MLDSA87_POP_CTX, BlockSigner, CanonicalCheckMode, CryptoBackend, CryptoError, D_INTR,
-    D_LEAF, D_MESG, D_PBLC, DefaultCryptoBackend, HSS_PUBLIC_KEY_LEN, HssPublicKey, HssSecretState,
-    HssSignature, KeyType, LMS_PUBLIC_KEY_LEN, LmotsParam, LmsParamSet, LmsPublicKey,
-    LmsSecretState, LmsSignature, LmsTreeParam, LocalKeyStore, MLDSA87_PUBLIC_KEY_LEN,
-    MLDSA87_SIGNATURE_LEN, MLKEM_SHARED_SECRET_LEN, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
-    MLKEM1024_CT_LEN, MLKEM1024_EK_LEN, MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature,
-    MlKem768KeyPair, MlKem1024KeyPair, PrivateKey, PublicKey, Signature,
+    D_LEAF, D_MESG, D_PBLC, DefaultCryptoBackend, FNDSA512_PUBLIC_KEY_LEN, FNDSA512_SECRET_KEY_LEN,
+    FNDSA512_SIGNATURE_LEN, FNDSA1024_PUBLIC_KEY_LEN, FNDSA1024_SECRET_KEY_LEN,
+    FNDSA1024_SIGNATURE_LEN, FnDsa512PublicKey, FnDsa512SecretKey, FnDsa512Signature,
+    FnDsa1024PublicKey, FnDsa1024SecretKey, FnDsa1024Signature, HSS_PUBLIC_KEY_LEN, HssPublicKey,
+    HssSecretState, HssSignature, KeyType, LMS_PUBLIC_KEY_LEN, LmotsParam, LmsParamSet,
+    LmsPublicKey, LmsSecretState, LmsSignature, LmsTreeParam, LocalKeyStore,
+    MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN, MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN,
+    MLKEM_SHARED_SECRET_LEN, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM1024_CT_LEN, MLKEM1024_EK_LEN,
+    MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlDsaPublicKey, MlDsaSecretKey,
+    MlDsaSignature, MlKem768KeyPair, MlKem1024KeyPair, PrivateKey, PublicKey, Signature,
     TLS_NAMED_GROUP_X25519MLKEM768, X25519_MLKEM768_CLIENT_SHARE_LEN,
     X25519_MLKEM768_SERVER_SHARE_LEN, X25519_MLKEM768_SHARED_SECRET_LEN,
     X25519_MLKEM1024_CLIENT_SHARE_LEN, X25519_MLKEM1024_SERVER_SHARE_LEN,
     X25519_MLKEM1024_SHARED_SECRET_LEN, X25519MlKem768KeyPair, X25519MlKem1024KeyPair,
-    build_single_leaf_lms_proof, format_ecdsa_public_key, format_public_key, hss_verify,
+    build_single_leaf_lms_proof, fndsa_verify_bytes, fndsa512_public_key_from_str,
+    fndsa512_secret_key_from_str, fndsa512_signature_from_str, fndsa512_verify,
+    fndsa512_verify_pop, fndsa512_wire_signature_from_str, fndsa512_wire_signature_to_str,
+    fndsa1024_public_key_from_str, fndsa1024_secret_key_from_str, fndsa1024_signature_from_str,
+    fndsa1024_verify, fndsa1024_verify_pop, fndsa1024_wire_signature_from_str,
+    fndsa1024_wire_signature_to_str, format_ecdsa_public_key, format_public_key, hss_verify,
     lms_verify, lms_verify_pop, lms_wire_signature_from_str, lms_wire_signature_to_str,
-    mldsa_public_key_from_str, mldsa_secret_key_from_str, mldsa_signature_from_str, mldsa_verify,
-    mldsa_verify_pop, mldsa_wire_signature_from_str, mldsa_wire_signature_to_str,
-    mlkem768_encapsulate, mlkem1024_encapsulate, parse_public_key_str, parse_signature_provider,
+    mldsa_any_verify_bytes, mldsa_public_key_from_str, mldsa_secret_key_from_str,
+    mldsa_signature_from_str, mldsa_verify, mldsa_verify_pop, mldsa_wire_signature_from_str,
+    mldsa_wire_signature_to_str, mldsa65_public_key_from_str, mldsa65_secret_key_from_str,
+    mldsa65_signature_from_str, mldsa65_verify, mldsa65_verify_pop,
+    mldsa65_wire_signature_from_str, mldsa65_wire_signature_to_str, mlkem768_encapsulate,
+    mlkem1024_encapsulate, parse_public_key_str, parse_signature_provider,
     parse_signature_provider_lines, sha256, x25519_mlkem768_encapsulate,
     x25519_mlkem1024_encapsulate,
 };
@@ -47,8 +60,11 @@ use antelope_primitives::{
     BlockExtension, BlockSigningAuthority, BlockSigningAuthorityV0, ChainSpec, DynamicBitset,
     FcDecode, FcEncode, ForkExtensions, KeyWeight, MAX_PQ_QC_BYTES, MAX_WIRE_LMS_SIGNATURE_LEN,
     PqQc, PqQcPolicySig, PqQcSignatureEntry, PqQcVoteSignature, PqQuorumCertificateExtension,
-    QcClaim, WIRE_LMS_PUBLIC_KEY_LEN, WIRE_MLDSA87_PUBLIC_KEY_LEN, WIRE_MLDSA87_SIGNATURE_LEN,
-    WireBlsSignature, WireFinalizerPublicKey, WirePublicKey, WireSignature,
+    QcClaim, WIRE_FNDSA512_PUBLIC_KEY_LEN, WIRE_FNDSA512_SIGNATURE_LEN,
+    WIRE_FNDSA1024_PUBLIC_KEY_LEN, WIRE_FNDSA1024_SIGNATURE_LEN, WIRE_LMS_PUBLIC_KEY_LEN,
+    WIRE_MLDSA65_PUBLIC_KEY_LEN, WIRE_MLDSA65_SIGNATURE_LEN, WIRE_MLDSA87_PUBLIC_KEY_LEN,
+    WIRE_MLDSA87_SIGNATURE_LEN, WireBlsSignature, WireFinalizerPublicKey, WirePublicKey,
+    WireSignature,
 };
 
 fn specs_dir() -> PathBuf {
@@ -208,6 +224,318 @@ fn mldsa87_sign_verify_tamper_pop_codecs_and_backend() {
         backend.recover_key(&digest, &crypto_sig, CanonicalCheckMode::EnforceCanonical),
         Err(CryptoError::UnsupportedKeyType(KeyType::MlDsa))
     ));
+}
+
+#[test]
+fn mldsa65_sign_verify_tamper_pop_codecs_and_backend() {
+    let seed = [0x45u8; 32];
+    let sk1 = MlDsa65SecretKey::generate_from_seed(&seed);
+    let sk2 = MlDsa65SecretKey::generate_from_seed(&seed);
+    assert_eq!(sk1, sk2);
+    assert_eq!(sk1.public_key(), sk2.public_key());
+
+    let rand_a = MlDsa65SecretKey::generate_random();
+    let rand_b = MlDsa65SecretKey::generate_random();
+    assert_ne!(rand_a.public_key(), rand_b.public_key());
+
+    let pk = sk1.public_key();
+    assert_eq!(pk.as_bytes().len(), MLDSA65_PUBLIC_KEY_LEN);
+    assert_eq!(pk.as_bytes().len(), 1952);
+    assert_eq!(pk.key_hint(), *sha256(pk.as_bytes()).as_bytes());
+
+    let msg = b"antelope-pq-mldsa65-transaction-digest";
+    let sig = sk1.sign(msg).expect("ml-dsa-65 sign");
+    assert_eq!(sig.as_bytes().len(), MLDSA65_SIGNATURE_LEN);
+    assert_eq!(sig.as_bytes().len(), 3309);
+    assert!(mldsa65_verify(&pk, msg, &sig).expect("verify valid"));
+    assert!(mldsa_any_verify_bytes(pk.as_bytes(), msg, sig.as_bytes()).expect("unified verify"));
+    assert!(!mldsa65_verify(&pk, b"antelope-pq-mldsa65-tampered", &sig).expect("wrong msg"));
+
+    for pos in [0usize, 32, 1024, MLDSA65_SIGNATURE_LEN - 1] {
+        let mut bad_bytes = *sig.as_bytes();
+        bad_bytes[pos] ^= 0x01;
+        let bad_sig = MlDsa65Signature::from_bytes(bad_bytes);
+        assert!(
+            !mldsa65_verify(&pk, msg, &bad_sig).expect("tampered sig must not error"),
+            "tampered ML-DSA-65 byte at offset {pos} must not verify"
+        );
+    }
+
+    let other_pk = MlDsa65SecretKey::generate_from_seed(&[0x98u8; 32]).public_key();
+    assert!(!mldsa65_verify(&other_pk, msg, &sig).expect("wrong pk"));
+
+    // PoP domain isolation.
+    let pop = sk1.sign_pop().expect("sign pop");
+    assert!(mldsa65_verify_pop(&pk, &pop).expect("verify pop"));
+    assert!(pk.verify_pop(&pop).expect("pk verify_pop"));
+    assert!(!mldsa65_verify_pop(&other_pk, &pop).expect("pop wrong key"));
+    assert!(!mldsa65_verify(&pk, pk.as_bytes(), &pop).expect("pop must not replay"));
+    let normal_sig_over_pk = sk1.sign(pk.as_bytes()).expect("normal sign pk");
+    assert!(!mldsa65_verify_pop(&pk, &normal_sig_over_pk).expect("normal sig must not pass pop"));
+    assert!(!ANTELOPE_MLDSA65_POP_CTX.is_empty());
+    assert_ne!(ANTELOPE_MLDSA65_POP_CTX, ANTELOPE_MLDSA87_POP_CTX);
+
+    // Codecs.
+    let pub_str = pk.to_pub_string();
+    let pvt_str = sk1.to_pvt_string();
+    let raw_sig_str = sig.to_sig_string();
+    let wire_sig_str = mldsa65_wire_signature_to_str(&pk.key_hint(), &sig);
+    assert!(pub_str.starts_with("PUB_MLDSA65_"));
+    assert!(pvt_str.starts_with("PVT_MLDSA65_"));
+    assert!(raw_sig_str.starts_with("SIG_MLDSA65_"));
+    assert!(wire_sig_str.starts_with("SIG_MLDSA65_"));
+    assert_eq!(mldsa65_public_key_from_str(&pub_str).unwrap(), pk);
+    assert_eq!(mldsa65_secret_key_from_str(&pvt_str).unwrap(), sk1);
+    assert_eq!(mldsa65_signature_from_str(&raw_sig_str).unwrap(), sig);
+    let (decoded_hint, decoded_wire_sig) = mldsa65_wire_signature_from_str(&wire_sig_str).unwrap();
+    assert_eq!(decoded_hint, pk.key_hint());
+    assert_eq!(decoded_wire_sig, sig);
+    assert!(mldsa65_public_key_from_str(&corrupt_last_base58_char(&pub_str)).is_err());
+    assert!(mldsa65_secret_key_from_str(&corrupt_last_base58_char(&pvt_str)).is_err());
+
+    // Redacted Debug.
+    let dbg = format!("{sk1:?}");
+    assert!(dbg.contains("redacted"));
+    assert!(!dbg.contains(&pvt_str));
+
+    // DefaultCryptoBackend & Wire round-trip (tag 7).
+    let backend = DefaultCryptoBackend;
+    let wire_pk = pk.to_wire();
+    let wire_sig = sk1.sign_wire(msg).expect("sign_wire");
+    assert_eq!(wire_pk.key_type_tag(), 7);
+    assert_eq!(wire_sig.key_type_tag(), 7);
+    assert_eq!(
+        WirePublicKey::from_fc_bytes_exact(&wire_pk.to_fc_bytes().unwrap(), "mldsa65_pk").unwrap(),
+        wire_pk
+    );
+    assert_eq!(
+        WireSignature::from_fc_bytes_exact(&wire_sig.to_fc_bytes().unwrap(), "mldsa65_sig")
+            .unwrap(),
+        wire_sig
+    );
+    let crypto_pk = PublicKey::try_from(&wire_pk).unwrap();
+    let crypto_sig = Signature::try_from(&wire_sig).unwrap();
+    assert_eq!(crypto_pk.key_type(), KeyType::MlDsa65);
+    assert_eq!(crypto_sig.key_type(), KeyType::MlDsa65);
+    assert!(KeyType::MlDsa65.is_post_quantum());
+    assert!(
+        backend
+            .verify_signature(&crypto_pk, msg, &crypto_sig)
+            .unwrap()
+    );
+    let mut bad_hint = wire_sig.clone();
+    if let WireSignature::MlDsa65 {
+        ref mut key_hint, ..
+    } = bad_hint
+    {
+        key_hint[0] ^= 0xff;
+    }
+    assert!(
+        !backend
+            .verify_signature(&crypto_pk, msg, &Signature::try_from(&bad_hint).unwrap())
+            .unwrap()
+    );
+    assert!(matches!(
+        backend.recover_key(
+            &sha256(msg),
+            &crypto_sig,
+            CanonicalCheckMode::EnforceCanonical
+        ),
+        Err(CryptoError::UnsupportedKeyType(KeyType::MlDsa65))
+    ));
+}
+
+#[test]
+fn fndsa512_and_fndsa1024_sign_verify_tamper_pop_codecs_and_backend() {
+    let backend = DefaultCryptoBackend;
+
+    // 1. FN-DSA-512 (Falcon-512, draft FIPS 206): 897 B pk, 666 B sig, 1,345 B sk.
+    let seed512 = [0x52u8; 32];
+    let sk512_a = FnDsa512SecretKey::generate_from_seed(&seed512);
+    let sk512_b = FnDsa512SecretKey::generate_from_seed(&seed512);
+    assert_eq!(sk512_a, sk512_b);
+    assert_eq!(sk512_a.public_key(), sk512_b.public_key());
+    assert_eq!(sk512_a.secret_bytes().len(), FNDSA512_SECRET_KEY_LEN);
+    assert_eq!(FNDSA512_SECRET_KEY_LEN, 1345);
+    assert_eq!(FNDSA512_PUBLIC_KEY_LEN, 897);
+    assert_eq!(FNDSA512_SIGNATURE_LEN, 666);
+
+    let rand512_a = FnDsa512SecretKey::generate_random();
+    let rand512_b = FnDsa512SecretKey::generate_random();
+    assert_ne!(rand512_a.public_key(), rand512_b.public_key());
+
+    let pk512 = sk512_a.public_key();
+    assert_eq!(pk512.key_hint(), *sha256(pk512.as_bytes()).as_bytes());
+    let msg512 = b"antelope-savanna-fndsa512-vote";
+    let sig512 = sk512_a.sign(msg512).expect("fn-dsa-512 sign");
+    assert_eq!(sig512.as_bytes().len(), 666);
+    assert!(fndsa512_verify(&pk512, msg512, &sig512).unwrap());
+    assert!(fndsa_verify_bytes(pk512.as_bytes(), msg512, sig512.as_bytes()).unwrap());
+    assert!(!fndsa512_verify(&pk512, b"wrong-msg", &sig512).unwrap());
+    assert!(!fndsa512_verify(&rand512_a.public_key(), msg512, &sig512).unwrap());
+
+    // Deterministic signing seed yields exact reproducible signature.
+    let det1 = sk512_a
+        .sign_deterministic(msg512, &[], &[0xabu8; 32])
+        .unwrap();
+    let det2 = sk512_a
+        .sign_deterministic(msg512, &[], &[0xabu8; 32])
+        .unwrap();
+    assert_eq!(det1, det2);
+    assert!(fndsa512_verify(&pk512, msg512, &det1).unwrap());
+
+    for pos in [0usize, 1, 40, 200, FNDSA512_SIGNATURE_LEN - 1] {
+        let mut bad = *sig512.as_bytes();
+        bad[pos] ^= 0x01;
+        let bad_sig = FnDsa512Signature::from_bytes(bad);
+        assert!(
+            !fndsa512_verify(&pk512, msg512, &bad_sig).unwrap(),
+            "tampered FN-DSA-512 byte at {pos} must not verify"
+        );
+    }
+
+    // PoP domain isolation.
+    let pop512 = sk512_a.sign_pop().expect("fndsa512 pop");
+    assert!(fndsa512_verify_pop(&pk512, &pop512).unwrap());
+    assert!(pk512.verify_pop(&pop512).unwrap());
+    assert!(!fndsa512_verify_pop(&rand512_a.public_key(), &pop512).unwrap());
+    assert!(!fndsa512_verify(&pk512, pk512.as_bytes(), &pop512).unwrap());
+    let normal_pk_sig512 = sk512_a.sign(pk512.as_bytes()).unwrap();
+    assert!(!fndsa512_verify_pop(&pk512, &normal_pk_sig512).unwrap());
+    assert!(!ANTELOPE_FNDSA512_POP_CTX.is_empty());
+
+    // Base58+SHA256 codecs & redacted Debug.
+    let pub512 = pk512.to_pub_string();
+    let pvt512 = sk512_a.to_pvt_string();
+    let raw_sig512 = sig512.to_sig_string();
+    let wire_sig512_str = fndsa512_wire_signature_to_str(&pk512.key_hint(), &sig512);
+    assert!(pub512.starts_with("PUB_FNDSA512_"));
+    assert!(pvt512.starts_with("PVT_FNDSA512_"));
+    assert!(raw_sig512.starts_with("SIG_FNDSA512_"));
+    assert!(wire_sig512_str.starts_with("SIG_FNDSA512_"));
+    assert_eq!(fndsa512_public_key_from_str(&pub512).unwrap(), pk512);
+    assert_eq!(fndsa512_secret_key_from_str(&pvt512).unwrap(), sk512_a);
+    assert_eq!(fndsa512_signature_from_str(&raw_sig512).unwrap(), sig512);
+    assert_eq!(
+        fndsa512_wire_signature_from_str(&wire_sig512_str).unwrap(),
+        (pk512.key_hint(), sig512.clone())
+    );
+    assert!(fndsa512_public_key_from_str(&corrupt_last_base58_char(&pub512)).is_err());
+    assert!(fndsa512_secret_key_from_str(&corrupt_last_base58_char(&pvt512)).is_err());
+    assert!(format!("{sk512_a:?}").contains("redacted"));
+    assert!(!format!("{sk512_a:?}").contains(&pvt512));
+
+    // Wire (tag 8) & DefaultCryptoBackend.
+    let wire_pk512 = pk512.to_wire();
+    let wire_sig512 = sk512_a.sign_wire(msg512).unwrap();
+    assert_eq!(wire_pk512.key_type_tag(), 8);
+    assert_eq!(wire_sig512.key_type_tag(), 8);
+    assert_eq!(
+        WirePublicKey::from_fc_bytes_exact(&wire_pk512.to_fc_bytes().unwrap(), "fndsa512_pk")
+            .unwrap(),
+        wire_pk512
+    );
+    assert_eq!(
+        WireSignature::from_fc_bytes_exact(&wire_sig512.to_fc_bytes().unwrap(), "fndsa512_sig")
+            .unwrap(),
+        wire_sig512
+    );
+    let crypto_pk512 = PublicKey::try_from(&wire_pk512).unwrap();
+    let crypto_sig512 = Signature::try_from(&wire_sig512).unwrap();
+    assert_eq!(crypto_pk512.key_type(), KeyType::FnDsa512);
+    assert!(KeyType::FnDsa512.is_post_quantum());
+    assert!(
+        backend
+            .verify_signature(&crypto_pk512, msg512, &crypto_sig512)
+            .unwrap()
+    );
+    let mut bad_hint512 = wire_sig512.clone();
+    if let WireSignature::FnDsa512 {
+        ref mut key_hint, ..
+    } = bad_hint512
+    {
+        key_hint[31] ^= 0x55;
+    }
+    assert!(
+        !backend
+            .verify_signature(
+                &crypto_pk512,
+                msg512,
+                &Signature::try_from(&bad_hint512).unwrap()
+            )
+            .unwrap()
+    );
+
+    // 2. FN-DSA-1024 (Falcon-1024, draft FIPS 206): 1,793 B pk, 1,280 B sig, 2,369 B sk.
+    let seed1024 = [0x64u8; 32];
+    let sk1024_a = FnDsa1024SecretKey::generate_from_seed(&seed1024);
+    let sk1024_b = FnDsa1024SecretKey::generate_from_seed(&seed1024);
+    assert_eq!(sk1024_a, sk1024_b);
+    assert_eq!(sk1024_a.secret_bytes().len(), FNDSA1024_SECRET_KEY_LEN);
+    assert_eq!(FNDSA1024_SECRET_KEY_LEN, 2369);
+    assert_eq!(FNDSA1024_PUBLIC_KEY_LEN, 1793);
+    assert_eq!(FNDSA1024_SIGNATURE_LEN, 1280);
+
+    let pk1024 = sk1024_a.public_key();
+    let msg1024 = b"antelope-savanna-fndsa1024-vote";
+    let sig1024 = sk1024_a.sign(msg1024).expect("fn-dsa-1024 sign");
+    assert_eq!(sig1024.as_bytes().len(), 1280);
+    assert!(fndsa1024_verify(&pk1024, msg1024, &sig1024).unwrap());
+    assert!(fndsa_verify_bytes(pk1024.as_bytes(), msg1024, sig1024.as_bytes()).unwrap());
+    assert!(!fndsa1024_verify(&pk1024, b"wrong-1024", &sig1024).unwrap());
+
+    // Cross-size rejection: FN-DSA-512 sig must fail closed under FN-DSA-1024 pk and vice versa.
+    assert!(fndsa_verify_bytes(pk1024.as_bytes(), msg512, sig512.as_bytes()).is_err());
+    assert!(fndsa_verify_bytes(pk512.as_bytes(), msg1024, sig1024.as_bytes()).is_err());
+
+    let mut bad1024 = *sig1024.as_bytes();
+    bad1024[640] ^= 0x01;
+    assert!(!fndsa1024_verify(&pk1024, msg1024, &FnDsa1024Signature::from_bytes(bad1024)).unwrap());
+
+    let pop1024 = sk1024_a.sign_pop().unwrap();
+    assert!(fndsa1024_verify_pop(&pk1024, &pop1024).unwrap());
+    assert!(!fndsa1024_verify(&pk1024, pk1024.as_bytes(), &pop1024).unwrap());
+    assert!(!ANTELOPE_FNDSA1024_POP_CTX.is_empty());
+    assert_ne!(ANTELOPE_FNDSA512_POP_CTX, ANTELOPE_FNDSA1024_POP_CTX);
+
+    let pub1024 = pk1024.to_pub_string();
+    let pvt1024 = sk1024_a.to_pvt_string();
+    let raw_sig1024 = sig1024.to_sig_string();
+    let wire_sig1024_str = fndsa1024_wire_signature_to_str(&pk1024.key_hint(), &sig1024);
+    assert!(pub1024.starts_with("PUB_FNDSA1024_"));
+    assert!(pvt1024.starts_with("PVT_FNDSA1024_"));
+    assert_eq!(fndsa1024_public_key_from_str(&pub1024).unwrap(), pk1024);
+    assert_eq!(fndsa1024_secret_key_from_str(&pvt1024).unwrap(), sk1024_a);
+    assert_eq!(fndsa1024_signature_from_str(&raw_sig1024).unwrap(), sig1024);
+    assert_eq!(
+        fndsa1024_wire_signature_from_str(&wire_sig1024_str).unwrap(),
+        (pk1024.key_hint(), sig1024)
+    );
+    assert!(format!("{sk1024_a:?}").contains("redacted"));
+
+    let wire_pk1024 = pk1024.to_wire();
+    let wire_sig1024 = sk1024_a.sign_wire(msg1024).unwrap();
+    assert_eq!(wire_pk1024.key_type_tag(), 9);
+    assert_eq!(wire_sig1024.key_type_tag(), 9);
+    assert_eq!(
+        WirePublicKey::from_fc_bytes_exact(&wire_pk1024.to_fc_bytes().unwrap(), "fndsa1024_pk")
+            .unwrap(),
+        wire_pk1024
+    );
+    assert_eq!(
+        WireSignature::from_fc_bytes_exact(&wire_sig1024.to_fc_bytes().unwrap(), "fndsa1024_sig")
+            .unwrap(),
+        wire_sig1024
+    );
+    assert!(
+        backend
+            .verify_signature(
+                &PublicKey::try_from(&wire_pk1024).unwrap(),
+                msg1024,
+                &Signature::try_from(&wire_sig1024).unwrap(),
+            )
+            .unwrap()
+    );
 }
 
 #[test]
@@ -682,6 +1010,71 @@ fn local_key_store_parses_pq_providers_and_signs_hybrid_and_pq_wtmsig_blocks() {
         )
         .expect("verify lms block 2")
     );
+
+    // Also verify ML-DSA-65, FN-DSA-512, and FN-DSA-1024 providers & WTMsig signing in LocalKeyStore!
+    let m65_sk = MlDsa65SecretKey::generate_from_seed(&[0x55u8; 32]);
+    let f512_sk = FnDsa512SecretKey::generate_from_seed(&[0x66u8; 32]);
+    let f1024_sk = FnDsa1024SecretKey::generate_from_seed(&[0x77u8; 32]);
+
+    for (pub_s, pvt_s, wire_pk) in [
+        (
+            m65_sk.public_key().to_pub_string(),
+            m65_sk.to_pvt_string(),
+            m65_sk.public_key().to_wire(),
+        ),
+        (
+            f512_sk.public_key().to_pub_string(),
+            f512_sk.to_pvt_string(),
+            f512_sk.public_key().to_wire(),
+        ),
+        (
+            f1024_sk.public_key().to_pub_string(),
+            f1024_sk.to_pvt_string(),
+            f1024_sk.public_key().to_wire(),
+        ),
+    ] {
+        assert_eq!(parse_public_key_str(&pub_s).unwrap(), wire_pk);
+        assert_eq!(format_public_key(&wire_pk).unwrap(), pub_s);
+        let entry = parse_signature_provider(&format!("{pub_s}=KEY:{pvt_s}")).unwrap();
+        store.insert_provider_entry(entry);
+    }
+
+    let pq3_auth = BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+        threshold: 3,
+        keys: vec![
+            KeyWeight {
+                key: m65_sk.public_key().to_wire(),
+                weight: 1,
+            },
+            KeyWeight {
+                key: f512_sk.public_key().to_wire(),
+                weight: 1,
+            },
+            KeyWeight {
+                key: f1024_sk.public_key().to_wire(),
+                weight: 1,
+            },
+        ],
+    });
+    assert!(store.can_satisfy(&pq3_auth));
+    let block_id_pq3 = sha256(b"pq-devnet-block-m65-f512-f1024");
+    let sigs_pq3 = store.sign_block_id(&block_id_pq3, &pq3_auth).unwrap();
+    assert_eq!(sigs_pq3.len(), 3);
+    for (wire_pk, wire_sig) in [
+        (m65_sk.public_key().to_wire(), &sigs_pq3[0]),
+        (f512_sk.public_key().to_wire(), &sigs_pq3[1]),
+        (f1024_sk.public_key().to_wire(), &sigs_pq3[2]),
+    ] {
+        assert!(
+            backend
+                .verify_signature(
+                    &PublicKey::try_from(&wire_pk).unwrap(),
+                    block_id_pq3.as_bytes(),
+                    &Signature::try_from(wire_sig).unwrap(),
+                )
+                .unwrap()
+        );
+    }
 }
 
 #[test]
@@ -841,9 +1234,41 @@ fn wire_types_and_dual_policy_dedup_pq_qc_fc_round_trip() {
     // Confirm constant guards are sane.
     assert_eq!(WIRE_MLDSA87_PUBLIC_KEY_LEN, 2592);
     assert_eq!(WIRE_MLDSA87_SIGNATURE_LEN, 4627);
+    assert_eq!(WIRE_MLDSA65_PUBLIC_KEY_LEN, 1952);
+    assert_eq!(WIRE_MLDSA65_SIGNATURE_LEN, 3309);
+    assert_eq!(WIRE_FNDSA512_PUBLIC_KEY_LEN, 897);
+    assert_eq!(WIRE_FNDSA512_SIGNATURE_LEN, 666);
+    assert_eq!(WIRE_FNDSA1024_PUBLIC_KEY_LEN, 1793);
+    assert_eq!(WIRE_FNDSA1024_SIGNATURE_LEN, 1280);
     assert_eq!(WIRE_LMS_PUBLIC_KEY_LEN, 56);
     const {
         assert!(MAX_WIRE_LMS_SIGNATURE_LEN >= 16 * 1024);
+    }
+
+    // Also verify new WireFinalizerPublicKey tags (3=MlDsa65, 4=FnDsa512, 5=FnDsa1024) round-trip.
+    let m65_sk = MlDsa65SecretKey::generate_from_seed(&[0x65u8; 32]);
+    let f512_sk = FnDsa512SecretKey::generate_from_seed(&[0x51u8; 32]);
+    let f1024_sk = FnDsa1024SecretKey::generate_from_seed(&[0x10u8; 32]);
+    for (fpk, expected_tag) in [
+        (
+            WireFinalizerPublicKey::MlDsa65(m65_sk.public_key().into_boxed()),
+            3u32,
+        ),
+        (
+            WireFinalizerPublicKey::FnDsa512(f512_sk.public_key().into_boxed()),
+            4u32,
+        ),
+        (
+            WireFinalizerPublicKey::FnDsa1024(f1024_sk.public_key().into_boxed()),
+            5u32,
+        ),
+    ] {
+        assert_eq!(fpk.key_type_tag(), expected_tag);
+        let bytes = fpk.to_fc_bytes().unwrap();
+        assert_eq!(
+            WireFinalizerPublicKey::from_fc_bytes_exact(&bytes, "fpk").unwrap(),
+            fpk
+        );
     }
 }
 
@@ -861,8 +1286,25 @@ fn pq_devnet_spec_parses_and_stays_strictly_isolated_from_vaulta_and_existing_sp
     assert_eq!(pq_spec.identity.system_account.to_string(), "eosio");
     assert_eq!(pq_spec.identity.default_key_prefix, "PUB_");
 
-    // PQ devnet enables K1/R1/WA/BLS + MLDSA/ML-DSA-87 + LMS/HSS.
-    for kt in ["K1", "R1", "WA", "BLS", "MLDSA", "ML-DSA-87", "LMS", "HSS"] {
+    // PQ devnet enables K1/R1/WA/BLS + MLDSA/ML-DSA-87 + MLDSA65/ML-DSA-65 + LMS/HSS + FNDSA512/1024.
+    for kt in [
+        "K1",
+        "R1",
+        "WA",
+        "BLS",
+        "MLDSA",
+        "ML-DSA-87",
+        "MLDSA65",
+        "ML-DSA-65",
+        "LMS",
+        "HSS",
+        "FNDSA512",
+        "FN-DSA-512",
+        "FALCON-512",
+        "FNDSA1024",
+        "FN-DSA-1024",
+        "FALCON-1024",
+    ] {
         assert!(
             pq_spec.supports_key_type(kt),
             "pq-devnet should support {kt}"
@@ -870,20 +1312,16 @@ fn pq_devnet_spec_parses_and_stays_strictly_isolated_from_vaulta_and_existing_sp
     }
     assert!(!pq_spec.supports_key_type("EM"));
     assert!(!pq_spec.supports_key_type("ED"));
-    assert!(
-        pq_spec
-            .extensions
-            .custom_intrinsics
-            .iter()
-            .any(|s| s == "mldsa_verify")
-    );
-    assert!(
-        pq_spec
-            .extensions
-            .custom_intrinsics
-            .iter()
-            .any(|s| s == "lms_verify")
-    );
+    for intrinsic in ["mldsa_verify", "lms_verify", "fndsa_verify"] {
+        assert!(
+            pq_spec
+                .extensions
+                .custom_intrinsics
+                .iter()
+                .any(|s| s == intrinsic),
+            "pq-devnet should enable {intrinsic}"
+        );
+    }
     assert!(
         pq_spec
             .extensions
@@ -899,7 +1337,7 @@ fn pq_devnet_spec_parses_and_stays_strictly_isolated_from_vaulta_and_existing_sp
             .any(|s| s == "pq_savanna_finality")
     );
 
-    // Non-Goal #2 isolation: vaulta.toml and ALL existing public chain specs strictly reject PQ keys!
+    // Non-Goal #2 isolation: vaulta.toml and ALL existing public chain specs strictly reject ALL PQ keys!
     for existing in [
         "vaulta.toml",
         "telos.toml",
@@ -908,7 +1346,18 @@ fn pq_devnet_spec_parses_and_stays_strictly_isolated_from_vaulta_and_existing_sp
     ] {
         let spec = ChainSpec::from_toml_file(dir.join(existing))
             .unwrap_or_else(|e| panic!("failed to parse {existing}: {e}"));
-        for pq_kt in ["MLDSA", "ML-DSA-87", "LMS", "HSS"] {
+        for pq_kt in [
+            "MLDSA",
+            "ML-DSA-87",
+            "MLDSA65",
+            "ML-DSA-65",
+            "LMS",
+            "HSS",
+            "FNDSA512",
+            "FN-DSA-512",
+            "FNDSA1024",
+            "FN-DSA-1024",
+        ] {
             assert!(
                 !spec.supports_key_type(pq_kt),
                 "Non-Goal #2 violation: existing spec {existing} must NOT enable {pq_kt}"
@@ -922,7 +1371,18 @@ fn pq_devnet_spec_parses_and_stays_strictly_isolated_from_vaulta_and_existing_sp
     assert!(empty_ext.supports_key_type("R1"));
     assert!(empty_ext.supports_key_type("WA"));
     assert!(empty_ext.supports_key_type("BLS"));
-    for disallowed in ["EM", "ED", "MLDSA", "ML-DSA-87", "LMS", "HSS"] {
+    for disallowed in [
+        "EM",
+        "ED",
+        "MLDSA",
+        "ML-DSA-87",
+        "MLDSA65",
+        "ML-DSA-65",
+        "LMS",
+        "HSS",
+        "FNDSA512",
+        "FNDSA1024",
+    ] {
         assert!(!empty_ext.supports_key_type(disallowed));
     }
 }
@@ -983,7 +1443,143 @@ fn measure_15_of_21_savanna_pq_qc_wire_sizes_and_verify_timings() {
     }
     let mldsa_verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. LMS_SHA256_M32_H25 W4 (15-of-21 real RFC 8554 2,988 B signatures)
+    // 2. ML-DSA-65 (15-of-21)
+    let m65_keys: Vec<MlDsa65SecretKey> = (0u8..QUORUM as u8)
+        .map(|i| MlDsa65SecretKey::generate_from_seed(&[i.wrapping_add(0x20); 32]))
+        .collect();
+    let m65_pks: Vec<MlDsa65PublicKey> =
+        m65_keys.iter().map(MlDsa65SecretKey::public_key).collect();
+    let m65_entries: Vec<PqQcSignatureEntry> = m65_keys
+        .iter()
+        .zip(m65_pks.iter())
+        .map(|(sk, pk)| {
+            let sig = sk.sign(finality_digest.as_bytes()).expect("mldsa65 sign");
+            PqQcSignatureEntry {
+                key_hint: pk.key_hint(),
+                signature: PqQcVoteSignature::MlDsa65(sig.into_boxed()),
+            }
+        })
+        .collect();
+    let m65_qc = PqQc {
+        block_num: 1000,
+        active_policy_sig: PqQcPolicySig {
+            strong_votes: Some(strong_bits.clone()),
+            weak_votes: None,
+            bls_aggregate_sig: None,
+            signature_indices: (0..QUORUM as u16).collect(),
+        },
+        pending_policy_sig: None,
+        signatures: m65_entries,
+    };
+    let m65_wire = BlockExtension::PqQuorumCertificate(Box::new(PqQuorumCertificateExtension {
+        qc: m65_qc.clone(),
+    }))
+    .to_extension()
+    .expect("encode mldsa65 qc");
+
+    let t0 = Instant::now();
+    for (pk, entry) in m65_pks.iter().zip(m65_qc.signatures.iter()) {
+        let PqQcVoteSignature::MlDsa65(ref sig_bytes) = entry.signature else {
+            unreachable!()
+        };
+        let sig = MlDsa65Signature::from_boxed(sig_bytes.clone());
+        assert!(mldsa65_verify(pk, finality_digest.as_bytes(), &sig).expect("mldsa65 verify"));
+    }
+    let m65_verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. FN-DSA-512 (Falcon-512, 15-of-21)
+    let f512_keys: Vec<FnDsa512SecretKey> = (0u8..QUORUM as u8)
+        .map(|i| FnDsa512SecretKey::generate_from_seed(&[i.wrapping_add(0x30); 32]))
+        .collect();
+    let f512_pks: Vec<FnDsa512PublicKey> = f512_keys
+        .iter()
+        .map(FnDsa512SecretKey::public_key)
+        .collect();
+    let f512_entries: Vec<PqQcSignatureEntry> = f512_keys
+        .iter()
+        .zip(f512_pks.iter())
+        .map(|(sk, pk)| {
+            let sig = sk.sign(finality_digest.as_bytes()).expect("fndsa512 sign");
+            PqQcSignatureEntry {
+                key_hint: pk.key_hint(),
+                signature: PqQcVoteSignature::FnDsa512(sig.into_boxed()),
+            }
+        })
+        .collect();
+    let f512_qc = PqQc {
+        block_num: 1000,
+        active_policy_sig: PqQcPolicySig {
+            strong_votes: Some(strong_bits.clone()),
+            weak_votes: None,
+            bls_aggregate_sig: None,
+            signature_indices: (0..QUORUM as u16).collect(),
+        },
+        pending_policy_sig: None,
+        signatures: f512_entries,
+    };
+    let f512_wire = BlockExtension::PqQuorumCertificate(Box::new(PqQuorumCertificateExtension {
+        qc: f512_qc.clone(),
+    }))
+    .to_extension()
+    .expect("encode fndsa512 qc");
+
+    let t0 = Instant::now();
+    for (pk, entry) in f512_pks.iter().zip(f512_qc.signatures.iter()) {
+        let PqQcVoteSignature::FnDsa512(ref sig_bytes) = entry.signature else {
+            unreachable!()
+        };
+        let sig = FnDsa512Signature::from_boxed(sig_bytes.clone());
+        assert!(fndsa512_verify(pk, finality_digest.as_bytes(), &sig).expect("fndsa512 verify"));
+    }
+    let f512_verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. FN-DSA-1024 (Falcon-1024, 15-of-21)
+    let f1024_keys: Vec<FnDsa1024SecretKey> = (0u8..QUORUM as u8)
+        .map(|i| FnDsa1024SecretKey::generate_from_seed(&[i.wrapping_add(0x50); 32]))
+        .collect();
+    let f1024_pks: Vec<FnDsa1024PublicKey> = f1024_keys
+        .iter()
+        .map(FnDsa1024SecretKey::public_key)
+        .collect();
+    let f1024_entries: Vec<PqQcSignatureEntry> = f1024_keys
+        .iter()
+        .zip(f1024_pks.iter())
+        .map(|(sk, pk)| {
+            let sig = sk.sign(finality_digest.as_bytes()).expect("fndsa1024 sign");
+            PqQcSignatureEntry {
+                key_hint: pk.key_hint(),
+                signature: PqQcVoteSignature::FnDsa1024(sig.into_boxed()),
+            }
+        })
+        .collect();
+    let f1024_qc = PqQc {
+        block_num: 1000,
+        active_policy_sig: PqQcPolicySig {
+            strong_votes: Some(strong_bits.clone()),
+            weak_votes: None,
+            bls_aggregate_sig: None,
+            signature_indices: (0..QUORUM as u16).collect(),
+        },
+        pending_policy_sig: None,
+        signatures: f1024_entries,
+    };
+    let f1024_wire = BlockExtension::PqQuorumCertificate(Box::new(PqQuorumCertificateExtension {
+        qc: f1024_qc.clone(),
+    }))
+    .to_extension()
+    .expect("encode fndsa1024 qc");
+
+    let t0 = Instant::now();
+    for (pk, entry) in f1024_pks.iter().zip(f1024_qc.signatures.iter()) {
+        let PqQcVoteSignature::FnDsa1024(ref sig_bytes) = entry.signature else {
+            unreachable!()
+        };
+        let sig = FnDsa1024Signature::from_boxed(sig_bytes.clone());
+        assert!(fndsa1024_verify(pk, finality_digest.as_bytes(), &sig).expect("fndsa1024 verify"));
+    }
+    let f1024_verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 5. LMS_SHA256_M32_H25 W4 (15-of-21 real RFC 8554 2,988 B signatures)
     let (lms_w4_pks, lms_w4_qc, lms_w4_wire, lms_w4_verify_ms) = benchmark_lms_15_of_21(
         LmsParamSet::H25_W4,
         &strong_bits,
@@ -992,7 +1588,7 @@ fn measure_15_of_21_savanna_pq_qc_wire_sizes_and_verify_timings() {
     assert_eq!(lms_w4_pks.len(), QUORUM);
     assert_eq!(lms_w4_qc.unique_signature_count(), QUORUM);
 
-    // 3. LMS_SHA256_M32_H25 W8 (15-of-21 real RFC 8554 1,932 B signatures)
+    // 6. LMS_SHA256_M32_H25 W8 (15-of-21 real RFC 8554 1,932 B signatures)
     let (lms_w8_pks, lms_w8_qc, lms_w8_wire, lms_w8_verify_ms) = benchmark_lms_15_of_21(
         LmsParamSet::H25_W8,
         &strong_bits,
@@ -1003,27 +1599,45 @@ fn measure_15_of_21_savanna_pq_qc_wire_sizes_and_verify_timings() {
 
     println!(
         "\n=== Measured 15-of-21 Savanna PQ QC Benchmarks (1 MiB block budget) ===\n\
-         ML-DSA-87           : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.2} ms\n\
-         LMS H25 W4 (2988 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.2} ms\n\
-         LMS H25 W8 (1932 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.2} ms",
-        mldsa_wire.data.len(),
-        mldsa_wire.data.len() as f64 / 1024.0,
-        (mldsa_wire.data.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
-        mldsa_verify_ms,
-        lms_w4_wire.len(),
-        lms_w4_wire.len() as f64 / 1024.0,
-        (lms_w4_wire.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
-        lms_w4_verify_ms,
+         FN-DSA-512  (666 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.3} ms\n\
+         FN-DSA-1024(1280 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.3} ms\n\
+         LMS H25 W8 (1932 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.3} ms\n\
+         LMS H25 W4 (2988 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.3} ms\n\
+         ML-DSA-65  (3309 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.3} ms\n\
+         ML-DSA-87  (4627 B) : {:>6} B ({:>5.2} KiB, {:>4.2}% of 1 MiB) | 15-sig verify (1c): {:>7.3} ms",
+        f512_wire.data.len(),
+        f512_wire.data.len() as f64 / 1024.0,
+        (f512_wire.data.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
+        f512_verify_ms,
+        f1024_wire.data.len(),
+        f1024_wire.data.len() as f64 / 1024.0,
+        (f1024_wire.data.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
+        f1024_verify_ms,
         lms_w8_wire.len(),
         lms_w8_wire.len() as f64 / 1024.0,
         (lms_w8_wire.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
         lms_w8_verify_ms,
+        lms_w4_wire.len(),
+        lms_w4_wire.len() as f64 / 1024.0,
+        (lms_w4_wire.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
+        lms_w4_verify_ms,
+        m65_wire.data.len(),
+        m65_wire.data.len() as f64 / 1024.0,
+        (m65_wire.data.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
+        m65_verify_ms,
+        mldsa_wire.data.len(),
+        mldsa_wire.data.len() as f64 / 1024.0,
+        (mldsa_wire.data.len() as f64 / BLOCK_BUDGET_BYTES) * 100.0,
+        mldsa_verify_ms,
     );
 
-    // Sanity bounds matching docs/research/pqc-cnsa2-migration.md §4.3:
-    assert!((69_000..=71_000).contains(&mldsa_wire.data.len()));
-    assert!((44_500..=46_500).contains(&lms_w4_wire.len()));
+    // Sanity bounds for all 6 schemes:
+    assert!((10_000..=11_000).contains(&f512_wire.data.len()));
+    assert!((19_000..=20_500).contains(&f1024_wire.data.len()));
     assert!((29_000..=31_000).contains(&lms_w8_wire.len()));
+    assert!((44_500..=46_500).contains(&lms_w4_wire.len()));
+    assert!((49_500..=51_000).contains(&m65_wire.data.len()));
+    assert!((69_000..=71_000).contains(&mldsa_wire.data.len()));
 }
 
 fn benchmark_lms_15_of_21(

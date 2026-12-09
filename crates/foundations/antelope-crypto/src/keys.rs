@@ -13,8 +13,11 @@ use crate::ecdsa::{
     ED_WIRE_SIGNATURE_LEN, ED25519_SIGNATURE_LEN, recover_ed, recover_em, recover_k1, recover_r1,
     recover_webauthn, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
 };
+use crate::fndsa::{
+    FnDsa512PublicKey, FnDsa1024PublicKey, fndsa512_verify_bytes, fndsa1024_verify_bytes,
+};
 use crate::lms::{LmsPublicKey, lms_verify_bytes};
-use crate::mldsa::{MlDsaPublicKey, mldsa_verify_bytes};
+use crate::mldsa::{MlDsa65PublicKey, MlDsaPublicKey, mldsa_verify_bytes, mldsa65_verify_bytes};
 
 /// Uncompressed little-endian non-Montgomery affine G1 byte length in Spring (`bls_public_key.cpp:15-20`).
 pub const BLS_PUBLIC_KEY_LEN: usize = 96;
@@ -94,6 +97,12 @@ pub enum KeyType {
     MlDsa,
     /// CNSA 2.0 post-quantum RFC 8554 stateful `LMS` / `HSS` (`PUB_LMS_` / `SIG_LMS_`, variant index 6).
     Lms,
+    /// Post-quantum FIPS 204 `ML-DSA-65` (`PUB_MLDSA65_` / `SIG_MLDSA65_`, variant index 7).
+    MlDsa65,
+    /// Experimental draft FIPS 206 `FN-DSA-512` (`PUB_FNDSA512_` / `SIG_FNDSA512_`, variant index 8).
+    FnDsa512,
+    /// Experimental draft FIPS 206 `FN-DSA-1024` (`PUB_FNDSA1024_` / `SIG_FNDSA1024_`, variant index 9).
+    FnDsa1024,
 }
 
 impl KeyType {
@@ -103,16 +112,19 @@ impl KeyType {
         matches!(self, Self::K1 | Self::R1 | Self::WebAuthn | Self::Bls)
     }
 
-    /// Returns `true` for fork-only or post-quantum key extensions (`Em`, `Ed`, `MlDsa`, `Lms`).
+    /// Returns `true` for fork-only or post-quantum key extensions.
     #[must_use]
     pub const fn is_fork_extension(self) -> bool {
         !self.is_core_antelope()
     }
 
-    /// Returns `true` for CNSA 2.0 post-quantum key types (`MlDsa`, `Lms`).
+    /// Returns `true` for post-quantum key types (`MlDsa`, `Lms`, `MlDsa65`, `FnDsa512`, `FnDsa1024`).
     #[must_use]
     pub const fn is_post_quantum(self) -> bool {
-        matches!(self, Self::MlDsa | Self::Lms)
+        matches!(
+            self,
+            Self::MlDsa | Self::Lms | Self::MlDsa65 | Self::FnDsa512 | Self::FnDsa1024
+        )
     }
 }
 
@@ -297,6 +309,12 @@ pub enum PublicKey {
     MlDsa(MlDsaPublicKey),
     /// CNSA 2.0 RFC 8554 `LMS` public key (`56` bytes).
     Lms(LmsPublicKey),
+    /// FIPS 204 `ML-DSA-65` public key (`1,952` bytes).
+    MlDsa65(MlDsa65PublicKey),
+    /// Draft FIPS 206 `FN-DSA-512` public key (`897` bytes).
+    FnDsa512(FnDsa512PublicKey),
+    /// Draft FIPS 206 `FN-DSA-1024` public key (`1,793` bytes).
+    FnDsa1024(FnDsa1024PublicKey),
 }
 
 impl PublicKey {
@@ -312,6 +330,9 @@ impl PublicKey {
             Self::Ed(_) => KeyType::Ed,
             Self::MlDsa(_) => KeyType::MlDsa,
             Self::Lms(_) => KeyType::Lms,
+            Self::MlDsa65(_) => KeyType::MlDsa65,
+            Self::FnDsa512(_) => KeyType::FnDsa512,
+            Self::FnDsa1024(_) => KeyType::FnDsa1024,
         }
     }
 }
@@ -336,6 +357,19 @@ impl TryFrom<&WirePublicKey> for PublicKey {
                     }
                 })
             }
+            WirePublicKey::MlDsa65(bytes) => {
+                Ok(Self::MlDsa65(MlDsa65PublicKey::from_boxed(bytes.clone())))
+            }
+            WirePublicKey::FnDsa512(bytes) => FnDsa512PublicKey::from_slice(bytes.as_slice())
+                .map(Self::FnDsa512)
+                .map_err(|_| CodecError::InvalidValue {
+                    reason: "invalid FN-DSA-512 wire public key encoding",
+                }),
+            WirePublicKey::FnDsa1024(bytes) => FnDsa1024PublicKey::from_slice(bytes.as_slice())
+                .map(Self::FnDsa1024)
+                .map_err(|_| CodecError::InvalidValue {
+                    reason: "invalid FN-DSA-1024 wire public key encoding",
+                }),
         }
     }
 }
@@ -359,6 +393,12 @@ pub enum Signature {
     MlDsa(Vec<u8>),
     /// CNSA 2.0 `LMS` / 2-level `HSS` signature payload (raw or `key_hint || sig`).
     Lms(Vec<u8>),
+    /// FIPS 204 `ML-DSA-65` signature payload (`3,309` B raw or `3,341` B `key_hint || sig`).
+    MlDsa65(Vec<u8>),
+    /// Draft FIPS 206 `FN-DSA-512` signature payload (`666` B raw or `698` B `key_hint || sig`).
+    FnDsa512(Vec<u8>),
+    /// Draft FIPS 206 `FN-DSA-1024` signature payload (`1,280` B raw or `1,312` B `key_hint || sig`).
+    FnDsa1024(Vec<u8>),
 }
 
 impl Signature {
@@ -374,6 +414,9 @@ impl Signature {
             Self::Ed(_) => KeyType::Ed,
             Self::MlDsa(_) => KeyType::MlDsa,
             Self::Lms(_) => KeyType::Lms,
+            Self::MlDsa65(_) => KeyType::MlDsa65,
+            Self::FnDsa512(_) => KeyType::FnDsa512,
+            Self::FnDsa1024(_) => KeyType::FnDsa1024,
         }
     }
 }
@@ -399,6 +442,24 @@ impl TryFrom<&WireSignature> for Signature {
                 payload.extend_from_slice(key_hint);
                 payload.extend_from_slice(sig);
                 Ok(Self::Lms(payload))
+            }
+            WireSignature::MlDsa65 { key_hint, sig } => {
+                let mut payload = Vec::with_capacity(key_hint.len() + sig.len());
+                payload.extend_from_slice(key_hint);
+                payload.extend_from_slice(sig.as_slice());
+                Ok(Self::MlDsa65(payload))
+            }
+            WireSignature::FnDsa512 { key_hint, sig } => {
+                let mut payload = Vec::with_capacity(key_hint.len() + sig.len());
+                payload.extend_from_slice(key_hint);
+                payload.extend_from_slice(sig.as_slice());
+                Ok(Self::FnDsa512(payload))
+            }
+            WireSignature::FnDsa1024 { key_hint, sig } => {
+                let mut payload = Vec::with_capacity(key_hint.len() + sig.len());
+                payload.extend_from_slice(key_hint);
+                payload.extend_from_slice(sig.as_slice());
+                Ok(Self::FnDsa1024(payload))
             }
         }
     }
@@ -502,6 +563,9 @@ impl CryptoBackend for DefaultCryptoBackend {
             Signature::Bls(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Bls)),
             Signature::MlDsa(_) => Err(CryptoError::UnsupportedKeyType(KeyType::MlDsa)),
             Signature::Lms(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Lms)),
+            Signature::MlDsa65(_) => Err(CryptoError::UnsupportedKeyType(KeyType::MlDsa65)),
+            Signature::FnDsa512(_) => Err(CryptoError::UnsupportedKeyType(KeyType::FnDsa512)),
+            Signature::FnDsa1024(_) => Err(CryptoError::UnsupportedKeyType(KeyType::FnDsa1024)),
         }
     }
 
@@ -543,6 +607,15 @@ impl CryptoBackend for DefaultCryptoBackend {
             }
             (PublicKey::Lms(pk), Signature::Lms(sig)) => {
                 lms_verify_bytes(&pk.to_bytes(), message, sig)
+            }
+            (PublicKey::MlDsa65(pk), Signature::MlDsa65(sig)) => {
+                mldsa65_verify_bytes(pk.as_bytes(), message, sig)
+            }
+            (PublicKey::FnDsa512(pk), Signature::FnDsa512(sig)) => {
+                fndsa512_verify_bytes(pk.as_bytes(), message, sig)
+            }
+            (PublicKey::FnDsa1024(pk), Signature::FnDsa1024(sig)) => {
+                fndsa1024_verify_bytes(pk.as_bytes(), message, sig)
             }
             _ => Err(CryptoError::InvalidSignature {
                 reason: "public key and signature algorithm mismatch",

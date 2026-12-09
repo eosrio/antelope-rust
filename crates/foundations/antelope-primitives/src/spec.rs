@@ -71,7 +71,10 @@ pub struct ForkExtensions {
 fn canonical_key_type_alias(key_type: &str) -> Option<&'static str> {
     match key_type.to_ascii_uppercase().as_str() {
         "WA" | "WEBAUTHN" => Some("WA"),
-        "MLDSA" | "ML-DSA-87" => Some("MLDSA"),
+        "MLDSA" | "ML-DSA-87" | "MLDSA87" => Some("MLDSA"),
+        "MLDSA65" | "ML-DSA-65" => Some("MLDSA65"),
+        "FNDSA512" | "FN-DSA-512" | "FALCON512" | "FALCON-512" => Some("FNDSA512"),
+        "FNDSA1024" | "FN-DSA-1024" | "FALCON1024" | "FALCON-1024" => Some("FNDSA1024"),
         "LMS" | "HSS" => Some("LMS"),
         _ => None,
     }
