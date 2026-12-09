@@ -4,6 +4,7 @@
 //! node runtime, auxiliary HTTP RPC block client, Savanna light-client, replay CLI, and live
 //! tip shadowing harness).
 
+pub mod account_system_rows;
 mod block_gate;
 pub mod block_log;
 pub mod block_log_spring;

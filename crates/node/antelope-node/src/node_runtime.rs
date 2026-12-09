@@ -50,6 +50,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::account_system_rows::{AccountDetails, AccountDetailsQuery, read_account_details};
 use crate::block_gate::{
     BlockGate, GateAdmission, HeaderPrecheck, InFlightToken, InFlightWait,
     precheck_header_against_parent,
@@ -75,6 +76,7 @@ use crate::ha_mesh::{
 use crate::http_api::{
     ActionProofResponse, ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle,
     HttpApiServer, LightBootstrapLookup, LightBootstrapResponse, SnapshotCreatedInfo,
+    SpringRpcError,
 };
 use crate::monitor::{
     ActionSample, BlockLogBoundsFn, BlockTelemetryInput, ForkTreeView, MonitorConfig,
@@ -1256,12 +1258,13 @@ enum WriterCommand {
         output_path: Option<PathBuf>,
         reply: std_mpsc::SyncSender<Result<(SnapshotExportSummary, i64)>>,
     },
-    ChainInfoSync {
-        reply: std_mpsc::SyncSender<Result<ChainInfoSnapshot, ChainError>>,
-    },
     GetAccountSync {
         account: Name,
         reply: std_mpsc::SyncSender<Result<Option<AccountQueryInfo>, ChainError>>,
+    },
+    GetAccountDetailsSync {
+        query: AccountDetailsQuery,
+        reply: std_mpsc::SyncSender<Result<Option<AccountDetails>, ChainError>>,
     },
     GetAbiSync {
         account: Name,
@@ -1337,6 +1340,19 @@ enum WriterCommand {
     TrxTimeLimitsForTest {
         reply: oneshot::Sender<(u64, u64)>,
     },
+    /// Test-only stall: the writer reports `entered`, then blocks until `release` fires or is
+    /// dropped (PRR-045 regression tests).
+    #[cfg(test)]
+    BlockForTest {
+        entered: oneshot::Sender<()>,
+        release: std_mpsc::Receiver<()>,
+    },
+    /// Test-only probe: every `get_info` head published while `get_block` could not serve it
+    /// yet (PRR-045 regression tests).
+    #[cfg(test)]
+    UnservableChainInfoHeadsForTest {
+        reply: oneshot::Sender<Vec<(u32, Checksum256)>>,
+    },
 }
 
 /// Dispatch client wrapping a bounded `std::sync::mpsc::SyncSender` to the dedicated
@@ -1350,7 +1366,14 @@ struct WriterClient {
     spec: Arc<ChainSpec>,
     fast_path_counters: Arc<FastPathCounters>,
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
+    /// `/v1/chain/get_info` snapshot published by the writer (PRR-045).
+    published_chain_info: PublishedChainInfo,
 }
+
+/// `/v1/chain/get_info` snapshot the chain writer republishes with every new head, so the
+/// HTTP API serves `get_info` without a writer round trip (PRR-045, Spring `get_info_db`).
+/// `None` until the writer finishes startup.
+type PublishedChainInfo = Arc<RwLock<Option<Arc<ChainInfoSnapshot>>>>;
 
 /// One inbound peer block queued for the chain writer (PRR-047, PRR-050).
 struct InboundBlockItem {
@@ -2495,9 +2518,21 @@ impl ChainApiService for RuntimeChainApiService {
         self.timing
     }
 
+    /// Served from the snapshot the writer publishes with each new head, never through the
+    /// writer queue, so a busy writer cannot time it out (PRR-045). As with Spring's
+    /// `get_info_db`, it reflects the last accepted block.
     fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
-        self.call_sync(|reply| WriterCommand::ChainInfoSync { reply })?
-            .map_err(ApiError::from)
+        let published = self
+            .writer
+            .published_chain_info
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        published.map(|info| (*info).clone()).ok_or_else(|| {
+            ApiError::Spring(SpringRpcError::ServiceUnavailable(
+                "chain info is not available until the chain writer has started".into(),
+            ))
+        })
     }
 
     fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
@@ -2542,6 +2577,16 @@ impl ChainApiService for RuntimeChainApiService {
             .call_sync(|reply| WriterCommand::GetAccountSync { account, reply })?
             .map_err(ApiError::from)?;
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
+    }
+
+    /// One writer job reads the account, its `eosio.any` links and the system contract rows
+    /// from the same head (PRR-064).
+    fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
+        let query = *query;
+        let maybe = self
+            .call_sync(|reply| WriterCommand::GetAccountDetailsSync { query, reply })?
+            .map_err(ApiError::from)?;
+        maybe.ok_or_else(|| ApiError::UnknownAccount(query.account.to_string()))
     }
 
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
@@ -3847,6 +3892,7 @@ struct WriterStartupState {
     boot_mode: BootMode,
     active_chain_id: Checksum256,
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
+    published_chain_info: PublishedChainInfo,
     /// OS stack the writer thread runs on (PRR-075); `None` if not an execution thread.
     execution_stack_bytes: Option<usize>,
 }
@@ -4494,6 +4540,7 @@ impl NodeRuntime {
             spec: Arc::new(config.spec.clone()),
             fast_path_counters,
             latest_header_state: Arc::clone(&startup.latest_header_state),
+            published_chain_info: Arc::clone(&startup.published_chain_info),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5637,6 +5684,12 @@ struct WriterContext<B: FinalizedBackend> {
     replaying_startup_fork_db: bool,
     local_votes_emitted_total: u64,
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
+    /// `get_info` snapshot republished with each new head (PRR-045).
+    published_chain_info: PublishedChainInfo,
+    /// Test-only record of every `get_info` head published before the provider could serve
+    /// its block (PRR-045 regression tests).
+    #[cfg(test)]
+    unservable_chain_info_heads_for_test: std::sync::Mutex<Vec<(u32, Checksum256)>>,
     /// Spring `max-reversible-blocks` production cap (`0` = disabled).
     max_reversible_blocks: u32,
     /// Whether production is currently paused by `max_reversible_blocks` (edge-logged).
@@ -6410,6 +6463,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
         let active_chain_id = ctrl.chain_id();
         let latest_header_state = Arc::new(RwLock::new(Arc::new(ctrl.header_state().clone())));
+        let published_chain_info: PublishedChainInfo = Arc::new(RwLock::new(None));
         let timing = config.spec.timing;
         let clock: WallClock = Arc::clone(&producer_cfg.wall_clock);
         let production_loop_enabled =
@@ -6499,6 +6553,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             replaying_startup_fork_db: false,
             local_votes_emitted_total: 0,
             latest_header_state: Arc::clone(&latest_header_state),
+            published_chain_info: Arc::clone(&published_chain_info),
+            #[cfg(test)]
+            unservable_chain_info_heads_for_test: std::sync::Mutex::new(Vec::new()),
             max_reversible_blocks: producer_cfg.max_reversible_blocks,
             production_paused_max_reversible: false,
             reversible_depth_warned_at: 0,
@@ -6637,6 +6694,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         if let Ok(mut guard) = ctx.latest_header_state.write() {
             *guard = Arc::new(ctx.ctrl.header_state().clone());
         }
+        publish_chain_info(&ctx);
         let committed_lib = ctx.ctrl.state().committed_lib_block_num();
         if ctx.finalized_since_durable_sync > 0
             || committed_lib > ctx.provider.block_log_durable_tip()
@@ -6717,6 +6775,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             boot_mode,
             active_chain_id,
             latest_header_state,
+            published_chain_info,
             execution_stack_bytes: ctx.exec_stack_monitor.stack_bytes(),
         };
         Ok((ctx, startup))
@@ -6756,6 +6815,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     ctx.ctrl.max_transaction_time_us(),
                     ctx.ctrl.read_only_max_transaction_time_us(),
                 ));
+            }
+            #[cfg(test)]
+            WriterCommand::BlockForTest { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            #[cfg(test)]
+            WriterCommand::UnservableChainInfoHeadsForTest { reply } => {
+                let heads = ctx
+                    .unservable_chain_info_heads_for_test
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let _ = reply.send(heads);
             }
             WriterCommand::HeadState { reply } => {
                 let _ = reply.send(ctx.ctrl.head());
@@ -6952,12 +7025,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 }
                 let _ = reply.send(res);
             }
-            WriterCommand::ChainInfoSync { reply } => {
-                let earliest = ctx.provider.earliest_available_block_num();
-                let _ = reply.send(ctx.ctrl.chain_info_snapshot(earliest));
-            }
             WriterCommand::GetAccountSync { account, reply } => {
                 let _ = reply.send(ctx.ctrl.get_account_info(account));
+            }
+            WriterCommand::GetAccountDetailsSync { query, reply } => {
+                let _ = reply.send(read_account_details(&ctx.ctrl, &query));
             }
             WriterCommand::GetAbiSync { account, reply } => {
                 let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
@@ -7445,6 +7517,36 @@ fn flush_state_through_durable_block_log<B: FinalizedBackend>(
     Ok(committed)
 }
 
+/// Republishes the `/v1/chain/get_info` snapshot for the controller's current head (PRR-045).
+/// Called wherever the head header state is published. On a state read error the previous
+/// snapshot stays in place and a warning is logged.
+fn publish_chain_info<B: FinalizedBackend>(ctx: &WriterContext<B>) {
+    let earliest = ctx.provider.earliest_available_block_num();
+    match ctx.ctrl.chain_info_snapshot(earliest) {
+        Ok(info) => {
+            #[cfg(test)]
+            if ctx
+                .provider
+                .get_raw_block_by_id(&info.head_block_id)
+                .is_none()
+            {
+                ctx.unservable_chain_info_heads_for_test
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((info.head_block_num, info.head_block_id));
+            }
+            *ctx.published_chain_info
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(info));
+        }
+        Err(e) => tracing::warn!(
+            head_block_num = ctx.ctrl.head().block_num,
+            error = %e,
+            "failed refreshing the get_info snapshot; serving the previous one"
+        ),
+    }
+}
+
 /// Publishes the committed state LIB to readers (handle, monitor).
 fn publish_committed_lib<B: FinalizedBackend>(ctx: &WriterContext<B>, committed: u32) {
     ctx.provider.publish_committed_lib(committed);
@@ -7768,6 +7870,12 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
             action_receipt_digests: detailed.action_receipt_digests,
         },
     );
+    // PRR-045: publish the `get_info` snapshot only now that the block is in the provider, so a
+    // reported head is always servable by `get_block` (Spring: the head is always in fork_db).
+    // A multi-block fork switch publishes once, at the entry that is the controller head.
+    if !ctx.replaying_startup_fork_db && ctx.ctrl.head().block_id == block_id {
+        publish_chain_info(ctx);
+    }
 
     // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
     //    `ShipDiskStore` persistence onto the bounded ordered `antelope-ship-writer` thread.
@@ -8419,6 +8527,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
             if let Ok(mut guard) = ctx.latest_header_state.write() {
                 *guard = Arc::new(ctx.ctrl.header_state().clone());
             }
+            publish_chain_info(ctx);
             ctx.fork_tree.set_canonical_head_id(old_head_id);
             ctx.fork_tree.remove_branch(&prune_id);
         } else {
@@ -18380,5 +18489,254 @@ mod prr012_prr044_read_path_tests {
             format!("{err:#}").contains("max_transaction_time"),
             "{err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod prr045_prr064_read_path_tests {
+    use super::prr047_p2p_tests::{fixture_blocks, wait_head};
+    use super::prr050_prr051_p2p_tests::{accept_fake_peer, expect_sync_request, send_block};
+    use super::*;
+    use serde_json::{Value, json};
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    /// Parks the chain writer on a test barrier; it resumes when the returned sender fires or
+    /// is dropped.
+    async fn hold_writer(handle: &NodeRuntimeHandle) -> std_mpsc::SyncSender<()> {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::BlockForTest {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .await
+            .expect("dispatch writer hold");
+        entered_rx.await.expect("writer parked");
+        release_tx
+    }
+
+    async fn get_info(client: &reqwest::Client, base: &str) -> (u16, Value) {
+        let resp = client
+            .post(format!("{base}/v1/chain/get_info"))
+            .send()
+            .await
+            .expect("get_info request");
+        let status = resp.status().as_u16();
+        (status, resp.json().await.expect("get_info json"))
+    }
+
+    /// PRR-045: `get_info` is served from the snapshot the writer publishes with each head,
+    /// so it answers while the writer is busy and still follows new blocks. Before, it was a
+    /// writer round trip and returned 408 whenever the writer was held past the request
+    /// timeout.
+    #[tokio::test]
+    async fn prr045_get_info_is_served_while_the_writer_is_busy() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let client = reqwest::Client::new();
+
+        let boot = handle.head_state().await.expect("head state");
+        let (status, info) = get_info(&client, &base).await;
+        assert_eq!(status, 200, "{info}");
+        assert_eq!(info["head_block_num"], boot.block_num);
+        assert_eq!(info["head_block_id"], boot.block_id.to_string());
+
+        // The published snapshot follows applied blocks.
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        let _ = expect_sync_request(&mut peer).await;
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        let tip = handle.head_state().await.expect("head state");
+
+        // Writer held well past the 500 ms request timeout: get_info still answers, with the
+        // last published head.
+        let release = hold_writer(&handle).await;
+        for _ in 0..3 {
+            let (status, info) = get_info(&client, &base).await;
+            assert_eq!(status, 200, "{info}");
+            assert_eq!(info["head_block_num"], tip.block_num);
+            assert_eq!(info["head_block_id"], tip.block_id.to_string());
+            assert_eq!(
+                info["last_irreversible_block_num"],
+                tip.last_irreversible_block_num
+            );
+            assert_eq!(info["chain_id"], chain_id.to_string());
+        }
+        // Account queries still go through the writer and time out while it is held.
+        let resp = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "bp.alcor" }))
+            .send()
+            .await
+            .expect("get_account request");
+        assert_eq!(resp.status(), 408);
+        release.send(()).expect("release writer");
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    async fn unservable_chain_info_heads(handle: &NodeRuntimeHandle) -> Vec<(u32, Checksum256)> {
+        let (reply, rx) = oneshot::channel();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::UnservableChainInfoHeadsForTest { reply })
+            .await
+            .expect("dispatch probe");
+        rx.await.expect("probe reply")
+    }
+
+    /// PRR-045: the writer publishes a new `get_info` head only once `get_block` can serve it
+    /// (the block is in the provider), as in Spring where the head is always in fork_db.
+    /// Before, the snapshot was published ahead of the fork_db insert, the block log flush and
+    /// the provider update, so `get_info` then `get_block(head)` could return `unknown_block`.
+    #[tokio::test]
+    async fn prr045_published_get_info_head_is_always_servable_by_get_block() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let boot = handle.head_state().await.expect("head state");
+
+        // Concurrent client: get_info, then get_block of the reported head, as indexers do.
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let stop = Arc::clone(&stop);
+            let base = base.clone();
+            tokio::spawn(async move {
+                let client = reqwest::Client::new();
+                let mut failures = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let (status, info) = get_info(&client, &base).await;
+                    assert_eq!(status, 200, "{info}");
+                    let head_num = info["head_block_num"].as_u64().expect("head num");
+                    if head_num <= u64::from(boot.block_num) {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    let resp = client
+                        .post(format!("{base}/v1/chain/get_block"))
+                        .json(&json!({ "block_num_or_id": info["head_block_id"] }))
+                        .send()
+                        .await
+                        .expect("get_block request");
+                    if resp.status() != 200 {
+                        failures.push((head_num, resp.status().as_u16()));
+                    }
+                }
+                failures
+            })
+        };
+
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        let _ = expect_sync_request(&mut peer).await;
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        stop.store(true, Ordering::Relaxed);
+        let failures = poller.await.expect("poller");
+        assert!(
+            failures.is_empty(),
+            "get_block failed for a get_info head: {failures:?}"
+        );
+
+        // Deterministic check: every head the writer published above the boot head was
+        // already servable by the provider at publish time.
+        let unservable: Vec<_> = unservable_chain_info_heads(&handle)
+            .await
+            .into_iter()
+            .filter(|(num, _)| *num > boot.block_num)
+            .collect();
+        assert!(
+            unservable.is_empty(),
+            "get_info published heads get_block could not serve yet: {unservable:?}"
+        );
+        let client = reqwest::Client::new();
+        let (status, info) = get_info(&client, &base).await;
+        assert_eq!(status, 200, "{info}");
+        assert_eq!(info["head_block_num"], head + 2);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-064: the runtime reads the account and its Spring system fields in one writer job.
+    /// The fixture snapshot has no `eosio` account, hence no system ABI, so the system fields
+    /// are null as when Spring's `abi_serializer::to_abi` fails,
+    /// while `subjective_cpu_bill_limit` and `eosio_any_linked_actions` are always present.
+    #[tokio::test]
+    async fn prr064_runtime_get_account_reports_spring_fields() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let client = reqwest::Client::new();
+
+        let acct: Value = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "bp.alcor", "expected_core_symbol": "4,TLOS" }))
+            .send()
+            .await
+            .expect("get_account request")
+            .json()
+            .await
+            .expect("get_account json");
+        assert_eq!(acct["account_name"], "bp.alcor", "{acct}");
+        assert_eq!(acct["eosio_any_linked_actions"], json!([]), "{acct}");
+        assert_eq!(acct["subjective_cpu_bill_limit"]["used"], 0, "{acct}");
+        assert!(acct.get("core_liquid_balance").is_none(), "{acct}");
+        assert_eq!(acct["voter_info"], Value::Null, "{acct}");
+
+        let resp = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "nosuchacct" }))
+            .send()
+            .await
+            .expect("get_account request");
+        assert_eq!(resp.status(), 400);
+        let resp = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "bp.alcor", "expected_core_symbol": "TLOS" }))
+            .send()
+            .await
+            .expect("get_account request");
+        assert_eq!(resp.status(), 400);
+        handle.wait_stopped().await.expect("clean shutdown");
     }
 }

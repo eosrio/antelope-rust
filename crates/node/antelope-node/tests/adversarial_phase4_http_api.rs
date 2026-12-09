@@ -39,6 +39,9 @@ use antelope_chain::{
     ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
     TableRowsRawResult, TableRowsRequest, TransactionTrace, well_known_name,
 };
+use antelope_node::account_system_rows::{
+    AccountDetails, AccountDetailsQuery, read_account_details,
+};
 use antelope_node::block_log::BlockLog;
 use antelope_node::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiServer, SnapshotCreatedInfo,
@@ -49,8 +52,10 @@ use antelope_primitives::{
     SignedBlock, TimingSpec, Transaction, TransactionHeader, TransactionReceiptTrx, WirePublicKey,
 };
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
+use antelope_state::types::AccountRow;
 use antelope_state::{ChainState, MemBackend, ReversibleLimits, SnapshotInput};
 use reqwest::Client;
+use rs_abieos::Abieos;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -118,6 +123,23 @@ fn load_golden_fixtures() -> (PathBuf, Vec<u8>, Vec<u8>) {
     (snap_gz, raw_129, raw_130)
 }
 
+/// Smallest `eosio` ABI declaring the types `get_account` decodes (PRR-064).
+const MINIMAL_SYSTEM_ABI_JSON: &str = r#"{
+    "version": "eosio::abi/1.1",
+    "structs": [
+        { "name": "user_resources", "base": "", "fields": [
+            { "name": "owner", "type": "name" },
+            { "name": "net_weight", "type": "asset" },
+            { "name": "cpu_weight", "type": "asset" },
+            { "name": "ram_bytes", "type": "int64" } ] },
+        { "name": "delegated_bandwidth", "base": "", "fields": [
+            { "name": "from", "type": "name" }, { "name": "to", "type": "name" } ] },
+        { "name": "refund_request", "base": "", "fields": [ { "name": "owner", "type": "name" } ] },
+        { "name": "voter_info", "base": "", "fields": [ { "name": "owner", "type": "name" } ] },
+        { "name": "rex_balance", "base": "", "fields": [ { "name": "owner", "type": "name" } ] }
+    ]
+}"#;
+
 fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
@@ -168,6 +190,27 @@ impl GoldenChainApiService {
         }
     }
 
+    /// Sets a minimal system contract ABI on `eosio`.
+    fn seed_eosio_abi(&self) {
+        let abi = Abieos::new()
+            .abi_json_to_bin(MINIMAL_SYSTEM_ABI_JSON)
+            .expect("encode minimal system ABI");
+        let mut ctrl = self.ctrl.lock().unwrap();
+        let eosio = well_known_name("eosio").as_u64();
+        // The minimal snapshot does not even carry the `eosio` account row.
+        let mut row = ctrl
+            .state()
+            .get_account(eosio)
+            .unwrap()
+            .unwrap_or(AccountRow {
+                name: eosio,
+                creation_date: 0,
+                abi: Vec::new(),
+            });
+        row.abi = abi;
+        ctrl.state_mut().put_account(&row).unwrap();
+    }
+
     fn seed_pagination_rows(&self, count: u64) {
         let mut ctrl = self.ctrl.lock().unwrap();
         let code = well_known_name("eosio.token").as_u64();
@@ -191,10 +234,6 @@ impl GoldenChainApiService {
 impl ChainApiService for GoldenChainApiService {
     fn timing_spec(&self) -> TimingSpec {
         self.timing
-    }
-
-    fn core_symbol_code(&self) -> Option<&str> {
-        Some("TLOS")
     }
 
     fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
@@ -225,6 +264,13 @@ impl ChainApiService for GoldenChainApiService {
         ctrl.get_account_info(account)
             .map_err(ApiError::from)?
             .ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
+    }
+
+    fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
+        let ctrl = self.ctrl.lock().unwrap();
+        read_account_details(&ctrl, query)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::UnknownAccount(query.account.to_string()))
     }
 
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
@@ -380,7 +426,7 @@ async fn http_api_spring_endpoints_real_golden_block_state_and_abieos_roundtrip(
     let mut cfg = HttpApiConfig::new(loopback_ephemeral());
     cfg.cors_origin = Some("*".into());
     cfg.request_timeout = Duration::from_secs(5);
-    let handle = HttpApiServer::bind(cfg, svc)
+    let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
         .await
         .expect("bind loopback HttpApiServer");
     let base = format!("http://{}", handle.local_addr());
@@ -516,19 +562,45 @@ async fn http_api_spring_endpoints_real_golden_block_state_and_abieos_roundtrip(
         .unwrap();
     assert_eq!(blk_info_resp.status(), 200);
 
-    // 4. `/v1/chain/get_account` on real `bp.alcor`
-    let acct: Value = client
-        .post(format!("{base}/v1/chain/get_account"))
-        .json(&json!({ "account_name": "bp.alcor" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // 4. `/v1/chain/get_account` on real `bp.alcor`. The minimal snapshot carries no `eosio`
+    // account, hence no system ABI: as when Spring's `abi_serializer::to_abi` fails, there is no
+    // core balance and every system contract field is null (PRR-064).
+    let get_account = |body: Value| {
+        let req = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&body)
+            .send();
+        async move { req.await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let acct =
+        get_account(json!({ "account_name": "bp.alcor", "expected_core_symbol": "4,TLOS" })).await;
     assert_eq!(acct["account_name"], "bp.alcor");
     assert_eq!(acct["head_block_num"], GOLDEN_BLOCK_130_NUM);
-    assert_eq!(acct["core_liquid_balance"], "14370.0871 TLOS");
+    assert!(acct.get("core_liquid_balance").is_none(), "{acct}");
+    for field in [
+        "total_resources",
+        "self_delegated_bandwidth",
+        "refund_request",
+        "voter_info",
+        "rex_info",
+    ] {
+        assert_eq!(acct[field], Value::Null, "{field}: {acct}");
+    }
+    assert_eq!(acct["subjective_cpu_bill_limit"]["used"], 0, "{acct}");
+    assert_eq!(acct["eosio_any_linked_actions"], json!([]), "{acct}");
+
+    // With a system ABI set, the real `eosio.token` row is the core balance for the full
+    // expected symbol only: a different precision does not match (Spring compares symbols).
+    svc.seed_eosio_abi();
+    let acct =
+        get_account(json!({ "account_name": "bp.alcor", "expected_core_symbol": "4,TLOS" })).await;
+    assert_eq!(acct["core_liquid_balance"], ALCOR_AFTER_STR, "{acct}");
+    let acct =
+        get_account(json!({ "account_name": "bp.alcor", "expected_core_symbol": "8,TLOS" })).await;
+    assert!(acct.get("core_liquid_balance").is_none(), "{acct}");
+    // No `rammarket` row and no expected symbol: no core symbol, no balance.
+    let acct = get_account(json!({ "account_name": "bp.alcor" })).await;
+    assert!(acct.get("core_liquid_balance").is_none(), "{acct}");
     assert!(acct["ram_quota"].as_i64().is_some());
     assert!(acct["ram_usage"].as_i64().unwrap() > 0);
     let perms = acct["permissions"].as_array().expect("permissions array");

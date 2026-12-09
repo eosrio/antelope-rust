@@ -20,7 +20,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
@@ -53,6 +53,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use crate::account_system_rows::{
+    AccountDetails, AccountDetailsQuery, collect_account_system_rows, parse_spring_symbol,
+    render_system_fields,
+};
 use crate::ha_mesh::{HaHandoffRequest, HaHandoffResponse, HaMeshStatus};
 use crate::producer::{
     ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus, ProducerRuntimeOptions,
@@ -81,6 +85,9 @@ pub const DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT: u32 = MAX_TABLE_ROWS_LIMIT;
 
 /// Default page limit for `/v1/chain/get_accounts_by_authorizers` (`1,000`).
 pub const DEFAULT_HTTP_ACCOUNTS_BY_AUTHORIZERS_LIMIT: u32 = DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT;
+
+/// Default per-call ABI decode deadline (Spring `abi-serializer-max-time-ms`, `15`).
+pub const DEFAULT_ABI_SERIALIZER_MAX_TIME_MS: u64 = 15;
 
 /// Hard cap on entries per filter array (`accounts` / `keys`) in `/v1/chain/get_accounts_by_authorizers`.
 const MAX_AUTHORIZER_QUERY_FILTERS: usize = 1_024;
@@ -124,6 +131,10 @@ pub struct HttpApiConfig {
     /// When `false` the route stays listed and fails with `unsupported_feature` (`3100008`,
     /// PRR-012). Enabled by default, as on a Spring API node.
     pub read_only_trx_enabled: bool,
+    /// Per-call ABI decode deadline in milliseconds (Spring `abi-serializer-max-time-ms`,
+    /// default `15`; `None` = no deadline). Applied to the `/v1/chain/get_account` system
+    /// contract rows (PRR-064).
+    pub abi_serializer_max_time_ms: Option<u64>,
     /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
     pub cors_origin: Option<String>,
     /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
@@ -151,6 +162,7 @@ impl HttpApiConfig {
             enable_producer_api: false,
             enable_account_queries: false,
             read_only_trx_enabled: true,
+            abi_serializer_max_time_ms: Some(DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
             cors_origin: None,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
@@ -1113,17 +1125,6 @@ pub trait ChainApiService: Send + Sync + 'static {
     /// Returns the chain's [`TimingSpec`] for converting [`BlockSlot`] to ISO-8601 timestamps.
     fn timing_spec(&self) -> TimingSpec;
 
-    /// Returns the chain's core token contract account (default: `eosio.token`).
-    fn core_token_contract(&self) -> Name {
-        Name::from_str("eosio.token").expect("valid static name eosio.token")
-    }
-
-    /// Returns the chain's optional core token symbol code (e.g. `Some("TLOS")`) used to
-    /// populate `core_liquid_balance` on `/v1/chain/get_account`.
-    fn core_symbol_code(&self) -> Option<&str> {
-        None
-    }
-
     /// Reads head, LIB, and elastic resource limits for `/v1/chain/get_info`.
     fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError>;
 
@@ -1173,6 +1174,15 @@ pub trait ChainApiService: Send + Sync + 'static {
 
     /// Reads complete account metadata, resources, and permissions for `/v1/chain/get_account`.
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError>;
+
+    /// Reads everything `/v1/chain/get_account` renders: the account, its `eosio.any` linked
+    /// actions and the raw system contract rows (PRR-064). A chain-backed service should read
+    /// all of it from one state view; the default composes [`Self::get_account`],
+    /// [`Self::get_abi_bytes`] and point lookups through [`Self::get_table_rows_raw`], and
+    /// reports no `eosio.any` links.
+    fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
+        compose_account_details(self, query)
+    }
 
     /// Reads raw binary `abi_def` bytes for `account` (`Vec::new()` if account exists with no ABI).
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError>;
@@ -2124,15 +2134,19 @@ async fn handle_connection(
         let path_for_err = path.clone();
 
         let rem_exec = deadline.saturating_duration_since(Instant::now());
+        // Set once the request times out, so a worker still decoding stops early (PRR-064).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let blocking_fut = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _in_flight_guard = in_flight_guard;
-            dispatch_http_request(
+            dispatch_http_request_with_cancel(
                 &dispatch_state.config,
                 dispatch_state.service.as_ref(),
                 &method,
                 &path,
                 &body,
+                &worker_cancel,
             )
         });
 
@@ -2147,6 +2161,7 @@ async fn handle_connection(
                     (status, encode_json_bytes(&err), true)
                 }
                 Err(_) => {
+                    cancel.store(true, Ordering::Relaxed);
                     let (status, err) = SpringRpcError::DeadlineException(format!(
                         "request {} exceeded deadline of {:?}",
                         path_for_err, state.config.request_timeout
@@ -2196,12 +2211,25 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/node/get_supported_apis",
 ];
 
+#[cfg(test)]
 fn dispatch_http_request(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
     method: &str,
     path: &str,
     body: &[u8],
+) -> (u16, Vec<u8>) {
+    dispatch_http_request_with_cancel(config, service, method, path, body, &AtomicBool::new(false))
+}
+
+/// Routes one request. `cancel` is set by the connection task once the request has timed out.
+fn dispatch_http_request_with_cancel(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    cancel: &AtomicBool,
 ) -> (u16, Vec<u8>) {
     let normalized = path.trim_end_matches('/');
     let method_tag = if normalized.is_empty() {
@@ -2238,7 +2266,7 @@ fn dispatch_http_request(
         "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_action_proof(service, body)),
         "/v1/chain/get_account" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_account(service, body)),
+            .and_then(|()| handle_get_account(config, service, body, cancel)),
         // Spring registers this route only with `enable-account-queries` (PRR-044); otherwise it
         // falls through to the unknown-endpoint arm.
         "/v1/chain/get_accounts_by_authorizers" if config.enable_account_queries => {
@@ -2918,39 +2946,41 @@ fn handle_get_block_header_state(
 }
 
 fn handle_get_account(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let account = parse_required_name(&params, "account_name")?;
-    let expected_symbol_owned = params
-        .get("expected_core_symbol")
-        .and_then(Value::as_str)
-        .map(|raw| {
-            raw.split_once(',')
-                .map_or(raw, |(_, sym)| sym)
-                .trim()
-                .to_owned()
+    // Spring `std::optional<symbol>`: a full `"<precision>,<CODE>"` symbol (PRR-064). Spring
+    // parses it in `parse_params`, which re-types any failure as `invalid_http_request`.
+    let invalid_symbol = |detail: String| {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: format!("Unable to parse valid input from POST body: {detail}"),
         })
-        .filter(|s| !s.is_empty());
+    };
+    let expected_core_symbol = match params.get("expected_core_symbol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(parse_spring_symbol(raw).map_err(|e| match e {
+            ApiError::Spring(err) => invalid_symbol(err.detail().to_owned()),
+            other => other,
+        })?),
+        Some(_) => {
+            return Err(invalid_symbol(
+                "'expected_core_symbol' must be a symbol string such as \"4,SYS\"".into(),
+            ));
+        }
+    };
 
-    let info = service.get_account(account)?;
+    let details = service.get_account_details(&AccountDetailsQuery {
+        account,
+        expected_core_symbol,
+    })?;
+    let system = render_system_fields(&details.system, config.abi_serializer_max_time_ms, cancel)?;
+    let info = &details.info;
     let timing = service.timing_spec();
-
-    // Best-effort lookup of `core_liquid_balance` from the core token contract (`eosio.token`).
-    let sym_filter = expected_symbol_owned
-        .as_deref()
-        .or_else(|| service.core_symbol_code());
-    let core_liquid_balance = service
-        .get_currency_balance(service.core_token_contract(), account, sym_filter)
-        .ok()
-        .and_then(|balances| {
-            if balances.len() == 1 {
-                Some(balances[0].format_string())
-            } else {
-                None
-            }
-        });
 
     let mut perms_json = Vec::with_capacity(info.permissions.len());
     for perm in &info.permissions {
@@ -2973,7 +3003,7 @@ fn handle_get_account(
         "created".into(),
         json!(format_time_point_us(info.created_us)),
     );
-    if let Some(bal) = core_liquid_balance {
+    if let Some(bal) = system.core_liquid_balance {
         out.insert("core_liquid_balance".into(), json!(bal));
     }
     out.insert("ram_quota".into(), json!(info.ram_quota));
@@ -2989,12 +3019,39 @@ fn handle_get_account(
     );
     out.insert("ram_usage".into(), json!(info.ram_usage));
     out.insert("permissions".into(), Value::Array(perms_json));
-    out.insert("total_resources".into(), Value::Null);
-    out.insert("self_delegated_bandwidth".into(), Value::Null);
-    out.insert("refund_request".into(), Value::Null);
-    out.insert("voter_info".into(), Value::Null);
-    out.insert("rex_info".into(), Value::Null);
-    out.insert("eosio_any_linked_actions".into(), json!([]));
+    out.insert("total_resources".into(), system.total_resources);
+    out.insert(
+        "self_delegated_bandwidth".into(),
+        system.self_delegated_bandwidth,
+    );
+    out.insert("refund_request".into(), system.refund_request);
+    out.insert("voter_info".into(), system.voter_info);
+    out.insert("rex_info".into(), system.rex_info);
+    // Spring reports the subjective CPU bill; this node does not bill subjectively, so it is
+    // always zero (a default `account_resource_limit` with `used = 0`).
+    out.insert(
+        "subjective_cpu_bill_limit".into(),
+        format_resource_limit(
+            &AccountResourceLimit {
+                used: 0,
+                available: 0,
+                max: 0,
+                last_usage_update_slot: 0,
+                current_used: 0,
+            },
+            &timing,
+        ),
+    );
+    out.insert(
+        "eosio_any_linked_actions".into(),
+        Value::Array(
+            details
+                .eosio_any_linked_actions
+                .iter()
+                .map(|(code, action)| format_linked_action(*code, *action))
+                .collect(),
+        ),
+    );
     Ok((200, Value::Object(out)))
 }
 
@@ -4164,6 +4221,63 @@ fn format_resource_limit(limit: &AccountResourceLimit, timing: &TimingSpec) -> V
     })
 }
 
+/// Default [`ChainApiService::get_account_details`]: composes [`ChainApiService::get_account`],
+/// [`ChainApiService::get_abi_bytes`] and primary-key point lookups through
+/// [`ChainApiService::get_table_rows_raw`] (separate calls, so not one state view), with no
+/// `eosio.any` links (PRR-064).
+pub fn compose_account_details<S: ChainApiService + ?Sized>(
+    service: &S,
+    query: &AccountDetailsQuery,
+) -> Result<AccountDetails, ApiError> {
+    let info = service.get_account(query.account)?;
+    let eosio_abi = match service.get_abi_bytes(antelope_chain::EOSIO_ACCOUNT) {
+        Ok(bytes) => bytes,
+        Err(ApiError::UnknownAccount(_)) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let system = collect_account_system_rows(
+        eosio_abi,
+        query.account,
+        query.expected_core_symbol,
+        |code, scope, table, pk| -> Result<_, ApiError> {
+            let req = TableRowsRequest {
+                code,
+                scope,
+                table,
+                index_position: 1,
+                index_kind: TableIndexKind::Primary,
+                lower_bound: Some(TableBoundKey::U64(pk)),
+                upper_bound: Some(TableBoundKey::U64(pk)),
+                limit: 1,
+                reverse: false,
+                show_payer: false,
+            };
+            Ok(service
+                .get_table_rows_raw(&req)?
+                .rows
+                .into_iter()
+                .find(|row| row.primary_key == pk)
+                .map(|row| row.data))
+        },
+    )?;
+    Ok(AccountDetails {
+        info,
+        eosio_any_linked_actions: Vec::new(),
+        system,
+    })
+}
+
+/// Spring `linked_action { account, optional<name> action }`: a contract-wide link (empty
+/// `message_type`) has no `action` key.
+fn format_linked_action(code: Name, action: Name) -> Value {
+    let mut obj = Map::new();
+    obj.insert("account".into(), json!(code.to_string()));
+    if action != Name::EMPTY {
+        obj.insert("action".into(), json!(action.to_string()));
+    }
+    Value::Object(obj)
+}
+
 fn format_account_permission(perm: &AccountPermissionInfo) -> Result<Value, ApiError> {
     let mut keys = Vec::with_capacity(perm.required_auth.keys.len());
     for kw in &perm.required_auth.keys {
@@ -4200,12 +4314,7 @@ fn format_account_permission(perm: &AccountPermissionInfo) -> Result<Value, ApiE
     let linked: Vec<Value> = perm
         .linked_actions
         .iter()
-        .map(|(code, action)| {
-            json!({
-                "account": code.to_string(),
-                "action": action.to_string(),
-            })
-        })
+        .map(|(code, action)| format_linked_action(*code, *action))
         .collect();
 
     Ok(json!({
@@ -4927,6 +5036,10 @@ mod tests {
         sample_block: SignedBlock,
         sample_key: WirePublicKey,
         delay_get_info: Option<Duration>,
+        /// Served by `get_account_details` instead of the default composition (PRR-064).
+        account_details: Option<AccountDetails>,
+        /// `get_account_details` waits for a message (or a hang-up) here first (PRR-064).
+        details_gate: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
         last_push_read_only: AtomicBool,
         snapshot_called: AtomicBool,
     }
@@ -5023,6 +5136,8 @@ mod tests {
                 sample_block: block,
                 sample_key,
                 delay_get_info: None,
+                account_details: None,
+                details_gate: None,
                 last_push_read_only: AtomicBool::new(false),
                 snapshot_called: AtomicBool::new(false),
             }
@@ -5032,10 +5147,6 @@ mod tests {
     impl ChainApiService for MockChainService {
         fn timing_spec(&self) -> TimingSpec {
             self.timing
-        }
-
-        fn core_symbol_code(&self) -> Option<&str> {
-            Some("TLOS")
         }
 
         fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
@@ -5078,6 +5189,19 @@ mod tests {
                 BlockLookup::Num(100) => Ok(self.sample_block.clone()),
                 BlockLookup::Id(q) if q == id => Ok(self.sample_block.clone()),
                 other => Err(ApiError::UnknownBlock(format!("{other:?}"))),
+            }
+        }
+
+        fn get_account_details(
+            &self,
+            query: &AccountDetailsQuery,
+        ) -> Result<AccountDetails, ApiError> {
+            if let Some(gate) = &self.details_gate {
+                let _ = gate.lock().unwrap().recv();
+            }
+            match &self.account_details {
+                Some(details) => Ok(details.clone()),
+                None => compose_account_details(self, query),
             }
         }
 
@@ -5142,7 +5266,10 @@ mod tests {
         }
 
         fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
-            if account == Name::from_str("eosio.token").unwrap() {
+            // `eosio` carries a (token) ABI so `get_account` reports system fields (PRR-064).
+            if account == Name::from_str("eosio.token").unwrap()
+                || account == Name::from_str("eosio").unwrap()
+            {
                 Ok(self.token_abi_bin.clone())
             } else if account == Name::from_str("alice").unwrap() {
                 Ok(Vec::new())
@@ -5434,7 +5561,7 @@ mod tests {
         // 4. POST /v1/chain/get_account
         let acct: Value = client
             .post(format!("{base}/v1/chain/get_account"))
-            .json(&json!({ "account_name": "alice" }))
+            .json(&json!({ "account_name": "alice", "expected_core_symbol": "4,TLOS" }))
             .send()
             .await
             .unwrap()
@@ -5677,6 +5804,133 @@ mod tests {
             .iter()
             .map(|v| v.as_str().expect("api string").to_owned())
             .collect()
+    }
+
+    fn get_account_json(svc: &MockChainService, body: &[u8]) -> (u16, Value) {
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let (status, bytes) =
+            dispatch_http_request(&cfg, svc, "POST", "/v1/chain/get_account", body);
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// PRR-064: `get_account` renders Spring's system contract fields, `eosio.any` links and
+    /// `subjective_cpu_bill_limit` from one state read. Before, the five system fields were
+    /// always `null`, `eosio_any_linked_actions` always `[]`, `subjective_cpu_bill_limit` was
+    /// missing and the balance matched on the symbol code only.
+    #[test]
+    fn prr064_get_account_renders_spring_system_fields() {
+        use crate::account_system_rows::test_fixtures::{
+            ALICE, SYS4, details_from_state, seeded_state,
+        };
+        let state = seeded_state(true);
+        let query = AccountDetailsQuery {
+            account: Name::from_str(ALICE).unwrap(),
+            expected_core_symbol: None,
+        };
+        let mut svc = MockChainService::new();
+        svc.account_details = Some(details_from_state(&state, &query));
+
+        let (status, acct) = get_account_json(&svc, br#"{"account_name":"alice"}"#);
+        assert_eq!(status, 200, "{acct}");
+        assert_eq!(acct["core_liquid_balance"], "12.3456 SYS");
+        assert_eq!(acct["total_resources"]["owner"], "alice");
+        assert_eq!(acct["total_resources"]["net_weight"], "1.0000 SYS");
+        assert_eq!(acct["total_resources"]["cpu_weight"], "2.0000 SYS");
+        // `rs_abieos` renders every `int64` as a JSON string (as for `get_table_rows`).
+        assert_eq!(acct["total_resources"]["ram_bytes"], "8192");
+        assert_eq!(acct["self_delegated_bandwidth"]["from"], "alice");
+        assert_eq!(acct["refund_request"]["request_time"], 7);
+        assert_eq!(acct["voter_info"]["producers"], json!(["bpa", "bpb"]));
+        assert_eq!(acct["rex_info"]["vote_stake"], "3.0000 SYS");
+        assert_eq!(
+            acct["subjective_cpu_bill_limit"],
+            json!({
+                "used": 0,
+                "available": 0,
+                "max": 0,
+                "last_usage_update_time": "2000-01-01T00:00:00.000",
+                "current_used": 0
+            })
+        );
+        let links = acct["eosio_any_linked_actions"].as_array().unwrap();
+        assert_eq!(links.len(), 2, "{acct}");
+        assert!(links.contains(&json!({ "account": "eosio.token", "action": "transfer" })));
+        // A contract-wide link has no `action` key (Spring `optional<name>`).
+        assert!(links.contains(&json!({ "account": "eosio.msig" })));
+
+        // A malformed system row fails the request with an ABI error instead of `null`.
+        let mut corrupt = details_from_state(&state, &query);
+        corrupt.system.voter_info = Some(vec![0xFF; 3]);
+        svc.account_details = Some(corrupt);
+        let (status, err) = get_account_json(&svc, br#"{"account_name":"alice"}"#);
+        assert_eq!(status, 500, "{err}");
+        assert_eq!(err["error"]["code"], 3_015_000);
+
+        // `expected_core_symbol` is a full Spring symbol: a bare code or a non-string fails
+        // Spring's `parse_params`, which answers `invalid_http_request` (before, "SYS" was
+        // accepted and matched any precision).
+        for body in [
+            br#"{"account_name":"alice","expected_core_symbol":"SYS"}"#.as_slice(),
+            br#"{"account_name":"alice","expected_core_symbol":""}"#.as_slice(),
+            br#"{"account_name":"alice","expected_core_symbol":4}"#.as_slice(),
+        ] {
+            let (status, err) = get_account_json(&svc, body);
+            assert_eq!(status, 400, "{err}");
+            assert_eq!(err["error"]["code"], 3_200_006, "{err}");
+            assert_eq!(err["error"]["name"], "invalid_http_request", "{err}");
+        }
+        assert_eq!(parse_spring_symbol("4,SYS").unwrap(), SYS4);
+    }
+
+    /// PRR-064: once a request has timed out (408), the worker still decoding its account
+    /// rows is cancelled instead of running to completion.
+    #[tokio::test]
+    async fn prr064_timed_out_get_account_cancels_its_decode() {
+        use crate::account_system_rows::CANCELLED_RENDERS_FOR_TEST;
+        use crate::account_system_rows::test_fixtures::{ALICE, details_from_state, seeded_state};
+        // A core symbol no other test uses, so the probe only sees this request's decode.
+        const PROBE: u64 = u64::from_le_bytes([4, b'P', b'R', b'B', b'X', b'Q', 0, 0]);
+        let cancelled = || {
+            CANCELLED_RENDERS_FOR_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&PROBE)
+        };
+        let state = seeded_state(true);
+        let query = AccountDetailsQuery {
+            account: Name::from_str(ALICE).unwrap(),
+            expected_core_symbol: None,
+        };
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut details = details_from_state(&state, &query);
+        details.system.core_symbol = PROBE;
+        let mut svc = MockChainService::new();
+        svc.account_details = Some(details);
+        svc.details_gate = Some(std::sync::Mutex::new(gate));
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.request_timeout = Duration::from_millis(100);
+        cfg.abi_serializer_max_time_ms = None;
+        let handle = HttpApiServer::bind(cfg, Arc::new(svc)).await.unwrap();
+
+        assert!(!cancelled());
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://{}/v1/chain/get_account",
+                handle.local_addr()
+            ))
+            .json(&json!({ "account_name": "alice" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 408);
+        // The worker is still parked in the service; let it go on to decode.
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cancelled() {
+            assert!(Instant::now() < deadline, "decode was never cancelled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.wait_stopped().await.unwrap();
     }
 
     #[test]
