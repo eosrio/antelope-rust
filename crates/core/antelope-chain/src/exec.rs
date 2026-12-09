@@ -91,6 +91,20 @@ use crate::trx::{
 /// (`max_call_depth = 1024`) chains (`PRR-075`).
 pub const DEFAULT_EXECUTION_THREAD_STACK_BYTES: usize = 32 * 1024 * 1024;
 
+/// Hard ceiling on Wasmtime/Winch native WASM stack bytes accepted by `WinchConfig::validate`
+/// (`PRR-075`), re-exported so node execution-thread sizing can compute worst-case bounds
+/// without adding a direct dependency on `antelope-wasm-wasmtime`.
+pub const MAX_NATIVE_WASM_STACK_BYTES: usize =
+    antelope_wasm_wasmtime::WinchConfig::MAX_NATIVE_WASM_STACK_BYTES;
+
+/// Returns a conservative lower bound on remaining OS stack bytes on the calling thread,
+/// or `None` on platforms without stack-limit probing (`PRR-075`).
+#[inline]
+#[must_use]
+pub fn current_thread_stack_remaining_bytes() -> Option<usize> {
+    antelope_wasm_wasmtime::current_thread_stack_remaining_bytes()
+}
+
 /// Returns the minimum OS thread stack size (in bytes) required for native Winch execution
 /// under `wasm_cfg` (`PRR-075`).
 ///
@@ -1556,6 +1570,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// the block log. Default is `false`.
     pub fn set_defer_lib_commit(&mut self, defer: bool) {
         self.defer_lib_commit = defer;
+    }
+
+    /// Returns whether finalized-state commits are deferred until explicit
+    /// [`Self::commit_irreversible_up_to`] calls (`PRR-054`).
+    #[must_use]
+    pub const fn defer_lib_commit(&self) -> bool {
+        self.defer_lib_commit
     }
 
     /// Returns the highest block height durably committed to the finalized state backend.

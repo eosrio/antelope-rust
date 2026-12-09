@@ -32,7 +32,8 @@ pub use block::{
 pub use checksum::{Checksum256, ChecksumError};
 pub use codec::{
     CodecError, FcBytes, FcDecode, FcEncode, FcRawString, FcReader, FcSha256Writer, FcWriter,
-    MAX_NUM_ARRAY_ELEMENTS, MAX_SIZE_OF_BYTE_ARRAYS, VarInt32, VarUint32, varuint32_encoded_len,
+    MAX_BLOCK_EXTENSIONS, MAX_HEADER_EXTENSIONS, MAX_NUM_ARRAY_ELEMENTS, MAX_SIZE_OF_BYTE_ARRAYS,
+    MAX_TRANSACTION_EXTENSIONS, VarInt32, VarUint32, varuint32_encoded_len,
 };
 pub use name::{Name, NameError};
 pub use spec::{ChainSpec, ForkExtensions, IdentitySpec, NetworkSpec, SpecError};

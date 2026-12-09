@@ -2336,7 +2336,7 @@ impl FcDecode for BlockHeader {
             action_mroot: Checksum256::fc_decode(reader)?,
             schedule_version: u32::fc_decode(reader)?,
             new_producers: Option::<LegacyProducerSchedule>::fc_decode(reader)?,
-            header_extensions: Vec::<Extension>::fc_decode(reader)?,
+            header_extensions: reader.read_vec_bounded(crate::codec::MAX_HEADER_EXTENSIONS)?,
         })
     }
 }

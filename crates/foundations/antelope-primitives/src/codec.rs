@@ -15,6 +15,22 @@ pub const MAX_SIZE_OF_BYTE_ARRAYS: usize = 20 * 1024 * 1024;
 /// Consensus array element limit from Spring `libraries/libfc/include/fc/utility.hpp:19`.
 pub const MAX_NUM_ARRAY_ELEMENTS: usize = 1024 * 1024;
 
+/// Tight upper bound on `BlockHeader::header_extensions` entries decoded from the wire (`PRR-050`).
+///
+/// Spring defines only 3 header extension types (`0`, `1`, `2`) with strictly ascending unique IDs;
+/// capping at `64` leaves generous future/fork headroom while preventing O(10x) RAM amplification
+/// from crafted blocks carrying hundreds of thousands of empty 3-byte extensions.
+pub const MAX_HEADER_EXTENSIONS: usize = 64;
+
+/// Tight upper bound on `SignedBlock::block_extensions` entries decoded from the wire (`PRR-050`).
+///
+/// Spring defines only 2 block extension types (`0`, `1`) with strictly ascending unique IDs;
+/// capping at `64` eliminates million-entry empty extension memory bombs at the codec boundary.
+pub const MAX_BLOCK_EXTENSIONS: usize = 64;
+
+/// Tight upper bound on `Transaction::transaction_extensions` entries decoded from the wire (`PRR-050`).
+pub const MAX_TRANSACTION_EXTENSIONS: usize = 64;
+
 /// Error returned during `fc::raw` binary encoding or decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodecError {
@@ -567,6 +583,21 @@ impl<'a> FcReader<'a> {
         let bytes = self.read_bytes()?;
         let s = core::str::from_utf8(bytes)?;
         Ok(s.to_owned())
+    }
+
+    /// Decodes a length-prefixed `Vec<T>` enforcing an explicit element cap `max_len`
+    /// (clamped to [`MAX_NUM_ARRAY_ELEMENTS`]) BEFORE allocating (`PRR-050`).
+    pub fn read_vec_bounded<T: FcDecode>(&mut self, max_len: usize) -> Result<Vec<T>, CodecError> {
+        let len = self.read_varuint32()? as usize;
+        let cap = max_len.min(MAX_NUM_ARRAY_ELEMENTS);
+        if len > cap {
+            return Err(CodecError::ArrayTooLarge { len });
+        }
+        let mut out = Vec::with_capacity(len.min(1024));
+        for _ in 0..len {
+            out.push(T::fc_decode(self)?);
+        }
+        Ok(out)
     }
 }
 

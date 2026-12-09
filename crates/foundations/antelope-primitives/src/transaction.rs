@@ -486,7 +486,8 @@ impl FcDecode for Transaction {
             header: TransactionHeader::fc_decode(reader)?,
             context_free_actions: Vec::<Action>::fc_decode(reader)?,
             actions: Vec::<Action>::fc_decode(reader)?,
-            transaction_extensions: Vec::<Extension>::fc_decode(reader)?,
+            transaction_extensions: reader
+                .read_vec_bounded(crate::codec::MAX_TRANSACTION_EXTENSIONS)?,
         })
     }
 }
@@ -951,7 +952,7 @@ impl FcDecode for SignedBlock {
         Ok(Self {
             signed_header: SignedBlockHeader::fc_decode(reader)?,
             transactions: Vec::<TransactionReceipt>::fc_decode(reader)?,
-            block_extensions: Vec::<Extension>::fc_decode(reader)?,
+            block_extensions: reader.read_vec_bounded(crate::codec::MAX_BLOCK_EXTENSIONS)?,
         })
     }
 }
@@ -1935,6 +1936,90 @@ mod tests {
         assert!(matches!(
             zlib_decompress_bounded(&comp_2mib),
             Err(CodecError::ByteArrayTooLarge { len }) if len == MAX_DECOMPRESSED_TRX_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn prr050_extension_element_caps_reject_amplification_bombs_in_o1() {
+        use crate::codec::{
+            MAX_BLOCK_EXTENSIONS, MAX_HEADER_EXTENSIONS, MAX_TRANSACTION_EXTENSIONS,
+        };
+
+        let make_exts = |n: usize| -> Vec<Extension> {
+            (0..n)
+                .map(|i| Extension {
+                    kind: i as u16,
+                    data: Vec::new(),
+                })
+                .collect()
+        };
+
+        // 1. Header extensions: MAX_HEADER_EXTENSIONS allowed, +1 and 1M rejected immediately.
+        let ok_hdr = BlockHeader {
+            header_extensions: make_exts(MAX_HEADER_EXTENSIONS),
+            ..BlockHeader::default()
+        };
+        let decoded_hdr = BlockHeader::from_fc_bytes(&ok_hdr.to_fc_bytes().unwrap()).unwrap();
+        assert_eq!(decoded_hdr.header_extensions.len(), MAX_HEADER_EXTENSIONS);
+
+        let too_many_hdr = BlockHeader {
+            header_extensions: make_exts(MAX_HEADER_EXTENSIONS + 1),
+            ..BlockHeader::default()
+        };
+        assert!(matches!(
+            BlockHeader::from_fc_bytes(&too_many_hdr.to_fc_bytes().unwrap()),
+            Err(CodecError::ArrayTooLarge { len }) if len == MAX_HEADER_EXTENSIONS + 1
+        ));
+
+        // 2. Block extensions: MAX_BLOCK_EXTENSIONS allowed, +1 and 1M-claim bomb rejected in O(1).
+        let base_sig = WireSignature::K1([0x11u8; 65]);
+        let ok_blk = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader::default(),
+                producer_signature: base_sig.clone(),
+            },
+            transactions: Vec::new(),
+            block_extensions: make_exts(MAX_BLOCK_EXTENSIONS),
+        };
+        let decoded_blk = SignedBlock::from_fc_bytes(&ok_blk.to_fc_bytes().unwrap()).unwrap();
+        assert_eq!(decoded_blk.block_extensions.len(), MAX_BLOCK_EXTENSIONS);
+
+        let mut bomb_writer = FcWriter::new();
+        SignedBlockHeader {
+            header: BlockHeader::default(),
+            producer_signature: base_sig,
+        }
+        .fc_encode(&mut bomb_writer)
+        .unwrap();
+        bomb_writer.write_varuint32(0); // 0 transactions
+        bomb_writer.write_varuint32(1_000_000); // 1M claimed block_extensions without payload!
+        assert!(matches!(
+            SignedBlock::from_fc_bytes(&bomb_writer.into_bytes()),
+            Err(CodecError::ArrayTooLarge { len: 1_000_000 })
+        ));
+
+        // 3. Transaction extensions: MAX_TRANSACTION_EXTENSIONS allowed, +1 rejected.
+        let ok_trx = Transaction {
+            header: TransactionHeader::default(),
+            context_free_actions: Vec::new(),
+            actions: Vec::new(),
+            transaction_extensions: make_exts(MAX_TRANSACTION_EXTENSIONS),
+        };
+        let decoded_trx = Transaction::from_fc_bytes(&ok_trx.to_fc_bytes().unwrap()).unwrap();
+        assert_eq!(
+            decoded_trx.transaction_extensions.len(),
+            MAX_TRANSACTION_EXTENSIONS
+        );
+
+        let too_many_trx = Transaction {
+            header: TransactionHeader::default(),
+            context_free_actions: Vec::new(),
+            actions: Vec::new(),
+            transaction_extensions: make_exts(MAX_TRANSACTION_EXTENSIONS + 1),
+        };
+        assert!(matches!(
+            Transaction::from_fc_bytes(&too_many_trx.to_fc_bytes().unwrap()),
+            Err(CodecError::ArrayTooLarge { len }) if len == MAX_TRANSACTION_EXTENSIONS + 1
         ));
     }
 }
