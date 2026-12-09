@@ -39,6 +39,14 @@ All tweaks are deterministically bound to the chain's `chain_id`, caller Antelop
 - **`Ckd` (`1`):**
   `SHA3-256("antelope-mpc v0.1.0 app_id derivation:" || hex_lower(chain_id) || ":" || caller || ":" || path)`
 
+## `Bls12381Ckd` Request Binding
+
+For confidential key derivation (`Bls12381Ckd`) the requester supplies a blinding public key off-chain, and the MPC nodes return the derived key encrypted to it. To stop anyone who replays a public finalized request from getting the key encrypted to their own blinding key, the request must commit to the blinding key on-chain: `sign` for a `Bls12381Ckd` domain must set
+
+`payload_hash = SHA-256("antelope-mpc/ckd-request-binding/v1" || A_g1 || A_g2)`
+
+where `A_g1` is the compressed G1 blinding public key (48 bytes) and `A_g2` the compressed G2 blinding public key (96 bytes). MPC nodes refuse a CKD request whose blinding key does not hash to the finalized `payload_hash`. The contract records `payload_hash` as given (`sign` is authorized by `caller`), so no contract change is involved.
+
 ## State Tables (`eosio::abi/1.2`)
 
 | Table | Primary Key | Fields |

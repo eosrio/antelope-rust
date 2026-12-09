@@ -1,6 +1,6 @@
 # In-Browser WASM Savanna Light Client (Track P7)
 
-> **Try it live in your browser:** [Launch Interactive Savanna WASM Light Client Demo](light-client-demo/index.html) — verifies 16 real Telos Testnet Savanna blocks (21 finalizers, 15/21 BLS12-381 QCs), runs live cryptographic tamper attacks, proves two-step `SavannaActionProof` inclusion and Track P1 Post-Quantum (`ML-DSA-87` + `LMS`) QCs, and connects to any CORS-enabled `antelope-node` or Spring `nodeos` endpoint with **zero trusted RPC assumptions**.
+> **Try it live in your browser:** [Launch Interactive Savanna WASM Light Client Demo](light-client-demo/index.html) — verifies 16 real Telos Testnet Savanna blocks (21 finalizers, 15/21 BLS12-381 QCs), runs live cryptographic tamper attacks, proves two-step `SavannaActionProof` inclusion and Track P1 Post-Quantum (`ML-DSA-87` + `LMS`) QCs, and connects to any CORS-enabled `antelope-node` or Spring `nodeos` endpoint. Everything after the starting checkpoint is verified client-side; the checkpoint itself must come from a source you trust (see [Trust model](#trust-model)).
 
 Track P7 compiles `antelope-rust`'s Layer-1 and Layer-4 consensus cryptography (`antelope-primitives`, `antelope-crypto`, and `antelope-finality`) directly to **`wasm32-unknown-unknown`** inside the zero-`unsafe` crate [`crates/tools/antelope-light-wasm`](../crates/tools/antelope-light-wasm/src/lib.rs), paired with a typed TypeScript/ESM SDK (`@eosrio/antelope-light-client`), lock-minimal `antelope-node` light-proof HTTP endpoints, and a standalone interactive browser verifier.
 
@@ -42,9 +42,25 @@ Measured directly inside headless Chromium running `antelope-light-wasm` (`wasm-
 
 ---
 
-## Zero-Trust Two-Step Savanna Action Proof Chain
+## Trust model
 
-In Antelope Spring's Savanna consensus, `block_header.action_mroot` is **not** the current block's action-receipt root — it carries `finality_mroot_claim`, which is the cumulative `validation_tree.root()` up through `FinalityExtension.qc_claim.block_num`. Consequently, proving that an action receipt occurred in a finalized Savanna block requires a **two-step zero-trust proof** (`SavannaActionProof`):
+The light client verifies everything *after* its starting checkpoint: block headers, producer signatures, BLS12-381 QCs, policy transitions, LIB advancement and action inclusion proofs. It cannot verify the checkpoint itself, so every result is only as trustworthy as that checkpoint:
+
+- **Pinned anchor (recommended):** `bootstrapFromNode({ trustedAnchor: { blockId, stateDigest, chainId? } })` fetches the checkpoint from the RPC and rejects it unless both the block ID and the canonical state digest (`computeBootstrapStateDigest`) match the pin. The block ID alone binds only the header; the state digest also binds the finality core and the active/pending finalizer and proposer policies. Obtain the pin from a channel you already trust (your own node, a checkpoint shipped with your application), never from the endpoint being verified.
+- **Caller-supplied checkpoint:** snapshot prefixes, `fromBootstrapJson` and `fromClient` trust whatever checkpoint you pass in.
+- **Server-trusted (development only):** `bootstrapFromNode({ trustServerBootstrap: true })` trusts the RPC server being verified for the checkpoint; a malicious or intercepted server can feed a fake chain.
+
+`bootstrapFromNode` refuses to run unless exactly one of `trustedAnchor` or `trustServerBootstrap: true` is given.
+
+Action proofs are bound to the action the caller asked about: `verifyActionProof` requires exactly one of `receiptDigest` or `actionIndex`, and checks the verified result against it. The Savanna `bit_floor` action Merkle proof does not authenticate the leaf count, so callers that act on value should bind by `receiptDigest`.
+
+See the package [README](../packages/antelope-light-client/README.md#trust-model) for code examples.
+
+---
+
+## Two-Step Savanna Action Proof Chain
+
+In Antelope Spring's Savanna consensus, `block_header.action_mroot` is **not** the current block's action-receipt root — it carries `finality_mroot_claim`, which is the cumulative `validation_tree.root()` up through `FinalityExtension.qc_claim.block_num`. Consequently, proving that an action receipt occurred in a finalized Savanna block requires a **two-step proof** (`SavannaActionProof`):
 
 ```mermaid
 flowchart LR
@@ -59,7 +75,7 @@ flowchart LR
 When `SavannaLightClient.verifyFinalizedActionProofJson(proofJson, requireFinalized)` runs inside WASM:
 
 1. **Finality gate:** If `requireFinalized` is `true` (default), rejects any block where `block_num > last_irreversible_block_num`.
-2. **Self-verified anchor lookup:** Looks up the client's own previously verified `(block_id, timestamp, parent_timestamp, strong_digest)` for `block_num` and the BLS-certified `finality_mroot_claim` recorded when a subsequent block's verified QC claimed `block_num` (zero trust in the proof server's claimed roots).
+2. **Self-verified anchor lookup:** Looks up the client's own previously verified `(block_id, timestamp, parent_timestamp, strong_digest)` for `block_num` and the BLS-certified `finality_mroot_claim` recorded when a subsequent block's verified QC claimed `block_num` (the proof server's claimed roots are never trusted).
 3. **Step 2 (`FinalityLeafNode -> validation_tree -> finality_mroot`):** Verifies `finality_leaf` matches the client's verified block metadata and `strong_digest`, appends `finality_leaf.digest()` onto `pre_validation_tree`, and asserts the resulting root equals the BLS-certified `finality_mroot_claim` bit-for-bit.
 4. **Step 1 (`receipt_digest -> action_mroot`):** Verifies the Savanna `bit_floor` `SavannaMerkleProof` linking `receipt_digest` into the now-authenticated `finality_leaf.action_mroot`.
 
@@ -90,10 +106,11 @@ import {
 // 1. Initialize the compiled pure-Rust WASM verifier once
 await initLightClientWasm();
 
-// 2. Bootstrap from an antelope-node endpoint (fast path) and verify trailing headers
+// 2. Bootstrap from an antelope-node endpoint, pinned to a checkpoint you already trust
+//    (see "Trust model"; the pin never comes from the endpoint being verified)
 const sync = await AntelopeRpcLightSync.bootstrapFromNode({
   rpcUrl: "http://127.0.0.1:8888",
-  blocksBehindHead: 12,
+  trustedAnchor, // { chainId?, blockId, stateDigest }
 });
 
 // 3. Verify every header, producer ECDSA sig, and BLS12-381 QC locally up to head
@@ -102,10 +119,11 @@ console.log("Verified blocks:", result.applied.length);
 console.log("Verified head:", result.status.head_block_num);
 console.log("Verified LIB:", result.status.last_irreversible_block_num);
 
-// 4. Fetch & cryptographically verify a finalized action receipt proof
+// 4. Fetch & cryptographically verify a finalized action receipt proof, bound to the
+//    receipt you expect (throws LightClientBindingError if the server proves another action)
 const verified = await sync.verifyActionProof({
-  blockNumOrId: result.status.last_irreversible_block_num,
-  actionIndex: 0,
+  blockNumOrId: expectedBlockNum,
+  receiptDigest: expectedReceiptDigest, // or `actionIndex`; exactly one is required
   requireFinalized: true,
 });
 console.log("Proven receipt:", verified.receipt_digest, "action_mroot:", verified.action_mroot);

@@ -17,6 +17,9 @@
 //!   `SavannaActionProof` observers verify from the finalized `action_mroot`.
 //!   - Mode 1 (`callback_contract != 0`): composable on-chain inline callback.
 //!   - Mode 2 (`callback_contract == 0`): off-chain fetch (row / `respond_receipt`).
+//!   - `Bls12381Ckd` domains: `payload_hash` must commit to the requester's blinding key,
+//!     `SHA-256("antelope-mpc/ckd-request-binding/v1" || A_g1 (48 B) || A_g2 (96 B))`;
+//!     MPC nodes refuse CKD requests whose blinding key does not match it.
 //! - `respond`: active committee member submits the threshold signature. For `Secp256k1`
 //!   the contract verifies on legacy `(0, 0)` with zero consensus fork using two native
 //!   `env.k1_recover` calls (`CRYPTO_PRIMITIVES`, per `docs/research/near-mpc-integration.md` §2.1):
