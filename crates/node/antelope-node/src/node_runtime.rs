@@ -5234,9 +5234,22 @@ impl NodeRuntime {
         // nudge sender is dropped on shutdown (or when `shutdown_tx` drops on a startup error),
         // so this task never keeps the writer alive; it then only gossips until the writer and
         // the finalizer worker drop their vote senders.
+        //
+        // Each vote is marked on its target in the off-writer vote verifier (PRR-046) before it
+        // is broadcast: the worker hands it to the writer's aggregation first, so a copy a peer
+        // relays back is a free duplicate, as in Spring, where the node aggregates its own vote
+        // (`process_vote_message(0, ...)`) on the voting thread.
         {
             let mut local_vote_rx = local_vote_rx;
             let vote_gossip = gossip.clone();
+            let own_vote_targets = Arc::clone(&startup.provider.vote_targets);
+            let gossip_own_vote = move |vote: &WireVoteMessage| {
+                own_vote_targets.mark_voted(
+                    &vote.block_id,
+                    antelope_crypto::BlsPublicKey::from(vote.finalizer_key),
+                );
+                vote_gossip.broadcast_vote(vote);
+            };
             let mut nudge_writer = startup
                 .finalizer_worker
                 .clone()
@@ -5256,9 +5269,9 @@ impl NodeRuntime {
                             None => break,
                         }
                     };
-                    vote_gossip.broadcast_vote(&vote);
+                    gossip_own_vote(&vote);
                     while let Ok(vote) = local_vote_rx.try_recv() {
-                        vote_gossip.broadcast_vote(&vote);
+                        gossip_own_vote(&vote);
                     }
                     if let Some((writer_tx, probe)) = nudge_writer.as_ref()
                         && probe.claim_writer_nudge()
@@ -16684,7 +16697,8 @@ mod prr050_prr051_p2p_tests {
         .into();
         assert!(is_local_writer_failure(&post_commit));
         assert!(
-            classify_outbound_block_rejection(&post_commit, 5, 0, &mut status, &reg, || None).is_none()
+            classify_outbound_block_rejection(&post_commit, 5, 0, &mut status, &reg, || None)
+                .is_none()
         );
         let wrapped = post_commit.context("fork switch to block #5");
         assert!(is_local_writer_failure(&wrapped));
