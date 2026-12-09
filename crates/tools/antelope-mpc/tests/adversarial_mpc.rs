@@ -546,11 +546,13 @@ fn observer_sign_receipt_verification_path_limit_replay_atomicity_and_http_perce
         created_block: 101,
     };
 
+    // PRR-017: the CKD request's payload_hash commits to the requester's blinding key.
+    let eph = CkdEphemeralKeypair::generate().unwrap();
     let p_ckd = SignActionPayload {
         caller: alice,
         domain_id: DOMAIN_CKD_BLS12381,
         path: "tee/app/1".into(),
-        payload_hash: Checksum256([0xbb; 32]),
+        payload_hash: Checksum256(eph.public.request_payload_hash()),
         callback_contract: Name::from_raw(0),
         callback_action: Name::from_raw(0),
     };
@@ -658,9 +660,25 @@ fn observer_sign_receipt_verification_path_limit_replay_atomicity_and_http_perce
     let fetched: SignedResponse = serde_json::from_str(&bf).unwrap();
     assert_eq!(fetched, signed);
 
+    // A front-runner replaying the public proof with its own blinding key is refused (PRR-017)
+    // and does not burn the requester's replay slot either.
+    let thief = CkdEphemeralKeypair::generate().unwrap();
+    let thief_wrapper = serde_json::json!({
+        "envelope": env_ckd,
+        "ckd_a_g1_hex": hex::encode(bls12_381::G1Affine::from(thief.public.a_g1).to_compressed()),
+        "ckd_a_g2_hex": Bls12381G2::point_to_hex(&thief.public.a_g2),
+    });
+    let (ct, bt) = http_req(
+        &addr,
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&thief_wrapper.to_string()),
+    );
+    assert_eq!(ct, 400, "unbound CKD blinding key must be refused: {bt}");
+    assert!(bt.contains("not bound"), "{bt}");
+
     // Retry env_ckd over HTTP WITH the wrapper carrying `ckd_a_g1_hex` + `ckd_a_g2_hex` -> MUST SUCCEED
-    // (proving the earlier failed attempt did not burn the replay slot!).
-    let eph = CkdEphemeralKeypair::generate().unwrap();
+    // (proving the earlier failed attempts did not burn the replay slot!).
     let wrapper = serde_json::json!({
         "envelope": env_ckd,
         "ckd_a_g1_hex": hex::encode(bls12_381::G1Affine::from(eph.public.a_g1).to_compressed()),

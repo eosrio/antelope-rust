@@ -1,4 +1,5 @@
-//! Companion CLI for `antelope-mpc`: `keygen`, `dkg`, `sign-demo`, and `serve`.
+//! Companion CLI for `antelope-mpc`: `keygen`, `dkg`, `sign-demo`, `serve`, `node`, and
+//! `trust-anchor`.
 
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use antelope_mpc::curve::{Bls12381G2, Ed25519, MpcCurve, Secp256k1};
 use antelope_mpc::devnet::SavannaDevnet;
 use antelope_mpc::dkg::{dealer_keygen, proactive_refresh, run_pedersen_dkg};
 use antelope_mpc::net_node::{MpcNetNode, NetNodeConfig};
-use antelope_mpc::observer::{ObserverConfig, SavannaMpcObserver, SignActionPayload};
+use antelope_mpc::observer::{ObserverConfig, SavannaMpcObserver, SignActionPayload, TrustAnchor};
 use antelope_mpc::service::{
     DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, MpcCoordinator,
     MpcHttpServer,
@@ -94,8 +95,12 @@ enum Command {
         #[arg(long)]
         chain_id: Option<String>,
         /// Optional `antelope-node` HTTP RPC URL to bootstrap the embedded Savanna light client.
-        #[arg(long)]
+        #[arg(long, requires = "trust_anchor")]
         rpc_url: Option<String>,
+        /// TOML file with the pinned `[trust_anchor]` table (as printed by `trust-anchor`);
+        /// required with `--rpc-url`.
+        #[arg(long)]
+        trust_anchor: Option<String>,
         /// Initial offline Beaver triple pairs to precompute at startup.
         #[arg(long, default_value_t = 2)]
         triple_pairs: usize,
@@ -108,6 +113,18 @@ enum Command {
         #[arg(long)]
         config: String,
     },
+    /// Print the pinned `[trust_anchor]` TOML table for an independently verified
+    /// `get_light_bootstrap` JSON file.
+    TrustAnchor {
+        /// Path to the verified bootstrap JSON (`/v1/chain/get_light_bootstrap` response).
+        #[arg(long)]
+        bootstrap_json: String,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrustAnchorFile {
+    trust_anchor: TrustAnchor,
 }
 
 fn parse_chain_id(opt: Option<&str>) -> Result<Checksum256> {
@@ -223,11 +240,13 @@ fn main() -> Result<()> {
                 callback_contract: Name::from_raw(0),
                 callback_action: Name::from_raw(0),
             };
+            // A CKD request's payload_hash commits to the requester's blinding key.
+            let ckd_eph = CkdEphemeralKeypair::generate()?;
             let sign_payload_ckd = SignActionPayload {
                 caller: caller_name,
                 domain_id: DOMAIN_CKD_BLS12381,
                 path: format!("{path}/ckd"),
-                payload_hash,
+                payload_hash: Checksum256(ckd_eph.public.request_payload_hash()),
                 callback_contract: Name::from_raw(0),
                 callback_action: Name::from_raw(0),
             };
@@ -272,7 +291,6 @@ fn main() -> Result<()> {
 
             let resp_ecdsa = coord.observe_and_sign(&signers, &env0, None)?;
             let resp_ed = coord.observe_and_sign(&signers, &env1, None)?;
-            let ckd_eph = CkdEphemeralKeypair::generate()?;
             let resp_ckd = coord.observe_and_sign(&signers, &env2, Some(&ckd_eph.public))?;
 
             let out = serde_json::json!({
@@ -289,15 +307,23 @@ fn main() -> Result<()> {
             total,
             chain_id,
             rpc_url,
+            trust_anchor,
             triple_pairs,
         } => {
             let cid = parse_chain_id(chain_id.as_deref())?;
             let mut coord = MpcCoordinator::bootstrap_dkg(cid, threshold, total, triple_pairs)?;
             if let Some(url) = rpc_url.as_deref() {
+                let anchor_path = trust_anchor
+                    .as_deref()
+                    .context("--rpc-url requires --trust-anchor <file>")?;
+                let raw = std::fs::read_to_string(anchor_path)
+                    .with_context(|| format!("failed to read trust anchor {anchor_path}"))?;
+                let anchor: TrustAnchorFile = toml::from_str(&raw)
+                    .with_context(|| format!("invalid trust anchor TOML {anchor_path}"))?;
                 let obs = SavannaMpcObserver::bootstrap_from_http(
                     ObserverConfig::default_for_chain(cid),
                     url,
-                    None,
+                    &anchor.trust_anchor,
                 )?;
                 coord.attach_observer(obs)?;
             }
@@ -335,6 +361,17 @@ fn main() -> Result<()> {
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
             }
+        }
+        Command::TrustAnchor { bootstrap_json } => {
+            let raw = std::fs::read_to_string(&bootstrap_json)
+                .with_context(|| format!("failed to read bootstrap JSON {bootstrap_json}"))?;
+            let anchor = TrustAnchor::from_bootstrap_json(&raw)?;
+            print!(
+                "{}",
+                toml::to_string_pretty(&TrustAnchorFile {
+                    trust_anchor: anchor
+                })?
+            );
         }
     }
     Ok(())

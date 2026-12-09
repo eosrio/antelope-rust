@@ -32,6 +32,60 @@ export class RpcHttpError extends LightClientError {
   }
 }
 
+/**
+ * Raised when data returned by the RPC server does not match what the caller pinned or
+ * requested (trust anchor mismatch, or an action proof for a different block/action).
+ */
+export class LightClientBindingError extends LightClientError {
+  /** Name of the field that failed to match. */
+  readonly field: string;
+  /** Value the caller pinned/requested (or the locally verified value). */
+  readonly expected: unknown;
+  /** Value the server returned. */
+  readonly actual: unknown;
+
+  constructor(context: string, field: string, expected: unknown, actual: unknown) {
+    super(
+      `${context}: ${field} mismatch (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`,
+    );
+    this.name = "LightClientBindingError";
+    this.field = field;
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/**
+ * Caller-pinned trust anchor for `AntelopeRpcLightSync.bootstrapFromNode`.
+ *
+ * The anchor must come from a channel you already trust (your own node, a checkpoint shipped
+ * with your application, a signed release), never from the RPC server being verified.
+ */
+export interface LightBootstrapTrustAnchor {
+  /**
+   * Trusted 64-char hex block ID of the checkpoint. The server is asked for exactly this
+   * block, and the WASM verifier checks that the returned header hashes to this ID.
+   */
+  blockId: Checksum256Hex;
+  /**
+   * Trusted SHA-256 of the canonical checkpoint state (`computeBootstrapStateDigest()` or
+   * `SavannaLightClient.bootstrapStateDigest()`). This binds what the block ID alone does
+   * not: the finality core and the active/pending finalizer and proposer policies.
+   */
+  stateDigest: Checksum256Hex;
+  /** Optional expected chain ID (64-char hex), compared with the response envelope. */
+  chainId?: Checksum256Hex;
+}
+
+/** How the light client's starting checkpoint was trusted. */
+export type BootstrapTrustMode =
+  /** Checkpoint fetched from the RPC and verified against a caller-pinned anchor. */
+  | "pinned-anchor"
+  /** Checkpoint taken from the RPC server without verification (`trustServerBootstrap: true`). */
+  | "server-trusted"
+  /** Checkpoint supplied directly by the caller (snapshot, saved JSON, or existing client). */
+  | "caller-supplied";
+
 /** Shared RPC transport options for `AntelopeRpcLightSync`. */
 export interface RpcSyncBaseOptions {
   /** Base HTTP(S) URL of an `antelope-node` or Spring `nodeos` endpoint (e.g. `https://example.invalid`). */
@@ -49,11 +103,33 @@ export interface RpcSyncBaseOptions {
   preferRawBlock?: boolean;
 }
 
-/** Options for `AntelopeRpcLightSync.bootstrapFromNode` (`antelope-node` fast mode). */
+/**
+ * Options for `AntelopeRpcLightSync.bootstrapFromNode` (`antelope-node` fast mode).
+ *
+ * Exactly one of `trustedAnchor` (verify the server's checkpoint against a pin) or
+ * `trustServerBootstrap: true` (explicitly trust the RPC server) is required.
+ */
 export interface BootstrapFromNodeOptions extends RpcSyncBaseOptions {
-  /** Request a bootstrap checkpoint approximately N blocks behind head to immediately verify live blocks. */
+  /**
+   * Caller-pinned trust anchor. The checkpoint at `trustedAnchor.blockId` is fetched and
+   * rejected with `LightClientBindingError` unless it matches the pin.
+   */
+  trustedAnchor?: LightBootstrapTrustAnchor;
+  /**
+   * Opt-in to start from whatever checkpoint the RPC server returns, without verification.
+   * Everything verified afterwards is only as trustworthy as that server. Do not use for
+   * value-bearing verification.
+   */
+  trustServerBootstrap?: boolean;
+  /**
+   * Request a bootstrap checkpoint approximately N blocks behind head
+   * (`trustServerBootstrap` mode only).
+   */
   blocksBehindHead?: number;
-  /** Request a bootstrap checkpoint at a specific block height or 64-char hex block ID. */
+  /**
+   * Request a bootstrap checkpoint at a specific block height or 64-char hex block ID
+   * (`trustServerBootstrap` mode only; pinned mode always requests `trustedAnchor.blockId`).
+   */
   blockNumOrId?: number | string;
   /** Override timing specification (defaults to `response.timing_spec` from the node). */
   timingSpec?: TimingSpecInput;
@@ -120,7 +196,13 @@ export interface SyncToHeadResult {
 export interface VerifyActionProofOptions {
   /** Block height or 64-char hex block ID containing the action receipt. */
   blockNumOrId: number | string;
-  /** Zero-based index of the action receipt inside the block's Savanna action tree. */
+  /**
+   * Zero-based index of the action receipt inside the block's Savanna action tree.
+   *
+   * Note: the `bit_floor` Merkle proof does not authenticate `leaf_count`, so an index alone
+   * only identifies the action up to the server-reported tree size. For value-bearing checks
+   * pass `receiptDigest` computed from the action receipt you expect.
+   */
   actionIndex?: number;
   /** Exact 64-char hex action receipt digest (`SHA-256(fc::raw::pack(action_receipt))`). */
   receiptDigest?: Checksum256Hex;
@@ -144,6 +226,89 @@ function normalizeRpcUrl(rpcUrl: string): string {
   return trimmed.replace(/\/+$/, "");
 }
 
+const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+const DECIMAL_RE = /^[0-9]+$/;
+
+function normalizeHex64(value: unknown, what: string): Checksum256Hex {
+  if (typeof value !== "string" || !HEX64_RE.test(value)) {
+    throw new LightClientError(`${what} must be a 64-char hex string`);
+  }
+  return value.toLowerCase();
+}
+
+/** Lowercases hex strings for comparison; passes any other value through unchanged. */
+function lowerIfString(value: unknown): unknown {
+  return typeof value === "string" ? value.toLowerCase() : value;
+}
+
+/** Antelope block IDs embed the big-endian block number in their first 4 bytes. */
+function blockNumFromId(blockId: Checksum256Hex): number {
+  return Number.parseInt(blockId.slice(0, 8), 16);
+}
+
+type BlockRef = { kind: "num"; blockNum: number } | { kind: "id"; blockId: Checksum256Hex };
+
+function parseBlockRef(value: number | string): BlockRef {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new LightClientError("blockNumOrId must be a non-negative integer or 64-char hex block ID");
+    }
+    return { kind: "num", blockNum: value };
+  }
+  if (typeof value === "string" && DECIMAL_RE.test(value)) {
+    const blockNum = Number(value);
+    if (!Number.isSafeInteger(blockNum)) {
+      throw new LightClientError("blockNumOrId is out of range");
+    }
+    return { kind: "num", blockNum };
+  }
+  if (typeof value === "string" && HEX64_RE.test(value)) {
+    return { kind: "id", blockId: value.toLowerCase() };
+  }
+  throw new LightClientError("blockNumOrId must be a non-negative integer or 64-char hex block ID");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function expectBound(context: string, field: string, expected: unknown, actual: unknown): void {
+  if (lowerIfString(expected) !== lowerIfString(actual)) {
+    throw new LightClientBindingError(context, field, expected, actual);
+  }
+}
+
+function resolveTrustAnchor(options: BootstrapFromNodeOptions): LightBootstrapTrustAnchor | null {
+  const anchor = options.trustedAnchor;
+  if (anchor !== undefined) {
+    if (options.trustServerBootstrap === true) {
+      throw new LightClientError(
+        "bootstrapFromNode: pass either 'trustedAnchor' or 'trustServerBootstrap: true', not both",
+      );
+    }
+    if (options.blockNumOrId !== undefined || options.blocksBehindHead !== undefined) {
+      throw new LightClientError(
+        "bootstrapFromNode: 'trustedAnchor.blockId' selects the checkpoint; omit 'blockNumOrId' and 'blocksBehindHead'",
+      );
+    }
+    return {
+      blockId: normalizeHex64(anchor.blockId, "trustedAnchor.blockId"),
+      stateDigest: normalizeHex64(anchor.stateDigest, "trustedAnchor.stateDigest"),
+      ...(anchor.chainId !== undefined
+        ? { chainId: normalizeHex64(anchor.chainId, "trustedAnchor.chainId") }
+        : {}),
+    };
+  }
+  if (options.trustServerBootstrap !== true) {
+    throw new LightClientError(
+      "bootstrapFromNode requires a trust anchor: pass 'trustedAnchor: { blockId, stateDigest, chainId? }' " +
+        "obtained from a source you trust (see computeBootstrapStateDigest), or set " +
+        "'trustServerBootstrap: true' to explicitly trust the RPC server's checkpoint",
+    );
+  }
+  return null;
+}
+
 function resolveFetch(customFetch?: FetchLike): FetchLike {
   if (customFetch !== undefined) {
     return customFetch;
@@ -155,11 +320,13 @@ function resolveFetch(customFetch?: FetchLike): FetchLike {
 }
 
 /**
- * Trustless HTTP RPC synchronizer pairing `SavannaLightClient` with either:
+ * HTTP RPC synchronizer pairing `SavannaLightClient` with either:
  *
- * 1. **`antelope-node` fast mode:** zero-snapshot bootstrap via `/v1/chain/get_light_bootstrap`,
- *    header-only sync via `/v1/chain/get_block_header` (`include_extensions: true`), and
- *    two-step trustless action inclusion proofs via `/v1/chain/get_action_proof`.
+ * 1. **`antelope-node` fast mode:** bootstrap via `/v1/chain/get_light_bootstrap` (verified
+ *    against a caller-pinned `trustedAnchor`, or explicitly trusting the server with
+ *    `trustServerBootstrap: true`), header-only sync via `/v1/chain/get_block_header`
+ *    (`include_extensions: true`), and two-step action inclusion proofs via
+ *    `/v1/chain/get_action_proof`, bound to the requested block and action.
  * 2. **Stock Spring `nodeos` mode:** bootstrap from a Spring v8 portable snapshot prefix or
  *    saved JSON checkpoint, following blocks via `/v1/chain/get_block_header` with automatic
  *    fallback to `/v1/chain/get_raw_block` (and `/v1/chain/get_block`).
@@ -168,6 +335,11 @@ export class AntelopeRpcLightSync {
   readonly rpcUrl: string;
   readonly client: SavannaLightClient;
   readonly bootstrapResponse: LightBootstrapResponse | null;
+  /**
+   * How the starting checkpoint was trusted. Every later verification is only as strong as
+   * this anchor; `"server-trusted"` means the RPC server chose it.
+   */
+  readonly bootstrapTrust: BootstrapTrustMode;
 
   private readonly fetchFn: FetchLike;
   private readonly extraHeaders: Record<string, string>;
@@ -180,6 +352,7 @@ export class AntelopeRpcLightSync {
     extraHeaders: Record<string, string>,
     preferRawBlock: boolean,
     bootstrapResponse: LightBootstrapResponse | null,
+    bootstrapTrust: BootstrapTrustMode,
   ) {
     this.rpcUrl = rpcUrl;
     this.client = client;
@@ -187,15 +360,22 @@ export class AntelopeRpcLightSync {
     this.extraHeaders = { ...extraHeaders };
     this.preferRawBlock = preferRawBlock;
     this.bootstrapResponse = bootstrapResponse;
+    this.bootstrapTrust = bootstrapTrust;
   }
 
   /**
    * Fast-mode bootstrap against an `antelope-node` RPC endpoint via `/v1/chain/get_light_bootstrap`.
    * Automatically initializes the WASM runtime if not yet initialized.
+   *
+   * Requires either `trustedAnchor` (the server's checkpoint is verified against the pin and
+   * rejected with `LightClientBindingError` on mismatch) or an explicit
+   * `trustServerBootstrap: true` opt-in.
    */
   static async bootstrapFromNode(
     options: BootstrapFromNodeOptions,
   ): Promise<AntelopeRpcLightSync> {
+    const anchor = resolveTrustAnchor(options);
+
     await initLightClientWasm(options.wasmSource);
 
     const rpcUrl = normalizeRpcUrl(options.rpcUrl);
@@ -203,7 +383,9 @@ export class AntelopeRpcLightSync {
     const headers = options.headers ?? {};
 
     const body: Record<string, unknown> = {};
-    if (options.blockNumOrId !== undefined) {
+    if (anchor !== null) {
+      body.block_num_or_id = anchor.blockId;
+    } else if (options.blockNumOrId !== undefined) {
       body.block_num_or_id = String(options.blockNumOrId);
     } else if (options.blocksBehindHead !== undefined) {
       body.blocks_behind_head = options.blocksBehindHead;
@@ -224,7 +406,42 @@ export class AntelopeRpcLightSync {
     }
     const payload = (await resp.json()) as LightBootstrapResponse;
     const timingSpec: TimingSpecInput | undefined = options.timingSpec ?? payload.timing_spec;
-    const client = SavannaLightClient.fromBootstrapJson(payload, timingSpec);
+
+    if (anchor === null) {
+      const client = SavannaLightClient.fromBootstrapJson(payload, timingSpec);
+      return new AntelopeRpcLightSync(
+        rpcUrl,
+        client,
+        fetchFn,
+        headers,
+        options.preferRawBlock ?? false,
+        payload,
+        "server-trusted",
+      );
+    }
+
+    const ctx = "get_light_bootstrap does not match trustedAnchor";
+    if (!isRecord(payload) || !isRecord(payload.bootstrap)) {
+      throw new LightClientError(`${ctx}: response has no 'bootstrap' object`);
+    }
+    if (anchor.chainId !== undefined) {
+      expectBound(ctx, "chain_id", anchor.chainId, payload.chain_id);
+    }
+    expectBound(ctx, "block_id", anchor.blockId, payload.block_id);
+    expectBound(ctx, "block_num", blockNumFromId(anchor.blockId), payload.block_num);
+    expectBound(ctx, "bootstrap.block_id", anchor.blockId, payload.bootstrap.block_id);
+
+    // Load only the inner checkpoint; WASM checks that `block_id` hashes from the header.
+    const client = SavannaLightClient.fromBootstrapJson(payload.bootstrap, timingSpec);
+    try {
+      const status = client.status();
+      expectBound(ctx, "head_block_id", anchor.blockId, status.head_block_id);
+      expectBound(ctx, "head_block_num", blockNumFromId(anchor.blockId), status.head_block_num);
+      expectBound(ctx, "state_digest", anchor.stateDigest, await client.bootstrapStateDigest());
+    } catch (err) {
+      client.free();
+      throw err;
+    }
 
     return new AntelopeRpcLightSync(
       rpcUrl,
@@ -233,6 +450,7 @@ export class AntelopeRpcLightSync {
       headers,
       options.preferRawBlock ?? false,
       payload,
+      "pinned-anchor",
     );
   }
 
@@ -254,6 +472,7 @@ export class AntelopeRpcLightSync {
       options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
+      "caller-supplied",
     );
   }
 
@@ -275,6 +494,7 @@ export class AntelopeRpcLightSync {
       options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
+      "caller-supplied",
     );
   }
 
@@ -293,6 +513,7 @@ export class AntelopeRpcLightSync {
       options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
+      "caller-supplied",
     );
   }
 
@@ -307,6 +528,7 @@ export class AntelopeRpcLightSync {
       options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
+      "caller-supplied",
     );
   }
 
@@ -512,16 +734,72 @@ export class AntelopeRpcLightSync {
   }
 
   /**
-   * Fetches `/v1/chain/get_action_proof` and verifies the returned two-step
-   * `SavannaActionProof` locally inside WebAssembly against this client's own
-   * BLS-verified headers and `finality_mroot_claim`.
+   * Fetches `/v1/chain/get_action_proof`, verifies the returned two-step
+   * `SavannaActionProof` locally inside WebAssembly against this client's own BLS-verified
+   * headers and `finality_mroot_claim`, and binds it to the request.
+   *
+   * Exactly one of `actionIndex` or `receiptDigest` is required. Throws
+   * `LightClientBindingError` when the proven block (number or ID), receipt digest, or
+   * action index differs from the request, or when any field the server echoes
+   * (`block_num`, `block_id`, `action_mroot`, `finality_mroot`, `receipt_digest`,
+   * `leaf_index`, `leaf_count`) differs from what was verified.
    */
   async verifyActionProof(options: VerifyActionProofOptions): Promise<VerifiedRpcActionProof> {
+    const blockRef = parseBlockRef(options.blockNumOrId);
+    if ((options.actionIndex === undefined) === (options.receiptDigest === undefined)) {
+      throw new LightClientError(
+        "verifyActionProof requires exactly one of 'actionIndex' or 'receiptDigest' so the proof can be bound to the requested action",
+      );
+    }
+    if (
+      options.actionIndex !== undefined &&
+      (!Number.isSafeInteger(options.actionIndex) || options.actionIndex < 0)
+    ) {
+      throw new LightClientError("actionIndex must be a non-negative integer");
+    }
+    const requestedDigest =
+      options.receiptDigest !== undefined
+        ? normalizeHex64(options.receiptDigest, "receiptDigest")
+        : undefined;
+
     const proof = await this.fetchActionProof(options);
+    if (!isRecord(proof) || !isRecord(proof.finality_leaf) || !isRecord(proof.action_proof)) {
+      throw new LightClientError("get_action_proof returned a malformed proof object");
+    }
     const summary = this.client.verifyFinalizedActionProof(
       proof,
       options.requireFinalized ?? true,
     );
+
+    const ctx = "action proof does not match the request";
+    expectBound(ctx, "verified", true, summary.verified);
+    // 1. Bind the locally verified block to the requested block.
+    if (blockRef.kind === "num") {
+      expectBound(ctx, "block_num", blockRef.blockNum, summary.block_num);
+    } else {
+      expectBound(ctx, "block_id", blockRef.blockId, summary.block_id);
+    }
+    // 2. Bind the proven action to the requested action identity.
+    if (requestedDigest !== undefined) {
+      expectBound(ctx, "receipt_digest", requestedDigest, summary.receipt_digest);
+    }
+    if (options.actionIndex !== undefined) {
+      expectBound(ctx, "leaf_index", options.actionIndex, summary.leaf_index);
+    }
+    // 3. Every field the server echoes must equal what was verified against local headers.
+    const echoCtx = "action proof envelope disagrees with the verified proof";
+    expectBound(echoCtx, "block_num", summary.block_num, proof.block_num);
+    expectBound(echoCtx, "finality_leaf.block_num", summary.block_num, proof.finality_leaf.block_num);
+    expectBound(echoCtx, "block_id", summary.block_id, proof.block_id);
+    expectBound(echoCtx, "action_mroot", summary.action_mroot, proof.action_mroot);
+    expectBound(echoCtx, "finality_leaf.action_mroot", summary.action_mroot, proof.finality_leaf.action_mroot);
+    expectBound(echoCtx, "finality_mroot", summary.claimed_finality_mroot, proof.finality_mroot);
+    expectBound(echoCtx, "receipt_digest", summary.receipt_digest, proof.receipt_digest);
+    expectBound(echoCtx, "leaf_index", summary.leaf_index, proof.leaf_index);
+    expectBound(echoCtx, "action_proof.leaf_index", summary.leaf_index, proof.action_proof.leaf_index);
+    expectBound(echoCtx, "leaf_count", summary.leaf_count, proof.leaf_count);
+    expectBound(echoCtx, "action_proof.leaf_count", summary.leaf_count, proof.action_proof.leaf_count);
+
     return {
       ...summary,
       proof,

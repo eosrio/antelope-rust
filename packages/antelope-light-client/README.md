@@ -1,8 +1,35 @@
 # `@eosrio/antelope-light-client`
 
-Zero-trust WebAssembly **Savanna BFT** and **Track P1 Post-Quantum (`ML-DSA-87` / `LMS` / `HSS`)** light client and two-step `action_mroot` Merkle inclusion proof verifier for Antelope blockchains (Vaulta/EOS, Telos, Jungle4, WAX, Alcor).
+WebAssembly **Savanna BFT** and **Track P1 Post-Quantum (`ML-DSA-87` / `LMS` / `HSS`)** light client and two-step `action_mroot` Merkle inclusion proof verifier for Antelope blockchains (Vaulta/EOS, Telos, Jungle4, WAX, Alcor).
 
 Backed by the pure-Rust `antelope-light-wasm` crate (`crates/tools/antelope-light-wasm`), verifying every block header, producer ECDSA signature, dual-policy BLS12-381 Quorum Certificate, proposer/finalizer policy transition, two-chain LIB advancement, and action receipt inclusion proof locally inside WebAssembly with zero runtime dependencies.
+
+## Trust model
+
+The light client verifies everything *after* its starting checkpoint: block headers, producer signatures, BLS12-381 QCs, policy transitions, LIB advancement and action inclusion proofs. It cannot verify the checkpoint itself. Every result is only as trustworthy as that checkpoint, so where it comes from matters:
+
+| Bootstrap | Trust anchor | `sync.bootstrapTrust` |
+| --- | --- | --- |
+| `bootstrapFromNode({ trustedAnchor })` | Checkpoint fetched from the RPC and rejected unless its block ID and canonical state digest match a pin you supply | `"pinned-anchor"` |
+| `fromSnapshotV8Prefix` / `fromSnapshotV8Section` / `fromBootstrapJson` / `fromClient` | The snapshot, checkpoint or client you pass in | `"caller-supplied"` |
+| `bootstrapFromNode({ trustServerBootstrap: true })` | **The RPC server you are verifying.** A malicious or intercepted server can feed you a fake chain. Convenience/development only. | `"server-trusted"` |
+
+`bootstrapFromNode` refuses to run unless you pass exactly one of `trustedAnchor` or `trustServerBootstrap: true`.
+
+Get the pin from a channel you already trust (your own node, a checkpoint shipped with your app or release), never from the RPC endpoint being verified:
+
+```ts
+import { computeBootstrapStateDigest } from "@eosrio/antelope-light-client";
+
+// `trustedCheckpoint` = a get_light_bootstrap response or SavannaBootstrapState from a trusted source.
+const trustedAnchor = {
+  chainId: trustedCheckpoint.chain_id,
+  blockId: trustedCheckpoint.block_id,
+  stateDigest: await computeBootstrapStateDigest(trustedCheckpoint),
+};
+```
+
+The block ID alone binds only the header; `stateDigest` also binds the finality core and the active/pending finalizer and proposer policies. Timing parameters are not part of the pin, so pass `timingSpec` explicitly when you do not want to take them from the server.
 
 ## Build WASM & Run Tests
 
@@ -25,10 +52,11 @@ bun test ./tests/light-client.test.ts
 ```ts
 import { AntelopeRpcLightSync } from "@eosrio/antelope-light-client";
 
-// Bootstraps from /v1/chain/get_light_bootstrap (auto-initializes WASM)
+// Fetches /v1/chain/get_light_bootstrap for the pinned block and rejects it unless it
+// matches the pin (auto-initializes WASM). See "Trust model" above.
 const sync = await AntelopeRpcLightSync.bootstrapFromNode({
   rpcUrl: "https://your-antelope-node.example",
-  blocksBehindHead: 16,
+  trustedAnchor, // { chainId?, blockId, stateDigest } from a source you trust
 });
 
 // Syncs and cryptographically verifies every header + BLS12-381 QC to head
@@ -37,10 +65,13 @@ console.log(
   `Verified ${applied.length} blocks; LIB=#${status.last_irreversible_block_num}`,
 );
 
-// Trustless two-step Savanna action inclusion proof verification in WASM
+// Two-step Savanna action inclusion proof, verified in WASM against the client's own
+// verified headers and bound to the request: throws LightClientBindingError if the server
+// proves a different block or action. Bind value-bearing checks to the receipt digest you
+// expect (the Merkle proof does not authenticate the tree size, so an index alone is weaker).
 const verified = await sync.verifyActionProof({
-  blockNumOrId: status.last_irreversible_block_num,
-  actionIndex: 0,
+  blockNumOrId: expectedBlockNum,
+  receiptDigest: expectedReceiptDigest, // or `actionIndex`; exactly one is required
 });
 console.log("Finalized action receipt verified:", verified.receipt_digest);
 

@@ -11,8 +11,8 @@ use antelope_playground::compiler::ContractCompiler;
 use antelope_playground::mcp::McpServer;
 use antelope_playground::sandbox::SandboxConfig;
 use antelope_playground::server::{
-    CompileResponse, DEFAULT_LISTEN_ADDR, PlaygroundHub, PlaygroundServer, PlaygroundServerConfig,
-    parse_execution_tier, parse_frontend,
+    API_TOKEN_HEADER, CompileResponse, DEFAULT_LISTEN_ADDR, PlaygroundHub, PlaygroundServer,
+    PlaygroundServerConfig, PlaygroundServerHandle, parse_execution_tier, parse_frontend,
 };
 use antelope_playground::types::{CompileRequest, CompilerFrontend};
 use anyhow::{Context, Result, bail};
@@ -31,6 +31,55 @@ struct Cli {
     command: Commands,
 }
 
+/// HTTP access-control options shared by `serve` and `mcp --ui-listen`.
+#[derive(Debug, Clone, clap::Args)]
+struct HttpAccessArgs {
+    /// Extra `Host` header value to accept besides localhost/127.0.0.1/[::1] (repeatable, or
+    /// comma-separated in the env var). Needed only when reaching the WebUI through another name.
+    #[arg(
+        long = "allow-host",
+        value_name = "HOST[:PORT]",
+        env = "ANTELOPE_PLAYGROUND_ALLOW_HOSTS",
+        value_delimiter = ','
+    )]
+    allow_hosts: Vec<String>,
+    /// Fixed API session token for scripted clients (min 32 chars of [A-Za-z0-9._~-]).
+    /// Defaults to a fresh random token per process. Prefer setting the
+    /// `ANTELOPE_PLAYGROUND_API_TOKEN` environment variable: command-line arguments are visible
+    /// to other local users in the process list.
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "ANTELOPE_PLAYGROUND_API_TOKEN",
+        hide_env_values = true
+    )]
+    api_token: Option<String>,
+}
+
+impl HttpAccessArgs {
+    fn server_config(&self, listen: SocketAddr) -> PlaygroundServerConfig {
+        let mut cfg = PlaygroundServerConfig::new(listen);
+        cfg.allowed_hosts.clone_from(&self.allow_hosts);
+        cfg.session_token.clone_from(&self.api_token);
+        cfg
+    }
+}
+
+/// Human-readable startup notes for the HTTP server (token + loopback warning).
+fn http_startup_notes(handle: &PlaygroundServerHandle) -> Vec<String> {
+    let mut notes = vec![format!(
+        "  API session token (send as `{API_TOKEN_HEADER}` on POST /api/*; the WebUI embeds it): {}",
+        handle.session_token()
+    )];
+    if !handle.local_addr().ip().is_loopback() {
+        notes.push(format!(
+            "  WARNING: listening on non-loopback address {}; anyone who can reach it and learns the token can run the compiler on this machine.",
+            handle.local_addr()
+        ));
+    }
+    notes
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Start the HTTP/SSE API and embedded Human Mission-Control WebUI.
@@ -44,6 +93,8 @@ enum Commands {
         /// Synthetic chain block interval in milliseconds (`500` or `200`).
         #[arg(long, default_value_t = 500)]
         block_interval_ms: u64,
+        #[command(flatten)]
+        access: HttpAccessArgs,
     },
     /// Start the stdio JSON-RPC 2.0 MCP server for AI coding agents.
     Mcp {
@@ -57,6 +108,8 @@ enum Commands {
         /// Synthetic chain block interval in milliseconds (`500` or `200`).
         #[arg(long, default_value_t = 500)]
         block_interval_ms: u64,
+        #[command(flatten)]
+        access: HttpAccessArgs,
     },
     /// Compile and validate a smart contract against Spring (0, 0) WebAssembly 1.0 MVP rules.
     Compile {
@@ -109,12 +162,14 @@ async fn run_cli(cli: Cli) -> Result<()> {
             listen,
             engine,
             block_interval_ms,
-        } => cmd_serve(listen, &engine, block_interval_ms).await,
+            access,
+        } => cmd_serve(listen, &engine, block_interval_ms, &access).await,
         Commands::Mcp {
             engine,
             ui_listen,
             block_interval_ms,
-        } => cmd_mcp(&engine, ui_listen, block_interval_ms).await,
+            access,
+        } => cmd_mcp(&engine, ui_listen, block_interval_ms, &access).await,
         Commands::Compile {
             frontend,
             input,
@@ -126,7 +181,12 @@ async fn run_cli(cli: Cli) -> Result<()> {
     }
 }
 
-async fn cmd_serve(listen: SocketAddr, engine: &str, block_interval_ms: u64) -> Result<()> {
+async fn cmd_serve(
+    listen: SocketAddr,
+    engine: &str,
+    block_interval_ms: u64,
+    access: &HttpAccessArgs,
+) -> Result<()> {
     let tier = parse_execution_tier(engine)?;
     let hub = PlaygroundHub::new(SandboxConfig {
         block_interval_ms: block_interval_ms.clamp(50, 10_000),
@@ -134,7 +194,7 @@ async fn cmd_serve(listen: SocketAddr, engine: &str, block_interval_ms: u64) -> 
         ..SandboxConfig::default()
     })?;
     let status = hub.status().await?;
-    let handle = PlaygroundServer::bind(PlaygroundServerConfig::new(listen), hub).await?;
+    let handle = PlaygroundServer::bind(access.server_config(listen), hub).await?;
     let bound = handle.local_addr();
 
     println!("antelope-playground Mission-Control WebUI listening on http://{bound}");
@@ -149,6 +209,9 @@ async fn cmd_serve(listen: SocketAddr, engine: &str, block_interval_ms: u64) -> 
             "missing"
         }
     );
+    for note in http_startup_notes(&handle) {
+        println!("{note}");
+    }
     println!("  Press Ctrl+C to stop.");
 
     tokio::signal::ctrl_c()
@@ -162,6 +225,7 @@ async fn cmd_mcp(
     engine: &str,
     ui_listen: Option<SocketAddr>,
     block_interval_ms: u64,
+    access: &HttpAccessArgs,
 ) -> Result<()> {
     let tier = parse_execution_tier(engine)?;
     let hub = PlaygroundHub::new(SandboxConfig {
@@ -171,12 +235,15 @@ async fn cmd_mcp(
     })?;
 
     let ui_handle = if let Some(addr) = ui_listen {
-        let h = PlaygroundServer::bind(PlaygroundServerConfig::new(addr), hub.clone()).await?;
+        let h = PlaygroundServer::bind(access.server_config(addr), hub.clone()).await?;
         // CRITICAL: stdout is exclusively owned by JSON-RPC 2.0 MCP frames — log ONLY to stderr.
         eprintln!(
             "antelope-playground live Mission-Control WebUI bound at http://{} (shared with stdio MCP)",
             h.local_addr()
         );
+        for note in http_startup_notes(&h) {
+            eprintln!("{note}");
+        }
         Some(h)
     } else {
         None

@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use antelope_crypto::{CanonicalCheckMode, recover_k1};
+use antelope_crypto::{CanonicalCheckMode, is_canonical_k1, recover_k1};
 use antelope_primitives::Checksum256;
 use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::point::AffineCoordinates;
@@ -38,6 +38,12 @@ const OT_MASK_DST: &[u8] = b"antelope-mpc/ot-mta-16/v1";
 const TRIPLE_ID_DST: &[u8] = b"antelope-mpc/triple-id/v1";
 const TRIPLE_SACRIFICE_DST: &[u8] = b"antelope-mpc/beaver-sacrifice/v1";
 const ECDSA_R1_COMMIT_DST: &[u8] = b"antelope-mpc/ecdsa-r1-commit/v1";
+
+/// Upper bound on full signing attempts made to obtain an EOSIO-canonical Domain 0 signature.
+///
+/// About half of all low-S signatures are EOSIO-canonical, so 16 independent attempts all
+/// failing has probability on the order of `2^-16`.
+pub const MAX_EOSIO_CANONICAL_ATTEMPTS: usize = 16;
 
 /// Big-endian secp256k1 subgroup order `n` used to detect `R.x >= n` (`recid |= 2`).
 const SECP256K1_ORDER_BE: [u8; 32] = [
@@ -558,6 +564,58 @@ pub fn generate_beaver_triple(
     Ok(out)
 }
 
+/// Test-only trusted-dealer Beaver triple (fast, NOT secure: the dealer knows `a`, `b`, `c`).
+/// Lets unit tests exercise many full signing attempts without the OT ceremony cost.
+#[cfg(test)]
+pub(crate) fn dealer_beaver_triple_for_tests(
+    threshold: u16,
+    participants: &[u16],
+) -> MpcResult<BTreeMap<u16, BeaverTripleShare>> {
+    let a = Secp256k1::random_nonzero_scalar()?;
+    let b = Secp256k1::random_nonzero_scalar()?;
+    let split = |secret: Scalar| -> MpcResult<(Vec<ProjectivePoint>, BTreeMap<u16, Scalar>)> {
+        let mut coeffs = vec![secret];
+        for _ in 1..threshold {
+            coeffs.push(Secp256k1::random_nonzero_scalar()?);
+        }
+        let commits = coeffs.iter().map(Secp256k1::mul_base).collect();
+        let shares = participants
+            .iter()
+            .map(|&id| (id, eval_polynomial::<Secp256k1>(&coeffs, id)))
+            .collect();
+        Ok((commits, shares))
+    };
+    let (ac, as_) = split(a)?;
+    let (bc, bs) = split(b)?;
+    let (cc, cs) = split(a * b)?;
+    let pubs = |c: &[ProjectivePoint]| -> BTreeMap<u16, ProjectivePoint> {
+        participants
+            .iter()
+            .map(|&id| (id, eval_commitments::<Secp256k1>(c, id)))
+            .collect()
+    };
+    participants
+        .iter()
+        .map(|&id| {
+            BeaverTripleShare::new_verified(
+                id,
+                threshold,
+                participants.to_vec(),
+                ac[0],
+                bc[0],
+                cc[0],
+                pubs(&ac),
+                pubs(&bc),
+                pubs(&cc),
+                as_[&id],
+                bs[&id],
+                cs[&id],
+            )
+            .map(|share| (id, share))
+        })
+        .collect()
+}
+
 /// Generates a pair of verified offline Beaver triples (the exact offline material required for
 /// one presignature-free 3-round ECDSA signature).
 pub fn generate_beaver_triple_pair(
@@ -694,6 +752,60 @@ impl EcdsaSignature {
         }
         Ok(())
     }
+}
+
+/// Returns `true` iff the low-S `(r, s)` of `sig` passes Spring's native K1 `is_canonical` rule
+/// (`antelope_crypto::is_canonical_k1`): both `r` and `s` must be minimal positive DER integers,
+/// i.e. a clear top bit and no redundant leading zero byte. Strictly stronger than low-S.
+#[must_use]
+pub fn is_eosio_canonical(sig: &EcdsaSignature) -> bool {
+    is_canonical_k1(&sig.to_antelope_compact())
+}
+
+/// Drives a Domain 0 signing loop that optionally insists on an EOSIO-canonical result.
+///
+/// `attempt(n)` must run one complete signing protocol (fresh session, fresh Beaver triple pair,
+/// fresh nonce shares; never material from an earlier attempt) and return a fully verified
+/// signature, so `r`, `s` and the recovery id all come from that attempt alone. With
+/// `eosio_canonical == false` exactly one attempt runs and its output is returned unchanged.
+/// Otherwise attempts repeat until one passes [`is_eosio_canonical`], failing closed after
+/// [`MAX_EOSIO_CANONICAL_ATTEMPTS`]. Protocol errors abort immediately (they are not retried).
+pub fn sign_until_eosio_canonical<F>(eosio_canonical: bool, attempt: F) -> MpcResult<EcdsaSignature>
+where
+    F: FnMut(usize) -> MpcResult<EcdsaSignature>,
+{
+    retry_signing(
+        eosio_canonical,
+        MAX_EOSIO_CANONICAL_ATTEMPTS,
+        is_eosio_canonical,
+        attempt,
+    )
+}
+
+/// Generic form of [`sign_until_eosio_canonical`] with an injectable acceptance predicate (used
+/// by tests to force the non-canonical path deterministically).
+pub(crate) fn retry_signing<F, P>(
+    enforce: bool,
+    max_attempts: usize,
+    accept: P,
+    mut attempt: F,
+) -> MpcResult<EcdsaSignature>
+where
+    F: FnMut(usize) -> MpcResult<EcdsaSignature>,
+    P: Fn(&EcdsaSignature) -> bool,
+{
+    if !enforce {
+        return attempt(0);
+    }
+    for n in 0..max_attempts {
+        let sig = attempt(n)?;
+        if accept(&sig) {
+            return Ok(sig);
+        }
+    }
+    Err(MpcError::Protocol(format!(
+        "no EOSIO-canonical ECDSA signature after {max_attempts} attempts with fresh Beaver triples; retry the request"
+    )))
 }
 
 fn gamma_commit_hash(
@@ -1214,6 +1326,7 @@ pub fn sign_threshold_ecdsa(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::str::FromStr;
 
     use antelope_primitives::Name;
@@ -1272,5 +1385,97 @@ mod tests {
         .try_into()
         .unwrap();
         sig.verify_against(&child_pk, &msg_hash).unwrap();
+    }
+
+    #[test]
+    fn canonical_retry_uses_fresh_triples_and_is_bounded() {
+        let participants = [1u16, 2, 3];
+        let shares = run_pedersen_dkg::<Secp256k1>(2, &participants, 0).unwrap();
+        let share_map: BTreeMap<u16, _> = shares
+            .iter()
+            .cloned()
+            .map(|s| (s.participant_id, s))
+            .collect();
+        let tweak = derive_tweak(
+            &Checksum256([0x42; 32]),
+            Name::from_str("alice").unwrap(),
+            "a",
+        );
+        let msg_hash = [0x77; 32];
+        let child_pk: [u8; 33] = Secp256k1::point_to_bytes(&derive_secp256k1_child_pk(
+            &shares[0].group_public_key,
+            &tweak,
+        ))
+        .try_into()
+        .unwrap();
+
+        let mut used = BTreeSet::new();
+        let mut rs = BTreeSet::new();
+        let err = retry_signing(
+            true,
+            4,
+            |_| false,
+            |_| {
+                let (t1, t2) = generate_beaver_triple_pair(2, &participants)?;
+                assert!(used.insert(t1[&1].triple_id) && used.insert(t2[&1].triple_id));
+                let sig = sign_threshold_ecdsa(&share_map, t1, t2, &[1, 3], &msg_hash, &tweak)?;
+                sig.verify_against(&child_pk, &msg_hash)?;
+                // A fresh nonce every attempt: R never repeats.
+                assert!(rs.insert(sig.r));
+                Ok(sig)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, MpcError::Protocol(_)));
+        assert_eq!(used.len(), 8);
+        assert_eq!(rs.len(), 4);
+
+        // `enforce == false` runs exactly one attempt even if the predicate would reject it.
+        let mut calls = 0;
+        retry_signing(
+            false,
+            4,
+            |_| false,
+            |_| {
+                calls += 1;
+                let (t1, t2) = generate_beaver_triple_pair(2, &participants)?;
+                sign_threshold_ecdsa(&share_map, t1, t2, &[1, 2], &msg_hash, &tweak)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        // Errors are not retried.
+        let mut calls = 0;
+        let e = sign_until_eosio_canonical(true, |_| {
+            calls += 1;
+            Err(MpcError::Protocol("boom".into()))
+        })
+        .unwrap_err();
+        assert_eq!(e, MpcError::Protocol("boom".into()));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn eosio_canonical_rule_matches_spring() {
+        let mk = |r0: u8, r1: u8, s0: u8, s1: u8| {
+            let mut r = [0x11; 32];
+            let mut s = [0x11; 32];
+            r[0] = r0;
+            r[1] = r1;
+            s[0] = s0;
+            s[1] = s1;
+            EcdsaSignature {
+                r,
+                s,
+                recovery_id: 0,
+            }
+        };
+        assert!(is_eosio_canonical(&mk(0x7f, 0x00, 0x7f, 0x00)));
+        assert!(is_eosio_canonical(&mk(0x00, 0x80, 0x00, 0x80)));
+        assert!(!is_eosio_canonical(&mk(0x80, 0x00, 0x7f, 0x00)));
+        assert!(!is_eosio_canonical(&mk(0x7f, 0x00, 0x80, 0x00)));
+        assert!(!is_eosio_canonical(&mk(0x00, 0x7f, 0x7f, 0x00)));
+        assert!(!is_eosio_canonical(&mk(0x7f, 0x00, 0x00, 0x7f)));
     }
 }

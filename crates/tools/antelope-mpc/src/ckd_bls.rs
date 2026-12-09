@@ -95,7 +95,39 @@ impl CkdPublicBlindingKey {
         }
         Ok(())
     }
+
+    /// The `payload_hash` a Domain 2 `mpc.signer::sign` request must carry so the finalized
+    /// on-chain request commits to exactly this blinding key:
+    /// `SHA-256(CKD_REQUEST_BINDING_DST || compressed(A_g1) || compressed(A_g2))`.
+    ///
+    /// The caller authorizes the `sign` action, so only the requester can choose which blinding
+    /// key the committee encrypts its derived key to; anyone replaying the public action proof
+    /// with their own key is rejected by [`Self::verify_request_binding`].
+    #[must_use]
+    pub fn request_payload_hash(&self) -> [u8; 32] {
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, CKD_REQUEST_BINDING_DST);
+        sha2::Digest::update(&mut h, G1Affine::from(self.a_g1).to_compressed());
+        sha2::Digest::update(&mut h, G2Affine::from(self.a_g2).to_compressed());
+        sha2::Digest::finalize(h).into()
+    }
+
+    /// Fails unless `payload_hash` (from a verified on-chain request) commits to this key.
+    pub fn verify_request_binding(&self, payload_hash: &[u8; 32]) -> MpcResult<()> {
+        if self.request_payload_hash() != *payload_hash {
+            return Err(MpcError::Verification(
+                "CKD blinding key is not bound to the on-chain request: payload_hash must be \
+                 SHA-256(\"antelope-mpc/ckd-request-binding/v1\" || A_g1 || A_g2) of the supplied \
+                 (compressed) blinding key"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// Domain separator for [`CkdPublicBlindingKey::request_payload_hash`].
+pub const CKD_REQUEST_BINDING_DST: &[u8] = b"antelope-mpc/ckd-request-binding/v1";
 
 /// Caller's ephemeral secret + public blinding keypair (secret zeroed on `Drop`).
 pub struct CkdEphemeralKeypair {
@@ -462,5 +494,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, MpcError::Misbehavior { participant: 2, .. }));
+    }
+
+    #[test]
+    fn prr017_request_binding_commits_to_the_exact_blinding_key() {
+        let victim = CkdEphemeralKeypair::generate().unwrap();
+        let attacker = CkdEphemeralKeypair::generate().unwrap();
+        let bound = victim.public.request_payload_hash();
+        assert_eq!(bound, victim.public.request_payload_hash(), "deterministic");
+        assert!(victim.public.verify_request_binding(&bound).is_ok());
+        // A front-runner replaying the victim's finalized request with its own key is refused.
+        assert!(attacker.public.verify_request_binding(&bound).is_err());
+        // Mixing halves of two keys does not match either binding.
+        let mixed = CkdPublicBlindingKey {
+            a_g1: victim.public.a_g1,
+            a_g2: attacker.public.a_g2,
+        };
+        assert!(mixed.verify_request_binding(&bound).is_err());
+        // An arbitrary payload_hash (no commitment to any key) never binds.
+        assert!(victim.public.verify_request_binding(&[0xbb; 32]).is_err());
     }
 }

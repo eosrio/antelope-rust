@@ -102,6 +102,37 @@ function toJsonString(value: string | object): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
+async function sha256Hex(text: string): Promise<Checksum256Hex> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === undefined) {
+    throw new LightClientError(
+      "WebCrypto (`globalThis.crypto.subtle`) is required to compute bootstrap state digests",
+    );
+  }
+  const digest = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Computes the canonical SHA-256 digest of a Savanna bootstrap checkpoint.
+ *
+ * The checkpoint is first loaded into a `SavannaLightClient` (which validates that
+ * `block_id` matches the header) and re-exported, so the digest covers the normalized
+ * state the verifier actually uses: header, finality core, active/pending finalizer
+ * policies, and proposer policies. Use it to derive the `stateDigest` of a
+ * `LightBootstrapTrustAnchor` from a checkpoint obtained through a channel you trust.
+ */
+export async function computeBootstrapStateDigest(
+  bootstrap: string | SavannaBootstrapState | LightBootstrapResponse,
+): Promise<Checksum256Hex> {
+  const client = SavannaLightClient.fromBootstrapJson(bootstrap);
+  try {
+    return await client.bootstrapStateDigest();
+  } finally {
+    client.free();
+  }
+}
+
 /** Returns `true` once `initLightClientWasm()` has completed successfully. */
 export function isLightClientWasmInitialized(): boolean {
   return wasmInitialized;
@@ -391,6 +422,14 @@ export class SavannaLightClient {
   /** Exports the current verified state parsed as a `SavannaBootstrapState` object. */
   exportBootstrap(): SavannaBootstrapState {
     return JSON.parse(this.exportBootstrapJson()) as SavannaBootstrapState;
+  }
+
+  /**
+   * SHA-256 (64-char hex) of the canonical exported checkpoint for the current state.
+   * See `computeBootstrapStateDigest`.
+   */
+  async bootstrapStateDigest(): Promise<Checksum256Hex> {
+    return sha256Hex(this.exportBootstrapJson());
   }
 
   /** Releases the underlying WebAssembly memory allocation. Idempotent. */

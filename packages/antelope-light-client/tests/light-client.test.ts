@@ -5,10 +5,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   AntelopeRpcLightSync,
+  LightClientBindingError,
   LightClientError,
   PqSavannaLightClient,
   SavannaLightClient,
   computeActionMroot,
+  computeBootstrapStateDigest,
   extractSnapshotV8BlockStateSection,
   generateActionInclusionProof,
   initLightClientWasm,
@@ -22,6 +24,7 @@ import {
   type ChainInfoResponse,
   type FetchLike,
   type LightBootstrapResponse,
+  type LightBootstrapTrustAnchor,
   type PqBlockInput,
   type PqGenesisInput,
   type SavannaActionProofContext,
@@ -551,14 +554,19 @@ describe("antelope-light-wasm real WASM runtime", () => {
 
     const sync = await AntelopeRpcLightSync.bootstrapFromNode({
       rpcUrl: "https://mock-antelope.invalid/",
-      blocksBehindHead: 4,
+      trustedAnchor: {
+        chainId: rpc.light_bootstrap.chain_id,
+        blockId: rpc.light_bootstrap.block_id,
+        stateDigest: await computeBootstrapStateDigest(rpc.light_bootstrap.bootstrap),
+      },
       fetch: mockFetch,
     });
     try {
       expect(sync.bootstrapResponse?.block_num).toBe(100);
+      expect(sync.bootstrapTrust).toBe("pinned-anchor");
       expect(calls[0]).toEqual({
         path: "/v1/chain/get_light_bootstrap",
-        body: { blocks_behind_head: 4 },
+        body: { block_num_or_id: rpc.light_bootstrap.block_id },
       });
 
       const appliedBlocks: number[] = [];
@@ -719,6 +727,397 @@ describe("antelope-light-wasm real WASM runtime", () => {
       expect(pathsBinMode.filter((p) => p === "/v1/chain/get_raw_block")).toHaveLength(4);
     } finally {
       syncBin.free();
+    }
+  });
+});
+
+interface FastModeMockOptions {
+  /** Replaces the `get_light_bootstrap` response body. */
+  bootstrap?: () => unknown;
+  /** Chooses the `get_action_proof` response for a given request body. */
+  actionProof?: (body: Record<string, unknown>) => unknown;
+}
+
+function makeFastModeMock(options: FastModeMockOptions = {}): {
+  fetch: FetchLike;
+  calls: { path: string; body: Record<string, unknown> | null }[];
+} {
+  const rpc = p7Vectors.rpc_e2e;
+  const calls: { path: string; body: Record<string, unknown> | null }[] = [];
+  const json = (value: unknown, status = 200): Response =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+
+  const fetch: FetchLike = async (input, init) => {
+    const url = new URL(String(input));
+    const body =
+      typeof init?.body === "string" && init.body.length > 0
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : null;
+    calls.push({ path: url.pathname, body });
+
+    switch (url.pathname) {
+      case "/v1/chain/get_light_bootstrap":
+        return json(options.bootstrap ? options.bootstrap() : rpc.light_bootstrap);
+      case "/v1/chain/get_info":
+        return json(rpc.chain_info);
+      case "/v1/chain/get_block_header": {
+        const hdr = rpc.headers[String(body?.block_num_or_id ?? "")];
+        return hdr ? json(hdr) : json({ message: "unknown block" }, 400);
+      }
+      case "/v1/chain/get_action_proof": {
+        if (options.actionProof) {
+          return json(options.actionProof(body ?? {}));
+        }
+        const key = String(body?.block_num_or_id ?? "");
+        const proof =
+          key === "102" || key === rpc.action_proof_102.block_id
+            ? rpc.action_proof_102
+            : key === "103" || key === rpc.action_proof_103.block_id
+              ? rpc.action_proof_103
+              : null;
+        return proof ? json(proof) : json({ message: "unknown proof block" }, 400);
+      }
+      default:
+        return new Response("not found", { status: 404 });
+    }
+  };
+  return { fetch, calls };
+}
+
+async function pinnedAnchor(): Promise<LightBootstrapTrustAnchor> {
+  const lb = p7Vectors.rpc_e2e.light_bootstrap;
+  return {
+    chainId: lb.chain_id,
+    blockId: lb.block_id,
+    stateDigest: await computeBootstrapStateDigest(lb.bootstrap),
+  };
+}
+
+async function syncedPinnedClient(
+  actionProof?: FastModeMockOptions["actionProof"],
+): Promise<AntelopeRpcLightSync> {
+  const mock = makeFastModeMock({ actionProof });
+  const sync = await AntelopeRpcLightSync.bootstrapFromNode({
+    rpcUrl: "https://mock-antelope.invalid",
+    trustedAnchor: await pinnedAnchor(),
+    fetch: mock.fetch,
+  });
+  await sync.syncToHead();
+  return sync;
+}
+
+async function expectBindingError(
+  promise: Promise<unknown>,
+  field: string,
+): Promise<LightClientBindingError> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(LightClientBindingError);
+  expect(caught).toBeInstanceOf(LightClientError);
+  const bindingErr = caught as LightClientBindingError;
+  expect(bindingErr.field).toBe(field);
+  return bindingErr;
+}
+
+describe("PRR-083 bootstrapFromNode trust anchor", () => {
+  test("refuses to bootstrap without a pinned anchor or an explicit trustServerBootstrap opt-in", async () => {
+    const mock = makeFastModeMock();
+    await expect(
+      AntelopeRpcLightSync.bootstrapFromNode({
+        rpcUrl: "https://mock-antelope.invalid",
+        blocksBehindHead: 4,
+        fetch: mock.fetch,
+      }),
+    ).rejects.toThrow(/trustedAnchor.*trustServerBootstrap: true/s);
+    expect(mock.calls).toHaveLength(0);
+
+    // `trustServerBootstrap: false` is not an opt-in.
+    await expect(
+      AntelopeRpcLightSync.bootstrapFromNode({
+        rpcUrl: "https://mock-antelope.invalid",
+        trustServerBootstrap: false,
+        fetch: mock.fetch,
+      }),
+    ).rejects.toThrow(LightClientError);
+    expect(mock.calls).toHaveLength(0);
+  });
+
+  test("unpinned mode works only with trustServerBootstrap: true and is labeled server-trusted", async () => {
+    const mock = makeFastModeMock();
+    const sync = await AntelopeRpcLightSync.bootstrapFromNode({
+      rpcUrl: "https://mock-antelope.invalid",
+      trustServerBootstrap: true,
+      blocksBehindHead: 4,
+      fetch: mock.fetch,
+    });
+    try {
+      expect(sync.bootstrapTrust).toBe("server-trusted");
+      expect(mock.calls[0]).toEqual({
+        path: "/v1/chain/get_light_bootstrap",
+        body: { blocks_behind_head: 4 },
+      });
+      expect(sync.status().head_block_num).toBe(100);
+    } finally {
+      sync.free();
+    }
+  });
+
+  test("pinned anchor: accepts the matching checkpoint and requests exactly the pinned block", async () => {
+    const lb = p7Vectors.rpc_e2e.light_bootstrap;
+    const anchor = await pinnedAnchor();
+    // Pin values are case-insensitive hex.
+    anchor.blockId = anchor.blockId.toUpperCase();
+
+    const mock = makeFastModeMock();
+    const sync = await AntelopeRpcLightSync.bootstrapFromNode({
+      rpcUrl: "https://mock-antelope.invalid",
+      trustedAnchor: anchor,
+      fetch: mock.fetch,
+    });
+    try {
+      expect(sync.bootstrapTrust).toBe("pinned-anchor");
+      expect(mock.calls).toEqual([
+        { path: "/v1/chain/get_light_bootstrap", body: { block_num_or_id: lb.block_id } },
+      ]);
+      const status = sync.status();
+      expect(status.head_block_id).toBe(lb.block_id);
+      expect(status.head_block_num).toBe(100);
+      expect(await sync.client.bootstrapStateDigest()).toBe(anchor.stateDigest);
+    } finally {
+      sync.free();
+    }
+
+    // Checkpoints supplied directly by the caller are labeled as such.
+    const local = AntelopeRpcLightSync.fromBootstrapJson({
+      rpcUrl: "https://mock-antelope.invalid",
+      bootstrap: lb,
+      fetch: mock.fetch,
+    });
+    try {
+      expect(local.bootstrapTrust).toBe("caller-supplied");
+    } finally {
+      local.free();
+    }
+  });
+
+  test("pinned anchor: rejects a server checkpoint that differs from the pin", async () => {
+    const lb = p7Vectors.rpc_e2e.light_bootstrap;
+    const anchor = await pinnedAnchor();
+    const bootstrapWith = async (serve: () => unknown, pin = anchor) =>
+      AntelopeRpcLightSync.bootstrapFromNode({
+        rpcUrl: "https://mock-antelope.invalid",
+        trustedAnchor: pin,
+        fetch: makeFastModeMock({ bootstrap: serve }).fetch,
+      });
+
+    // 1. Same block header/ID, but the server swaps in a different finalizer set
+    //    (not covered by the block ID): caught by the state digest.
+    const swappedFinalizers = structuredClone(lb);
+    const fins = swappedFinalizers.bootstrap.active_finalizer_policy.finalizers;
+    const key0 = fins[0]!.public_key;
+    fins[0]!.public_key = fins[1]!.public_key;
+    fins[1]!.public_key = key0;
+    expect(await computeBootstrapStateDigest(swappedFinalizers)).not.toBe(anchor.stateDigest);
+    await expectBindingError(bootstrapWith(() => swappedFinalizers), "state_digest");
+
+    // 2. Different finalizer threshold, same block ID.
+    const lowerThreshold = structuredClone(lb);
+    lowerThreshold.bootstrap.active_finalizer_policy.threshold = 3;
+    await expectBindingError(bootstrapWith(() => lowerThreshold), "state_digest");
+
+    // 3. Server answers with a different (self-consistent) checkpoint block.
+    const otherBlock = structuredClone(lb);
+    otherBlock.block_id = p7Vectors.rpc_e2e.action_proof_102.block_id;
+    otherBlock.block_num = 102;
+    await expectBindingError(bootstrapWith(() => otherBlock), "block_id");
+
+    // 4. Envelope claims the pinned block but the inner checkpoint is for another block.
+    const innerMismatch = structuredClone(lb);
+    innerMismatch.bootstrap.block_id = p7Vectors.rpc_e2e.action_proof_102.block_id;
+    await expectBindingError(bootstrapWith(() => innerMismatch), "bootstrap.block_id");
+
+    // 5. Wrong chain.
+    const otherChain = structuredClone(lb);
+    otherChain.chain_id = "ab".repeat(32);
+    await expectBindingError(bootstrapWith(() => otherChain), "chain_id");
+
+    // 6. The pin itself names a different state.
+    await expectBindingError(
+      bootstrapWith(() => lb, { ...anchor, stateDigest: "00".repeat(32) }),
+      "state_digest",
+    );
+
+    // 7. Malformed response without a bootstrap object.
+    await expect(
+      bootstrapWith(() => ({ block_id: lb.block_id, block_num: 100 })),
+    ).rejects.toThrow(/no 'bootstrap' object/);
+  });
+
+  test("pinned anchor: rejects ambiguous or malformed anchor options before any request", async () => {
+    const anchor = await pinnedAnchor();
+    const mock = makeFastModeMock();
+    const attempt = (extra: Record<string, unknown>) =>
+      AntelopeRpcLightSync.bootstrapFromNode({
+        rpcUrl: "https://mock-antelope.invalid",
+        fetch: mock.fetch,
+        ...extra,
+      });
+
+    await expect(attempt({ trustedAnchor: anchor, trustServerBootstrap: true })).rejects.toThrow(
+      /not both/,
+    );
+    await expect(attempt({ trustedAnchor: anchor, blocksBehindHead: 4 })).rejects.toThrow(
+      /omit 'blockNumOrId' and 'blocksBehindHead'/,
+    );
+    await expect(attempt({ trustedAnchor: anchor, blockNumOrId: 100 })).rejects.toThrow(
+      /omit 'blockNumOrId' and 'blocksBehindHead'/,
+    );
+    await expect(
+      attempt({ trustedAnchor: { ...anchor, stateDigest: "not-a-digest" } }),
+    ).rejects.toThrow(/trustedAnchor.stateDigest/);
+    await expect(attempt({ trustedAnchor: { ...anchor, blockId: "100" } })).rejects.toThrow(
+      /trustedAnchor.blockId/,
+    );
+    expect(mock.calls).toHaveLength(0);
+  });
+});
+
+describe("PRR-084 verifyActionProof binds the proof to the request", () => {
+  const rpc = p7Vectors.rpc_e2e;
+
+  test("accepts proofs matching the requested block (number or ID) and action (index or receipt digest)", async () => {
+    const sync = await syncedPinnedClient();
+    try {
+      const byDigest = await sync.verifyActionProof({
+        blockNumOrId: 102,
+        receiptDigest: rpc.action_proof_102.receipt_digest.toUpperCase(),
+      });
+      expect(byDigest.verified).toBe(true);
+      expect(byDigest.receipt_digest).toBe(rpc.action_proof_102.receipt_digest);
+      expect(byDigest.leaf_index).toBe(3);
+
+      const byId = await sync.verifyActionProof({
+        blockNumOrId: rpc.action_proof_102.block_id,
+        actionIndex: 3,
+      });
+      expect(byId.block_num).toBe(102);
+      expect(byId.block_id).toBe(rpc.action_proof_102.block_id);
+
+      const byNumericString = await sync.verifyActionProof({ blockNumOrId: "102", actionIndex: 3 });
+      expect(byNumericString.block_num).toBe(102);
+    } finally {
+      sync.free();
+    }
+  });
+
+  test("rejects a valid proof for a different action in the requested block", async () => {
+    const sync = await syncedPinnedClient(() => rpc.action_proof_102);
+    try {
+      // Server answers every request with the (valid) proof for action #3 of block 102.
+      const byIndex = await expectBindingError(
+        sync.verifyActionProof({ blockNumOrId: 102, actionIndex: 0 }),
+        "leaf_index",
+      );
+      expect(byIndex.expected).toBe(0);
+      expect(byIndex.actual).toBe(3);
+
+      const expectedReceipt = "ab".repeat(32);
+      const byDigest = await expectBindingError(
+        sync.verifyActionProof({ blockNumOrId: 102, receiptDigest: expectedReceipt }),
+        "receipt_digest",
+      );
+      expect(byDigest.expected).toBe(expectedReceipt);
+      expect(byDigest.actual).toBe(rpc.action_proof_102.receipt_digest);
+    } finally {
+      sync.free();
+    }
+  });
+
+  test("rejects a valid proof for a different block than requested", async () => {
+    const sync = await syncedPinnedClient(() => rpc.action_proof_102);
+    try {
+      // Requested block 103 (by number), server proves an action in finalized block 102.
+      await expectBindingError(
+        sync.verifyActionProof({ blockNumOrId: 103, actionIndex: 3, requireFinalized: false }),
+        "block_num",
+      );
+      // Requested block 103 by ID.
+      await expectBindingError(
+        sync.verifyActionProof({
+          blockNumOrId: rpc.action_proof_103.block_id,
+          actionIndex: 3,
+          requireFinalized: false,
+        }),
+        "block_id",
+      );
+      // Same receipt digest the wallet expects, but in a different block.
+      await expectBindingError(
+        sync.verifyActionProof({
+          blockNumOrId: 103,
+          receiptDigest: rpc.action_proof_102.receipt_digest,
+          requireFinalized: false,
+        }),
+        "block_num",
+      );
+    } finally {
+      sync.free();
+    }
+  });
+
+  test("rejects echoed envelope fields that disagree with the verified proof", async () => {
+    const tampers: [string, (p: ActionProofResponse) => void][] = [
+      ["block_num", (p) => { p.block_num = 103; }],
+      ["block_id", (p) => { p.block_id = rpc.action_proof_103.block_id; }],
+      ["action_mroot", (p) => { p.action_mroot = rpc.action_proof_103.action_mroot; }],
+      ["finality_mroot", (p) => { p.finality_mroot = rpc.action_proof_103.finality_mroot; }],
+      ["leaf_index", (p) => { p.leaf_index = 0; }],
+      ["leaf_count", (p) => { p.leaf_count = 9; }],
+    ];
+    for (const [field, tamper] of tampers) {
+      const sync = await syncedPinnedClient(() => {
+        const proof = structuredClone(rpc.action_proof_102);
+        tamper(proof);
+        return proof;
+      });
+      try {
+        await expectBindingError(sync.verifyActionProof({ blockNumOrId: 102, actionIndex: 3 }), field);
+      } finally {
+        sync.free();
+      }
+    }
+  });
+
+  test("requires exactly one action identity and well-formed request fields", async () => {
+    const sync = await syncedPinnedClient();
+    try {
+      await expect(sync.verifyActionProof({ blockNumOrId: 102 })).rejects.toThrow(
+        /exactly one of 'actionIndex' or 'receiptDigest'/,
+      );
+      await expect(
+        sync.verifyActionProof({
+          blockNumOrId: 102,
+          actionIndex: 3,
+          receiptDigest: rpc.action_proof_102.receipt_digest,
+        }),
+      ).rejects.toThrow(/exactly one of/);
+      await expect(sync.verifyActionProof({ blockNumOrId: 102, actionIndex: -1 })).rejects.toThrow(
+        /actionIndex must be a non-negative integer/,
+      );
+      await expect(
+        sync.verifyActionProof({ blockNumOrId: 102, receiptDigest: "xyz" }),
+      ).rejects.toThrow(/receiptDigest must be a 64-char hex/);
+      await expect(
+        sync.verifyActionProof({ blockNumOrId: "not-a-block", actionIndex: 3 }),
+      ).rejects.toThrow(/blockNumOrId/);
+    } finally {
+      sync.free();
     }
   });
 });

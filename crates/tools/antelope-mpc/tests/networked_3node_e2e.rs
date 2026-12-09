@@ -13,7 +13,9 @@
 //! 4. **Kills Node 3** and proves Nodes `{1, 2}` continue signing all 3 domains cleanly (`2-of-3`
 //!    live fault tolerance).
 //! 5. **Restarts Node 3** from its encrypted vault on disk without re-running DKG.
-//! 6. Runs networked proactive refresh (`GHSA-wgq8-vr6r-mqxm` enforced) bumping `epoch 0 -> 1`,
+//! 6. Rejects unauthenticated control calls and refuses to re-run DKG over existing vaults
+//!    (PRR-016).
+//! 7. Runs networked proactive refresh (`GHSA-wgq8-vr6r-mqxm` enforced) bumping `epoch 0 -> 1`,
 //!    verifies invariant Ethereum/Solana addresses, kills Node 1, and signs with `{2, 3}`!
 
 use std::fs;
@@ -25,7 +27,7 @@ use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antelope_crypto::MeshIdentitySecret;
+use antelope_crypto::{CanonicalCheckMode, MeshIdentitySecret, is_canonical_k1, recover_k1};
 use antelope_mpc::ckd_bls::{CkdEncryptedOutput, CkdEphemeralKeypair};
 use antelope_mpc::cross_chain::{
     Eip1559Tx, SolanaTransferTx, eth_address_eip55, parse_eth_address, secp256k1_to_eth_address,
@@ -47,19 +49,41 @@ fn free_loopback_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// Test-only admin bearer token shared by the three local nodes.
+const ADMIN_TOKEN: &str = "e2e-test-admin-token-0123456789abcdef";
+
+/// Issues an HTTP request; every POST carries the admin bearer token.
 fn http_call(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let auth = if method == "POST" {
+        Some(ADMIN_TOKEN)
+    } else {
+        None
+    };
+    http_call_with_auth(addr, method, path, body, auth)
+}
+
+fn http_call_with_auth(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    token: Option<&str>,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect node http");
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     let payload = body.unwrap_or("");
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
     };
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
@@ -163,6 +187,11 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
             vault_passphrase: format!("passphrase-node-{id}-secret!"),
             antelope_rpc_url: None,
             bootstrap_json_path: Some(boot_path.to_string_lossy().into_owned()),
+            trust_anchor: None,
+            observer_state_path: None,
+            admin_token: ADMIN_TOKEN.into(),
+            insecure_unauthenticated_admin: false,
+            public_observe_and_sign: true,
             peers: peers.clone(),
         };
         let cp = dir.join(format!("node{id}.toml"));
@@ -178,6 +207,18 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     for addr in &http_addrs {
         wait_for_http(addr);
     }
+
+    // PRR-016: mutating control routes reject missing or wrong admin tokens.
+    let (code, body) = http_call_with_auth(&http_addrs[0], "POST", "/v1/mpc/dkg", Some("{}"), None);
+    assert_eq!(code, 401, "unauthenticated DKG must be rejected: {body}");
+    let (code, _) = http_call_with_auth(
+        &http_addrs[0],
+        "POST",
+        "/v1/mpc/dkg",
+        Some("{}"),
+        Some("wrong-token-wrong-token-wrong-token!!"),
+    );
+    assert_eq!(code, 401);
 
     // 1. Run networked 2-of-3 Pedersen DKG across all 3 OS processes!
     let (code, body) = http_call(&http_addrs[0], "POST", "/v1/mpc/dkg", Some("{}"));
@@ -202,6 +243,32 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         let raw = fs::read_to_string(vp).unwrap();
         assert!(raw.contains("pbkdf2-hmac-sha256"));
         assert!(!raw.contains("secret_share_hex"));
+    }
+
+    // PRR-016: a second DKG (even authenticated) must not overwrite the existing vaults.
+    let vaults_before: Vec<String> = vault_paths
+        .iter()
+        .map(|vp| fs::read_to_string(vp).unwrap())
+        .collect();
+    let (code, body) = http_call(&http_addrs[1], "POST", "/v1/mpc/dkg", Some("{}"));
+    assert_eq!(
+        code, 400,
+        "re-running DKG over existing keys must fail: {body}"
+    );
+    assert!(body.contains("already hold"), "{body}");
+    let (code, body) = http_call(
+        &http_addrs[1],
+        "POST",
+        "/v1/mpc/dkg",
+        Some(r#"{"rekey":true}"#),
+    );
+    assert_eq!(code, 400, "un-armed re-key must fail: {body}");
+    for (vp, before) in vault_paths.iter().zip(&vaults_before) {
+        assert_eq!(
+            &fs::read_to_string(vp).unwrap(),
+            before,
+            "vault {vp:?} changed"
+        );
     }
 
     // 2. Run networked pairwise 1-of-16 OT Beaver triple generation (`pairs = 3` -> 6 triples per node).
@@ -311,11 +378,13 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         created_block: 101,
     };
 
+    // PRR-017: the CKD request's payload_hash commits to the requester's blinding key.
+    let eph = CkdEphemeralKeypair::generate().unwrap();
     let p2 = SignActionPayload {
         caller: alice,
         domain_id: DOMAIN_CKD_BLS12381,
         path: "tee/0".into(),
-        payload_hash: Checksum256([0xee; 32]),
+        payload_hash: Checksum256(eph.public.request_payload_hash()),
         callback_contract: Name::from_raw(0),
         callback_action: Name::from_raw(0),
     };
@@ -329,6 +398,32 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         chain_id,
         payload_hash: p2.payload_hash,
         tweak: Checksum256(derive_app_id(&chain_id, alice, "tee/0")),
+        callback_contract: Name::from_raw(0),
+        callback_action: Name::from_raw(0),
+        created_block: 101,
+    };
+
+    // Native Antelope transaction digest signed by the derived K1 key: its signature must be
+    // EOSIO-canonical (`eosio_canonical: true` in the relayer's HTTP body).
+    let antelope_digest = [0xa7u8; 32];
+    let p3 = SignActionPayload {
+        caller: alice,
+        domain_id: DOMAIN_ECDSA_SECP256K1,
+        path: "antelope/0".into(),
+        payload_hash: Checksum256(antelope_digest),
+        callback_contract: Name::from_raw(0),
+        callback_action: Name::from_raw(0),
+    };
+    let r3 = OnChainSignReceipt {
+        request_id: 4,
+        caller: alice,
+        domain_id: DOMAIN_ECDSA_SECP256K1,
+        curve: 0,
+        purpose: 0,
+        epoch: 0,
+        chain_id,
+        payload_hash: p3.payload_hash,
+        tweak: Checksum256(derive_tweak(&chain_id, alice, "antelope/0")),
         callback_contract: Name::from_raw(0),
         callback_action: Name::from_raw(0),
         created_block: 101,
@@ -349,6 +444,10 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
                     SavannaDevnet::build_sign_action(&p2).unwrap(),
                     r2.to_fc_bytes().unwrap(),
                 ),
+                (
+                    SavannaDevnet::build_sign_action(&p3).unwrap(),
+                    r3.to_fc_bytes().unwrap(),
+                ),
             ],
             false,
         )
@@ -365,13 +464,26 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     let env0 = devnet.build_sign_proof_envelope(101, 0).unwrap();
     let env1 = devnet.build_sign_proof_envelope(101, 1).unwrap();
     let env2 = devnet.build_sign_proof_envelope(101, 2).unwrap();
-    let (c_unfin, _) = http_call(
+    let env3 = devnet.build_sign_proof_envelope(101, 3).unwrap();
+    // `public_observe_and_sign = true`: relayers reach the proof-gated route without a token
+    // (rejected here on finality, not on authorization).
+    let (c_unfin, _) = http_call_with_auth(
         &http_addrs[0],
         "POST",
         "/v1/mpc/observe_and_sign",
         Some(&serde_json::to_string(&env0).unwrap()),
+        None,
     );
     assert_eq!(c_unfin, 400);
+    // ... while every other mutating route still requires it.
+    let (c_sync, _) = http_call_with_auth(
+        &http_addrs[0],
+        "POST",
+        "/v1/mpc/sync_block",
+        Some("{}"),
+        None,
+    );
+    assert_eq!(c_sync, 401);
 
     // Sync #103 -> LIB advances to #101 on all 3 OS processes!
     let req103 = serde_json::json!({ "raw_signed_block_hex": hex::encode(&b103.raw_signed_block) })
@@ -396,6 +508,56 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         panic!("expected ECDSA output");
     }
 
+    // 3a'. Same flow for a native Antelope target with `eosio_canonical`: the committee re-signs
+    // with fresh triples until Spring's strict K1 `is_canonical` rule holds.
+    let canon_req = serde_json::json!({ "envelope": env3, "eosio_canonical": true });
+    let (c, body) = http_call(
+        &http_addrs[0],
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&canon_req.to_string()),
+    );
+    assert_eq!(c, 200, "networked EOSIO-canonical ECDSA failed: {body}");
+    let signed_canon: SignedResponse = serde_json::from_str(&body).unwrap();
+    let ThresholdOutput::EcdsaSecp256k1 {
+        antelope_compact_hex,
+        ..
+    } = &signed_canon.output
+    else {
+        panic!("expected ECDSA output");
+    };
+    let compact: [u8; 65] = hex::decode(antelope_compact_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(is_canonical_k1(&compact));
+    let recovered = recover_k1(
+        &Checksum256(antelope_digest),
+        &compact,
+        CanonicalCheckMode::EnforceCanonical,
+    )
+    .unwrap();
+    assert_eq!(hex::encode(recovered), signed_canon.derived_public_key_hex);
+    // The request is now burned: replaying it (with or without the flag) is refused.
+    let (c, body) = http_call(
+        &http_addrs[0],
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&canon_req.to_string()),
+    );
+    assert_eq!(
+        c, 400,
+        "replayed EOSIO-canonical request must be refused: {body}"
+    );
+    // Retries may have drawn on the pre-generated pool: top it up for the failover phase below.
+    let (ct, bt) = http_call(
+        &http_addrs[0],
+        "POST",
+        "/v1/mpc/triples",
+        Some(r#"{"pairs":1}"#),
+    );
+    assert_eq!(ct, 200, "triple replenish failed: {bt}");
+
     // 3b. Trustless finalized Solana raw-message FROST Ed25519 signing!
     let sol_req = serde_json::json!({
         "envelope": env1,
@@ -419,8 +581,22 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         panic!("expected FROST output");
     }
 
-    // 3c. Trustless finalized BLS12-381 CKD!
-    let eph = CkdEphemeralKeypair::generate().unwrap();
+    // 3c. Trustless finalized BLS12-381 CKD! A front-runner's own blinding key is refused by
+    // every peer's proof gate first (PRR-017).
+    let thief = CkdEphemeralKeypair::generate().unwrap();
+    let thief_req = serde_json::json!({
+        "envelope": env2,
+        "ckd_a_g1_hex": hex::encode(bls12_381::G1Affine::from(thief.public.a_g1).to_compressed()),
+        "ckd_a_g2_hex": Bls12381G2::point_to_hex(&thief.public.a_g2),
+    });
+    let (c, body) = http_call(
+        &http_addrs[0],
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&thief_req.to_string()),
+    );
+    assert_eq!(c, 400, "unbound CKD blinding key must be refused: {body}");
+    assert!(body.contains("not bound"), "{body}");
     let ckd_req = serde_json::json!({
         "envelope": env2,
         "ckd_a_g1_hex": hex::encode(bls12_381::G1Affine::from(eph.public.a_g1).to_compressed()),
@@ -540,7 +716,7 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     assert_eq!(st3.epoch, 0);
     assert_eq!(st3.reachable_peers, vec![1, 2, 3]);
 
-    // 6. NETWORKED PROACTIVE REFRESH (epoch 0 -> 1, enforcing GHSA-wgq8-vr6r-mqxm)!
+    // 7. NETWORKED PROACTIVE REFRESH (epoch 0 -> 1, enforcing GHSA-wgq8-vr6r-mqxm)!
     let (c_bad, bad_ref) = http_call(
         &http_addrs[1],
         "POST",

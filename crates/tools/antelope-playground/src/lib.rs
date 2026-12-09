@@ -11,5 +11,6 @@ pub mod mcp;
 pub mod rust_sdk;
 pub mod sandbox;
 pub mod server;
+pub mod source_policy;
 pub mod templates;
 pub mod types;

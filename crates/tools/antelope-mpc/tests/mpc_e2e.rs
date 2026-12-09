@@ -290,7 +290,9 @@ fn savanna_action_proof_observer_accepts_finalized_and_rejects_unfinalized_and_a
     let alice = Name::from_str("alice").unwrap();
     let digest0 = Checksum256(Sha3_256::digest(b"eth-tx-101").into());
     let digest1 = Checksum256(Sha3_256::digest(b"sol-tx-101").into());
-    let digest2 = Checksum256(Sha3_256::digest(b"ckd-req-101").into());
+    // PRR-017: a CKD request's payload_hash commits to the requester's blinding key.
+    let ckd_eph = CkdEphemeralKeypair::generate().unwrap();
+    let digest2 = Checksum256(ckd_eph.public.request_payload_hash());
 
     let p0 = SignActionPayload {
         caller: alice,
@@ -454,7 +456,13 @@ fn savanna_action_proof_observer_accepts_finalized_and_rejects_unfinalized_and_a
         panic!("expected FROST output");
     }
 
-    let ckd_eph = CkdEphemeralKeypair::generate().unwrap();
+    // A front-runner replaying the public proof with its own blinding key gets nothing, and the
+    // failed attempt does not burn the requester's replay slot.
+    let thief = CkdEphemeralKeypair::generate().unwrap();
+    let err = coord
+        .observe_and_sign(&[2, 3], &env2, Some(&thief.public))
+        .expect_err("unbound CKD blinding key must be refused");
+    assert!(err.to_string().contains("not bound"), "{err}");
     let r2 = coord
         .observe_and_sign(&[2, 3], &env2, Some(&ckd_eph.public))
         .expect("CKD observed");

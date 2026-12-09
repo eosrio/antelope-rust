@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apg-session-token" content="__APG_SESSION_TOKEN__">
 <title>antelope-playground · AI Contract Studio</title>
 <style>
   :root, [data-theme="dark"] {
@@ -1049,8 +1050,13 @@
     $("global-banner").className = "banner";
   }
 
+  // Per-process API session token injected by the server into this page; required on every POST.
+  const API_TOKEN = (document.querySelector('meta[name="apg-session-token"]') || {}).content || "";
+
   async function apiFetch(url, opts) {
-    const resp = await fetch(url, opts);
+    const o = Object.assign({}, opts || {});
+    o.headers = Object.assign({}, o.headers || {}, { "X-Playground-Token": API_TOKEN });
+    const resp = await fetch(url, o);
     const text = await resp.text();
     let data = null;
     try { data = JSON.parse(text); } catch (_) { data = { raw: text }; }

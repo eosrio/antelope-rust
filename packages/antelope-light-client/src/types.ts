@@ -218,7 +218,7 @@ export interface SavannaActionProofContext {
 }
 
 /**
- * Complete two-step trustless Savanna action inclusion proof anchoring an individual action
+ * Complete two-step Savanna action inclusion proof anchoring an individual action
  * receipt digest all the way up to a BLS/PQ-certified `finality_mroot_claim`.
  */
 export interface SavannaActionProof {

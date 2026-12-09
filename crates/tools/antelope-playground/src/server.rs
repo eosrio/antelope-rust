@@ -10,6 +10,12 @@
 //! - **Zero `unsafe` code:** Pure-Rust `tokio::net::TcpListener` HTTP/1.1 parser & SSE writer.
 //! - **Zero external assets:** `GET /` embeds `src/ui.html` via `include_str!`, enforced by a
 //!   strict loopback Content-Security-Policy with zero external scripts, fonts, or CDNs.
+//! - **Local-only access control:** every request must carry a loopback `Host` (or one listed in
+//!   [`PlaygroundServerConfig::allowed_hosts`]) for the bound port, which defeats DNS rebinding;
+//!   any `Origin` header must be same-origin; no CORS headers are ever emitted; and every `POST`
+//!   (all mutating and compile endpoints) requires the per-process session token in the
+//!   [`API_TOKEN_HEADER`] header (or `Authorization: Bearer`). The embedded WebUI receives the
+//!   token through a `<meta>` tag injected when `GET /` is served to an allowed host.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -17,11 +23,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_chain::ExecutionTier;
+use antelope_crypto::MeshEphemeralKeyPair;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, broadcast, watch};
@@ -45,6 +53,15 @@ use crate::types::{CompileDiagnostic, CompileRequest, CompiledContract, Compiler
 
 /// Embedded zero-dependency Human Mission-Control WebUI (`GET /`).
 pub const PLAYGROUND_UI_HTML: &str = include_str!("ui.html");
+
+/// Request header carrying the per-process API session token required on every `POST`.
+pub const API_TOKEN_HEADER: &str = "X-Playground-Token";
+
+/// Placeholder in `ui.html` replaced with the session token when `GET /` is served.
+const UI_TOKEN_PLACEHOLDER: &str = "__APG_SESSION_TOKEN__";
+
+/// Minimum length of an operator-supplied API session token.
+pub const MIN_API_TOKEN_LEN: usize = 32;
 
 /// Default loopback HTTP/SSE bind address (`127.0.0.1:8787`).
 pub const DEFAULT_LISTEN_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
@@ -1554,14 +1571,18 @@ pub struct PlaygroundServerConfig {
     pub listen_addr: SocketAddr,
     /// Maximum simultaneous HTTP + SSE connections.
     pub max_connections: usize,
+    /// Extra `Host` header values accepted besides the loopback names (`localhost`, `127.0.0.1`,
+    /// `[::1]`). An entry without a port (`devbox.example`) is accepted on the bound port; an
+    /// entry with a port (`devbox.example:443`) must match exactly. IPv6 literals need brackets.
+    pub allowed_hosts: Vec<String>,
+    /// Fixed API session token (at least [`MIN_API_TOKEN_LEN`] chars of `[A-Za-z0-9._~-]`).
+    /// `None` generates a fresh random token per process.
+    pub session_token: Option<String>,
 }
 
 impl Default for PlaygroundServerConfig {
     fn default() -> Self {
-        Self {
-            listen_addr: DEFAULT_LISTEN_ADDR,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-        }
+        Self::new(DEFAULT_LISTEN_ADDR)
     }
 }
 
@@ -1572,6 +1593,8 @@ impl PlaygroundServerConfig {
         Self {
             listen_addr,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            allowed_hosts: Vec::new(),
+            session_token: None,
         }
     }
 }
@@ -1579,6 +1602,7 @@ impl PlaygroundServerConfig {
 /// Running handle for [`PlaygroundServer`].
 pub struct PlaygroundServerHandle {
     local_addr: SocketAddr,
+    session_token: String,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
 }
@@ -1588,6 +1612,12 @@ impl PlaygroundServerHandle {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// API session token that every `POST` must present in [`API_TOKEN_HEADER`].
+    #[must_use]
+    pub fn session_token(&self) -> &str {
+        &self.session_token
     }
 
     /// Signals graceful shutdown to the accept loop and all active SSE streams.
@@ -1622,6 +1652,18 @@ impl PlaygroundServer {
                 )
             })?;
         let local_addr = listener.local_addr()?;
+        let session_token = match config.session_token {
+            Some(t) => {
+                validate_session_token(&t)?;
+                t
+            }
+            None => generate_session_token(),
+        };
+        let policy = Arc::new(HttpAccessPolicy::new(
+            local_addr,
+            &config.allowed_hosts,
+            session_token.clone(),
+        )?);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
 
@@ -1646,25 +1688,171 @@ impl PlaygroundServer {
                 };
                 let conn_hub = hub.clone();
                 let conn_shutdown = shutdown_rx.clone();
+                let conn_policy = Arc::clone(&policy);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_http_connection(stream, conn_hub, conn_shutdown).await;
+                    let _ =
+                        handle_http_connection(stream, conn_hub, conn_policy, conn_shutdown).await;
                 });
             }
         });
 
         Ok(PlaygroundServerHandle {
             local_addr,
+            session_token,
             shutdown_tx,
             accept_task: Some(accept_task),
         })
     }
 }
 
+/// Generates a 256-bit random API session token (lowercase hex) from OS CSPRNG entropy.
+fn generate_session_token() -> String {
+    // Two independent OS-random X25519 secrets; their public keys are uniformly distributed and
+    // hashing both yields 256 bits of token material without adding an RNG dependency.
+    let a = MeshEphemeralKeyPair::generate();
+    let b = MeshEphemeralKeyPair::generate();
+    let mut h = Sha256::new();
+    h.update(b"antelope-playground-api-session-token-v1");
+    h.update(a.public_bytes());
+    h.update(b.public_bytes());
+    hex::encode(h.finalize())
+}
+
+fn validate_session_token(token: &str) -> Result<()> {
+    if token.len() < MIN_API_TOKEN_LEN {
+        bail!(
+            "API session token must be at least {MIN_API_TOKEN_LEN} characters; omit it to generate a random per-process token"
+        );
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        bail!("API session token may only contain ASCII letters, digits, '-', '_', '.' and '~'");
+    }
+    Ok(())
+}
+
+/// Constant-time byte comparison (length is not secret: tokens have a fixed public length).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Per-server Host/Origin/token access policy (PRR-085).
+struct HttpAccessPolicy {
+    /// Lowercase `host[:port]` values accepted in the `Host` header.
+    allowed_authorities: Vec<String>,
+    session_token: String,
+    /// `ui.html` with the session token injected.
+    ui_html: String,
+}
+
+impl HttpAccessPolicy {
+    fn new(local_addr: SocketAddr, extra_hosts: &[String], session_token: String) -> Result<Self> {
+        let port = local_addr.port();
+        let mut names: Vec<String> = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "[::1]".to_owned(),
+        ];
+        // A specific (non-wildcard) bind IP is safe to accept as a literal: DNS rebinding always
+        // presents the attacker's host name, never the IP literal.
+        let ip = local_addr.ip();
+        if !ip.is_unspecified() {
+            names.push(match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            });
+        }
+
+        let mut allowed_authorities = Vec::new();
+        for name in &names {
+            allowed_authorities.push(format!("{name}:{port}"));
+            if port == 80 {
+                allowed_authorities.push(name.clone());
+            }
+        }
+        for raw in extra_hosts {
+            let entry = raw.trim().to_ascii_lowercase();
+            if entry.is_empty() {
+                continue;
+            }
+            if entry.contains(['/', '*', ' ', '@']) {
+                bail!(
+                    "invalid allowed host '{raw}': expected a host name or host:port (IPv6 in brackets), without scheme or wildcards"
+                );
+            }
+            if authority_has_port(&entry) {
+                allowed_authorities.push(entry);
+            } else {
+                if port == 80 {
+                    allowed_authorities.push(entry.clone());
+                }
+                allowed_authorities.push(format!("{entry}:{port}"));
+            }
+        }
+
+        let ui_html = PLAYGROUND_UI_HTML.replace(UI_TOKEN_PLACEHOLDER, &session_token);
+        Ok(Self {
+            allowed_authorities,
+            session_token,
+            ui_html,
+        })
+    }
+
+    fn host_allowed(&self, host: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        self.allowed_authorities.contains(&host)
+    }
+
+    /// `Origin` must be exactly the origin of the (already validated) `Host`.
+    fn origin_allowed(origin: &str, host: &str) -> bool {
+        let origin = origin.trim();
+        let host = host.trim();
+        ["http://", "https://"].iter().any(|scheme| {
+            origin
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+                && origin[scheme.len()..].eq_ignore_ascii_case(host)
+        })
+    }
+
+    fn token_valid(&self, presented: Option<&str>) -> bool {
+        presented
+            .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), self.session_token.as_bytes()))
+    }
+}
+
+fn authority_has_port(entry: &str) -> bool {
+    let tail = if entry.starts_with('[') {
+        match entry.split_once("]:") {
+            Some((_, p)) => p,
+            None => return false,
+        }
+    } else {
+        match entry.rsplit_once(':') {
+            Some((_, p)) => p,
+            None => return false,
+        }
+    };
+    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
 struct ParsedHttpRequest {
     method: String,
     path: String,
     query: Option<String>,
+    /// `Host` header value (HTTP/1.1 requires exactly one).
+    host: Option<String>,
+    /// `Origin` header value, if the client sent one.
+    origin: Option<String>,
+    /// Session token from [`API_TOKEN_HEADER`] or `Authorization: Bearer`.
+    api_token: Option<String>,
     body: Vec<u8>,
 }
 
@@ -1728,11 +1916,37 @@ async fn read_http_request(
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut api_token: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
+            if key.eq_ignore_ascii_case("host") {
+                if host.replace(val.to_owned()).is_some() {
+                    return Err(HttpParseError::BadRequest(
+                        "multiple Host headers".to_owned(),
+                    ));
+                }
+            } else if key.eq_ignore_ascii_case("origin") {
+                if origin.replace(val.to_owned()).is_some() {
+                    return Err(HttpParseError::BadRequest(
+                        "multiple Origin headers".to_owned(),
+                    ));
+                }
+            } else if key.eq_ignore_ascii_case(API_TOKEN_HEADER) {
+                api_token = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                if let Some(t) = val
+                    .get(..7)
+                    .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                    .map(|_| &val[7..])
+                    && api_token.is_none()
+                {
+                    api_token = Some(t.trim().to_owned());
+                }
+            } else if key.eq_ignore_ascii_case("content-length") {
                 let parsed = val.parse::<usize>().map_err(|_| {
                     HttpParseError::BadRequest(format!("invalid Content-Length: {val}"))
                 })?;
@@ -1760,6 +1974,9 @@ async fn read_http_request(
             method,
             path,
             query,
+            host,
+            origin,
+            api_token,
             body: decoded,
         });
     }
@@ -1795,6 +2012,9 @@ async fn read_http_request(
         method,
         path,
         query,
+        host,
+        origin,
+        api_token,
         body: body_buf,
     })
 }
@@ -1871,6 +2091,7 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 async fn handle_http_connection(
     mut stream: TcpStream,
     hub: PlaygroundHub,
+    policy: Arc<HttpAccessPolicy>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let req = match read_http_request(&mut stream).await {
@@ -1904,12 +2125,56 @@ async fn handle_http_connection(
         }
     };
 
+    // 1. Host allow-list: a DNS-rebound page presents its own host name, never a loopback one.
+    let Some(host) = req.host.as_deref() else {
+        write_json_error(&mut stream, "400 Bad Request", "missing Host header").await?;
+        return Ok(());
+    };
+    if !policy.host_allowed(host) {
+        write_json_error(
+            &mut stream,
+            "421 Misdirected Request",
+            &format!(
+                "Host '{host}' is not allowed: the playground only answers localhost, 127.0.0.1 and [::1] on its bound port; start it with --allow-host <name> to accept another host name"
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 2. Browsers send `Origin` on cross-origin requests and on every POST: it must be ours.
+    if let Some(origin) = req.origin.as_deref()
+        && !HttpAccessPolicy::origin_allowed(origin, host)
+    {
+        write_json_error(
+            &mut stream,
+            "403 Forbidden",
+            &format!("cross-origin request from '{origin}' rejected"),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 3. No CORS: same-origin callers never preflight, so OPTIONS grants nothing.
     if req.method == "OPTIONS" {
         let hdr = format!(
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n{SECURITY_HEADERS}\r\n"
+            "HTTP/1.1 204 No Content\r\nAllow: GET, HEAD, POST\r\nContent-Length: 0\r\nConnection: close\r\n{SECURITY_HEADERS}\r\n"
         );
         stream.write_all(hdr.as_bytes()).await?;
         stream.flush().await?;
+        return Ok(());
+    }
+
+    // 4. Every POST mutates state or runs the compiler: require the session token.
+    if req.method == "POST" && !policy.token_valid(req.api_token.as_deref()) {
+        write_json_error(
+            &mut stream,
+            "401 Unauthorized",
+            &format!(
+                "missing or invalid API session token: send it in the `{API_TOKEN_HEADER}` header (or `Authorization: Bearer <token>`); it is printed at startup and embedded in the WebUI served at /"
+            ),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1922,13 +2187,14 @@ async fn handle_http_connection(
 
     match (method, req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
+            // The page embeds the session token: never cache it.
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                PLAYGROUND_UI_HTML.as_bytes(),
+                policy.ui_html.as_bytes(),
                 head_only,
-                false,
+                true,
             )
             .await?;
         }
@@ -2408,4 +2674,93 @@ async fn write_http_response(
     }
     stream.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(port: u16, extra: &[&str]) -> HttpAccessPolicy {
+        let extra: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        HttpAccessPolicy::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            &extra,
+            "t".repeat(64),
+        )
+        .expect("policy")
+    }
+
+    #[test]
+    fn prr_085_host_allow_list() {
+        let p = policy(8787, &["devbox.test", "[2001:db8::1]:9000"]);
+        for ok in [
+            "localhost:8787",
+            "127.0.0.1:8787",
+            "[::1]:8787",
+            "devbox.test:8787",
+            "[2001:db8::1]:9000",
+        ] {
+            assert!(p.host_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "localhost",
+            "localhost:8788",
+            "attacker.test:8787",
+            "localhost.attacker.test:8787",
+            "127.0.0.1.nip.test:8787",
+            "devbox.test:9000",
+            "",
+        ] {
+            assert!(!p.host_allowed(bad), "{bad}");
+        }
+        // Port 80 is omitted by browsers.
+        assert!(policy(80, &[]).host_allowed("localhost"));
+        // Wildcards and schemes are refused rather than silently widening access.
+        let bad_cfg = HttpAccessPolicy::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+            &["*".to_owned()],
+            "t".repeat(64),
+        );
+        assert!(bad_cfg.is_err());
+    }
+
+    #[test]
+    fn prr_085_origin_must_match_host() {
+        assert!(HttpAccessPolicy::origin_allowed(
+            "http://127.0.0.1:8787",
+            "127.0.0.1:8787"
+        ));
+        assert!(!HttpAccessPolicy::origin_allowed(
+            "http://evil.test",
+            "127.0.0.1:8787"
+        ));
+        assert!(!HttpAccessPolicy::origin_allowed("null", "127.0.0.1:8787"));
+        assert!(!HttpAccessPolicy::origin_allowed(
+            "http://localhost:8787",
+            "127.0.0.1:8787"
+        ));
+    }
+
+    #[test]
+    fn prr_085_token_checks() {
+        let p = policy(8787, &[]);
+        assert!(p.token_valid(Some(&"t".repeat(64))));
+        assert!(!p.token_valid(Some(&"t".repeat(63))));
+        assert!(!p.token_valid(Some(&"u".repeat(64))));
+        assert!(!p.token_valid(None));
+        assert!(p.ui_html.contains(&"t".repeat(64)));
+        assert!(!p.ui_html.contains(UI_TOKEN_PLACEHOLDER));
+
+        let a = generate_session_token();
+        let b = generate_session_token();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert!(validate_session_token(&a).is_ok());
+    }
+
+    #[test]
+    fn prr_085_ui_template_has_token_placeholder() {
+        assert!(PLAYGROUND_UI_HTML.contains(UI_TOKEN_PLACEHOLDER));
+        assert!(PLAYGROUND_UI_HTML.contains(API_TOKEN_HEADER));
+    }
 }

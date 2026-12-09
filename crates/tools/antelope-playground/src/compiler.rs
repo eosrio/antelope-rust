@@ -21,6 +21,9 @@ use thiserror::Error;
 
 use crate::abi_gen::{CompiledAbi, synthesize_and_compile_abi};
 use crate::rust_sdk::wrap_rust_contract_source;
+use crate::source_policy::{
+    SOURCE_POLICY_HINT, SourcePolicyViolation, check_cpp_source, check_rust_source,
+};
 use crate::types::{
     CompileDiagnostic, CompileRequest, CompiledContract, CompilerFrontend, DiagnosticLevel,
 };
@@ -160,6 +163,15 @@ impl ContractCompiler {
         let started = Instant::now();
         let mut diagnostics = Vec::new();
 
+        // Defense in depth: reject sources that would make the host compiler read files outside
+        // the temporary workspace (or its environment) before any toolchain is invoked.
+        let policy = match req.frontend {
+            CompilerFrontend::Rust => check_rust_source(&req.source),
+            CompilerFrontend::CppCdt => check_cpp_source(&req.source),
+            CompilerFrontend::Wat | CompilerFrontend::RawWasm => Ok(()),
+        };
+        policy.map_err(source_policy_error)?;
+
         let (wasm_bytes, generated_abi_json) = match req.frontend {
             CompilerFrontend::Rust => {
                 let wasm = self.compile_rust(req, &mut diagnostics)?;
@@ -294,6 +306,7 @@ impl ContractCompiler {
         let lib_path = temp_dir.path().join("lib.rs");
         let sdk_path = temp_dir.path().join("antelope_sdk.rs");
         let out_wasm = temp_dir.path().join("contract.wasm");
+        let out_dep_info = temp_dir.path().join("contract.d");
 
         std::fs::write(&lib_path, &wrapped.lib_rs).map_err(|e| {
             CompileError::single(
@@ -317,7 +330,11 @@ impl ContractCompiler {
         let crate_name = sanitize_crate_ident(&req.name);
         let stack_arg = format!("-zstack-size={RUST_WASM_STACK_SIZE_BYTES}");
 
+        let virtual_root = virtual_workspace_root(temp_dir.path());
         let mut cmd = Command::new("rustc");
+        // `RUSTC_BOOTSTRAP` would let `#![feature(...)]` (e.g. inline asm on wasm32) bypass the
+        // stable-toolchain assumptions of the source policy.
+        cmd.env_remove("RUSTC_BOOTSTRAP");
         cmd.arg("--edition=2021")
             .arg("--target=wasm32-unknown-unknown")
             .arg("--crate-type=cdylib")
@@ -338,9 +355,15 @@ impl ContractCompiler {
             .arg("target-feature=-sign-ext,-mutable-globals,-bulk-memory,-reference-types,-nontrapping-fptoint,-multivalue")
             .arg("-C")
             .arg(format!("link-arg={stack_arg}"))
-            .arg(&lib_path)
-            .arg("-o")
-            .arg(&out_wasm);
+            .arg("--emit")
+            .arg(emit_path_arg("link", &out_wasm))
+            .arg("--emit")
+            .arg(emit_path_arg("dep-info", &out_dep_info))
+            // Keep the host temp path (which includes the OS user name) out of `file!()`, panic
+            // locations and diagnostics. dep-info keeps the real paths, which the check below
+            // relies on.
+            .arg(remap_path_prefix_arg(temp_dir.path(), &virtual_root))
+            .arg(&lib_path);
 
         let output = run_command_with_timeout(cmd, self.compile_timeout).map_err(|e| {
             CompileError::single(
@@ -359,6 +382,26 @@ impl ContractCompiler {
         let parsed_diags = parse_rustc_json_diagnostics(&stderr_str, wrapped.header_lines);
 
         if !output.status.success() {
+            // Second policy layer for failed builds: never echo diagnostics back to the caller
+            // when the build read a file outside the workspace. rustc writes dep-info once macro
+            // expansion finished (so later errors such as a const-eval panic quoting an included
+            // file are covered); earlier failures are covered by inspecting diagnostic spans.
+            let dep_info_violation = out_dep_info.exists()
+                && verify_rust_dep_info(&out_dep_info, temp_dir.path()).is_err();
+            if dep_info_violation
+                || rustc_diagnostics_reference_outside_files(
+                    &stderr_str,
+                    &[temp_dir.path().to_string_lossy().into_owned(), virtual_root],
+                )
+            {
+                return Err(CompileError::single(
+                    "SOURCE_POLICY_VIOLATION",
+                    "contract build failed while referencing a file outside its temporary workspace; compiler diagnostics were withheld",
+                    None,
+                    None,
+                    Some(SOURCE_POLICY_HINT.to_owned()),
+                ));
+            }
             let mut err_diags = parsed_diags;
             if err_diags.is_empty() {
                 let fallback = stderr_str.trim();
@@ -389,6 +432,10 @@ impl ContractCompiler {
                 diagnostics: err_diags,
             });
         }
+
+        // Second policy layer: prove from rustc's own dep-info that the build only read files in
+        // its temporary workspace and tracked no environment variables.
+        verify_rust_dep_info(&out_dep_info, temp_dir.path())?;
 
         // Preserve any non-fatal compiler warnings.
         diagnostics.extend(parsed_diags);
@@ -492,6 +539,175 @@ impl ContractCompiler {
             Some(hint),
         ))
     }
+}
+
+/// Builds a `--emit KIND=PATH` value.
+fn emit_path_arg(kind: &str, path: &Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from(format!("{kind}="));
+    arg.push(path.as_os_str());
+    arg
+}
+
+/// Virtual path `rustc` reports instead of the host temp workspace (see `--remap-path-prefix`).
+/// It reuses the workspace's unique directory name, so it cannot collide with a real host path
+/// a source might try to read.
+fn virtual_workspace_root(workspace: &Path) -> String {
+    let name = workspace
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "antelope-pg-workspace".to_owned());
+    format!("/{name}")
+}
+
+/// Builds a `--remap-path-prefix=FROM=TO` argument.
+fn remap_path_prefix_arg(from: &Path, to: &str) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
+    arg.push(from.as_os_str());
+    arg.push(format!("={to}"));
+    arg
+}
+
+/// Returns `true` if any span in `rustc`'s JSON diagnostics names a file that is neither under
+/// one of `allowed_roots` nor part of the Rust toolchain's own sources. Every `file_name` key at
+/// any depth is inspected (primary spans, children, macro expansion backtraces).
+fn rustc_diagnostics_reference_outside_files(stderr: &str, allowed_roots: &[String]) -> bool {
+    fn collect_file_names<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    if k == "file_name"
+                        && let Some(name) = child.as_str()
+                    {
+                        out.push(name);
+                    }
+                    collect_file_names(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    collect_file_names(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let roots: Vec<String> = allowed_roots
+        .iter()
+        .map(|r| format!("{}/", normalize_dep_path(r).trim_end_matches('/')))
+        .collect();
+    let is_allowed = |name: &str| {
+        if name.starts_with('<') {
+            // Virtual sources such as `<anon>` or built-in macro expansions.
+            return true;
+        }
+        let norm = normalize_dep_path(name);
+        if norm.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        roots.iter().any(|r| norm.starts_with(r.as_str()))
+            // The toolchain's standard library, either remapped or via the `rust-src` component.
+            || norm.starts_with("/rustc/")
+            || norm.contains("/lib/rustlib/src/rust/")
+    };
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        collect_file_names(&value, &mut names);
+        if names.iter().any(|n| !is_allowed(n)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalises a path string for prefix comparison (separators, and case on Windows).
+fn normalize_dep_path(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+/// Collects the dependency paths and tracked environment variables from a rustc dep-info file.
+fn parse_rust_dep_info(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut deps = Vec::new();
+    let mut env_deps = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(var) = line.strip_prefix("# env-dep:") {
+            env_deps.push(var.to_owned());
+        } else if line.starts_with('#') || line.is_empty() {
+            continue;
+        } else if let Some(dep) = line.strip_suffix(':') {
+            // rustc emits one phony `path:` rule per dependency; spaces are escaped as `\ `.
+            deps.push(dep.replace("\\ ", " "));
+        }
+    }
+    (deps, env_deps)
+}
+
+/// Rejects a Rust build whose dep-info shows reads outside `workspace` or tracked env vars.
+fn verify_rust_dep_info(dep_info: &Path, workspace: &Path) -> Result<(), CompileError> {
+    let violation = |message: String| {
+        CompileError::single(
+            "SOURCE_POLICY_VIOLATION",
+            message,
+            None,
+            None,
+            Some(SOURCE_POLICY_HINT.to_owned()),
+        )
+    };
+    let text = std::fs::read_to_string(dep_info).map_err(|e| {
+        violation(format!(
+            "rustc did not produce readable dep-info, so file access cannot be verified: {e}"
+        ))
+    })?;
+    let (deps, env_deps) = parse_rust_dep_info(&text);
+    if let Some(var) = env_deps.first() {
+        return Err(violation(format!(
+            "contract build read compiler environment variable `{var}`"
+        )));
+    }
+    let root = normalize_dep_path(&workspace.to_string_lossy());
+    let root = format!("{}/", root.trim_end_matches('/'));
+    if !deps.iter().any(|d| d.ends_with("lib.rs")) {
+        return Err(violation(
+            "rustc dep-info did not list the contract source, so file access cannot be verified"
+                .to_owned(),
+        ));
+    }
+    for dep in &deps {
+        let norm = normalize_dep_path(dep);
+        let inside = norm
+            .strip_prefix(&root)
+            .is_some_and(|rel| !rel.split('/').any(|seg| seg == ".."));
+        if !inside {
+            return Err(violation(
+                "contract build read a file outside its temporary workspace".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn source_policy_error(v: SourcePolicyViolation) -> CompileError {
+    CompileError::single(
+        "SOURCE_POLICY_VIOLATION",
+        v.message,
+        Some(v.line),
+        Some(v.column),
+        Some(SOURCE_POLICY_HINT.to_owned()),
+    )
 }
 
 /// Top-level convenience entrypoint compiling or validating a smart contract request
@@ -1836,4 +2052,181 @@ fn rewrite_func_body(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_dep_info(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("contract.d");
+        std::fs::write(&p, body).expect("write dep-info");
+        p
+    }
+
+    #[test]
+    fn prr_085_dep_info_accepts_workspace_only_reads() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let root = ws.path().display().to_string();
+        let d = write_dep_info(
+            ws.path(),
+            &format!(
+                "{root}/contract.d: {root}/lib.rs {root}/antelope_sdk.rs\n\n{root}/lib.rs:\n{root}/antelope_sdk.rs:\n"
+            ),
+        );
+        verify_rust_dep_info(&d, ws.path()).expect("workspace-only reads must pass");
+    }
+
+    #[test]
+    fn prr_085_dep_info_rejects_outside_reads_and_env() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let root = ws.path().display().to_string();
+        for extra in [
+            "/etc/hostname:\n".to_owned(),
+            format!("{root}/../outside.txt:\n"),
+            "# env-dep:HOME\n".to_owned(),
+        ] {
+            let d = write_dep_info(ws.path(), &format!("{root}/lib.rs:\n{extra}"));
+            let err = verify_rust_dep_info(&d, ws.path()).expect_err("must reject");
+            assert_eq!(err.code, "SOURCE_POLICY_VIOLATION", "{extra}");
+        }
+        // Missing or unrecognised dep-info fails closed.
+        let missing = ws.path().join("missing.d");
+        assert!(verify_rust_dep_info(&missing, ws.path()).is_err());
+        let empty = write_dep_info(ws.path(), "");
+        assert!(verify_rust_dep_info(&empty, ws.path()).is_err());
+    }
+
+    #[test]
+    fn prr_085_failed_build_diagnostics_outside_workspace_are_detected() {
+        let roots = [
+            "/tmp/antelope-pg-rust-1-2".to_owned(),
+            "/antelope-pg-rust-1-2".to_owned(),
+        ];
+        let line = |file: &str| {
+            format!(
+                "{{\"message\":\"m\",\"level\":\"error\",\"spans\":[{{\"file_name\":\"/antelope-pg-rust-1-2/lib.rs\"}}],\"children\":[{{\"spans\":[{{\"file_name\":\"{file}\",\"expansion\":null}}]}}]}}"
+            )
+        };
+        for inside in [
+            "/tmp/antelope-pg-rust-1-2/lib.rs",
+            "/antelope-pg-rust-1-2\\\\antelope_sdk.rs",
+            "/rustc/0123abcd/library/core\\\\src\\\\panic.rs",
+            "/home/u/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/fmt/mod.rs",
+            "<anon>",
+        ] {
+            assert!(
+                !rustc_diagnostics_reference_outside_files(&line(inside), &roots),
+                "{inside}"
+            );
+        }
+        for outside in [
+            "/etc/hostname",
+            "secret.txt",
+            "/tmp/antelope-pg-rust-1-2/../secret.txt",
+            "/rustc/../etc/hostname",
+            "/tmp/antelope-pg-rust-1-20/lib.rs",
+        ] {
+            assert!(
+                rustc_diagnostics_reference_outside_files(&line(outside), &roots),
+                "{outside}"
+            );
+        }
+        // Nested macro-expansion spans are inspected too.
+        let nested = "{\"spans\":[{\"file_name\":\"/antelope-pg-rust-1-2/lib.rs\",\"expansion\":{\"def_site_span\":{\"file_name\":\"/etc/hostname\"}}}]}";
+        assert!(rustc_diagnostics_reference_outside_files(nested, &roots));
+        assert!(!rustc_diagnostics_reference_outside_files(
+            "plain text",
+            &roots
+        ));
+    }
+
+    #[test]
+    fn prr_085_remap_hides_host_workspace_path() {
+        let ws = Path::new("/tmp/antelope-pg-rust-7-9");
+        assert_eq!(virtual_workspace_root(ws), "/antelope-pg-rust-7-9");
+        assert_eq!(
+            remap_path_prefix_arg(ws, "/antelope-pg-rust-7-9"),
+            std::ffi::OsString::from(
+                "--remap-path-prefix=/tmp/antelope-pg-rust-7-9=/antelope-pg-rust-7-9"
+            )
+        );
+    }
+
+    /// Runs `compile_rust` directly, bypassing the lexical policy, to exercise the second layer.
+    fn compile_rust_unchecked(source: String) -> Option<Result<Vec<u8>, CompileError>> {
+        if !probe_capabilities().rust_frontend_ready {
+            eprintln!("skipping: rustc with wasm32-unknown-unknown is not available");
+            return None;
+        }
+        let req = CompileRequest {
+            name: "layer2".to_owned(),
+            frontend: CompilerFrontend::Rust,
+            source,
+            abi_json: None,
+        };
+        Some(ContractCompiler::new().compile_rust(&req, &mut Vec::new()))
+    }
+
+    #[test]
+    fn prr_085_failed_rust_build_withholds_diagnostics_quoting_host_files() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        let secret_path = outside.path().join("secret.txt");
+        std::fs::write(&secret_path, "PRR085_SECRET_MARKER one two\n").expect("write secret");
+        let secret = secret_path.display().to_string().replace('\\', "/");
+        for source in [
+            // Parse failure inside the outside file: caught via diagnostic spans.
+            format!("#[path = \"{secret}\"] mod m;"),
+            // Const-eval panic quoting the file from a lib.rs span: caught via dep-info.
+            format!("const _: () = core::panic!(include_str!(\"{secret}\"));"),
+        ] {
+            let Some(result) = compile_rust_unchecked(source.clone()) else {
+                return;
+            };
+            let err = result.expect_err("build must fail");
+            assert_eq!(err.code, "SOURCE_POLICY_VIOLATION", "{source}: {err:?}");
+            let rendered = format!("{err:?}");
+            assert!(!rendered.contains("PRR085_SECRET_MARKER"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn prr_085_rust_build_does_not_embed_host_temp_path() {
+        let source = "#[no_mangle]\npub extern \"C\" fn apply(receiver: u64, _code: u64, _action: u64) {\n    check(receiver != 0, file!());\n}\n";
+        let Some(result) = compile_rust_unchecked(source.to_owned()) else {
+            return;
+        };
+        let wasm = result.expect("contract must compile");
+        let haystack = String::from_utf8_lossy(&wasm);
+        let tmp = std::env::temp_dir().display().to_string();
+        let tmp = tmp.trim_end_matches(['/', '\\']);
+        assert!(!haystack.contains(tmp), "WASM embeds the host temp path");
+        assert!(
+            haystack.contains("/antelope-pg-rust-"),
+            "file!() must use the virtual root"
+        );
+    }
+
+    #[test]
+    fn prr_085_compile_rejects_policy_violations_before_toolchain() {
+        let compiler = ContractCompiler::new();
+        for (frontend, source) in [
+            (
+                CompilerFrontend::Rust,
+                "static S: &[u8] = include_bytes!(\"/x\");",
+            ),
+            (CompilerFrontend::CppCdt, "#include \"/x\"\n"),
+        ] {
+            let err = compiler
+                .compile(&CompileRequest {
+                    name: "leak".to_owned(),
+                    frontend,
+                    source: source.to_owned(),
+                    abi_json: None,
+                })
+                .expect_err("must reject");
+            assert_eq!(err.code, "SOURCE_POLICY_VIOLATION");
+            assert_eq!(err.diagnostics[0].line, Some(1));
+        }
+    }
 }

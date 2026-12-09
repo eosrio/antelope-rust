@@ -20,7 +20,8 @@ use crate::ckd_bls::{
 use crate::curve::{Bls12381G2, CurveKind, Ed25519, MpcCurve, Secp256k1};
 use crate::dkg::{KeyShare, proactive_refresh, run_pedersen_dkg, validate_committee};
 use crate::ecdsa_threshold::{
-    BeaverTripleShare, EcdsaSignature, generate_beaver_triple_pair, sign_threshold_ecdsa,
+    BeaverTripleShare, EcdsaSignature, MAX_EOSIO_CANONICAL_ATTEMPTS, generate_beaver_triple_pair,
+    is_eosio_canonical, retry_signing, sign_threshold_ecdsa,
 };
 use crate::error::{MpcError, MpcResult};
 use crate::frost_ed25519::{FrostEd25519Signature, sign_frost_ed25519};
@@ -145,6 +146,24 @@ pub struct DerivedPublicKeyResponse {
     pub derivation_digest_hex: String,
     /// Derived child public key hex.
     pub derived_public_key_hex: String,
+}
+
+/// Per-request options for Domain 0 ECDSA signing.
+///
+/// `Default` keeps the generic (EVM / Bitcoin) behaviour: one signing attempt, low-S output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcdsaSignOptions {
+    /// Require the signature to pass Spring's native K1 `is_canonical` rule (needed when the
+    /// signature authorizes a native Antelope transaction). Non-canonical results are discarded
+    /// and the whole protocol re-run with a fresh Beaver triple pair and fresh nonces, at most
+    /// [`MAX_EOSIO_CANONICAL_ATTEMPTS`] times.
+    ///
+    /// The flag is deliberately NOT part of the on-chain `sign` request binding: every candidate
+    /// is a valid signature by the same derived key over the same finalized `payload_hash`, so
+    /// the flag only selects which valid signature is returned and never widens what the
+    /// requester authorized. Relayers set it in the HTTP body for Antelope targets.
+    #[serde(default)]
+    pub eosio_canonical: bool,
 }
 
 /// Multi-node in-process MPC committee coordinator managing all 3 domains, offline Beaver triple
@@ -355,12 +374,60 @@ impl MpcCoordinator {
         msg_hash: &[u8; 32],
         request_key: Option<String>,
     ) -> MpcResult<(EcdsaSignature, SignedResponse)> {
-        let (t1, t2) = match self.beaver_pool.pop_front() {
-            Some(pair) => pair,
-            None => generate_beaver_triple_pair(self.threshold, &self.participants)?,
-        };
+        self.sign_ecdsa_with_options(
+            signers,
+            caller,
+            path,
+            msg_hash,
+            request_key,
+            EcdsaSignOptions::default(),
+        )
+    }
+
+    /// [`Self::sign_ecdsa`] with explicit [`EcdsaSignOptions`] (e.g. EOSIO-canonical output).
+    pub fn sign_ecdsa_with_options(
+        &mut self,
+        signers: &[u16],
+        caller: Name,
+        path: &str,
+        msg_hash: &[u8; 32],
+        request_key: Option<String>,
+        options: EcdsaSignOptions,
+    ) -> MpcResult<(EcdsaSignature, SignedResponse)> {
+        self.sign_ecdsa_inner(
+            signers,
+            caller,
+            path,
+            msg_hash,
+            request_key,
+            options.eosio_canonical,
+            MAX_EOSIO_CANONICAL_ATTEMPTS,
+            &is_eosio_canonical,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_ecdsa_inner(
+        &mut self,
+        signers: &[u16],
+        caller: Name,
+        path: &str,
+        msg_hash: &[u8; 32],
+        request_key: Option<String>,
+        eosio_canonical: bool,
+        max_attempts: usize,
+        accept: &dyn Fn(&EcdsaSignature) -> bool,
+    ) -> MpcResult<(EcdsaSignature, SignedResponse)> {
         let tweak = derive_tweak(&self.chain_id, caller, path);
-        let sig = sign_threshold_ecdsa(&self.ecdsa_shares, t1, t2, signers, msg_hash, &tweak)?;
+        let sig = retry_signing(eosio_canonical, max_attempts, accept, |_| {
+            // Every attempt takes a never-used triple pair (moved out of the pool / freshly
+            // generated) and `sign_threshold_ecdsa` samples fresh nonces and a fresh session.
+            let (t1, t2) = match self.beaver_pool.pop_front() {
+                Some(pair) => pair,
+                None => generate_beaver_triple_pair(self.threshold, &self.participants)?,
+            };
+            sign_threshold_ecdsa(&self.ecdsa_shares, t1, t2, signers, msg_hash, &tweak)
+        })?;
         let derived_pk = derive_secp256k1_child_pk(&self.ecdsa_root_pk(), &tweak);
         let key = self.resolve_request_key(request_key);
         let resp = SignedResponse {
@@ -458,6 +525,26 @@ impl MpcCoordinator {
         envelope: &SignRequestProofEnvelope,
         ckd_caller_key: Option<&CkdPublicBlindingKey>,
     ) -> MpcResult<SignedResponse> {
+        self.observe_and_sign_with_options(
+            signers,
+            envelope,
+            ckd_caller_key,
+            EcdsaSignOptions::default(),
+        )
+    }
+
+    /// [`Self::observe_and_sign`] with Domain 0 [`EcdsaSignOptions`] (ignored by Domains 1 & 2).
+    ///
+    /// `ecdsa_options` comes from the relayer, not from the finalized request: see
+    /// [`EcdsaSignOptions::eosio_canonical`] for why that is safe. The replay slot is burned once,
+    /// after the (possibly retried) signing succeeded.
+    pub fn observe_and_sign_with_options(
+        &mut self,
+        signers: &[u16],
+        envelope: &SignRequestProofEnvelope,
+        ckd_caller_key: Option<&CkdPublicBlindingKey>,
+        ecdsa_options: EcdsaSignOptions,
+    ) -> MpcResult<SignedResponse> {
         let verified = {
             let obs = self.observer.as_ref().ok_or_else(|| {
                 MpcError::Observer("no SavannaMpcObserver attached to coordinator".into())
@@ -467,12 +554,13 @@ impl MpcCoordinator {
         let req_key = format!("{}:{}", verified.block_num, verified.global_sequence);
         let resp = match verified.payload.domain_id {
             DOMAIN_ECDSA_SECP256K1 => {
-                let (_, resp) = self.sign_ecdsa(
+                let (_, resp) = self.sign_ecdsa_with_options(
                     signers,
                     verified.payload.caller,
                     &verified.payload.path,
                     verified.payload.payload_hash.as_bytes(),
                     Some(req_key),
+                    ecdsa_options,
                 )?;
                 resp
             }
@@ -492,6 +580,8 @@ impl MpcCoordinator {
                         "Domain 2 CKD requires caller ephemeral CkdPublicBlindingKey".into(),
                     )
                 })?;
+                // PRR-017: the finalized request must commit to the key we encrypt to.
+                ckd_key.verify_request_binding(verified.payload.payload_hash.as_bytes())?;
                 let (_, resp) = self.derive_ckd(
                     signers,
                     verified.payload.caller,
@@ -758,15 +848,21 @@ struct ObserveAndSignHttpWrapper {
     ckd_a_g1_hex: Option<String>,
     #[serde(default)]
     ckd_a_g2_hex: Option<String>,
+    /// Domain 0 only: require an EOSIO-canonical signature (default `false`).
+    #[serde(default)]
+    eosio_canonical: bool,
 }
 
 fn handle_observe_and_sign(
     coordinator: &Arc<Mutex<MpcCoordinator>>,
     body: &[u8],
 ) -> (u16, serde_json::Value) {
-    let (envelope, ckd_key) = if let Ok(wrapper) =
+    let (envelope, ckd_key, ecdsa_options) = if let Ok(wrapper) =
         serde_json::from_slice::<ObserveAndSignHttpWrapper>(body)
     {
+        let ecdsa_options = EcdsaSignOptions {
+            eosio_canonical: wrapper.eosio_canonical,
+        };
         let key = match (wrapper.ckd_a_g1_hex, wrapper.ckd_a_g2_hex) {
             (Some(g1_hex), Some(g2_hex)) => {
                 let g1_bytes = match hex::decode(&g1_hex) {
@@ -809,10 +905,10 @@ fn handle_observe_and_sign(
                 );
             }
         };
-        (wrapper.envelope, key)
+        (wrapper.envelope, key, ecdsa_options)
     } else {
         match serde_json::from_slice::<SignRequestProofEnvelope>(body) {
-            Ok(env) => (env, None),
+            Ok(env) => (env, None, EcdsaSignOptions::default()),
             Err(e) => {
                 return (
                     400,
@@ -831,7 +927,8 @@ fn handle_observe_and_sign(
         }
     };
     let signers = guard.default_signers();
-    match guard.observe_and_sign(&signers, &envelope, ckd_key.as_ref()) {
+    match guard.observe_and_sign_with_options(&signers, &envelope, ckd_key.as_ref(), ecdsa_options)
+    {
         Ok(resp) => (200, serde_json::to_value(resp).expect("resp json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
     }
@@ -983,4 +1080,178 @@ fn write_json_response(
     stream
         .write_all(resp.as_bytes())
         .map_err(|e| MpcError::Protocol(format!("HTTP write failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use antelope_crypto::{CanonicalCheckMode, recover_k1};
+
+    use super::*;
+    use crate::ecdsa_threshold::dealer_beaver_triple_for_tests;
+
+    /// Coordinator whose pool holds `pairs` cheap dealer triple pairs (the OT ceremony is
+    /// covered elsewhere; here only the retry / consumption logic is under test).
+    fn coordinator(pairs: usize) -> MpcCoordinator {
+        let mut coord = MpcCoordinator::bootstrap_dkg(Checksum256([0x5a; 32]), 2, 3, 0).unwrap();
+        for _ in 0..pairs {
+            let t1 = dealer_beaver_triple_for_tests(2, &coord.participants).unwrap();
+            let t2 = dealer_beaver_triple_for_tests(2, &coord.participants).unwrap();
+            coord.beaver_pool.push_back((t1, t2));
+        }
+        coord
+    }
+
+    fn pool_triple_ids(coord: &MpcCoordinator) -> Vec<[u8; 32]> {
+        coord
+            .beaver_pool
+            .iter()
+            .flat_map(|(t1, t2)| [t1[&1].triple_id, t2[&1].triple_id])
+            .collect()
+    }
+
+    fn child_pk(coord: &MpcCoordinator, caller: Name, path: &str) -> [u8; 33] {
+        let tweak = derive_tweak(&coord.chain_id, caller, path);
+        Secp256k1::point_to_bytes(&derive_secp256k1_child_pk(&coord.ecdsa_root_pk(), &tweak))
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn eosio_canonical_signatures_are_all_canonical_and_verify() {
+        // ~2 attempts per signature on average; an empty pool falls back to OT generation.
+        let mut coord = coordinator(160);
+        let caller = Name::from_str("alice").unwrap();
+        let path = "antelope/0";
+        let pk = child_pk(&coord, caller, path);
+        let opts = EcdsaSignOptions {
+            eosio_canonical: true,
+        };
+        for i in 0u8..32 {
+            let msg_hash = [i; 32];
+            let (sig, resp) = coord
+                .sign_ecdsa_with_options(&[1, 2], caller, path, &msg_hash, None, opts)
+                .unwrap();
+            assert!(
+                is_eosio_canonical(&sig),
+                "attempt {i} returned non-canonical"
+            );
+            sig.verify_against(&pk, &msg_hash).unwrap();
+            // Spring's strict mode (native transaction signatures) accepts it.
+            let compact = sig.to_antelope_compact();
+            let rec = recover_k1(
+                &Checksum256(msg_hash),
+                &compact,
+                CanonicalCheckMode::EnforceCanonical,
+            )
+            .unwrap();
+            assert_eq!(rec, pk);
+            assert_eq!(resp.domain_id, DOMAIN_ECDSA_SECP256K1);
+            match resp.output {
+                ThresholdOutput::EcdsaSecp256k1 {
+                    antelope_compact_hex,
+                    ..
+                } => assert_eq!(antelope_compact_hex, hex::encode(compact)),
+                other => panic!("unexpected output {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn default_options_keep_single_attempt_low_s_output() {
+        let mut coord = coordinator(3);
+        let caller = Name::from_str("bob").unwrap();
+        let path = "ethereum/0";
+        let pk = child_pk(&coord, caller, path);
+        let msg_hash = [0x11; 32];
+        let (sig, resp) = coord
+            .sign_ecdsa(&[1, 3], caller, path, &msg_hash, None)
+            .unwrap();
+        // Exactly one triple pair consumed, no retry.
+        assert_eq!(coord.status().beaver_triple_pairs_available, 2);
+        sig.verify_against(&pk, &msg_hash).unwrap();
+        let json = serde_json::to_value(&resp).unwrap();
+        let out = json["output"].as_object().unwrap();
+        let mut keys: Vec<&str> = out.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["antelope_compact_hex", "eth_65_hex", "kind", "signature"]
+        );
+        assert_eq!(out["kind"], "ecdsa_secp256k1");
+        assert_eq!(
+            out["antelope_compact_hex"],
+            hex::encode(sig.to_antelope_compact())
+        );
+        assert_eq!(out["eth_65_hex"], hex::encode(sig.to_eth_65()));
+        assert_eq!(resp.domain_id, DOMAIN_ECDSA_SECP256K1);
+        // Explicit `false` behaves identically to the legacy entry point.
+        let (sig2, _) = coord
+            .sign_ecdsa_with_options(
+                &[1, 3],
+                caller,
+                path,
+                &msg_hash,
+                None,
+                EcdsaSignOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(coord.status().beaver_triple_pairs_available, 1);
+        sig2.verify_against(&pk, &msg_hash).unwrap();
+        // Requests without the field deserialize to the default.
+        let parsed: EcdsaSignOptions = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.eosio_canonical);
+    }
+
+    #[test]
+    fn forced_noncanonical_retries_consume_fresh_triples_then_fail_closed() {
+        let pairs = MAX_EOSIO_CANONICAL_ATTEMPTS + 2;
+        let mut coord = coordinator(pairs);
+        let before = pool_triple_ids(&coord);
+        assert_eq!(before.iter().collect::<BTreeSet<_>>().len(), 2 * pairs);
+        let caller = Name::from_str("carol").unwrap();
+        let reject_all = |_: &EcdsaSignature| false;
+        let err = coord
+            .sign_ecdsa_inner(
+                &[2, 3],
+                caller,
+                "antelope/0",
+                &[0x22; 32],
+                None,
+                true,
+                MAX_EOSIO_CANONICAL_ATTEMPTS,
+                &reject_all,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("EOSIO-canonical"), "{err}");
+        // Each attempt took its own never-used pair from the front of the pool.
+        let after = pool_triple_ids(&coord);
+        assert_eq!(after, before[2 * MAX_EOSIO_CANONICAL_ATTEMPTS..]);
+        assert_eq!(coord.status().cached_responses, 0);
+
+        // Rejecting the first attempts still yields a verified signature from a later, fresh one.
+        let mut coord = coordinator(4);
+        let pk = child_pk(&coord, caller, "antelope/0");
+        let seen = std::cell::Cell::new(0usize);
+        let reject_first_two = |_: &EcdsaSignature| {
+            seen.set(seen.get() + 1);
+            seen.get() > 2
+        };
+        let (sig, _) = coord
+            .sign_ecdsa_inner(
+                &[2, 3],
+                caller,
+                "antelope/0",
+                &[0x33; 32],
+                None,
+                true,
+                MAX_EOSIO_CANONICAL_ATTEMPTS,
+                &reject_first_two,
+            )
+            .unwrap();
+        assert_eq!(seen.get(), 3);
+        assert_eq!(coord.status().beaver_triple_pairs_available, 1);
+        sig.verify_against(&pk, &[0x33; 32]).unwrap();
+    }
 }

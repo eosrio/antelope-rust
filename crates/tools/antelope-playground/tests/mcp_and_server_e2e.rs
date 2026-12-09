@@ -20,7 +20,9 @@ use antelope_playground::compiler::probe_capabilities;
 use antelope_playground::fuzzer::extract_field_i128;
 use antelope_playground::mcp::{MCP_PROTOCOL_VERSION, McpServer};
 use antelope_playground::sandbox::{ProposalStatus, SandboxConfig};
-use antelope_playground::server::{PlaygroundHub, PlaygroundServer, PlaygroundServerConfig};
+use antelope_playground::server::{
+    API_TOKEN_HEADER, PlaygroundHub, PlaygroundServer, PlaygroundServerConfig,
+};
 use antelope_playground::templates::{
     VAULT_AUDIT_ABI_JSON, counter_rs_template, hello_wat_template, vault_audit_wat_source,
 };
@@ -559,8 +561,15 @@ async fn http_server_and_sse_shared_state_e2e() {
         .expect("bind loopback playground HTTP server");
     let addr = server.local_addr();
     let base = format!("http://{addr}");
+    // PRR-085: every POST must carry the per-process session token.
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        API_TOKEN_HEADER,
+        reqwest::header::HeaderValue::from_str(server.session_token()).expect("token header"),
+    );
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .default_headers(default_headers)
         .build()
         .expect("reqwest client");
 
@@ -572,6 +581,10 @@ async fn http_server_and_sse_shared_state_e2e() {
     assert!(html.to_ascii_lowercase().contains("<!doctype html>"));
     assert!(html.contains("antelope-playground"));
     assert!(html.contains("/api/stream"));
+    assert!(
+        html.contains(server.session_token()),
+        "WebUI must embed the API session token"
+    );
     for forbidden in [
         "cdn.jsdelivr.net",
         "unpkg.com",
