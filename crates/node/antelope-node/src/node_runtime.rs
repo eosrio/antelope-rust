@@ -4237,6 +4237,12 @@ impl NodeRuntime {
         // PRR-044 / PRR-012: Spring `enable-account-queries`, `max-transaction-time` and
         // `read-only-threads`, resolved once here; the writer applies the same resolved values.
         let enable_account_queries = producer_cfg.enable_account_queries;
+        // PRR-045: Spring `abi-serializer-max-time-ms` for the HTTP and Deep API decoders.
+        let abi_serializer_max_time_ms = producer_cfg.abi_serializer_max_time_ms;
+        anyhow::ensure!(
+            abi_serializer_max_time_ms >= 1,
+            "abi_serializer_max_time_ms must be >= 1 (got {abi_serializer_max_time_ms})"
+        );
         crate::trx_time_limits::validate_max_transaction_time_ms(
             producer_cfg.runtime_options.max_transaction_time,
         )
@@ -4930,6 +4936,7 @@ impl NodeRuntime {
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
             http_cfg.enable_producer_api = allow_producer_api;
             http_cfg.enable_account_queries = enable_account_queries;
+            http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
@@ -4954,7 +4961,8 @@ impl NodeRuntime {
 
         // 3b. Bind opt-in `ADEP` v1 Deep API binary TCP server if requested.
         let (deep_api_server, deep_api_local_addr, deep_api_stats) =
-            if let Some(deep_cfg) = config.deep_api.clone() {
+            if let Some(mut deep_cfg) = config.deep_api.clone() {
+                deep_cfg.server.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
                 let archive = deep_archive
                     .clone()
                     .expect("deep_archive initialized when deep_api is Some");

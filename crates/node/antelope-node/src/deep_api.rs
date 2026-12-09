@@ -57,7 +57,7 @@ use antelope_state::{
     FinalizedBackend, MvccScanPage, StateError, StorageSlot, TableMutation,
     scan_contract_kv_at_watermark_bounded,
 };
-use rs_abieos::AbiHandle;
+use rs_abieos::{AbiHandle, CodecOptions};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1487,13 +1487,17 @@ fn filter_stream_event(filter: &DeepSubscriptionFilter, event: DeepStreamEvent) 
 struct DeepAbiDecoder<'a> {
     state: &'a dyn DeepStateSource,
     handles: HashMap<u64, Option<AbiHandle>>,
+    /// Default `rs_abieos` codec limits plus the per-call `abi_serializer_max_time_ms`
+    /// deadline (PRR-045): a hostile row or payload decodes to `None` instead of running on.
+    options: CodecOptions,
 }
 
 impl<'a> DeepAbiDecoder<'a> {
-    fn new(state: &'a dyn DeepStateSource) -> Self {
+    fn new(state: &'a dyn DeepStateSource, abi_serializer_max_time_ms: Option<u64>) -> Self {
         Self {
             state,
             handles: HashMap::new(),
+            options: crate::abi_codec::codec_options(abi_serializer_max_time_ms),
         }
     }
 
@@ -1506,7 +1510,9 @@ impl<'a> DeepAbiDecoder<'a> {
                 .state
                 .raw_abi(account)
                 .filter(|bytes| !bytes.is_empty())
-                .and_then(|bytes| AbiHandle::from_bin(&bytes).ok());
+                .and_then(|bytes| {
+                    AbiHandle::from_bin_with_options(&bytes, self.options.clone()).ok()
+                });
             self.handles.insert(account, loaded);
         }
         self.handles.get_mut(&account).and_then(Option::as_mut)
@@ -1528,11 +1534,16 @@ impl<'a> DeepAbiDecoder<'a> {
     }
 }
 
-fn decode_scan_rows_abi(state: &dyn DeepStateSource, slot_id: u8, result: &mut DeepScanResult) {
+fn decode_scan_rows_abi(
+    state: &dyn DeepStateSource,
+    slot_id: u8,
+    result: &mut DeepScanResult,
+    abi_serializer_max_time_ms: Option<u64>,
+) {
     if slot_id != StorageSlot::KeyValue as u8 {
         return;
     }
-    let mut decoder = DeepAbiDecoder::new(state);
+    let mut decoder = DeepAbiDecoder::new(state, abi_serializer_max_time_ms);
     for row in &mut result.rows {
         if row.decoded_json.is_none() {
             row.decoded_json = decoder.decode_kv_row(&row.key, &row.value);
@@ -1540,7 +1551,11 @@ fn decode_scan_rows_abi(state: &dyn DeepStateSource, slot_id: u8, result: &mut D
     }
 }
 
-fn decode_block_applied_abi(state: &dyn DeepStateSource, event: &mut DeepStreamEvent) {
+fn decode_block_applied_abi(
+    state: &dyn DeepStateSource,
+    event: &mut DeepStreamEvent,
+    abi_serializer_max_time_ms: Option<u64>,
+) {
     let (mutations, actions) = match event {
         DeepStreamEvent::BlockApplied {
             mutations, actions, ..
@@ -1551,7 +1566,7 @@ fn decode_block_applied_abi(state: &dyn DeepStateSource, event: &mut DeepStreamE
     if mutations.is_empty() && actions.as_ref().is_none_or(|a| a.is_empty()) {
         return;
     }
-    let mut decoder = DeepAbiDecoder::new(state);
+    let mut decoder = DeepAbiDecoder::new(state, abi_serializer_max_time_ms);
     let kv_slot = StorageSlot::KeyValue as u8;
     for m in mutations.iter_mut() {
         if !m.is_delete && m.table_id == kv_slot && m.decoded_json.is_none() {
@@ -1604,6 +1619,10 @@ pub struct DeepApiConfig {
     pub max_total_buffered_bytes: Option<usize>,
     /// Allows a non-loopback `listen_addr` without `auth_token` (default `false`: refused).
     pub allow_unauthenticated_remote: bool,
+    /// Per-call ABI decode deadline in milliseconds for `decode_abi` (`[chain]
+    /// abi_serializer_max_time_ms`, Spring `abi-serializer-max-time-ms`; default `15`, `None` =
+    /// no deadline). A row or action that does not decode in time is sent undecoded.
+    pub abi_serializer_max_time_ms: Option<u64>,
 }
 
 impl fmt::Debug for DeepApiConfig {
@@ -1630,6 +1649,10 @@ impl fmt::Debug for DeepApiConfig {
                 "allow_unauthenticated_remote",
                 &self.allow_unauthenticated_remote,
             )
+            .field(
+                "abi_serializer_max_time_ms",
+                &self.abi_serializer_max_time_ms,
+            )
             .finish()
     }
 }
@@ -1651,6 +1674,7 @@ impl DeepApiConfig {
             max_buffered_bytes_per_client: None,
             max_total_buffered_bytes: None,
             allow_unauthenticated_remote: false,
+            abi_serializer_max_time_ms: Some(crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
         }
     }
 
@@ -2111,6 +2135,8 @@ struct ScanLimits {
     max_rows: usize,
     max_page_bytes: usize,
     max_frame_bytes: usize,
+    /// Per-call ABI decode deadline for `decode_abi` (PRR-045).
+    abi_serializer_max_time_ms: Option<u64>,
 }
 
 struct EncodedScanPage {
@@ -2217,7 +2243,7 @@ fn run_scan_job(
         }
     };
     if decode_abi {
-        decode_scan_rows_abi(state, slot_id, &mut page);
+        decode_scan_rows_abi(state, slot_id, &mut page, limits.abi_serializer_max_time_ms);
     } else {
         for row in &mut page.rows {
             row.decoded_json = None;
@@ -3397,6 +3423,7 @@ async fn handle_deep_connection(
         max_rows: config.max_scan_limit,
         max_page_bytes: config.effective_scan_page_max_bytes(),
         max_frame_bytes: config.max_frame_bytes,
+        abi_serializer_max_time_ms: config.abi_serializer_max_time_ms,
     };
     let conn_budget = Arc::new(ConnBudget::default());
     let mut gate = BudgetGate {
@@ -3525,8 +3552,13 @@ async fn handle_deep_connection(
                     };
                     if sub.filter.decode_abi && needs_decode {
                         let state_for_decode = Arc::clone(&state);
+                        let max_time_ms = config.abi_serializer_max_time_ms;
                         filtered = match tokio::task::spawn_blocking(move || {
-                            decode_block_applied_abi(state_for_decode.as_ref(), &mut filtered);
+                            decode_block_applied_abi(
+                                state_for_decode.as_ref(),
+                                &mut filtered,
+                                max_time_ms,
+                            );
                             filtered
                         })
                         .await
@@ -5293,5 +5325,80 @@ mod tests {
         drop(charge);
         waiter.cancel_wait();
         assert_eq!(holder.global.available_permits(), 1_000);
+    }
+}
+
+/// PRR-045 phase 1c: `decode_abi` honors `abi_serializer_max_time_ms` and the codec limits.
+#[cfg(test)]
+mod prr045_abi_limit_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    use antelope_primitives::Name;
+    use rs_abieos::Abieos;
+
+    struct AbiOnlyState(Vec<u8>);
+
+    impl DeepStateSource for AbiOnlyState {
+        fn status(&self) -> DeepApiStatus {
+            DeepApiStatus::default()
+        }
+
+        fn scan_prefix(
+            &self,
+            _slot_id: u8,
+            _prefix: &[u8],
+            _after_key: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<DeepScanResult, DeepApiError> {
+            Err(DeepApiError::Protocol("not used by this test".into()))
+        }
+
+        fn scan_contract_rows(
+            &self,
+            _code: u64,
+            _scope: Option<u64>,
+            _table: Option<u64>,
+            _after_key: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<DeepScanResult, DeepApiError> {
+            Err(DeepApiError::Protocol("not used by this test".into()))
+        }
+
+        fn raw_abi(&self, _account: u64) -> Option<Vec<u8>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn prr045_deep_decode_honors_abi_serializer_max_time_ms_and_limits() {
+        let abi = Abieos::new()
+            .abi_json_to_bin(
+                r#"{"version":"eosio::abi/1.1","types":[],
+                "structs":[{"name":"blob","base":"","fields":[{"name":"items","type":"uint8[]"}]},
+                           {"name":"node","base":"","fields":[{"name":"next","type":"node?"}]}],
+                "actions":[{"name":"blob","type":"blob","ricardian_contract":""},
+                           {"name":"node","type":"node","ricardian_contract":""}],
+                "tables":[],"ricardian_clauses":[],"error_messages":[],"abi_extensions":[],
+                "variants":[]}"#,
+            )
+            .unwrap();
+        let state = AbiOnlyState(abi);
+        let blob = Name::from_str("blob").unwrap().as_u64();
+        let node = Name::from_str("node").unwrap().as_u64();
+
+        let mut decoder = DeepAbiDecoder::new(&state, Some(15));
+        assert_eq!(
+            decoder.decode_action(1, blob, &[2, 7, 9]).as_deref(),
+            Some(r#"{"items":[7,9]}"#)
+        );
+        // Codec limits: a self-recursive optional fails instead of exhausting the stack.
+        let mut deep = vec![1u8; 10_000];
+        deep.push(0);
+        assert_eq!(decoder.decode_action(1, node, &deep), None);
+
+        // Before, decoding had no deadline: a zero deadline now expires at the first poll.
+        let mut decoder = DeepAbiDecoder::new(&state, Some(0));
+        assert_eq!(decoder.decode_action(1, blob, &[2, 7, 9]), None);
     }
 }

@@ -152,6 +152,9 @@ pub struct ProducerNodeConfig {
     /// Serve `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`).
     /// Default `false`: the route is then an unknown endpoint and is not advertised (PRR-044).
     pub enable_account_queries: bool,
+    /// Per-call ABI (de)serialization deadline in milliseconds for the HTTP and Deep APIs
+    /// (Spring `abi-serializer-max-time-ms`, default `15`, PRR-045).
+    pub abi_serializer_max_time_ms: u64,
     /// Read-only transaction options (Spring `read-only-threads` and window options, PRR-012).
     /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
     pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
@@ -182,6 +185,10 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("ha_mesh", &self.ha_mesh)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
             .field("enable_account_queries", &self.enable_account_queries)
+            .field(
+                "abi_serializer_max_time_ms",
+                &self.abi_serializer_max_time_ms,
+            )
             .field("read_only_trx", &self.read_only_trx)
             .field(
                 "production_pause_vote_timeout_ms",
@@ -212,6 +219,7 @@ impl Default for ProducerNodeConfig {
             wall_clock: system_wall_clock(),
             production_pause_vote_timeout_ms: 0,
             enable_account_queries: false,
+            abi_serializer_max_time_ms: crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
         }
     }

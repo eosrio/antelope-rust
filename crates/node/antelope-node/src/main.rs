@@ -1174,6 +1174,11 @@ pub struct RunNodeArgs {
     )]
     pub max_transaction_time_ms: Option<i32>,
 
+    /// Per-call ABI (de)serialization deadline in milliseconds for the HTTP and Deep APIs
+    /// (Spring `abi-serializer-max-time-ms`; default: 15; must be >= 1).
+    #[arg(long, value_name = "MS")]
+    pub abi_serializer_max_time_ms: Option<u64>,
+
     /// Spring `read-only-threads` (0 disables `send_read_only_transaction`; default: 3 on a
     /// non-producer node with `--http-listen`, 0 otherwise; not allowed on a producer).
     #[arg(long, value_name = "N")]
@@ -1265,6 +1270,7 @@ impl RunNodeArgs {
             last_block_time_offset_us: self.last_block_time_offset_us,
             enable_account_queries: self.enable_account_queries,
             max_transaction_time_ms: self.max_transaction_time_ms,
+            abi_serializer_max_time_ms: self.abi_serializer_max_time_ms,
             read_only_threads: self.read_only_threads,
             read_only_write_window_time_us: self.read_only_write_window_time_us,
             read_only_read_window_time_us: self.read_only_read_window_time_us,
@@ -1345,6 +1351,10 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("enable_account_queries", &self.enable_account_queries)
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field(
+                "abi_serializer_max_time_ms",
+                &self.abi_serializer_max_time_ms,
+            )
             .field("read_only_threads", &self.read_only_threads)
             .field(
                 "read_only_write_window_time_us",
@@ -1915,6 +1925,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         max_reversible_blocks: opts.max_reversible_blocks,
         production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
         enable_account_queries: opts.enable_account_queries,
+        abi_serializer_max_time_ms: opts.abi_serializer_max_time_ms,
         read_only_trx: antelope_node::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),
             write_window_time_us: opts.read_only_trx.write_window_time_us,
@@ -3314,6 +3325,10 @@ mod tests {
         let none = parse(&[]).expect("no flags");
         assert_eq!(none.enable_account_queries, None);
         assert_eq!(none.max_transaction_time_ms, None);
+        assert_eq!(none.abi_serializer_max_time_ms, None);
+        // PRR-045: Spring `abi-serializer-max-time-ms`.
+        let abi = parse(&["--abi-serializer-max-time-ms", "40"]).expect("abi time flag");
+        assert_eq!(abi.abi_serializer_max_time_ms, Some(40));
         assert_eq!(none.read_only_threads, None);
 
         // Bare flag means true, even when followed by another flag.

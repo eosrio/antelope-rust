@@ -15,7 +15,7 @@
 //! worker pool via `tokio::task::spawn_blocking` — **never** on the single-threaded
 //! consensus/state-writer thread.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
@@ -53,6 +53,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use crate::abi_codec::{self, RequestAbis};
 use crate::account_system_rows::{
     AccountDetails, AccountDetailsQuery, collect_account_system_rows, parse_spring_symbol,
     render_system_fields,
@@ -131,9 +132,11 @@ pub struct HttpApiConfig {
     /// When `false` the route stays listed and fails with `unsupported_feature` (`3100008`,
     /// PRR-012). Enabled by default, as on a Spring API node.
     pub read_only_trx_enabled: bool,
-    /// Per-call ABI decode deadline in milliseconds (Spring `abi-serializer-max-time-ms`,
-    /// default `15`; `None` = no deadline). Applied to the `/v1/chain/get_account` system
-    /// contract rows (PRR-064).
+    /// Per-call ABI (de)serialization deadline in milliseconds (Spring
+    /// `abi-serializer-max-time-ms`, default `15`; `None` = no deadline). Applied to every ABI
+    /// decode and encode of the API: table and producer rows, `get_account` system rows,
+    /// `abi_bin_to_json` / `abi_json_to_bin`, block and trace action data, and JSON
+    /// transactions (PRR-045, PRR-064).
     pub abi_serializer_max_time_ms: Option<u64>,
     /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
     pub cors_origin: Option<String>,
@@ -315,6 +318,12 @@ pub enum SpringRpcError {
     SymbolTypeException(String),
     /// `3015000` (`abi_exception`, HTTP `500`) — ABI parse, lookup, or JSON/binary serialization error.
     AbiException(String),
+    /// `3015010` (`abi_serialization_deadline_exception`, HTTP `500`) — an ABI (de)serialization
+    /// exceeded `abi-serializer-max-time-ms`.
+    AbiSerializationDeadline(String),
+    /// `3015011` (`abi_recursion_depth_exception`, HTTP `500`) — an ABI value nests deeper than
+    /// the maximum recursion depth.
+    AbiRecursionDepth(String),
     /// `3040000` (`transaction_exception`, HTTP `500`) — general transaction validation failure.
     TransactionException(String),
     /// `3040003` (`tx_no_auths`, HTTP `500`) — transaction declares zero required authorities.
@@ -398,6 +407,8 @@ impl SpringRpcError {
             Self::PackedTransactionTypeException(_) => 3_010_010,
             Self::SymbolTypeException(_) => 3_010_014,
             Self::AbiException(_) => 3_015_000,
+            Self::AbiSerializationDeadline(_) => 3_015_010,
+            Self::AbiRecursionDepth(_) => 3_015_011,
             Self::TransactionException(_) => 3_040_000,
             Self::TxNoAuths(_) => 3_040_003,
             Self::CfaIrrelevantAuth(_) => 3_040_004,
@@ -443,6 +454,8 @@ impl SpringRpcError {
             Self::PackedTransactionTypeException(_) => "packed_transaction_type_exception",
             Self::SymbolTypeException(_) => "symbol_type_exception",
             Self::AbiException(_) => "abi_exception",
+            Self::AbiSerializationDeadline(_) => "abi_serialization_deadline_exception",
+            Self::AbiRecursionDepth(_) => "abi_recursion_depth_exception",
             Self::TransactionException(_) => "transaction_exception",
             Self::TxNoAuths(_) => "tx_no_auths",
             Self::CfaIrrelevantAuth(_) => "cfa_irrelevant_auth",
@@ -488,6 +501,10 @@ impl SpringRpcError {
             Self::PackedTransactionTypeException(_) => "Invalid packed transaction",
             Self::SymbolTypeException(_) => "Invalid symbol",
             Self::AbiException(_) => "ABI exception",
+            Self::AbiSerializationDeadline(_) => "ABI serialization time has exceeded the deadline",
+            Self::AbiRecursionDepth(_) => {
+                "ABI recursive definition has exceeded the max recursion depth"
+            }
             Self::TransactionException(_) => "Transaction exception",
             Self::TxNoAuths(_) => "Transaction should have at least one required authority",
             Self::CfaIrrelevantAuth(_) => "Context-free action should have no required authority",
@@ -549,6 +566,8 @@ impl SpringRpcError {
             Self::ServiceUnavailable(_) => 503,
             Self::ChainException(_)
             | Self::AbiException(_)
+            | Self::AbiSerializationDeadline(_)
+            | Self::AbiRecursionDepth(_)
             | Self::TransactionException(_)
             | Self::TxNoAuths(_)
             | Self::CfaIrrelevantAuth(_)
@@ -596,6 +615,8 @@ impl SpringRpcError {
             | Self::PackedTransactionTypeException(m)
             | Self::SymbolTypeException(m)
             | Self::AbiException(m)
+            | Self::AbiSerializationDeadline(m)
+            | Self::AbiRecursionDepth(m)
             | Self::TransactionException(m)
             | Self::TxNoAuths(m)
             | Self::CfaIrrelevantAuth(m)
@@ -2253,9 +2274,9 @@ fn dispatch_http_request_with_cancel(
         "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
         "/v1/node/get_supported_apis" => Ok((200, handle_get_supported_apis(config))),
         "/v1/chain/get_block" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block(service, body, false)),
+            .and_then(|()| handle_get_block(config, service, body, false, cancel)),
         "/v1/chain/get_raw_block" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block(service, body, true)),
+            .and_then(|()| handle_get_block(config, service, body, true, cancel)),
         "/v1/chain/get_block_header" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header(service, body)),
         "/v1/chain/get_block_info" => require_post(is_post, method, method_tag)
@@ -2283,22 +2304,22 @@ fn dispatch_http_request_with_cancel(
         "/v1/chain/get_raw_code_and_abi" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_raw_code_and_abi(service, body)),
         "/v1/chain/abi_json_to_bin" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_abi_json_to_bin(service, body)),
+            .and_then(|()| handle_abi_json_to_bin(config, service, body, cancel)),
         "/v1/chain/abi_bin_to_json" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_abi_bin_to_json(service, body)),
+            .and_then(|()| handle_abi_bin_to_json(config, service, body, cancel)),
         "/v1/chain/get_table_rows" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_table_rows(config, service, body)),
+            .and_then(|()| handle_get_table_rows(config, service, body, cancel)),
         "/v1/chain/get_currency_balance" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_currency_balance(service, body)),
         "/v1/chain/get_currency_stats" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_currency_stats(service, body)),
         "/v1/chain/get_producers" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_producers(service, body)),
+            .and_then(|()| handle_get_producers(config, service, body, cancel)),
         "/v1/chain/get_required_keys" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_required_keys(service, body)),
+            .and_then(|()| handle_get_required_keys(config, service, body, cancel)),
         "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
             require_post(is_post, method, method_tag)
-                .and_then(|()| handle_push_transaction(service, body, false, 202))
+                .and_then(|()| handle_push_transaction(config, service, body, false, 202, cancel))
         }
         "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
             .and_then(|()| {
@@ -2309,7 +2330,7 @@ fn dispatch_http_request_with_cancel(
                 // Spring `chain_plugin.cpp:2614`: the route stays registered, and fails with
                 // `unsupported_feature` when read-only execution is disabled (PRR-012).
                 if config.read_only_trx_enabled {
-                    handle_push_transaction(service, body, true, 200)
+                    handle_push_transaction(config, service, body, true, 200, cancel)
                 } else {
                     Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
                         crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
@@ -2724,9 +2745,11 @@ fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
 }
 
 fn handle_get_block(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
     raw: bool,
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let val = params
@@ -2742,7 +2765,7 @@ fn handle_get_block(
     let ref_block_prefix = u32::from_le_bytes([id.0[8], id.0[9], id.0[10], id.0[11]]);
 
     let mut obj = format_signed_block_header_fields(&block.signed_header, &timing)?;
-    let mut abi_cache = AbiCache::new(service);
+    let mut abi_cache = AbiCache::new(service, config, cancel);
     let mut tx_json = Vec::with_capacity(block.transactions.len());
     for receipt in &block.transactions {
         tx_json.push(format_transaction_receipt(receipt, raw, &mut abi_cache)?);
@@ -3145,8 +3168,10 @@ fn handle_get_raw_code_and_abi(
 }
 
 fn handle_abi_json_to_bin(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let code = parse_required_name(&params, "code")?;
@@ -3167,8 +3192,11 @@ fn handle_abi_json_to_bin(
             "contract '{code}' does not have an ABI set"
         )));
     }
-    let mut handle = AbiHandle::from_bin(&abi_bytes)
-        .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?;
+    let mut abis = RequestAbis::new(config.abi_serializer_max_time_ms, cancel);
+    let handle = abis
+        .handle(code, || Some(abi_bytes))
+        .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?
+        .ok_or_else(|| ApiError::AbiError(format!("contract '{code}' does not have an ABI set")))?;
     let action_type = handle
         .type_for_action(action.as_u64())
         .ok_or_else(|| {
@@ -3177,15 +3205,16 @@ fn handle_abi_json_to_bin(
             ))
         })?
         .to_owned();
-    let bin = handle.json_to_bin(&action_type, &args_json).map_err(|e| {
-        ApiError::AbiError(format!("abi_json_to_bin({code}::{action}) failed: {e}"))
-    })?;
+    let bin = abi_codec::json_to_bin(handle, &action_type, &args_json, cancel)
+        .map_err(|e| e.into_api_error(&format!("abi_json_to_bin({code}::{action}) failed")))?;
     Ok((200, json!({ "binargs": hex::encode(&bin) })))
 }
 
 fn handle_abi_bin_to_json(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let code = parse_required_name(&params, "code")?;
@@ -3205,13 +3234,21 @@ fn handle_abi_bin_to_json(
             "contract '{code}' does not have an ABI set"
         )));
     }
-    let mut handle = AbiHandle::from_bin(&abi_bytes)
-        .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?;
-    let decoded_json = handle.decode_action(action.as_u64(), &bin).map_err(|e| {
-        ApiError::AbiError(format!("abi_bin_to_json({code}::{action}) failed: {e}"))
-    })?;
-    let args_val: Value = serde_json::from_str(&decoded_json)
-        .map_err(|e| ApiError::AbiError(format!("decoded action JSON invalid: {e}")))?;
+    let mut abis = RequestAbis::new(config.abi_serializer_max_time_ms, cancel);
+    let handle = abis
+        .handle(code, || Some(abi_bytes))
+        .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?
+        .ok_or_else(|| ApiError::AbiError(format!("contract '{code}' does not have an ABI set")))?;
+    let action_type = handle
+        .type_for_action(action.as_u64())
+        .ok_or_else(|| {
+            ApiError::AbiError(format!(
+                "abi_bin_to_json({code}::{action}) failed: action not declared in ABI"
+            ))
+        })?
+        .to_owned();
+    let args_val = abi_codec::bin_to_json_value(handle, &action_type, &bin, cancel)
+        .map_err(|e| e.into_api_error(&format!("abi_bin_to_json({code}::{action}) failed")))?;
     Ok((200, json!({ "args": args_val })))
 }
 
@@ -3219,6 +3256,7 @@ fn handle_get_table_rows(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
@@ -3327,24 +3365,32 @@ fn handle_get_table_rows(
         other => other,
     })?;
 
-    // Decode table rows strictly off-thread via `rs_abieos` when `json == true`.
-    let mut abi_handle = if want_json {
-        match service.get_abi_bytes(code) {
-            Ok(bytes) if !bytes.is_empty() => AbiHandle::from_bin(&bytes).ok(),
-            _ => None,
-        }
+    // Decode table rows strictly off-thread via `rs_abieos` when `json == true`. As in Spring
+    // (`binary_to_variant` with `abi-serializer-max-time-ms` per row), a row that does not
+    // decode fails the whole request: no partial result (PRR-045). A missing ABI or table
+    // type still renders hex.
+    let mut abis = AbiCache::new(service, config, cancel);
+    if want_json {
+        abi_codec::ensure_not_cancelled(cancel)
+            .map_err(|e| e.into_api_error(&format!("get_table_rows({code}::{table})")))?;
+    }
+    let mut decoder = if want_json {
+        abis.get_mut(code).and_then(|handle| {
+            let ty = handle.type_for_table(table.as_u64())?.to_owned();
+            Some((handle, ty))
+        })
     } else {
         None
     };
 
     let mut rows_out = Vec::with_capacity(raw.rows.len());
     for row in &raw.rows {
-        let row_val = if let Some(handle) = abi_handle.as_mut() {
-            match handle.decode_table_row(table.as_u64(), &row.data) {
-                Ok(decoded) => serde_json::from_str(&decoded)
-                    .unwrap_or_else(|_| Value::String(hex::encode(&row.data))),
-                Err(_) => Value::String(hex::encode(&row.data)),
-            }
+        let row_val = if let Some((handle, ty)) = decoder.as_mut() {
+            abi_codec::bin_to_json_value(handle, ty, &row.data, cancel).map_err(|e| {
+                e.into_api_error(&format!(
+                    "get_table_rows({code}::{table}) row decode failed"
+                ))
+            })?
         } else {
             Value::String(hex::encode(&row.data))
         };
@@ -3420,8 +3466,10 @@ fn handle_get_currency_stats(
 }
 
 fn handle_get_producers(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
@@ -3451,41 +3499,43 @@ fn handle_get_producers(
     let producers_tbl = Name::from_str("producers").expect("valid name producers");
     let global_tbl = Name::from_str("global").expect("valid name global");
 
-    let mut eosio_abi = match service.get_abi_bytes(eosio) {
-        Ok(bytes) if !bytes.is_empty() => AbiHandle::from_bin(&bytes).ok(),
-        _ => None,
+    // Spring decodes the `global` and `producers` rows with `abi-serializer-max-time-ms` per
+    // row, and a row that does not decode fails the request (PRR-045). Without the `eosio`
+    // ABI (or the table in it) rows stay hex.
+    let mut abis = AbiCache::new(service, config, cancel);
+    let mut eosio_abi = abis.get_mut(eosio);
+    let mut decode_row = |table: Name, bytes: &[u8]| -> Result<Option<Value>, ApiError> {
+        let Some(handle) = eosio_abi.as_deref_mut() else {
+            return Ok(None);
+        };
+        let Some(ty) = handle.type_for_table(table.as_u64()).map(str::to_owned) else {
+            return Ok(None);
+        };
+        abi_codec::bin_to_json_value(handle, &ty, bytes, cancel)
+            .map(Some)
+            .map_err(|e| e.into_api_error(&format!("get_producers {table} row decode failed")))
     };
 
-    let total_producer_vote_weight = res
-        .global_row_bytes
-        .as_deref()
-        .and_then(|bytes| {
-            let handle = eosio_abi.as_mut()?;
-            let decoded = handle.decode_table_row(global_tbl.as_u64(), bytes).ok()?;
-            let val: Value = serde_json::from_str(&decoded).ok()?;
-            val.get("total_producer_vote_weight").map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
+    let total_producer_vote_weight = match res.global_row_bytes.as_deref() {
+        Some(bytes) => decode_row(global_tbl, bytes)?
+            .and_then(|val| {
+                val.get("total_producer_vote_weight").map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default(),
+        None => String::new(),
+    };
 
     let mut rows_out = Vec::with_capacity(res.rows.len());
     for row in &res.rows {
-        let row_val = if want_json {
-            if let Some(handle) = eosio_abi.as_mut() {
-                match handle.decode_table_row(producers_tbl.as_u64(), &row.data) {
-                    Ok(decoded) => serde_json::from_str(&decoded)
-                        .unwrap_or_else(|_| Value::String(hex::encode(&row.data))),
-                    Err(_) => Value::String(hex::encode(&row.data)),
-                }
-            } else {
-                Value::String(hex::encode(&row.data))
-            }
+        let decoded = if want_json {
+            decode_row(producers_tbl, &row.data)?
         } else {
-            Value::String(hex::encode(&row.data))
+            None
         };
-        rows_out.push(row_val);
+        rows_out.push(decoded.unwrap_or_else(|| Value::String(hex::encode(&row.data))));
     }
 
     Ok((
@@ -3499,8 +3549,10 @@ fn handle_get_producers(
 }
 
 fn handle_get_required_keys(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
     let trx_val = params
@@ -3513,7 +3565,7 @@ fn handle_get_required_keys(
             ApiError::BadRequest("missing required array field 'available_keys'".into())
         })?;
 
-    let mut abi_cache = AbiCache::new(service);
+    let mut abi_cache = AbiCache::new(service, config, cancel);
     let trx = parse_transaction_json(trx_val, &mut abi_cache)?;
     let mut available_keys = Vec::with_capacity(keys_arr.len());
     for k in keys_arr {
@@ -3752,13 +3804,15 @@ fn handle_get_accounts_by_authorizers(
 }
 
 fn handle_push_transaction(
+    config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
     read_only: bool,
     success_status: u16,
+    cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
-    let mut abi_cache = AbiCache::new(service);
+    let mut abi_cache = AbiCache::new(service, config, cancel);
     let packed = parse_packed_transaction_params(&params, read_only, &mut abi_cache)?;
     let trace = service.push_transaction(&packed, read_only)?;
     let timing = service.timing_spec();
@@ -3860,34 +3914,53 @@ fn handle_producer_drain(
 // Off-thread per-request `rs_abieos` ABI cache & JSON formatters/parsers
 // ============================================================================
 
+/// The ABIs of one request: handles come from the worker's pool ([`RequestAbis`]) and carry
+/// Spring's per-call `abi-serializer-max-time-ms` deadline; decoding stops once the request
+/// was cancelled (PRR-045).
 struct AbiCache<'a> {
     service: &'a dyn ChainApiService,
-    handles: HashMap<Name, Option<AbiHandle>>,
+    abis: RequestAbis<'a>,
 }
 
 impl<'a> AbiCache<'a> {
-    fn new(service: &'a dyn ChainApiService) -> Self {
+    fn new(
+        service: &'a dyn ChainApiService,
+        config: &HttpApiConfig,
+        cancel: &'a AtomicBool,
+    ) -> Self {
         Self {
             service,
-            handles: HashMap::new(),
+            abis: RequestAbis::new(config.abi_serializer_max_time_ms, cancel),
         }
     }
 
+    fn cancel(&self) -> &'a AtomicBool {
+        self.abis.cancel()
+    }
+
+    /// The handle for `account`: `Ok(None)` without an ABI, `Err` when it does not parse.
+    fn try_get_mut(&mut self, account: Name) -> Result<Option<&mut AbiHandle>, String> {
+        let service = self.service;
+        self.abis
+            .handle(account, || service.get_abi_bytes(account).ok())
+    }
+
+    /// The handle for `account`, or `None` without a usable ABI (or once cancelled).
     fn get_mut(&mut self, account: Name) -> Option<&mut AbiHandle> {
-        if !self.handles.contains_key(&account) {
-            let loaded = match self.service.get_abi_bytes(account) {
-                Ok(bytes) if !bytes.is_empty() => AbiHandle::from_bin(&bytes).ok(),
-                _ => None,
-            };
-            self.handles.insert(account, loaded);
+        if self.abis.is_cancelled() {
+            return None;
         }
-        self.handles.get_mut(&account).and_then(Option::as_mut)
+        self.try_get_mut(account).ok().flatten()
     }
 
+    /// Spring `abi_to_variant::add` for action data: any failure to decode (missing ABI or
+    /// type, unpack error, `abi-serializer-max-time-ms` overrun) leaves the data as hex. A
+    /// cancelled request skips decoding.
     fn decode_action_data(&mut self, act: &Action) -> Option<Value> {
+        let cancel = self.cancel();
         let handle = self.get_mut(act.account)?;
-        let decoded = handle.decode_action(act.name.as_u64(), &act.data).ok()?;
-        serde_json::from_str(&decoded).ok()
+        let ty = handle.type_for_action(act.name.as_u64())?.to_owned();
+        abi_codec::bin_to_json_value(handle, &ty, &act.data, cancel).ok()
     }
 
     fn encode_action_data(
@@ -3902,6 +3975,9 @@ impl<'a> AbiCache<'a> {
         }
         let args_json = serde_json::to_string(args)
             .map_err(|e| ApiError::BadRequest(format!("failed serializing action args: {e}")))?;
+        let cancel = self.cancel();
+        abi_codec::ensure_not_cancelled(cancel)
+            .map_err(|e| e.into_api_error(&format!("encode {account}::{action}")))?;
         let handle = self.get_mut(account).ok_or_else(|| {
             ApiError::AbiError(format!(
                 "cannot encode JSON action data for {account}::{action}: ABI unavailable"
@@ -3915,9 +3991,8 @@ impl<'a> AbiCache<'a> {
                 ))
             })?
             .to_owned();
-        handle
-            .json_to_bin(&ty, &args_json)
-            .map_err(|e| ApiError::AbiError(format!("encode {account}::{action} failed: {e}")))
+        abi_codec::json_to_bin(handle, &ty, &args_json, cancel)
+            .map_err(|e| e.into_api_error(&format!("encode {account}::{action} failed")))
     }
 }
 
@@ -6362,5 +6437,537 @@ mod tests {
         assert_eq!(err_413.code, 413);
 
         handle.wait_stopped().await.unwrap();
+    }
+}
+
+/// PRR-045 phase 1c: Spring `abi-serializer-max-time-ms`, codec limits, cancellation and the
+/// per-thread ABI pool on the HTTP decode paths.
+#[cfg(test)]
+mod prr045_abi_codec_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use antelope_chain::RawTableRow;
+    use antelope_primitives::{BlockHeader, TransactionReceiptHeader};
+
+    const ABI_JSON: &str = r#"{
+        "version": "eosio::abi/1.1",
+        "types": [],
+        "structs": [
+            { "name": "blob", "base": "", "fields": [ { "name": "items", "type": "uint8[]" } ] },
+            { "name": "node", "base": "", "fields": [ { "name": "next", "type": "node?" } ] },
+            { "name": "empty", "base": "", "fields": [] },
+            { "name": "holder", "base": "", "fields": [ { "name": "items", "type": "empty[]" } ] },
+            { "name": "producer_info", "base": "", "fields": [
+                { "name": "owner", "type": "name" }, { "name": "items", "type": "uint8[]" } ] },
+            { "name": "eosio_global_state", "base": "", "fields": [
+                { "name": "total_producer_vote_weight", "type": "float64" },
+                { "name": "items", "type": "uint8[]" } ] }
+        ],
+        "actions": [
+            { "name": "blob", "type": "blob", "ricardian_contract": "" },
+            { "name": "node", "type": "node", "ricardian_contract": "" },
+            { "name": "holder", "type": "holder", "ricardian_contract": "" }
+        ],
+        "tables": [
+            { "name": "blobs", "index_type": "i64", "key_names": [], "key_types": [], "type": "blob" },
+            { "name": "producers", "index_type": "i64", "key_names": [], "key_types": [], "type": "producer_info" },
+            { "name": "global", "index_type": "i64", "key_names": [], "key_types": [], "type": "eosio_global_state" }
+        ],
+        "ricardian_clauses": [],
+        "error_messages": [],
+        "abi_extensions": [],
+        "variants": []
+    }"#;
+
+    /// `blob { items: [1, 2, 3] }`.
+    const BLOB_BIN: [u8; 4] = [3, 1, 2, 3];
+
+    fn n(s: &str) -> Name {
+        Name::from_str(s).unwrap()
+    }
+
+    struct AbiTestService {
+        abi: Mutex<Vec<u8>>,
+        rows: Vec<Vec<u8>>,
+        block: SignedBlock,
+        abi_fetches: AtomicUsize,
+    }
+
+    impl AbiTestService {
+        fn new(rows: Vec<Vec<u8>>) -> Self {
+            let abi = Abieos::new()
+                .abi_json_to_bin(ABI_JSON)
+                .expect("compile ABI");
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: 1_750_000_000,
+                    ref_block_num: 1,
+                    ref_block_prefix: 42,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: n("blobs"),
+                    name: n("blob"),
+                    authorization: vec![PermissionLevel {
+                        actor: n("alice"),
+                        permission: n("active"),
+                    }],
+                    data: BLOB_BIN.to_vec(),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let packed = PackedTransaction {
+                signatures: vec![WireSignature::K1([0x1fu8; 65])],
+                compression: CompressionType::None,
+                packed_context_free_data: Vec::new(),
+                packed_trx: trx.to_fc_bytes().unwrap(),
+            };
+            let block = SignedBlock {
+                signed_header: SignedBlockHeader {
+                    header: BlockHeader {
+                        timestamp: BlockSlot::new(100),
+                        producer: n("eosio"),
+                        confirmed: 0,
+                        previous: Checksum256::ZERO,
+                        transaction_mroot: Checksum256::ZERO,
+                        action_mroot: Checksum256::ZERO,
+                        schedule_version: BlockHeader::PROPER_SVNN_SCHEDULE_VERSION,
+                        new_producers: None,
+                        header_extensions: Vec::new(),
+                    },
+                    producer_signature: WireSignature::K1([0x20u8; 65]),
+                },
+                transactions: vec![TransactionReceipt {
+                    header: TransactionReceiptHeader {
+                        status: TransactionStatus::Executed,
+                        cpu_usage_us: 250,
+                        net_usage_words: VarUint32(16),
+                    },
+                    trx: TransactionReceiptTrx::Packed(Box::new(packed)),
+                }],
+                block_extensions: Vec::new(),
+            };
+            Self {
+                abi: Mutex::new(abi),
+                rows,
+                block,
+                abi_fetches: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn unsupported<T>() -> Result<T, ApiError> {
+        Err(ApiError::Internal("not used by this test".into()))
+    }
+
+    impl ChainApiService for AbiTestService {
+        fn timing_spec(&self) -> TimingSpec {
+            TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            }
+        }
+
+        fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+            unsupported()
+        }
+
+        fn get_signed_block(&self, _lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+            Ok(self.block.clone())
+        }
+
+        fn get_account(&self, _account: Name) -> Result<AccountQueryInfo, ApiError> {
+            unsupported()
+        }
+
+        fn get_abi_bytes(&self, _account: Name) -> Result<Vec<u8>, ApiError> {
+            self.abi_fetches.fetch_add(1, Ordering::Relaxed);
+            Ok(self.abi.lock().unwrap().clone())
+        }
+
+        fn get_code_hash(&self, _account: Name) -> Result<Checksum256, ApiError> {
+            unsupported()
+        }
+
+        fn get_raw_code_and_abi(&self, _account: Name) -> Result<RawCodeAndAbi, ApiError> {
+            unsupported()
+        }
+
+        fn get_table_rows_raw(
+            &self,
+            _req: &TableRowsRequest,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            Ok(TableRowsRawResult {
+                rows: self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, data)| RawTableRow {
+                        primary_key: i as u64,
+                        payer: n("alice"),
+                        data: data.clone(),
+                    })
+                    .collect(),
+                more: false,
+                next_key: String::new(),
+            })
+        }
+
+        fn get_currency_balance(
+            &self,
+            _code: Name,
+            _account: Name,
+            _symbol_filter: Option<&str>,
+        ) -> Result<Vec<Asset>, ApiError> {
+            unsupported()
+        }
+
+        fn get_currency_stats(
+            &self,
+            _code: Name,
+            _symbol: &str,
+        ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+            unsupported()
+        }
+
+        fn get_producers_raw(
+            &self,
+            _req: &ProducersQueryRequest,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            let mut producer = n("alice").as_u64().to_le_bytes().to_vec();
+            producer.extend_from_slice(&[1, 7]);
+            let mut global = 2.5f64.to_le_bytes().to_vec();
+            global.extend_from_slice(&[2, 1, 2]);
+            Ok(ProducersQueryResult {
+                rows: vec![RawTableRow {
+                    primary_key: n("alice").as_u64(),
+                    payer: n("alice"),
+                    data: producer,
+                }],
+                more: None,
+                global_row_bytes: Some(global),
+            })
+        }
+
+        fn get_required_keys(
+            &self,
+            _trx: &Transaction,
+            _available_keys: &[WirePublicKey],
+        ) -> Result<Vec<WirePublicKey>, ApiError> {
+            unsupported()
+        }
+
+        fn push_transaction(
+            &self,
+            _packed_trx: &PackedTransaction,
+            _read_only: bool,
+        ) -> Result<TransactionTrace, ApiError> {
+            unsupported()
+        }
+    }
+
+    fn config(max_time_ms: Option<u64>) -> HttpApiConfig {
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.abi_serializer_max_time_ms = max_time_ms;
+        cfg
+    }
+
+    fn call(
+        cfg: &HttpApiConfig,
+        svc: &AbiTestService,
+        path: &str,
+        body: Value,
+        cancel: bool,
+    ) -> (u16, Value) {
+        let body = serde_json::to_vec(&body).unwrap();
+        let (status, bytes) = dispatch_http_request_with_cancel(
+            cfg,
+            svc,
+            "POST",
+            path,
+            &body,
+            &AtomicBool::new(cancel),
+        );
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn error_code(body: &Value) -> i64 {
+        body["error"]["code"].as_i64().unwrap_or_default()
+    }
+
+    fn table_rows_req() -> Value {
+        json!({ "code": "blobs", "scope": "blobs", "table": "blobs", "json": true })
+    }
+
+    /// Spring decodes each row with `abi-serializer-max-time-ms`; an overrun fails the request
+    /// with `abi_serialization_deadline_exception` (`3015010`). Before, rows decoded with no
+    /// deadline at all.
+    #[test]
+    fn prr045_table_rows_overrun_is_spring_abi_serialization_deadline() {
+        let svc = AbiTestService::new(vec![BLOB_BIN.to_vec(); 3]);
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/get_table_rows",
+            table_rows_req(),
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"][2], json!({ "items": [1, 2, 3] }));
+
+        let (status, body) = call(
+            &config(Some(0)),
+            &svc,
+            "/v1/chain/get_table_rows",
+            table_rows_req(),
+            false,
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(error_code(&body), 3_015_010, "{body}");
+        assert_eq!(
+            body["error"]["name"],
+            "abi_serialization_deadline_exception"
+        );
+        assert!(body.get("rows").is_none(), "no partial result: {body}");
+    }
+
+    /// A row that does not unpack fails the request (Spring `binary_to_variant` throws). Before,
+    /// it was silently rendered as hex.
+    #[test]
+    fn prr045_table_row_unpack_failure_fails_the_request() {
+        let svc = AbiTestService::new(vec![BLOB_BIN.to_vec(), vec![5, 1]]);
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/get_table_rows",
+            table_rows_req(),
+            false,
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(error_code(&body), 3_015_000, "{body}");
+
+        // `json = false` never decodes.
+        let mut req = table_rows_req();
+        req["json"] = json!(false);
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/get_table_rows",
+            req,
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"][1], "0501");
+    }
+
+    /// Spring `abi_to_variant::add` leaves action data that does not decode in time as hex.
+    #[test]
+    fn prr045_block_action_data_overrun_stays_hex() {
+        let svc = AbiTestService::new(Vec::new());
+        let req = json!({ "block_num_or_id": 100 });
+        let data = |body: &Value| {
+            body["transactions"][0]["trx"]["transaction"]["actions"][0]["data"].clone()
+        };
+
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/get_block",
+            req.clone(),
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(data(&body), json!({ "items": [1, 2, 3] }));
+
+        let (status, body) = call(&config(Some(0)), &svc, "/v1/chain/get_block", req, false);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(data(&body), json!("03010203"));
+    }
+
+    /// Once the connection task cancels a timed-out request, its worker stops decoding: before,
+    /// it decoded every row and action to completion for a response nobody reads.
+    #[test]
+    fn prr045_cancelled_request_stops_decoding() {
+        let svc = AbiTestService::new(vec![BLOB_BIN.to_vec(); 3]);
+        let cfg = config(Some(15));
+
+        let (status, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            table_rows_req(),
+            true,
+        );
+        assert_eq!(status, 408, "{body}");
+        assert_eq!(error_code(&body), 3_080_006, "{body}");
+
+        let (status, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/abi_bin_to_json",
+            json!({ "code": "blobs", "action": "blob", "binargs": "03010203" }),
+            true,
+        );
+        assert_eq!(status, 408, "{body}");
+
+        let (status, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/abi_json_to_bin",
+            json!({ "code": "blobs", "action": "blob", "args": { "items": [1] } }),
+            true,
+        );
+        assert_eq!(status, 408, "{body}");
+
+        // A cancelled `get_block` does not even read the ABI.
+        let before = svc.abi_fetches.load(Ordering::Relaxed);
+        let (_, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/get_block",
+            json!({ "block_num_or_id": 100 }),
+            true,
+        );
+        assert_eq!(
+            body["transactions"][0]["trx"]["transaction"]["actions"][0]["data"],
+            json!("03010203")
+        );
+        assert_eq!(svc.abi_fetches.load(Ordering::Relaxed), before);
+    }
+
+    /// A self-recursive optional and a huge count of empty structs are refused by the codec
+    /// limits (PRR-014/015): the first as Spring's `abi_recursion_depth_exception`.
+    #[test]
+    fn prr045_abi_bin_to_json_refuses_hostile_payloads() {
+        let svc = AbiTestService::new(Vec::new());
+        let cfg = config(Some(15));
+        let mut deep = vec![1u8; 10_000];
+        deep.push(0);
+        let (status, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/abi_bin_to_json",
+            json!({ "code": "blobs", "action": "node", "binargs": hex::encode(&deep) }),
+            false,
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(error_code(&body), 3_015_011, "{body}");
+        assert_eq!(body["error"]["name"], "abi_recursion_depth_exception");
+
+        let (status, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/abi_bin_to_json",
+            json!({ "code": "blobs", "action": "holder", "binargs": "ffffffff0f" }),
+            false,
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(error_code(&body), 3_015_000, "{body}");
+    }
+
+    #[test]
+    fn prr045_abi_conversions_honor_abi_serializer_max_time_ms() {
+        let svc = AbiTestService::new(Vec::new());
+        let to_bin = json!({ "code": "blobs", "action": "blob", "args": { "items": [1, 2, 3] } });
+        let to_json = json!({ "code": "blobs", "action": "blob", "binargs": "03010203" });
+
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/abi_json_to_bin",
+            to_bin.clone(),
+            false,
+        );
+        assert_eq!((status, body["binargs"].clone()), (200, json!("03010203")));
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/abi_bin_to_json",
+            to_json.clone(),
+            false,
+        );
+        assert_eq!(
+            (status, body["args"].clone()),
+            (200, json!({ "items": [1, 2, 3] }))
+        );
+
+        for (path, req) in [
+            ("/v1/chain/abi_json_to_bin", to_bin),
+            ("/v1/chain/abi_bin_to_json", to_json),
+        ] {
+            let (status, body) = call(&config(Some(0)), &svc, path, req, false);
+            assert_eq!(status, 500, "{path}: {body}");
+            assert_eq!(error_code(&body), 3_015_010, "{path}: {body}");
+        }
+    }
+
+    #[test]
+    fn prr045_get_producers_honors_abi_serializer_max_time_ms() {
+        let svc = AbiTestService::new(Vec::new());
+        let req = json!({ "json": true, "limit": 10 });
+        let (status, body) = call(
+            &config(Some(15)),
+            &svc,
+            "/v1/chain/get_producers",
+            req.clone(),
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"][0]["owner"], "alice");
+        assert_eq!(body["total_producer_vote_weight"], "2.5");
+
+        // Before, a decode failure silently produced an empty weight and hex rows.
+        let (status, body) = call(
+            &config(Some(0)),
+            &svc,
+            "/v1/chain/get_producers",
+            req,
+            false,
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(error_code(&body), 3_015_010, "{body}");
+    }
+
+    /// Handles are parsed once per worker thread and reused across requests until the ABI
+    /// changes (`setabi`), which is detected by its digest.
+    #[test]
+    fn prr045_abi_is_parsed_once_per_worker_thread_until_it_changes() {
+        let svc = AbiTestService::new(vec![BLOB_BIN.to_vec()]);
+        let cfg = config(Some(15));
+        let parses = abi_codec::abi_parses_on_this_thread();
+        for _ in 0..3 {
+            let (status, body) = call(
+                &cfg,
+                &svc,
+                "/v1/chain/get_table_rows",
+                table_rows_req(),
+                false,
+            );
+            assert_eq!(status, 200, "{body}");
+        }
+        assert_eq!(abi_codec::abi_parses_on_this_thread(), parses + 1);
+
+        // `setabi`: the field is renamed, and the next request decodes with the new ABI.
+        *svc.abi.lock().unwrap() = Abieos::new()
+            .abi_json_to_bin(&ABI_JSON.replace(
+                r#""name": "items", "type": "uint8[]" } ] },"#,
+                r#""name": "bytes", "type": "uint8[]" } ] },"#,
+            ))
+            .unwrap();
+        let (status, body) = call(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            table_rows_req(),
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"][0], json!({ "bytes": [1, 2, 3] }));
+        assert_eq!(abi_codec::abi_parses_on_this_thread(), parses + 2);
     }
 }

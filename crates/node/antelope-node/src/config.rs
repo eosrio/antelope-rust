@@ -156,6 +156,9 @@ pub struct ChainConfigSection {
     pub snapshot_sha256: Option<String>,
     /// Explicitly allow plain `http://` URLs for `snapshot` (disabled by default).
     pub allow_insecure_http: Option<bool>,
+    /// Per-call ABI (de)serialization deadline in milliseconds for the HTTP and Deep APIs
+    /// (Spring `abi-serializer-max-time-ms`; default `15`, must be `>= 1`).
+    pub abi_serializer_max_time_ms: Option<u64>,
 }
 
 /// `[node]` section of an `antelope-node` TOML configuration file.
@@ -1031,6 +1034,7 @@ pub struct RunCliOverrides {
     pub last_block_time_offset_us: Option<i32>,
     pub enable_account_queries: Option<bool>,
     pub max_transaction_time_ms: Option<i32>,
+    pub abi_serializer_max_time_ms: Option<u64>,
     pub read_only_threads: Option<u32>,
     pub read_only_write_window_time_us: Option<u32>,
     pub read_only_read_window_time_us: Option<u32>,
@@ -1105,6 +1109,10 @@ impl fmt::Debug for RunCliOverrides {
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("enable_account_queries", &self.enable_account_queries)
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field(
+                "abi_serializer_max_time_ms",
+                &self.abi_serializer_max_time_ms,
+            )
             .field("read_only_threads", &self.read_only_threads)
             .field(
                 "read_only_write_window_time_us",
@@ -1197,6 +1205,8 @@ pub struct ResolvedRunOptions {
     pub ha_mesh: Option<HaMeshConfig>,
     pub enable_account_queries: bool,
     pub max_transaction_time_ms: i32,
+    /// Spring `abi-serializer-max-time-ms` (`[chain] abi_serializer_max_time_ms`, PRR-045).
+    pub abi_serializer_max_time_ms: u64,
     pub read_only_trx: crate::trx_time_limits::ResolvedReadOnlyTrx,
 }
 
@@ -1324,6 +1334,10 @@ impl fmt::Debug for ResolvedRunOptions {
             )
             .field("enable_account_queries", &self.enable_account_queries)
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field(
+                "abi_serializer_max_time_ms",
+                &self.abi_serializer_max_time_ms,
+            )
             .field("read_only_trx", &self.read_only_trx)
             .finish()
     }
@@ -1580,6 +1594,15 @@ pub fn resolve_run_options(
         .unwrap_or(crate::trx_time_limits::DEFAULT_MAX_TRANSACTION_TIME_MS);
     crate::trx_time_limits::validate_max_transaction_time_ms(max_transaction_time_ms)
         .map_err(|e| anyhow::anyhow!("[producer] max_transaction_time_ms: {e}"))?;
+    // PRR-045: Spring `abi-serializer-max-time-ms`.
+    let abi_serializer_max_time_ms = cli
+        .abi_serializer_max_time_ms
+        .or(cfg.chain.abi_serializer_max_time_ms)
+        .unwrap_or(crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS);
+    anyhow::ensure!(
+        abi_serializer_max_time_ms >= 1,
+        "[chain] abi_serializer_max_time_ms must be >= 1 (got {abi_serializer_max_time_ms})"
+    );
     let http_listen = cli.http_listen.or(cfg.http.listen);
     let read_only_defaults = crate::trx_time_limits::ReadOnlyTrxOptions::default();
     let read_only_trx = crate::trx_time_limits::ReadOnlyTrxOptions {
@@ -1720,6 +1743,7 @@ pub fn resolve_run_options(
             .or(cfg.http.enable_account_queries)
             .unwrap_or(false),
         max_transaction_time_ms,
+        abi_serializer_max_time_ms,
         read_only_trx,
     })
 }
@@ -1824,6 +1848,8 @@ fn resolve_deep_api_config(
         max_buffered_bytes_per_client: sec.max_buffered_bytes_per_client,
         max_total_buffered_bytes: sec.max_total_buffered_bytes,
         allow_unauthenticated_remote,
+        // Set from `[chain] abi_serializer_max_time_ms` when the runtime binds the server.
+        abi_serializer_max_time_ms: Some(crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
     };
 
     let scan_page_max_bytes = server.effective_scan_page_max_bytes();
@@ -2638,6 +2664,32 @@ finality_data_history = false
         let err = resolve_toml(zero, RunCliOverrides::default()).unwrap_err();
         assert!(
             format!("{err:#}").contains("max_transaction_time_ms"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn prr045_abi_serializer_max_time_ms_defaults_to_spring_and_resolves_cli_over_toml() {
+        let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.abi_serializer_max_time_ms, 15);
+
+        let toml = "[chain]\nabi_serializer_max_time_ms = 40\n";
+        let resolved = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.abi_serializer_max_time_ms, 40);
+        let cli = RunCliOverrides {
+            abi_serializer_max_time_ms: Some(7),
+            ..RunCliOverrides::default()
+        };
+        assert_eq!(
+            resolve_toml(toml, cli).unwrap().abi_serializer_max_time_ms,
+            7
+        );
+
+        // 0 would fail every decode at its first deadline poll.
+        let zero = "[chain]\nabi_serializer_max_time_ms = 0\n";
+        let err = resolve_toml(zero, RunCliOverrides::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("abi_serializer_max_time_ms"),
             "{err:#}"
         );
     }

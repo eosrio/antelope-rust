@@ -17,12 +17,12 @@
 //! ([`read_account_details`]); the HTTP worker decodes them ([`render_system_fields`]).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use antelope_chain::{AccountQueryInfo, Asset, ChainError, SavannaChainController};
 use antelope_primitives::Name;
 use antelope_state::{ChainState, FinalizedBackend};
-use rs_abieos::{AbiHandle, CodecLimits, CodecOptions};
+use rs_abieos::AbiHandle;
 use serde_json::Value;
 
 use crate::http_api::{ApiError, SpringRpcError};
@@ -294,12 +294,8 @@ pub(crate) static CANCELLED_RENDERS_FOR_TEST: std::sync::Mutex<Vec<u64>> =
     std::sync::Mutex::new(Vec::new());
 
 fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<(), ApiError> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(ApiError::AbiError(
-            "account decode cancelled: the request was cancelled".into(),
-        ));
-    }
-    Ok(())
+    crate::abi_codec::ensure_not_cancelled(cancel)
+        .map_err(|e| e.into_api_error("get_account system fields"))
 }
 
 fn with_eosio_abi<T>(
@@ -313,8 +309,7 @@ fn with_eosio_abi<T>(
             .as_ref()
             .is_some_and(|c| c.max_time_ms == max_time_ms && c.bytes == bytes);
         if !hit {
-            let options = CodecOptions::default()
-                .with_limits(CodecLimits::default().with_max_duration_ms(max_time_ms));
+            let options = crate::abi_codec::codec_options(max_time_ms);
             let handle = AbiHandle::from_bin_with_options(bytes, options)
                 .map_err(|e| ApiError::AbiError(format!("failed parsing the eosio ABI: {e}")))?;
             *slot = Some(CachedEosioAbi {
@@ -339,12 +334,12 @@ fn decode_row(
         return Ok(Value::Null);
     };
     // `rs_abieos` polls `cancel` only every so many ops: skip the row outright once cancelled.
+    // Failures map to Spring's codes (`3015010` deadline, `3015011` depth, `3015000`, PRR-045).
     ensure_not_cancelled(cancel)?;
     out.clear();
     if let Err(e) = handle.bin_to_json_into_with_cancel(type_name, row, out, cancel) {
-        return Err(ApiError::AbiError(format!(
-            "failed decoding '{type_name}': {e}"
-        )));
+        return Err(crate::abi_codec::AbiCodecError::classify(e.to_string())
+            .into_api_error(&format!("failed decoding '{type_name}'")));
     }
     serde_json::from_str(out)
         .map_err(|e| ApiError::AbiError(format!("decoded '{type_name}' is not JSON: {e}")))
@@ -366,7 +361,7 @@ pub fn render_system_fields(
 ) -> Result<SystemFieldsJson, ApiError> {
     let result = render_system_fields_inner(rows, max_time_ms, cancel);
     #[cfg(test)]
-    if result.is_err() && cancel.load(Ordering::Relaxed) {
+    if result.is_err() && cancel.load(std::sync::atomic::Ordering::Relaxed) {
         CANCELLED_RENDERS_FOR_TEST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -886,7 +881,7 @@ mod tests {
         let rows = details_from_state(&state, &query(None)).system;
         let err = render_system_fields(&rows, None, &AtomicBool::new(true)).unwrap_err();
         assert!(
-            matches!(&err, ApiError::AbiError(m) if m.contains("cancelled")),
+            matches!(&err, ApiError::Timeout(m) if m.contains("cancelled")),
             "{err:?}"
         );
         // A cancelled request skips the decode outright, even for rows `rs_abieos` would
@@ -895,13 +890,17 @@ mod tests {
         flat.voter_info = None;
         let err = render_system_fields(&flat, None, &AtomicBool::new(true)).unwrap_err();
         assert!(
-            matches!(&err, ApiError::AbiError(m) if m.contains("cancelled")),
+            matches!(&err, ApiError::Timeout(m) if m.contains("cancelled")),
             "{err:?}"
         );
         // A zero deadline (Spring `abi-serializer-max-time-ms`) expires at the first poll.
+        // It is Spring's `abi_serialization_deadline_exception` (`3015010`, PRR-045).
         let err = render_system_fields(&rows, Some(0), &AtomicBool::new(false)).unwrap_err();
         assert!(
-            matches!(&err, ApiError::AbiError(m) if m.contains("deadline")),
+            matches!(
+                &err,
+                ApiError::Spring(SpringRpcError::AbiSerializationDeadline(m)) if m.contains("deadline")
+            ),
             "{err:?}"
         );
         // The cached handle is rebuilt with the new limit, so the default decodes again.
