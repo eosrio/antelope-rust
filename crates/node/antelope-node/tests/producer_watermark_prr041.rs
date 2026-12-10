@@ -640,6 +640,12 @@ async fn qc_branch(fx: &Fixture, dir: PathBuf) -> (Vec<u8>, Vec<u8>) {
     let (n1, a1) = produce_at(&net, slot_after(fx.genesis_slot, 1))
         .await
         .expect("network block 101");
+    // Spring votes asynchronously (async_voting); wait until our own vote on 101 is cast so 102
+    // carries its QC.
+    assert!(
+        net.wait_local_finalizer_idle(Duration::from_secs(30)).await,
+        "own vote on block 101 was not cast"
+    );
     let (n2, a2) = produce_at(&net, slot_after(fx.genesis_slot, 2))
         .await
         .expect("network block 102");
