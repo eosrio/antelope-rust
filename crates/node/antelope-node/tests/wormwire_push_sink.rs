@@ -4744,6 +4744,139 @@ async fn kv_startup_unwind_past_journal_byte_cap_stays_within_cap() {
 }
 
 #[tokio::test]
+async fn kv_startup_after_crash_during_replay_keeps_the_previous_window() {
+    // A first run left LIB 30 and fork A up to 61A with undo records 41..=61. The next run
+    // stopped during its startup replay after delivering 40A, so meta:head says 40A while
+    // undo:41..=61 (chained from 40A), their rows and their action keys are still in WormDB.
+    // This run replays 41A..=49A, then follows fork B at 50: 50A..=61A must be unwound. A stale
+    // undo:62 from another fork does not extend 61A and stays out of the window.
+    let shared_rel = rel_row(0x9B, 1);
+    let value = |n: u32| format!("v{n}").into_bytes();
+    let own_rel = |n: u32| rel_row(0x9B, u64::from(n) + 100);
+    let mut seed: Vec<(String, Vec<u8>)> = vec![
+        (format!("{PFX}meta:head"), head_json(40, fork_id(40, 0xA))),
+        (format!("{PFX}meta:lib"), lib_json(30)),
+        (format!("{PFX}{shared_rel}"), value(61)),
+    ];
+    for n in 41u32..=61 {
+        let record = WormDbUndoRecord {
+            block_num: n,
+            block_id: fork_id(n, 0xA),
+            previous_id: fork_id(n - 1, 0xA),
+            timestamp_us: i64::from(n),
+            producer: 1,
+            lib_block_num: 30,
+            action_keys: vec![format!("action:{n}:{n}")],
+            row_preimages: vec![(shared_rel.clone(), Some(value(n - 1))), (own_rel(n), None)],
+        };
+        seed.push(undo_entry(&record));
+        seed.push((format!("{PFX}{}", own_rel(n)), b"own".to_vec()));
+        seed.push((format!("{PFX}action:{n}:{n}"), b"a".to_vec()));
+    }
+    seed.push(undo_entry(&WormDbUndoRecord {
+        block_num: 62,
+        block_id: fork_id(62, 0xC),
+        previous_id: fork_id(61, 0xC),
+        timestamp_us: 62,
+        producer: 1,
+        lib_block_num: 30,
+        action_keys: Vec::new(),
+        row_preimages: vec![(own_rel(62), None)],
+    }));
+    seed.push((format!("{PFX}{}", own_rel(62)), b"own".to_vec()));
+    let entries: Vec<(&str, Vec<u8>)> = seed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let (server, state) = seeded_server(&entries).await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    for n in 41u32..=49 {
+        assert!(handle.try_enqueue(applied_block(
+            n,
+            fork_id(n, 0xA),
+            fork_id(n - 1, 0xA),
+            vec![
+                kv_row(0x9B, 1, &value(n)),
+                kv_row(0x9B, u64::from(n) + 100, b"own"),
+            ],
+            Vec::new(),
+        )));
+    }
+    assert!(handle.try_enqueue(applied_block(
+        50,
+        fork_id(50, 0xB),
+        fork_id(49, 0xA),
+        vec![kv_row(0x9B, 1, b"v50b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(5), || {
+        let snap = stats.snapshot();
+        snap.blocks_pushed == 10 || snap.gap_latched
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert!(
+        !snap.gap_latched,
+        "{:?} at {}",
+        snap.gap_reason, snap.gap_first_missing_block
+    );
+    assert_eq!(snap.blocks_pushed, 10);
+    assert_eq!(snap.startup_unwound_blocks, 12, "50A..=61A are unwound");
+    for n in 50u32..=61 {
+        assert!(
+            stored(&state, &full_key(&own_rel(n))).is_none(),
+            "row of block {n}"
+        );
+        assert!(
+            stored(&state, &full_key(&format!("action:{n}:{n}"))).is_none(),
+            "action of block {n}"
+        );
+        if n > 50 {
+            assert!(
+                stored(&state, &full_key(&format!("undo:{n}"))).is_none(),
+                "undo:{n}"
+            );
+        }
+    }
+    for n in 41u32..=49 {
+        assert!(stored(&state, &full_key(&own_rel(n))).is_some());
+        assert!(stored(&state, &full_key(&format!("action:{n}:{n}"))).is_some());
+        // The replayed blocks reuse their stored records (no pre-image read back from WormDB,
+        // which holds fork A values of later blocks).
+        let undo =
+            decode_undo_record(&stored(&state, &full_key(&format!("undo:{n}"))).unwrap()).unwrap();
+        assert_eq!(undo.block_id, fork_id(n, 0xA));
+        assert_eq!(
+            undo.row_preimages,
+            vec![(shared_rel.clone(), Some(value(n - 1))), (own_rel(n), None)]
+        );
+    }
+    // The shared row walks back from 61A's value to 49A's, then takes 50B's.
+    let shared_key = full_key(&shared_rel);
+    let mut expected: Vec<Vec<u8>> = (41u32..=49).map(value).collect();
+    expected.extend((49u32..=60).rev().map(value));
+    expected.push(b"v50b".to_vec());
+    assert_eq!(set_values(&state, &shared_key), expected);
+    let undo_50 = decode_undo_record(&stored(&state, &full_key("undo:50")).unwrap()).unwrap();
+    assert_eq!(undo_50.block_id, fork_id(50, 0xB));
+    assert_eq!(
+        undo_50.row_preimages,
+        vec![(shared_rel.clone(), Some(value(49)))]
+    );
+    let head: WormDbHeadWatermark =
+        serde_json::from_slice(&stored(&state, &full_key("meta:head")).unwrap()).unwrap();
+    assert_eq!((head.block_num, head.block_id), (50, fork_id(50, 0xB)));
+    assert!(stored_gap_marker(&state, PFX).is_none());
+    assert!(
+        stored(&state, &full_key(&own_rel(62))).is_some(),
+        "the record that does not extend the window is not unwound"
+    );
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn kv_refused_preimage_read_latches_rejection_instead_of_retrying() {
     // WormDB answers ERR to the pre-image GET of one row. Retrying would repeat the refusal
     // forever, so the first event that needs the read is rejected (a visible gap at that block)

@@ -5311,6 +5311,10 @@ impl WormDbPushWorker {
     /// when its parent is the stored head. Every record found is tracked in `persisted`, so later
     /// LIB advances delete it.
     ///
+    /// When `top + 1` joins the window, the records above it that keep extending that chain join
+    /// it too ([`Self::probe_startup_records_above`]): a previous run that stopped during its own
+    /// startup replay left `meta:head` at the last replayed block, below the window it held.
+    ///
     /// Records are read newest first in batches; full records are kept in memory only while they
     /// fit the journal byte cap, the rest are read back when a replay or an unwind needs them.
     async fn load_startup_records(&mut self, top: u32, gap_block: u32) -> Result<(), StartupStep> {
@@ -5370,13 +5374,19 @@ impl WormDbPushWorker {
             hi = start - 1;
         }
         if partial_found {
+            let ceiling = lo.saturating_add(window);
+            let chain_top = self
+                .probe_startup_records_above(&mut headers, partial, ceiling, gap_block)
+                .await?;
             tracing::warn!(
                 endpoint = %self.config.endpoint,
                 block_num = partial,
-                "WormDB holds the undo record of the block after meta:head (the previous run \
-                 stopped while writing it); the replay must match that block or it is unwound"
+                startup_top = chain_top,
+                "WormDB holds undo records above meta:head that extend it (the previous run \
+                 stopped while writing them, or during its own startup replay); the replay must \
+                 match those blocks or they are unwound"
             );
-            self.undo.startup_top = Some(partial);
+            self.undo.startup_top = Some(chain_top);
         } else if top <= self.undo.startup_lib {
             // Nothing reversible above the stored LIB.
             self.undo.startup_top = None;
@@ -5384,6 +5394,76 @@ impl WormDbPushWorker {
         self.undo.startup_headers = Some(headers);
         self.publish_undo_stats();
         Ok(())
+    }
+
+    /// Reads `undo:{n}` upward from `partial + 1` (at most up to `ceiling`) while each record
+    /// extends the chain of the one below it, adds their headers to `headers` and returns the
+    /// highest chained block. Each replayed block rewrites `meta:head`, so a run that stops
+    /// part-way through its startup replay leaves `meta:head` below the window it held: the
+    /// records of that window still chain from the stored head, and so do their rows and action
+    /// keys, which the replay must match or unwind. Records are cached newest first under the
+    /// journal byte cap (an older cached one is dropped to make room for a newer one).
+    async fn probe_startup_records_above(
+        &mut self,
+        headers: &mut BTreeMap<u32, UndoHeader>,
+        partial: u32,
+        ceiling: u32,
+        gap_block: u32,
+    ) -> Result<u32, StartupStep> {
+        let Some(mut parent_id) = headers.get(&partial).map(|h| h.block_id) else {
+            return Ok(partial);
+        };
+        let mut chain_top = partial;
+        while chain_top < ceiling {
+            let start = chain_top.saturating_add(1);
+            let end = start
+                .saturating_add(self.startup_get_batch().saturating_sub(1))
+                .min(ceiling);
+            let nums: Vec<u32> = (start..=end).collect();
+            let records = self.read_undo_records(&nums, gap_block).await?;
+            let mut chain_broken = false;
+            for (n, record) in nums.into_iter().zip(records) {
+                let Some(record) = record else {
+                    chain_broken = true;
+                    break;
+                };
+                // The key exists either way: track it so it is deleted once irreversible.
+                self.undo.persisted.insert(n);
+                if record.previous_id != parent_id {
+                    tracing::warn!(
+                        endpoint = %self.config.endpoint,
+                        block_num = n,
+                        "WormDB undo record above the startup window does not extend it; ignored"
+                    );
+                    chain_broken = true;
+                    break;
+                }
+                parent_id = record.block_id;
+                chain_top = n;
+                headers.insert(n, UndoHeader::from(&record));
+                let size = record.approximate_size_bytes();
+                while self.undo.bytes.saturating_add(size) > self.undo.max_bytes {
+                    let Some(oldest) = self.undo.startup_records.keys().next().copied() else {
+                        break;
+                    };
+                    self.undo.take_startup_record(oldest);
+                }
+                if self.undo.bytes.saturating_add(size) <= self.undo.max_bytes {
+                    self.undo.cache_startup_record(n, record);
+                }
+            }
+            self.publish_undo_stats();
+            if chain_broken {
+                return Ok(chain_top);
+            }
+        }
+        tracing::warn!(
+            endpoint = %self.config.endpoint,
+            block_num = chain_top,
+            "WormDB undo records above meta:head reach the startup window bound; records above \
+             it are not checked"
+        );
+        Ok(chain_top)
     }
 
     /// Startup window: WormDB holds blocks up to `startup_top` from the previous run. A replayed
@@ -5579,7 +5659,9 @@ impl WormDbPushWorker {
     /// Rolls WormDB back from `top` down to `lo` (inclusive) with the persisted undo records, so
     /// it ends at block `lo - 1`. Per block: rows, action keys, `meta:head` (its parent), then
     /// the `undo:{n}` key, so a stop part-way leaves at most one record above `meta:head`, which
-    /// the next start unwinds again (undoing a block twice writes the same values).
+    /// the next start unwinds again (undoing a block twice writes the same values). A stop
+    /// during a startup replay leaves more (each replayed block moves `meta:head` back to it);
+    /// the next start finds them by following their chain up from `meta:head`.
     ///
     /// Blocks are unwound newest first in chunks whose records fit the journal byte cap; each
     /// chunk is written before the next one is read.
