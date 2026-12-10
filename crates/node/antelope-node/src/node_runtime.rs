@@ -3823,6 +3823,10 @@ pub struct NodeRuntimeHandle {
     account_query_index: Option<Arc<AccountQueryIndex>>,
     account_query_seeder: Option<AccountQuerySeeder>,
     finalizer_worker: Option<FinalizerWorkerProbe>,
+    /// PRR-069 local vote gossip task. It holds the gossip hub (and through it the chain
+    /// provider and its block log lock) until the chain writer and its finalizer worker drop
+    /// their vote senders, so [`Self::wait_stopped`] awaits it after joining the writer.
+    local_vote_gossip_task: Option<JoinHandle<()>>,
 }
 
 /// First fatal failure (panic) observed on a critical runtime thread or task (PRR-078).
@@ -4456,6 +4460,17 @@ impl NodeRuntimeHandle {
                 "antelope-chain-writer",
                 panic_payload_message(payload.as_ref()),
             );
+        }
+        // The writer and its finalizer worker dropped their vote senders: the task ends and
+        // releases the chain provider (and the block log's directory lock) before this
+        // returns. Bounded in case an unexpected sender is still alive.
+        if let Some(mut task) = self.local_vote_gossip_task.take()
+            && tokio::time::timeout(LOCAL_VOTE_GOSSIP_STOP_TIMEOUT, &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
         }
         if let Some(wormdb) = self.wormdb_handle.take() {
             wormdb.shutdown().await;
@@ -5325,7 +5340,7 @@ impl NodeRuntime {
         // is broadcast: the worker hands it to the writer's aggregation first, so a copy a peer
         // relays back is a free duplicate, as in Spring, where the node aggregates its own vote
         // (`process_vote_message(0, ...)`) on the voting thread.
-        {
+        let local_vote_gossip_task = {
             let mut local_vote_rx = local_vote_rx;
             let vote_gossip = gossip.clone();
             let own_vote_targets = Arc::clone(&startup.provider.vote_targets);
@@ -5341,7 +5356,8 @@ impl NodeRuntime {
                 .clone()
                 .map(|probe| (writer_client.tx.clone(), probe));
             let mut nudge_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            // Aborted if startup fails; awaited by `wait_stopped` after the writer joined.
+            AbortTaskOnDrop(Some(tokio::spawn(async move {
                 loop {
                     let vote = tokio::select! {
                         changed = nudge_shutdown.changed(), if nudge_writer.is_some() => {
@@ -5366,8 +5382,8 @@ impl NodeRuntime {
                         probe.release_writer_nudge();
                     }
                 }
-            });
-        }
+            })))
+        };
 
         // PRR-046: peer Savanna votes are verified on their own bounded thread pool (Spring
         // `vote_processor_t`), never on the chain writer. Verified votes are relayed at once
@@ -6092,7 +6108,25 @@ impl NodeRuntime {
             account_query_index,
             account_query_seeder,
             finalizer_worker: startup.finalizer_worker,
+            local_vote_gossip_task: local_vote_gossip_task.into_inner(),
         })
+    }
+}
+
+/// Aborts a spawned task if dropped before [`Self::into_inner`] (a startup error path).
+struct AbortTaskOnDrop(Option<JoinHandle<()>>);
+
+impl AbortTaskOnDrop {
+    fn into_inner(mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 
@@ -10619,6 +10653,10 @@ const HA_PROMOTION_RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for the finalizer worker to finish its queued votes before a drain or HA
 /// handoff pauses the finalizer and revokes the signing gate.
 const LOCAL_VOTE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest time [`NodeRuntimeHandle::wait_stopped`] waits for the local vote gossip task to
+/// drain once the chain writer joined, before it aborts the task.
+const LOCAL_VOTE_GOSSIP_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Queues the local finalizer job for `job` on the finalizer worker. Never fails and never
 /// waits (PRR-069): like Spring, where `my_finalizers_t::maybe_vote` drops a vote whose safety
@@ -24088,6 +24126,86 @@ mod drain_handoff_wiring_tests {
                 signature_provider: format!("{public}=KEY:{}", prod_sk.to_pvt_string()),
                 finalizer_key: fin_sk,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_vote_gossip_stop_tests {
+    use super::prr052_prr078_runtime_tests::test_config;
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+    use tempfile::TempDir;
+
+    /// Polls `fut` once with the caller's waker, without yielding to the runtime.
+    async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *fut).poll(cx))).await
+    }
+
+    /// PRR-069 / PRR-054: `wait_stopped` returns only once nothing holds the chain provider,
+    /// so the block log's exclusive directory lock is free at once and the same process can
+    /// reopen it (an embedder restarting a node, a test reusing a data dir). Before the fix
+    /// the detached local vote gossip task, which holds the provider through the gossip hub
+    /// until the writer drops its vote sender, could still be queued when `wait_stopped`
+    /// returned: tokio polls a woken `block_on` future before its woken tasks.
+    ///
+    /// The race is forced: the writer is parked until `wait_stopped` waits for its join, then
+    /// released while the runtime thread is blocked, so the writer exits (waking both the stop
+    /// future and the gossip task) while nothing on the runtime can run.
+    #[tokio::test(flavor = "current_thread")]
+    async fn prr069_wait_stopped_releases_the_block_log_lock_before_returning() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("node-data");
+        for cycle in 0..3 {
+            let mut cfg = test_config(data_dir.clone(), ReplayBackendKind::Mdbx);
+            if cycle > 0 {
+                cfg.snapshot = None;
+            }
+            let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+            let writer_exit_rx = handle.writer_exit_rx.clone();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            handle
+                .writer
+                .send_cmd_async(WriterCommand::BlockForTest {
+                    entered: entered_tx,
+                    release: release_rx,
+                })
+                .await
+                .expect("dispatch writer hold");
+            entered_rx.await.expect("writer parked");
+
+            let mut stop = Box::pin(handle.wait_stopped());
+            // Every shutdown step before the writer join completes; the join waits for the
+            // parked writer.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                assert!(poll_once(&mut stop).await.is_pending(), "stopped early");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // Release the writer with the runtime thread blocked until it has exited.
+            drop(release_tx);
+            let give_up = Instant::now() + Duration::from_secs(60);
+            while *writer_exit_rx.borrow() == WriterThreadExit::Running {
+                assert!(Instant::now() < give_up, "writer never exited");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Let the blocking-pool join of the writer thread complete too.
+            std::thread::sleep(Duration::from_millis(200));
+            let stopped = loop {
+                if let Poll::Ready(res) = poll_once(&mut stop).await {
+                    break res;
+                }
+                tokio::task::yield_now().await;
+            };
+            stopped.expect("clean shutdown");
+            // No await in between: nothing else may still hold the block log.
+            let log = BlockLog::open(data_dir.join("blocks"))
+                .unwrap_or_else(|err| panic!("cycle {cycle}: reopen block log: {err:?}"));
+            drop(log);
         }
     }
 }
