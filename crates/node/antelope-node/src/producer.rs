@@ -2981,6 +2981,11 @@ pub struct ProducerDrainStatus {
     pub head_block_num: u32,
     /// Current finalized Last Irreversible Block (LIB) number.
     pub lib_block_num: u32,
+    /// Set while an `armed` drain was ready to exit but is held back because a vote round that
+    /// started before the finalizer pause is still running (PRR-069, PRR-067): production and
+    /// local voting stay paused; repeat the drain request once the round ended, or cancel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_waiting: Option<String>,
 }
 
 /// Converts a minimum quiet window in seconds into whole block slots (rounded up).

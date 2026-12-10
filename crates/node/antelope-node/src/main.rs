@@ -2992,6 +2992,9 @@ async fn run_drain_cmd(args: DrainArgs) -> Result<()> {
             status.producer_paused,
             status.finalizer_paused
         );
+        if let Some(waiting) = &status.exit_waiting {
+            println!("DRAIN  {waiting}");
+        }
     }
 
     if args.wait && !args.status && !args.cancel {

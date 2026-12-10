@@ -1335,7 +1335,27 @@ enum WriterCommand {
     ApiQueueStatsForTest {
         reply: oneshot::Sender<crate::api_queue::ApiQueueStatsSnapshot>,
     },
+    /// Test-only: replaces the local finalizer worker (PRR-069 drain and handoff tests).
+    #[cfg(test)]
+    InstallFinalizerWorkerForTest {
+        worker: Box<FinalizerWorker>,
+        reply: oneshot::Sender<()>,
+    },
+    /// Test-only probe: the armed HA handoff, a receiver of the handoff ready signal and the
+    /// operator event messages recorded so far, oldest first (PRR-069 drain and handoff tests).
+    #[cfg(test)]
+    HandoffProbeForTest {
+        reply: oneshot::Sender<HandoffProbeForTest>,
+    },
 }
+
+/// Reply of [`WriterCommand::HandoffProbeForTest`].
+#[cfg(test)]
+type HandoffProbeForTest = (
+    Option<(String, u32)>,
+    watch::Receiver<Option<String>>,
+    Vec<String>,
+);
 
 /// Reply channel of a [`WriterApiJob`]: the job's result, or why it never ran.
 type ApiReply<T> = std_mpsc::SyncSender<Result<T, ApiSkip>>;
@@ -7148,8 +7168,19 @@ struct WriterContext<B: FinalizedBackend> {
     drain_state: ProducerDrainState,
     drain_min_quiet_seconds: u32,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
+    /// Pauses a drain set itself (production, local voting), so a drain cancel undoes exactly
+    /// those and never lifts a pause the operator (`pause`, `pause_finalizer`), the HA role or
+    /// an HA handoff set (PRR-069, PRR-067). Any later explicit pause or resume of the same
+    /// kind takes the pause over, as Spring's `pause`/`resume` simply set the flag.
+    drain_paused: DrainOwnedPauses,
+    /// Set while a drain exit is held back because a vote round is still running: the text
+    /// the drain status reports, telling the operator to repeat the drain request.
+    drain_exit_waiting: Option<String>,
     ha_gate: HaSigningGate,
     ha_handoff_armed: Option<(String, u32)>,
+    /// Whether the held-back armed handoff was already reported ("coordinated handoff
+    /// waiting"), so each held-back handoff is reported once, whichever path held it back.
+    ha_handoff_waiting_reported: bool,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     /// Validated block index of the `[ha_mesh]` validating cosigner (PRR-068 Stage B), fed with
     /// every committed block's header state from the local finalizer job stream.
@@ -8172,6 +8203,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             drain_state: ProducerDrainState::Idle,
             drain_min_quiet_seconds: DEFAULT_DRAIN_MIN_QUIET_SECONDS,
             drain_trigger_tx,
+            drain_paused: DrainOwnedPauses::default(),
+            drain_exit_waiting: None,
             ha_production_floor: HaProductionFloor::new(
                 producer_cfg
                     .ha_mesh
@@ -8181,6 +8214,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ),
             ha_gate,
             ha_handoff_armed: None,
+            ha_handoff_waiting_reported: false,
             ha_handoff_ready_tx,
             ha_block_index,
             scheduled_features: Vec::new(),
@@ -8573,6 +8607,27 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             WriterCommand::ApiQueueStatsForTest { reply } => {
                 let _ = reply.send(api_queue.metrics().snapshot());
             }
+            #[cfg(test)]
+            WriterCommand::InstallFinalizerWorkerForTest { worker, reply } => {
+                ctx.finalizer_worker = Some(*worker);
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            WriterCommand::HandoffProbeForTest { reply } => {
+                let mut events: Vec<String> = ctx
+                    .telemetry
+                    .snapshot(0, 0, 0)
+                    .events
+                    .into_iter()
+                    .map(|ev| ev.message)
+                    .collect();
+                events.reverse();
+                let _ = reply.send((
+                    ctx.ha_handoff_armed.clone(),
+                    ctx.ha_handoff_ready_tx.subscribe(),
+                    events,
+                ));
+            }
             WriterCommand::LocalVotesReady => {}
             #[cfg(test)]
             WriterCommand::PanicForTest(msg) => {
@@ -8611,10 +8666,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ProducerPauseSync { reply } => {
                 ctx.paused = true;
+                // The operator's pause: a drain cancel must not lift it.
+                ctx.drain_paused.production = false;
                 let _ = reply.send(());
             }
             WriterCommand::ProducerResumeSync { reply } => {
                 ctx.paused = false;
+                ctx.drain_paused.production = false;
                 // Spring `resume()`: an explicit resume also lifts a vote-timeout pause until
                 // the timeout elapses again (PRR-043 F1).
                 ctx.vote_pause.force_unpause();
@@ -8647,6 +8705,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 // out no vote round can sign any more (a copied `safety.dat` holds every vote).
                 // A round still running fails the pause closed (PRR-069, PRR-067).
                 let res = pause_local_finalizer_voting(&mut ctx).map_err(|err| err.to_string());
+                // The operator's pause (kept even when it fails closed): a drain cancel must
+                // not lift it.
+                ctx.drain_paused.voting = false;
                 match &res {
                     Ok(()) => ctx.telemetry.record_event(
                         "info",
@@ -8663,6 +8724,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ProducerResumeFinalizerSync { reply } => {
                 resume_local_finalizer_voting(&mut ctx);
+                ctx.drain_paused.voting = false;
                 ctx.telemetry.record_event(
                     "info",
                     "finalizer",
@@ -8683,6 +8745,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let _ = reply.send(status);
             }
             WriterCommand::HaApplyRole { active, reason } => {
+                // The HA role now owns production and voting: a drain cancel must not change
+                // them, and a later held-back handoff is reported again.
+                ctx.drain_paused = DrainOwnedPauses::default();
+                ctx.ha_handoff_waiting_reported = false;
                 if active {
                     // The reload runs on the finalizer worker after every job queued before
                     // the promotion, so no stale in-memory safety info can vote as leader.
@@ -8724,6 +8790,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     now_slot,
                     &ctx.timing,
                 );
+                // A new handoff request: report it if it is held back, even if an earlier one
+                // was.
+                ctx.ha_handoff_waiting_reported = false;
                 if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
                     complete_ha_handoff(&mut ctx, target_id, min_quiet_seconds);
                 } else {
@@ -12634,7 +12703,12 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         // Both branches below pause the finalizer: flush and pause once here, so a stuck
         // worker delays this reply by one flush timeout (plus one for a running round), not
         // two. They re-check the outcome and only report ready once no round can still sign.
-        let _ = pause_local_finalizer_voting(ctx);
+        // A drain records the pauses it sets, so a cancel can undo them.
+        let _ = if ctx.drain_state == ProducerDrainState::Armed {
+            pause_for_drain(ctx)
+        } else {
+            pause_local_finalizer_voting(ctx)
+        };
     }
 
     if ctx.drain_state == ProducerDrainState::Armed
@@ -12648,6 +12722,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
                 produced.detailed.outcome.block_num,
                 target_slot.as_u32()
             ),
+            false,
         );
     }
     if is_last_block_of_round(target_slot, &ctx.timing)
@@ -12682,34 +12757,90 @@ fn build_producer_drain_status<B: FinalizedBackend>(
         min_quiet_seconds: ctx.drain_min_quiet_seconds,
         head_block_num: head.block_num,
         lib_block_num: head.last_irreversible_block_num,
+        exit_waiting: ctx.drain_exit_waiting.clone(),
     }
+}
+
+/// Which pauses a graceful drain set itself (PRR-069, PRR-067). A drain held back by a running
+/// vote round sits `armed` with production and local voting paused; a cancel resumes only
+/// what the drain paused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DrainOwnedPauses {
+    /// The drain paused block production, which was running.
+    production: bool,
+    /// The drain paused local finalizer voting, which was running.
+    voting: bool,
+}
+
+/// Pauses production and local voting for a drain exit (see [`pause_local_finalizer_voting`])
+/// and records which of them the drain paused itself.
+fn pause_for_drain<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+) -> Result<(), FinalizerPauseNotQuiescent> {
+    if !ctx.paused {
+        ctx.paused = true;
+        ctx.drain_paused.production = true;
+    }
+    if !ctx.finalizer_paused {
+        ctx.drain_paused.voting = true;
+    }
+    pause_local_finalizer_voting(ctx)
+}
+
+/// Drain cancel: resumes block production and local voting if the drain paused them, and
+/// leaves a pause set by the operator, the HA role or an HA handoff alone.
+fn undo_drain_pauses<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> DrainOwnedPauses {
+    let owned = std::mem::take(&mut ctx.drain_paused);
+    if owned.production {
+        ctx.paused = false;
+    }
+    if owned.voting {
+        resume_local_finalizer_voting(ctx);
+    }
+    owned
+}
+
+/// Why a drain exit is held back, for the drain status and the operator event.
+fn drain_exit_waiting_message(err: FinalizerPauseNotQuiescent) -> String {
+    format!(
+        "Graceful drain waiting before exit: a vote round that started before the finalizer \
+         pause was still running after {} ms (safety file persist, replication or cosign round \
+         trip). Production and local voting stay paused and the drain stays armed: repeat the \
+         drain request to exit once the round ended (a node running its production loop also \
+         retries on its own), or cancel the drain to resume what it paused",
+        err.timeout.as_millis()
+    )
 }
 
 /// Starts the drain exit: pauses production and local voting, then exits only once no vote
 /// round can still sign (PRR-069, PRR-067). Otherwise the drain stays armed, so the status
-/// keeps reporting `armed` instead of `exiting`, and the next idle production tick retries.
+/// keeps reporting `armed` instead of `exiting` and says why, and the next idle production
+/// tick or a repeated drain request retries. A held-back exit is reported once, whichever path
+/// held it back, and again for every explicit drain request (`operator_request`).
 fn trigger_drain_exit<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     grace: Duration,
     reason: String,
+    operator_request: bool,
 ) {
     if ctx.drain_state == ProducerDrainState::Exiting {
         return;
     }
-    ctx.paused = true;
-    let pause = pause_local_finalizer_voting(ctx);
-    let was_armed = ctx.drain_state == ProducerDrainState::Armed;
+    let pause = pause_for_drain(ctx);
     match drain_exit_after_pause(pause, &mut ctx.drain_state, &ctx.drain_trigger_tx, grace) {
         Ok(()) => {
+            ctx.drain_exit_waiting = None;
             eprintln!("DRAIN  {reason}");
             ctx.telemetry.record_event("info", "producer", reason);
         }
-        Err(err) if !was_armed => {
-            let msg = format!("Graceful drain waiting before exit: {err}");
-            eprintln!("DRAIN  {msg}");
-            ctx.telemetry.record_event("warn", "producer", msg);
+        Err(err) => {
+            let msg = drain_exit_waiting_message(err);
+            if operator_request || ctx.drain_exit_waiting.is_none() {
+                eprintln!("DRAIN  {msg}");
+                ctx.telemetry.record_event("warn", "producer", msg.clone());
+            }
+            ctx.drain_exit_waiting = Some(msg);
         }
-        Err(_) => {}
     }
 }
 
@@ -12737,30 +12868,35 @@ fn drain_exit_after_pause(
 /// Completes a coordinated `[ha_mesh]` handoff to `target_id`: pauses production and local
 /// voting, and only once no vote round can still sign revokes the signing gate and signals the
 /// HA service to hand the lease and `safety.dat` over (PRR-069, PRR-067). Otherwise the handoff
-/// stays armed, and the next idle production tick retries.
+/// stays armed, and the next idle production tick retries. A held-back handoff is reported
+/// once, whichever path (handoff request, last block of the round, idle tick) held it back.
 fn complete_ha_handoff<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     target_id: String,
     min_quiet_seconds: u32,
 ) {
+    // The handoff keeps production and voting paused until the role changes: a drain cancel
+    // must no longer resume them.
+    ctx.drain_paused = DrainOwnedPauses::default();
     ctx.paused = true;
     let pause = pause_local_finalizer_voting(ctx);
-    let retry = ctx
-        .ha_handoff_armed
-        .as_ref()
-        .is_some_and(|(armed, _)| *armed == target_id);
-    if let Err(err) = signal_ha_handoff_ready(
+    match signal_ha_handoff_ready(
         pause,
         &ctx.ha_gate,
         &mut ctx.ha_handoff_armed,
         &ctx.ha_handoff_ready_tx,
         target_id,
         min_quiet_seconds,
-    ) && !retry
-    {
-        let msg = format!("coordinated handoff waiting: {err}");
-        eprintln!("HA     {msg}");
-        ctx.telemetry.record_event("warn", "ha_mesh", msg);
+    ) {
+        Ok(()) => ctx.ha_handoff_waiting_reported = false,
+        Err(err) => {
+            if !ctx.ha_handoff_waiting_reported {
+                ctx.ha_handoff_waiting_reported = true;
+                let msg = format!("coordinated handoff waiting: {err}");
+                eprintln!("HA     {msg}");
+                ctx.telemetry.record_event("warn", "ha_mesh", msg);
+            }
+        }
     }
 }
 
@@ -12797,11 +12933,26 @@ fn handle_producer_drain_in_writer<B: FinalizedBackend>(
     if req.cancel {
         if ctx.drain_state == ProducerDrainState::Armed {
             ctx.drain_state = ProducerDrainState::Idle;
-            ctx.telemetry.record_event(
-                "info",
-                "producer",
-                "Graceful producer drain canceled before shutdown".to_owned(),
-            );
+            ctx.drain_exit_waiting = None;
+            // A drain held back by a running vote round already paused production and local
+            // voting: resume what the drain paused, never an operator or HA pause.
+            let resumed = undo_drain_pauses(ctx);
+            let resumed: Vec<&str> = [
+                (resumed.production, "block production"),
+                (resumed.voting, "local finalizer voting"),
+            ]
+            .into_iter()
+            .filter_map(|(undone, what)| undone.then_some(what))
+            .collect();
+            let mut msg = "Graceful producer drain canceled before shutdown".to_owned();
+            if !resumed.is_empty() {
+                msg.push_str(&format!(
+                    "; resumed {} it had paused",
+                    resumed.join(" and ")
+                ));
+            }
+            eprintln!("DRAIN  {msg}");
+            ctx.telemetry.record_event("info", "producer", msg);
         }
         return build_producer_drain_status(ctx, explicit_now_slot);
     }
@@ -12835,6 +12986,7 @@ fn handle_producer_drain_in_writer<B: FinalizedBackend>(
             ctx,
             Duration::from_millis(150),
             format!("Graceful drain: safe quiet window ({reason}); exiting cleanly"),
+            true,
         );
     } else {
         ctx.drain_state = ProducerDrainState::Armed;
@@ -12901,6 +13053,7 @@ fn maybe_finish_armed_drain_on_idle<B: FinalizedBackend>(
             ctx,
             Duration::from_millis(200),
             format!("Graceful drain: entered safe quiet window ({reason}); exiting cleanly"),
+            false,
         );
     }
 }
@@ -22785,5 +22938,348 @@ mod finalizer_pause_tests {
     #[test]
     fn prr069_pause_without_finalizer_worker_is_ready_at_once() {
         assert!(pause_finalizer_worker(None, Duration::ZERO).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod drain_handoff_wiring_tests {
+    use super::prr052_prr078_runtime_tests::test_config;
+    use super::*;
+    use crate::finalizer_worker::FINALIZER_VOTE_QUEUE_CAPACITY;
+    use crate::finalizer_worker::tests::{
+        LeaderStore, ack, chain, leader_store, spawn_worker, vote_job,
+    };
+    use crate::ha_mesh::fsi_store::FsiReplicateCommand;
+    use std::net::Ipv4Addr;
+    use tempfile::TempDir;
+
+    const DRAIN_WAITING: &str = "Graceful drain waiting before exit";
+    const HANDOFF_WAITING: &str = "coordinated handoff waiting";
+
+    /// The writer's finalizer worker, replaced by one whose first vote round is blocked in its
+    /// quorum `safety.dat` replication until `first` is acknowledged.
+    struct BlockedRound {
+        first: FsiReplicateCommand,
+        _leader: LeaderStore,
+        _gossip: tokio_mpsc::UnboundedReceiver<WireVoteMessage>,
+        _hub: Arc<TelemetryHub>,
+    }
+
+    async fn install_worker_with_blocked_round(handle: &NodeRuntimeHandle) -> BlockedRound {
+        let (gen_hs, blocks, fin_sks) = chain(1);
+        let mut leader = leader_store();
+        let pool = FinalizerVoterPool::new_with_store(
+            leader.store.clone(),
+            &gen_hs,
+            vec![fin_sks[0].clone()],
+        )
+        .expect("voter pool");
+        let (worker, gossip, hub) =
+            spawn_worker(pool, leader.gate.clone(), FINALIZER_VOTE_QUEUE_CAPACITY);
+        worker.submit(vote_job(&blocks[0]));
+        let first = leader
+            .replication
+            .recv()
+            .await
+            .expect("replication of #101");
+        let (reply, rx) = oneshot::channel();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::InstallFinalizerWorkerForTest {
+                worker: Box::new(worker),
+                reply,
+            })
+            .await
+            .expect("dispatch worker install");
+        rx.await.expect("worker installed");
+        BlockedRound {
+            first,
+            _leader: leader,
+            _gossip: gossip,
+            _hub: hub,
+        }
+    }
+
+    async fn start(tmp: &TempDir, producer_names: Vec<Name>) -> NodeRuntimeHandle {
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                producer_names,
+                enable_producer_api: true,
+                enable_production_loop: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start NodeRuntime")
+    }
+
+    async fn drain(handle: &NodeRuntimeHandle, cancel: bool) -> ProducerDrainStatus {
+        handle
+            .producer_drain_at(
+                ProducerDrainRequest {
+                    min_quiet_seconds: None,
+                    cancel,
+                },
+                None,
+            )
+            .await
+            .expect("drain request")
+    }
+
+    async fn drain_status(handle: &NodeRuntimeHandle) -> ProducerDrainStatus {
+        handle
+            .producer_drain_status_at(None)
+            .await
+            .expect("drain status")
+    }
+
+    async fn probe(handle: &NodeRuntimeHandle) -> HandoffProbeForTest {
+        let (reply, rx) = oneshot::channel();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::HandoffProbeForTest { reply })
+            .await
+            .expect("dispatch probe");
+        rx.await.expect("probe answered")
+    }
+
+    async fn count_events(handle: &NodeRuntimeHandle, needle: &str) -> usize {
+        let (_, _, events) = probe(handle).await;
+        events.iter().filter(|msg| msg.contains(needle)).count()
+    }
+
+    /// An idle production tick of the writer: production is paused, so the explicit-slot
+    /// request produces nothing and only runs the armed drain and handoff retries.
+    async fn idle_tick(handle: &NodeRuntimeHandle) {
+        let next = {
+            let hs = handle
+                .writer
+                .latest_header_state
+                .read()
+                .expect("header state");
+            BlockSlot::new(hs.header().timestamp.as_u32() + 1)
+        };
+        let produced = handle
+            .produce_block_for_slot(Some(next))
+            .await
+            .expect("idle production tick");
+        assert!(produced.is_none(), "a paused producer produced a block");
+    }
+
+    /// PRR-069 / PRR-067: a drain whose exit is held back by a vote round still running sits
+    /// `armed` with production and local voting paused. Its status says so and tells the
+    /// operator to repeat the request; a cancel resumes exactly what the drain paused (before
+    /// the fix both stayed paused, silently) and never a pause the operator took over after
+    /// the drain set it (`pause`, and `pause_finalizer`, which answers HTTP 503 while the
+    /// round runs). A repeated drain request exits once the round ended (no production loop
+    /// runs here to retry it).
+    #[tokio::test]
+    async fn prr069_drain_cancel_after_held_back_exit_resumes_only_the_drains_pauses() {
+        let tmp = TempDir::new().expect("temp dir");
+        // No producer names: always a safe quiet window, as on a finalizer-only node.
+        let handle = start(&tmp, Vec::new()).await;
+        let BlockedRound {
+            first,
+            _leader,
+            _gossip,
+            _hub,
+        } = install_worker_with_blocked_round(&handle).await;
+
+        let st = drain(&handle, false).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.producer_paused && st.finalizer_paused, "{st:?}");
+        let waiting = st
+            .exit_waiting
+            .as_deref()
+            .expect("held-back exit in status");
+        assert!(
+            waiting.contains("vote round") && waiting.contains("repeat the drain request"),
+            "{waiting}"
+        );
+        assert_eq!(
+            drain_status(&handle).await.exit_waiting.as_deref(),
+            Some(waiting)
+        );
+        // A repeated request while the round still runs: still armed, reported again.
+        let st = drain(&handle, false).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.exit_waiting.is_some());
+        assert_eq!(count_events(&handle, DRAIN_WAITING).await, 2);
+
+        // Cancel: the drain paused both, so both resume.
+        let st = drain(&handle, true).await;
+        assert_eq!(st.state, ProducerDrainState::Idle, "{st:?}");
+        assert!(!st.producer_paused, "drain cancel left production paused");
+        assert!(
+            !st.finalizer_paused,
+            "drain cancel left local voting paused"
+        );
+        assert_eq!(st.exit_waiting, None);
+
+        // Held back again (the drain pauses both again), then the operator pauses both too:
+        // `pause`, and `pause_finalizer`, which fails closed with HTTP 503 while the round
+        // runs (voting stays paused; the worker is already paused, so it answers at once).
+        let st = drain(&handle, false).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.producer_paused && st.finalizer_paused, "{st:?}");
+        handle.pause_production().await.expect("pause");
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("http client");
+        let resp = client
+            .post(format!("{base}/v1/producer/pause_finalizer"))
+            .body("{}")
+            .send()
+            .await
+            .expect("pause_finalizer request");
+        assert_eq!(resp.status(), 503);
+        let body = resp.text().await.expect("503 body");
+        assert!(
+            body.contains("do not copy or hand off safety.dat"),
+            "{body}"
+        );
+
+        // Cancel: the operator took both pauses over, so both stay.
+        let st = drain(&handle, true).await;
+        assert_eq!(st.state, ProducerDrainState::Idle, "{st:?}");
+        assert!(
+            st.producer_paused,
+            "drain cancel lifted the operator's pause"
+        );
+        assert!(
+            st.finalizer_paused,
+            "drain cancel lifted the operator's pause_finalizer"
+        );
+
+        // The round ends: a repeated drain request now exits.
+        ack(first);
+        let give_up = Instant::now() + Duration::from_secs(30);
+        let st = loop {
+            let st = drain(&handle, false).await;
+            if st.state == ProducerDrainState::Exiting {
+                break st;
+            }
+            assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+            assert!(Instant::now() < give_up, "drain never exited: {st:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(st.exit_waiting, None);
+        tokio::time::timeout(Duration::from_secs(5), handle.wait_for_drain_exit())
+            .await
+            .expect("drain exit signalled")
+            .expect("graceful drain exit");
+        handle.shutdown();
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-069 / PRR-067: a drain or HA handoff armed during the node's own round and first
+    /// held back by the idle production tick (not by its request) is reported once (before
+    /// the fix the idle and last-block paths never reported it), not on every retry. A drain
+    /// cancel resumes the voting the drain paused but keeps the operator's production pause.
+    /// The idle tick completes the handoff once the round ended.
+    #[tokio::test]
+    async fn prr069_held_back_drain_and_handoff_on_the_idle_tick_are_reported_once() {
+        // Every scheduled producer is local, so the node is always in its own round and a
+        // drain or handoff only arms until production is paused.
+        let names: Vec<Name> = {
+            let tmp = TempDir::new().expect("temp dir");
+            let handle = start(&tmp, Vec::new()).await;
+            let names = handle
+                .writer
+                .latest_header_state
+                .read()
+                .expect("header state")
+                .active_proposer_policy()
+                .proposer_schedule
+                .producers
+                .iter()
+                .map(|p| p.producer_name)
+                .collect();
+            handle.shutdown();
+            handle.wait_stopped().await.expect("clean shutdown");
+            names
+        };
+        assert!(!names.is_empty());
+        let tmp = TempDir::new().expect("temp dir");
+        let handle = start(&tmp, names).await;
+        let BlockedRound {
+            first,
+            _leader,
+            _gossip,
+            _hub,
+        } = install_worker_with_blocked_round(&handle).await;
+
+        // Drain: armed in the own round, nothing paused yet.
+        let st = drain(&handle, false).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.in_own_round && !st.producer_paused && !st.finalizer_paused);
+        assert_eq!(st.exit_waiting, None);
+        // The operator pauses production; the idle tick retries the exit, which the round
+        // holds back.
+        handle.pause_production().await.expect("pause");
+        idle_tick(&handle).await;
+        let st = drain_status(&handle).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.finalizer_paused && st.exit_waiting.is_some(), "{st:?}");
+        assert_eq!(count_events(&handle, DRAIN_WAITING).await, 1);
+        idle_tick(&handle).await;
+        assert_eq!(count_events(&handle, DRAIN_WAITING).await, 1);
+        // Cancel: the drain paused voting, the operator paused production.
+        let st = drain(&handle, true).await;
+        assert_eq!(st.state, ProducerDrainState::Idle, "{st:?}");
+        assert!(
+            st.producer_paused,
+            "drain cancel lifted the operator's pause"
+        );
+        assert!(
+            !st.finalizer_paused,
+            "drain cancel left local voting paused"
+        );
+
+        // Handoff: armed in the own round, then first held back on the idle tick.
+        handle.resume_production().await.expect("resume");
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::HaArmHandoff {
+                target_id: "standby-b".to_owned(),
+                min_quiet_seconds: 0,
+            })
+            .await
+            .expect("dispatch handoff");
+        let (armed, mut ready_rx, _) = probe(&handle).await;
+        assert_eq!(armed, Some(("standby-b".to_owned(), 0)));
+        assert_eq!(count_events(&handle, HANDOFF_WAITING).await, 0);
+        handle.pause_production().await.expect("pause");
+        idle_tick(&handle).await;
+        assert_eq!(count_events(&handle, HANDOFF_WAITING).await, 1);
+        idle_tick(&handle).await;
+        let (armed, _, _) = probe(&handle).await;
+        assert_eq!(armed, Some(("standby-b".to_owned(), 0)));
+        assert_eq!(count_events(&handle, HANDOFF_WAITING).await, 1);
+        assert!(
+            ready_rx.borrow_and_update().is_none(),
+            "handoff reported ready"
+        );
+
+        // The round ends: the next idle tick completes the handoff.
+        ack(first);
+        let give_up = Instant::now() + Duration::from_secs(30);
+        loop {
+            idle_tick(&handle).await;
+            if probe(&handle).await.0.is_none() {
+                break;
+            }
+            assert!(Instant::now() < give_up, "handoff never completed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ready_rx.borrow_and_update().as_deref(), Some("standby-b"));
+        assert_eq!(count_events(&handle, HANDOFF_WAITING).await, 1);
+        handle.shutdown();
+        handle.wait_stopped().await.expect("clean shutdown");
     }
 }
