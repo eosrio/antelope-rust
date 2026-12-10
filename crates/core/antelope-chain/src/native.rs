@@ -4,7 +4,10 @@
 //! and `act.account == eosio` **before** any deployed `eosio` system-contract WASM runs
 //! (with `setcode` skipping WASM unless `FORWARD_SETCODE` is activated).
 
-use antelope_crypto::{LmsPublicKey, sha256, validate_em_public_key};
+use antelope_crypto::{
+    FnDsa512PublicKey, FnDsa1024PublicKey, LmsPublicKey, MlDsa65PublicKey, sha256,
+    validate_em_public_key,
+};
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcReader, Name, PermissionLevel,
     WirePublicKey,
@@ -249,6 +252,48 @@ fn validate_authority_keys_policy(
                     reason: "MLDSA key type is not enabled".into(),
                 });
             }
+            WirePublicKey::MlDsa65(bytes) => {
+                if !allow_pq {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "MLDSA65 key type is not enabled".into(),
+                    });
+                }
+                MlDsa65PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid ML-DSA-65 public key: {e}"),
+                    }
+                })?;
+            }
+            WirePublicKey::FnDsa512(bytes) => {
+                if !allow_pq {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "FNDSA512 key type is not enabled".into(),
+                    });
+                }
+                FnDsa512PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid FN-DSA-512 public key: {e}"),
+                    }
+                })?;
+            }
+            WirePublicKey::FnDsa1024(bytes) => {
+                if !allow_pq {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "FNDSA1024 key type is not enabled".into(),
+                    });
+                }
+                FnDsa1024PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid FN-DSA-1024 public key: {e}"),
+                    }
+                })?;
+            }
             WirePublicKey::Lms(bytes) => {
                 if !allow_pq {
                     return Err(ChainError::ValidationFailed {
@@ -466,7 +511,7 @@ fn apply_setcode<B: FinalizedBackend>(
             s.extensions
                 .custom_intrinsics
                 .iter()
-                .any(|n| n == "mldsa_verify" || n == "lms_verify")
+                .any(|n| n == "mldsa_verify" || n == "lms_verify" || n == "fndsa_verify")
         });
     let valid_profile =
         (vmtype == 0 && vmversion == 0) || (allow_modern_profile && vmtype == 0 && vmversion == 1);

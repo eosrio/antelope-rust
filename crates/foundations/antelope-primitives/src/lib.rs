@@ -24,10 +24,12 @@ pub use block::{
     MAX_WIRE_LMS_SIGNATURE_LEN, OrderedDiff, PqQc, PqQcPolicySig, PqQcSignatureEntry,
     PqQcVoteSignature, PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule,
     ProducerScheduleChangeExtension, ProposerPolicy, ProposerPolicyDiff, ProtocolFeatureActivation,
-    Qc, QcClaim, QcSig, QuorumCertificateExtension, SignedBlockHeader, WIRE_LMS_PUBLIC_KEY_LEN,
-    WIRE_MLDSA87_PUBLIC_KEY_LEN, WIRE_MLDSA87_SIGNATURE_LEN, WIRE_PQ_KEY_HINT_LEN,
-    WireBlsPublicKey, WireBlsSignature, WireFinalizerPublicKey, WirePublicKey, WireSignature,
-    WireWebAuthnPublicKey, WireWebAuthnSignature,
+    Qc, QcClaim, QcSig, QuorumCertificateExtension, SignedBlockHeader,
+    WIRE_FNDSA512_PUBLIC_KEY_LEN, WIRE_FNDSA512_SIGNATURE_LEN, WIRE_FNDSA1024_PUBLIC_KEY_LEN,
+    WIRE_FNDSA1024_SIGNATURE_LEN, WIRE_LMS_PUBLIC_KEY_LEN, WIRE_MLDSA65_PUBLIC_KEY_LEN,
+    WIRE_MLDSA65_SIGNATURE_LEN, WIRE_MLDSA87_PUBLIC_KEY_LEN, WIRE_MLDSA87_SIGNATURE_LEN,
+    WIRE_PQ_KEY_HINT_LEN, WireBlsPublicKey, WireBlsSignature, WireFinalizerPublicKey,
+    WirePublicKey, WireSignature, WireWebAuthnPublicKey, WireWebAuthnSignature,
 };
 pub use checksum::{Checksum256, ChecksumError};
 pub use codec::{

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use antelope_crypto::{
-    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, LmsPublicKey, PublicKey, Signature,
-    sha256, validate_em_public_key,
+    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, FnDsa512PublicKey, FnDsa1024PublicKey,
+    LmsPublicKey, MlDsa65PublicKey, PublicKey, Signature, sha256, validate_em_public_key,
 };
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight,
@@ -1386,12 +1386,15 @@ pub const MAX_PQ_SIG_VERIFICATIONS_PER_TX: usize = 32;
 /// Maximum permission-graph nodes traversed when collecting candidate PQ authority keys.
 const MAX_CANDIDATE_PERMISSION_NODES: usize = 1024;
 
-/// Computes `SHA-256(raw_public_key_bytes)` for a post-quantum [`WirePublicKey`] (`MlDsa` or `Lms`),
-/// returning `None` for classical recoverable key variants.
+/// Computes `SHA-256(raw_public_key_bytes)` for a post-quantum [`WirePublicKey`] (`MlDsa`,
+/// `MlDsa65`, `FnDsa512`, `FnDsa1024`, or `Lms`), returning `None` for classical recoverable keys.
 #[must_use]
 pub fn pq_key_hint(key: &WirePublicKey) -> Option<[u8; 32]> {
     match key {
         WirePublicKey::MlDsa(raw) => Some(sha256(raw.as_slice()).0),
+        WirePublicKey::MlDsa65(raw) => Some(sha256(raw.as_slice()).0),
+        WirePublicKey::FnDsa512(raw) => Some(sha256(raw.as_slice()).0),
+        WirePublicKey::FnDsa1024(raw) => Some(sha256(raw.as_slice()).0),
         WirePublicKey::Lms(raw) => Some(sha256(raw.as_slice()).0),
         _ => None,
     }
@@ -1475,9 +1478,42 @@ pub fn resolve_transaction_keys_for_spec(
     spec: &ChainSpec,
     block_num: u32,
 ) -> Result<BTreeSet<WirePublicKey>, ChainError> {
+    let (resolved, _) = resolve_transaction_keys_for_spec_with_pq_bindings(
+        lookup,
+        trx,
+        signatures,
+        chain_id,
+        context_free_data,
+        allow_duplicate_keys,
+        max_authority_depth,
+        spec,
+        block_num,
+    )?;
+    Ok(resolved)
+}
+
+pub(crate) type ResolvedTxKeysWithPq = (BTreeSet<WirePublicKey>, Vec<([u8; 32], WirePublicKey)>);
+
+/// Same as [`resolve_transaction_keys_for_spec`], additionally returning the exact verified
+/// `(key_hint, WirePublicKey)` pairs for every non-recoverable post-quantum signature so
+/// off-thread [`crate::PreRecoveredTx`] hints can be re-validated against live authority state
+/// at block-apply time (`updateauth` soundness).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_transaction_keys_for_spec_with_pq_bindings(
+    lookup: &dyn PermissionLookup,
+    trx: &Transaction,
+    signatures: &[WireSignature],
+    chain_id: &Checksum256,
+    context_free_data: &[Vec<u8>],
+    allow_duplicate_keys: bool,
+    max_authority_depth: u16,
+    spec: &ChainSpec,
+    block_num: u32,
+) -> Result<ResolvedTxKeysWithPq, ChainError> {
     let mut resolved = BTreeSet::new();
+    let mut verified_pq_bindings: Vec<([u8; 32], WirePublicKey)> = Vec::new();
     if signatures.is_empty() {
-        return Ok(resolved);
+        return Ok((resolved, verified_pq_bindings));
     }
 
     let mut total_pq_sigs: usize = 0;
@@ -1494,7 +1530,11 @@ pub fn resolve_transaction_keys_for_spec(
         }
         if matches!(
             wire_sig,
-            WireSignature::MlDsa { .. } | WireSignature::Lms { .. }
+            WireSignature::MlDsa { .. }
+                | WireSignature::MlDsa65 { .. }
+                | WireSignature::FnDsa512 { .. }
+                | WireSignature::FnDsa1024 { .. }
+                | WireSignature::Lms { .. }
         ) {
             total_pq_sigs += 1;
             if total_pq_sigs > MAX_PQ_SIG_VERIFICATIONS_PER_TX {
@@ -1522,7 +1562,11 @@ pub fn resolve_transaction_keys_for_spec(
 
     for (idx, wire_sig) in signatures.iter().enumerate() {
         match wire_sig {
-            WireSignature::MlDsa { key_hint, .. } | WireSignature::Lms { key_hint, .. } => {
+            WireSignature::MlDsa { key_hint, .. }
+            | WireSignature::MlDsa65 { key_hint, .. }
+            | WireSignature::FnDsa512 { key_hint, .. }
+            | WireSignature::FnDsa1024 { key_hint, .. }
+            | WireSignature::Lms { key_hint, .. } => {
                 if pq_verifications >= MAX_PQ_SIG_VERIFICATIONS_PER_TX {
                     return Err(ChainError::ValidationFailed {
                         block_num,
@@ -1557,6 +1601,9 @@ pub fn resolve_transaction_keys_for_spec(
                 let scheme_matches = matches!(
                     (wire_sig, candidate_wire_pk),
                     (WireSignature::MlDsa { .. }, WirePublicKey::MlDsa(_))
+                        | (WireSignature::MlDsa65 { .. }, WirePublicKey::MlDsa65(_))
+                        | (WireSignature::FnDsa512 { .. }, WirePublicKey::FnDsa512(_))
+                        | (WireSignature::FnDsa1024 { .. }, WirePublicKey::FnDsa1024(_))
                         | (WireSignature::Lms { .. }, WirePublicKey::Lms(_))
                 );
                 if !scheme_matches {
@@ -1604,6 +1651,7 @@ pub fn resolve_transaction_keys_for_spec(
                         reason: format!("duplicate transaction signature key at index {idx}"),
                     });
                 }
+                verified_pq_bindings.push((*key_hint, candidate_wire_pk.clone()));
             }
             _ => {
                 let sig =
@@ -1632,7 +1680,7 @@ pub fn resolve_transaction_keys_for_spec(
         }
     }
 
-    Ok(resolved)
+    Ok((resolved, verified_pq_bindings))
 }
 
 /// Validates that every key inside `authority` is enabled by `spec.extensions.key_types`
@@ -1673,6 +1721,30 @@ pub fn validate_authority_key_types_for_spec(
                     ChainError::ValidationFailed {
                         block_num,
                         reason: format!("invalid LMS public key in authority: {e}"),
+                    }
+                })?;
+            }
+            WirePublicKey::MlDsa65(bytes) => {
+                MlDsa65PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid ML-DSA-65 public key in authority: {e}"),
+                    }
+                })?;
+            }
+            WirePublicKey::FnDsa512(bytes) => {
+                FnDsa512PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid FN-DSA-512 public key in authority: {e}"),
+                    }
+                })?;
+            }
+            WirePublicKey::FnDsa1024(bytes) => {
+                FnDsa1024PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid FN-DSA-1024 public key in authority: {e}"),
                     }
                 })?;
             }
@@ -1745,6 +1817,9 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
             reason: "BLS public key is not valid in transaction wire authorities",
         }),
         PublicKey::MlDsa(pk) => Ok(WirePublicKey::MlDsa(Box::new(*pk.as_bytes()))),
+        PublicKey::MlDsa65(pk) => Ok(WirePublicKey::MlDsa65(Box::new(*pk.as_bytes()))),
+        PublicKey::FnDsa512(pk) => Ok(WirePublicKey::FnDsa512(Box::new(*pk.as_bytes()))),
+        PublicKey::FnDsa1024(pk) => Ok(WirePublicKey::FnDsa1024(Box::new(*pk.as_bytes()))),
         PublicKey::Lms(pk) => Ok(WirePublicKey::Lms(Box::new(pk.to_bytes()))),
     }
 }

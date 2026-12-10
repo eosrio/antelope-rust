@@ -25,18 +25,22 @@ pub use engine::{
 };
 pub use header_state::{
     AppliedHeader, LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
-    NextHeaderBuildInput, PqFinalityBlockOutcome, PqFinalityState, SavannaActionProof,
-    SavannaActionProofContext, SavannaBlockHeaderState, SavannaBootstrapState,
-    verify_savanna_action_proof,
+    NextHeaderBuildInput, PqFinalityBlockOutcome, PqFinalityDigestPreimage, PqFinalityState,
+    SavannaActionProof, SavannaActionProofContext, SavannaBlockHeaderState, SavannaBootstrapState,
+    compute_finality_digest_v1, verify_savanna_action_proof,
 };
 pub use qc::{
     AggregatingPqQc, AggregatingQc, PqQcPolicyAggregator, PqVoteMessage, QcAggregatorState,
-    QcSigAggregator, ResolvedFinalizerPolicies, ResolvedPqFinalizerPolicies, VerifiedQcProof,
-    VoteAggregateOutcome, VoteIngestOutcome, pq_sign_vote_bls, pq_sign_vote_hss, pq_sign_vote_lms,
-    pq_sign_vote_mldsa, verify_dual_finalizers_votes, verify_pq_dual_finalizers_votes,
-    verify_pq_qc, verify_pq_qc_basic, verify_pq_qc_resolved, verify_pq_qc_sig_format,
-    verify_pq_qc_sig_weights, verify_qc, verify_qc_basic, verify_qc_returning_proof,
-    verify_qc_sig_crypto, verify_qc_sig_format, verify_qc_sig_weights, verify_qc_with_proof,
+    QcSigAggregator, ResolvedFinalizerPolicies, ResolvedPqFinalizerPolicies, VerifiedPqQcProof,
+    VerifiedQcProof, VoteAggregateOutcome, VoteIngestOutcome, pq_sign_vote_bls,
+    pq_sign_vote_fndsa512, pq_sign_vote_fndsa1024, pq_sign_vote_hss, pq_sign_vote_lms,
+    pq_sign_vote_mldsa, pq_sign_vote_mldsa65, verify_dual_finalizers_votes,
+    verify_pq_dual_finalizers_votes, verify_pq_qc, verify_pq_qc_basic, verify_pq_qc_parallel,
+    verify_pq_qc_resolved, verify_pq_qc_resolved_returning_proof, verify_pq_qc_resolved_with_proof,
+    verify_pq_qc_returning_proof, verify_pq_qc_sequential, verify_pq_qc_sig_format,
+    verify_pq_qc_sig_weights, verify_pq_qc_with_proof, verify_qc, verify_qc_basic,
+    verify_qc_returning_proof, verify_qc_sig_crypto, verify_qc_sig_format, verify_qc_sig_weights,
+    verify_qc_with_proof,
 };
 pub use quorum::{
     FinalizerAuthority, FinalizerKeyScheme, FinalizerPolicy, PqFinalizerAuthority,

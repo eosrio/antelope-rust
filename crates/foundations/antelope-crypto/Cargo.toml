@@ -12,6 +12,7 @@ description = "Antelope cryptographic primitives, key/signature types (K1/R1/WA/
 antelope-primitives.workspace = true
 bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
 ed25519-dalek = "3"
+fn-dsa = "0.4"
 k256 = { version = "0.14", features = ["ecdsa", "schnorr"] }
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }

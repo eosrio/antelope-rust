@@ -19,8 +19,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use antelope_crypto::{
-    BlsPublicKey, BlsSignature, LmsParamSet, LmsSecretState, MlDsaSecretKey,
-    bls_public_key_from_secret, bls_secret_key_from_seed, savanna_weak_digest, sha256,
+    BlsPublicKey, BlsSignature, FnDsa512SecretKey, FnDsa1024SecretKey, LmsParamSet, LmsSecretState,
+    MlDsa65SecretKey, MlDsaSecretKey, bls_public_key_from_secret, bls_secret_key_from_seed,
+    savanna_weak_digest, sha256,
 };
 use antelope_primitives::{
     BlockSlot, Checksum256, PqQc, PqQcVoteSignature, Qc, WireFinalizerPublicKey,
@@ -32,8 +33,8 @@ use crate::engine::QcClaim;
 use crate::header_state::PqFinalityState;
 use crate::qc::{
     AggregatingPqQc, PqVoteMessage, QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies,
-    VoteIngestOutcome, pq_sign_vote_bls, pq_sign_vote_mldsa, verify_pq_qc, verify_qc,
-    verify_qc_basic,
+    VoteIngestOutcome, pq_sign_vote_bls, pq_sign_vote_mldsa, pq_sign_vote_mldsa65, verify_pq_qc,
+    verify_qc, verify_qc_basic,
 };
 use crate::quorum::{FinalizerAuthority, FinalizerPolicy, PqFinalizerAuthority, PqFinalizerPolicy};
 use crate::safety::{
@@ -1911,6 +1912,12 @@ pub enum PqDstScheme {
     MlDsa87,
     /// RFC 8554 stateful LMS (`H5_W4`, 32 leaves) finalizer set with `SB-04` leaf guard.
     Lms,
+    /// FIPS 204 ML-DSA-65 stateless post-quantum finalizer set (NIST Level 3).
+    MlDsa65,
+    /// Draft FIPS 206 FN-DSA-512 (Falcon-512, experimental devnet) stateless finalizer set.
+    FnDsa512,
+    /// Draft FIPS 206 FN-DSA-1024 (Falcon-1024, experimental devnet) stateless finalizer set.
+    FnDsa1024,
 }
 
 /// Configuration for a deterministic 21-finalizer Savanna PQ DST simulation.
@@ -1978,6 +1985,60 @@ impl PqDstConfig {
         }
     }
 
+    /// 21-finalizer (`W=21, T=15`) BLS -> ML-DSA-65 hot-swap preset.
+    #[must_use]
+    pub const fn default_21_mldsa65(seed: u64) -> Self {
+        Self {
+            seed,
+            scheme: PqDstScheme::MlDsa65,
+            num_finalizers: 21,
+            quorum_threshold: 15,
+            num_byzantine: 3,
+            blocks: 14,
+            cutover_block: 3,
+            abort_cutover_blocks: 0,
+            crash_probability_pct: 5,
+            crash_jump_stride: 0,
+            probe_malformed_qcs: true,
+        }
+    }
+
+    /// 21-finalizer (`W=21, T=15`) BLS -> FN-DSA-512 (Falcon-512) hot-swap preset.
+    #[must_use]
+    pub const fn default_21_fndsa512(seed: u64) -> Self {
+        Self {
+            seed,
+            scheme: PqDstScheme::FnDsa512,
+            num_finalizers: 21,
+            quorum_threshold: 15,
+            num_byzantine: 3,
+            blocks: 14,
+            cutover_block: 3,
+            abort_cutover_blocks: 0,
+            crash_probability_pct: 5,
+            crash_jump_stride: 0,
+            probe_malformed_qcs: true,
+        }
+    }
+
+    /// 21-finalizer (`W=21, T=15`) BLS -> FN-DSA-1024 (Falcon-1024) hot-swap preset.
+    #[must_use]
+    pub const fn default_21_fndsa1024(seed: u64) -> Self {
+        Self {
+            seed,
+            scheme: PqDstScheme::FnDsa1024,
+            num_finalizers: 21,
+            quorum_threshold: 15,
+            num_byzantine: 3,
+            blocks: 14,
+            cutover_block: 3,
+            abort_cutover_blocks: 0,
+            crash_probability_pct: 5,
+            crash_jump_stride: 0,
+            probe_malformed_qcs: true,
+        }
+    }
+
     /// 21-finalizer aborted-cutover drill: stalls pending PQ for 3 blocks while active BLS
     /// advances LIB uninterrupted, then supersedes with a healthy PQ policy and completes cutover.
     #[must_use]
@@ -2035,6 +2096,15 @@ pub struct PqDstOutcome {
 
 enum PqDstSigner {
     MlDsa(MlDsaSecretKey),
+    MlDsa65(MlDsa65SecretKey),
+    FnDsa512 {
+        sk: FnDsa512SecretKey,
+        seed: [u8; 32],
+    },
+    FnDsa1024 {
+        sk: FnDsa1024SecretKey,
+        seed: [u8; 32],
+    },
     Lms {
         state: LmsSecretState,
         seed: [u8; 32],
@@ -2049,6 +2119,15 @@ impl PqDstSigner {
             Self::MlDsa(sk) => {
                 WireFinalizerPublicKey::MlDsa87(Box::new(*sk.public_key().as_bytes()))
             }
+            Self::MlDsa65(sk) => {
+                WireFinalizerPublicKey::MlDsa65(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::FnDsa512 { sk, .. } => {
+                WireFinalizerPublicKey::FnDsa512(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::FnDsa1024 { sk, .. } => {
+                WireFinalizerPublicKey::FnDsa1024(Box::new(*sk.public_key().as_bytes()))
+            }
             Self::Lms { state, .. } => {
                 WireFinalizerPublicKey::LmsHss(state.public_key().to_bytes().to_vec())
             }
@@ -2061,7 +2140,7 @@ impl PqDstSigner {
 
     fn max_leaves(&self) -> u64 {
         match self {
-            Self::MlDsa(_) => 0,
+            Self::MlDsa(_) | Self::MlDsa65(_) | Self::FnDsa512 { .. } | Self::FnDsa1024 { .. } => 0,
             Self::Lms { state, .. } => state.max_leaves(),
         }
     }
@@ -2077,6 +2156,45 @@ impl PqDstSigner {
                 let sig =
                     pq_sign_vote_mldsa(sk, strong_digest, strong).map_err(|e| e.to_string())?;
                 Ok((sig, None))
+            }
+            Self::MlDsa65(sk) => {
+                let sig =
+                    pq_sign_vote_mldsa65(sk, strong_digest, strong).map_err(|e| e.to_string())?;
+                Ok((sig, None))
+            }
+            Self::FnDsa512 { sk, seed } => {
+                let weak = savanna_weak_digest(strong_digest);
+                let msg: &[u8] = if strong {
+                    strong_digest.as_bytes()
+                } else {
+                    &weak
+                };
+                let mut mat = [0u8; 65];
+                mat[..32].copy_from_slice(seed);
+                mat[32..64].copy_from_slice(strong_digest.as_bytes());
+                mat[64] = u8::from(strong);
+                let sign_seed = sha256(&mat).0;
+                let sig = sk
+                    .sign_deterministic(msg, &[], &sign_seed)
+                    .map_err(|e| e.to_string())?;
+                Ok((PqQcVoteSignature::FnDsa512(sig.into_boxed()), None))
+            }
+            Self::FnDsa1024 { sk, seed } => {
+                let weak = savanna_weak_digest(strong_digest);
+                let msg: &[u8] = if strong {
+                    strong_digest.as_bytes()
+                } else {
+                    &weak
+                };
+                let mut mat = [0u8; 65];
+                mat[..32].copy_from_slice(seed);
+                mat[32..64].copy_from_slice(strong_digest.as_bytes());
+                mat[64] = u8::from(strong);
+                let sign_seed = sha256(&mat).0;
+                let sig = sk
+                    .sign_deterministic(msg, &[], &sign_seed)
+                    .map_err(|e| e.to_string())?;
+                Ok((PqQcVoteSignature::FnDsa1024(sig.into_boxed()), None))
             }
             Self::Lms { state, .. } => {
                 let leaf = reserved_leaf.ok_or_else(|| "missing reserved LMS leaf".to_owned())?;
@@ -2126,6 +2244,17 @@ fn build_pq_dst_policy(
             PqDstScheme::MlDsa87 => {
                 PqDstSigner::MlDsa(MlDsaSecretKey::generate_from_seed(&sk_seed))
             }
+            PqDstScheme::MlDsa65 => {
+                PqDstSigner::MlDsa65(MlDsa65SecretKey::generate_from_seed(&sk_seed))
+            }
+            PqDstScheme::FnDsa512 => PqDstSigner::FnDsa512 {
+                sk: FnDsa512SecretKey::generate_from_seed(&sk_seed),
+                seed: sk_seed,
+            },
+            PqDstScheme::FnDsa1024 => PqDstSigner::FnDsa1024 {
+                sk: FnDsa1024SecretKey::generate_from_seed(&sk_seed),
+                seed: sk_seed,
+            },
             PqDstScheme::Lms => {
                 let mut id = [0u8; 16];
                 id.copy_from_slice(&sha256(&[sk_seed.as_slice(), b"LMS_ID"].concat()).0[..16]);
@@ -2401,6 +2530,17 @@ pub fn run_pq_dst_simulation(cfg: &PqDstConfig) -> PqDstOutcome {
                             PqDstSigner::MlDsa(sk) => {
                                 pq_sign_vote_mldsa(sk, &wrong_digest, true).ok()
                             }
+                            PqDstSigner::MlDsa65(sk) => {
+                                pq_sign_vote_mldsa65(sk, &wrong_digest, true).ok()
+                            }
+                            PqDstSigner::FnDsa512 { sk, seed } => sk
+                                .sign_deterministic(wrong_digest.as_bytes(), &[], seed)
+                                .ok()
+                                .map(|s| PqQcVoteSignature::FnDsa512(s.into_boxed())),
+                            PqDstSigner::FnDsa1024 { sk, seed } => sk
+                                .sign_deterministic(wrong_digest.as_bytes(), &[], seed)
+                                .ok()
+                                .map(|s| PqQcVoteSignature::FnDsa1024(s.into_boxed())),
                             PqDstSigner::Lms { .. } => {
                                 // Use invalid signature bytes so honest leaf budget isn't wasted.
                                 Some(PqQcVoteSignature::LmsHss(vec![0xAAu8; 64]))

@@ -387,3 +387,40 @@ custom_features = ["pq_signatures", "pq_savanna_finality"]
 | [`docs/architecture.md`](../architecture.md) & [`docs/block-production.md`](../block-production.md) | Current Savanna `SB-01`–`SB-06` invariants, `FileSafetyStore` (`safety.dat`), `WTMsig`, and `antelope-node keygen`. |
 | [`docs/research/near-mpc-integration.md`](./near-mpc-integration.md) | Companion cross-chain MPC architecture defining the Stage 4 classical outbound signing boundary for external BTC/ETH/SOL chains. |
 | [`docs/roadmap.md`](../roadmap.md) | Phase 0–5 equivalence checklist and Track P1 prioritization. |
+
+---
+
+## 7. Track P1 Wave 3 Implementation Status & Verified `--release` Savanna Benchmarks
+
+Track P1 Wave 3 ships the full end-to-end post-quantum Savanna + MPC devnet stack strictly isolated behind `specs/pq-devnet.toml`, `PQ_SIGNATURES` / `PQ_SAVANNA_FINALITY`, and Modern Profile `(0, 1)` (preserving Non-Goal #2 with zero changes to `vaulta.toml`, `telos.toml`, `telos-testnet.toml`, `jungle4.toml`, `alcor-testnet.toml`, or Legacy Profile `(0, 0)`):
+
+### 7.1 Expanded Algorithm Suite (Zero `unsafe`, Pure Rust)
+
+| Scheme | Standard / Status | Public Key | Signature (`key_hint(32) \|\| sig`) | Wire Tag (Acct / Finalizer) | Host Intrinsic |
+| --- | --- | --- | --- | --- | --- |
+| **`ML-DSA-87`** | NIST FIPS 204 / CNSA 2.0 (Cat 5) | `2,592 B` | `4,659 B` (`4,627 B` raw) | `5` / `1` | `env.mldsa_verify` |
+| **`ML-DSA-65`** | NIST FIPS 204 (Cat 3) | `1,952 B` | `3,341 B` (`3,309 B` raw) | `7` / `3` | `env.mldsa_verify` |
+| **`FN-DSA-512`** | Draft FIPS 206 (`fn-dsa` v0.4, **devnet-only**) | `897 B` | `698 B` (`666 B` raw) | `8` / `4` | `env.fndsa_verify` |
+| **`FN-DSA-1024`** | Draft FIPS 206 (`fn-dsa` v0.4, **devnet-only**) | `1,793 B` | `1,312 B` (`1,280 B` raw) | `9` / `5` | `env.fndsa_verify` |
+| **`LMS / HSS`** | RFC 8554 / SP 800-208 (SHA-256) | `56 B` (`LMS`) | `1,964–3,020 B` (`H25 W8/W4`) | `6` / `2` | `env.lms_verify` |
+
+> **Experimental Guardrail for `FN-DSA` (`Falcon`):** `FN-DSA-512` and `FN-DSA-1024` are enabled **exclusively** on `specs/pq-devnet.toml` for Savanna fast-finality R&D and cross-ecosystem interoperability benchmarking until NIST finalizes FIPS 206.
+
+### 7.2 Measured `--release` 15-of-21 Savanna `PqQc` Performance (`antelope-finality`)
+
+Measured with `cargo test --release -p antelope-finality --test pqc_savanna_finality measure_15_of_21_pq_qc_sequential_parallel_and_gossip_cache_timings -- --nocapture` (20-iteration mean, full `fc::raw` `PqQc` encoding, `W = 21, T = 15`):
+
+| Scheme (15-of-21 `PqQc`) | Wire Size (`%` of `1 MiB`) | Cold Verify (1 core) | Cold Verify (Adaptive Parallel) | Live Hot Path (100% Gossip Cache Hit) | Pre-Verified `VerifiedPqQcProof` |
+| --- | --- | --- | --- | --- | --- |
+| **`FN-DSA-512`** | **`10,529 B`** (`10.28 KiB`, `1.00%`) | **`0.251 ms`** | **`0.258 ms`** | **`141.1 µs`** | **`95.7 µs`** |
+| **`FN-DSA-1024`** | **`19,739 B`** (`19.28 KiB`, `1.88%`) | **`0.521 ms`** | **`0.543 ms`** | **`254.2 µs`** | **`166.0 µs`** |
+| **`LMS H25 W8`** | **`29,549 B`** (`28.86 KiB`, `2.82%`) | `2.600 ms` | **`1.263 ms`** | **`37.4 µs`** | **`30.1 µs`** |
+| **`LMS H25 W4`** | **`45,389 B`** (`44.33 KiB`, `4.33%`) | **`0.345 ms`** | **`0.377 ms`** | **`42.9 µs`** | **`28.7 µs`** |
+| **`ML-DSA-65`** | **`50,174 B`** (`49.00 KiB`, `4.78%`) | `3.510 ms` | **`1.637 ms`** | **`165.9 µs`** | **`71.4 µs`** |
+| **`ML-DSA-87`** | **`69,944 B`** (`68.30 KiB`, `6.67%`) | `5.276 ms` | **`2.072 ms`** | **`222.8 µs`** | **`94.6 µs`** |
+
+### 7.3 Live Stack Components Delivered in Wave 3
+
+- **Finality & Chain Hot Path:** Opaque `VerifiedPqQcProof`, gossip-vote cache verification (`try_verify_incoming_pq_qc_from_votes` & `verify_incoming_pq_qc_using_cache`), cost-aware `verify_pq_qc_parallel` (`std::thread::scope`, zero nested Rayon), sound off-thread PQ tx verification (`PreRecoveryPool::pre_verify_*_with_pq` with live `eosio::updateauth` authority re-validation), and live `BlockExtension::PqQuorumCertificate` (ID `4`) production/apply/rollback in `SavannaChainController`.
+- **Node & Browser Light Client:** `CorePqSavannaLightClient` (`antelope-light-wasm`, `1.11 MiB` raw `wasm32` release binary) with two-step `SavannaActionProof` verification; `antelope-node keygen --type mldsa65|fndsa512|fndsa1024`; `NetMessage::PqVote` (variant `14`, gated on `PQ_SAVANNA_FINALITY`), `PqFinalizerVoterPool<FileSafetyStore>` (`safety.dat` v2 `SB-04`), `PqSavannaForkTracker`, and `AHAM02` hybrid `X25519MLKEM768` `[ha_mesh]` transport (auto-negotiating with `AHAM01`).
+- **MPC Companion (`antelope-mpc`):** `AMPC02` hybrid `X25519MLKEM768` + pinned Ed25519 forward-secret peer transport (default outbound in `net_node`, auto-negotiating with `AMPC01`) and `PqSavannaMpcObserver` (backed by `CorePqSavannaLightClient` alongside untouched classical BLS `SavannaMpcObserver`).

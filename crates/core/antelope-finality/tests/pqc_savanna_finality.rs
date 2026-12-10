@@ -1319,3 +1319,513 @@ fn crashable_pq_safety_store_matches_production_monotonicity_and_clamp_contract(
         })
     );
 }
+
+#[test]
+fn verified_pq_qc_proof_gossip_cache_parallel_verify_and_five_field_tamper_rejection() {
+    use antelope_crypto::{FnDsa512SecretKey, MlDsa65SecretKey};
+    use antelope_finality::{
+        pq_sign_vote_fndsa512, pq_sign_vote_mldsa65, verify_pq_qc_parallel,
+        verify_pq_qc_returning_proof, verify_pq_qc_sequential, verify_pq_qc_with_proof,
+    };
+
+    // Build a 21-finalizer FN-DSA-512 policy (W=21, T=15) and an alternate ML-DSA-65 policy.
+    let mut f512_fins = Vec::new();
+    let mut f512_sks = Vec::new();
+    for i in 0..21u8 {
+        let sk = FnDsa512SecretKey::generate_from_seed(
+            &sha256(&[b"F512_FIN".as_slice(), &[i]].concat()).0,
+        );
+        f512_fins.push(PqFinalizerAuthority {
+            description: format!("fndsa512-{i}"),
+            weight: 1,
+            public_key: WireFinalizerPublicKey::FnDsa512(sk.public_key().into_boxed()),
+        });
+        f512_sks.push(sk);
+    }
+    let f512_policy = Arc::new(PqFinalizerPolicy {
+        generation: 1,
+        threshold: 15,
+        finalizers: f512_fins,
+    });
+    assert_eq!(f512_policy.validate().unwrap().threshold, 15);
+
+    let mut m65_fins = Vec::new();
+    let mut m65_sks = Vec::new();
+    for i in 0..21u8 {
+        let sk = MlDsa65SecretKey::generate_from_seed(
+            &sha256(&[b"M65_FIN".as_slice(), &[i]].concat()).0,
+        );
+        m65_fins.push(PqFinalizerAuthority {
+            description: format!("mldsa65-{i}"),
+            weight: 1,
+            public_key: WireFinalizerPublicKey::MlDsa65(sk.public_key().into_boxed()),
+        });
+        m65_sks.push(sk);
+    }
+    let m65_policy = Arc::new(PqFinalizerPolicy {
+        generation: 2,
+        threshold: 15,
+        finalizers: m65_fins,
+    });
+    assert_eq!(m65_policy.validate().unwrap().threshold, 15);
+
+    let b10 = make_block_ref(10, 200, 10);
+    let mut agg_local =
+        AggregatingPqQc::new(b10.finality_digest, Arc::clone(&f512_policy), None).unwrap();
+    let mut agg_peer =
+        AggregatingPqQc::new(b10.finality_digest, Arc::clone(&f512_policy), None).unwrap();
+
+    // Producer collects 15 votes; peer only saw 14 of those 15 votes via gossip.
+    for (i, sk) in f512_sks.iter().enumerate().take(15) {
+        let sig = pq_sign_vote_fndsa512(sk, &b10.finality_digest, true).unwrap();
+        let vote = PqVoteMessage {
+            block_id: b10.block_id,
+            strong: true,
+            key_hint: f512_policy.finalizers[i].key_hint(),
+            signature: sig,
+        };
+        agg_local.ingest_vote(&vote).unwrap();
+        if i < 14 {
+            agg_peer.ingest_vote(&vote).unwrap();
+        }
+    }
+
+    let (qc, local_proof) = agg_local
+        .extract_best_pq_qc_with_proof(10)
+        .unwrap()
+        .expect("local FN-DSA-512 QC + proof");
+    assert_eq!(local_proof.block_num(), 10);
+    assert_eq!(local_proof.finality_digest(), b10.finality_digest);
+
+    // Parallel & sequential verification agree and succeed.
+    verify_pq_qc_sequential(&qc, &f512_policy, None, &b10.finality_digest).unwrap();
+    verify_pq_qc_parallel(&qc, &f512_policy, None, &b10.finality_digest).unwrap();
+    verify_pq_qc_with_proof(
+        &qc,
+        &f512_policy,
+        None,
+        &b10.finality_digest,
+        Some(&local_proof),
+    )
+    .unwrap();
+
+    // Local aggregator hits 100% gossip cache (0 PQ re-verifies).
+    let hit_proof = agg_local
+        .try_verify_incoming_pq_qc_from_votes(&qc)
+        .unwrap()
+        .expect("100% gossip hit");
+    assert_eq!(hit_proof, local_proof);
+
+    // Peer with 14/15 cached votes returns None from full-hit check, and partial-cache verifies ONLY 1 sig!
+    assert!(
+        agg_peer
+            .try_verify_incoming_pq_qc_from_votes(&qc)
+            .unwrap()
+            .is_none()
+    );
+    let (peer_proof, cache_hits, uncached_verified) =
+        agg_peer.verify_incoming_pq_qc_using_cache(&qc).unwrap();
+    assert_eq!(cache_hits, 14);
+    assert_eq!(uncached_verified, 1);
+    assert_eq!(peer_proof, local_proof);
+
+    // Tamper ALL 5 bound fields of VerifiedPqQcProof -> matches MUST return false and
+    // verify_pq_qc_with_proof MUST fall back fail-closed!
+    // 1. Different block_num:
+    let mut wrong_bn_qc = qc.clone();
+    wrong_bn_qc.block_num = 11;
+    assert!(
+        !local_proof
+            .matches(&wrong_bn_qc, &f512_policy, None, &b10.finality_digest)
+            .unwrap()
+    );
+    // 2. Different finality_digest:
+    let wrong_digest = sha256(b"wrong-digest");
+    assert!(
+        !local_proof
+            .matches(&qc, &f512_policy, None, &wrong_digest)
+            .unwrap()
+    );
+    assert!(
+        verify_pq_qc_with_proof(&qc, &f512_policy, None, &wrong_digest, Some(&local_proof))
+            .is_err()
+    );
+    // 3. Different active_policy:
+    assert!(
+        !local_proof
+            .matches(&qc, &m65_policy, None, &b10.finality_digest)
+            .unwrap()
+    );
+    assert!(
+        verify_pq_qc_with_proof(
+            &qc,
+            &m65_policy,
+            None,
+            &b10.finality_digest,
+            Some(&local_proof)
+        )
+        .is_err()
+    );
+    // 4. Different pending_policy (Some vs None):
+    assert!(
+        !local_proof
+            .matches(&qc, &f512_policy, Some(&m65_policy), &b10.finality_digest)
+            .unwrap()
+    );
+    assert!(
+        verify_pq_qc_with_proof(
+            &qc,
+            &f512_policy,
+            Some(&m65_policy),
+            &b10.finality_digest,
+            Some(&local_proof)
+        )
+        .is_err()
+    );
+    // 5. 1-bit signature tamper inside PqQc:
+    let mut tampered_qc = qc.clone();
+    if let PqQcVoteSignature::FnDsa512(ref mut bytes) = tampered_qc.signatures[7].signature {
+        bytes[100] ^= 0x01;
+    }
+    assert!(
+        !local_proof
+            .matches(&tampered_qc, &f512_policy, None, &b10.finality_digest)
+            .unwrap()
+    );
+    assert!(matches!(
+        verify_pq_qc_with_proof(
+            &tampered_qc,
+            &f512_policy,
+            None,
+            &b10.finality_digest,
+            Some(&local_proof)
+        ),
+        Err(FinalityError::InvalidQcSignature { block_num: 10 })
+    ));
+    assert!(matches!(
+        agg_peer.verify_incoming_pq_qc_using_cache(&tampered_qc),
+        Err(FinalityError::InvalidQcSignature { block_num: 10 })
+    ));
+
+    // Also verify ML-DSA-65 15-of-21 parallel verification + proof minting!
+    let mut agg_m65 =
+        AggregatingPqQc::new(b10.finality_digest, Arc::clone(&m65_policy), None).unwrap();
+    for (i, sk) in m65_sks.iter().enumerate().take(15) {
+        let sig = pq_sign_vote_mldsa65(sk, &b10.finality_digest, true).unwrap();
+        agg_m65
+            .ingest_vote(&PqVoteMessage {
+                block_id: b10.block_id,
+                strong: true,
+                key_hint: m65_policy.finalizers[i].key_hint(),
+                signature: sig,
+            })
+            .unwrap();
+    }
+    let m65_qc = agg_m65.extract_best_pq_qc(10).unwrap().unwrap();
+    let m65_proof =
+        verify_pq_qc_returning_proof(&m65_qc, &m65_policy, None, &b10.finality_digest).unwrap();
+    verify_pq_qc_with_proof(
+        &m65_qc,
+        &m65_policy,
+        None,
+        &b10.finality_digest,
+        Some(&m65_proof),
+    )
+    .unwrap();
+}
+
+#[test]
+fn pq_dst_21_finalizer_bls_to_fndsa512_and_bls_to_mldsa65_hot_swap_zero_violations() {
+    let mut f512_cfg = PqDstConfig::default_21_fndsa512(0x512_2026);
+    let mut f1024_cfg = PqDstConfig::default_21_fndsa1024(0x1024_2026);
+    if cfg!(debug_assertions) {
+        // Keep debug builds snappy (<5s) while exercising full 21-finalizer committees in --release.
+        f512_cfg.num_finalizers = 7;
+        f512_cfg.quorum_threshold = 5;
+        f512_cfg.num_byzantine = 1;
+        f512_cfg.blocks = 12;
+        f1024_cfg.num_finalizers = 5;
+        f1024_cfg.quorum_threshold = 4;
+        f1024_cfg.num_byzantine = 1;
+        f1024_cfg.blocks = 12;
+    }
+    for (label, cfg) in [
+        ("ML-DSA-65", PqDstConfig::default_21_mldsa65(0x65_2026)),
+        ("FN-DSA-512", f512_cfg),
+        ("FN-DSA-1024", f1024_cfg),
+    ] {
+        let run1 = run_pq_dst_simulation(&cfg);
+        let run2 = run_pq_dst_simulation(&cfg);
+        assert_eq!(
+            run1, run2,
+            "{label} DST simulation must be 100% deterministic"
+        );
+        assert!(
+            run1.safety_violations.is_empty(),
+            "{label} DST safety violations: {:?}",
+            run1.safety_violations
+        );
+        assert_eq!(run1.policy_promotions, 1, "{label} must promote BLS -> PQ");
+        assert!(run1.dual_policy_qcs_verified >= 2, "{label} dual QCs");
+        assert!(run1.pure_pq_qcs_verified >= 2, "{label} pure PQ QCs");
+        assert!(
+            run1.equivocations_rejected > 0,
+            "{label} Byzantine rejections"
+        );
+        assert!(
+            run1.malformed_qcs_rejected > 0,
+            "{label} SB-01/SB-02 rejections"
+        );
+        assert_eq!(run1.final_active_policy_generation, 2);
+    }
+}
+
+#[test]
+fn measure_15_of_21_pq_qc_sequential_parallel_and_gossip_cache_timings() {
+    use std::time::Instant;
+
+    use antelope_crypto::{
+        FnDsa512SecretKey, FnDsa1024SecretKey, LmotsParam, LmsTreeParam, MlDsa65SecretKey,
+        build_single_leaf_lms_proof,
+    };
+    use antelope_finality::{
+        pq_sign_vote_fndsa512, pq_sign_vote_fndsa1024, pq_sign_vote_mldsa65, verify_pq_qc_parallel,
+        verify_pq_qc_sequential, verify_pq_qc_with_proof,
+    };
+    use antelope_primitives::FcEncode;
+
+    let digest = sha256(b"BENCH_15_OF_21_SAVANNA_PQ_QC_FINALITY_DIGEST");
+    let block_ref = make_block_ref(500, 5_000, 0x77);
+    let iters: u32 = if cfg!(debug_assertions) { 2 } else { 20 };
+
+    let measure_scheme = |label: &str,
+                          policy: Arc<PqFinalizerPolicy>,
+                          votes: Vec<PqVoteMessage>| {
+        let mut agg = AggregatingPqQc::new(digest, Arc::clone(&policy), None).expect("agg");
+        for v in &votes {
+            agg.ingest_vote(v).expect("ingest vote");
+        }
+        let (qc, proof) = agg
+            .extract_best_pq_qc_with_proof(block_ref.block_num)
+            .expect("extract")
+            .expect("quorum met");
+        let wire_bytes = qc.to_fc_bytes().expect("fc encode PqQc").len();
+
+        // Warmup
+        verify_pq_qc_sequential(&qc, &policy, None, &digest).unwrap();
+        verify_pq_qc_parallel(&qc, &policy, None, &digest).unwrap();
+
+        let t_seq = Instant::now();
+        for _ in 0..iters {
+            verify_pq_qc_sequential(&qc, &policy, None, &digest).unwrap();
+        }
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1_000.0 / f64::from(iters);
+
+        let t_par = Instant::now();
+        for _ in 0..iters {
+            verify_pq_qc_parallel(&qc, &policy, None, &digest).unwrap();
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1_000.0 / f64::from(iters);
+
+        let t_cache = Instant::now();
+        for _ in 0..iters {
+            let p = agg
+                .try_verify_incoming_pq_qc_from_votes(&qc)
+                .unwrap()
+                .expect("100% cache hit");
+            assert_eq!(p, proof);
+        }
+        let cache_us = t_cache.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
+
+        let t_proof = Instant::now();
+        for _ in 0..iters {
+            verify_pq_qc_with_proof(&qc, &policy, None, &digest, Some(&proof)).unwrap();
+        }
+        let proof_us = t_proof.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
+
+        eprintln!(
+            "{label:<16} | {wire_bytes:>6} B ({:>5.2} KiB, {:>4.2}% 1MiB) | 1c: {seq_ms:>6.3} ms | par: {par_ms:>6.3} ms | cache-hit: {cache_us:>6.1} us | proof: {proof_us:>5.1} us",
+            wire_bytes as f64 / 1024.0,
+            wire_bytes as f64 * 100.0 / 1_048_576.0,
+        );
+    };
+
+    // 1. FN-DSA-512
+    {
+        let sks: Vec<FnDsa512SecretKey> = (0..21u8)
+            .map(|i| {
+                FnDsa512SecretKey::generate_from_seed(
+                    &sha256(&[b"B_F512".as_slice(), &[i]].concat()).0,
+                )
+            })
+            .collect();
+        let pol = Arc::new(PqFinalizerPolicy {
+            generation: 1,
+            threshold: 15,
+            finalizers: sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| PqFinalizerAuthority {
+                    description: format!("f512-{i}"),
+                    weight: 1,
+                    public_key: WireFinalizerPublicKey::FnDsa512(sk.public_key().into_boxed()),
+                })
+                .collect(),
+        });
+        let votes = sks
+            .iter()
+            .enumerate()
+            .take(15)
+            .map(|(i, sk)| PqVoteMessage {
+                block_id: block_ref.block_id,
+                strong: true,
+                key_hint: pol.finalizers[i].key_hint(),
+                signature: pq_sign_vote_fndsa512(sk, &digest, true).unwrap(),
+            })
+            .collect();
+        measure_scheme("FN-DSA-512", pol, votes);
+    }
+
+    // 2. FN-DSA-1024
+    {
+        let sks: Vec<FnDsa1024SecretKey> = (0..21u8)
+            .map(|i| {
+                FnDsa1024SecretKey::generate_from_seed(
+                    &sha256(&[b"B_F1024".as_slice(), &[i]].concat()).0,
+                )
+            })
+            .collect();
+        let pol = Arc::new(PqFinalizerPolicy {
+            generation: 1,
+            threshold: 15,
+            finalizers: sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| PqFinalizerAuthority {
+                    description: format!("f1024-{i}"),
+                    weight: 1,
+                    public_key: WireFinalizerPublicKey::FnDsa1024(sk.public_key().into_boxed()),
+                })
+                .collect(),
+        });
+        let votes = sks
+            .iter()
+            .enumerate()
+            .take(15)
+            .map(|(i, sk)| PqVoteMessage {
+                block_id: block_ref.block_id,
+                strong: true,
+                key_hint: pol.finalizers[i].key_hint(),
+                signature: pq_sign_vote_fndsa1024(sk, &digest, true).unwrap(),
+            })
+            .collect();
+        measure_scheme("FN-DSA-1024", pol, votes);
+    }
+
+    // 3. LMS H25 W8 & 4. LMS H25 W4 (using single-leaf proof helper for instant H25 setup)
+    for (label, ots) in [
+        ("LMS H25 W8", LmotsParam::Sha256N32W8),
+        ("LMS H25 W4", LmotsParam::Sha256N32W4),
+    ] {
+        let param_set = LmsParamSet::new(LmsTreeParam::H25, ots);
+        let mut fins = Vec::with_capacity(21);
+        let mut votes = Vec::with_capacity(15);
+        for i in 0..21u8 {
+            let seed = sha256(&[label.as_bytes(), &[i]].concat()).0;
+            let mut tree_id = [0u8; 16];
+            tree_id.copy_from_slice(&seed[..16]);
+            let (pk, sig) =
+                build_single_leaf_lms_proof(&seed, tree_id, param_set, digest.as_bytes());
+            let fin = PqFinalizerAuthority {
+                description: format!("{label}-{i}"),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::LmsHss(pk.to_bytes().to_vec()),
+            };
+            if i < 15 {
+                votes.push(PqVoteMessage {
+                    block_id: block_ref.block_id,
+                    strong: true,
+                    key_hint: fin.key_hint(),
+                    signature: PqQcVoteSignature::LmsHss(sig.to_bytes()),
+                });
+            }
+            fins.push(fin);
+        }
+        let pol = Arc::new(PqFinalizerPolicy {
+            generation: 1,
+            threshold: 15,
+            finalizers: fins,
+        });
+        measure_scheme(label, pol, votes);
+    }
+
+    // 5. ML-DSA-65
+    {
+        let sks: Vec<MlDsa65SecretKey> = (0..21u8)
+            .map(|i| {
+                MlDsa65SecretKey::generate_from_seed(
+                    &sha256(&[b"B_M65".as_slice(), &[i]].concat()).0,
+                )
+            })
+            .collect();
+        let pol = Arc::new(PqFinalizerPolicy {
+            generation: 1,
+            threshold: 15,
+            finalizers: sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| PqFinalizerAuthority {
+                    description: format!("m65-{i}"),
+                    weight: 1,
+                    public_key: WireFinalizerPublicKey::MlDsa65(sk.public_key().into_boxed()),
+                })
+                .collect(),
+        });
+        let votes = sks
+            .iter()
+            .enumerate()
+            .take(15)
+            .map(|(i, sk)| PqVoteMessage {
+                block_id: block_ref.block_id,
+                strong: true,
+                key_hint: pol.finalizers[i].key_hint(),
+                signature: pq_sign_vote_mldsa65(sk, &digest, true).unwrap(),
+            })
+            .collect();
+        measure_scheme("ML-DSA-65", pol, votes);
+    }
+
+    // 6. ML-DSA-87
+    {
+        let sks: Vec<MlDsaSecretKey> = (0..21u8)
+            .map(|i| {
+                MlDsaSecretKey::generate_from_seed(&sha256(&[b"B_M87".as_slice(), &[i]].concat()).0)
+            })
+            .collect();
+        let pol = Arc::new(PqFinalizerPolicy {
+            generation: 1,
+            threshold: 15,
+            finalizers: sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| PqFinalizerAuthority {
+                    description: format!("m87-{i}"),
+                    weight: 1,
+                    public_key: WireFinalizerPublicKey::MlDsa87(sk.public_key().into_boxed()),
+                })
+                .collect(),
+        });
+        let votes = sks
+            .iter()
+            .enumerate()
+            .take(15)
+            .map(|(i, sk)| PqVoteMessage {
+                block_id: block_ref.block_id,
+                strong: true,
+                key_hint: pol.finalizers[i].key_hint(),
+                signature: pq_sign_vote_mldsa(sk, &digest, true).unwrap(),
+            })
+            .collect();
+        measure_scheme("ML-DSA-87", pol, votes);
+    }
+}

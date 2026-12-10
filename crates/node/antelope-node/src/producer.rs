@@ -19,15 +19,23 @@ use std::sync::{Arc, Mutex};
 
 use antelope_chain::{PreRecoveredTx, packed_transaction_sha256, verify_block_body_integrity};
 
-use antelope_crypto::{BlsPublicKey, BlsSignature};
+use antelope_crypto::{
+    BlsPublicKey, BlsSignature, FnDsa512SecretKey, FnDsa1024SecretKey, LmsSecretState,
+    MlDsa65SecretKey, MlDsaSecretKey, savanna_weak_digest,
+};
 use antelope_finality::{
-    AggregatingQc, BlsSecretKey, FileSafetyStore, FinalityError, FinalizerVoteSigner, QcClaim,
-    SafetyStore, SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VerifiedQcProof,
-    VoteIngestOutcome, VoteMessage as FinalityVoteMessage,
+    AggregatingPqQc, AggregatingQc, BlockRef, BlsSecretKey, FileSafetyStore, FinalityCore,
+    FinalityError, FinalizerSafetyInfo, FinalizerVoteSigner, PqFinalizerKeyId, PqFinalizerPolicy,
+    PqLeafState, PqSafetyRecord, PqSafetyStore, PqVoteMessage, QcClaim, SafetyStore,
+    SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VerifiedPqQcProof,
+    VerifiedQcProof, VoteDecision, VoteIngestOutcome, VoteMessage as FinalityVoteMessage,
+    decide_vote_for_core, pq_sign_vote_bls, pq_sign_vote_fndsa512, pq_sign_vote_fndsa1024,
+    pq_sign_vote_mldsa, pq_sign_vote_mldsa65,
 };
 use antelope_primitives::{
-    BlockExtension, BlockSlot, Checksum256, FcDecode, FcEncode, Name, PackedTransaction, Qc,
-    SavannaValidState, SignedBlock, TimingSpec, WireBlsPublicKey, WireBlsSignature,
+    BlockExtension, BlockSlot, Checksum256, FcDecode, FcEncode, Name, PackedTransaction, PqQc,
+    PqQcVoteSignature, Qc, SavannaValidState, SignedBlock, TimingSpec, WireBlsPublicKey,
+    WireBlsSignature, WireFinalizerPublicKey,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -488,6 +496,19 @@ pub fn extract_qc_from_signed_block(block: &SignedBlock) -> Option<Qc> {
     for ext in &block.block_extensions {
         if let Ok(BlockExtension::QuorumCertificate(qc_ext)) = BlockExtension::from_extension(ext) {
             return Some(qc_ext.qc);
+        }
+    }
+    None
+}
+
+/// Extracts an optional Post-Quantum Savanna [`PqQc`] (`BlockExtension::PqQuorumCertificate`,
+/// ID `4`) from a signed block.
+#[must_use]
+pub fn extract_pq_qc_from_signed_block(block: &SignedBlock) -> Option<PqQc> {
+    for ext in &block.block_extensions {
+        if let Ok(BlockExtension::PqQuorumCertificate(pq_ext)) = BlockExtension::from_extension(ext)
+        {
+            return Some(pq_ext.qc);
         }
     }
     None
@@ -1975,6 +1996,51 @@ impl FinalizerVoteSigner for PauseCheckedVoteSigner {
     }
 }
 
+impl<S: PqSafetyStore> PqSafetyStore for SharedSafetyStore<S> {
+    fn load_pq(
+        &self,
+        key_id: &PqFinalizerKeyId,
+    ) -> Result<Option<PqSafetyRecord>, SafetyStoreError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.load_pq(key_id)
+    }
+
+    fn persist_pq_before_vote(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        record: &PqSafetyRecord,
+    ) -> Result<(), SafetyStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.persist_pq_before_vote(key_id, record)
+    }
+
+    fn apply_crash_jump_stride(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        stride: u64,
+    ) -> Result<PqLeafState, SafetyStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.apply_crash_jump_stride(key_id, stride)
+    }
+
+    fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.leaves_remaining(key_id)
+    }
+}
+
 /// Manages `0..N` local BLS12-381 Savanna finalizer voting engines sharing a single durable
 /// [`SafetyStore`] (`SB-04` persist-before-vote + `maybe_update_fsi_from_qc` restart guard).
 pub struct FinalizerVoterPool<S: SafetyStore> {
@@ -2232,6 +2298,458 @@ pub struct VoteRound {
     pub fast_forwarded: bool,
     /// Keys that cast no vote (or were not fast-forwarded) this round, with the reason.
     pub failures: Vec<(Option<BlsPublicKey>, FinalityError)>,
+}
+
+// ============================================================================
+// Active Post-Quantum Savanna Finalizer Pool & Fork Tracker (`PQ_SAVANNA_FINALITY`)
+// ============================================================================
+
+/// Local Post-Quantum (or transition BLS12-381) Savanna finalizer signing key.
+pub enum PqFinalizerSigner {
+    /// Classical BLS12-381 finalizer key (used during live BLS -> PQ dual-policy cutover).
+    Bls(BlsSecretKey),
+    /// FIPS 204 `ML-DSA-87` (CNSA 2.0 Category 5) stateless finalizer key.
+    MlDsa87(Box<MlDsaSecretKey>),
+    /// FIPS 204 `ML-DSA-65` (NIST Category 3) stateless finalizer key.
+    MlDsa65(Box<MlDsa65SecretKey>),
+    /// Experimental Draft FIPS 206 `FN-DSA-512` (Falcon-512, devnet-only) stateless finalizer key.
+    FnDsa512(Box<FnDsa512SecretKey>),
+    /// Experimental Draft FIPS 206 `FN-DSA-1024` (Falcon-1024, devnet-only) stateless finalizer key.
+    FnDsa1024(Box<FnDsa1024SecretKey>),
+    /// Stateful hash-based RFC 8554 `LMS` finalizer key (strict `SB-04` leaf reservation required).
+    Lms(Box<LmsSecretState>),
+}
+
+impl fmt::Debug for PqFinalizerSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bls(_) => f.write_str("PqFinalizerSigner::Bls(<redacted>)"),
+            Self::MlDsa87(_) => f.write_str("PqFinalizerSigner::MlDsa87(<redacted>)"),
+            Self::MlDsa65(_) => f.write_str("PqFinalizerSigner::MlDsa65(<redacted>)"),
+            Self::FnDsa512(_) => f.write_str("PqFinalizerSigner::FnDsa512(<redacted>)"),
+            Self::FnDsa1024(_) => f.write_str("PqFinalizerSigner::FnDsa1024(<redacted>)"),
+            Self::Lms(s) => f
+                .debug_struct("PqFinalizerSigner::Lms")
+                .field("next_leaf_index", &s.next_leaf_index())
+                .field("max_leaves", &s.max_leaves())
+                .finish(),
+        }
+    }
+}
+
+impl PqFinalizerSigner {
+    /// Returns the wire [`WireFinalizerPublicKey`] matching this signer.
+    #[must_use]
+    pub fn wire_public_key(&self) -> WireFinalizerPublicKey {
+        match self {
+            Self::Bls(sk) => WireFinalizerPublicKey::Bls(sk.public_key().0),
+            Self::MlDsa87(sk) => {
+                WireFinalizerPublicKey::MlDsa87(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::MlDsa65(sk) => {
+                WireFinalizerPublicKey::MlDsa65(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::FnDsa512(sk) => {
+                WireFinalizerPublicKey::FnDsa512(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::FnDsa1024(sk) => {
+                WireFinalizerPublicKey::FnDsa1024(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::Lms(st) => WireFinalizerPublicKey::LmsHss(st.public_key().to_bytes().to_vec()),
+        }
+    }
+
+    /// Returns `SHA-256(public_key_bytes)` key hint identifying this finalizer on the wire.
+    #[must_use]
+    pub fn key_hint(&self) -> [u8; 32] {
+        self.wire_public_key().key_hint()
+    }
+
+    /// Returns the canonical `safety.dat` v2 [`PqFinalizerKeyId`].
+    #[must_use]
+    pub fn key_id(&self) -> PqFinalizerKeyId {
+        PqFinalizerKeyId::from_wire_public_key(&self.wire_public_key())
+    }
+
+    /// Returns total one-time leaf capacity (`> 0` for stateful `LMS`; `0` for stateless schemes).
+    #[must_use]
+    pub fn max_leaves(&self) -> u64 {
+        match self {
+            Self::Lms(st) => st.max_leaves(),
+            _ => 0,
+        }
+    }
+
+    fn sign_vote(
+        &mut self,
+        strong_digest: &Checksum256,
+        strong: bool,
+        reserved_leaf: Option<u64>,
+    ) -> Result<PqQcVoteSignature, FinalityError> {
+        match self {
+            Self::Bls(sk) => pq_sign_vote_bls(sk.as_bytes(), strong_digest, strong),
+            Self::MlDsa87(sk) => pq_sign_vote_mldsa(sk, strong_digest, strong),
+            Self::MlDsa65(sk) => pq_sign_vote_mldsa65(sk, strong_digest, strong),
+            Self::FnDsa512(sk) => pq_sign_vote_fndsa512(sk, strong_digest, strong),
+            Self::FnDsa1024(sk) => pq_sign_vote_fndsa1024(sk, strong_digest, strong),
+            Self::Lms(st) => {
+                let q = reserved_leaf.ok_or_else(|| {
+                    FinalityError::Safety(SafetyStoreError::MonotonicityViolation {
+                        detail: "stateful LMS vote signing requires SB-04 pre-reserved leaf index"
+                            .into(),
+                    })
+                })?;
+                let sig = if strong {
+                    st.sign_at_leaf(q, strong_digest.as_bytes())
+                } else {
+                    let weak_msg = savanna_weak_digest(strong_digest);
+                    st.sign_at_leaf(q, &weak_msg)
+                }
+                .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+                Ok(PqQcVoteSignature::LmsHss(sig.to_bytes()))
+            }
+        }
+    }
+}
+
+struct PqVoterEntry {
+    signer: PqFinalizerSigner,
+    key_id: PqFinalizerKeyId,
+    key_hint: [u8; 32],
+    safety: FinalizerSafetyInfo,
+}
+
+/// Manages `0..N` local Post-Quantum Savanna finalizer voters sharing a single `SB-04`
+/// `safety.dat` v2 [`PqSafetyStore`] (enforcing strict persist-before-vote monotonicity for both
+/// Savanna BFT `last_vote`/`lock` AND stateful `LMS` one-time leaf indices).
+pub struct PqFinalizerVoterPool<S: PqSafetyStore> {
+    shared_store: SharedSafetyStore<S>,
+    voters: Vec<PqVoterEntry>,
+}
+
+impl PqFinalizerVoterPool<FileSafetyStore> {
+    /// Opens `safety_path` (`safety.dat` v2) and initializes one voter per configured PQ signer.
+    pub fn open_file_backed(
+        safety_path: &Path,
+        allow_non_durable_dev: bool,
+        initial_lock: BlockRef,
+        signers: Vec<PqFinalizerSigner>,
+    ) -> Result<Self> {
+        let store = if allow_non_durable_dev {
+            FileSafetyStore::open_without_dir_sync_for_dev(safety_path)
+        } else {
+            FileSafetyStore::open(safety_path)
+        }
+        .with_context(|| {
+            format!(
+                "failed opening PQ Savanna finalizer safety store at {}",
+                safety_path.display()
+            )
+        })?;
+        Self::new_with_store(store, initial_lock, signers)
+            .context("failed initializing PqFinalizerVoterPool")
+    }
+}
+
+impl<S: PqSafetyStore> PqFinalizerVoterPool<S> {
+    /// Initializes a PQ finalizer voter pool backed by `store`, restoring any previously persisted
+    /// `safety.dat` v2 watermarks per key before allowing any vote.
+    pub fn new_with_store(
+        store: S,
+        initial_lock: BlockRef,
+        signers: Vec<PqFinalizerSigner>,
+    ) -> Result<Self, FinalityError> {
+        let shared_store = SharedSafetyStore::new(store);
+        let mut voters = Vec::with_capacity(signers.len());
+        for mut signer in signers {
+            let key_id = signer.key_id();
+            let key_hint = signer.key_hint();
+            let persisted = shared_store.load_pq(&key_id)?;
+            let safety = match persisted {
+                Some(rec) => {
+                    if let PqFinalizerSigner::Lms(st) = &mut signer
+                        && rec.leaf_state.next_leaf_index > st.next_leaf_index()
+                    {
+                        let delta = rec.leaf_state.next_leaf_index - st.next_leaf_index();
+                        st.advance_leaf_stride(delta);
+                    }
+                    rec.safety
+                }
+                None => FinalizerSafetyInfo {
+                    last_vote: None,
+                    lock: Some(initial_lock.clone()),
+                    other_branch_latest_time: BlockSlot::ZERO,
+                },
+            };
+            voters.push(PqVoterEntry {
+                signer,
+                key_id,
+                key_hint,
+                safety,
+            });
+        }
+        Ok(Self {
+            shared_store,
+            voters,
+        })
+    }
+
+    /// Returns the number of configured local PQ finalizer signers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.voters.len()
+    }
+
+    /// Returns `true` iff no local PQ finalizer signers are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.voters.is_empty()
+    }
+
+    /// Returns a handle to the underlying shared [`PqSafetyStore`].
+    #[must_use]
+    pub const fn shared_store(&self) -> &SharedSafetyStore<S> {
+        &self.shared_store
+    }
+
+    /// Evaluates Savanna voting rules for every local PQ signer participating in `active_policy`
+    /// or `pending_policy`, strictly persisting `safety.dat` v2 (`SB-04`) BEFORE signing any vote.
+    pub fn on_block_accepted(
+        &mut self,
+        candidate: &BlockRef,
+        candidate_core: &FinalityCore,
+        active_policy: &PqFinalizerPolicy,
+        pending_policy: Option<&PqFinalizerPolicy>,
+    ) -> Result<Vec<PqVoteMessage>, FinalityError> {
+        if self.voters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut votes = Vec::new();
+        for entry in &mut self.voters {
+            let in_active = active_policy
+                .finalizers
+                .iter()
+                .any(|f| f.key_hint() == entry.key_hint);
+            let in_pending = pending_policy
+                .is_some_and(|p| p.finalizers.iter().any(|f| f.key_hint() == entry.key_hint));
+            if !in_active && !in_pending {
+                continue;
+            }
+            let eval = decide_vote_for_core(&entry.safety, candidate, candidate_core);
+            let strong = match eval.decision {
+                VoteDecision::Strong => true,
+                VoteDecision::Weak => false,
+                VoteDecision::NoVote => continue,
+            };
+            // SB-04 strict durability barrier BEFORE signing:
+            let max_leaves = entry.signer.max_leaves();
+            let reserved_leaf = if max_leaves > 0 {
+                let q = self.shared_store.reserve_pq_leaf_before_vote(
+                    &entry.key_id,
+                    &eval.updated_fsi,
+                    max_leaves,
+                )?;
+                Some(q)
+            } else {
+                let rec = PqSafetyRecord {
+                    safety: eval.updated_fsi.clone(),
+                    leaf_state: PqLeafState::stateless(),
+                };
+                self.shared_store
+                    .persist_pq_before_vote(&entry.key_id, &rec)?;
+                None
+            };
+            entry.safety = eval.updated_fsi;
+            let signature =
+                entry
+                    .signer
+                    .sign_vote(&candidate.finality_digest, strong, reserved_leaf)?;
+            votes.push(PqVoteMessage {
+                block_id: candidate.block_id,
+                strong,
+                key_hint: entry.key_hint,
+                signature,
+            });
+        }
+        Ok(votes)
+    }
+}
+
+struct PqForkBlockEntry {
+    block_num: u32,
+    previous: Checksum256,
+    aggregating_qc: AggregatingPqQc,
+}
+
+/// Live multi-block Post-Quantum Savanna vote aggregator and gossip-verification cache tracker.
+///
+/// Tracks per-block [`AggregatingPqQc`] state, boundedly buffers out-of-order early PQ votes until
+/// their block arrives, emits opaque [`VerifiedPqQcProof`]s on quorum attainment, and accelerates
+/// incoming remote `PqQc` verification via [`AggregatingPqQc::verify_incoming_pq_qc_using_cache`].
+#[derive(Default)]
+pub struct PqSavannaForkTracker {
+    blocks: HashMap<Checksum256, PqForkBlockEntry>,
+    early_votes: HashMap<Checksum256, Vec<PqVoteMessage>>,
+    early_vote_order: VecDeque<Checksum256>,
+}
+
+impl PqSavannaForkTracker {
+    /// Creates an empty PQ fork vote tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a newly accepted block and drains any boundedly buffered early PQ votes for it,
+    /// returning all early votes that verified and were accepted into the block's aggregator.
+    pub fn register_block(
+        &mut self,
+        block_id: Checksum256,
+        block_num: u32,
+        previous: Checksum256,
+        strong_digest: Checksum256,
+        active_policy: Arc<PqFinalizerPolicy>,
+        pending_policy: Option<Arc<PqFinalizerPolicy>>,
+    ) -> Result<Vec<PqVoteMessage>, FinalityError> {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.blocks.entry(block_id) {
+            let agg = AggregatingPqQc::new(strong_digest, active_policy, pending_policy)?;
+            e.insert(PqForkBlockEntry {
+                block_num,
+                previous,
+                aggregating_qc: agg,
+            });
+        }
+        let mut accepted = Vec::new();
+        if let Some(buffered) = self.early_votes.remove(&block_id)
+            && let Some(entry) = self.blocks.get_mut(&block_id)
+        {
+            for vote in buffered {
+                if matches!(
+                    entry.aggregating_qc.ingest_vote(&vote),
+                    Ok(VoteIngestOutcome::Accepted { .. })
+                ) {
+                    accepted.push(vote);
+                }
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// Verifies and ingests an incoming [`PqVoteMessage`], buffering it boundedly if its target
+    /// block has not yet arrived.
+    pub fn ingest_pq_vote(&mut self, vote: &PqVoteMessage) -> Result<ForkVoteOutcome> {
+        if let Some(entry) = self.blocks.get_mut(&vote.block_id) {
+            let block_num = entry.block_num;
+            return match entry.aggregating_qc.ingest_vote(vote)? {
+                VoteIngestOutcome::Accepted {
+                    quorum_newly_met,
+                    strong_newly_met,
+                } => Ok(ForkVoteOutcome::Accepted {
+                    block_num,
+                    quorum_newly_met,
+                    strong_newly_met,
+                }),
+                VoteIngestOutcome::Duplicate => Ok(ForkVoteOutcome::Duplicate),
+                VoteIngestOutcome::UnknownFinalizer => Ok(ForkVoteOutcome::UnknownFinalizer),
+                VoteIngestOutcome::InvalidSignature => Ok(ForkVoteOutcome::InvalidSignature),
+            };
+        }
+
+        // Unknown block ID: buffer boundedly until block arrives (deduplicating per key_hint).
+        let is_new_block = !self.early_votes.contains_key(&vote.block_id);
+        let bucket = self.early_votes.entry(vote.block_id).or_default();
+        if bucket.iter().any(|v| v.key_hint == vote.key_hint) {
+            return Ok(ForkVoteOutcome::Duplicate);
+        }
+        if bucket.len() < MAX_EARLY_VOTES_PER_BLOCK {
+            bucket.push(vote.clone());
+        }
+        if is_new_block {
+            self.early_vote_order.push_back(vote.block_id);
+        }
+        while self.early_votes.len() > MAX_EARLY_VOTE_BLOCKS {
+            if let Some(oldest) = self.early_vote_order.pop_front() {
+                self.early_votes.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        Ok(ForkVoteOutcome::Buffered)
+    }
+
+    /// Walks ancestors backwards starting at `parent_id` and returns the most recent `(PqQc, VerifiedPqQcProof)`
+    /// pair ready to attach as `BlockExtension::PqQuorumCertificate` (ID `4`) to a newly produced child block.
+    pub fn best_pq_qc_for_parent_with_proof(
+        &self,
+        parent_id: &Checksum256,
+        min_block_num_exclusive: u32,
+        max_ancestor_depth: usize,
+    ) -> Result<Option<(PqQc, VerifiedPqQcProof)>, FinalityError> {
+        let mut cursor = *parent_id;
+        for _ in 0..max_ancestor_depth {
+            let Some(entry) = self.blocks.get(&cursor) else {
+                break;
+            };
+            if entry.block_num <= min_block_num_exclusive {
+                break;
+            }
+            if let Some(pair) = entry
+                .aggregating_qc
+                .extract_best_pq_qc_with_proof(entry.block_num)?
+            {
+                return Ok(Some(pair));
+            }
+            if entry.previous == Checksum256::ZERO {
+                break;
+            }
+            cursor = entry.previous;
+        }
+        Ok(None)
+    }
+
+    /// Accelerates verification of an incoming remote block's [`PqQc`] using previously verified
+    /// gossip votes, returning `Some((proof, cache_hits, uncached_verified))` when `target_block_id`
+    /// is tracked locally.
+    pub fn verify_incoming_pq_qc_using_cache(
+        &self,
+        target_block_id: &Checksum256,
+        incoming_qc: &PqQc,
+    ) -> Result<Option<(VerifiedPqQcProof, usize, usize)>, FinalityError> {
+        let Some(entry) = self.blocks.get(target_block_id) else {
+            return Ok(None);
+        };
+        entry
+            .aggregating_qc
+            .verify_incoming_pq_qc_using_cache(incoming_qc)
+            .map(Some)
+    }
+
+    /// Records a verified incoming [`PqQc`] + [`VerifiedPqQcProof`] on `target_block_id`.
+    pub fn record_received_pq_qc_with_proof(
+        &mut self,
+        target_block_id: &Checksum256,
+        qc: PqQc,
+        proof: VerifiedPqQcProof,
+    ) -> Result<bool, FinalityError> {
+        let Some(entry) = self.blocks.get_mut(target_block_id) else {
+            return Ok(false);
+        };
+        entry
+            .aggregating_qc
+            .set_received_pq_qc_with_proof(&qc, Some(&proof))?;
+        Ok(true)
+    }
+
+    /// Prunes tracked blocks strictly below `lib` to keep memory strictly bounded.
+    pub fn prune_below_lib(&mut self, lib: u32) {
+        self.blocks.retain(|_, entry| entry.block_num >= lib);
+    }
+
+    /// Returns the number of currently tracked blocks.
+    #[must_use]
+    pub fn tracked_blocks(&self) -> usize {
+        self.blocks.len()
+    }
 }
 
 /// Computes the wire [`BlockSlot`] for wall-clock Unix time `now_us` under `timing`

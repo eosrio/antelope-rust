@@ -9,13 +9,13 @@
 /// import symbol is outside the known intrinsic table.
 pub const UNKNOWN_INTRINSIC_ID: u16 = u16::MAX;
 
-/// Total number of known `env.*` intrinsics (`197` Spring + `2` CNSA 2.0 PQ).
-pub const INTRINSIC_ID_COUNT: usize = 199;
+/// Total number of known `env.*` intrinsics (`197` Spring + `3` PQ).
+pub const INTRINSIC_ID_COUNT: usize = 200;
 
 /// Compact `#[repr(u16)]` identifier for every contract-callable `env.*` host intrinsic.
 ///
 /// Discriminants `0..197` match `antelope_host::HOST_INTRINSICS` 1:1 in exact order,
-/// and `197..199` match `antelope_host::PQ_HOST_INTRINSICS` 1:1 in exact order.
+/// and `197..200` match `antelope_host::PQ_HOST_INTRINSICS` 1:1 in exact order.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum IntrinsicId {
@@ -254,9 +254,10 @@ pub enum IntrinsicId {
     BlsFpExp = 195,
     SetFinalizers = 196,
 
-    // 2 CNSA 2.0 PQ intrinsics (197..=198)
+    // 3 Post-Quantum intrinsics (197..=199)
     MldsaVerify = 197,
     LmsVerify = 198,
+    FndsaVerify = 199,
 }
 
 /// Dense ordered table of all [`INTRINSIC_ID_COUNT`] variants, indexed directly by discriminant.
@@ -460,6 +461,7 @@ pub const ALL_INTRINSIC_IDS: [IntrinsicId; INTRINSIC_ID_COUNT] = [
     IntrinsicId::SetFinalizers,
     IntrinsicId::MldsaVerify,
     IntrinsicId::LmsVerify,
+    IntrinsicId::FndsaVerify,
 ];
 
 const INTRINSIC_NAMES: [&str; INTRINSIC_ID_COUNT] = [
@@ -662,6 +664,7 @@ const INTRINSIC_NAMES: [&str; INTRINSIC_ID_COUNT] = [
     "set_finalizers",
     "mldsa_verify",
     "lms_verify",
+    "fndsa_verify",
 ];
 
 // Compile-time guarantee that `ALL_INTRINSIC_IDS[i] as usize == i` for every entry.

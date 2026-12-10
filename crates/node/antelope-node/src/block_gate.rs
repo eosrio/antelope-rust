@@ -284,8 +284,11 @@ pub(crate) fn precheck_header_against_parent(
     let BlockSigningAuthority::V0(auth) = &scheduled.authority;
     let sig = Signature::try_from(&header.producer_signature)
         .map_err(|e| format!("unusable producer_signature: {e}"))?;
-    if let WireSignature::MlDsa { key_hint, .. } | WireSignature::Lms { key_hint, .. } =
-        &header.producer_signature
+    if let WireSignature::MlDsa { key_hint, .. }
+    | WireSignature::MlDsa65 { key_hint, .. }
+    | WireSignature::FnDsa512 { key_hint, .. }
+    | WireSignature::FnDsa1024 { key_hint, .. }
+    | WireSignature::Lms { key_hint, .. } = &header.producer_signature
     {
         return precheck_pq_producer_signature(
             auth.keys.iter().map(|kw| &kw.key),
@@ -321,6 +324,17 @@ pub(crate) fn precheck_header_against_parent(
 /// signature pre-recovery a forged block would otherwise get: any peer could otherwise sign a
 /// block under the scheduled producer's (public) name with random PQ bytes, on any chain,
 /// and have its whole body pre-recovered before the writer rejected it.
+fn wire_sig_matches_pq_key(wire_sig: &WireSignature, key: &WirePublicKey) -> bool {
+    matches!(
+        (wire_sig, key),
+        (WireSignature::MlDsa { .. }, WirePublicKey::MlDsa(_))
+            | (WireSignature::MlDsa65 { .. }, WirePublicKey::MlDsa65(_))
+            | (WireSignature::FnDsa512 { .. }, WirePublicKey::FnDsa512(_))
+            | (WireSignature::FnDsa1024 { .. }, WirePublicKey::FnDsa1024(_))
+            | (WireSignature::Lms { .. }, WirePublicKey::Lms(_))
+    )
+}
+
 fn precheck_pq_producer_signature<'a>(
     authority_keys: impl Iterator<Item = &'a WirePublicKey>,
     wire_sig: &WireSignature,
@@ -329,13 +343,8 @@ fn precheck_pq_producer_signature<'a>(
     block_id: &Checksum256,
     producer: Name,
 ) -> Result<HeaderPrecheck, String> {
-    let want_mldsa = matches!(wire_sig, WireSignature::MlDsa { .. });
     let matched = authority_keys
-        .filter(|key| match key {
-            WirePublicKey::MlDsa(_) => want_mldsa,
-            WirePublicKey::Lms(_) => !want_mldsa,
-            _ => false,
-        })
+        .filter(|key| wire_sig_matches_pq_key(wire_sig, key))
         .find(|key| pq_key_hint(key).as_ref() == Some(key_hint));
     let Some(wire_key) = matched else {
         return Err(format!(
@@ -538,5 +547,68 @@ mod tests {
             .expect("waiter wakes")
             .expect("join");
         assert!(gate.is_known(&id(7, 1)));
+    }
+
+    #[test]
+    fn block_gate_accepts_and_verifies_mldsa65_fndsa512_and_fndsa1024_producer_signatures() {
+        use antelope_crypto::{FnDsa512SecretKey, FnDsa1024SecretKey, MlDsa65SecretKey};
+
+        let producer: Name = "prod.pq".parse().unwrap();
+        let block_id = id(99, 0xA1);
+        let other_id = id(100, 0xA2);
+
+        let sk_mldsa65 = MlDsa65SecretKey::generate_from_seed(&[0x31u8; 32]);
+        let pk_mldsa65 = sk_mldsa65.public_key().to_wire();
+        let sig_mldsa65 = sk_mldsa65
+            .sign_wire(block_id.as_bytes())
+            .expect("mldsa65 sign");
+
+        let sk_fn512 = FnDsa512SecretKey::generate_from_seed(&[0x42u8; 32]);
+        let pk_fn512 = sk_fn512.public_key().to_wire();
+        let sig_fn512 = sk_fn512.sign_wire(block_id.as_bytes()).expect("fn512 sign");
+
+        let sk_fn1024 = FnDsa1024SecretKey::generate_from_seed(&[0x53u8; 32]);
+        let pk_fn1024 = sk_fn1024.public_key().to_wire();
+        let sig_fn1024 = sk_fn1024
+            .sign_wire(block_id.as_bytes())
+            .expect("fn1024 sign");
+
+        let authority = vec![pk_mldsa65.clone(), pk_fn512.clone(), pk_fn1024.clone()];
+        let check = |keys: &[WirePublicKey], wire_sig: &WireSignature, bid: &Checksum256| {
+            let hint = match wire_sig {
+                WireSignature::MlDsa { key_hint, .. }
+                | WireSignature::MlDsa65 { key_hint, .. }
+                | WireSignature::FnDsa512 { key_hint, .. }
+                | WireSignature::FnDsa1024 { key_hint, .. }
+                | WireSignature::Lms { key_hint, .. } => key_hint,
+                _ => panic!("expected PQ wire signature"),
+            };
+            let sig = Signature::try_from(wire_sig).expect("decode sig");
+            precheck_pq_producer_signature(keys.iter(), wire_sig, hint, &sig, bid, producer)
+        };
+
+        // 1. Valid signatures verify cleanly for all 3 new Wave 3 PQ schemes.
+        assert_eq!(
+            check(&authority, &sig_mldsa65, &block_id),
+            Ok(HeaderPrecheck::Verified)
+        );
+        assert_eq!(
+            check(&authority, &sig_fn512, &block_id),
+            Ok(HeaderPrecheck::Verified)
+        );
+        assert_eq!(
+            check(&authority, &sig_fn1024, &block_id),
+            Ok(HeaderPrecheck::Verified)
+        );
+
+        // 2. Wrong block ID fails verification.
+        assert!(check(&authority, &sig_mldsa65, &other_id).is_err());
+        assert!(check(&authority, &sig_fn512, &other_id).is_err());
+        assert!(check(&authority, &sig_fn1024, &other_id).is_err());
+
+        // 3. Cross-scheme mismatch (e.g., ML-DSA-65 sig against authority holding only FN-DSA-512)
+        //    is rejected before signature verification.
+        assert!(check(&[pk_fn512], &sig_mldsa65, &block_id).is_err());
+        assert!(check(&[pk_mldsa65], &sig_fn1024, &block_id).is_err());
     }
 }

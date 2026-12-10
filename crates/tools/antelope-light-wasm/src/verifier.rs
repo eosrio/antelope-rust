@@ -9,10 +9,10 @@ use antelope_crypto::{
     BlsPublicKey, MerkleTree, SavannaMerkle, SavannaMerkleProof, bls_public_key_to_str,
 };
 use antelope_finality::{
-    AppliedHeader, FinalizerPolicy, PqFinalityState, PqFinalizerPolicy, ResolvedFinalizerPolicies,
-    ResolvedPqFinalizerPolicies, SavannaActionProof, SavannaActionProofContext,
-    SavannaBlockHeaderState, SavannaBootstrapState, verify_pq_qc_resolved, verify_qc,
-    verify_savanna_action_proof,
+    AppliedHeader, FinalizerPolicy, PqFinalityDigestPreimage, PqFinalityState, PqFinalizerPolicy,
+    ResolvedFinalizerPolicies, ResolvedPqFinalizerPolicies, SavannaActionProof,
+    SavannaActionProofContext, SavannaBlockHeaderState, SavannaBootstrapState,
+    verify_pq_qc_resolved, verify_qc, verify_savanna_action_proof,
 };
 use antelope_primitives::{
     BlockExtension, BlockHeader, BlockSlot, Checksum256, DynamicBitset, Extension, FcDecode, PqQc,
@@ -567,8 +567,30 @@ pub struct PqBlockInput {
     pub block_id: Checksum256,
     /// Block timestamp slot.
     pub timestamp_slot: u32,
-    /// Strong finality digest of this block (hex).
-    pub finality_digest: Checksum256,
+    /// Optional caller-asserted strong finality digest (hex).
+    ///
+    /// When [`Self::l2_commitments_digest`] is supplied, [`CorePqSavannaLightClient::apply_pq_block`]
+    /// recomputes the canonical `finality_digest_data_v1` digest from `(1, 0, active_gen,
+    /// last_pending_gen, finality_mroot_claim, l2_commitments_digest)` and **rejects** the block
+    /// if `finality_digest` is also supplied and differs.
+    ///
+    /// Supplying an opaque `finality_digest` without `l2_commitments_digest` is ONLY permitted
+    /// when `finality_mroot_claim` is `None` (header-only LIB tracking); any block carrying
+    /// `finality_mroot_claim: Some(_)` without `l2_commitments_digest` is unconditionally rejected.
+    #[serde(default)]
+    pub finality_digest: Option<Checksum256>,
+    /// Optional `header.action_mroot` (`finality_mroot_claim`) certifying `qc.block_num`'s
+    /// cumulative validation tree root for trustless two-step [`SavannaActionProof`] verification.
+    ///
+    /// Requires [`Self::l2_commitments_digest`] so the claim is cryptographically bound into this
+    /// block's `finality_digest_data_v1`, and is only promoted into the certified anchor cache
+    /// once a subsequent block carries a verified [`PqQc`] signing this block's derived digest.
+    #[serde(default)]
+    pub finality_mroot_claim: Option<Checksum256>,
+    /// Level-2 Savanna commitments digest (`SavannaBlockHeaderState::compute_l2_commitments_digest`).
+    /// Required whenever `finality_mroot_claim` is `Some(_)` or `finality_digest` is `None`.
+    #[serde(default)]
+    pub l2_commitments_digest: Option<Checksum256>,
     /// Optional Track P1 Post-Quantum Quorum Certificate (`PqQc`).
     #[serde(default)]
     pub qc: Option<PqQc>,
@@ -623,68 +645,211 @@ pub struct PqLightClientStatus {
     pub blocks_verified: u64,
     /// Total PQ QCs verified.
     pub pq_qcs_verified: u64,
-    /// Total completed policy promotions (e.g., BLS -> ML-DSA-87 / LMS).
+    /// Total completed policy promotions (e.g., BLS -> ML-DSA-87 / ML-DSA-65 / FN-DSA / LMS).
     pub promotions_completed: u64,
+    /// Number of verified block entries cached for action-proof anchoring.
+    pub cached_verified_blocks: usize,
+    /// Number of PQ-certified `finality_mroot_claim` anchors cached for action-proof verification.
+    pub cached_certified_mroots: usize,
 }
 
-/// Stateful Track P1 Post-Quantum Savanna light client (`ML-DSA-87` / `LMS` / `HSS` / dual-policy
-/// BLS hot-swap) compiling cleanly to `wasm32-unknown-unknown`.
+/// Uncertified `finality_mroot_claim` staged on the claiming block until a subsequent block
+/// presents a verified [`PqQc`] signing `claiming_block_digest` (which was cryptographically
+/// derived from `finality_mroot_claim` via `compute_finality_digest_v1`).
+#[derive(Debug, Clone, Copy)]
+struct PendingPqMrootClaim {
+    target_block_num: u32,
+    finality_mroot_claim: Checksum256,
+    claiming_block_digest: Checksum256,
+}
+
+/// PQ-QC-certified `finality_mroot_claim` anchor guaranteed to have been:
+/// 1. Bound into `certified_by_block_num`'s recomputed `finality_digest_data_v1`, AND
+/// 2. Signed by a verified PQ finalizer quorum in `qc_signed_in_block_num`.
+#[derive(Debug, Clone, Copy)]
+struct PqCertifiedMrootAnchor {
+    certified_by_block_num: u32,
+    qc_signed_in_block_num: u32,
+    bound_claiming_digest: Checksum256,
+    finality_mroot_claim: Checksum256,
+}
+
+/// Stateful Track P1 Post-Quantum Savanna light client (`ML-DSA-87` / `ML-DSA-65` / `FN-DSA-512` /
+/// `FN-DSA-1024` / `LMS` / `HSS` / dual-policy BLS hot-swap) with trustless two-step
+/// [`SavannaActionProof`] verification, compiling cleanly to `wasm32-unknown-unknown`.
 pub struct CorePqSavannaLightClient {
     state: PqFinalityState,
     blocks_verified: u64,
     pq_qcs_verified: u64,
+    verified_blocks: BTreeMap<u32, VerifiedBlockAnchor>,
+    verified_order: VecDeque<u32>,
+    pending_mroot_claims: BTreeMap<u32, PendingPqMrootClaim>,
+    pending_mroot_order: VecDeque<u32>,
+    certified_finality_mroots: BTreeMap<u32, PqCertifiedMrootAnchor>,
+    certified_order: VecDeque<u32>,
 }
 
 impl CorePqSavannaLightClient {
-    /// Bootstraps from a JSON-serialized [`PqGenesisInput`].
-    pub fn from_genesis_json(genesis_json: &str) -> Result<Self, String> {
-        let input: PqGenesisInput = serde_json::from_str(genesis_json)
-            .map_err(|e| format!("invalid PqGenesisInput JSON: {e}"))?;
+    /// Bootstraps directly from a typed [`PqGenesisInput`].
+    pub fn from_genesis(input: PqGenesisInput) -> Result<Self, String> {
+        let genesis_slot = BlockSlot::new(input.timestamp_slot);
         let state = PqFinalityState::from_genesis(
             input.block_id,
-            BlockSlot::new(input.timestamp_slot),
+            genesis_slot,
             input.finality_digest,
             input.active_policy,
         )
         .map_err(|e| format!("failed initializing PqFinalityState: {e}"))?;
-        Ok(Self {
+        let head_bn = state.head_block_num();
+        let mut client = Self {
             state,
             blocks_verified: 0,
             pq_qcs_verified: 0,
-        })
+            verified_blocks: BTreeMap::new(),
+            verified_order: VecDeque::new(),
+            pending_mroot_claims: BTreeMap::new(),
+            pending_mroot_order: VecDeque::new(),
+            certified_finality_mroots: BTreeMap::new(),
+            certified_order: VecDeque::new(),
+        };
+        client.record_verified_block(
+            head_bn,
+            VerifiedBlockAnchor {
+                block_id: input.block_id,
+                timestamp: genesis_slot,
+                parent_timestamp: None,
+                strong_digest: input.finality_digest,
+            },
+        );
+        Ok(client)
     }
 
-    /// Stages a pending [`PqFinalizerPolicy`] JSON (for testing/verifying live dual-policy
-    /// BLS -> ML-DSA-87 / LMS hot-swaps in WASM).
-    pub fn stage_pending_policy_json(&mut self, policy_json: &str) -> Result<(), String> {
-        let policy: PqFinalizerPolicy = serde_json::from_str(policy_json)
-            .map_err(|e| format!("invalid PqFinalizerPolicy JSON: {e}"))?;
+    /// Bootstraps from a JSON-serialized [`PqGenesisInput`].
+    pub fn from_genesis_json(genesis_json: &str) -> Result<Self, String> {
+        let input: PqGenesisInput = serde_json::from_str(genesis_json)
+            .map_err(|e| format!("invalid PqGenesisInput JSON: {e}"))?;
+        Self::from_genesis(input)
+    }
+
+    /// Stages a pending [`PqFinalizerPolicy`] (for live dual-policy BLS -> PQ or PQ -> PQ hot-swap).
+    pub fn stage_pending_policy(&mut self, policy: PqFinalizerPolicy) -> Result<(), String> {
         self.state
             .stage_pending_policy(policy)
             .map_err(|e| format!("failed staging pending PQ policy: {e}"))
     }
 
-    /// Verifies and applies a single block carrying an optional [`PqQc`].
-    pub fn apply_pq_block_json(
-        &mut self,
-        block_json: &str,
-    ) -> Result<PqAppliedBlockSummary, String> {
-        let input: PqBlockInput = serde_json::from_str(block_json)
-            .map_err(|e| format!("invalid PqBlockInput JSON: {e}"))?;
-        let outcome = self
-            .state
-            .apply_block(
-                input.block_id,
-                BlockSlot::new(input.timestamp_slot),
-                input.finality_digest,
-                input.qc.as_ref(),
-                input.new_policy_proposal,
-            )
-            .map_err(|e| format!("PQ Savanna block verification failed: {e}"))?;
+    /// Stages a pending [`PqFinalizerPolicy`] JSON (for testing/verifying live dual-policy
+    /// BLS -> PQ hot-swaps in WASM).
+    pub fn stage_pending_policy_json(&mut self, policy_json: &str) -> Result<(), String> {
+        let policy: PqFinalizerPolicy = serde_json::from_str(policy_json)
+            .map_err(|e| format!("invalid PqFinalizerPolicy JSON: {e}"))?;
+        self.stage_pending_policy(policy)
+    }
+
+    /// Verifies and applies a typed [`PqBlockInput`] carrying an optional [`PqQc`] and optional
+    /// preimage-bound `finality_mroot_claim`.
+    ///
+    /// Security invariants:
+    /// - Any block providing `finality_mroot_claim: Some(_)` MUST provide `l2_commitments_digest`
+    ///   so `finality_digest` is recomputed from `finality_digest_data_v1` (preventing an attacker
+    ///   from replaying a genuine `PqQc` with a forged `finality_mroot_claim`).
+    /// - A `finality_mroot_claim` staged on block `B` (targeting `qc.block_num`) is NEVER treated
+    ///   as certified until a subsequent block carries a verified `PqQc` signing block `B`'s
+    ///   recomputed `finality_digest`.
+    pub fn apply_pq_block(&mut self, input: PqBlockInput) -> Result<PqAppliedBlockSummary, String> {
+        if input.finality_mroot_claim.is_some() && input.l2_commitments_digest.is_none() {
+            return Err(
+                "PQ block carrying finality_mroot_claim must supply l2_commitments_digest to bind the claim into the QC-signed finality_digest_data_v1 preimage"
+                    .to_owned(),
+            );
+        }
+
+        let parent_timestamp = self.state.head_ref().timestamp;
+        let slot = BlockSlot::new(input.timestamp_slot);
+        let (outcome, verified_digest) = if let Some(l2_digest) = input.l2_commitments_digest {
+            let preimage = PqFinalityDigestPreimage {
+                finality_mroot_claim: input.finality_mroot_claim.unwrap_or(Checksum256::ZERO),
+                l2_commitments_digest: l2_digest,
+            };
+            self.state
+                .apply_block_with_preimage(
+                    input.block_id,
+                    slot,
+                    preimage,
+                    input.finality_digest,
+                    input.qc.as_ref(),
+                    None,
+                    input.new_policy_proposal,
+                )
+                .map_err(|e| format!("PQ Savanna block verification failed: {e}"))?
+        } else {
+            let opaque_digest = input.finality_digest.ok_or_else(|| {
+                "PQ block input must supply l2_commitments_digest (or finality_digest when finality_mroot_claim is absent)"
+                    .to_owned()
+            })?;
+            let outcome = self
+                .state
+                .apply_block(
+                    input.block_id,
+                    slot,
+                    opaque_digest,
+                    input.qc.as_ref(),
+                    input.new_policy_proposal,
+                )
+                .map_err(|e| format!("PQ Savanna block verification failed: {e}"))?;
+            (outcome, opaque_digest)
+        };
+
         self.blocks_verified += 1;
         if outcome.qc_verified {
             self.pq_qcs_verified += 1;
+            if let Some(qc) = &input.qc {
+                // 1. Promote any pending mroot claim staged on `qc.block_num`: `qc` just verified
+                //    PQ finalizer quorum signatures over `qc.block_num`'s derived finality_digest!
+                if let Some(pending) = self.pending_mroot_claims.remove(&qc.block_num) {
+                    let digest_matches = self
+                        .verified_blocks
+                        .get(&qc.block_num)
+                        .is_none_or(|b| b.strong_digest == pending.claiming_block_digest);
+                    if digest_matches && pending.claiming_block_digest != Checksum256::ZERO {
+                        self.record_certified_mroot(
+                            pending.target_block_num,
+                            PqCertifiedMrootAnchor {
+                                certified_by_block_num: qc.block_num,
+                                qc_signed_in_block_num: outcome.block_num,
+                                bound_claiming_digest: pending.claiming_block_digest,
+                                finality_mroot_claim: pending.finality_mroot_claim,
+                            },
+                        );
+                    }
+                }
+
+                // 2. Stage THIS block's preimage-bound `finality_mroot_claim` as pending until a
+                //    subsequent block delivers a verified `PqQc` signing `outcome.block_num`!
+                if let Some(claim_mroot) = input.finality_mroot_claim
+                    && input.l2_commitments_digest.is_some()
+                    && claim_mroot != Checksum256::ZERO
+                {
+                    self.record_pending_mroot_claim(
+                        outcome.block_num,
+                        PendingPqMrootClaim {
+                            target_block_num: qc.block_num,
+                            finality_mroot_claim: claim_mroot,
+                            claiming_block_digest: verified_digest,
+                        },
+                    );
+                }
+            }
         }
+        self.record_verified_block(
+            outcome.block_num,
+            VerifiedBlockAnchor {
+                block_id: input.block_id,
+                timestamp: slot,
+                parent_timestamp: Some(parent_timestamp),
+                strong_digest: verified_digest,
+            },
+        );
         Ok(PqAppliedBlockSummary {
             block_num: outcome.block_num,
             block_id: input.block_id.to_string(),
@@ -697,6 +862,89 @@ impl CorePqSavannaLightClient {
             active_policy_generation: outcome.active_policy_generation,
             pending_policy_generation: (outcome.pending_policy_generation != 0)
                 .then_some(outcome.pending_policy_generation),
+        })
+    }
+
+    /// Verifies and applies a single block carrying an optional [`PqQc`].
+    pub fn apply_pq_block_json(
+        &mut self,
+        block_json: &str,
+    ) -> Result<PqAppliedBlockSummary, String> {
+        let input: PqBlockInput = serde_json::from_str(block_json)
+            .map_err(|e| format!("invalid PqBlockInput JSON: {e}"))?;
+        self.apply_pq_block(input)
+    }
+
+    /// Verifies a two-step [`SavannaActionProof`] end-to-end against this PQ light client's own
+    /// PQ-QC-verified block anchors and preimage-bound, PQ-QC-certified `finality_mroot_claim`.
+    ///
+    /// When `require_finalized == true`, rejects proofs for any block with `block_num > LIB`.
+    pub fn verify_finalized_action_proof(
+        &self,
+        proof: &SavannaActionProof,
+        require_finalized: bool,
+    ) -> Result<VerifiedActionProofSummary, String> {
+        let target_bn = proof.finality_leaf.block_num;
+        let current_lib = self.state.last_final_block_num();
+        let finalized = target_bn <= current_lib;
+        if require_finalized && !finalized {
+            return Err(format!(
+                "block #{target_bn} is not yet finalized under PQ Savanna (current LIB is #{current_lib})"
+            ));
+        }
+
+        let block_anchor = self.verified_blocks.get(&target_bn).ok_or_else(|| {
+            format!(
+                "block #{target_bn} not found in PQ light-client verified anchor cache (head is #{})",
+                self.state.head_block_num()
+            )
+        })?;
+        let mroot_anchor = self.certified_finality_mroots.get(&target_bn).ok_or_else(|| {
+            format!(
+                "no PQ-QC-certified finality_mroot_claim cached for block #{target_bn} yet (requires claiming block with preimage-bound finality_mroot_claim plus a subsequent verified PqQc signing that claiming block)"
+            )
+        })?;
+        if mroot_anchor.bound_claiming_digest == Checksum256::ZERO
+            || mroot_anchor.certified_by_block_num <= target_bn
+            || mroot_anchor.qc_signed_in_block_num <= mroot_anchor.certified_by_block_num
+        {
+            return Err(format!(
+                "PQ mroot anchor for block #{target_bn} is not cryptographically bound to a verified PqQc"
+            ));
+        }
+        if let Some(claiming_anchor) = self
+            .verified_blocks
+            .get(&mroot_anchor.certified_by_block_num)
+            && claiming_anchor.strong_digest != mroot_anchor.bound_claiming_digest
+        {
+            return Err(format!(
+                "PQ mroot anchor for block #{target_bn} digest binding mismatch on claiming block #{}",
+                mroot_anchor.certified_by_block_num
+            ));
+        }
+
+        let ctx = SavannaActionProofContext {
+            expected_block_num: target_bn,
+            expected_timestamp: block_anchor.timestamp,
+            expected_parent_timestamp: block_anchor.parent_timestamp,
+            expected_strong_digest: block_anchor.strong_digest,
+            claimed_finality_mroot: mroot_anchor.finality_mroot_claim,
+        };
+
+        let verified_action_mroot = verify_savanna_action_proof(&ctx, proof)
+            .map_err(|e| format!("PQ Savanna action proof rejected: {e}"))?;
+
+        Ok(VerifiedActionProofSummary {
+            verified: true,
+            finalized,
+            block_num: target_bn,
+            block_id: block_anchor.block_id.to_string(),
+            certified_by_block_num: mroot_anchor.certified_by_block_num,
+            action_mroot: verified_action_mroot.to_string(),
+            claimed_finality_mroot: mroot_anchor.finality_mroot_claim.to_string(),
+            receipt_digest: proof.receipt_digest.to_string(),
+            leaf_index: proof.action_proof.leaf_index,
+            leaf_count: proof.action_proof.leaf_count,
         })
     }
 
@@ -714,6 +962,49 @@ impl CorePqSavannaLightClient {
             blocks_verified: self.blocks_verified,
             pq_qcs_verified: self.pq_qcs_verified,
             promotions_completed: self.state.promotions_completed(),
+            cached_verified_blocks: self.verified_blocks.len(),
+            cached_certified_mroots: self.certified_finality_mroots.len(),
+        }
+    }
+
+    fn record_verified_block(&mut self, block_num: u32, anchor: VerifiedBlockAnchor) {
+        if self.verified_blocks.insert(block_num, anchor).is_none() {
+            self.verified_order.push_back(block_num);
+            while self.verified_order.len() > MAX_VERIFIED_BLOCK_CACHE {
+                if let Some(old_bn) = self.verified_order.pop_front() {
+                    self.verified_blocks.remove(&old_bn);
+                }
+            }
+        }
+    }
+
+    fn record_pending_mroot_claim(&mut self, claiming_bn: u32, claim: PendingPqMrootClaim) {
+        if self
+            .pending_mroot_claims
+            .insert(claiming_bn, claim)
+            .is_none()
+        {
+            self.pending_mroot_order.push_back(claiming_bn);
+            while self.pending_mroot_order.len() > MAX_VERIFIED_BLOCK_CACHE {
+                if let Some(old_bn) = self.pending_mroot_order.pop_front() {
+                    self.pending_mroot_claims.remove(&old_bn);
+                }
+            }
+        }
+    }
+
+    fn record_certified_mroot(&mut self, target_bn: u32, anchor: PqCertifiedMrootAnchor) {
+        if self
+            .certified_finality_mroots
+            .insert(target_bn, anchor)
+            .is_none()
+        {
+            self.certified_order.push_back(target_bn);
+            while self.certified_order.len() > MAX_VERIFIED_BLOCK_CACHE {
+                if let Some(old_bn) = self.certified_order.pop_front() {
+                    self.certified_finality_mroots.remove(&old_bn);
+                }
+            }
         }
     }
 }

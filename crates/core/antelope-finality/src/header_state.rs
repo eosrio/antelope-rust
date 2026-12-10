@@ -26,17 +26,18 @@ use antelope_primitives::{
     AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader, BlockSigningAuthority,
     BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter,
     FinalityExtension, FinalityLeafNode, HeaderExtension, IncrementalMerkleTree,
-    LegacyProducerSchedule, Name, PqQc, ProducerAuthority, ProducerAuthoritySchedule,
-    ProposerPolicy, ProtocolFeatureActivation, QuorumCertificateExtension, SavannaValidState,
-    SignedBlockHeader, TimingSpec, WIRE_PQ_KEY_HINT_LEN, WirePublicKey, WireSignature,
+    LegacyProducerSchedule, Name, PqQc, PqQuorumCertificateExtension, ProducerAuthority,
+    ProducerAuthoritySchedule, ProposerPolicy, ProtocolFeatureActivation,
+    QuorumCertificateExtension, SavannaValidState, SignedBlockHeader, TimingSpec,
+    WIRE_PQ_KEY_HINT_LEN, WirePublicKey, WireSignature,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::core::FinalityCore;
 use crate::engine::{FinalityError, QcClaim};
 use crate::qc::{
-    ResolvedFinalizerPolicies, ResolvedPqFinalizerPolicies, VerifiedQcProof, verify_pq_qc,
-    verify_qc_with_proof,
+    ResolvedFinalizerPolicies, ResolvedPqFinalizerPolicies, VerifiedPqQcProof, VerifiedQcProof,
+    verify_pq_qc_with_proof, verify_qc_with_proof,
 };
 use crate::quorum::{FinalizerPolicy, PqFinalizerPolicy};
 use crate::safety::BlockRef;
@@ -46,6 +47,8 @@ pub const LIGHT_HEADER_PROTOCOL_VERSION_MAJOR: u32 = 1;
 
 /// Light-header protocol minor version (`block_header_state.hpp:14`).
 pub const LIGHT_HEADER_PROTOCOL_VERSION_MINOR: u32 = 0;
+
+type PqQcVerifier<'a> = &'a mut dyn FnMut(&PqQc) -> Result<(), FinalityError>;
 
 /// Portable bootstrap state mapping 1-to-1 with Spring `snapshot_block_state_v8`
 /// (`libraries/chain/include/eosio/chain/snapshot_detail.hpp:99-139`).
@@ -719,9 +722,10 @@ impl SavannaBlockHeaderState {
         Ok(sha256(&writer.into_bytes()))
     }
 
-    /// Computes exact Spring `block_header_state::compute_finality_digest()`
-    /// (`block_header_state.cpp:39-71`).
-    pub fn compute_finality_digest(&self) -> Result<Checksum256, FinalityError> {
+    /// Computes exact Spring `level_2_commitments_t` digest (`block_header_state.cpp:41-61`),
+    /// which is committed alongside `(major=1, minor=0, active_gen, last_pending_gen, finality_mroot)`
+    /// inside [`compute_finality_digest_v1`].
+    pub fn compute_l2_commitments_digest(&self) -> Result<Checksum256, FinalityError> {
         let latest_qc_claim_block_num = self.core.latest_qc_claim().block_num;
         let latest_qc_claim_finality_digest = self.core.latest_qc_claim_finality_digest();
         let latest_qc_claim_timestamp = self.core.latest_qc_claim_timestamp();
@@ -745,19 +749,19 @@ impl SavannaBlockHeaderState {
         self.last_pending_finalizer_policy_start_timestamp
             .fc_encode(&mut l2)?;
         l3_commitments_digest.fc_encode(&mut l2)?;
-        let l2_commitments_digest = sha256(&l2.into_bytes());
+        Ok(sha256(&l2.into_bytes()))
+    }
 
-        // finality_digest_data_v1
-        let mut fd = FcWriter::new();
-        LIGHT_HEADER_PROTOCOL_VERSION_MAJOR.fc_encode(&mut fd)?;
-        LIGHT_HEADER_PROTOCOL_VERSION_MINOR.fc_encode(&mut fd)?;
-        self.active_finalizer_policy.generation.fc_encode(&mut fd)?;
-        self.last_pending_finalizer_policy()
-            .generation
-            .fc_encode(&mut fd)?;
-        self.finality_mroot().fc_encode(&mut fd)?;
-        l2_commitments_digest.fc_encode(&mut fd)?;
-        Ok(sha256(&fd.into_bytes()))
+    /// Computes exact Spring `block_header_state::compute_finality_digest()`
+    /// (`block_header_state.cpp:39-71`).
+    pub fn compute_finality_digest(&self) -> Result<Checksum256, FinalityError> {
+        let l2_commitments_digest = self.compute_l2_commitments_digest()?;
+        compute_finality_digest_v1(
+            self.active_finalizer_policy.generation,
+            self.last_pending_finalizer_policy().generation,
+            self.finality_mroot(),
+            l2_commitments_digest,
+        )
     }
 
     /// Resolves the active (and optional pending) finalizer policies applicable to `block_num`
@@ -972,6 +976,7 @@ impl SavannaBlockHeaderState {
     }
 
     /// Validates and applies a consecutive Proper Savanna signed block header + block
+    /// Verifies and applies one consecutive Proper Savanna [`SignedBlockHeader`] and block
     /// extensions against `self`, combining protocol-feature activation validation with an
     /// optional cryptographically-bound [`VerifiedQcProof`] fast path (fail-closed on any
     /// mismatch; [`verify_qc_basic`](crate::verify_qc_basic) always executes synchronously).
@@ -981,6 +986,58 @@ impl SavannaBlockHeaderState {
         block_extensions: &[Extension],
         timing: &TimingSpec,
         verified_qc: Option<&VerifiedQcProof>,
+        validate_features: F,
+    ) -> Result<AppliedHeader, FinalityError>
+    where
+        F: FnMut(BlockSlot, &BTreeSet<Checksum256>, &[Checksum256]) -> Result<(), String>,
+    {
+        self.apply_block_header_inner(
+            block,
+            block_extensions,
+            timing,
+            verified_qc,
+            None,
+            validate_features,
+        )
+    }
+
+    /// Verifies and applies one consecutive Proper Savanna [`SignedBlockHeader`] and block
+    /// extensions against `self` with an optional post-quantum [`PqQc`] verifier closure
+    /// (ONLY passed when `PQ_SAVANNA_FINALITY` is active!).
+    ///
+    /// When `pq_qc_verifier` is `Some`, blocks may attach `BlockExtension::PqQuorumCertificate`
+    /// (ID 4) instead of `BlockExtension::QuorumCertificate` (ID 3) (never both in the same
+    /// block), advancing `FinalityCore`, 2-chain LIB, and `finality_mroot_claim` identically.
+    pub fn apply_block_header_with_feature_validator_and_pq_qc<F, P>(
+        &self,
+        block: &SignedBlockHeader,
+        block_extensions: &[Extension],
+        timing: &TimingSpec,
+        verified_qc: Option<&VerifiedQcProof>,
+        mut pq_qc_verifier: P,
+        validate_features: F,
+    ) -> Result<AppliedHeader, FinalityError>
+    where
+        F: FnMut(BlockSlot, &BTreeSet<Checksum256>, &[Checksum256]) -> Result<(), String>,
+        P: FnMut(&PqQc) -> Result<(), FinalityError>,
+    {
+        self.apply_block_header_inner(
+            block,
+            block_extensions,
+            timing,
+            verified_qc,
+            Some(&mut pq_qc_verifier),
+            validate_features,
+        )
+    }
+
+    fn apply_block_header_inner<F>(
+        &self,
+        block: &SignedBlockHeader,
+        block_extensions: &[Extension],
+        timing: &TimingSpec,
+        verified_qc: Option<&VerifiedQcProof>,
+        mut pq_qc_verifier: Option<PqQcVerifier<'_>>,
         mut validate_features: F,
     ) -> Result<AppliedHeader, FinalityError>
     where
@@ -1092,6 +1149,7 @@ impl SavannaBlockHeaderState {
 
         let mut additional_signatures: Vec<WireSignature> = Vec::new();
         let mut qc_ext: Option<QuorumCertificateExtension> = None;
+        let mut pq_qc_ext: Option<PqQuorumCertificateExtension> = None;
         for ext in decoded_block_exts {
             match ext {
                 BlockExtension::AdditionalBlockSignatures(AdditionalBlockSignaturesExtension {
@@ -1102,14 +1160,24 @@ impl SavannaBlockHeaderState {
                 BlockExtension::QuorumCertificate(boxed) => {
                     qc_ext = Some(*boxed);
                 }
-                BlockExtension::PqQuorumCertificate(_) => {
-                    return Err(FinalityError::InvalidExtension {
-                        block_num,
-                        reason: "PQ quorum certificate extension requires PQ_SAVANNA_FINALITY activation"
-                            .to_owned(),
-                    });
+                BlockExtension::PqQuorumCertificate(boxed) => {
+                    if pq_qc_verifier.is_none() {
+                        return Err(FinalityError::InvalidExtension {
+                            block_num,
+                            reason: "PQ quorum certificate extension requires PQ_SAVANNA_FINALITY activation"
+                                .to_owned(),
+                        });
+                    }
+                    pq_qc_ext = Some(*boxed);
                 }
             }
+        }
+        if qc_ext.is_some() && pq_qc_ext.is_some() {
+            return Err(FinalityError::InvalidExtension {
+                block_num,
+                reason: "block cannot carry both QuorumCertificate (ID 3) and PqQuorumCertificate (ID 4)"
+                    .to_owned(),
+            });
         }
 
         // 3. Scheduled producer & producer signature verification over `new_block_id` (`block_state.cpp:14-57`).
@@ -1165,7 +1233,7 @@ impl SavannaBlockHeaderState {
         let mut verified_qc_claim = None;
 
         if new_qc_claim == prev_qc_claim {
-            if qc_ext.is_some() {
+            if qc_ext.is_some() || pq_qc_ext.is_some() {
                 return Err(FinalityError::InvalidQcClaim {
                     block_num,
                     reason:
@@ -1180,37 +1248,70 @@ impl SavannaBlockHeaderState {
                     reason: "same-height qc_claim must upgrade from weak to strong".into(),
                 });
             }
-            let qc_extension = qc_ext.ok_or_else(|| FinalityError::InvalidQcClaim {
-                block_num,
-                reason: "new qc_claim requires QuorumCertificateExtension (ID 3)".into(),
-            })?;
-            let qc_proof = &qc_extension.qc;
-            if qc_proof.block_num != new_qc_claim.block_num {
-                return Err(FinalityError::InvalidQcClaim {
+            if let Some(pq_extension) = pq_qc_ext {
+                let pq_proof = &pq_extension.qc;
+                if pq_proof.block_num != new_qc_claim.block_num {
+                    return Err(FinalityError::InvalidQcClaim {
+                        block_num,
+                        reason: format!(
+                            "pq_qc.block_num {} != header qc_claim.block_num {}",
+                            pq_proof.block_num, new_qc_claim.block_num
+                        ),
+                    });
+                }
+                if pq_proof.is_strong() != new_qc_claim.is_strong {
+                    return Err(FinalityError::InvalidQcClaim {
+                        block_num,
+                        reason: format!(
+                            "pq_qc.is_strong() {} != header qc_claim.is_strong {}",
+                            pq_proof.is_strong(),
+                            new_qc_claim.is_strong
+                        ),
+                    });
+                }
+                let verify_pq = pq_qc_verifier.as_mut().ok_or_else(|| {
+                    FinalityError::InvalidExtension {
+                        block_num,
+                        reason: "PQ quorum certificate extension requires PQ_SAVANNA_FINALITY activation"
+                            .to_owned(),
+                    }
+                })?;
+                verify_pq(pq_proof)?;
+                qc_verified = true;
+                verified_qc_claim = Some(QcClaim::from(pq_proof.to_qc_claim()));
+            } else {
+                let qc_extension = qc_ext.ok_or_else(|| FinalityError::InvalidQcClaim {
                     block_num,
-                    reason: format!(
-                        "qc.block_num {} != header qc_claim.block_num {}",
-                        qc_proof.block_num, new_qc_claim.block_num
-                    ),
-                });
-            }
-            if qc_proof.is_strong() != new_qc_claim.is_strong {
-                return Err(FinalityError::InvalidQcClaim {
-                    block_num,
-                    reason: format!(
-                        "qc.is_strong() {} != header qc_claim.is_strong {}",
-                        qc_proof.is_strong(),
-                        new_qc_claim.is_strong
-                    ),
-                });
-            }
+                    reason: "new qc_claim requires QuorumCertificateExtension (ID 3)".into(),
+                })?;
+                let qc_proof = &qc_extension.qc;
+                if qc_proof.block_num != new_qc_claim.block_num {
+                    return Err(FinalityError::InvalidQcClaim {
+                        block_num,
+                        reason: format!(
+                            "qc.block_num {} != header qc_claim.block_num {}",
+                            qc_proof.block_num, new_qc_claim.block_num
+                        ),
+                    });
+                }
+                if qc_proof.is_strong() != new_qc_claim.is_strong {
+                    return Err(FinalityError::InvalidQcClaim {
+                        block_num,
+                        reason: format!(
+                            "qc.is_strong() {} != header qc_claim.is_strong {}",
+                            qc_proof.is_strong(),
+                            new_qc_claim.is_strong
+                        ),
+                    });
+                }
 
-            // 5. Real dual-policy BLS12-381 QC verification (`SB-01` & `SB-02`), reusing an
-            //    optional matching `VerifiedQcProof` and falling back fail-closed on any mismatch.
-            let policies = self.get_finalizer_policies(qc_proof.block_num)?;
-            verify_qc_with_proof(qc_proof, &policies, verified_qc)?;
-            qc_verified = true;
-            verified_qc_claim = Some(QcClaim::from(qc_proof.to_qc_claim()));
+                // 5. Real dual-policy BLS12-381 QC verification (`SB-01` & `SB-02`), reusing an
+                //    optional matching `VerifiedQcProof` and falling back fail-closed on any mismatch.
+                let policies = self.get_finalizer_policies(qc_proof.block_num)?;
+                verify_qc_with_proof(qc_proof, &policies, verified_qc)?;
+                qc_verified = true;
+                verified_qc_claim = Some(QcClaim::from(qc_proof.to_qc_claim()));
+            }
         }
 
         // 6. Validate finality-tree association against `action_mroot` (`block_header_state.cpp:524-535`).
@@ -1996,57 +2097,77 @@ fn verify_producer_signatures(
                 block_num,
                 reason: format!("failed converting {label}: {e}"),
             })?;
-        let key = match wire_sig {
-            WireSignature::MlDsa { key_hint, .. } | WireSignature::Lms { key_hint, .. } => {
-                let want_mldsa = matches!(wire_sig, WireSignature::MlDsa { .. });
-                let matched = auth_v0.keys.iter().find_map(|kw| match &kw.key {
-                    WirePublicKey::MlDsa(pk_bytes)
-                        if want_mldsa && sha256(pk_bytes.as_slice()).0 == *key_hint =>
-                    {
-                        Some(&kw.key)
+        let key =
+            match wire_sig {
+                WireSignature::MlDsa { key_hint, .. }
+                | WireSignature::MlDsa65 { key_hint, .. }
+                | WireSignature::FnDsa512 { key_hint, .. }
+                | WireSignature::FnDsa1024 { key_hint, .. }
+                | WireSignature::Lms { key_hint, .. } => {
+                    let matched =
+                        auth_v0
+                            .keys
+                            .iter()
+                            .find_map(|kw| match (wire_sig, &kw.key) {
+                                (WireSignature::MlDsa { .. }, WirePublicKey::MlDsa(pk_bytes))
+                                    if sha256(pk_bytes.as_slice()).0 == *key_hint =>
+                                {
+                                    Some(&kw.key)
+                                }
+                                (
+                                    WireSignature::MlDsa65 { .. },
+                                    WirePublicKey::MlDsa65(pk_bytes),
+                                ) if sha256(pk_bytes.as_slice()).0 == *key_hint => Some(&kw.key),
+                                (
+                                    WireSignature::FnDsa512 { .. },
+                                    WirePublicKey::FnDsa512(pk_bytes),
+                                ) if sha256(pk_bytes.as_slice()).0 == *key_hint => Some(&kw.key),
+                                (
+                                    WireSignature::FnDsa1024 { .. },
+                                    WirePublicKey::FnDsa1024(pk_bytes),
+                                ) if sha256(pk_bytes.as_slice()).0 == *key_hint => Some(&kw.key),
+                                (WireSignature::Lms { .. }, WirePublicKey::Lms(pk_bytes))
+                                    if sha256(pk_bytes.as_slice()).0 == *key_hint =>
+                                {
+                                    Some(&kw.key)
+                                }
+                                _ => None,
+                            });
+                    let Some(wire_pk) = matched else {
+                        return Err(FinalityError::InvalidProducerSignature {
+                            block_num,
+                            reason: format!(
+                                "{label} PQ key_hint does not match any key in producer authority"
+                            ),
+                        });
+                    };
+                    let auth_pk = PublicKey::try_from(wire_pk).map_err(|e| {
+                        FinalityError::InvalidProducerSignature {
+                            block_num,
+                            reason: format!("invalid PQ authority public key for {label}: {e}"),
+                        }
+                    })?;
+                    let ok = crypto
+                        .verify_signature(&auth_pk, block_id.as_bytes(), &sig)
+                        .map_err(|e| FinalityError::InvalidProducerSignature {
+                            block_num,
+                            reason: format!("PQ verification error on {label}: {e}"),
+                        })?;
+                    if !ok {
+                        return Err(FinalityError::InvalidProducerSignature {
+                            block_num,
+                            reason: format!("invalid post-quantum signature on {label}"),
+                        });
                     }
-                    WirePublicKey::Lms(pk_bytes)
-                        if !want_mldsa && sha256(pk_bytes.as_slice()).0 == *key_hint =>
-                    {
-                        Some(&kw.key)
-                    }
-                    _ => None,
-                });
-                let Some(wire_pk) = matched else {
-                    return Err(FinalityError::InvalidProducerSignature {
-                        block_num,
-                        reason: format!(
-                            "{label} PQ key_hint does not match any key in producer authority"
-                        ),
-                    });
-                };
-                let auth_pk = PublicKey::try_from(wire_pk).map_err(|e| {
-                    FinalityError::InvalidProducerSignature {
-                        block_num,
-                        reason: format!("invalid PQ authority public key for {label}: {e}"),
-                    }
-                })?;
-                let ok = crypto
-                    .verify_signature(&auth_pk, block_id.as_bytes(), &sig)
+                    auth_pk
+                }
+                _ => crypto
+                    .recover_key(block_id, &sig, CanonicalCheckMode::EnforceCanonical)
                     .map_err(|e| FinalityError::InvalidProducerSignature {
                         block_num,
-                        reason: format!("PQ verification error on {label}: {e}"),
-                    })?;
-                if !ok {
-                    return Err(FinalityError::InvalidProducerSignature {
-                        block_num,
-                        reason: format!("invalid post-quantum signature on {label}"),
-                    });
-                }
-                auth_pk
-            }
-            _ => crypto
-                .recover_key(block_id, &sig, CanonicalCheckMode::EnforceCanonical)
-                .map_err(|e| FinalityError::InvalidProducerSignature {
-                    block_num,
-                    reason: format!("failed recovering {label}: {e}"),
-                })?,
-        };
+                        reason: format!("failed recovering {label}: {e}"),
+                    })?,
+            };
         if !recovered.insert(key) {
             return Err(FinalityError::InvalidProducerSignature {
                 block_num,
@@ -2105,6 +2226,48 @@ fn verify_producer_signatures(
     }
 
     Ok(())
+}
+
+/// Computes the canonical Spring Savanna `finality_digest_data_v1` strong finality digest
+/// (`block_header_state.cpp:63-70`):
+/// `SHA-256(major=1 || minor=0 || active_policy_gen || last_pending_policy_gen || finality_mroot || l2_commitments_digest)`.
+///
+/// Single cryptographic source of truth shared by [`SavannaBlockHeaderState::compute_finality_digest`]
+/// and [`PqFinalityState::apply_block_with_preimage`] so PQ light clients cryptographically bind
+/// `finality_mroot_claim` into the QC-signed digest.
+pub fn compute_finality_digest_v1(
+    active_policy_generation: u32,
+    last_pending_policy_generation: u32,
+    finality_mroot: Checksum256,
+    l2_commitments_digest: Checksum256,
+) -> Result<Checksum256, FinalityError> {
+    let mut fd = FcWriter::new();
+    LIGHT_HEADER_PROTOCOL_VERSION_MAJOR.fc_encode(&mut fd)?;
+    LIGHT_HEADER_PROTOCOL_VERSION_MINOR.fc_encode(&mut fd)?;
+    active_policy_generation.fc_encode(&mut fd)?;
+    last_pending_policy_generation.fc_encode(&mut fd)?;
+    finality_mroot.fc_encode(&mut fd)?;
+    l2_commitments_digest.fc_encode(&mut fd)?;
+    Ok(sha256(&fd.into_bytes()))
+}
+
+/// Cryptographic preimage binding a Post-Quantum Savanna block's `finality_mroot_claim` to its
+/// canonical `finality_digest_data_v1` digest ([`compute_finality_digest_v1`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqFinalityDigestPreimage {
+    /// `header.action_mroot` (`finality_mroot_claim` certifying `qc.block_num`, or `ZERO` if none).
+    pub finality_mroot_claim: Checksum256,
+    /// Level-2 Savanna commitments digest ([`SavannaBlockHeaderState::compute_l2_commitments_digest`]).
+    pub l2_commitments_digest: Checksum256,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PqDigestSource {
+    Opaque(Checksum256),
+    Preimage {
+        preimage: PqFinalityDigestPreimage,
+        expected: Option<Checksum256>,
+    },
 }
 
 /// Outcome of applying one block through [`PqFinalityState::apply_block`].
@@ -2407,14 +2570,6 @@ impl PqFinalityState {
     }
 
     /// Applies one consecutive block with an optional [`PqQc`] and optional new policy proposal.
-    ///
-    /// - Enforces [`verify_pq_qc`] (`SB-01` & `SB-02` + real cryptographic verification).
-    /// - Advances two-chain LIB via [`FinalityCore::next`].
-    /// - Promotes `pending_policy` to `active_policy` atomically once 2 consecutive strong
-    ///   dual-policy QCs finalize a block carrying `pending_policy`.
-    /// - Supports aborted-cutover safety: if a block carries an active-only [`PqQc`] while a
-    ///   pending policy is staged, verifies the active leg, advances LIB uninterrupted, and
-    ///   never promotes the uncertified pending policy.
     pub fn apply_block(
         &mut self,
         block_id: Checksum256,
@@ -2423,6 +2578,80 @@ impl PqFinalityState {
         qc: Option<&PqQc>,
         new_policy_proposal: Option<PqFinalizerPolicy>,
     ) -> Result<PqFinalityBlockOutcome, FinalityError> {
+        self.apply_block_with_proof(
+            block_id,
+            timestamp,
+            finality_digest,
+            qc,
+            None,
+            new_policy_proposal,
+        )
+    }
+
+    /// Applies one consecutive block with an optional [`PqQc`], an optional cryptographically-bound
+    /// [`VerifiedPqQcProof`] fast path (fail-closed on any mismatch), and an optional new policy
+    /// proposal.
+    pub fn apply_block_with_proof(
+        &mut self,
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        finality_digest: Checksum256,
+        qc: Option<&PqQc>,
+        qc_proof: Option<&VerifiedPqQcProof>,
+        new_policy_proposal: Option<PqFinalizerPolicy>,
+    ) -> Result<PqFinalityBlockOutcome, FinalityError> {
+        let (outcome, _digest) = self.apply_block_inner(
+            block_id,
+            timestamp,
+            PqDigestSource::Opaque(finality_digest),
+            qc,
+            qc_proof,
+            new_policy_proposal,
+        )?;
+        Ok(outcome)
+    }
+
+    /// Applies one consecutive block deriving its canonical `finality_digest_data_v1` digest
+    /// directly from `preimage` and this state's authoritative post-block
+    /// `(active_policy_generation, last_pending_policy_generation)`.
+    ///
+    /// If `expected_finality_digest` is `Some(exp)` and differs from the recomputed digest, fails
+    /// closed with [`FinalityError::InvalidQcClaim`] **before mutating any state**.
+    ///
+    /// Returns `(outcome, derived_finality_digest)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_block_with_preimage(
+        &mut self,
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        preimage: PqFinalityDigestPreimage,
+        expected_finality_digest: Option<Checksum256>,
+        qc: Option<&PqQc>,
+        qc_proof: Option<&VerifiedPqQcProof>,
+        new_policy_proposal: Option<PqFinalizerPolicy>,
+    ) -> Result<(PqFinalityBlockOutcome, Checksum256), FinalityError> {
+        self.apply_block_inner(
+            block_id,
+            timestamp,
+            PqDigestSource::Preimage {
+                preimage,
+                expected: expected_finality_digest,
+            },
+            qc,
+            qc_proof,
+            new_policy_proposal,
+        )
+    }
+
+    fn apply_block_inner(
+        &mut self,
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        digest_source: PqDigestSource,
+        qc: Option<&PqQc>,
+        qc_proof: Option<&VerifiedPqQcProof>,
+        new_policy_proposal: Option<PqFinalizerPolicy>,
+    ) -> Result<(PqFinalityBlockOutcome, Checksum256), FinalityError> {
         let block_num = BlockHeader::num_from_id(&block_id);
         if self.head_ref.block_num.checked_add(1) != Some(block_num) {
             return Err(FinalityError::InvalidLinkage {
@@ -2490,11 +2719,12 @@ impl PqFinalityState {
             if target_policies.pending_policy.is_some() && pq_qc.pending_policy_sig.is_none() {
                 // Aborted-cutover resilience: pending PQ lacked quorum, so verify the active
                 // policy leg alone and continue active finality uninterrupted!
-                verify_pq_qc(
+                verify_pq_qc_with_proof(
                     pq_qc,
                     &target_policies.active_policy,
                     None,
                     &target_policies.finality_digest,
+                    qc_proof,
                 )?;
                 qc_verified = true;
                 active_only_fallback_used = true;
@@ -2502,11 +2732,12 @@ impl PqFinalityState {
                 next_last_dual_strong_target = None;
                 next_dual_strong_streak_start = None;
             } else {
-                verify_pq_qc(
+                verify_pq_qc_with_proof(
                     pq_qc,
                     &target_policies.active_policy,
                     target_policies.pending_policy.as_deref(),
                     &target_policies.finality_digest,
+                    qc_proof,
                 )?;
                 qc_verified = true;
                 if pq_qc.pending_policy_sig.is_some() {
@@ -2534,9 +2765,85 @@ impl PqFinalityState {
             prev_claim
         };
 
-        // Last fallible step: advance FinalityCore before mutating any field on `self`.
+        // Advance FinalityCore and compute post-block policy generations BEFORE mutating `self`
+        // so preimage-derived `finality_digest_data_v1` verification is strictly atomic on `Err`.
         let next_core = self.core.next(self.head_ref.clone(), next_claim)?;
         let new_lib = next_core.last_final_block_num();
+
+        let will_promote = if let Some((pending_start_bn, pending_arc)) = &self.pending_policy {
+            let pending_gen = pending_arc.generation;
+            let target_matches_pending =
+                dual_policy_qc_verified && qc_target_pending_gen == Some(pending_gen);
+            let streak_finalized =
+                next_dual_strong_streak_start.is_some_and(|start| new_lib >= start);
+            new_lib >= *pending_start_bn
+                && next_consecutive_strong_dual >= 2
+                && streak_finalized
+                && target_matches_pending
+        } else {
+            false
+        };
+
+        let pending_slot_will_be_empty = self.pending_policy.is_none() || will_promote;
+        let promote_proposal_count =
+            if pending_slot_will_be_empty && !self.proposed_policies.is_empty() {
+                self.proposed_policies
+                    .iter()
+                    .position(|(bn, _)| *bn > new_lib)
+                    .unwrap_or(self.proposed_policies.len())
+            } else {
+                0
+            };
+
+        let next_active_gen = if will_promote {
+            self.pending_policy
+                .as_ref()
+                .expect("will_promote requires pending_policy")
+                .1
+                .generation
+        } else {
+            self.active_policy.generation
+        };
+        let next_pending_gen = if !pending_slot_will_be_empty {
+            self.pending_policy
+                .as_ref()
+                .map_or(0, |(_, p)| p.generation)
+        } else if promote_proposal_count > 0 {
+            self.proposed_policies[promote_proposal_count - 1]
+                .1
+                .generation
+        } else {
+            0
+        };
+
+        let finality_digest = match digest_source {
+            PqDigestSource::Opaque(d) => d,
+            PqDigestSource::Preimage { preimage, expected } => {
+                let last_pending_gen = if next_pending_gen != 0 {
+                    next_pending_gen
+                } else {
+                    next_active_gen
+                };
+                let derived = compute_finality_digest_v1(
+                    next_active_gen,
+                    last_pending_gen,
+                    preimage.finality_mroot_claim,
+                    preimage.l2_commitments_digest,
+                )?;
+                if let Some(exp) = expected
+                    && exp != derived
+                {
+                    return Err(FinalityError::InvalidQcClaim {
+                        block_num,
+                        reason: format!(
+                            "PQ finality_digest mismatch at block {block_num}: supplied {exp} != recomputed {derived} from finality_digest_data_v1 preimage (active_gen={next_active_gen}, last_pending_gen={last_pending_gen}, mroot={})",
+                            preimage.finality_mroot_claim
+                        ),
+                    });
+                }
+                derived
+            }
+        };
 
         // All validation succeeded — commit state transitions atomically (infallible below).
         self.core = next_core;
@@ -2545,49 +2852,23 @@ impl PqFinalityState {
         self.dual_strong_streak_start = next_dual_strong_streak_start;
 
         let mut policy_promoted = false;
-        if let Some((pending_start_bn, pending_arc)) = &self.pending_policy {
-            let pending_gen = pending_arc.generation;
-            // Require ALL of:
-            // 1. two-chain finalization past `pending_start_bn` (`new_lib >= pending_start_bn`),
-            // 2. at least 2 consecutive strong dual-policy QCs certifying `pending_gen`, AND
-            // 3. two-chain finalization of the dual-strong streak start (`new_lib >= start`), so
-            //    unlinked dual QCs after an active-only fallback LIB advance can NEVER promote
-            //    before a dual-certified block actually reaches 2-chain finality.
-            let target_matches_pending =
-                dual_policy_qc_verified && qc_target_pending_gen == Some(pending_gen);
-            let streak_finalized = self
-                .dual_strong_streak_start
-                .is_some_and(|start| new_lib >= start);
-            if new_lib >= *pending_start_bn
-                && self.consecutive_strong_dual_qcs >= 2
-                && streak_finalized
-                && target_matches_pending
-            {
-                self.active_policy = Arc::clone(pending_arc);
-                self.pending_policy = None;
-                self.consecutive_strong_dual_qcs = 0;
-                self.last_dual_strong_target_block = None;
-                self.dual_strong_streak_start = None;
-                self.promotions_completed += 1;
-                policy_promoted = true;
-            }
+        if will_promote && let Some((_, pending_arc)) = self.pending_policy.take() {
+            self.active_policy = pending_arc;
+            self.consecutive_strong_dual_qcs = 0;
+            self.last_dual_strong_target_block = None;
+            self.dual_strong_streak_start = None;
+            self.promotions_completed += 1;
+            policy_promoted = true;
         }
 
         // Promote finalized proposals into the pending slot when vacant.
-        if self.pending_policy.is_none() && !self.proposed_policies.is_empty() {
-            let first_rev = self
-                .proposed_policies
-                .iter()
-                .position(|(bn, _)| *bn > new_lib)
-                .unwrap_or(self.proposed_policies.len());
-            if first_rev > 0 {
-                let (_, chosen) = self.proposed_policies[first_rev - 1].clone();
-                self.proposed_policies.drain(0..first_rev);
-                self.pending_policy = Some((block_num, chosen));
-                self.consecutive_strong_dual_qcs = 0;
-                self.last_dual_strong_target_block = None;
-                self.dual_strong_streak_start = None;
-            }
+        if promote_proposal_count > 0 {
+            let (_, chosen) = self.proposed_policies[promote_proposal_count - 1].clone();
+            self.proposed_policies.drain(0..promote_proposal_count);
+            self.pending_policy = Some((block_num, chosen));
+            self.consecutive_strong_dual_qcs = 0;
+            self.last_dual_strong_target_block = None;
+            self.dual_strong_streak_start = None;
         }
 
         if let Some(new_pol) = new_policy_proposal {
@@ -2603,6 +2884,9 @@ impl PqFinalityState {
             .pending_policy
             .as_ref()
             .map_or(0, |(_, p)| p.generation);
+        debug_assert_eq!(active_gen, next_active_gen);
+        debug_assert_eq!(pending_gen, next_pending_gen);
+
         self.head_ref = BlockRef::new(
             block_id,
             timestamp,
@@ -2611,18 +2895,21 @@ impl PqFinalityState {
             pending_gen,
         );
 
-        Ok(PqFinalityBlockOutcome {
-            block_num,
-            previous_lib,
-            new_lib,
-            lib_advanced: new_lib > previous_lib,
-            qc_verified,
-            dual_policy_qc_verified,
-            active_only_fallback_used,
-            policy_promoted,
-            active_policy_generation: active_gen,
-            pending_policy_generation: pending_gen,
-        })
+        Ok((
+            PqFinalityBlockOutcome {
+                block_num,
+                previous_lib,
+                new_lib,
+                lib_advanced: new_lib > previous_lib,
+                qc_verified,
+                dual_policy_qc_verified,
+                active_only_fallback_used,
+                policy_promoted,
+                active_policy_generation: active_gen,
+                pending_policy_generation: pending_gen,
+            },
+            finality_digest,
+        ))
     }
 }
 
@@ -3542,5 +3829,79 @@ mod tests {
         let mut bad_ctx = ctx;
         bad_ctx.expected_parent_timestamp = Some(BlockSlot(999));
         assert!(verify_savanna_action_proof(&bad_ctx, &proof).is_err());
+    }
+
+    #[test]
+    fn pq_apply_block_with_preimage_matches_savanna_digest_v1_and_is_atomic_on_mismatch() {
+        use crate::quorum::{PqFinalizerAuthority, PqFinalizerPolicy};
+        use antelope_primitives::WireFinalizerPublicKey;
+
+        let bls_sk = bls_secret_key_from_seed(b"preimage-parity-bls-000000000001").unwrap();
+        let bls_pk = bls_public_key_from_secret(&bls_sk).unwrap();
+        let pol = PqFinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![PqFinalizerAuthority {
+                description: "fin0".into(),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::Bls(bls_pk.0),
+            }],
+        };
+        let mut g_id = [0x11u8; 32];
+        g_id[0..4].copy_from_slice(&100u32.to_be_bytes());
+        let mut b101_id = [0x22u8; 32];
+        b101_id[0..4].copy_from_slice(&101u32.to_be_bytes());
+
+        let mut pq = PqFinalityState::from_genesis(
+            Checksum256(g_id),
+            BlockSlot::new(500),
+            sha256(b"g100"),
+            pol,
+        )
+        .unwrap();
+        let before = pq.clone();
+
+        let claim = sha256(b"claim-mroot");
+        let l2 = sha256(b"l2-commitments");
+        let expected = compute_finality_digest_v1(1, 1, claim, l2).unwrap();
+        let mut wrong = expected;
+        wrong.0[0] ^= 0xFF;
+
+        // Mismatched expected digest MUST fail atomically with zero state mutation!
+        assert!(matches!(
+            pq.apply_block_with_preimage(
+                Checksum256(b101_id),
+                BlockSlot::new(501),
+                PqFinalityDigestPreimage {
+                    finality_mroot_claim: claim,
+                    l2_commitments_digest: l2,
+                },
+                Some(wrong),
+                None,
+                None,
+                None,
+            ),
+            Err(FinalityError::InvalidQcClaim { block_num: 101, .. })
+        ));
+        assert_eq!(pq.head_ref(), before.head_ref());
+
+        // Authentic preimage succeeds and stores exact derived `finality_digest_data_v1`!
+        let (out, derived) = pq
+            .apply_block_with_preimage(
+                Checksum256(b101_id),
+                BlockSlot::new(501),
+                PqFinalityDigestPreimage {
+                    finality_mroot_claim: claim,
+                    l2_commitments_digest: l2,
+                },
+                Some(expected),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.block_num, 101);
+        assert_eq!(derived, expected);
+        assert_eq!(pq.head_ref().finality_digest, expected);
     }
 }

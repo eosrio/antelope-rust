@@ -15,6 +15,6 @@ system_account_prefix = "eosio."
 default_key_prefix = "PUB_"
 
 [extensions]
-key_types = ["K1", "R1", "WA", "BLS", "MLDSA", "LMS"]
-custom_intrinsics = ["mldsa_verify", "lms_verify"]
+key_types = ["K1", "R1", "WA", "BLS", "MLDSA", "MLDSA65", "LMS", "FNDSA512", "FNDSA1024"]
+custom_intrinsics = ["mldsa_verify", "lms_verify", "fndsa_verify"]
 custom_features = ["pq_signatures", "pq_savanna_finality"]

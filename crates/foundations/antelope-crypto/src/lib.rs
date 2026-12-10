@@ -16,6 +16,7 @@ pub mod base64url;
 pub mod bls;
 pub mod bls_threshold;
 pub mod ecdsa;
+pub mod fndsa;
 pub mod kem;
 pub mod keys;
 pub mod lms;
@@ -49,6 +50,25 @@ pub use ecdsa::{
     recover_em, recover_k1, recover_k1_uncompressed, recover_r1, recover_webauthn, sign_ed_wire,
     sign_em_compact, sign_k1_compact, sign_r1_compact, validate_ed_public_key,
     validate_em_public_key, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
+};
+pub use fndsa::{
+    ANTELOPE_FNDSA512_POP_CTX, ANTELOPE_FNDSA1024_POP_CTX, FNDSA512_CHECKSUM_DOMAIN,
+    FNDSA512_PRIVATE_KEY_PREFIX, FNDSA512_PUBLIC_KEY_LEN, FNDSA512_PUBLIC_KEY_PREFIX,
+    FNDSA512_SECRET_KEY_LEN, FNDSA512_SIGNATURE_LEN, FNDSA512_SIGNATURE_PREFIX,
+    FNDSA512_WIRE_SIGNATURE_PAYLOAD_LEN, FNDSA1024_CHECKSUM_DOMAIN, FNDSA1024_PRIVATE_KEY_PREFIX,
+    FNDSA1024_PUBLIC_KEY_LEN, FNDSA1024_PUBLIC_KEY_PREFIX, FNDSA1024_SECRET_KEY_LEN,
+    FNDSA1024_SIGNATURE_LEN, FNDSA1024_SIGNATURE_PREFIX, FNDSA1024_WIRE_SIGNATURE_PAYLOAD_LEN,
+    FnDsa512PublicKey, FnDsa512SecretKey, FnDsa512Signature, FnDsa1024PublicKey,
+    FnDsa1024SecretKey, FnDsa1024Signature, fndsa_verify_bytes, fndsa512_key_hint,
+    fndsa512_public_key_from_str, fndsa512_public_key_to_str, fndsa512_secret_key_from_str,
+    fndsa512_secret_key_to_str, fndsa512_sign, fndsa512_signature_from_str,
+    fndsa512_signature_to_str, fndsa512_verify, fndsa512_verify_bytes, fndsa512_verify_pop,
+    fndsa512_verify_with_context, fndsa512_wire_signature_from_str, fndsa512_wire_signature_to_str,
+    fndsa1024_key_hint, fndsa1024_public_key_from_str, fndsa1024_public_key_to_str,
+    fndsa1024_secret_key_from_str, fndsa1024_secret_key_to_str, fndsa1024_sign,
+    fndsa1024_signature_from_str, fndsa1024_signature_to_str, fndsa1024_verify,
+    fndsa1024_verify_bytes, fndsa1024_verify_pop, fndsa1024_verify_with_context,
+    fndsa1024_wire_signature_from_str, fndsa1024_wire_signature_to_str,
 };
 pub use kem::{
     HybridSharedSecret, MLKEM_SHARED_SECRET_LEN, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
@@ -85,14 +105,22 @@ pub use mesh_auth::{
     MeshIdentitySecret,
 };
 pub use mldsa::{
-    ANTELOPE_MLDSA87_POP_CTX, MLDSA_CHECKSUM_DOMAIN, MLDSA_PRIVATE_KEY_PREFIX,
-    MLDSA_PUBLIC_KEY_PREFIX, MLDSA_SIGNATURE_PREFIX, MLDSA87_KEY_HINT_LEN, MLDSA87_PUBLIC_KEY_LEN,
-    MLDSA87_SEED_LEN, MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, MlDsaPublicKey,
-    MlDsaSecretKey, MlDsaSignature, mldsa_key_hint, mldsa_public_key_from_str,
-    mldsa_public_key_to_str, mldsa_secret_key_from_str, mldsa_secret_key_to_str, mldsa_sign,
-    mldsa_sign_pop, mldsa_signature_from_str, mldsa_signature_to_str, mldsa_verify,
-    mldsa_verify_bytes, mldsa_verify_pop, mldsa_verify_with_context, mldsa_wire_signature_from_str,
-    mldsa_wire_signature_to_str,
+    ANTELOPE_MLDSA65_POP_CTX, ANTELOPE_MLDSA87_POP_CTX, MLDSA_CHECKSUM_DOMAIN,
+    MLDSA_PRIVATE_KEY_PREFIX, MLDSA_PUBLIC_KEY_PREFIX, MLDSA_SIGNATURE_PREFIX,
+    MLDSA65_CHECKSUM_DOMAIN, MLDSA65_PRIVATE_KEY_PREFIX, MLDSA65_PUBLIC_KEY_LEN,
+    MLDSA65_PUBLIC_KEY_PREFIX, MLDSA65_SEED_LEN, MLDSA65_SIGNATURE_LEN, MLDSA65_SIGNATURE_PREFIX,
+    MLDSA65_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA87_KEY_HINT_LEN, MLDSA87_PUBLIC_KEY_LEN,
+    MLDSA87_SEED_LEN, MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, MlDsa65PublicKey,
+    MlDsa65SecretKey, MlDsa65Signature, MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature,
+    mldsa_any_verify_bytes, mldsa_key_hint, mldsa_public_key_from_str, mldsa_public_key_to_str,
+    mldsa_secret_key_from_str, mldsa_secret_key_to_str, mldsa_sign, mldsa_sign_pop,
+    mldsa_signature_from_str, mldsa_signature_to_str, mldsa_verify, mldsa_verify_bytes,
+    mldsa_verify_pop, mldsa_verify_with_context, mldsa_wire_signature_from_str,
+    mldsa_wire_signature_to_str, mldsa65_key_hint, mldsa65_public_key_from_str,
+    mldsa65_public_key_to_str, mldsa65_secret_key_from_str, mldsa65_secret_key_to_str,
+    mldsa65_sign, mldsa65_sign_pop, mldsa65_signature_from_str, mldsa65_signature_to_str,
+    mldsa65_verify, mldsa65_verify_bytes, mldsa65_verify_pop, mldsa65_verify_with_context,
+    mldsa65_wire_signature_from_str, mldsa65_wire_signature_to_str,
 };
 pub use schnorr::{
     BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_DIGEST_LEN,

@@ -16,12 +16,17 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use antelope_finality::{SavannaActionProof, SavannaBlockHeaderState, SavannaBootstrapState};
+use antelope_finality::{
+    PqFinalizerPolicy, SavannaActionProof, SavannaBlockHeaderState, SavannaBootstrapState,
+};
 use antelope_light_wasm::verifier::{
-    AppliedBlockSummary, CoreSavannaLightClient, LightClientStatus, VerifiedActionProofSummary,
+    AppliedBlockSummary, CorePqSavannaLightClient, CoreSavannaLightClient, LightClientStatus,
+    PqAppliedBlockSummary, PqBlockInput, PqGenesisInput, PqLightClientStatus,
+    VerifiedActionProofSummary,
 };
 use antelope_primitives::{
-    Action, ActionReceipt, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name, TimingSpec,
+    Action, ActionReceipt, BlockSlot, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name,
+    TimingSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -544,7 +549,11 @@ impl SavannaMpcObserver {
         &self,
         envelope: &SignRequestProofEnvelope,
     ) -> MpcResult<VerifiedSignRequest> {
-        self.verify_sign_request_inner(envelope, true)
+        verify_sign_request_envelope(&self.config, &self.seen_requests, envelope, true, |proof| {
+            self.light_client
+                .verify_finalized_action_proof(proof, true)
+                .map_err(MpcError::Observer)
+        })
     }
 
     /// Like [`Self::verify_sign_request`] but does not reject an already-observed request; the
@@ -554,165 +563,21 @@ impl SavannaMpcObserver {
         &self,
         envelope: &SignRequestProofEnvelope,
     ) -> MpcResult<(VerifiedSignRequest, bool)> {
-        let verified = self.verify_sign_request_inner(envelope, false)?;
+        let verified = verify_sign_request_envelope(
+            &self.config,
+            &self.seen_requests,
+            envelope,
+            false,
+            |proof| {
+                self.light_client
+                    .verify_finalized_action_proof(proof, true)
+                    .map_err(MpcError::Observer)
+            },
+        )?;
         let observed = self
             .seen_requests
             .contains(&(verified.block_num, verified.global_sequence));
         Ok((verified, observed))
-    }
-
-    fn verify_sign_request_inner(
-        &self,
-        envelope: &SignRequestProofEnvelope,
-        check_replay: bool,
-    ) -> MpcResult<VerifiedSignRequest> {
-        // 1. Strict chain_id binding.
-        if envelope.chain_id != self.config.chain_id {
-            return Err(MpcError::Observer(format!(
-                "chain_id mismatch: got {}, expected {}",
-                envelope.chain_id, self.config.chain_id
-            )));
-        }
-
-        // 2. Contract & action binding (reject notifications on foreign receivers too).
-        if envelope.action.account != self.config.contract {
-            return Err(MpcError::Observer(format!(
-                "action account {} != configured contract {}",
-                envelope.action.account, self.config.contract
-            )));
-        }
-        if envelope.receipt.receiver != self.config.contract {
-            return Err(MpcError::Observer(format!(
-                "receipt receiver {} != configured contract {}",
-                envelope.receipt.receiver, self.config.contract
-            )));
-        }
-        if envelope.action.name != self.config.sign_action {
-            return Err(MpcError::Observer(format!(
-                "action name {} != expected {}",
-                envelope.action.name, self.config.sign_action
-            )));
-        }
-
-        // 3. Decode action payload and verify caller declared authorization.
-        let payload = SignActionPayload::from_fc_bytes(&envelope.action.data)?;
-        let caller_authorized = envelope
-            .action
-            .authorization
-            .iter()
-            .any(|perm| perm.actor == payload.caller);
-        if !caller_authorized {
-            return Err(MpcError::Observer(format!(
-                "sign action missing authorization for caller {}",
-                payload.caller
-            )));
-        }
-
-        let tweak = derive_tweak(&self.config.chain_id, payload.caller, &payload.path);
-        let app_id = derive_app_id(&self.config.chain_id, payload.caller, &payload.path);
-
-        // 3b. If `mpc.signer::sign` emitted a `sign_receipt` return value (or config requires it),
-        //     decode and cross-check every field against `config.chain_id`, `payload`, and `tweak`.
-        let sign_receipt = if !envelope.return_value.is_empty() {
-            let rcpt = OnChainSignReceipt::from_fc_bytes(&envelope.return_value)?;
-            if rcpt.chain_id != self.config.chain_id {
-                return Err(MpcError::Observer(format!(
-                    "sign_receipt chain_id {} != expected {}",
-                    rcpt.chain_id, self.config.chain_id
-                )));
-            }
-            if rcpt.caller != payload.caller
-                || rcpt.domain_id != payload.domain_id
-                || rcpt.payload_hash != payload.payload_hash
-                || rcpt.callback_contract != payload.callback_contract
-                || rcpt.callback_action != payload.callback_action
-            {
-                return Err(MpcError::Observer(
-                    "sign_receipt fields do not match sign action payload".into(),
-                ));
-            }
-            let expected_kdf = if rcpt.purpose == 1 { app_id } else { tweak };
-            let taproot_kdf =
-                derive_taproot_tweak(&self.config.chain_id, payload.caller, &payload.path);
-            let tweak_ok = rcpt.tweak.as_bytes() == &expected_kdf
-                || (payload.domain_id == 3 && rcpt.tweak.as_bytes() == &taproot_kdf);
-            if !tweak_ok {
-                return Err(MpcError::Observer(
-                    "sign_receipt on-chain tweak != observer SHA3-256 KDF derivation".into(),
-                ));
-            }
-            Some(rcpt)
-        } else if self.config.require_sign_receipt {
-            return Err(MpcError::Observer(
-                "missing required OnChainSignReceipt in action return_value".into(),
-            ));
-        } else {
-            None
-        };
-
-        // 4. Bind action + return_value -> receipt.act_digest -> receipt.digest_savanna -> proof.
-        let computed_act_digest = envelope
-            .action
-            .digest(&envelope.return_value)
-            .map_err(|e| MpcError::Observer(format!("action digest failed: {e}")))?;
-        if computed_act_digest != envelope.receipt.act_digest {
-            return Err(MpcError::Observer(format!(
-                "action digest {computed_act_digest} != receipt.act_digest {}",
-                envelope.receipt.act_digest
-            )));
-        }
-        let computed_receipt_digest = envelope
-            .receipt
-            .digest_savanna(envelope.action.account, envelope.action.name)
-            .map_err(|e| MpcError::Observer(format!("receipt Savanna digest failed: {e}")))?;
-        if computed_receipt_digest != envelope.proof.receipt_digest {
-            return Err(MpcError::Observer(format!(
-                "computed receipt_digest {computed_receipt_digest} != proof.receipt_digest {}",
-                envelope.proof.receipt_digest
-            )));
-        }
-
-        // 5. Two-step SavannaActionProof verification against BLS-certified finality_mroot_claim
-        //    with `require_finalized = true` (`block_num <= LIB`).
-        let proof_summary = self
-            .light_client
-            .verify_finalized_action_proof(&envelope.proof, true)
-            .map_err(MpcError::Observer)?;
-        if !proof_summary.verified || !proof_summary.finalized {
-            return Err(MpcError::Observer(
-                "SavannaActionProof did not certify finalization".into(),
-            ));
-        }
-        if let Some(rcpt) = &sign_receipt
-            && rcpt.created_block != proof_summary.block_num
-        {
-            return Err(MpcError::Observer(format!(
-                "sign_receipt created_block {} != proven block_num {}",
-                rcpt.created_block, proof_summary.block_num
-            )));
-        }
-
-        // 6. Replay check (read-only; caller records via `mark_request_observed` upon completion).
-        let dedup_key = (proof_summary.block_num, envelope.receipt.global_sequence);
-        if check_replay && self.seen_requests.contains(&dedup_key) {
-            return Err(MpcError::Observer(format!(
-                "duplicate sign request already observed at block #{} global_seq {}",
-                dedup_key.0, dedup_key.1
-            )));
-        }
-
-        Ok(VerifiedSignRequest {
-            chain_id: self.config.chain_id,
-            block_num: proof_summary.block_num,
-            block_id: proof_summary.block_id.clone(),
-            global_sequence: envelope.receipt.global_sequence,
-            contract: self.config.contract,
-            payload,
-            sign_receipt,
-            tweak,
-            app_id,
-            proof_summary,
-        })
     }
 
     /// Marks `(block_num, global_sequence)` as observed for replay protection.
@@ -735,6 +600,286 @@ impl SavannaMpcObserver {
         self.mark_request_observed(verified.block_num, verified.global_sequence)?;
         Ok(verified)
     }
+}
+
+/// Trustless Post-Quantum Savanna light-client observer verifying finalized `mpc.signer::sign`
+/// action receipts via [`CorePqSavannaLightClient`] (`ML-DSA-87`, `ML-DSA-65`, `FN-DSA-512`,
+/// `FN-DSA-1024`, `LMS`/`HSS`, or BLS transition policies) + two-step [`SavannaActionProof`].
+///
+/// Mirrors [`SavannaMpcObserver`] bit-for-bit on `chain_id` binding, `OnChainSignReceipt`
+/// cross-verification, SHA3-256 KDF tweak/app_id checks, and `(block_num, global_sequence)` replay
+/// protection while keeping classical BLS mainnet/Alcor observers untouched.
+pub struct PqSavannaMpcObserver {
+    config: ObserverConfig,
+    light_client: CorePqSavannaLightClient,
+    seen_requests: BTreeSet<(u32, u64)>,
+}
+
+impl PqSavannaMpcObserver {
+    /// Bootstraps directly from a Savanna PQ genesis block and initial [`PqFinalizerPolicy`].
+    pub fn from_genesis(
+        config: ObserverConfig,
+        genesis_block_id: Checksum256,
+        genesis_timestamp: BlockSlot,
+        genesis_finality_digest: Checksum256,
+        active_policy: PqFinalizerPolicy,
+    ) -> MpcResult<Self> {
+        let light_client = CorePqSavannaLightClient::from_genesis(PqGenesisInput {
+            block_id: genesis_block_id,
+            timestamp_slot: genesis_timestamp.as_u32(),
+            finality_digest: genesis_finality_digest,
+            active_policy,
+        })
+        .map_err(MpcError::Observer)?;
+        Ok(Self {
+            config,
+            light_client,
+            seen_requests: BTreeSet::new(),
+        })
+    }
+
+    /// Bootstraps from a [`antelope_light_wasm::verifier::PqGenesisInput`] JSON payload.
+    pub fn from_genesis_json(config: ObserverConfig, genesis_json: &str) -> MpcResult<Self> {
+        let light_client = CorePqSavannaLightClient::from_genesis_json(genesis_json)
+            .map_err(MpcError::Observer)?;
+        Ok(Self {
+            config,
+            light_client,
+            seen_requests: BTreeSet::new(),
+        })
+    }
+
+    /// Stages a pending [`PqFinalizerPolicy`] for dual-policy BLS->PQ or PQ->PQ hot-swap cutover.
+    pub fn stage_pending_policy(&mut self, policy: PqFinalizerPolicy) -> MpcResult<()> {
+        self.light_client
+            .stage_pending_policy(policy)
+            .map_err(MpcError::Observer)
+    }
+
+    /// Applies and cryptographically verifies a [`PqBlockInput`] (including its optional `PqQc`
+    /// and PQ-certified `finality_mroot_claim`).
+    pub fn apply_pq_block(&mut self, input: &PqBlockInput) -> MpcResult<PqAppliedBlockSummary> {
+        self.light_client
+            .apply_pq_block(input.clone())
+            .map_err(MpcError::Observer)
+    }
+
+    /// Applies and cryptographically verifies a JSON-encoded [`PqBlockInput`].
+    pub fn apply_pq_block_json(&mut self, block_json: &str) -> MpcResult<PqAppliedBlockSummary> {
+        self.light_client
+            .apply_pq_block_json(block_json)
+            .map_err(MpcError::Observer)
+    }
+
+    /// Returns the observer's pinned configuration.
+    #[must_use]
+    pub const fn config(&self) -> &ObserverConfig {
+        &self.config
+    }
+
+    /// Returns the current verified PQ Savanna light-client status (head, PQ LIB, QCs verified).
+    #[must_use]
+    pub fn status(&self) -> PqLightClientStatus {
+        self.light_client.status()
+    }
+
+    /// Read-only verification of a [`SignRequestProofEnvelope`] anchored to a preimage-bound,
+    /// PQ-QC-certified `finality_mroot_claim` with `require_finalized = true`
+    /// (`block_num <= PQ LIB`).
+    pub fn verify_sign_request(
+        &self,
+        envelope: &SignRequestProofEnvelope,
+    ) -> MpcResult<VerifiedSignRequest> {
+        verify_sign_request_envelope(&self.config, &self.seen_requests, envelope, true, |proof| {
+            let summary = self
+                .light_client
+                .verify_finalized_action_proof(proof, true)
+                .map_err(MpcError::Observer)?;
+            if !summary.finalized || summary.certified_by_block_num <= summary.block_num {
+                return Err(MpcError::Observer(format!(
+                    "PQ sign request proof for block #{} lacks a finalized PQ-QC-bound mroot anchor",
+                    summary.block_num
+                )));
+            }
+            Ok(summary)
+        })
+    }
+
+    /// Marks `(block_num, global_sequence)` as observed for replay protection.
+    pub fn mark_request_observed(&mut self, block_num: u32, global_sequence: u64) -> MpcResult<()> {
+        if !self.seen_requests.insert((block_num, global_sequence)) {
+            return Err(MpcError::Observer(format!(
+                "duplicate sign request already observed at block #{block_num} global_seq {global_sequence}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Trustlessly verifies a PQ-finalized [`SignRequestProofEnvelope`] end-to-end and records it
+    /// in `seen_requests` atomically.
+    pub fn observe_sign_request(
+        &mut self,
+        envelope: &SignRequestProofEnvelope,
+    ) -> MpcResult<VerifiedSignRequest> {
+        let verified = self.verify_sign_request(envelope)?;
+        self.mark_request_observed(verified.block_num, verified.global_sequence)?;
+        Ok(verified)
+    }
+}
+
+fn verify_sign_request_envelope<F>(
+    config: &ObserverConfig,
+    seen_requests: &BTreeSet<(u32, u64)>,
+    envelope: &SignRequestProofEnvelope,
+    check_replay: bool,
+    verify_proof: F,
+) -> MpcResult<VerifiedSignRequest>
+where
+    F: FnOnce(&SavannaActionProof) -> MpcResult<VerifiedActionProofSummary>,
+{
+    // 1. Strict chain_id binding.
+    if envelope.chain_id != config.chain_id {
+        return Err(MpcError::Observer(format!(
+            "chain_id mismatch: got {}, expected {}",
+            envelope.chain_id, config.chain_id
+        )));
+    }
+
+    // 2. Contract & action binding (reject notifications on foreign receivers too).
+    if envelope.action.account != config.contract {
+        return Err(MpcError::Observer(format!(
+            "action account {} != configured contract {}",
+            envelope.action.account, config.contract
+        )));
+    }
+    if envelope.receipt.receiver != config.contract {
+        return Err(MpcError::Observer(format!(
+            "receipt receiver {} != configured contract {}",
+            envelope.receipt.receiver, config.contract
+        )));
+    }
+    if envelope.action.name != config.sign_action {
+        return Err(MpcError::Observer(format!(
+            "action name {} != expected {}",
+            envelope.action.name, config.sign_action
+        )));
+    }
+
+    // 3. Decode action payload and verify caller declared authorization.
+    let payload = SignActionPayload::from_fc_bytes(&envelope.action.data)?;
+    let caller_authorized = envelope
+        .action
+        .authorization
+        .iter()
+        .any(|perm| perm.actor == payload.caller);
+    if !caller_authorized {
+        return Err(MpcError::Observer(format!(
+            "sign action missing authorization for caller {}",
+            payload.caller
+        )));
+    }
+
+    let tweak = derive_tweak(&config.chain_id, payload.caller, &payload.path);
+    let app_id = derive_app_id(&config.chain_id, payload.caller, &payload.path);
+
+    // 3b. If `mpc.signer::sign` emitted a `sign_receipt` return value (or config requires it),
+    //     decode and cross-check every field against `config.chain_id`, `payload`, and `tweak`.
+    let sign_receipt = if !envelope.return_value.is_empty() {
+        let rcpt = OnChainSignReceipt::from_fc_bytes(&envelope.return_value)?;
+        if rcpt.chain_id != config.chain_id {
+            return Err(MpcError::Observer(format!(
+                "sign_receipt chain_id {} != expected {}",
+                rcpt.chain_id, config.chain_id
+            )));
+        }
+        if rcpt.caller != payload.caller
+            || rcpt.domain_id != payload.domain_id
+            || rcpt.payload_hash != payload.payload_hash
+            || rcpt.callback_contract != payload.callback_contract
+            || rcpt.callback_action != payload.callback_action
+        {
+            return Err(MpcError::Observer(
+                "sign_receipt fields do not match sign action payload".into(),
+            ));
+        }
+        let expected_kdf = if rcpt.purpose == 1 { app_id } else { tweak };
+        let taproot_kdf = derive_taproot_tweak(&config.chain_id, payload.caller, &payload.path);
+        let tweak_ok = rcpt.tweak.as_bytes() == &expected_kdf
+            || (payload.domain_id == 3 && rcpt.tweak.as_bytes() == &taproot_kdf);
+        if !tweak_ok {
+            return Err(MpcError::Observer(
+                "sign_receipt on-chain tweak != observer SHA3-256 KDF derivation".into(),
+            ));
+        }
+        Some(rcpt)
+    } else if config.require_sign_receipt {
+        return Err(MpcError::Observer(
+            "missing required OnChainSignReceipt in action return_value".into(),
+        ));
+    } else {
+        None
+    };
+
+    // 4. Bind action + return_value -> receipt.act_digest -> receipt.digest_savanna -> proof.
+    let computed_act_digest = envelope
+        .action
+        .digest(&envelope.return_value)
+        .map_err(|e| MpcError::Observer(format!("action digest failed: {e}")))?;
+    if computed_act_digest != envelope.receipt.act_digest {
+        return Err(MpcError::Observer(format!(
+            "action digest {computed_act_digest} != receipt.act_digest {}",
+            envelope.receipt.act_digest
+        )));
+    }
+    let computed_receipt_digest = envelope
+        .receipt
+        .digest_savanna(envelope.action.account, envelope.action.name)
+        .map_err(|e| MpcError::Observer(format!("receipt Savanna digest failed: {e}")))?;
+    if computed_receipt_digest != envelope.proof.receipt_digest {
+        return Err(MpcError::Observer(format!(
+            "computed receipt_digest {computed_receipt_digest} != proof.receipt_digest {}",
+            envelope.proof.receipt_digest
+        )));
+    }
+
+    // 5. Two-step SavannaActionProof verification against certified finality_mroot_claim
+    //    with `require_finalized = true` (`block_num <= LIB`).
+    let proof_summary = verify_proof(&envelope.proof)?;
+    if !proof_summary.verified || !proof_summary.finalized {
+        return Err(MpcError::Observer(
+            "SavannaActionProof did not certify finalization".into(),
+        ));
+    }
+    if let Some(rcpt) = &sign_receipt
+        && rcpt.created_block != proof_summary.block_num
+    {
+        return Err(MpcError::Observer(format!(
+            "sign_receipt created_block {} != proven block_num {}",
+            rcpt.created_block, proof_summary.block_num
+        )));
+    }
+
+    // 6. Replay check (read-only; caller records via `mark_request_observed` upon completion).
+    let dedup_key = (proof_summary.block_num, envelope.receipt.global_sequence);
+    if check_replay && seen_requests.contains(&dedup_key) {
+        return Err(MpcError::Observer(format!(
+            "duplicate sign request already observed at block #{} global_seq {}",
+            dedup_key.0, dedup_key.1
+        )));
+    }
+
+    Ok(VerifiedSignRequest {
+        chain_id: config.chain_id,
+        block_num: proof_summary.block_num,
+        block_id: proof_summary.block_id.clone(),
+        global_sequence: envelope.receipt.global_sequence,
+        contract: config.contract,
+        payload,
+        sign_receipt,
+        tweak,
+        app_id,
+        proof_summary,
+    })
 }
 
 /// Minimal pure-std HTTP/1.1 JSON POST helper for talking to `antelope-node` light-client RPCs
