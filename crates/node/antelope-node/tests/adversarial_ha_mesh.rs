@@ -723,7 +723,23 @@ async fn start_producer_mesh(
     for _ in 0..200 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let st = handles[0].status().await.unwrap();
-        if st.state == HaRoleState::Active && st.signing_allowed && st.connected_voting_nodes == n {
+        if !(st.state == HaRoleState::Active
+            && st.signing_allowed
+            && st.connected_voting_nodes == n)
+        {
+            continue;
+        }
+        // Every cosigner must also follow prod-0, or it refuses a cosign request as non_leader
+        // until its first heartbeat from the new leader lands.
+        let mut followers_ready = true;
+        for h in &handles[1..] {
+            let st = h.status().await.unwrap();
+            if st.leader_id.as_deref() != Some(ids[0].as_str()) {
+                followers_ready = false;
+                break;
+            }
+        }
+        if followers_ready {
             ready = true;
             break;
         }
