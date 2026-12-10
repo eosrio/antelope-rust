@@ -112,6 +112,19 @@ fn wait_for_http(addr: &str) {
     panic!("MPC node HTTP {addr} did not become ready in time");
 }
 
+fn wait_for_reachable_peers(addr: &str, expected: &[u16]) -> NetNodeStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (c, body) = http_call(addr, "GET", "/v1/mpc/status", None);
+        assert_eq!(c, 200, "GET /v1/mpc/status failed: {body}");
+        let st: NetNodeStatus = serde_json::from_str(&body).unwrap();
+        if st.reachable_peers == expected || Instant::now() >= deadline {
+            return st;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 struct ChildGuard(Option<Child>);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -704,9 +717,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
             "node {} missing encrypted vault",
             idx + 1
         );
-        let (c, body) = http_call(addr, "GET", "/v1/mpc/status", None);
-        assert_eq!(c, 200);
-        let st: NetNodeStatus = serde_json::from_str(&body).unwrap();
+        let st = wait_for_reachable_peers(addr, &[1, 2, 3, 4, 5]);
         assert!(st.has_keys);
         assert_eq!(st.epoch, 1);
         assert_eq!(st.threshold, 3);
@@ -849,9 +860,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
     n2 = spawn_node(&cfg_paths[1]);
     wait_for_http(&http_addrs[0]);
     wait_for_http(&http_addrs[1]);
-    let (c, st1_body) = http_call(&http_addrs[0], "GET", "/v1/mpc/status", None);
-    assert_eq!(c, 200);
-    let st1: NetNodeStatus = serde_json::from_str(&st1_body).unwrap();
+    let st1 = wait_for_reachable_peers(&http_addrs[0], &[1, 2, 3, 4, 5]);
     assert_eq!(st1.epoch, 1);
     assert_eq!(st1.threshold, 3);
     assert_eq!(st1.participants, vec![1, 2, 3, 4, 5]);
