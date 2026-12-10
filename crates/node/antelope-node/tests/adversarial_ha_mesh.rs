@@ -24,8 +24,9 @@ use antelope_node::config::{NodeConfigFile, RunCliOverrides, resolve_run_options
 use antelope_node::ha_mesh::witness::load_witness_config_file;
 use antelope_node::ha_mesh::{
     CosignRejectReason, FsiSyncMode, HaBlockIngest, HaChainTiming, HaHandoffRequest,
-    HaIngestFuture, HaMeshConfig, HaMeshHandle, HaMeshPeerConfig, HaMeshService, HaNodeRole,
-    HaRoleState, HaSafetyStore, HaValidatedBlockIndex, ManualClock, MonotonicClock,
+    HaIngestFuture, HaMeshConfig, HaMeshHandle, HaMeshPeerConfig, HaMeshService, HaMetricsSnapshot,
+    HaNodeRole, HaRoleEvent, HaRoleState, HaSafetyStore, HaValidatedBlockIndex, ManualClock,
+    MonotonicClock,
 };
 use antelope_primitives::{
     BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, FcEncode,
@@ -160,8 +161,54 @@ fn rejects_unsafe_ha_mesh_timing_where_election_overlaps_lease() {
     );
 }
 
-#[tokio::test]
+/// Failure-only bound of every wait in the manual-clock test below: it only turns a hang into
+/// a failure, no step relies on it for synchronization.
+const MANUAL_MESH_WAIT: Duration = Duration::from_secs(60);
+
+/// Consumes role events until one matches `pred` (failure-only bound).
+async fn wait_role_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<HaRoleEvent>,
+    what: &str,
+    pred: impl Fn(&HaRoleEvent) -> bool,
+) -> HaRoleEvent {
+    let mut skipped = Vec::new();
+    tokio::time::timeout(MANUAL_MESH_WAIT, async {
+        loop {
+            let ev = events.recv().await.expect("role event channel open");
+            if pred(&ev) {
+                return ev;
+            }
+            skipped.push(ev);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {what}; skipped events: {skipped:?}"))
+}
+
+/// Waits until the state `handle` publishes after a quorum-loop step satisfies `pred`.
+async fn wait_ha_snapshot(
+    handle: &HaMeshHandle,
+    what: &str,
+    pred: impl Fn(&HaMetricsSnapshot) -> bool,
+) {
+    let mut changes = handle.state_changes();
+    tokio::time::timeout(MANUAL_MESH_WAIT, changes.wait_for(|s| pred(s)))
+        .await
+        .unwrap_or_else(|_| panic!("no progress while waiting for {what}"))
+        .expect("ha_mesh running");
+}
+
+/// `HA-01` / `HA-03` / `SB-04` over the live encrypted TCP mesh: quorum `safety.dat`
+/// replication, a coordinated handoff that keeps the slot watermark, and self-fencing once
+/// quorum is lost. Lease and election timing run on one shared `ManualClock` and every step
+/// waits on a role event or a published state change, so a loaded host can slow the test but
+/// not change its outcome. The earlier wall-clock version raced its 250 ms lease against the
+/// persist, and the first election against the 500 ms reconnect delay of `prod-a`'s dials
+/// (`prod-b` could legitimately win epoch 1: priority is a campaign backoff, not a guarantee).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_failover() {
+    const LEASE_TTL_MS: u64 = 250;
+    const ELECTION_TIMEOUT_MS: u64 = 350;
     let tmp = tempfile::tempdir().unwrap();
     let ports = [free_port().await, free_port().await, free_port().await];
     let ids = ["prod-a", "prod-b", "witness-c"];
@@ -171,6 +218,8 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         HaNodeRole::Witness,
     ];
     let prios = [10u32, 20, 100];
+    // Election timeout including the priority backoff (`2 * priority`).
+    let effective_timeout = |idx: usize| ELECTION_TIMEOUT_MS + 2 * u64::from(prios[idx]);
 
     let mut pubs = Vec::new();
     let mut keys = Vec::new();
@@ -193,12 +242,14 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         safety_mirror_file: Some(tmp.path().join(format!("{}_safety.dat", ids[idx]))),
         priority: prios[idx],
         heartbeat_interval_ms: 50,
-        lease_ttl_ms: 250,
-        election_timeout_ms: 350,
+        lease_ttl_ms: LEASE_TTL_MS,
+        election_timeout_ms: ELECTION_TIMEOUT_MS,
         lease_safety_margin_ms: None,
         max_clock_drift_ppm: 1_000,
         fsi_sync_mode: FsiSyncMode::Quorum,
-        fsi_sync_timeout_ms: 150,
+        // The writer-side wait is real time; the quorum waiter runs on the frozen manual
+        // clock, so only the failure bounds below may end a wait.
+        fsi_sync_timeout_ms: 3_600_000,
         max_head_lag_ms: 5_000,
         allow_non_durable_state: true,
         threshold_bls_share_file: None,
@@ -210,36 +261,65 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
             .filter(|&j| j != idx)
             .map(|j| HaMeshPeerConfig {
                 id: ids[j].to_owned(),
-                address: format!("127.0.0.1:{}", ports[j]),
+                // Only the primary (smaller-id) side dials: a `:0` address suppresses the
+                // larger-id fallback dialer, so each pair has exactly one link and no late
+                // fallback dial can replace it while the clock is frozen.
+                address: if ids[idx] < ids[j] {
+                    format!("127.0.0.1:{}", ports[j])
+                } else {
+                    "127.0.0.1:0".to_owned()
+                },
                 public_key: pubs[j].clone(),
                 role: roles[j],
             })
             .collect(),
     };
 
-    let mut handles = Vec::new();
-    for (i, id) in ids.iter().enumerate() {
+    // Start each node after the nodes it dials (`witness-c` is dialed by both producers,
+    // `prod-b` by `prod-a`), so every primary dial finds a live listener.
+    let clock = ManualClock::new(1_000_000);
+    let mut started: Vec<Option<_>> = (0..3).map(|_| None).collect();
+    for idx in (0..3).rev() {
         let sf = FileSafetyStore::open_without_dir_sync_for_dev(
-            tmp.path().join(format!("{id}_safety.dat")),
+            tmp.path().join(format!("{}_safety.dat", ids[idx])),
         )
         .unwrap();
-        let (h, _rx) = HaMeshService::start(make_cfg(i), sf).await.unwrap();
-        handles.push(h);
+        started[idx] = Some(
+            HaMeshService::start_with_clock(make_cfg(idx), sf, Arc::new(clock.clone()))
+                .await
+                .unwrap(),
+        );
+    }
+    let (handles, mut events): (Vec<HaMeshHandle>, Vec<_>) =
+        started.into_iter().map(Option::unwrap).unzip();
+    for h in &handles {
+        wait_ha_snapshot(h, "full three-node mesh connectivity", |s| {
+            s.connected_voting_nodes == 3
+        })
+        .await;
     }
 
-    // 1. Wait for prod-a to become Active.
-    let mut a_active = false;
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let sa = handles[0].status().await.unwrap();
-        if sa.state == HaRoleState::Active && sa.signing_allowed {
-            a_active = true;
-            break;
-        }
+    // 1. Elect prod-a deterministically: its effective timeout (370 ms) expires while prod-b's
+    //    (390 ms) has not, and the clock then stays frozen.
+    assert!(effective_timeout(0) < effective_timeout(1));
+    clock.advance(effective_timeout(0));
+    for h in &handles {
+        h.force_tick().await.expect("ha_mesh running");
     }
-    assert!(a_active, "prod-a should win initial Active lease");
+    wait_role_event(&mut events[0], "prod-a Promoted at epoch 1", |e| {
+        *e == HaRoleEvent::Promoted { epoch: 1 }
+    })
+    .await;
+    let sa = handles[0].status().await.unwrap();
+    assert_eq!(
+        sa.state,
+        HaRoleState::Active,
+        "prod-a should win initial Active lease"
+    );
+    assert!(sa.signing_allowed);
 
-    // 2. Persist a vote watermark at slot 1000 under quorum -> succeeds and replicates to prod-b & witness!
+    // 2. Persist a vote watermark at slot 1000 under quorum -> succeeds and replicates to prod-b
+    //    and the witness (the lease cannot expire on the frozen clock).
     let mut sk = [0u8; 32];
     sk[0] = 42;
     let pk = bls_public_key_from_secret(&sk).unwrap();
@@ -262,31 +342,45 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
 
     let mut store_a = handles[0].safety_store();
     let fsi_1000 = mk_fsi(1000);
-    tokio::task::spawn_blocking(move || store_a.persist_before_vote(&pk, &fsi_1000))
-        .await
-        .unwrap()
-        .expect("quorum vote persist at slot 1000 must succeed");
+    tokio::time::timeout(
+        MANUAL_MESH_WAIT,
+        tokio::task::spawn_blocking(move || store_a.persist_before_vote(&pk, &fsi_1000)),
+    )
+    .await
+    .expect("quorum persist hung")
+    .unwrap()
+    .expect("quorum vote persist at slot 1000 must succeed");
+    // One remote ACK satisfies the quorum: wait for prod-b's own copy.
+    wait_role_event(&mut events[1], "prod-b SafetyUpdated", |e| {
+        matches!(e, HaRoleEvent::SafetyUpdated { .. })
+    })
+    .await;
 
     // 3. Coordinate handoff from prod-a -> prod-b and confirm prod-b inherits slot 1000 watermark!
-    handles[0]
+    let resp = handles[0]
         .request_handoff(HaHandoffRequest {
             target: "prod-b".to_owned(),
             min_quiet_seconds: 0,
         })
         .await
         .unwrap();
+    assert!(resp.accepted);
+    wait_role_event(&mut events[0], "prod-a HandoffDrainRequested", |e| {
+        matches!(e, HaRoleEvent::HandoffDrainRequested { target_id, .. } if target_id == "prod-b")
+    })
+    .await;
     handles[0].complete_handoff_drain().await.unwrap();
-
-    let mut b_active = false;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let sb = handles[1].status().await.unwrap();
-        if sb.state == HaRoleState::Active && sb.signing_allowed {
-            b_active = true;
-            break;
-        }
-    }
-    assert!(b_active, "prod-b must acquire Active lease on handoff");
+    wait_role_event(&mut events[1], "prod-b Promoted at epoch 2", |e| {
+        *e == HaRoleEvent::Promoted { epoch: 2 }
+    })
+    .await;
+    let sb = handles[1].status().await.unwrap();
+    assert_eq!(
+        sb.state,
+        HaRoleState::Active,
+        "prod-b must acquire Active lease on handoff"
+    );
+    assert!(sb.signing_allowed);
 
     // prod-b MUST reject a duplicate/regressing vote at slot 1000 (SB-04 preserved across handoff!)
     let mut store_b = handles[1].safety_store();
@@ -299,10 +393,32 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         "promoted standby MUST reject equivocation at slot 1000 inherited from old primary"
     );
 
-    // 4. Kill BOTH prod-a and witness-c so prod-b loses quorum -> prod-b MUST self-fence AND refuse slot 1001!
+    // 4. Kill BOTH prod-a and witness-c so prod-b loses quorum. Once prod-b has processed both
+    //    disconnects no late heartbeat ACK can renew its lease; the clock then moves past the
+    //    lease: prod-b MUST self-fence AND refuse slot 1001!
     handles[0].shutdown();
     handles[2].shutdown();
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    for idx in [0, 2] {
+        tokio::time::timeout(MANUAL_MESH_WAIT, handles[idx].wait_stopped())
+            .await
+            .unwrap_or_else(|_| panic!("{} quorum loop must stop after shutdown", ids[idx]));
+    }
+    wait_ha_snapshot(&handles[1], "prod-b drops prod-a and witness-c", |s| {
+        s.connected_voting_nodes == 1
+    })
+    .await;
+    clock.advance(LEASE_TTL_MS);
+    handles[1].force_tick().await.expect("ha_mesh running");
+    wait_role_event(&mut events[1], "prod-b self-fences on lease expiry", |e| {
+        matches!(
+            e,
+            HaRoleEvent::SteppedDown {
+                new_state: HaRoleState::Fenced,
+                ..
+            }
+        )
+    })
+    .await;
 
     let sb_fenced = handles[1].status().await.unwrap();
     assert!(
