@@ -59,14 +59,19 @@ use crate::zstd_segment::DEFAULT_STRIDE;
 pub const DEFAULT_DATA_DIR: &str = "node-data";
 
 /// Default per-socket I/O timeout in seconds.
-pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 30;
 
 /// Default P2P keepalive ping interval in milliseconds (Spring `p2p-keepalive-interval-ms`).
 pub const DEFAULT_P2P_KEEPALIVE_INTERVAL_MS: u64 = 10_000;
 
-/// Default number of Savanna vote verification threads (Spring `vote-threads`,
-/// `config::default_vote_thread_pool_size`).
+/// Default number of Savanna vote verification threads for producer and finalizer nodes
+/// (Spring `vote-threads`, `config::default_vote_thread_pool_size`). Pure followers default to
+/// [`DEFAULT_FOLLOWER_VOTE_THREADS`] (`0`) unless explicitly configured.
 pub const DEFAULT_VOTE_THREADS: u16 = 4;
+
+/// Default number of Savanna vote verification threads for pure follower nodes (no producer names
+/// or signature providers configured): `0` disables off-writer peer vote verification and relay.
+pub const DEFAULT_FOLLOWER_VOTE_THREADS: u16 = 0;
 
 /// Default block production CPU effort percentage (`1..=100`).
 pub const DEFAULT_CPU_EFFORT_PERCENT: u32 = 80;
@@ -190,7 +195,7 @@ pub struct NodeConfigSection {
     pub mdbx_path: Option<PathBuf>,
     /// WASM contract execution engine (`"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"`, or `"lockstep"`).
     pub engine: Option<ConfigEngine>,
-    /// Per-socket I/O timeout in seconds (default: 15).
+    /// Per-socket I/O timeout in seconds (default: 30).
     pub timeout_secs: Option<u64>,
     /// Enable WASM contract console output capture (`prints*`).
     pub contracts_console: Option<bool>,
@@ -210,8 +215,9 @@ pub struct NodeConfigSection {
     /// layer's `4x` live-overlay guard: if unfinalized state in RAM outgrows four times this
     /// value, block commits fail and validation halts until finality resumes.
     pub reversible_max_resident_bytes: Option<u64>,
-    /// Threads verifying peer Savanna votes (Spring `vote-threads`, default 4). `0` disables
-    /// vote processing: peer votes are dropped on arrival and never relayed, as in Spring.
+    /// Threads verifying peer Savanna votes (Spring `vote-threads`; defaults to `4` on producers
+    /// and finalizers, `0` on pure followers). `0` disables vote processing: peer votes are
+    /// dropped on arrival and never relayed, as in Spring.
     pub vote_threads: Option<u16>,
     /// Operator log output format (`"compact"`, `"json"`, or `"spring"`; default `"compact"`).
     pub log_format: Option<LogFormat>,
@@ -1722,14 +1728,25 @@ pub fn resolve_run_options(
     for entry in &p2p_tx_isolated_peers {
         parse_p2p_tx_isolated_peer(entry)?;
     }
+    let signature_provider_file = cli
+        .signature_provider_file
+        .or(cfg.producer.signature_provider_file);
     let p2p_keepalive_interval_ms = cli
         .p2p_keepalive_interval_ms
         .or(cfg.p2p.keepalive_interval_ms)
         .unwrap_or(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS);
+    let is_producer_or_finalizer = !producer_names.is_empty()
+        || !signature_providers.is_empty()
+        || signature_provider_file.is_some();
+    let default_vote_threads = if is_producer_or_finalizer {
+        DEFAULT_VOTE_THREADS
+    } else {
+        DEFAULT_FOLLOWER_VOTE_THREADS
+    };
     let vote_threads = cli
         .vote_threads
         .or(cfg.node.vote_threads)
-        .unwrap_or(DEFAULT_VOTE_THREADS);
+        .unwrap_or(default_vote_threads);
     // Spring: "p2p-keepalive_interval-ms must be greater than 0".
     anyhow::ensure!(
         p2p_keepalive_interval_ms > 0,
@@ -2071,9 +2088,7 @@ pub fn resolve_run_options(
             .unwrap_or(false),
         producer_names,
         signature_providers,
-        signature_provider_file: cli
-            .signature_provider_file
-            .or(cfg.producer.signature_provider_file),
+        signature_provider_file,
         safety_file: cli.safety_file.or(cfg.producer.safety_file),
         allow_non_durable_safety_store: cli
             .allow_non_durable_safety_store
@@ -3017,23 +3032,80 @@ finality_data_history = false
         assert!(format!("{zero:#}").contains("keepalive"), "{zero:#}");
     }
 
-    /// PRR-046: Spring's `vote-threads` is configurable from `[node]` and the CLI (CLI wins),
-    /// defaults to Spring's 4, and accepts 0 (vote processing disabled, as in Spring).
+    /// PRR-046 / Issue #1: Spring's `vote-threads` is configurable from `[node]` and the CLI
+    /// (CLI wins), defaults to `0` on pure followers and `4` on producers/finalizers, and always
+    /// respects explicit overrides on either role.
     #[test]
     fn vote_threads_resolve_from_config_and_cli() {
         let base = || RunCliOverrides {
             spec: Some(PathBuf::from("specs/vaulta.toml")),
             ..RunCliOverrides::default()
         };
-        let default = resolve_run_options(None, base()).expect("defaults");
-        assert_eq!(default.vote_threads, DEFAULT_VOTE_THREADS);
         assert_eq!(DEFAULT_VOTE_THREADS, 4);
+        assert_eq!(DEFAULT_FOLLOWER_VOTE_THREADS, 0);
 
+        // Pure follower defaults to 0 (avoids wasting CPU verifying votes on non-voting nodes).
+        let follower_default = resolve_run_options(None, base()).expect("follower defaults");
+        assert_eq!(follower_default.vote_threads, 0);
+
+        // Producer node (via TOML or CLI) defaults to 4.
+        let producer_toml = NodeConfigFile::from_toml_str("[producer]\nnames = [\"proda\"]\n")
+            .expect("valid producer config");
+        let producer_default =
+            resolve_run_options(Some(producer_toml.clone()), base()).expect("producer defaults");
+        assert_eq!(producer_default.vote_threads, 4);
+
+        let producer_cli = resolve_run_options(
+            None,
+            RunCliOverrides {
+                producer_names: vec!["proda".to_owned()],
+                ..base()
+            },
+        )
+        .expect("cli producer defaults");
+        assert_eq!(producer_cli.vote_threads, 4);
+
+        // Standalone finalizer node (via inline BLS signature_providers or signature_provider_file)
+        // defaults to 4.
+        let finalizer_inline = NodeConfigFile::from_toml_str(
+            "[producer]\nsignature_providers = [\"PUB_BLS_example=KEY:PVT_BLS_example\"]\n",
+        )
+        .expect("valid finalizer inline config");
+        assert_eq!(
+            resolve_run_options(Some(finalizer_inline), base())
+                .expect("finalizer inline defaults")
+                .vote_threads,
+            4
+        );
+
+        let finalizer_file = NodeConfigFile::from_toml_str(
+            "[producer]\nsignature_provider_file = \"finalizer.keys\"\n",
+        )
+        .expect("valid finalizer file config");
+        assert_eq!(
+            resolve_run_options(Some(finalizer_file), base())
+                .expect("finalizer file defaults")
+                .vote_threads,
+            4
+        );
+
+        // Explicit override on a pure follower (TOML or CLI) is respected.
         let file =
             NodeConfigFile::from_toml_str("[node]\nvote_threads = 8\n").expect("valid config");
         let from_file = resolve_run_options(Some(file.clone()), base()).expect("file value");
         assert_eq!(from_file.vote_threads, 8);
 
+        let follower_cli_4 = resolve_run_options(
+            None,
+            RunCliOverrides {
+                vote_threads: Some(4),
+                ..base()
+            },
+        )
+        .expect("explicit follower override");
+        assert_eq!(follower_cli_4.vote_threads, 4);
+
+        // Explicit CLI `0` overrides both TOML and producer/finalizer default.
         let from_cli = resolve_run_options(
             Some(file),
             RunCliOverrides {
@@ -3043,6 +3115,42 @@ finality_data_history = false
         )
         .expect("0 disables vote processing");
         assert_eq!(from_cli.vote_threads, 0);
+
+        let producer_disabled = resolve_run_options(
+            Some(producer_toml),
+            RunCliOverrides {
+                vote_threads: Some(0),
+                ..base()
+            },
+        )
+        .expect("explicit 0 on producer");
+        assert_eq!(producer_disabled.vote_threads, 0);
+    }
+
+    #[test]
+    fn timeout_secs_defaults_to_30_and_honors_overrides() {
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            ..RunCliOverrides::default()
+        };
+        assert_eq!(DEFAULT_IO_TIMEOUT_SECS, 30);
+
+        let default = resolve_run_options(None, base()).expect("default timeout");
+        assert_eq!(default.timeout_secs, 30);
+
+        let from_toml = resolve_toml("[node]\ntimeout_secs = 45\n", RunCliOverrides::default())
+            .expect("toml timeout");
+        assert_eq!(from_toml.timeout_secs, 45);
+
+        let from_cli = resolve_toml(
+            "[node]\ntimeout_secs = 45\n",
+            RunCliOverrides {
+                timeout_secs: Some(60),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("cli timeout override");
+        assert_eq!(from_cli.timeout_secs, 60);
     }
 
     fn resolve_toml(toml_text: &str, cli: RunCliOverrides) -> Result<ResolvedRunOptions> {

@@ -21,9 +21,9 @@ use antelope_crypto::{
 use antelope_finality::QuorumThresholds;
 use antelope_node::block_log::{BlockLogFormat, BlockLogRepairOptions, repair_block_log};
 use antelope_node::config::{
-    ConfigBackend, ConfigEngine, ConfigStorageFormat, DEFAULT_SHIP_ZLIB_LEVEL,
-    DEFAULT_STORAGE_STRIDE, NodeConfigFile, ResolvedRunOptions, RunCliOverrides, ShipRetainBlocks,
-    resolve_run_options,
+    ConfigBackend, ConfigEngine, ConfigStorageFormat, DEFAULT_IO_TIMEOUT_SECS,
+    DEFAULT_SHIP_ZLIB_LEVEL, DEFAULT_STORAGE_STRIDE, NodeConfigFile, ResolvedRunOptions,
+    RunCliOverrides, ShipRetainBlocks, resolve_run_options,
 };
 use antelope_node::exec_stack;
 use antelope_node::genesis::{
@@ -985,7 +985,7 @@ pub struct ReplayArgs {
     pub json_report: Option<PathBuf>,
 
     /// Per-socket / HTTP request timeout in seconds.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = DEFAULT_IO_TIMEOUT_SECS)]
     pub timeout_secs: u64,
 
     /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
@@ -1252,7 +1252,7 @@ pub struct RunNodeArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub enable_admin_snapshot_api: Option<bool>,
 
-    /// Per-socket I/O timeout in seconds (default: 15).
+    /// Per-socket I/O timeout in seconds (default: 30).
     #[arg(long, value_name = "SECS")]
     pub timeout_secs: Option<u64>,
 
@@ -1270,8 +1270,9 @@ pub struct RunNodeArgs {
     #[arg(long = "p2p-keepalive-interval-ms", value_name = "MS")]
     pub p2p_keepalive_interval_ms: Option<u64>,
 
-    /// Threads verifying peer Savanna votes (Spring `vote-threads`; default: 4). `0` disables
-    /// vote processing: peer votes are dropped on arrival and never relayed.
+    /// Threads verifying peer Savanna votes (Spring `vote-threads`; default: 4 on producers and
+    /// finalizers, 0 on pure followers). `0` disables vote processing: peer votes are dropped on
+    /// arrival and never relayed.
     #[arg(long = "vote-threads", value_name = "N")]
     pub vote_threads: Option<u16>,
 
@@ -1724,7 +1725,7 @@ pub struct ShadowArgs {
     pub json_report: Option<PathBuf>,
 
     /// Per-socket / HTTP request timeout in seconds.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = DEFAULT_IO_TIMEOUT_SECS)]
     pub timeout_secs: u64,
 
     /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
@@ -1788,7 +1789,7 @@ pub struct LightClientArgs {
     pub json_report: Option<PathBuf>,
 
     /// Per-socket operation timeout in seconds.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = DEFAULT_IO_TIMEOUT_SECS)]
     pub timeout_secs: u64,
 
     /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).

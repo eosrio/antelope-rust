@@ -99,8 +99,9 @@ use crate::monitor::{
     MonitorServer, MonitorServerHandle, SharedStateCommitment, TelemetryHub, TelemetryInit,
 };
 use crate::p2p::{
-    DEFAULT_SYNC_BATCH_SIZE, GoAwayMessage, GoAwayReason, NetMessage, P2pClient, P2pError,
-    TimeMessage, VoteMessage as WireVoteMessage, WirePqVoteMessage, generate_ephemeral_node_id,
+    DEFAULT_SYNC_BATCH_SIZE, GoAwayMessage, GoAwayReason, NetMessage, OutboundReconnectBackoff,
+    P2pClient, P2pError, TimeMessage, VoteMessage as WireVoteMessage, WirePqVoteMessage,
+    generate_ephemeral_node_id,
 };
 use crate::p2p_server::{
     BlockProvider, ChainHeadInfo, DEFAULT_PEER_CONSENSUS_QUEUE, DEFAULT_PEER_CONSENSUS_QUEUE_BYTES,
@@ -13528,13 +13529,15 @@ async fn run_outbound_p2p_peer(
     votes: VoteProcessor,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut backoff_ms: u64 = 250;
-    let node_jitter_ms = u64::from(local_node_id.as_bytes()[0]).saturating_mul(7);
+    let node_jitter =
+        Duration::from_millis(u64::from(local_node_id.as_bytes()[0]).saturating_mul(7));
+    let mut backoff = OutboundReconnectBackoff::new(node_jitter);
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
         telemetry.peer_connecting(&peer_addr);
+        let mut handshake_completed = false;
         let res = run_outbound_p2p_session(
             &peer_addr,
             chain_id,
@@ -13551,25 +13554,28 @@ async fn run_outbound_p2p_peer(
             &isolated_cidrs,
             &telemetry,
             &votes,
+            &mut handshake_completed,
             &mut shutdown_rx,
         )
         .await;
         if *shutdown_rx.borrow() {
             break;
         }
+        if handshake_completed {
+            backoff.reset();
+        }
         match res {
             Ok(()) => {
                 telemetry.peer_disconnected(&peer_addr, None);
-                backoff_ms = 250;
+                backoff.reset();
             }
             Err(err) => {
                 telemetry.peer_disconnected(&peer_addr, Some(format!("{err:#}")));
-                let sleep_ms = backoff_ms.saturating_add(node_jitter_ms).min(5_000);
+                let sleep_dur = backoff.on_failure();
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                    _ = tokio::time::sleep(sleep_dur) => {}
                 }
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
             }
         }
     }
@@ -14156,6 +14162,7 @@ async fn run_outbound_p2p_session(
     isolated_cidrs: &[IpCidr],
     telemetry: &Arc<TelemetryHub>,
     votes: &VoteProcessor,
+    handshake_completed: &mut bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let mut client = tokio::select! {
@@ -14227,6 +14234,7 @@ async fn run_outbound_p2p_session(
         || peer_hs.p2p_address.contains(":blk")
         || peer_ip.is_some_and(|ip| isolated_cidrs.iter().any(|cidr| cidr.contains(ip)));
     let _peer_guard = ConnectedPeerGuard::acquire(connected_peers);
+    *handshake_completed = true;
     telemetry.peer_connected(
         peer_addr,
         peer_hs.fork_db_head_num,

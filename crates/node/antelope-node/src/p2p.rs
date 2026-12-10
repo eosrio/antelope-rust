@@ -45,11 +45,86 @@ pub const PROTO_VERSION_BLOCK_RANGE: u16 = 8;
 /// Spring protocol version introducing Savanna `vote_message` (`net_plugin.cpp:267`).
 pub const PROTO_VERSION_SAVANNA: u16 = 9;
 
-/// Latest Spring `net_plugin` protocol version (`proto_version_t::trx_notice`, `net_plugin.cpp:270`).
-pub const PROTO_VERSION_MAX: u16 = 12;
+/// Spring 1.2.2 Savanna `net_plugin` protocol version (`proto_version_t::gossip_bp_peers`).
+///
+/// Spring 1.2.2 (Alcor Testnet / Vaulta / EOS mainnet) speaks full Savanna (`vote_message` at v9,
+/// `block_notice`/`block_nack` at v10, `gossip_bp_peers` at v11) on protocol version `11`.
+/// Advertising `11` avoids Spring 1.2.2's `Local network version different: 11 Remote version: 12`
+/// warning while remaining wire-compatible with both v11 and v12 (`trx_notice`) peers (inbound
+/// handshakes accept any version in `0..=NET_VERSION_RANGE` and `NetMessage::decode_payload` still
+/// decodes variant 13 `TransactionNotice` frames).
+pub const PROTO_VERSION_MAX: u16 = 11;
 
-/// Wire `network_version` advertised by this Savanna light client (`0x04c1` = 1217).
+/// Wire `network_version` advertised by this node (`0x04c0` = 1216, matching Spring 1.2.2 v11).
 pub const LIGHT_CLIENT_NETWORK_VERSION: u16 = NET_VERSION_BASE + PROTO_VERSION_MAX;
+
+/// Initial exponential reconnect backoff for failed or refused outbound P2P connections (5 s).
+pub const DEFAULT_OUTBOUND_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Maximum capped exponential reconnect backoff for outbound P2P connections (60 s, matching
+/// Spring's steady-state connector retry interval).
+pub const DEFAULT_OUTBOUND_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Deterministic exponential backoff schedule for outbound P2P peer reconnection.
+///
+/// Failed or refused outbound dials follow `initial -> 2*initial -> 4*initial -> ...` up to `max`
+/// (default: `5s -> 10s -> 20s -> 40s -> 60s` cap) with optional deterministic per-node jitter.
+/// Calling [`Self::reset`] after a peer completes a valid handshake restores the delay to
+/// `initial`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundReconnectBackoff {
+    initial: Duration,
+    max: Duration,
+    current: Duration,
+    jitter: Duration,
+    consecutive_failures: u32,
+}
+
+impl OutboundReconnectBackoff {
+    /// Creates a backoff schedule with the default `5s -> 10s -> 20s -> 40s -> 60s` progression
+    /// and deterministic per-node `jitter`.
+    #[must_use]
+    pub fn new(jitter: Duration) -> Self {
+        Self::with_bounds(
+            DEFAULT_OUTBOUND_RECONNECT_INITIAL_BACKOFF,
+            DEFAULT_OUTBOUND_RECONNECT_MAX_BACKOFF,
+            jitter,
+        )
+    }
+
+    /// Creates a backoff schedule with explicit `initial`, `max`, and `jitter` bounds.
+    #[must_use]
+    pub fn with_bounds(initial: Duration, max: Duration, jitter: Duration) -> Self {
+        let clamped_max = max.max(initial);
+        Self {
+            initial,
+            max: clamped_max,
+            current: initial,
+            jitter,
+            consecutive_failures: 0,
+        }
+    }
+
+    /// Records a failed outbound connection attempt and returns the delay before the next dial.
+    pub fn on_failure(&mut self) -> Duration {
+        let delay = self.current.saturating_add(self.jitter).min(self.max);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.current = self.current.saturating_mul(2).min(self.max);
+        delay
+    }
+
+    /// Resets the backoff state back to `initial` after a peer completes a valid handshake.
+    pub fn reset(&mut self) {
+        self.current = self.initial;
+        self.consecutive_failures = 0;
+    }
+
+    /// Returns the number of consecutive failed attempts since the last [`Self::reset`].
+    #[must_use]
+    pub const fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
 
 /// Default maximum incoming P2P frame length (`8 MiB`, matching Spring `def_send_buffer_size * 2`).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -2040,5 +2115,54 @@ mod tests {
         let (bytes, differed) = canonical_signed_block_bytes(&canonical, &decoded).unwrap();
         assert!(!differed);
         assert_eq!(bytes, canonical);
+    }
+
+    #[test]
+    fn outbound_reconnect_backoff_schedule_caps_at_60s_and_resets_after_handshake() {
+        let mut backoff = OutboundReconnectBackoff::new(Duration::ZERO);
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.on_failure(), Duration::from_secs(5));
+        assert_eq!(backoff.on_failure(), Duration::from_secs(10));
+        assert_eq!(backoff.on_failure(), Duration::from_secs(20));
+        assert_eq!(backoff.on_failure(), Duration::from_secs(40));
+        assert_eq!(backoff.on_failure(), Duration::from_secs(60));
+        assert_eq!(backoff.on_failure(), Duration::from_secs(60));
+        assert_eq!(backoff.consecutive_failures(), 6);
+
+        // After a successful handshake, backoff resets cleanly to 5s.
+        backoff.reset();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.on_failure(), Duration::from_secs(5));
+        assert_eq!(backoff.on_failure(), Duration::from_secs(10));
+
+        // Deterministic jitter is added up to the 60s cap without exceeding max.
+        let mut jittered = OutboundReconnectBackoff::new(Duration::from_millis(350));
+        assert_eq!(jittered.on_failure(), Duration::from_millis(5_350));
+        assert_eq!(jittered.on_failure(), Duration::from_millis(10_350));
+        assert_eq!(jittered.on_failure(), Duration::from_millis(20_350));
+        assert_eq!(jittered.on_failure(), Duration::from_millis(40_350));
+        assert_eq!(jittered.on_failure(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn advertised_protocol_version_matches_spring_1_2_2_and_decodes_v12_peers() {
+        assert_eq!(PROTO_VERSION_MAX, 11);
+        assert_eq!(LIGHT_CLIENT_NETWORK_VERSION, NET_VERSION_BASE + 11);
+        assert_eq!(LIGHT_CLIENT_NETWORK_VERSION, 0x04c0);
+
+        let mut hs = HandshakeMessage::new_full_node(
+            Checksum256::ZERO,
+            Checksum256::ZERO,
+            0,
+            Checksum256::ZERO,
+            0,
+            Checksum256::ZERO,
+            1,
+        );
+        assert_eq!(hs.protocol_version(), 11);
+
+        // Peers advertising v12 (`trx_notice`) are still decoded cleanly.
+        hs.network_version = NET_VERSION_BASE + 12;
+        assert_eq!(hs.protocol_version(), 12);
     }
 }

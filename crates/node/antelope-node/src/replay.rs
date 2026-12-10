@@ -259,7 +259,9 @@ pub struct ReplayReport {
     pub elapsed_s: f64,
     /// Sustained block validation throughput (`blocks_replayed / elapsed_s`).
     pub blk_per_s: f64,
-    /// Average amortized microseconds per applied transaction (`0.0` when `txs_applied == 0`).
+    /// Average actual transaction execution time in microseconds per applied transaction
+    /// (`tx_exec_us_total / txs_applied`; `0.0` when `txs_applied == 0`), excluding idle,
+    /// network, and empty-block overhead.
     pub tx_us_avg: f64,
     /// Total Layer 5 snapshot section/unknown-section diffs (`0` means byte-exact canonical match).
     pub snapshot_diffs: u64,
@@ -819,9 +821,46 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
 struct ReplayMetrics {
     blocks_replayed: u64,
     txs_applied: u64,
+    tx_exec_us_total: u64,
     actions_executed: u64,
     qcs_verified: u64,
     emitted_deltas: Vec<BlockShipDeltas>,
+}
+
+/// Computes the average actual transaction execution time in microseconds per applied transaction
+/// from cumulative transaction execution duration (`0.0` when no transactions were applied).
+fn compute_tx_us_avg(tx_exec_us_total: u64, txs_applied: u64) -> f64 {
+    if txs_applied > 0 {
+        (tx_exec_us_total as f64) / (txs_applied as f64)
+    } else {
+        0.0
+    }
+}
+
+/// Accumulates per-block transaction execution time in microseconds into `metrics`.
+///
+/// Prefers the sum of per-transaction measured `elapsed_us` from `ship_trace_extras` so empty
+/// blocks, network latency, and idle time never pollute `tx_us_avg`, falling back to
+/// `profile_trx_exec_us` when trace extras are absent on a non-empty block.
+fn accumulate_block_tx_exec_us(
+    txs_applied: u32,
+    trace_elapsed_us: impl IntoIterator<Item = i64>,
+    profile_trx_exec_us: u64,
+) -> u64 {
+    if txs_applied == 0 {
+        return 0;
+    }
+    let mut trace_count = 0usize;
+    let mut sum_us = 0u64;
+    for us in trace_elapsed_us {
+        trace_count += 1;
+        sum_us = sum_us.saturating_add(u64::try_from(us).unwrap_or(0));
+    }
+    if trace_count > 0 {
+        sum_us
+    } else {
+        profile_trx_exec_us
+    }
 }
 
 async fn run_replay_with_state<B: FinalizedBackend + Send>(
@@ -902,6 +941,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     let mut metrics = ReplayMetrics {
         blocks_replayed: 0,
         txs_applied: 0,
+        tx_exec_us_total: 0,
         actions_executed: 0,
         qcs_verified: 0,
         emitted_deltas: Vec::new(),
@@ -929,11 +969,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     } else {
         0.0
     };
-    let tx_us_avg = if metrics.txs_applied > 0 {
-        (elapsed_s * 1_000_000.0) / (metrics.txs_applied as f64)
-    } else {
-        0.0
-    };
+    let tx_us_avg = compute_tx_us_avg(metrics.tx_exec_us_total, metrics.txs_applied);
 
     // Flush finalized backend before snapshot export / report.
     ctrl.state().backend().sync()?;
@@ -1168,6 +1204,12 @@ fn apply_one_block<B: FinalizedBackend + Send>(
         })?;
     metrics.blocks_replayed += 1;
     metrics.txs_applied += u64::from(detailed.outcome.transactions_applied);
+    let block_tx_exec_us = accumulate_block_tx_exec_us(
+        detailed.outcome.transactions_applied,
+        detailed.ship_trace_extras.iter().map(|e| e.elapsed_us),
+        detailed.profile.trx_exec_us,
+    );
+    metrics.tx_exec_us_total = metrics.tx_exec_us_total.saturating_add(block_tx_exec_us);
     metrics.actions_executed += u64::from(detailed.outcome.actions_executed);
     if detailed.qc_verified {
         metrics.qcs_verified += 1;
@@ -1632,5 +1674,51 @@ mod tests {
         let (diffs, detail) = compare_ship_deltas(&a, &mutated);
         assert_eq!(diffs, 1);
         assert!(detail.is_some());
+    }
+
+    #[test]
+    fn tx_us_avg_measures_actual_tx_execution_not_wall_wait() {
+        // Zero transactions always reports 0.0 regardless of wall time.
+        assert_eq!(compute_tx_us_avg(0, 0), 0.0);
+
+        // Simulate a long sync with many empty blocks (huge wall wait) and 3 blocks carrying
+        // actual transactions: empty blocks contribute 0 us, only executed txs contribute.
+        let mut metrics = ReplayMetrics {
+            blocks_replayed: 0,
+            txs_applied: 0,
+            tx_exec_us_total: 0,
+            actions_executed: 0,
+            qcs_verified: 0,
+            emitted_deltas: Vec::new(),
+        };
+
+        // 1,000 empty blocks (e.g. during a slow 1,644s sync): even if block profile reported
+        // onblock time, 0 txs_applied contributes 0 us to tx_exec_us_total.
+        for _ in 0..1_000 {
+            metrics.blocks_replayed += 1;
+            metrics.tx_exec_us_total += accumulate_block_tx_exec_us(0, std::iter::empty(), 5_000);
+        }
+
+        // Block with 2 transactions taking 300 us and 500 us.
+        metrics.blocks_replayed += 1;
+        metrics.txs_applied += 2;
+        metrics.tx_exec_us_total += accumulate_block_tx_exec_us(2, [300, 500], 99_999);
+
+        // Block with 2 transactions where trace extras are empty (fallback to profile_trx_exec_us).
+        metrics.blocks_replayed += 1;
+        metrics.txs_applied += 2;
+        metrics.tx_exec_us_total += accumulate_block_tx_exec_us(2, std::iter::empty(), 1_200);
+
+        // Negative elapsed_us entries are clamped safely to 0.
+        metrics.blocks_replayed += 1;
+        metrics.txs_applied += 1;
+        metrics.tx_exec_us_total += accumulate_block_tx_exec_us(1, [-50], 500);
+
+        // Total = (300 + 500) + 1_200 + 0 = 2_000 us across 5 txs => 400.0 us/tx.
+        assert_eq!(metrics.tx_exec_us_total, 2_000);
+        assert_eq!(
+            compute_tx_us_avg(metrics.tx_exec_us_total, metrics.txs_applied),
+            400.0
+        );
     }
 }

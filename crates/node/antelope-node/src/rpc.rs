@@ -276,47 +276,7 @@ fn parse_raw_block_transactions_json(val: &Value) -> Result<Vec<TransactionRecei
         let trx_val = item
             .get("trx")
             .ok_or_else(|| anyhow!("transaction receipt missing 'trx'"))?;
-        let trx = if let Some(id_hex) = trx_val.as_str() {
-            TransactionReceiptTrx::Id(
-                Checksum256::from_str(id_hex)
-                    .with_context(|| format!("invalid hex tx id '{id_hex}'"))?,
-            )
-        } else if let Some(obj) = trx_val.as_object() {
-            let sig_arr = obj
-                .get("signatures")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow!("packed_transaction missing 'signatures' array"))?;
-            let mut signatures = Vec::with_capacity(sig_arr.len().min(64));
-            for s in sig_arr {
-                let s_str = s
-                    .as_str()
-                    .ok_or_else(|| anyhow!("packed_transaction signature is not a string"))?;
-                signatures.push(parse_antelope_signature_str(s_str)?);
-            }
-            let compression = parse_compression_json(
-                obj.get("compression")
-                    .ok_or_else(|| anyhow!("packed_transaction missing 'compression'"))?,
-            )?;
-            let packed_cfd_hex = obj
-                .get("packed_context_free_data")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let packed_trx_hex = obj
-                .get("packed_trx")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("packed_transaction missing 'packed_trx' hex"))?;
-            let packed_context_free_data =
-                hex::decode(packed_cfd_hex).context("invalid hex in packed_context_free_data")?;
-            let packed_trx = hex::decode(packed_trx_hex).context("invalid hex in packed_trx")?;
-            TransactionReceiptTrx::Packed(Box::new(PackedTransaction {
-                signatures,
-                compression,
-                packed_context_free_data,
-                packed_trx,
-            }))
-        } else {
-            bail!("unsupported 'trx' JSON value in get_raw_block");
-        };
+        let trx = parse_raw_block_trx_json(trx_val)?;
 
         out.push(TransactionReceipt {
             header: TransactionReceiptHeader {
@@ -328,6 +288,95 @@ fn parse_raw_block_transactions_json(val: &Value) -> Result<Vec<TransactionRecei
         });
     }
     Ok(out)
+}
+
+fn parse_raw_block_trx_json(trx_val: &Value) -> Result<TransactionReceiptTrx> {
+    if let Some(id_hex) = trx_val.as_str() {
+        return Ok(TransactionReceiptTrx::Id(
+            Checksum256::from_str(id_hex)
+                .with_context(|| format!("invalid hex tx id '{id_hex}'"))?,
+        ));
+    }
+    if let Some(obj) = trx_val.as_object() {
+        return Ok(TransactionReceiptTrx::Packed(Box::new(
+            parse_packed_transaction_obj(obj)?,
+        )));
+    }
+    // Spring 1.2.2 serializes `fc::static_variant<transaction_id_type, packed_transaction>` in
+    // `/v1/chain/get_raw_block` as a 2-element `[tag, payload]` tuple array:
+    //   - `[0, "<hex_tx_id>"]`
+    //   - `[1, { signatures, compression, packed_context_free_data, packed_trx }]`
+    if let Some(pair) = trx_val.as_array() {
+        if pair.len() != 2 {
+            bail!(
+                "expected 2-element [tag, value] array for 'trx' in get_raw_block, got {} elements",
+                pair.len()
+            );
+        }
+        let tag = pair[0].as_u64().ok_or_else(|| {
+            anyhow!("expected numeric static_variant tag at 'trx[0]' in get_raw_block")
+        })?;
+        return match tag {
+            0 => {
+                let id_hex = pair[1].as_str().ok_or_else(|| {
+                    anyhow!("expected hex tx id string at 'trx[1]' for variant 0 in get_raw_block")
+                })?;
+                Ok(TransactionReceiptTrx::Id(
+                    Checksum256::from_str(id_hex)
+                        .with_context(|| format!("invalid hex tx id '{id_hex}'"))?,
+                ))
+            }
+            1 => {
+                let obj = pair[1].as_object().ok_or_else(|| {
+                    anyhow!(
+                        "expected packed_transaction object at 'trx[1]' for variant 1 in get_raw_block"
+                    )
+                })?;
+                Ok(TransactionReceiptTrx::Packed(Box::new(
+                    parse_packed_transaction_obj(obj)?,
+                )))
+            }
+            other => bail!(
+                "unsupported 'trx' static_variant tag {other} in get_raw_block (expected 0 or 1)"
+            ),
+        };
+    }
+    bail!("unsupported 'trx' JSON value in get_raw_block")
+}
+
+fn parse_packed_transaction_obj(obj: &serde_json::Map<String, Value>) -> Result<PackedTransaction> {
+    let sig_arr = obj
+        .get("signatures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("packed_transaction missing 'signatures' array"))?;
+    let mut signatures = Vec::with_capacity(sig_arr.len().min(64));
+    for s in sig_arr {
+        let s_str = s
+            .as_str()
+            .ok_or_else(|| anyhow!("packed_transaction signature is not a string"))?;
+        signatures.push(parse_antelope_signature_str(s_str)?);
+    }
+    let compression = parse_compression_json(
+        obj.get("compression")
+            .ok_or_else(|| anyhow!("packed_transaction missing 'compression'"))?,
+    )?;
+    let packed_cfd_hex = obj
+        .get("packed_context_free_data")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let packed_trx_hex = obj
+        .get("packed_trx")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("packed_transaction missing 'packed_trx' hex"))?;
+    let packed_context_free_data =
+        hex::decode(packed_cfd_hex).context("invalid hex in packed_context_free_data")?;
+    let packed_trx = hex::decode(packed_trx_hex).context("invalid hex in packed_trx")?;
+    Ok(PackedTransaction {
+        signatures,
+        compression,
+        packed_context_free_data,
+        packed_trx,
+    })
 }
 
 fn parse_tx_status_json(val: &Value) -> Result<TransactionStatus> {
@@ -697,5 +746,112 @@ mod tests {
         let parsed = parse_antelope_signature_str(&encoded_zeros).expect("69 leading zero bytes");
         assert_eq!(parsed, WireSignature::K1([0u8; 65]));
         let _ = sig;
+    }
+
+    #[test]
+    fn parses_raw_block_transactions_in_spring_tuple_and_bare_formats() {
+        let sig_k1 = format!("SIG_K1_{}", "1".repeat(69));
+        let tx_id_hex = "ab".repeat(32);
+        let expected_id = Checksum256::from_str(&tx_id_hex).unwrap();
+
+        let payload = json!([
+            // 1. Spring 1.2.2 fc::static_variant tuple [0, "<hex_id>"]
+            {
+                "status": "executed",
+                "cpu_usage_us": 120,
+                "net_usage_words": 16,
+                "trx": [0, tx_id_hex]
+            },
+            // 2. Spring 1.2.2 fc::static_variant tuple [1, { packed_transaction }]
+            {
+                "status": "executed",
+                "cpu_usage_us": 240,
+                "net_usage_words": 20,
+                "trx": [1, {
+                    "signatures": [sig_k1],
+                    "compression": "none",
+                    "packed_context_free_data": "dead",
+                    "packed_trx": "01020304"
+                }]
+            },
+            // 3. Bare string "<hex_id>"
+            {
+                "status": "delayed",
+                "cpu_usage_us": 50,
+                "net_usage_words": 0,
+                "trx": tx_id_hex
+            },
+            // 4. Bare object { packed_transaction }
+            {
+                "status": 0,
+                "cpu_usage_us": 310,
+                "net_usage_words": 32,
+                "trx": {
+                    "signatures": [sig_k1],
+                    "compression": 1,
+                    "packed_context_free_data": "",
+                    "packed_trx": "aabbcc"
+                }
+            }
+        ]);
+
+        let receipts = parse_raw_block_transactions_json(&payload).expect("valid receipts");
+        assert_eq!(receipts.len(), 4);
+
+        assert_eq!(receipts[0].header.status, TransactionStatus::Executed);
+        assert_eq!(receipts[0].header.cpu_usage_us, 120);
+        assert_eq!(receipts[0].trx, TransactionReceiptTrx::Id(expected_id));
+
+        match &receipts[1].trx {
+            TransactionReceiptTrx::Packed(p) => {
+                assert_eq!(p.signatures, vec![WireSignature::K1([0u8; 65])]);
+                assert_eq!(p.compression, CompressionType::None);
+                assert_eq!(p.packed_context_free_data, vec![0xde, 0xad]);
+                assert_eq!(p.packed_trx, vec![1, 2, 3, 4]);
+            }
+            other => panic!("expected Packed, got {other:?}"),
+        }
+
+        assert_eq!(receipts[2].header.status, TransactionStatus::Delayed);
+        assert_eq!(receipts[2].trx, TransactionReceiptTrx::Id(expected_id));
+
+        match &receipts[3].trx {
+            TransactionReceiptTrx::Packed(p) => {
+                assert_eq!(p.signatures, vec![WireSignature::K1([0u8; 65])]);
+                assert_eq!(p.compression, CompressionType::Zlib);
+                assert!(p.packed_context_free_data.is_empty());
+                assert_eq!(p.packed_trx, vec![0xaa, 0xbb, 0xcc]);
+            }
+            other => panic!("expected Packed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_raw_block_trx_variants() {
+        let wrap = |trx: Value| {
+            json!([{
+                "status": "executed",
+                "cpu_usage_us": 100,
+                "net_usage_words": 8,
+                "trx": trx
+            }])
+        };
+
+        for bad in [
+            json!([]),
+            json!([0]),
+            json!([0, "aa", "extra"]),
+            json!(["packed_transaction", {}]),
+            json!([2, {}]),
+            json!([0, { "not": "a string" }]),
+            json!([0, "not_valid_hex"]),
+            json!([1, "not_an_object"]),
+            json!(42),
+            json!(null),
+        ] {
+            let err = parse_raw_block_transactions_json(&wrap(bad.clone()))
+                .expect_err(&format!("expected error for malformed trx {bad}"));
+            assert!(!err.to_string().is_empty());
+        }
     }
 }

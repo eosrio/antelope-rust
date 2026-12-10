@@ -35,7 +35,7 @@ backend = "mdbx"          # "mem" | "redb" | "mdbx"
 engine = "tiered"         # "wasmi" | "winch" | "cranelift" | "tiered" (recommended) | "lockstep"
 # redb_path = "data/node-run/state.redb"
 # mdbx_path = "data/node-run/state-mdbx"
-timeout_secs = 15
+timeout_secs = 30
 contracts_console = false
 # Enable opt-in Layer-2 rolling SHA-256 finalized state commitments at LIB (default: false):
 # state_commitment_hook = false
@@ -43,7 +43,8 @@ contracts_console = false
 # reversible_wal_dir = "data/node-run/reversible-wal"
 # reversible_max_in_memory_blocks = 3600    # Hot reversible blocks in RAM before spilling (>= 1)
 # reversible_max_resident_bytes = 0         # 0 = no byte cap; non-zero must be >= 16777216 (16 MiB)
-# Off-writer Savanna peer vote verification threads (Spring `vote-threads`; 0 disables peer vote intake/relay):
+# Off-writer Savanna peer vote verification threads (Spring `vote-threads`; defaults to 4 on
+# producers/finalizers and 0 on pure followers; 0 disables peer vote intake/relay):
 # vote_threads = 4
 # Operator logging & native rolling file output (no external logrotate wrapper required):
 # log_format = "compact"                    # "compact" (default) | "json" | "spring"
