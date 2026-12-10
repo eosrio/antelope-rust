@@ -4123,7 +4123,9 @@ impl NodeRuntimeHandle {
         self.writer
             .send_cmd_async(WriterCommand::ProducerPauseFinalizerSync { reply })
             .await?;
-        rx.recv()
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("pause_finalizer join error: {e}"))?
             .map_err(|_| anyhow!("chain writer dropped ProducerPauseFinalizerSync reply"))?
             .map_err(|msg| anyhow!(msg))
     }
@@ -4134,7 +4136,9 @@ impl NodeRuntimeHandle {
         self.writer
             .send_cmd_async(WriterCommand::ProducerResumeFinalizerSync { reply })
             .await?;
-        rx.recv()
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("resume_finalizer join error: {e}"))?
             .map_err(|_| anyhow!("chain writer dropped ProducerResumeFinalizerSync reply"))
     }
 
@@ -4153,7 +4157,9 @@ impl NodeRuntimeHandle {
                 reply,
             })
             .await?;
-        rx.recv()
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("drain join error: {e}"))?
             .map_err(|_| anyhow!("chain writer dropped ProducerDrainSync reply"))
     }
 
@@ -4166,7 +4172,9 @@ impl NodeRuntimeHandle {
         self.writer
             .send_cmd_async(WriterCommand::ProducerDrainStatusSync { now_slot, reply })
             .await?;
-        rx.recv()
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("drain_status join error: {e}"))?
             .map_err(|_| anyhow!("chain writer dropped ProducerDrainStatusSync reply"))
     }
     /// Bound local address of the inbound binary P2P server, if enabled.
@@ -23408,6 +23416,114 @@ mod drain_handoff_wiring_tests {
         assert_eq!(st.exit_waiting, None);
 
         ack(first);
+        handle.shutdown();
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Acknowledges the blocked round's replication from a task of the caller's runtime after
+    /// `after`, the way the `[ha_mesh]` service task acknowledges a quorum `safety.dat` write.
+    fn ack_from_runtime_task(first: FsiReplicateCommand, after: Duration) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            ack(first);
+        })
+    }
+
+    /// Bound on every awaited handle call below: only reached when the call hangs.
+    const CALL_BOUND: Duration = Duration::from_secs(60);
+
+    /// PRR-069 / PRR-067: `producer_pause_finalizer` and `producer_drain_at` never block the
+    /// caller's runtime while the writer waits for a running vote round. Here the round only
+    /// ends once a task of the same `current_thread` runtime acknowledges its replication.
+    /// Before the fix both called the blocking `recv()` on the runtime's only thread, so the
+    /// ACK task never ran, the round outlived the flush timeout and the pause failed closed
+    /// (the drain stayed `armed` with its exit held back).
+    #[tokio::test(flavor = "current_thread")]
+    async fn prr069_pause_finalizer_and_drain_never_block_the_callers_runtime() {
+        let tmp = TempDir::new().expect("temp dir");
+        let handle = start(&tmp, Vec::new()).await;
+
+        let round = install_worker_with_blocked_round(&handle).await;
+        let acker = ack_from_runtime_task(round.first, Duration::from_millis(200));
+        tokio::time::timeout(CALL_BOUND, handle.producer_pause_finalizer())
+            .await
+            .expect("pause_finalizer hung")
+            .expect("pause_finalizer must succeed once the runtime acknowledged the round");
+        acker.await.expect("ack task");
+        tokio::time::timeout(CALL_BOUND, handle.producer_resume_finalizer())
+            .await
+            .expect("resume_finalizer hung")
+            .expect("resume_finalizer");
+
+        // Drain on a finalizer-only node: a safe quiet window, so it exits at once once the
+        // round ended.
+        let round = install_worker_with_blocked_round(&handle).await;
+        let acker = ack_from_runtime_task(round.first, Duration::from_millis(200));
+        let st = tokio::time::timeout(CALL_BOUND, drain(&handle, false))
+            .await
+            .expect("drain hung");
+        acker.await.expect("ack task");
+        assert_eq!(st.state, ProducerDrainState::Exiting, "{st:?}");
+        assert_eq!(st.exit_waiting, None, "{st:?}");
+        handle.shutdown();
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-069 / PRR-067: `producer_resume_finalizer` and `producer_drain_status_at` never block
+    /// the caller's runtime either. Their reply queues behind a pause the writer is still
+    /// running (sent by another task of the same `current_thread` runtime), and that pause only
+    /// completes once a third task of the runtime acknowledges the round. Before the fix their
+    /// blocking `recv()` parked the runtime's only thread, so the pause failed closed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn prr069_finalizer_resume_and_drain_status_never_block_the_callers_runtime() {
+        let tmp = TempDir::new().expect("temp dir");
+        let handle = Arc::new(start(&tmp, Vec::new()).await);
+
+        let mut rounds = Vec::new();
+        for call in ["resume_finalizer", "drain_status"] {
+            let BlockedRound {
+                first,
+                _leader,
+                _gossip,
+                _hub,
+            } = install_worker_with_blocked_round(&handle).await;
+            // The installed worker keeps using this store until the next install.
+            rounds.push((_leader, _gossip, _hub));
+            let acker = ack_from_runtime_task(first, Duration::from_millis(300));
+            let pausing = {
+                let handle = Arc::clone(&handle);
+                tokio::spawn(async move { handle.producer_pause_finalizer().await })
+            };
+            // Let the pause reach the writer first; the call below then queues behind it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match call {
+                "resume_finalizer" => {
+                    tokio::time::timeout(CALL_BOUND, handle.producer_resume_finalizer())
+                        .await
+                        .expect("resume_finalizer hung")
+                        .expect("resume_finalizer");
+                }
+                _ => {
+                    tokio::time::timeout(CALL_BOUND, handle.producer_drain_status_at(None))
+                        .await
+                        .expect("drain_status hung")
+                        .expect("drain_status");
+                }
+            }
+            tokio::time::timeout(CALL_BOUND, pausing)
+                .await
+                .expect("pause_finalizer hung")
+                .expect("pause task")
+                .unwrap_or_else(|err| {
+                    panic!("{call} blocked the runtime that acknowledges the round: {err}")
+                });
+            acker.await.expect("ack task");
+            handle
+                .producer_resume_finalizer()
+                .await
+                .expect("resume_finalizer");
+        }
+        let handle = Arc::into_inner(handle).expect("sole handle owner");
         handle.shutdown();
         handle.wait_stopped().await.expect("clean shutdown");
     }
