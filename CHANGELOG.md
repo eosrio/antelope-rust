@@ -3,6 +3,24 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.10] - 2026-12-10
+
+Live Alcor Testnet Chain Signatures & Savanna Action-Proof hardening release of **`antelope-rust`**, expanding the node's bounded `LightProofCache` to a 1-hour Alcor window (`18,000` blocks), enriching `/v1/chain/get_action_proof` with zero-extra-roundtrip action/receipt envelopes and filter-based leaf discovery, and shipping WAN-resilient `antelope-mpc` relayer, O(1) same-generation Savanna observer jump proofs, and incremental per-pair OT triple generation.
+
+### Highlights
+
+- **Configurable 1-Hour `LightProofCache` (`antelope-node`):**
+  - Expands the default `LightProofCache` window to **`18,000` blocks** (≈ 1 h on Alcor 200 ms Savanna; ~24.8 MiB idle / ~40.4 MiB active via `Arc`-deduplicated finalizer/proposer policies and sparse non-`onblock` action detail retention), configurable via `[storage].light_proof_cache_blocks` / `--light-proof-cache-blocks` (up to `100,000` blocks).
+- **Enriched `/v1/chain/get_action_proof` & Filter-Based Leaf Discovery:**
+  - Enriches `ActionProofResponse` with backwards-compatible optional `chain_id`, `action`, `return_value`, and `receipt` fields so MPC/IBC relayers can assemble verified proof envelopes in a single HTTP roundtrip without breaking existing `SavannaActionProof` consumers.
+  - Adds action-leaf discovery filters (`account`, `action_name`, `receiver`, `data_prefix_hex`, `data_contains_hex`, `occurrence`) so callers locate exact `mpc.signer::sign` receipts while skipping `eosio::onblock` at `leaf_index = 0`.
+- **`antelope-mpc` Relayer Alignment & O(1) Same-Generation Observer Jump:**
+  - Hardens `antelope-mpc relayer` with string-or-number `u64`/`u32`/`u8` table-row deserialization (matching live Spring/Alcor JSON), full `use_action_proofs = true` `SignRequestProofEnvelope` assembly from enriched `antelope-node` responses, and strict `block_num_or_id` + `receiver` action-proof filtering.
+  - Adds O(1) same-generation Savanna finality jumps (`SavannaMpcObserver::apply_same_gen_jump_proof` / `sync_to_finalized_block_from_http`) verifying 2-chain BLS12-381 Strong QC finality across multi-thousand-block gaps against the observer's pinned active `FinalizerPolicy` in 3 RPC calls (`get_light_bootstrap` + follow-up `get_block_header`s).
+- **WAN-Resilient Ceremony Timeouts, Incremental Triples & Runbook:**
+  - Splits peer transport timeouts into configurable `peer_io_timeout_secs` (`60 s` default) and `ceremony_io_timeout_secs` (`300 s` default) for wide-area DKG/triples/refresh/reshare ceremonies.
+  - Supports incremental per-pair `POST /v1/mpc/triples` generation (`pair_index` / multi-pair batching) and updates `docs/mpc-alcor-committee.md` with a copy-pasteable secret-generation snippet.
+
 ## [0.1.0-beta.9] - 2026-12-10
 
 Alcor Testnet field-hardening, Savanna Genesis Bootstrap, and Spring v1.2.2 HTTP/ABI Parity release of **`antelope-rust`**, shipping FIPS 204 `env.mldsa_verify` (`ML-DSA-44/65/87`) & genesis `env.ed25519_verify` alignment, Savanna genesis chain creation (`init-genesis` / `--genesis-json`), separate block-log storage (`[blocks].dir`), all **12** fixes from Alcor Testnet `v0.1.0-beta.8` operator field testing & cross-wave audit, `antelope-mpc` observer bootstrap fallback hardening, and the P2P topology gossip & encrypted BP auto-peering RFC.
