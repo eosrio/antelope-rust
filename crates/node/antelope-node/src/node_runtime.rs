@@ -11690,8 +11690,32 @@ fn evaluate_stale_production_gate(
 mod stale_production_gate_tests {
     use super::{
         LIVE_LATCH_CLOCK_SKEW_US, ProductionGateReason, evaluate_stale_production_gate,
-        network_block_enables_production,
+        irreversible_block_too_old, network_block_enables_production,
     };
+
+    /// PRR-042: Spring pauses at `irreversible_block_age >= _max_irreversible_block_age_us` in
+    /// microseconds and clamps a LIB timestamp ahead of the local clock to age 0. Before the
+    /// fix the age was truncated to whole seconds and compared with `>`, so a producer kept
+    /// signing for up to another second past the limit, and `max = 0` never paused while the
+    /// LIB was less than a second old or ahead of the clock.
+    #[test]
+    fn irreversible_block_age_gate_matches_spring_boundary() {
+        const LIB_US: i64 = 1_800_000_000_000_000;
+        let at = |age_us: i64, max: i32| irreversible_block_too_old(LIB_US + age_us, LIB_US, max);
+        assert_eq!(at(5_500_000, 5), Some(5));
+        assert_eq!(at(5_000_000, 5), Some(5));
+        assert_eq!(at(5_999_999, 5), Some(5));
+        assert_eq!(at(4_999_999, 5), None);
+        assert_eq!(at(0, 0), Some(0));
+        assert_eq!(at(400_000, 0), Some(0));
+        // LIB timestamp ahead of the local clock: age 0, which still reaches a limit of 0.
+        assert_eq!(at(-2_000_000, 0), Some(0));
+        assert_eq!(at(-2_000_000, 1), None);
+        // `-1` (the default) disables the gate.
+        assert_eq!(at(i64::from(i32::MAX) * 1_000_000, -1), None);
+        assert_eq!(at(-2_000_000, -1), None);
+        assert_eq!(at(3_600_000_000, i32::MAX), None);
+    }
 
     const INTERVAL_US: i64 = 500_000;
     const NOW_US: i64 = 1_800_000_000_000_000;
@@ -12111,6 +12135,19 @@ fn wall_clock_production_budget(deadline_us: i64, now_us: i64, now: Instant) -> 
     }
 }
 
+/// Spring `max-irreversible-block-age` (PRR-042): production pauses once the LIB age reaches
+/// `max_age_sec`, compared in microseconds (`irreversible_block_age >=
+/// _max_irreversible_block_age_us`), with a LIB timestamp ahead of the local clock counting as
+/// age 0 (`get_irreversible_block_age`). Returns the age in whole seconds when it pauses; a
+/// negative `max_age_sec` disables the gate.
+fn irreversible_block_too_old(now_us: i64, lib_ts_us: i64, max_age_sec: i32) -> Option<i64> {
+    if max_age_sec < 0 {
+        return None;
+    }
+    let age_us = now_us.saturating_sub(lib_ts_us).max(0);
+    (age_us >= i64::from(max_age_sec).saturating_mul(1_000_000)).then_some(age_us / 1_000_000)
+}
+
 /// Wall-clock production gates in Spring order (PRR-042): stale production (the
 /// `_production_enabled` latch), then `max-irreversible-block-age`. No peer-reported data is
 /// an input.
@@ -12134,8 +12171,7 @@ fn wall_clock_production_gate<B: FinalizedBackend>(
             .timing
             .slot_to_timestamp_us(ctx.ctrl.header_state().core().last_final_block_timestamp())
             .unwrap_or(0);
-        let age_sec = now_us.saturating_sub(lib_ts_us) / 1_000_000;
-        if age_sec > i64::from(max_age_sec) {
+        if let Some(age_sec) = irreversible_block_too_old(now_us, lib_ts_us, max_age_sec) {
             return Some(ProductionGateReason::IrreversibleBlockTooOld {
                 age_sec,
                 max_age_sec,
