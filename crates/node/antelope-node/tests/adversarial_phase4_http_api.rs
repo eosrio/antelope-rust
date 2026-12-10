@@ -612,7 +612,7 @@ async fn http_api_spring_endpoints_real_golden_block_state_and_abieos_roundtrip(
     assert_eq!(bprewards["required_auth"]["threshold"], 1);
     assert_eq!(
         bprewards["required_auth"]["keys"][0]["key"],
-        "PUB_K1_5YzFXKNqUnmmUkX4aJi4UZGEqedrcXAa4DADS9N3p6xj8DCmfV"
+        "EOS5YzFXKNqUnmmUkX4aJi4UZGEqedrcXAa4DADS9N3p6xj9Cq14m"
     );
     assert!(
         bprewards["linked_actions"]

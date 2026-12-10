@@ -22,13 +22,17 @@
 //!   changes the digest, so a stale ABI is never used.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use antelope_crypto::sha256;
-use antelope_primitives::{Checksum256, Name};
-use rs_abieos::{AbiHandle, CodecLimits, CodecOptions};
-use serde_json::Value;
+use antelope_primitives::{Checksum256, Name, TimingSpec};
+use rs_abieos::{
+    AbiHandle, Abieos, BlockTimestampConfig, CodecLimits, CodecOptions, KeyFormatConfig,
+};
+use serde::Deserialize;
+use serde_json::{Number, Value};
 
 use crate::http_api::{ApiError, SpringRpcError};
 
@@ -36,11 +40,349 @@ use crate::http_api::{ApiError, SpringRpcError};
 /// multiplied by the number of HTTP worker threads, and idle workers exit (dropping it).
 pub(crate) const THREAD_ABI_POOL_ENTRIES: usize = 16;
 
-/// [`CodecOptions`] for API (de)serialization: the default `rs_abieos` limits plus Spring's
-/// per-call `abi-serializer-max-time-ms` deadline (`None` = no deadline).
+/// Standard Antelope/EOSIO chain timing (`500 ms` slots, epoch `2000-01-01T00:00:00.000Z`).
+pub(crate) const DEFAULT_CHAIN_TIMING: TimingSpec = TimingSpec {
+    block_interval_ms: 500,
+    epoch_ms: 946_684_800_000,
+    blocks_per_round: 12,
+};
+
+/// Spring `fc::json::output_formatting::stringify_large_ints_and_doubles` 32-bit threshold
+/// (`libraries/libfc/src/io/json.cpp`): `int64` / `uint64` values with magnitude `> 0xffffffff`
+/// are serialized as quoted decimal strings; smaller values stay JSON numbers.
+const SPRING_JSON_MAX_NUM_U64: u64 = 0xffff_ffff;
+const SPRING_JSON_MAX_NUM_I64: i64 = 0xffff_ffff;
+
+/// Maximum schema-walk recursion depth during Spring JSON normalization (matches
+/// [`CodecLimits::DEFAULT_MAX_RECURSION_DEPTH`]).
+const MAX_NORMALIZE_DEPTH: usize = CodecLimits::DEFAULT_MAX_RECURSION_DEPTH;
+
+/// Key format matching Spring 1.2.2 (`libraries/libfc/src/crypto/public_key.cpp`):
+/// K1 public keys format with the legacy `"EOS"` prefix while R1/WA use `PUB_R1_`/`PUB_WA_`
+/// and extended Alcor `EM`/`ED` variants are recognized.
+#[must_use]
+pub(crate) fn spring_key_format_config() -> KeyFormatConfig {
+    KeyFormatConfig::alcor_testnet().with_emit_legacy_k1(true)
+}
+
+/// [`CodecOptions`] for API (de)serialization using the default chain timing (2000-01-01 / 500 ms).
 #[must_use]
 pub(crate) fn codec_options(max_time_ms: Option<u64>) -> CodecOptions {
-    CodecOptions::default().with_limits(CodecLimits::default().with_max_duration_ms(max_time_ms))
+    codec_options_with_timing(max_time_ms, DEFAULT_CHAIN_TIMING)
+}
+
+/// [`CodecOptions`] for API (de)serialization: the active chain's [`TimingSpec`]
+/// (`block_timestamp_type`), Spring 1.2.2 key formatting, and the default `rs_abieos` limits
+/// plus Spring's per-call `abi-serializer-max-time-ms` deadline (`None` = no deadline).
+#[must_use]
+pub(crate) fn codec_options_with_timing(
+    max_time_ms: Option<u64>,
+    timing: TimingSpec,
+) -> CodecOptions {
+    CodecOptions::default()
+        .with_block_timestamp(BlockTimestampConfig::new(
+            timing.block_interval_ms,
+            timing.epoch_ms,
+        ))
+        .with_keys(spring_key_format_config())
+        .with_limits(CodecLimits::default().with_max_duration_ms(max_time_ms))
+}
+
+/// Formats a signed 64-bit integer with Spring 1.2.2's `stringify_large_ints_and_doubles` rule:
+/// JSON number when `|v| <= 0xffffffff`, quoted decimal string otherwise.
+#[must_use]
+pub(crate) fn spring_i64_json(v: i64) -> Value {
+    if (-SPRING_JSON_MAX_NUM_I64..=SPRING_JSON_MAX_NUM_I64).contains(&v) {
+        Value::Number(Number::from(v))
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
+/// Formats an unsigned 64-bit integer with Spring 1.2.2's `stringify_large_ints_and_doubles` rule:
+/// JSON number when `v <= 0xffffffff`, quoted decimal string otherwise.
+#[must_use]
+pub(crate) fn spring_u64_json(v: u64) -> Value {
+    if v <= SPRING_JSON_MAX_NUM_U64 {
+        Value::Number(Number::from(v))
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
+/// Formats a finite `f64` with Spring 1.2.2's `fc::variant::as_string()` (`s_fc_to_string`:
+/// `std::setprecision(digits10 + 2) << std::fixed`, i.e., 17 fixed fractional digits).
+#[must_use]
+pub(crate) fn spring_f64_json(v: f64) -> Value {
+    if v.is_nan() {
+        Value::String("NaN".to_owned())
+    } else if v == f64::INFINITY {
+        Value::String("Infinity".to_owned())
+    } else if v == f64::NEG_INFINITY {
+        Value::String("-Infinity".to_owned())
+    } else {
+        Value::String(format!("{v:.17}"))
+    }
+}
+
+/// Lightweight ABI type schema cached alongside [`AbiHandle`] to normalize `rs_abieos` JSON
+/// output to Spring 1.2.2 parity (lowercase hex for `bytes`/`checksum*`/`float128`,
+/// `stringify_large_ints_and_doubles` for `int64`/`uint64`/`float32`/`float64`).
+#[derive(Debug, Default)]
+pub(crate) struct AbiSchema {
+    typedefs: HashMap<String, String>,
+    structs: HashMap<String, AbiStructSchema>,
+    variants: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug)]
+struct AbiStructSchema {
+    base: String,
+    fields: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+struct RawAbiSchemaJson {
+    #[serde(default)]
+    types: Vec<RawAbiTypedef>,
+    #[serde(default)]
+    structs: Vec<RawAbiStruct>,
+    #[serde(default)]
+    variants: Vec<RawAbiVariant>,
+}
+
+#[derive(Deserialize)]
+struct RawAbiTypedef {
+    new_type_name: String,
+    #[serde(rename = "type")]
+    target_type: String,
+}
+
+#[derive(Deserialize)]
+struct RawAbiStruct {
+    name: String,
+    #[serde(default)]
+    base: String,
+    #[serde(default)]
+    fields: Vec<RawAbiField>,
+}
+
+#[derive(Deserialize)]
+struct RawAbiField {
+    name: String,
+    #[serde(rename = "type")]
+    field_type: String,
+}
+
+#[derive(Deserialize)]
+struct RawAbiVariant {
+    name: String,
+    #[serde(default)]
+    types: Vec<String>,
+}
+
+impl AbiSchema {
+    /// Parses the lightweight schema from raw binary ABI bytes.
+    #[must_use]
+    pub(crate) fn from_abi_bin(bytes: &[u8]) -> Self {
+        let Ok(json_str) = Abieos::new().abi_bin_to_json(bytes) else {
+            return Self::default();
+        };
+        let Ok(raw) = serde_json::from_str::<RawAbiSchemaJson>(&json_str) else {
+            return Self::default();
+        };
+        let mut typedefs = HashMap::with_capacity(raw.types.len());
+        for td in raw.types {
+            typedefs.insert(td.new_type_name, td.target_type);
+        }
+        let mut structs = HashMap::with_capacity(raw.structs.len());
+        for st in raw.structs {
+            let fields = st
+                .fields
+                .into_iter()
+                .map(|f| (f.name, f.field_type))
+                .collect();
+            structs.insert(
+                st.name,
+                AbiStructSchema {
+                    base: st.base,
+                    fields,
+                },
+            );
+        }
+        let mut variants = HashMap::with_capacity(raw.variants.len());
+        for var in raw.variants {
+            variants.insert(var.name, var.types);
+        }
+        Self {
+            typedefs,
+            structs,
+            variants,
+        }
+    }
+
+    /// Resolves typedef aliases to their underlying type name (with cycle protection).
+    fn resolve_typedef<'a>(&'a self, mut ty: &'a str) -> &'a str {
+        for _ in 0..32 {
+            let Some(next) = self.typedefs.get(ty) else {
+                break;
+            };
+            ty = next.as_str();
+        }
+        ty
+    }
+
+    /// Normalizes a decoded `rs_abieos` JSON value in-place to match Spring 1.2.2's
+    /// `fc::json` (`stringify_large_ints_and_doubles` + lowercase hex).
+    pub(crate) fn normalize_spring_json(&self, type_name: &str, value: &mut Value) {
+        self.normalize_inner(type_name, value, 0);
+    }
+
+    fn normalize_inner(&self, raw_type: &str, value: &mut Value, depth: usize) {
+        if depth >= MAX_NORMALIZE_DEPTH {
+            return;
+        }
+        // Strip binary extension suffix (`T$`) and resolve typedefs.
+        let ty = self.resolve_typedef(raw_type.trim());
+        if let Some(inner) = ty.strip_suffix('$') {
+            self.normalize_inner(inner, value, depth + 1);
+            return;
+        }
+        if let Some(inner) = ty.strip_suffix('?') {
+            if !value.is_null() {
+                self.normalize_inner(inner, value, depth + 1);
+            }
+            return;
+        }
+        if let Some(inner) = ty.strip_suffix("[]") {
+            if let Some(arr) = value.as_array_mut() {
+                for item in arr {
+                    self.normalize_inner(inner, item, depth + 1);
+                }
+            }
+            return;
+        }
+        // Fixed-size arrays `T[N]`.
+        if let Some(bracket) = ty.rfind('[')
+            && ty.ends_with(']')
+            && bracket + 1 < ty.len() - 1
+            && ty[bracket + 1..ty.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            let inner = &ty[..bracket];
+            if let Some(arr) = value.as_array_mut() {
+                for item in arr {
+                    self.normalize_inner(inner, item, depth + 1);
+                }
+            }
+            return;
+        }
+
+        match ty {
+            // Spring `fc::to_hex` always emits lowercase hex; `rs_abieos` emits uppercase.
+            "bytes" | "checksum160" | "checksum256" | "checksum512" | "float128" => {
+                if let Value::String(s) = value {
+                    s.make_ascii_lowercase();
+                }
+                return;
+            }
+            // Spring `fc::json` `stringify_large_ints_and_doubles`: `|v| <= 0xffffffff` is a
+            // JSON number; larger magnitudes stay quoted decimal strings.
+            "int64" => {
+                let parsed = match value {
+                    Value::String(s) => s.parse::<i64>().ok(),
+                    Value::Number(n) => n.as_i64(),
+                    _ => None,
+                };
+                if let Some(v) = parsed {
+                    *value = spring_i64_json(v);
+                }
+                return;
+            }
+            "uint64" => {
+                let parsed = match value {
+                    Value::String(s) => s.parse::<u64>().ok(),
+                    Value::Number(n) => n.as_u64(),
+                    _ => None,
+                };
+                if let Some(v) = parsed {
+                    *value = spring_u64_json(v);
+                }
+                return;
+            }
+            // Spring `fc::json` `stringify_large_ints_and_doubles` always emits `double_type`
+            // (`float32`/`float64`) as a quoted fixed-17 string via `s_fc_to_string(double)`.
+            "float" | "float32" | "double" | "float64" => {
+                if let Value::Number(n) = value
+                    && let Some(d) = n.as_f64()
+                {
+                    *value = spring_f64_json(d);
+                }
+                return;
+            }
+            // Built-ins that need no post-normalization (`string`, `name`, `asset`,
+            // `public_key`, `signature`, `block_timestamp_type`, small ints, etc.).
+            "bool"
+            | "int8"
+            | "uint8"
+            | "int16"
+            | "uint16"
+            | "int32"
+            | "uint32"
+            | "int128"
+            | "uint128"
+            | "varuint32"
+            | "varint32"
+            | "time_point"
+            | "time_point_sec"
+            | "block_timestamp"
+            | "block_timestamp_type"
+            | "name"
+            | "string"
+            | "public_key"
+            | "private_key"
+            | "signature"
+            | "symbol"
+            | "symbol_code"
+            | "asset"
+            | "bitset" => {
+                return;
+            }
+            _ => {}
+        }
+
+        // Variants: `["alt_type_name", inner_value]`.
+        if self.variants.contains_key(ty) {
+            if let Some(arr) = value.as_array_mut()
+                && arr.len() == 2
+                && let Some(alt_ty) = arr[0].as_str().map(str::to_owned)
+            {
+                self.normalize_inner(&alt_ty, &mut arr[1], depth + 1);
+            }
+            return;
+        }
+
+        // Structs (including base struct inheritance chain).
+        if let Some(obj) = value.as_object_mut() {
+            let mut visited = HashSet::new();
+            let mut cur_name = ty;
+            while visited.insert(cur_name) {
+                let Some(st) = self.structs.get(cur_name) else {
+                    break;
+                };
+                for (field_name, field_type) in &st.fields {
+                    if let Some(field_val) = obj.get_mut(field_name) {
+                        self.normalize_inner(field_type, field_val, depth + 1);
+                    }
+                }
+                if st.base.is_empty() {
+                    break;
+                }
+                cur_name = self.resolve_typedef(&st.base);
+            }
+        }
+    }
 }
 
 /// Why an ABI (de)serialization stopped.
@@ -100,32 +442,55 @@ pub(crate) fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<(), AbiCodecEr
     Ok(())
 }
 
-/// Decodes `bin` as `type_name` into JSON, honoring the handle's limits and `cancel`.
+/// Pre-parsed ABI handle paired with its cached [`AbiSchema`] for Spring 1.2.2 JSON parity.
+pub(crate) struct AbiEntry {
+    handle: AbiHandle,
+    schema: Arc<AbiSchema>,
+}
+
+impl AbiEntry {
+    #[must_use]
+    pub(crate) fn type_for_table(&self, table: u64) -> Option<&str> {
+        self.handle.type_for_table(table)
+    }
+
+    #[must_use]
+    pub(crate) fn type_for_action(&self, action: u64) -> Option<&str> {
+        self.handle.type_for_action(action)
+    }
+}
+
+/// Decodes `bin` as `type_name` into Spring-normalized JSON, honoring the handle's limits,
+/// chain timing (`block_timestamp_type`), key format, and `cancel`.
 pub(crate) fn bin_to_json_value(
-    handle: &mut AbiHandle,
+    entry: &mut AbiEntry,
     type_name: &str,
     bin: &[u8],
     cancel: &AtomicBool,
 ) -> Result<Value, AbiCodecError> {
     ensure_not_cancelled(cancel)?;
     let mut out = String::new();
-    handle
+    entry
+        .handle
         .bin_to_json_into_with_cancel(type_name, bin, &mut out, cancel)
         .map_err(|e| AbiCodecError::classify(e.to_string()))?;
-    serde_json::from_str(&out)
-        .map_err(|e| AbiCodecError::Other(format!("decoded '{type_name}' is not JSON: {e}")))
+    let mut val: Value = serde_json::from_str(&out)
+        .map_err(|e| AbiCodecError::Other(format!("decoded '{type_name}' is not JSON: {e}")))?;
+    entry.schema.normalize_spring_json(type_name, &mut val);
+    Ok(val)
 }
 
-/// Encodes `json` as `type_name`, honoring the handle's limits and `cancel`.
+/// Encodes `json` as `type_name`, honoring the handle's limits, chain timing, and `cancel`.
 pub(crate) fn json_to_bin(
-    handle: &mut AbiHandle,
+    entry: &mut AbiEntry,
     type_name: &str,
     json: &str,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, AbiCodecError> {
     ensure_not_cancelled(cancel)?;
     let mut out = Vec::new();
-    handle
+    entry
+        .handle
         .json_to_bin_into_with_cancel(type_name, json, &mut out, cancel)
         .map_err(|e| AbiCodecError::classify(e.to_string()))?;
     Ok(out)
@@ -134,7 +499,7 @@ pub(crate) fn json_to_bin(
 struct PooledAbi {
     account: Name,
     digest: Checksum256,
-    handle: AbiHandle,
+    entry: AbiEntry,
 }
 
 thread_local! {
@@ -164,37 +529,38 @@ fn checkout(
     account: Name,
     bytes: &[u8],
     options: &CodecOptions,
-) -> Result<(Checksum256, AbiHandle), String> {
+) -> Result<(Checksum256, AbiEntry), String> {
     let digest = sha256(bytes);
     let pooled = ABI_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.iter()
             .position(|p| p.account == account && p.digest == digest)
-            .map(|pos| pool.remove(pos).handle)
+            .map(|pos| pool.remove(pos).entry)
     });
-    if let Some(mut handle) = pooled {
-        if handle.options() == options {
-            return Ok((digest, handle));
+    if let Some(mut entry) = pooled {
+        if entry.handle.options() == options {
+            return Ok((digest, entry));
         }
-        if handle.set_options(options.clone()).is_ok() {
-            return Ok((digest, handle));
+        if entry.handle.set_options(options.clone()).is_ok() {
+            return Ok((digest, entry));
         }
     }
     #[cfg(test)]
     ABI_PARSES.with(|n| n.set(n.get() + 1));
     let handle =
         AbiHandle::from_bin_with_options(bytes, options.clone()).map_err(|e| e.to_string())?;
-    Ok((digest, handle))
+    let schema = Arc::new(AbiSchema::from_abi_bin(bytes));
+    Ok((digest, AbiEntry { handle, schema }))
 }
 
-fn checkin(account: Name, digest: Checksum256, handle: AbiHandle) {
+fn checkin(account: Name, digest: Checksum256, entry: AbiEntry) {
     ABI_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.retain(|p| !(p.account == account && p.digest == digest));
         pool.push(PooledAbi {
             account,
             digest,
-            handle,
+            entry,
         });
         if pool.len() > THREAD_ABI_POOL_ENTRIES {
             let excess = pool.len() - THREAD_ABI_POOL_ENTRIES;
@@ -210,7 +576,7 @@ enum Slot {
     Invalid(String),
     Ready {
         digest: Checksum256,
-        handle: Box<AbiHandle>,
+        entry: Box<AbiEntry>,
     },
 }
 
@@ -222,11 +588,16 @@ pub(crate) struct RequestAbis<'c> {
 }
 
 impl<'c> RequestAbis<'c> {
-    /// Starts a request with Spring's per-call deadline `max_time_ms` and its cancel flag.
+    /// Starts a request with Spring's per-call deadline `max_time_ms`, active chain `timing`,
+    /// and its cancel flag.
     #[must_use]
-    pub(crate) fn new(max_time_ms: Option<u64>, cancel: &'c AtomicBool) -> Self {
+    pub(crate) fn new(
+        max_time_ms: Option<u64>,
+        timing: TimingSpec,
+        cancel: &'c AtomicBool,
+    ) -> Self {
         Self {
-            options: codec_options(max_time_ms),
+            options: codec_options_with_timing(max_time_ms, timing),
             cancel,
             slots: HashMap::new(),
         }
@@ -244,22 +615,22 @@ impl<'c> RequestAbis<'c> {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    /// The handle for `account`, reading its ABI bytes with `load` on first use in this
+    /// The [`AbiEntry`] for `account`, reading its ABI bytes with `load` on first use in this
     /// request (`None` or empty bytes = no ABI). `Ok(None)` when the account has no ABI,
     /// `Err` when its ABI does not parse.
     pub(crate) fn handle(
         &mut self,
         account: Name,
         load: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> Result<Option<&mut AbiHandle>, String> {
+    ) -> Result<Option<&mut AbiEntry>, String> {
         let options = &self.options;
         let slot = self.slots.entry(account).or_insert_with(|| {
             match load().filter(|bytes| !bytes.is_empty()) {
                 None => Slot::Missing,
                 Some(bytes) => match checkout(account, &bytes, options) {
-                    Ok((digest, handle)) => Slot::Ready {
+                    Ok((digest, entry)) => Slot::Ready {
                         digest,
-                        handle: Box::new(handle),
+                        entry: Box::new(entry),
                     },
                     Err(e) => Slot::Invalid(e),
                 },
@@ -268,7 +639,7 @@ impl<'c> RequestAbis<'c> {
         match slot {
             Slot::Missing => Ok(None),
             Slot::Invalid(e) => Err(e.clone()),
-            Slot::Ready { handle, .. } => Ok(Some(handle)),
+            Slot::Ready { entry, .. } => Ok(Some(entry)),
         }
     }
 }
@@ -276,8 +647,8 @@ impl<'c> RequestAbis<'c> {
 impl Drop for RequestAbis<'_> {
     fn drop(&mut self) {
         for (account, slot) in self.slots.drain() {
-            if let Slot::Ready { digest, handle } = slot {
-                checkin(account, digest, *handle);
+            if let Slot::Ready { digest, entry } = slot {
+                checkin(account, digest, *entry);
             }
         }
     }
@@ -348,7 +719,7 @@ mod tests {
                {"name":"holder","type":"holder","ricardian_contract":""}"#,
         ));
         let cancel = AtomicBool::new(false);
-        let mut abis = RequestAbis::new(Some(15), &cancel);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
         let handle = abis
             .handle(name("hostile"), || Some(abi.clone()))
             .unwrap()
@@ -375,7 +746,7 @@ mod tests {
         let not_cancelled = AtomicBool::new(false);
 
         // A zero deadline (Spring `abi-serializer-max-time-ms`) expires at the first poll.
-        let mut abis = RequestAbis::new(Some(0), &not_cancelled);
+        let mut abis = RequestAbis::new(Some(0), DEFAULT_CHAIN_TIMING, &not_cancelled);
         let handle = abis
             .handle(name("blob"), || Some(abi.clone()))
             .unwrap()
@@ -387,7 +758,7 @@ mod tests {
         drop(abis);
 
         // The pooled handle picks up the request's limits: the default decodes again.
-        let mut abis = RequestAbis::new(Some(15), &not_cancelled);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &not_cancelled);
         let handle = abis
             .handle(name("blob"), || Some(abi.clone()))
             .unwrap()
@@ -415,7 +786,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let parses = abi_parses_on_this_thread();
         for _ in 0..3 {
-            let mut abis = RequestAbis::new(Some(15), &cancel);
+            let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
             assert!(
                 abis.handle(name("acct"), || Some(abi_a.clone()))
                     .unwrap()
@@ -431,7 +802,7 @@ mod tests {
         assert_eq!(abi_parses_on_this_thread(), parses + 1);
 
         // `setabi`: new bytes, new digest, new parse, and the new types are used.
-        let mut abis = RequestAbis::new(Some(15), &cancel);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
         let handle = abis
             .handle(name("acct"), || Some(abi_b.clone()))
             .unwrap()
@@ -441,7 +812,7 @@ mod tests {
         assert_eq!(abi_parses_on_this_thread(), parses + 2);
 
         // Missing and invalid ABIs are reported, not pooled.
-        let mut abis = RequestAbis::new(Some(15), &cancel);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
         assert!(abis.handle(name("none"), || None).unwrap().is_none());
         assert!(
             abis.handle(name("empty"), || Some(Vec::new()))
@@ -452,11 +823,222 @@ mod tests {
         drop(abis);
 
         for i in 0..(THREAD_ABI_POOL_ENTRIES as u64 + 8) {
-            let mut abis = RequestAbis::new(Some(15), &cancel);
+            let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
             abis.handle(Name(i + 1), || Some(abi_a.clone()))
                 .unwrap()
                 .unwrap();
         }
         assert_eq!(pooled_abis_on_this_thread(), THREAD_ABI_POOL_ENTRIES);
+    }
+
+    /// Issue #6: `block_timestamp_type` must decode and encode using the active chain's
+    /// `TimingSpec` across top-level fields, base structs, nested structs, typedefs, arrays,
+    /// optionals, and variants.
+    #[test]
+    fn issue6_block_timestamp_uses_active_chain_timing_alcor_and_vaulta() {
+        const ALCOR_TIMING: TimingSpec = TimingSpec {
+            block_interval_ms: 200,
+            epoch_ms: 1_735_689_600_000, // 2025-01-01T00:00:00.000Z
+            blocks_per_round: 30,
+        };
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "types": [
+                    { "new_type_name": "slot_alias", "type": "block_timestamp_type" }
+                ],
+                "structs": [
+                    { "name": "base_ts", "base": "", "fields": [
+                        { "name": "last_name_close", "type": "block_timestamp_type" }
+                    ]},
+                    { "name": "inner_ts", "base": "", "fields": [
+                        { "name": "aliased", "type": "slot_alias" }
+                    ]},
+                    { "name": "global_like", "base": "base_ts", "fields": [
+                        { "name": "last_producer_schedule_update", "type": "block_timestamp_type" },
+                        { "name": "nested", "type": "inner_ts" },
+                        { "name": "slots", "type": "slot_alias[]" },
+                        { "name": "maybe_slot", "type": "block_timestamp_type?" },
+                        { "name": "choice", "type": "ts_variant" }
+                    ]}
+                ],
+                "actions": [],
+                "tables": [
+                    { "name": "global", "index_type": "i64", "key_names": [], "key_types": [], "type": "global_like" }
+                ],
+                "ricardian_clauses": [],
+                "error_messages": [],
+                "abi_extensions": [],
+                "variants": [
+                    { "name": "ts_variant", "types": ["uint32", "block_timestamp_type"] }
+                ]
+            }"#,
+        );
+
+        let slot_alcor: u32 = 306_065_671;
+        let slot_zero: u32 = 0;
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&slot_zero.to_le_bytes()); // base_ts.last_name_close = 0
+        bin.extend_from_slice(&slot_alcor.to_le_bytes()); // last_producer_schedule_update
+        bin.extend_from_slice(&slot_alcor.to_le_bytes()); // nested.aliased
+        bin.push(2); // slots.len() = 2
+        bin.extend_from_slice(&slot_zero.to_le_bytes());
+        bin.extend_from_slice(&slot_alcor.to_le_bytes());
+        bin.push(1); // maybe_slot = Some(...)
+        bin.extend_from_slice(&slot_alcor.to_le_bytes());
+        bin.push(1); // ts_variant tag 1 = block_timestamp_type
+        bin.extend_from_slice(&slot_alcor.to_le_bytes());
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Alcor Testnet (2025-01-01, 200ms): exact Boni repro values.
+        let mut alcor_abis = RequestAbis::new(Some(15), ALCOR_TIMING, &cancel);
+        let entry = alcor_abis
+            .handle(name("eosio"), || Some(abi.clone()))
+            .unwrap()
+            .unwrap();
+        let alcor_val = bin_to_json_value(entry, "global_like", &bin, &cancel).unwrap();
+        assert_eq!(alcor_val["last_name_close"], "2025-01-01T00:00:00.000");
+        assert_eq!(
+            alcor_val["last_producer_schedule_update"],
+            "2026-12-10T11:38:54.200"
+        );
+        assert_eq!(alcor_val["nested"]["aliased"], "2026-12-10T11:38:54.200");
+        assert_eq!(
+            alcor_val["slots"],
+            serde_json::json!(["2025-01-01T00:00:00.000", "2026-12-10T11:38:54.200"])
+        );
+        assert_eq!(alcor_val["maybe_slot"], "2026-12-10T11:38:54.200");
+        assert_eq!(
+            alcor_val["choice"],
+            serde_json::json!(["block_timestamp_type", "2026-12-10T11:38:54.200"])
+        );
+        // Round-trip json_to_bin preserves the exact slot bytes under Alcor timing.
+        let alcor_reencoded = json_to_bin(
+            entry,
+            "global_like",
+            &serde_json::to_string(&alcor_val).unwrap(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(alcor_reencoded, bin);
+        drop(alcor_abis);
+
+        // 2. Vaulta / EOS default (2000-01-01, 500ms) on the SAME pooled thread stays bit-identical.
+        let mut eos_abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = eos_abis
+            .handle(name("eosio"), || Some(abi.clone()))
+            .unwrap()
+            .unwrap();
+        let eos_val = bin_to_json_value(entry, "global_like", &bin, &cancel).unwrap();
+        assert_eq!(eos_val["last_name_close"], "2000-01-01T00:00:00.000");
+        assert_eq!(
+            eos_val["last_producer_schedule_update"],
+            "2004-11-06T05:07:15.500"
+        );
+        assert_eq!(eos_val["nested"]["aliased"], "2004-11-06T05:07:15.500");
+        assert_eq!(
+            eos_val["slots"],
+            serde_json::json!(["2000-01-01T00:00:00.000", "2004-11-06T05:07:15.500"])
+        );
+        assert_eq!(eos_val["maybe_slot"], "2004-11-06T05:07:15.500");
+        assert_eq!(
+            eos_val["choice"],
+            serde_json::json!(["block_timestamp_type", "2004-11-06T05:07:15.500"])
+        );
+    }
+
+    /// Issue #7: Spring 1.2.2 value format parity for hex casing, int64/uint64 thresholds,
+    /// float32/float64 fixed-17 strings, and legacy `EOS...` K1 public keys.
+    #[test]
+    fn issue7_spring_value_format_parity() {
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "types": [
+                    { "new_type_name": "hash_t", "type": "checksum256" }
+                ],
+                "structs": [
+                    { "name": "parity_row", "base": "", "fields": [
+                        { "name": "raw", "type": "bytes" },
+                        { "name": "h160", "type": "checksum160" },
+                        { "name": "h256", "type": "hash_t" },
+                        { "name": "h512", "type": "checksum512" },
+                        { "name": "f128", "type": "float128" },
+                        { "name": "note", "type": "string" },
+                        { "name": "i_small_neg", "type": "int64" },
+                        { "name": "i_small_pos", "type": "int64" },
+                        { "name": "i_large_neg", "type": "int64" },
+                        { "name": "i_large_pos", "type": "int64" },
+                        { "name": "u_small", "type": "uint64" },
+                        { "name": "u_large", "type": "uint64" },
+                        { "name": "f32_val", "type": "float32" },
+                        { "name": "f64_val", "type": "float64" },
+                        { "name": "pk", "type": "public_key" }
+                    ]}
+                ],
+                "actions": [],
+                "tables": [],
+                "ricardian_clauses": [],
+                "error_messages": [],
+                "abi_extensions": [],
+                "variants": []
+            }"#,
+        );
+
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&[3, 0xde, 0xad, 0xbe]); // bytes
+        bin.extend_from_slice(&[0xab; 20]); // checksum160
+        bin.extend_from_slice(&[0xcd; 32]); // checksum256 (typedef)
+        bin.extend_from_slice(&[0xef; 64]); // checksum512
+        bin.extend_from_slice(&[0xfe; 16]); // float128
+        let note = "DEADBEEF_PreserveCase";
+        bin.push(note.len() as u8);
+        bin.extend_from_slice(note.as_bytes());
+        bin.extend_from_slice(&(-4_294_967_295_i64).to_le_bytes()); // i_small_neg (boundary)
+        bin.extend_from_slice(&4_294_967_295_i64.to_le_bytes()); // i_small_pos (boundary)
+        bin.extend_from_slice(&(-4_294_967_296_i64).to_le_bytes()); // i_large_neg
+        bin.extend_from_slice(&4_294_967_296_i64.to_le_bytes()); // i_large_pos
+        bin.extend_from_slice(&4_294_967_295_u64.to_le_bytes()); // u_small (boundary)
+        bin.extend_from_slice(&4_294_967_296_u64.to_le_bytes()); // u_large
+        bin.extend_from_slice(&1.5_f32.to_le_bytes()); // f32_val
+        bin.extend_from_slice(&2.5_f64.to_le_bytes()); // f64_val
+        // K1 public key: variant 0 + 33-byte compressed secp256k1 generator point G
+        bin.push(0);
+        bin.extend_from_slice(&[
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ]);
+
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("parity"), || Some(abi)).unwrap().unwrap();
+        let val = bin_to_json_value(entry, "parity_row", &bin, &cancel).unwrap();
+
+        // 7a: lowercase hex on bytes/checksums/float128, untouched string casing.
+        assert_eq!(val["raw"], "deadbe");
+        assert_eq!(val["h160"], "ab".repeat(20));
+        assert_eq!(val["h256"], "cd".repeat(32));
+        assert_eq!(val["h512"], "ef".repeat(64));
+        assert_eq!(val["f128"], "fe".repeat(16));
+        assert_eq!(val["note"], "DEADBEEF_PreserveCase");
+
+        // 7b: int64/uint64 32-bit stringify threshold + float32/float64 fixed-17 strings.
+        assert_eq!(val["i_small_neg"], serde_json::json!(-4_294_967_295_i64));
+        assert_eq!(val["i_small_pos"], serde_json::json!(4_294_967_295_i64));
+        assert_eq!(val["i_large_neg"], serde_json::json!("-4294967296"));
+        assert_eq!(val["i_large_pos"], serde_json::json!("4294967296"));
+        assert_eq!(val["u_small"], serde_json::json!(4_294_967_295_u64));
+        assert_eq!(val["u_large"], serde_json::json!("4294967296"));
+        assert_eq!(val["f32_val"], serde_json::json!("1.50000000000000000"));
+        assert_eq!(val["f64_val"], serde_json::json!("2.50000000000000000"));
+
+        // 7c: K1 public_key emits legacy `EOS...` matching Spring 1.2.2 `public_key::to_string`.
+        let pk = val["pk"].as_str().expect("pk string");
+        assert!(
+            pk.starts_with("EOS"),
+            "expected legacy EOS prefix, got {pk}"
+        );
     }
 }

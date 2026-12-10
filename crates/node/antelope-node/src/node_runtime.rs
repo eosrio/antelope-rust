@@ -90,9 +90,10 @@ use crate::ha_mesh::{
     HaSafetyStore, HaSigningGate, HaValidatedBlockIndex,
 };
 use crate::http_api::{
-    ActionProofResponse, ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle,
-    HttpApiServer, LightBootstrapLookup, LightBootstrapResponse, SnapshotCreatedInfo,
-    SpringRpcError,
+    ActionProofResponse, ActivatedProtocolFeaturesRequest, ActivatedProtocolFeaturesResult,
+    ApiError, BlockLookup, ChainApiService, FinalizerInfoResult, HttpApiConfig, HttpApiHandle,
+    HttpApiServer, LightBootstrapLookup, LightBootstrapResponse, ProducerScheduleInfo,
+    SnapshotCreatedInfo, SpringRpcError, TableByScopeRequest, TableByScopeResult,
 };
 use crate::monitor::{
     ActionSample, BlockLogBoundsFn, BlockTelemetryInput, ForkTreeView, MonitorConfig,
@@ -123,7 +124,12 @@ use crate::producer::{
     is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
     wire_vote_to_finality,
 };
-use crate::read_view::{FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope};
+use crate::read_view::{
+    FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
+    query_activated_protocol_features, query_finalizer_info_from_bootstrap,
+    query_finalizer_info_from_state, query_producer_schedule_from_bootstrap,
+    query_producer_schedule_from_state, query_table_by_scope,
+};
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
 use crate::shadow::export_snapshot_v8_atomic;
@@ -1451,6 +1457,21 @@ enum WriterApiJob {
         time_limit: Option<Duration>,
         reply: ApiReply<Result<TableRowsRawResult, ChainError>>,
     },
+    GetTableByScope {
+        req: TableByScopeRequest,
+        time_limit: Option<Duration>,
+        reply: ApiReply<Result<TableByScopeResult, ApiError>>,
+    },
+    GetProducerSchedule {
+        reply: ApiReply<Result<ProducerScheduleInfo, ApiError>>,
+    },
+    GetFinalizerInfo {
+        reply: ApiReply<Result<FinalizerInfoResult, ApiError>>,
+    },
+    GetActivatedProtocolFeatures {
+        req: ActivatedProtocolFeaturesRequest,
+        reply: ApiReply<Result<ActivatedProtocolFeaturesResult, ApiError>>,
+    },
     GetCurrencyBalance {
         code: Name,
         account: Name,
@@ -1500,6 +1521,10 @@ impl ApiJob for WriterApiJob {
             | Self::GetCodeHash { .. }
             | Self::GetRawCodeAndAbi { .. }
             | Self::GetTableRows { .. }
+            | Self::GetTableByScope { .. }
+            | Self::GetProducerSchedule { .. }
+            | Self::GetFinalizerInfo { .. }
+            | Self::GetActivatedProtocolFeatures { .. }
             | Self::GetCurrencyBalance { .. }
             | Self::GetCurrencyStats { .. }
             | Self::GetProducers { .. }
@@ -1515,6 +1540,10 @@ impl ApiJob for WriterApiJob {
             Self::GetCodeHash { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetRawCodeAndAbi { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetTableRows { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetTableByScope { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetProducerSchedule { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetFinalizerInfo { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetActivatedProtocolFeatures { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetCurrencyBalance { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetCurrencyStats { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetProducers { reply, .. } => drop(reply.send(Err(reason))),
@@ -3210,6 +3239,68 @@ impl ChainApiService for RuntimeChainApiService {
             reply,
         })?
         .map_err(ApiError::from)
+    }
+
+    fn get_table_by_scope(
+        &self,
+        req: &TableByScopeRequest,
+    ) -> Result<TableByScopeResult, ApiError> {
+        self.get_table_by_scope_with_time_limit(req, None)
+    }
+
+    fn get_table_by_scope_with_time_limit(
+        &self,
+        req: &TableByScopeRequest,
+        time_limit: Option<Duration>,
+    ) -> Result<TableByScopeResult, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, ctx| {
+                let effective = match (
+                    ctx.deadline.checked_duration_since(Instant::now()),
+                    time_limit,
+                ) {
+                    (Some(rem), Some(lim)) => Some(rem.min(lim)),
+                    (Some(rem), None) => Some(rem),
+                    (None, lim) => lim,
+                };
+                query_table_by_scope(scope.state, req, effective)
+            });
+        }
+        self.call_api(|reply| WriterApiJob::GetTableByScope {
+            req: req.clone(),
+            time_limit,
+            reply,
+        })?
+    }
+
+    fn get_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, _| {
+                query_producer_schedule_from_state(scope.state)
+            });
+        }
+        self.call_api(|reply| WriterApiJob::GetProducerSchedule { reply })?
+    }
+
+    fn get_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, _| {
+                query_finalizer_info_from_state(scope.state)
+            });
+        }
+        self.call_api(|reply| WriterApiJob::GetFinalizerInfo { reply })?
+    }
+
+    fn get_activated_protocol_features(
+        &self,
+        req: &ActivatedProtocolFeaturesRequest,
+    ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, _| {
+                query_activated_protocol_features(scope.state, req)
+            });
+        }
+        self.call_api(|reply| WriterApiJob::GetActivatedProtocolFeatures { req: *req, reply })?
     }
 
     fn get_currency_balance(
@@ -9866,6 +9957,35 @@ fn run_api_job<B: FinalizedBackend>(
                 ctx.ctrl.state(),
                 &req,
                 &budget,
+            )));
+        }
+        WriterApiJob::GetTableByScope {
+            req,
+            time_limit,
+            reply,
+        } => {
+            let effective = match (deadline.checked_duration_since(Instant::now()), time_limit) {
+                (Some(rem), Some(lim)) => Some(rem.min(lim)),
+                (Some(rem), None) => Some(rem),
+                (None, lim) => lim,
+            };
+            let _ = reply.send(Ok(query_table_by_scope(ctx.ctrl.state(), &req, effective)));
+        }
+        WriterApiJob::GetProducerSchedule { reply } => {
+            let boot = ctx.ctrl.header_state().to_bootstrap();
+            let _ = reply.send(Ok(query_producer_schedule_from_bootstrap(
+                &boot,
+                ctx.ctrl.state(),
+            )));
+        }
+        WriterApiJob::GetFinalizerInfo { reply } => {
+            let boot = ctx.ctrl.header_state().to_bootstrap();
+            let _ = reply.send(Ok(Ok(query_finalizer_info_from_bootstrap(&boot))));
+        }
+        WriterApiJob::GetActivatedProtocolFeatures { req, reply } => {
+            let _ = reply.send(Ok(query_activated_protocol_features(
+                ctx.ctrl.state(),
+                &req,
             )));
         }
         WriterApiJob::GetCurrencyBalance {

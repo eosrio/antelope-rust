@@ -32,19 +32,25 @@ use antelope_chain::{
     TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest, TransactionTrace,
     parse_index_position, symbol_code_to_u64,
 };
-use antelope_crypto::{SavannaMerkleProof, sha256};
+use antelope_crypto::{
+    BlsPublicKey, BlsSignature, SavannaMerkleProof, bls_public_key_to_str, bls_signature_to_str,
+    sha256,
+};
 use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
-    Action, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcEncode, FcReader,
-    FinalityLeafNode, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, SignedBlock,
-    SignedBlockHeader, TimingSpec, Transaction, TransactionHeader, TransactionReceipt,
-    TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey, WireSignature,
+    Action, BlockExtension, BlockSigningAuthority, BlockSlot, Checksum256, CompressionType,
+    DynamicBitset, Extension, FcDecode, FcEncode, FcReader, FinalityExtension, FinalityLeafNode,
+    FinalizerAuthority, FinalizerPolicy, FinalizerPolicyDiff, HeaderExtension,
+    IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
+    ProducerAuthoritySchedule, ProposerPolicyDiff, Qc, QcSig, SignedBlock, SignedBlockHeader,
+    TimingSpec, Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptTrx,
+    TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey, WireSignature,
 };
 use antelope_state::keys::Key256;
 use antelope_state::{ChainbaseTable, StateError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rs_abieos::{AbiHandle, Abieos};
+use rs_abieos::{AbiHandle, Abieos, CodecOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -53,10 +59,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
-use crate::abi_codec::{self, RequestAbis};
+use crate::abi_codec::{self, AbiEntry, RequestAbis, spring_i64_json, spring_u64_json};
 use crate::account_system_rows::{
     AccountDetails, AccountDetailsQuery, collect_account_system_rows, parse_spring_symbol,
-    render_system_fields,
+    render_system_fields_with_timing,
 };
 use crate::ha_mesh::{HaHandoffRequest, HaHandoffResponse, HaMeshStatus};
 use crate::producer::{
@@ -1211,6 +1217,137 @@ pub struct SnapshotCreatedInfo {
     pub snapshot_name: String,
 }
 
+/// Request parameters for `POST /v1/chain/get_table_by_scope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableByScopeRequest {
+    /// Contract account name (`code`).
+    pub code: Name,
+    /// Optional table name filter (`None` returns all tables for `code`).
+    pub table: Option<Name>,
+    /// Optional inclusive lower scope bound.
+    pub lower_bound: Option<u64>,
+    /// Optional inclusive upper scope bound.
+    pub upper_bound: Option<u64>,
+    /// Maximum number of scope rows to return.
+    pub limit: u32,
+    /// Walk scopes in descending order.
+    pub reverse: bool,
+    /// Accepted for client parity; Spring always emits `payer` on each row.
+    pub show_payer: bool,
+}
+
+/// Single row returned by `POST /v1/chain/get_table_by_scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableByScopeRow {
+    /// Contract account name.
+    pub code: Name,
+    /// Table scope name.
+    pub scope: Name,
+    /// Table name.
+    pub table: Name,
+    /// RAM payer for the table scope.
+    pub payer: Name,
+    /// Number of primary rows stored in this `(code, scope, table)`.
+    pub count: u32,
+}
+
+/// Result returned by [`ChainApiService::get_table_by_scope`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableByScopeResult {
+    /// Matching table scope rows.
+    pub rows: Vec<TableByScopeRow>,
+    /// Next scope cursor to pass as `lower_bound` (empty when no more rows exist).
+    pub more: String,
+}
+
+/// Active, pending, and proposed producer schedules returned by
+/// `POST /v1/chain/get_producer_schedule`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProducerScheduleInfo {
+    /// Currently active producer authority schedule.
+    pub active: Option<ProducerAuthoritySchedule>,
+    /// Pending producer authority schedule awaiting activation, if any.
+    pub pending: Option<ProducerAuthoritySchedule>,
+    /// Proposed producer authority schedule, if any.
+    pub proposed: Option<ProducerAuthoritySchedule>,
+}
+
+/// Last tracked vote entry reported by `POST /v1/chain/get_finalizer_info`
+/// (Spring `tracked_votes::vote_info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizerVoteInfo {
+    /// Finalizer description string.
+    pub description: String,
+    /// Finalizer BLS12-381 G1 public key.
+    pub public_key: WireBlsPublicKey,
+    /// Whether the last observed vote was a strong vote.
+    pub is_vote_strong: bool,
+    /// Policy generation of the voted finalizer policy.
+    pub finalizer_policy_generation: u32,
+    /// Block ID of the last observed vote.
+    pub voted_for_block_id: Checksum256,
+    /// Block number of the last observed vote.
+    pub voted_for_block_num: u32,
+    /// Block timestamp slot of the last observed vote.
+    pub voted_for_block_timestamp: BlockSlot,
+}
+
+/// Savanna finalizer policies and tracked votes returned by
+/// `POST /v1/chain/get_finalizer_info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinalizerInfoResult {
+    /// Currently active Savanna finalizer policy, if Savanna is active.
+    pub active_finalizer_policy: Option<FinalizerPolicy>,
+    /// Currently pending Savanna finalizer policy during a transition, if any.
+    pub pending_finalizer_policy: Option<FinalizerPolicy>,
+    /// Last tracked votes sorted by description.
+    pub last_tracked_votes: Vec<FinalizerVoteInfo>,
+}
+
+/// Request parameters for `POST /v1/chain/get_activated_protocol_features`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivatedProtocolFeaturesRequest {
+    /// Inclusive lower bound (ordinal when `search_by_block_num == false`, else block number).
+    pub lower_bound: Option<u32>,
+    /// Inclusive upper bound (ordinal when `search_by_block_num == false`, else block number).
+    pub upper_bound: Option<u32>,
+    /// Maximum features to return (`u32::MAX` for unbounded).
+    pub limit: u32,
+    /// Search/filter by `activation_block_num` instead of `activation_ordinal`.
+    pub search_by_block_num: bool,
+    /// Return features in descending order.
+    pub reverse: bool,
+}
+
+/// Single activated protocol feature record returned by
+/// `POST /v1/chain/get_activated_protocol_features`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatedProtocolFeatureInfo {
+    /// SHA-256 protocol feature digest.
+    pub feature_digest: Checksum256,
+    /// Zero-based activation sequence ordinal.
+    pub activation_ordinal: u32,
+    /// Block height at which this feature was activated.
+    pub activation_block_num: u32,
+    /// Description digest for this protocol feature.
+    pub description_digest: Checksum256,
+    /// Prerequisite protocol feature digests.
+    pub dependencies: Vec<Checksum256>,
+    /// Feature type tag (Spring `"builtin"`).
+    pub protocol_feature_type: String,
+    /// Key-value specification entries (e.g. `("builtin_feature_codename", "SAVANNA")`).
+    pub specification: Vec<(String, String)>,
+}
+
+/// Result returned by [`ChainApiService::get_activated_protocol_features`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivatedProtocolFeaturesResult {
+    /// Activated protocol features matching the query.
+    pub activated_protocol_features: Vec<ActivatedProtocolFeatureInfo>,
+    /// Next bound cursor when truncated by `limit`, omitted when complete.
+    pub more: Option<u32>,
+}
+
 /// Decoupled, `Send + Sync` chain query and transaction service powering [`HttpApiServer`].
 ///
 /// Every method executes inside `tokio::task::spawn_blocking` off the HTTP async reactor and
@@ -1302,6 +1439,44 @@ pub trait ChainApiService: Send + Sync + 'static {
         _time_limit: Option<Duration>,
     ) -> Result<TableRowsRawResult, ApiError> {
         self.get_table_rows_raw(req)
+    }
+
+    /// Queries contract table scopes for `POST /v1/chain/get_table_by_scope`.
+    fn get_table_by_scope(
+        &self,
+        _req: &TableByScopeRequest,
+    ) -> Result<TableByScopeResult, ApiError> {
+        Ok(TableByScopeResult::default())
+    }
+
+    /// [`Self::get_table_by_scope`] with Spring's row-walk time limit.
+    fn get_table_by_scope_with_time_limit(
+        &self,
+        req: &TableByScopeRequest,
+        _time_limit: Option<Duration>,
+    ) -> Result<TableByScopeResult, ApiError> {
+        self.get_table_by_scope(req)
+    }
+
+    /// Returns the active, pending, and proposed producer schedules for
+    /// `POST /v1/chain/get_producer_schedule`.
+    fn get_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+        Ok(ProducerScheduleInfo::default())
+    }
+
+    /// Returns active/pending Savanna finalizer policies and tracked votes for
+    /// `POST /v1/chain/get_finalizer_info`.
+    fn get_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+        Ok(FinalizerInfoResult::default())
+    }
+
+    /// Returns activated protocol features with Spring pagination for
+    /// `POST /v1/chain/get_activated_protocol_features`.
+    fn get_activated_protocol_features(
+        &self,
+        _req: &ActivatedProtocolFeaturesRequest,
+    ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
+        Ok(ActivatedProtocolFeaturesResult::default())
     }
 
     /// Queries token balances for `(code, account)` with optional case-insensitive symbol filter.
@@ -2328,6 +2503,7 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_abi",
     "/v1/chain/get_account",
     "/v1/chain/get_action_proof",
+    "/v1/chain/get_activated_protocol_features",
     "/v1/chain/get_block",
     "/v1/chain/get_block_header",
     "/v1/chain/get_block_header_state",
@@ -2335,13 +2511,16 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_code_hash",
     "/v1/chain/get_currency_balance",
     "/v1/chain/get_currency_stats",
+    "/v1/chain/get_finalizer_info",
     "/v1/chain/get_info",
     "/v1/chain/get_light_bootstrap",
+    "/v1/chain/get_producer_schedule",
     "/v1/chain/get_producers",
     "/v1/chain/get_raw_abi",
     "/v1/chain/get_raw_block",
     "/v1/chain/get_raw_code_and_abi",
     "/v1/chain/get_required_keys",
+    "/v1/chain/get_table_by_scope",
     "/v1/chain/get_table_rows",
     "/v1/chain/push_transaction",
     "/v1/chain/send_read_only_transaction",
@@ -2403,6 +2582,8 @@ fn dispatch_http_request_with_cancel(
         "/v1/chain/get_light_bootstrap" => handle_get_light_bootstrap(service, body),
         "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_action_proof(service, body)),
+        "/v1/chain/get_activated_protocol_features" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_activated_protocol_features(service, body)),
         "/v1/chain/get_account" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_account(config, service, body, cancel)),
         // Spring registers this route only with `enable-account-queries` (PRR-044); otherwise it
@@ -2424,12 +2605,16 @@ fn dispatch_http_request_with_cancel(
             .and_then(|()| handle_abi_json_to_bin(config, service, body, cancel)),
         "/v1/chain/abi_bin_to_json" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_abi_bin_to_json(config, service, body, cancel)),
+        "/v1/chain/get_table_by_scope" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_table_by_scope(config, service, body)),
         "/v1/chain/get_table_rows" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_table_rows(config, service, body, cancel)),
         "/v1/chain/get_currency_balance" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_currency_balance(service, body)),
         "/v1/chain/get_currency_stats" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_currency_stats(service, body)),
+        "/v1/chain/get_finalizer_info" => handle_get_finalizer_info(service),
+        "/v1/chain/get_producer_schedule" => handle_get_producer_schedule(service),
         "/v1/chain/get_producers" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_producers(config, service, body, cancel)),
         "/v1/chain/get_required_keys" => require_post(is_post, method, method_tag)
@@ -2798,14 +2983,20 @@ fn handle_get_info(
     );
     obj.insert(
         "virtual_block_cpu_limit".into(),
-        json!(info.virtual_block_cpu_limit),
+        spring_u64_json(info.virtual_block_cpu_limit),
     );
     obj.insert(
         "virtual_block_net_limit".into(),
-        json!(info.virtual_block_net_limit),
+        spring_u64_json(info.virtual_block_net_limit),
     );
-    obj.insert("block_cpu_limit".into(), json!(info.block_cpu_limit));
-    obj.insert("block_net_limit".into(), json!(info.block_net_limit));
+    obj.insert(
+        "block_cpu_limit".into(),
+        spring_u64_json(info.block_cpu_limit),
+    );
+    obj.insert(
+        "block_net_limit".into(),
+        spring_u64_json(info.block_net_limit),
+    );
     obj.insert(
         "server_version_string".into(),
         json!(config.server_version_string),
@@ -2822,8 +3013,14 @@ fn handle_get_info(
         "server_full_version_string".into(),
         json!(config.server_full_version_string),
     );
-    obj.insert("total_cpu_weight".into(), json!(info.total_cpu_weight));
-    obj.insert("total_net_weight".into(), json!(info.total_net_weight));
+    obj.insert(
+        "total_cpu_weight".into(),
+        spring_u64_json(info.total_cpu_weight),
+    );
+    obj.insert(
+        "total_net_weight".into(),
+        spring_u64_json(info.total_net_weight),
+    );
     obj.insert(
         "earliest_available_block_num".into(),
         json!(info.earliest_available_block_num),
@@ -2889,17 +3086,25 @@ fn handle_get_block(
     let block_num = block.block_num();
     let ref_block_prefix = u32::from_le_bytes([id.0[8], id.0[9], id.0[10], id.0[11]]);
 
-    let mut obj = format_signed_block_header_fields(&block.signed_header, &timing)?;
+    let mut obj = if raw {
+        format_signed_block_header_fields(&block.signed_header, &timing)?
+    } else {
+        format_decoded_block_header_fields(&block.signed_header, &timing)?
+    };
     let mut abi_cache = AbiCache::new(service, config, cancel);
     let mut tx_json = Vec::with_capacity(block.transactions.len());
     for receipt in &block.transactions {
         tx_json.push(format_transaction_receipt(receipt, raw, &mut abi_cache)?);
     }
     obj.insert("transactions".into(), Value::Array(tx_json));
-    obj.insert(
-        "block_extensions".into(),
-        format_extensions_json(&block.block_extensions),
-    );
+    if raw {
+        obj.insert(
+            "block_extensions".into(),
+            format_extensions_json(&block.block_extensions),
+        );
+    } else {
+        insert_decoded_block_extensions(&mut obj, &block.block_extensions)?;
+    }
     obj.insert("id".into(), json!(id.to_string()));
     obj.insert("block_num".into(), json!(block_num));
     obj.insert("ref_block_prefix".into(), json!(ref_block_prefix));
@@ -3126,9 +3331,14 @@ fn handle_get_account(
         account,
         expected_core_symbol,
     })?;
-    let system = render_system_fields(&details.system, config.abi_serializer_max_time_ms, cancel)?;
-    let info = &details.info;
     let timing = service.timing_spec();
+    let system = render_system_fields_with_timing(
+        &details.system,
+        config.abi_serializer_max_time_ms,
+        timing,
+        cancel,
+    )?;
+    let info = &details.info;
 
     let mut perms_json = Vec::with_capacity(info.permissions.len());
     for perm in &info.permissions {
@@ -3154,9 +3364,9 @@ fn handle_get_account(
     if let Some(bal) = system.core_liquid_balance {
         out.insert("core_liquid_balance".into(), json!(bal));
     }
-    out.insert("ram_quota".into(), json!(info.ram_quota));
-    out.insert("net_weight".into(), json!(info.net_weight));
-    out.insert("cpu_weight".into(), json!(info.cpu_weight));
+    out.insert("ram_quota".into(), spring_i64_json(info.ram_quota));
+    out.insert("net_weight".into(), spring_i64_json(info.net_weight));
+    out.insert("cpu_weight".into(), spring_i64_json(info.cpu_weight));
     out.insert(
         "net_limit".into(),
         format_resource_limit(&info.net_limit, &timing),
@@ -3165,7 +3375,7 @@ fn handle_get_account(
         "cpu_limit".into(),
         format_resource_limit(&info.cpu_limit, &timing),
     );
-    out.insert("ram_usage".into(), json!(info.ram_usage));
+    out.insert("ram_usage".into(), spring_i64_json(info.ram_usage));
     out.insert("permissions".into(), Value::Array(perms_json));
     out.insert("total_resources".into(), system.total_resources);
     out.insert(
@@ -3317,12 +3527,16 @@ fn handle_abi_json_to_bin(
             "contract '{code}' does not have an ABI set"
         )));
     }
-    let mut abis = RequestAbis::new(config.abi_serializer_max_time_ms, cancel);
-    let handle = abis
+    let mut abis = RequestAbis::new(
+        config.abi_serializer_max_time_ms,
+        service.timing_spec(),
+        cancel,
+    );
+    let entry = abis
         .handle(code, || Some(abi_bytes))
         .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?
         .ok_or_else(|| ApiError::AbiError(format!("contract '{code}' does not have an ABI set")))?;
-    let action_type = handle
+    let action_type = entry
         .type_for_action(action.as_u64())
         .ok_or_else(|| {
             ApiError::AbiError(format!(
@@ -3330,7 +3544,7 @@ fn handle_abi_json_to_bin(
             ))
         })?
         .to_owned();
-    let bin = abi_codec::json_to_bin(handle, &action_type, &args_json, cancel)
+    let bin = abi_codec::json_to_bin(entry, &action_type, &args_json, cancel)
         .map_err(|e| e.into_api_error(&format!("abi_json_to_bin({code}::{action}) failed")))?;
     Ok((200, json!({ "binargs": hex::encode(&bin) })))
 }
@@ -3359,12 +3573,16 @@ fn handle_abi_bin_to_json(
             "contract '{code}' does not have an ABI set"
         )));
     }
-    let mut abis = RequestAbis::new(config.abi_serializer_max_time_ms, cancel);
-    let handle = abis
+    let mut abis = RequestAbis::new(
+        config.abi_serializer_max_time_ms,
+        service.timing_spec(),
+        cancel,
+    );
+    let entry = abis
         .handle(code, || Some(abi_bytes))
         .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?
         .ok_or_else(|| ApiError::AbiError(format!("contract '{code}' does not have an ABI set")))?;
-    let action_type = handle
+    let action_type = entry
         .type_for_action(action.as_u64())
         .ok_or_else(|| {
             ApiError::AbiError(format!(
@@ -3372,7 +3590,7 @@ fn handle_abi_bin_to_json(
             ))
         })?
         .to_owned();
-    let args_val = abi_codec::bin_to_json_value(handle, &action_type, &bin, cancel)
+    let args_val = abi_codec::bin_to_json_value(entry, &action_type, &bin, cancel)
         .map_err(|e| e.into_api_error(&format!("abi_bin_to_json({code}::{action}) failed")))?;
     Ok((200, json!({ "args": args_val })))
 }
@@ -3505,9 +3723,9 @@ fn handle_get_table_rows(
             .map_err(|e| e.into_api_error(&format!("get_table_rows({code}::{table})")))?;
     }
     let mut decoder = if want_json {
-        abis.get_mut(code).and_then(|handle| {
-            let ty = handle.type_for_table(table.as_u64())?.to_owned();
-            Some((handle, ty))
+        abis.get_mut(code).and_then(|entry| {
+            let ty = entry.type_for_table(table.as_u64())?.to_owned();
+            Some((entry, ty))
         })
     } else {
         None
@@ -3515,8 +3733,8 @@ fn handle_get_table_rows(
 
     let mut rows_out = Vec::with_capacity(raw.rows.len());
     for row in &raw.rows {
-        let row_val = if let Some((handle, ty)) = decoder.as_mut() {
-            abi_codec::bin_to_json_value(handle, ty, &row.data, cancel).map_err(|e| {
+        let row_val = if let Some((entry, ty)) = decoder.as_mut() {
+            abi_codec::bin_to_json_value(entry, ty, &row.data, cancel).map_err(|e| {
                 e.into_api_error(&format!(
                     "get_table_rows({code}::{table}) row decode failed"
                 ))
@@ -3543,6 +3761,237 @@ fn handle_get_table_rows(
             "next_key": raw.next_key,
         }),
     ))
+}
+
+fn handle_get_table_by_scope(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let code = parse_required_name(&params, "code")?;
+    let table = parse_optional_name(&params, "table")?;
+
+    let lower_bound = match params.get("lower_bound") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(v) => Some(parse_table_scope(v)?),
+    };
+    let upper_bound = match params.get("upper_bound") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(v) => Some(parse_table_scope(v)?),
+    };
+
+    let raw_limit = match params.get("limit") {
+        None | Some(Value::Null) => 10u32,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'limit' must be a non-negative integer".into(),
+            ));
+        }
+    };
+    let effective_cap = config.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
+    let limit = if raw_limit == 0 {
+        10.min(effective_cap)
+    } else {
+        raw_limit.min(effective_cap)
+    };
+    let reverse = params
+        .get("reverse")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let show_payer = params
+        .get("show_payer")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let time_limit = row_walk_time_limit(config, &params)?;
+
+    let req = TableByScopeRequest {
+        code,
+        table,
+        lower_bound,
+        upper_bound,
+        limit,
+        reverse,
+        show_payer,
+    };
+    let res = service.get_table_by_scope_with_time_limit(&req, time_limit)?;
+    let rows_out: Vec<Value> = res
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "code": row.code.to_string(),
+                "scope": row.scope.to_string(),
+                "table": row.table.to_string(),
+                "payer": row.payer.to_string(),
+                "count": row.count,
+            })
+        })
+        .collect();
+    Ok((
+        200,
+        json!({
+            "rows": rows_out,
+            "more": res.more,
+        }),
+    ))
+}
+
+fn handle_get_producer_schedule(service: &dyn ChainApiService) -> Result<(u16, Value), ApiError> {
+    let info = service.get_producer_schedule()?;
+    let active = match &info.active {
+        Some(sched) => format_producer_authority_schedule(sched)?,
+        None => Value::Null,
+    };
+    let pending = match &info.pending {
+        Some(sched) => format_producer_authority_schedule(sched)?,
+        None => Value::Null,
+    };
+    let proposed = match &info.proposed {
+        Some(sched) => format_producer_authority_schedule(sched)?,
+        None => Value::Null,
+    };
+    Ok((
+        200,
+        json!({
+            "active": active,
+            "pending": pending,
+            "proposed": proposed,
+        }),
+    ))
+}
+
+fn handle_get_finalizer_info(service: &dyn ChainApiService) -> Result<(u16, Value), ApiError> {
+    let info = service.get_finalizer_info()?;
+    let timing = service.timing_spec();
+    let active = match &info.active_finalizer_policy {
+        Some(policy) => format_finalizer_policy(policy),
+        None => Value::Null,
+    };
+    let pending = match &info.pending_finalizer_policy {
+        Some(policy) => format_finalizer_policy(policy),
+        None => Value::Null,
+    };
+    let mut votes = info.last_tracked_votes;
+    votes.sort_by(|a, b| a.description.cmp(&b.description));
+    let votes_json: Vec<Value> = votes
+        .iter()
+        .map(|v| {
+            let ts_us = timing
+                .slot_to_timestamp_us(v.voted_for_block_timestamp)
+                .unwrap_or(0);
+            json!({
+                "description": v.description,
+                "public_key": bls_public_key_to_str(&BlsPublicKey(v.public_key.0)),
+                "is_vote_strong": v.is_vote_strong,
+                "finalizer_policy_generation": v.finalizer_policy_generation,
+                "voted_for_block_id": v.voted_for_block_id.to_string(),
+                "voted_for_block_num": v.voted_for_block_num,
+                "voted_for_block_timestamp": format_time_point_us(ts_us),
+            })
+        })
+        .collect();
+    Ok((
+        200,
+        json!({
+            "active_finalizer_policy": active,
+            "pending_finalizer_policy": pending,
+            "last_tracked_votes": votes_json,
+        }),
+    ))
+}
+
+fn parse_optional_u32_param(
+    params: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<u32>, ApiError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!("'{field}' must be an unsigned 32-bit integer"))
+            }),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| ApiError::BadRequest(format!("invalid integer '{field}' '{s}'"))),
+        Some(_) => Err(ApiError::BadRequest(format!(
+            "'{field}' must be an unsigned 32-bit integer"
+        ))),
+    }
+}
+
+fn handle_get_activated_protocol_features(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let lower_bound = parse_optional_u32_param(&params, "lower_bound")?;
+    let upper_bound = parse_optional_u32_param(&params, "upper_bound")?;
+    let limit = parse_optional_u32_param(&params, "limit")?.unwrap_or(u32::MAX);
+    let search_by_block_num = params
+        .get("search_by_block_num")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reverse = params
+        .get("reverse")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let req = ActivatedProtocolFeaturesRequest {
+        lower_bound,
+        upper_bound,
+        limit,
+        search_by_block_num,
+        reverse,
+    };
+    let res = service.get_activated_protocol_features(&req)?;
+    let features: Vec<Value> = res
+        .activated_protocol_features
+        .iter()
+        .map(|f| {
+            let deps: Vec<Value> = f
+                .dependencies
+                .iter()
+                .map(|d| Value::String(d.to_string()))
+                .collect();
+            let specs: Vec<Value> = f
+                .specification
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            json!({
+                "feature_digest": f.feature_digest.to_string(),
+                "activation_ordinal": f.activation_ordinal,
+                "activation_block_num": f.activation_block_num,
+                "description_digest": f.description_digest.to_string(),
+                "dependencies": deps,
+                "protocol_feature_type": f.protocol_feature_type,
+                "specification": specs,
+            })
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("activated_protocol_features".into(), Value::Array(features));
+    if let Some(more) = res.more {
+        out.insert("more".into(), json!(more));
+    }
+    Ok((200, Value::Object(out)))
 }
 
 /// Spring's row-walk limit: `http-max-response-time-ms`, narrowed by the request's optional
@@ -3666,13 +4115,13 @@ fn handle_get_producers(
     let mut abis = AbiCache::new(service, config, cancel);
     let mut eosio_abi = abis.get_mut(eosio);
     let mut decode_row = |table: Name, bytes: &[u8]| -> Result<Option<Value>, ApiError> {
-        let Some(handle) = eosio_abi.as_deref_mut() else {
+        let Some(entry) = eosio_abi.as_deref_mut() else {
             return Ok(None);
         };
-        let Some(ty) = handle.type_for_table(table.as_u64()).map(str::to_owned) else {
+        let Some(ty) = entry.type_for_table(table.as_u64()).map(str::to_owned) else {
             return Ok(None);
         };
-        abi_codec::bin_to_json_value(handle, &ty, bytes, cancel)
+        abi_codec::bin_to_json_value(entry, &ty, bytes, cancel)
             .map(Some)
             .map_err(|e| e.into_api_error(&format!("get_producers {table} row decode failed")))
     };
@@ -4116,7 +4565,11 @@ impl<'a> AbiCache<'a> {
     ) -> Self {
         Self {
             service,
-            abis: RequestAbis::new(config.abi_serializer_max_time_ms, cancel),
+            abis: RequestAbis::new(
+                config.abi_serializer_max_time_ms,
+                service.timing_spec(),
+                cancel,
+            ),
         }
     }
 
@@ -4124,15 +4577,15 @@ impl<'a> AbiCache<'a> {
         self.abis.cancel()
     }
 
-    /// The handle for `account`: `Ok(None)` without an ABI, `Err` when it does not parse.
-    fn try_get_mut(&mut self, account: Name) -> Result<Option<&mut AbiHandle>, String> {
+    /// The cached ABI entry for `account`: `Ok(None)` without an ABI, `Err` when it does not parse.
+    fn try_get_mut(&mut self, account: Name) -> Result<Option<&mut AbiEntry>, String> {
         let service = self.service;
         self.abis
             .handle(account, || service.get_abi_bytes(account).ok())
     }
 
-    /// The handle for `account`, or `None` without a usable ABI (or once cancelled).
-    fn get_mut(&mut self, account: Name) -> Option<&mut AbiHandle> {
+    /// The cached ABI entry for `account`, or `None` without a usable ABI (or once cancelled).
+    fn get_mut(&mut self, account: Name) -> Option<&mut AbiEntry> {
         if self.abis.is_cancelled() {
             return None;
         }
@@ -4144,9 +4597,9 @@ impl<'a> AbiCache<'a> {
     /// cancelled request skips decoding.
     fn decode_action_data(&mut self, act: &Action) -> Option<Value> {
         let cancel = self.cancel();
-        let handle = self.get_mut(act.account)?;
-        let ty = handle.type_for_action(act.name.as_u64())?.to_owned();
-        abi_codec::bin_to_json_value(handle, &ty, &act.data, cancel).ok()
+        let entry = self.get_mut(act.account)?;
+        let ty = entry.type_for_action(act.name.as_u64())?.to_owned();
+        abi_codec::bin_to_json_value(entry, &ty, &act.data, cancel).ok()
     }
 
     fn encode_action_data(
@@ -4164,12 +4617,12 @@ impl<'a> AbiCache<'a> {
         let cancel = self.cancel();
         abi_codec::ensure_not_cancelled(cancel)
             .map_err(|e| e.into_api_error(&format!("encode {account}::{action}")))?;
-        let handle = self.get_mut(account).ok_or_else(|| {
+        let entry = self.get_mut(account).ok_or_else(|| {
             ApiError::AbiError(format!(
                 "cannot encode JSON action data for {account}::{action}: ABI unavailable"
             ))
         })?;
-        let ty = handle
+        let ty = entry
             .type_for_action(action.as_u64())
             .ok_or_else(|| {
                 ApiError::AbiError(format!(
@@ -4177,7 +4630,7 @@ impl<'a> AbiCache<'a> {
                 ))
             })?
             .to_owned();
-        abi_codec::json_to_bin(handle, &ty, &args_json, cancel)
+        abi_codec::json_to_bin(entry, &ty, &args_json, cancel)
             .map_err(|e| e.into_api_error(&format!("encode {account}::{action} failed")))
     }
 }
@@ -4186,7 +4639,73 @@ fn format_signed_block_header_fields(
     signed: &SignedBlockHeader,
     timing: &TimingSpec,
 ) -> Result<Map<String, Value>, ApiError> {
-    let hdr = &signed.header;
+    let mut obj = format_signed_block_header_base(&signed.header, timing)?;
+    obj.insert(
+        "header_extensions".into(),
+        format_extensions_json(&signed.header.header_extensions),
+    );
+    obj.insert(
+        "producer_signature".into(),
+        json!(format_wire_signature(&signed.producer_signature)?),
+    );
+    Ok(obj)
+}
+
+/// Formats a signed block header for `POST /v1/chain/get_block`, mirroring Spring v1.2.2
+/// `abi_to_variant::add(signed_block)`: known `header_extensions` (protocol feature activation,
+/// producer schedule change, Savanna finality extension) are decoded into their structured
+/// top-level JSON fields, falling back to raw `"header_extensions": [[tag, hex]]` only when
+/// unknown or undecodable extension tags are present.
+fn format_decoded_block_header_fields(
+    signed: &SignedBlockHeader,
+    timing: &TimingSpec,
+) -> Result<Map<String, Value>, ApiError> {
+    let mut obj = format_signed_block_header_base(&signed.header, timing)?;
+    let mut unknown_exts: Vec<Extension> = Vec::new();
+    for ext in &signed.header.header_extensions {
+        match HeaderExtension::from_extension(ext) {
+            Ok(HeaderExtension::ProtocolFeatureActivation(pfa)) => {
+                let features: Vec<Value> = pfa
+                    .protocol_features
+                    .iter()
+                    .map(|d| json!({ "feature_digest": d.to_string() }))
+                    .collect();
+                obj.insert("new_protocol_features".into(), Value::Array(features));
+            }
+            Ok(HeaderExtension::ProducerScheduleChange(sched)) => {
+                obj.insert(
+                    "new_producer_schedule".into(),
+                    format_producer_authority_schedule(&sched.0)?,
+                );
+            }
+            Ok(HeaderExtension::Finality(fin)) => {
+                obj.insert(
+                    "finality_extension".into(),
+                    format_finality_extension(&fin, timing)?,
+                );
+            }
+            Err(_) => {
+                unknown_exts.push(ext.clone());
+            }
+        }
+    }
+    if !unknown_exts.is_empty() {
+        obj.insert(
+            "header_extensions".into(),
+            format_extensions_json(&unknown_exts),
+        );
+    }
+    obj.insert(
+        "producer_signature".into(),
+        json!(format_wire_signature(&signed.producer_signature)?),
+    );
+    Ok(obj)
+}
+
+fn format_signed_block_header_base(
+    hdr: &antelope_primitives::BlockHeader,
+    timing: &TimingSpec,
+) -> Result<Map<String, Value>, ApiError> {
     let ts_us = timing.slot_to_timestamp_us(hdr.timestamp).unwrap_or(0);
     let new_producers = match &hdr.new_producers {
         None => Value::Null,
@@ -4216,15 +4735,212 @@ fn format_signed_block_header_fields(
     obj.insert("action_mroot".into(), json!(hdr.action_mroot.to_string()));
     obj.insert("schedule_version".into(), json!(hdr.schedule_version));
     obj.insert("new_producers".into(), new_producers);
-    obj.insert(
-        "header_extensions".into(),
-        format_extensions_json(&hdr.header_extensions),
-    );
-    obj.insert(
-        "producer_signature".into(),
-        json!(format_wire_signature(&signed.producer_signature)?),
-    );
     Ok(obj)
+}
+
+/// Decodes Spring v1.2.2 `block_extensions` (`additional_signatures` ID 2, `qc_extension` ID 3)
+/// into structured top-level fields on `POST /v1/chain/get_block`, falling back to raw
+/// `"block_extensions": [[tag, hex]]` only for unknown/undecodable tags.
+fn insert_decoded_block_extensions(
+    obj: &mut Map<String, Value>,
+    exts: &[Extension],
+) -> Result<(), ApiError> {
+    let mut unknown_exts: Vec<Extension> = Vec::new();
+    for ext in exts {
+        match BlockExtension::from_extension(ext) {
+            Ok(BlockExtension::AdditionalBlockSignatures(add)) => {
+                let mut sigs = Vec::with_capacity(add.signatures.len());
+                for sig in &add.signatures {
+                    sigs.push(Value::String(format_wire_signature(sig)?));
+                }
+                obj.insert(
+                    "additional_signatures".into(),
+                    json!({ "signatures": sigs }),
+                );
+            }
+            Ok(BlockExtension::QuorumCertificate(qc_ext)) => {
+                obj.insert(
+                    "qc_extension".into(),
+                    json!({ "qc": format_qc(&qc_ext.qc) }),
+                );
+            }
+            Ok(BlockExtension::PqQuorumCertificate(_)) | Err(_) => {
+                unknown_exts.push(ext.clone());
+            }
+        }
+    }
+    if !unknown_exts.is_empty() {
+        obj.insert(
+            "block_extensions".into(),
+            format_extensions_json(&unknown_exts),
+        );
+    }
+    Ok(())
+}
+
+fn format_producer_authority(pa: &ProducerAuthority) -> Result<Value, ApiError> {
+    let auth_val = match &pa.authority {
+        BlockSigningAuthority::V0(v0) => {
+            let mut keys = Vec::with_capacity(v0.keys.len());
+            for kw in &v0.keys {
+                keys.push(json!({
+                    "key": format_wire_public_key(&kw.key)?,
+                    "weight": kw.weight,
+                }));
+            }
+            json!([
+                0,
+                {
+                    "threshold": v0.threshold,
+                    "keys": keys,
+                }
+            ])
+        }
+    };
+    Ok(json!({
+        "producer_name": pa.producer_name.to_string(),
+        "authority": auth_val,
+    }))
+}
+
+fn format_producer_authority_schedule(
+    sched: &ProducerAuthoritySchedule,
+) -> Result<Value, ApiError> {
+    let mut producers = Vec::with_capacity(sched.producers.len());
+    for pa in &sched.producers {
+        producers.push(format_producer_authority(pa)?);
+    }
+    Ok(json!({
+        "version": sched.version,
+        "producers": producers,
+    }))
+}
+
+fn format_finalizer_authority(fa: &FinalizerAuthority) -> Value {
+    json!({
+        "description": fa.description,
+        "weight": spring_u64_json(fa.weight),
+        "public_key": bls_public_key_to_str(&BlsPublicKey(fa.public_key.0)),
+    })
+}
+
+fn format_finalizer_policy(policy: &FinalizerPolicy) -> Value {
+    let finalizers: Vec<Value> = policy
+        .finalizers
+        .iter()
+        .map(format_finalizer_authority)
+        .collect();
+    json!({
+        "generation": policy.generation,
+        "threshold": spring_u64_json(policy.threshold),
+        "finalizers": finalizers,
+    })
+}
+
+fn format_finalizer_policy_diff(diff: &FinalizerPolicyDiff) -> Value {
+    let insert_indexes: Vec<Value> = diff
+        .finalizers_diff
+        .insert_indexes
+        .iter()
+        .map(|(idx, fa)| json!([idx, format_finalizer_authority(fa)]))
+        .collect();
+    json!({
+        "generation": diff.generation,
+        "threshold": spring_u64_json(diff.threshold),
+        "finalizers_diff": {
+            "remove_indexes": diff.finalizers_diff.remove_indexes,
+            "insert_indexes": insert_indexes,
+        },
+    })
+}
+
+fn format_proposer_policy_diff(
+    diff: &ProposerPolicyDiff,
+    timing: &TimingSpec,
+) -> Result<Value, ApiError> {
+    let ts_us = timing.slot_to_timestamp_us(diff.proposal_time).unwrap_or(0);
+    let mut insert_indexes = Vec::with_capacity(diff.producer_auth_diff.insert_indexes.len());
+    for (idx, pa) in &diff.producer_auth_diff.insert_indexes {
+        insert_indexes.push(json!([idx, format_producer_authority(pa)?]));
+    }
+    Ok(json!({
+        "version": diff.version,
+        "proposal_time": format_time_point_us(ts_us),
+        "producer_auth_diff": {
+            "remove_indexes": diff.producer_auth_diff.remove_indexes,
+            "insert_indexes": insert_indexes,
+        },
+    }))
+}
+
+fn format_finality_extension(
+    ext: &FinalityExtension,
+    timing: &TimingSpec,
+) -> Result<Value, ApiError> {
+    let mut obj = Map::new();
+    obj.insert(
+        "qc_claim".into(),
+        json!({
+            "block_num": ext.qc_claim.block_num,
+            "is_strong_qc": ext.qc_claim.is_strong_qc,
+        }),
+    );
+    if let Some(fdiff) = &ext.new_finalizer_policy_diff {
+        obj.insert(
+            "new_finalizer_policy_diff".into(),
+            format_finalizer_policy_diff(fdiff),
+        );
+    }
+    if let Some(pdiff) = &ext.new_proposer_policy_diff {
+        obj.insert(
+            "new_proposer_policy_diff".into(),
+            format_proposer_policy_diff(pdiff, timing)?,
+        );
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Formats a [`DynamicBitset`] identically to Spring `boost::to_string(bs, r)` (MSB-first `'0'`/`'1'`).
+fn format_dynamic_bitset(bs: &DynamicBitset) -> String {
+    let mut s = String::with_capacity(bs.len());
+    for i in (0..bs.len()).rev() {
+        s.push(if bs.get(i) == Some(true) { '1' } else { '0' });
+    }
+    s
+}
+
+fn format_qc_sig(sig: &QcSig) -> Value {
+    let mut obj = Map::new();
+    if let Some(strong) = &sig.strong_votes {
+        obj.insert(
+            "strong_votes".into(),
+            Value::String(format_dynamic_bitset(strong)),
+        );
+    }
+    if let Some(weak) = &sig.weak_votes {
+        obj.insert(
+            "weak_votes".into(),
+            Value::String(format_dynamic_bitset(weak)),
+        );
+    }
+    obj.insert(
+        "sig".into(),
+        Value::String(bls_signature_to_str(&BlsSignature(sig.sig.0))),
+    );
+    Value::Object(obj)
+}
+
+fn format_qc(qc: &Qc) -> Value {
+    let mut obj = Map::new();
+    obj.insert("block_num".into(), json!(qc.block_num));
+    obj.insert(
+        "active_policy_sig".into(),
+        format_qc_sig(&qc.active_policy_sig),
+    );
+    if let Some(pending) = &qc.pending_policy_sig {
+        obj.insert("pending_policy_sig".into(), format_qc_sig(pending));
+    }
+    Value::Object(obj)
 }
 
 fn format_extensions_json(exts: &[Extension]) -> Value {
@@ -4474,11 +5190,11 @@ fn format_resource_limit(limit: &AccountResourceLimit, timing: &TimingSpec) -> V
         .slot_to_timestamp_us(BlockSlot::new(limit.last_usage_update_slot))
         .unwrap_or(0);
     json!({
-        "used": limit.used,
-        "available": limit.available,
-        "max": limit.max,
+        "used": spring_i64_json(limit.used),
+        "available": spring_i64_json(limit.available),
+        "max": spring_i64_json(limit.max),
         "last_usage_update_time": format_time_point_us(update_us),
-        "current_used": limit.current_used,
+        "current_used": spring_i64_json(limit.current_used),
     })
 }
 
@@ -5154,15 +5870,17 @@ fn parse_iso8601_to_sec(ts: &str) -> Result<u32, ApiError> {
         .map_err(|_| ApiError::BadRequest(format!("timestamp '{ts}' out of u32 range")))
 }
 
-/// Formats a [`WirePublicKey`] into canonical Spring `PUB_K1_`/`PUB_R1_`/`PUB_WA_` notation
-/// using `rs_abieos::AbiHandle::builtin_only()` (plus `PUB_EM_`/`PUB_ED_` hex fallback).
+/// Formats a [`WirePublicKey`] into canonical Spring v1.2.2 notation (`EOS...` for K1,
+/// `PUB_R1_...` for R1, `PUB_WA_...` for WebAuthn, plus Alcor/PQ prefixes).
 pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
     match key {
         WirePublicKey::K1(_) | WirePublicKey::R1(_) | WirePublicKey::WebAuthn(_) => {
             let fc_bytes = key
                 .to_fc_bytes()
                 .map_err(|e| ApiError::Internal(format!("encode WirePublicKey failed: {e}")))?;
-            let mut handle = AbiHandle::builtin_only();
+            let opts = CodecOptions::default().with_keys(abi_codec::spring_key_format_config());
+            let mut handle = AbiHandle::builtin_only_with_options(opts)
+                .map_err(|e| ApiError::Internal(format!("init public_key codec failed: {e}")))?;
             let json_str = handle
                 .bin_to_json("public_key", &fc_bytes)
                 .map_err(|e| ApiError::Internal(format!("format public_key failed: {e}")))?;
@@ -5219,7 +5937,9 @@ pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
 
     let quoted = serde_json::to_string(trimmed)
         .map_err(|e| key_err(format!("invalid public key string: {e}")))?;
-    let mut handle = AbiHandle::builtin_only();
+    let opts = CodecOptions::default().with_keys(abi_codec::spring_key_format_config());
+    let mut handle = AbiHandle::builtin_only_with_options(opts)
+        .map_err(|e| key_err(format!("init public_key codec failed: {e}")))?;
     let fc_bytes = handle
         .json_to_bin("public_key", &quoted)
         .map_err(|e| key_err(format!("invalid Antelope public key '{trimmed}': {e}")))?;
@@ -5766,9 +6486,22 @@ mod tests {
             0x5b, 0x16, 0xf8, 0x17, 0x98,
         ]);
         let formatted = format_wire_public_key(&key).expect("format K1");
-        assert!(formatted.starts_with("PUB_K1_"));
-        let parsed = parse_wire_public_key(&formatted).expect("parse K1");
+        assert!(
+            formatted.starts_with("EOS"),
+            "Spring v1.2.2 formats K1 keys as legacy EOS..., got {formatted}"
+        );
+        let parsed = parse_wire_public_key(&formatted).expect("parse legacy EOS K1");
         assert_eq!(parsed, key);
+        // `PUB_K1_...` modern format is still accepted on input.
+        let mut modern_handle = AbiHandle::builtin_only();
+        let pub_k1_json = modern_handle
+            .bin_to_json("public_key", &key.to_fc_bytes().unwrap())
+            .expect("format modern PUB_K1_");
+        let pub_k1_str: String = serde_json::from_str(&pub_k1_json).unwrap();
+        assert!(pub_k1_str.starts_with("PUB_K1_"), "{pub_k1_str}");
+        let pub_k1_parsed =
+            parse_wire_public_key(&pub_k1_str).expect("parse PUB_K1_ still accepted");
+        assert_eq!(pub_k1_parsed, key);
     }
 
     #[tokio::test]
@@ -6115,8 +6848,9 @@ mod tests {
         assert_eq!(acct["total_resources"]["owner"], "alice");
         assert_eq!(acct["total_resources"]["net_weight"], "1.0000 SYS");
         assert_eq!(acct["total_resources"]["cpu_weight"], "2.0000 SYS");
-        // `rs_abieos` renders every `int64` as a JSON string (as for `get_table_rows`).
-        assert_eq!(acct["total_resources"]["ram_bytes"], "8192");
+        // Spring `fc::json` (`stringify_large_ints_and_doubles`) renders 64-bit ints within
+        // `[-0xffffffff, 0xffffffff]` as JSON numbers and larger values as strings.
+        assert_eq!(acct["total_resources"]["ram_bytes"], 8192);
         assert_eq!(acct["self_delegated_bandwidth"]["from"], "alice");
         assert_eq!(acct["refund_request"]["request_time"], 7);
         assert_eq!(acct["voter_info"]["producers"], json!(["bpa", "bpb"]));
@@ -7123,7 +7857,7 @@ mod prr045_abi_codec_tests {
         );
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["rows"][0]["owner"], "alice");
-        assert_eq!(body["total_producer_vote_weight"], "2.5");
+        assert_eq!(body["total_producer_vote_weight"], "2.50000000000000000");
 
         // Before, a decode failure silently produced an empty weight and hex rows.
         let (status, body) = call(

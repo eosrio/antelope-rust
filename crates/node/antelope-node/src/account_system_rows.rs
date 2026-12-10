@@ -318,13 +318,15 @@ pub struct SystemFieldsJson {
 struct CachedEosioAbi {
     bytes: Vec<u8>,
     max_time_ms: Option<u64>,
+    timing: TimingSpec,
     handle: AbiHandle,
+    schema: crate::abi_codec::AbiSchema,
 }
 
 thread_local! {
     /// Per HTTP worker: the last `eosio` ABI parsed (`AbiHandle` decoding takes `&mut self`,
-    /// so handles are not shared across threads). Keyed by the exact ABI bytes, so a `setabi`
-    /// or a fork switch never decodes with a stale ABI.
+    /// so handles are not shared across threads). Keyed by the exact ABI bytes, deadline, and
+    /// chain timing so a `setabi` or a fork switch never decodes with a stale ABI or epoch.
     static EOSIO_ABI: RefCell<Option<CachedEosioAbi>> = const { RefCell::new(None) };
 }
 
@@ -342,30 +344,35 @@ fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<(), ApiError> {
 fn with_eosio_abi<T>(
     bytes: &[u8],
     max_time_ms: Option<u64>,
-    f: impl FnOnce(&mut AbiHandle) -> Result<T, ApiError>,
+    timing: TimingSpec,
+    f: impl FnOnce(&mut AbiHandle, &crate::abi_codec::AbiSchema) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
     EOSIO_ABI.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let hit = slot
-            .as_ref()
-            .is_some_and(|c| c.max_time_ms == max_time_ms && c.bytes == bytes);
+        let hit = slot.as_ref().is_some_and(|c| {
+            c.max_time_ms == max_time_ms && c.timing == timing && c.bytes == bytes
+        });
         if !hit {
-            let options = crate::abi_codec::codec_options(max_time_ms);
+            let options = crate::abi_codec::codec_options_with_timing(max_time_ms, timing);
             let handle = AbiHandle::from_bin_with_options(bytes, options)
                 .map_err(|e| ApiError::AbiError(format!("failed parsing the eosio ABI: {e}")))?;
+            let schema = crate::abi_codec::AbiSchema::from_abi_bin(bytes);
             *slot = Some(CachedEosioAbi {
                 bytes: bytes.to_vec(),
                 max_time_ms,
+                timing,
                 handle,
+                schema,
             });
         }
         let cached = slot.as_mut().expect("eosio ABI cached above");
-        f(&mut cached.handle)
+        f(&mut cached.handle, &cached.schema)
     })
 }
 
 fn decode_row(
     handle: &mut AbiHandle,
+    schema: &crate::abi_codec::AbiSchema,
     type_name: &str,
     row: Option<&Vec<u8>>,
     out: &mut String,
@@ -382,11 +389,29 @@ fn decode_row(
         return Err(crate::abi_codec::AbiCodecError::classify(e.to_string())
             .into_api_error(&format!("failed decoding '{type_name}'")));
     }
-    serde_json::from_str(out)
-        .map_err(|e| ApiError::AbiError(format!("decoded '{type_name}' is not JSON: {e}")))
+    let mut val: Value = serde_json::from_str(out)
+        .map_err(|e| ApiError::AbiError(format!("decoded '{type_name}' is not JSON: {e}")))?;
+    schema.normalize_spring_json(type_name, &mut val);
+    Ok(val)
 }
 
-/// Builds the system contract fields of a `/v1/chain/get_account` response from `rows`.
+/// Builds the system contract fields of a `/v1/chain/get_account` response from `rows`
+/// using the default Antelope timing (`500 ms` / `2000-01-01`).
+pub fn render_system_fields(
+    rows: &AccountSystemRows,
+    max_time_ms: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<SystemFieldsJson, ApiError> {
+    render_system_fields_with_timing(
+        rows,
+        max_time_ms,
+        crate::abi_codec::DEFAULT_CHAIN_TIMING,
+        cancel,
+    )
+}
+
+/// Builds the system contract fields of a `/v1/chain/get_account` response from `rows`,
+/// threading the active chain's [`TimingSpec`] into `block_timestamp_type` decoding.
 ///
 /// As in Spring: nothing when the `eosio` ABI is unset; `core_liquid_balance` only when the
 /// token row unpacks and its symbol equals the core symbol (precision included), and a row
@@ -395,12 +420,13 @@ fn decode_row(
 /// `abi-serializer-max-time-ms`), and a decode error fails the request (`abi_exception`)
 /// instead of rendering `null`. Decoding stops early once `cancel` is set (the request
 /// already timed out): before the ABI parse, before each row and inside `rs_abieos`.
-pub fn render_system_fields(
+pub fn render_system_fields_with_timing(
     rows: &AccountSystemRows,
     max_time_ms: Option<u64>,
+    timing: TimingSpec,
     cancel: &AtomicBool,
 ) -> Result<SystemFieldsJson, ApiError> {
-    let result = render_system_fields_inner(rows, max_time_ms, cancel);
+    let result = render_system_fields_inner(rows, max_time_ms, timing, cancel);
     #[cfg(test)]
     if result.is_err() && cancel.load(std::sync::atomic::Ordering::Relaxed) {
         CANCELLED_RENDERS_FOR_TEST
@@ -438,6 +464,7 @@ fn unpack_core_token_row(row: &[u8]) -> Result<(i64, u64), ApiError> {
 fn render_system_fields_inner(
     rows: &AccountSystemRows,
     max_time_ms: Option<u64>,
+    timing: TimingSpec,
     cancel: &AtomicBool,
 ) -> Result<SystemFieldsJson, ApiError> {
     if rows.eosio_abi.len() <= EMPTY_ABI_MAX_BYTES {
@@ -461,12 +488,13 @@ fn render_system_fields_inner(
     };
     // Parsing the ABI is the most expensive step on a cache miss.
     ensure_not_cancelled(cancel)?;
-    with_eosio_abi(&rows.eosio_abi, max_time_ms, |handle| {
+    with_eosio_abi(&rows.eosio_abi, max_time_ms, timing, |handle, schema| {
         let mut out = String::new();
         Ok(SystemFieldsJson {
             core_liquid_balance,
             total_resources: decode_row(
                 handle,
+                schema,
                 "user_resources",
                 rows.total_resources.as_ref(),
                 &mut out,
@@ -474,6 +502,7 @@ fn render_system_fields_inner(
             )?,
             self_delegated_bandwidth: decode_row(
                 handle,
+                schema,
                 "delegated_bandwidth",
                 rows.self_delegated_bandwidth.as_ref(),
                 &mut out,
@@ -481,6 +510,7 @@ fn render_system_fields_inner(
             )?,
             refund_request: decode_row(
                 handle,
+                schema,
                 "refund_request",
                 rows.refund_request.as_ref(),
                 &mut out,
@@ -488,6 +518,7 @@ fn render_system_fields_inner(
             )?,
             voter_info: decode_row(
                 handle,
+                schema,
                 "voter_info",
                 rows.voter_info.as_ref(),
                 &mut out,
@@ -495,6 +526,7 @@ fn render_system_fields_inner(
             )?,
             rex_info: decode_row(
                 handle,
+                schema,
                 "rex_balance",
                 rows.rex_info.as_ref(),
                 &mut out,

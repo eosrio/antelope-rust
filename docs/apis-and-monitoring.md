@@ -11,8 +11,8 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | Endpoint | Description |
 | --- | --- |
 | `/v1/chain/get_info` | Served directly from a writer-published snapshot (never queues on the chain writer; new head is published only after its block is servable by `get_block`). Returns `503` before the first snapshot is published. In `read_mode = "irreversible"`, reports the committed finalized block as `head_block_*` and `last_irreversible_block_*` while keeping `fork_db_head_*` at the real head. |
-| `/v1/chain/get_block` | Decoded block with transactions, actions, and Savanna QC metadata (action data falls back to hex on ABI decode failure or deadline overrun). |
-| `/v1/chain/get_raw_block` | Raw serialized `signed_block` payload. |
+| `/v1/chain/get_block` | Decoded block with transactions, actions, and Spring v1.2.2 decoded Savanna extensions (`new_protocol_features`, `new_producer_schedule`, `finality_extension`, `additional_signatures`, `qc_extension`), falling back to raw `header_extensions` / `block_extensions` `[tag, hex]` tuples only for unknown tags (action data falls back to hex on ABI decode failure or deadline overrun). |
+| `/v1/chain/get_raw_block` | Raw serialized `signed_block` payload with raw `header_extensions` and `block_extensions` `[tag, hex]` arrays. |
 | `/v1/chain/get_block_header` | Compact `signed_block_header` for light clients; pass `"include_extensions": true` to include `block_extensions` (Savanna BLS12-381 QC) with zero transaction body overhead. |
 | `/v1/chain/get_block_info` | Compact block summary without full transaction body expansion. |
 | `/v1/chain/get_block_header_state` | Active/pending schedule and finality header state for a block. |
@@ -21,7 +21,11 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | `/v1/chain/get_account` | Account permissions, RAM quota/usage, CPU/NET limits, `subjective_cpu_bill_limit`, `eosio_any_linked_actions`, and Spring system contract fields (`core_liquid_balance`, `total_resources`, `self_delegated_bandwidth`, `refund_request`, `voter_info`, `rex_info`). Malformed `expected_core_symbol` returns `400` (`3200006`). |
 | `/v1/chain/get_abi` / `get_raw_abi` | JSON or raw base64 contract ABI. |
 | `/v1/chain/get_raw_code_and_abi` / `get_code_hash` | Contract WASM/ABI bytes and SHA-256 code digest. |
-| `/v1/chain/get_table_rows` | Primary and secondary multi-index table queries (`i64`, `i128`, `i256`, `float64`, `float128`, `ripemd160`, `sha256`) with bounds, reverse, and JSON ABI decoding. Row walk stops at `min(request.time_limit_ms, [http].max_response_time_ms)` returning `more` / `next_key`; `json = true` fails with ABI error codes on decode/deadline errors (Spring parity). |
+| `/v1/chain/get_table_by_scope` | Contract table scopes (`code`, optional `table`, `lower_bound`, `upper_bound`, `limit`, `reverse`, `show_payer`, `time_limit_ms`) returning `{ rows: [{ code, scope, table, payer, count }], more }`. |
+| `/v1/chain/get_table_rows` | Primary and secondary multi-index table queries (`i64`, `i128`, `i256`, `float64`, `float128`, `ripemd160`, `sha256`) with bounds, reverse, and JSON ABI decoding using the active chain's `TimingSpec` (`block_timestamp_type`) and Spring v1.2.2 formatting (lowercase hex, 64-bit int threshold, fixed-17 float strings, legacy `EOS...` K1 keys). Row walk stops at `min(request.time_limit_ms, [http].max_response_time_ms)` returning `more` / `next_key`; `json = true` fails with ABI error codes on decode/deadline errors (Spring parity). |
+| `/v1/chain/get_producer_schedule` | (`GET` / `POST`) Active, pending, and legacy proposed producer authority schedules (`{ active, pending, proposed }`) in Spring v1.2.2 format. |
+| `/v1/chain/get_finalizer_info` | (`GET` / `POST`) Active and pending Savanna BLS12-381 finalizer policies (`PUB_BLS_...`) and `last_tracked_votes`. |
+| `/v1/chain/get_activated_protocol_features` | Activated protocol features with `lower_bound`, `upper_bound`, `limit`, `search_by_block_num`, `reverse`, and `more` pagination, returning Spring v1.2.2 builtin metadata (`feature_digest`, `activation_ordinal`, `activation_block_num`, `description_digest`, `dependencies`, `protocol_feature_type`, `specification`). |
 | `/v1/chain/get_producers` | Active producer list sorted by vote weight; bounded by `[http].max_response_time_ms` and fails on ABI decode/deadline errors (Spring parity). |
 | `/v1/chain/get_currency_balance` / `get_currency_stats` | Token balance and supply queries, bounded by `[http].max_scanned_rows` (default `100000`) and, in `head` mode, `[http].max_response_time_ms` floored at `15 ms` (so `0` still answers as Spring does, `-1` stays unlimited, and exceeding the budget returns `408`). |
 | `/v1/chain/get_required_keys` | Minimal signing key subset for a transaction given available public keys (always runs on the writer `query` lane to see head protocol features). |
@@ -50,7 +54,7 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
   - `3015011` (`abi_recursion_depth_exception`, HTTP `500`) — ABI nesting depth exceeded.
   - `3015000` (`abi_exception`, HTTP `500`) — other ABI pack/unpack failures.
 - **Off-writer finalized reads (`[http].read_mode = "irreversible"` / `--http-read-mode irreversible`):**
-  - Serves `get_info`, `get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, `get_raw_code_and_abi`, `get_table_rows`, `get_currency_balance`, `get_currency_stats`, and `get_producers` directly on HTTP worker threads from pinned finalized (committed LIB) MVCC snapshots — never queuing behind a busy chain writer.
+  - Serves `get_info`, `get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, `get_raw_code_and_abi`, `get_table_by_scope`, `get_table_rows`, `get_producer_schedule`, `get_finalizer_info`, `get_activated_protocol_features`, `get_currency_balance`, `get_currency_stats`, and `get_producers` directly on HTTP worker threads from pinned finalized (committed LIB) MVCC snapshots — never queuing behind a busy chain writer.
   - Requires `backend = "mdbx"` or `"redb"` (refused at startup with `"mem"`). Bounded by `[http].read_view_concurrency` (default `8`, `1..=31`). Returns `503` during snapshot import or before any finalized state is committed, and `408` on deadline expiry.
   - Only HTTP chain reads use the finalized view; block application, P2P relay, production, and transaction push endpoints remain unchanged.
 

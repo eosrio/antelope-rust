@@ -24,18 +24,30 @@ use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use antelope_chain::ChainInfoSnapshot;
-use antelope_primitives::{BlockSlot, Checksum256, Name, TimingSpec};
+use antelope_chain::{
+    ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX, ChainInfoSnapshot, ProtocolFeature,
+    alcor_mldsa_verify_feature_digest, state_pubkey_to_wire,
+};
+use antelope_finality::SavannaBootstrapState;
+use antelope_primitives::{
+    BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, KeyWeight, Name,
+    ProducerAuthority, ProducerAuthoritySchedule, TimingSpec,
+};
 use antelope_state::backend::SlotScanVisitor;
+use antelope_state::keys::encode_table_key;
 use antelope_state::{
     ChainState, FinalizedBackend, KeyValuePair, META_SNAPSHOT_LOADING_KEY, MvccWatermark,
     ReversibleLimits, SlotVisitor, StateError, StorageSlot, StorageWriteOp,
 };
 use serde::Deserialize;
 
-use crate::http_api::{ApiError, SpringRpcError};
+use crate::http_api::{
+    ActivatedProtocolFeatureInfo, ActivatedProtocolFeaturesRequest,
+    ActivatedProtocolFeaturesResult, ApiError, FinalizerInfoResult, ProducerScheduleInfo,
+    SpringRpcError, TableByScopeRequest, TableByScopeResult, TableByScopeRow,
+};
 
 /// Default `[http] read_view_concurrency`.
 pub const DEFAULT_READ_VIEW_CONCURRENCY: u32 = 8;
@@ -761,6 +773,307 @@ impl FinalizedReadView {
             })
         })
     }
+}
+
+/// Decodes a 36-byte `StorageSlot::TableId` value (`code`, `scope`, `table`, `payer`, `count`).
+fn decode_table_id_bytes(raw: &[u8]) -> Result<TableByScopeRow, ApiError> {
+    if raw.len() < 36 {
+        return Err(ApiError::Internal(format!(
+            "corrupt table_id_object payload: expected >= 36 bytes, got {}",
+            raw.len()
+        )));
+    }
+    let code = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+    let scope = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+    let table = u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes"));
+    let payer = u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes"));
+    let count = u32::from_le_bytes(raw[32..36].try_into().expect("4 bytes"));
+    Ok(TableByScopeRow {
+        code: Name::from_raw(code),
+        scope: Name::from_raw(scope),
+        table: Name::from_raw(table),
+        payer: Name::from_raw(payer),
+        count,
+    })
+}
+
+/// Queries `StorageSlot::TableId` for `POST /v1/chain/get_table_by_scope` against any
+/// [`ChainState`] (head or pinned finalized read view), mirroring Spring v1.2.2
+/// `read_only::get_table_by_scope`.
+pub fn query_table_by_scope<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &TableByScopeRequest,
+    time_limit: Option<Duration>,
+) -> Result<TableByScopeResult, ApiError> {
+    let lower_scope = req.lower_bound.unwrap_or(0);
+    let upper_scope = req.upper_bound.unwrap_or(u64::MAX);
+    let lower_table = req.table.map_or(0, Name::as_u64);
+    let upper_table = req.table.map_or(u64::MAX, Name::as_u64);
+
+    let start_key = encode_table_key(req.code.as_u64(), lower_scope, lower_table);
+    let end_key = encode_table_key(req.code.as_u64(), upper_scope, upper_table);
+    if start_key > end_key {
+        return Ok(TableByScopeResult::default());
+    }
+
+    let deadline = time_limit.map(|d| Instant::now() + d);
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
+    let limit = req.limit as usize;
+    let mut rows = Vec::new();
+    let mut more = String::new();
+
+    let mut cursor = if req.reverse {
+        state
+            .prev_le_slot(StorageSlot::TableId, &end_key)
+            .map_err(state_err)?
+    } else {
+        state
+            .lower_bound_slot(StorageSlot::TableId, &start_key)
+            .map_err(state_err)?
+    };
+
+    while let Some((key, val)) = cursor {
+        let in_bounds = if req.reverse {
+            key.as_slice() >= start_key.as_slice()
+        } else {
+            key.as_slice() <= end_key.as_slice()
+        };
+        if !in_bounds {
+            break;
+        }
+
+        let row = decode_table_id_bytes(&val)?;
+        let matches_table = req.table.is_none_or(|t| row.table == t);
+        if matches_table {
+            if rows.len() >= limit {
+                more = row.scope.to_string();
+                break;
+            }
+            if !rows.is_empty() && deadline.is_some_and(|d| Instant::now() >= d) {
+                more = row.scope.to_string();
+                break;
+            }
+            rows.push(row);
+        }
+
+        cursor = if req.reverse {
+            state
+                .prev_before_slot(StorageSlot::TableId, &key)
+                .map_err(state_err)?
+        } else {
+            state
+                .upper_bound_slot(StorageSlot::TableId, &key)
+                .map_err(state_err)?
+        };
+    }
+
+    Ok(TableByScopeResult { rows, more })
+}
+
+/// Builds a Spring v1.2.2 [`ProducerScheduleInfo`] from a decoded [`SavannaBootstrapState`]
+/// and optional legacy proposed schedule in `global_property_object`.
+pub fn query_producer_schedule_from_bootstrap<B: FinalizedBackend>(
+    boot: &SavannaBootstrapState,
+    state: &ChainState<B>,
+) -> Result<ProducerScheduleInfo, ApiError> {
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
+    let active = Some(boot.active_proposer_policy.proposer_schedule.clone());
+    let pending = boot
+        .latest_pending_proposer_policy
+        .as_ref()
+        .map(|p| p.proposer_schedule.clone());
+    // Mirrors Spring v1.2.2 `read_only::get_producer_schedule`: `proposed` reflects
+    // `proposed_producers_legacy()` (empty for Savanna unless `proposed_schedule_block_num` is set).
+    let proposed = match state.get_global_property().map_err(state_err)? {
+        Some(gpo)
+            if gpo.proposed_schedule_block_num.is_some()
+                && !gpo.proposed_schedule.producers.is_empty() =>
+        {
+            let producers = gpo
+                .proposed_schedule
+                .producers
+                .iter()
+                .map(|p| {
+                    let antelope_state::types::BlockSigningAuthority::V0 { threshold, keys } =
+                        &p.authority;
+                    let wire_keys = keys
+                        .iter()
+                        .map(|kw| KeyWeight {
+                            key: state_pubkey_to_wire(&kw.key),
+                            weight: kw.weight,
+                        })
+                        .collect();
+                    ProducerAuthority {
+                        producer_name: Name::from_raw(p.producer_name),
+                        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                            threshold: *threshold,
+                            keys: wire_keys,
+                        }),
+                    }
+                })
+                .collect();
+            Some(ProducerAuthoritySchedule {
+                version: gpo.proposed_schedule.version,
+                producers,
+            })
+        }
+        _ => None,
+    };
+    Ok(ProducerScheduleInfo {
+        active,
+        pending,
+        proposed,
+    })
+}
+
+/// Decodes [`SavannaBootstrapState`] from `StorageSlot::BlockState` inside `state` (used by
+/// `read_mode = "irreversible"`).
+pub fn query_producer_schedule_from_state<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<ProducerScheduleInfo, ApiError> {
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
+    let Some(raw_bs) = state.get_block_state_raw().map_err(state_err)? else {
+        return Ok(ProducerScheduleInfo::default());
+    };
+    let boot = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)
+        .map_err(|e| ApiError::Internal(format!("decode finalized block_state failed: {e}")))?;
+    query_producer_schedule_from_bootstrap(&boot, state)
+}
+
+/// Builds a Spring v1.2.2 [`FinalizerInfoResult`] from a decoded [`SavannaBootstrapState`].
+#[must_use]
+pub fn query_finalizer_info_from_bootstrap(boot: &SavannaBootstrapState) -> FinalizerInfoResult {
+    let active_finalizer_policy = if boot.active_finalizer_policy.finalizers.is_empty()
+        && boot.active_finalizer_policy.generation == 0
+        && boot.active_finalizer_policy.threshold == 0
+    {
+        None
+    } else {
+        Some(boot.active_finalizer_policy.clone().into())
+    };
+    let pending_finalizer_policy = boot
+        .pending_finalizer_policy
+        .as_ref()
+        .map(|(_, p)| p.clone().into());
+    FinalizerInfoResult {
+        active_finalizer_policy,
+        pending_finalizer_policy,
+        last_tracked_votes: Vec::new(),
+    }
+}
+
+/// Decodes [`SavannaBootstrapState`] from `StorageSlot::BlockState` inside `state` for
+/// `POST /v1/chain/get_finalizer_info` (used by `read_mode = "irreversible"`).
+pub fn query_finalizer_info_from_state<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<FinalizerInfoResult, ApiError> {
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
+    let Some(raw_bs) = state.get_block_state_raw().map_err(state_err)? else {
+        return Ok(FinalizerInfoResult::default());
+    };
+    let boot = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)
+        .map_err(|e| ApiError::Internal(format!("decode finalized block_state failed: {e}")))?;
+    Ok(query_finalizer_info_from_bootstrap(&boot))
+}
+
+/// Queries activated protocol features from `protocol_state_object` with Spring v1.2.2
+/// `lower_bound` / `upper_bound` / `limit` / `search_by_block_num` / `reverse` semantics.
+pub fn query_activated_protocol_features<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &ActivatedProtocolFeaturesRequest,
+) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
+    let lower = req.lower_bound.unwrap_or(0);
+    let upper = req.upper_bound.unwrap_or(u32::MAX);
+    if upper < lower {
+        return Ok(ActivatedProtocolFeaturesResult::default());
+    }
+
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
+    let Some(ps) = state.get_protocol_state().map_err(state_err)? else {
+        return Ok(ActivatedProtocolFeaturesResult::default());
+    };
+
+    let alcor_mldsa_digest = alcor_mldsa_verify_feature_digest();
+    let alcor_mldsa_desc: Checksum256 = ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX
+        .parse()
+        .unwrap_or(Checksum256::ZERO);
+
+    let mut matched: Vec<ActivatedProtocolFeatureInfo> = ps
+        .activated_protocol_features
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let ordinal = u32::try_from(idx).ok()?;
+            let key = if req.search_by_block_num {
+                row.activation_block_num
+            } else {
+                ordinal
+            };
+            if key < lower || key > upper {
+                return None;
+            }
+            let digest = Checksum256::from_bytes(row.feature_digest);
+            let (description_digest, dependencies, specification) =
+                if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
+                    let deps = builtin
+                        .dependencies()
+                        .iter()
+                        .map(|d| d.default_digest())
+                        .collect();
+                    (
+                        builtin.description_digest(),
+                        deps,
+                        vec![(
+                            "builtin_feature_codename".to_owned(),
+                            builtin.codename().to_owned(),
+                        )],
+                    )
+                } else if digest == alcor_mldsa_digest {
+                    (
+                        alcor_mldsa_desc,
+                        Vec::new(),
+                        vec![(
+                            "builtin_feature_codename".to_owned(),
+                            "ALCOR_MLDSA_VERIFY".to_owned(),
+                        )],
+                    )
+                } else {
+                    (Checksum256::ZERO, Vec::new(), Vec::new())
+                };
+            Some(ActivatedProtocolFeatureInfo {
+                feature_digest: digest,
+                activation_ordinal: ordinal,
+                activation_block_num: row.activation_block_num,
+                description_digest,
+                dependencies,
+                protocol_feature_type: "builtin".to_owned(),
+                specification,
+            })
+        })
+        .collect();
+
+    if req.reverse {
+        matched.reverse();
+    }
+
+    let limit = req.limit as usize;
+    let more = if matched.len() > limit {
+        let next = &matched[limit];
+        let next_key = if req.search_by_block_num {
+            next.activation_block_num
+        } else {
+            next.activation_ordinal
+        };
+        matched.truncate(limit);
+        Some(next_key)
+    } else {
+        None
+    };
+
+    Ok(ActivatedProtocolFeaturesResult {
+        activated_protocol_features: matched,
+        more,
+    })
 }
 
 #[cfg(test)]
