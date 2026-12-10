@@ -12,13 +12,16 @@
 - **Secret redaction:** `signature_providers`, `[deep_api].auth_token`, and `[wormdb].auth_token` are redacted in all `Debug` output and TOML parse errors omit raw source lines so secrets never leak to logs.
 - **Local configs:** Name environment-specific configs `*.local.toml` (ignored by `.gitignore`). Start from [`docs/examples/node-config.example.toml`](./examples/node-config.example.toml).
 
-## Structured Logging (`RUST_LOG`)
+## Structured Logging & Native File Rotation
 
-`antelope-node` installs a process-wide `tracing` subscriber that writes structured log lines to `stderr` (leaving `stdout` clean for command output and JSON reports) and bridges `log`-crate records from dependencies:
+`antelope-node` routes all runtime lifecycle, sync status, block production, HA mesh, finalizer, and storage logs through a unified `tracing` subscriber (bridging `log`-crate records from dependencies too). Logs go to `stderr` (leaving `stdout` clean for CLI command output and JSON reports) and optionally tee to a native cross-platform rolling file (`[node].log_file`, ANSI-free):
 
-- Set `RUST_LOG` using standard `EnvFilter` directives (for example `RUST_LOG=info`, `RUST_LOG=warn,antelope_node=debug`, or `RUST_LOG=info,ha_mesh=debug`).
-- When `RUST_LOG` is unset or empty, the default filter is `info`.
-- An invalid `RUST_LOG` directive falls back to `info` with a startup `WARN`.
+- **Filter precedence:** `--log-filter` > `RUST_LOG` environment variable > `[node].log_filter` > default `info,libmdbx=warn` (silences repetitive `libmdbx` steady-meta `INFO` messages while keeping `libmdbx` warnings/errors). An invalid directive falls back to `info,libmdbx=warn` with a startup `WARN`.
+- **Formats (`[node].log_format` / `--log-format`):**
+  - `"compact"` (default): UTC millisecond timestamp (`2026-12-10T03:15:05.002Z`), level, target, structured fields, periodic `LIVE`/`SYNC`/`IDLE` status lines (`status_interval_secs`, default `5s`, including live HA `role/epoch` when `[ha_mesh]` is enabled), and one crisp `PROD round` summary per completed round (per-block details at `DEBUG`, or at `INFO` with `log_produced_blocks = "block"`).
+  - `"json"`: newline-delimited JSON objects with UTC timestamps and typed fields for Loki, Datadog, Vector, or Elasticsearch.
+  - `"spring"`: Spring `nodeos`-compatible timestamp prefix (`info  2026-12-10T03:15:05.002 ... ]`) with `Produced block ...` and `Received block ...` lines for drop-in compatibility with existing BP log parsers and alerting rules.
+- **Native rolling files (`[node].log_file` / `--log-file`):** Rotates cleanly on both Linux and Windows (closing the active handle before rename) on time boundaries (`log_rotation = "daily" | "hourly" | "never"`) and/or file size (`log_max_size_mb`, default `100` MiB), automatically pruning archives beyond `log_max_files` (default `14`).
 
 ## TOML Configuration Reference
 
@@ -49,6 +52,14 @@
 | `reversible_max_in_memory_blocks` | Integer (`u32`) | `3600` | TOML-only. Maximum unfinalized reversible blocks kept hot in RAM before older blocks spill to the WAL (`>= 1`). Validation never stops at this limit. |
 | `reversible_max_resident_bytes` | Integer (`u64`) | `0` | TOML-only. Optional resident RAM byte cap for hot reversible blocks before spilling (`0` = no byte cap, spill by block count only). A non-zero value must be `>= 16777216` (16 MiB) and re-enables the state layer's `4x` live-overlay hard error guard. |
 | `vote_threads` | Integer (`u16`) | `4` | CLI `--vote-threads <N>`. Off-writer threads verifying peer Savanna BLS12-381 votes (Spring `vote-threads` / `default_vote_thread_pool_size = 4`). `0` disables peer vote processing: incoming peer votes are dropped on arrival and never relayed. |
+| `log_format` | String | `"compact"` | CLI `--log-format <compact\|json\|spring>`. Operator log format: `"compact"` (UTC ms human-readable with HA role/epoch), `"json"` (NDJSON), or `"spring"` (Spring `nodeos`-compatible `Produced block` / `Received block` lines). |
+| `log_filter` | String | `"info,libmdbx=warn"` | CLI `--log-filter <DIRECTIVES>`. Optional `tracing` `EnvFilter` directive string. Precedence: `--log-filter` > `RUST_LOG` > `[node].log_filter` > default. |
+| `log_file` | Path | None | CLI `--log-file <PATH>`. Optional native rolling log file path (teed alongside `stderr` with ANSI escape codes disabled; creates parent directories automatically). |
+| `log_rotation` | String | `"daily"` | CLI `--log-rotation <daily\|hourly\|never>`. Time-based rolling cadence for `log_file` (`"never"` disables time rotation while preserving size-based rotation). |
+| `log_max_size_mb` | Integer (`u64`) | `100` | CLI `--log-max-size-mb <MB>`. Size threshold in MiB before rotating `log_file` (`0` disables size-based rotation). |
+| `log_max_files` | Integer (`usize`) | `14` | CLI `--log-max-files <COUNT>`. Maximum rotated archive files retained on disk (`0` disables archive pruning). |
+| `status_interval_secs` | Integer (`u64`) | `5` | CLI `--status-interval-secs <SECS>`. Periodic `LIVE`/`SYNC` status log interval in seconds (`0` disables periodic heartbeats while keeping state transitions and lifecycle logs active). |
+| `log_produced_blocks` | String | `"round"` (`"block"` in `spring`) | CLI `--log-produced-blocks <round\|block>`. Locally produced block verbosity: `"round"` logs one `INFO` summary per round (per-block at `DEBUG`); `"block"` logs every produced block at `INFO`. |
 
 ### `[blocks]`
 

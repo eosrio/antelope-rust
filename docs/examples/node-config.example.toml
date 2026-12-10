@@ -8,7 +8,8 @@
 # `--signature-provider`) append after entries listed here with order-preserving deduplication.
 # Relative paths resolve against the current working directory (matching CLI flags).
 # Destructive flags (`--reset-from-snapshot`, `--delete-state-history`) are CLI-only.
-# Structured logging to stderr is controlled via `RUST_LOG` (default: `info`).
+# Structured logging is configured under `[node]` (`log_format`, `log_file`, `status_interval_secs`)
+# and filtered via `--log-filter` > `RUST_LOG` > `[node].log_filter` (default: `info,libmdbx=warn`).
 
 [chain]
 spec = "specs/alcor-testnet.toml"
@@ -38,6 +39,15 @@ contracts_console = false
 # reversible_max_resident_bytes = 0         # 0 = no byte cap; non-zero must be >= 16777216 (16 MiB)
 # Off-writer Savanna peer vote verification threads (Spring `vote-threads`; 0 disables peer vote intake/relay):
 # vote_threads = 4
+# Operator logging & native rolling file output (no external logrotate wrapper required):
+# log_format = "compact"                    # "compact" (default) | "json" | "spring"
+# log_filter = "info,libmdbx=warn"          # Overridden by `--log-filter` and `RUST_LOG`
+# log_file = "logs/antelope-node.log"       # Optional native rolling file (teed alongside stderr, ANSI-free)
+# log_rotation = "daily"                    # "daily" (default) | "hourly" | "never"
+# log_max_size_mb = 100                     # Rotate active file when it exceeds N MiB (0 disables size rotation)
+# log_max_files = 14                        # Keep at most N rotated archives on disk (0 disables pruning)
+# status_interval_secs = 5                  # Periodic LIVE/SYNC heartbeat interval (0 disables periodic heartbeats)
+# log_produced_blocks = "round"             # "round" (1 summary/round) | "block" (every produced block; default in "spring")
 
 [p2p]
 listen = "127.0.0.1:9876"

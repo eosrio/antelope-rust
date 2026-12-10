@@ -44,7 +44,7 @@ sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "tracing-log", "smallvec"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "tracing-log", "smallvec", "registry", "json"] }
 wat = "1.263.0"
 
 # Internal workspace crates (5 layers + harness)

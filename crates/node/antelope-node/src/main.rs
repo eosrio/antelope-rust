@@ -8,7 +8,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_crypto::{
@@ -26,6 +26,10 @@ use antelope_node::config::{
 };
 use antelope_node::exec_stack;
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
+use antelope_node::logging::{
+    self, DEFAULT_LOG_FILTER, DEFAULT_LOG_MAX_FILES, DEFAULT_LOG_MAX_SIZE_MB, LOG_FILTER_ENV,
+    LogConfig, LogFormat, LogRotation, NodeStatusLogLine, ProducedBlockLogMode,
+};
 use antelope_node::manifest::{
     default_manifest_path, load_mldsa_signing_key_from_provider_file, sign_artifact_file,
     verify_artifact_manifest_file, write_manifest_file,
@@ -554,6 +558,30 @@ pub struct WitnessArgs {
     /// Optional read-only HTTP status bind address serving `GET /v1/ha/status` and `/health`.
     #[arg(long, value_name = "HOST:PORT")]
     pub http_status_listen: Option<String>,
+
+    /// Operator log format (`compact`, `json`, or `spring`; default: `compact`).
+    #[arg(long, value_name = "FORMAT")]
+    pub log_format: Option<LogFormat>,
+
+    /// Explicit `tracing` filter directive string (overrides `RUST_LOG`).
+    #[arg(long, value_name = "DIRECTIVES")]
+    pub log_filter: Option<String>,
+
+    /// Optional path to a native rolling log file (teed alongside stderr without ANSI codes).
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
+    /// Time-based rolling cadence for `--log-file` (`daily`, `hourly`, or `never`; default: `daily`).
+    #[arg(long, value_name = "CADENCE")]
+    pub log_rotation: Option<LogRotation>,
+
+    /// Maximum active log file size in MiB before rolling (default: 100; 0 disables size rotation).
+    #[arg(long, value_name = "MB")]
+    pub log_max_size_mb: Option<u64>,
+
+    /// Maximum rotated archive log files kept on disk (default: 14; 0 disables pruning).
+    #[arg(long, value_name = "COUNT")]
+    pub log_max_files: Option<usize>,
 }
 
 /// CLI arguments for `antelope-node ha`.
@@ -1305,6 +1333,40 @@ pub struct RunNodeArgs {
     /// `read-mode = irreversible` reports it; needs the mdbx or redb backend).
     #[arg(long, value_name = "MODE")]
     pub http_read_mode: Option<antelope_node::read_view::HttpReadMode>,
+
+    /// Operator log format (`compact`, `json`, or `spring`; default: `compact`).
+    #[arg(long, value_name = "FORMAT")]
+    pub log_format: Option<LogFormat>,
+
+    /// Explicit `tracing` filter directive string (overrides `RUST_LOG` and `[node].log_filter`).
+    #[arg(long, value_name = "DIRECTIVES")]
+    pub log_filter: Option<String>,
+
+    /// Optional path to a native rolling log file (teed alongside stderr without ANSI codes).
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
+    /// Time-based rolling cadence for `--log-file` (`daily`, `hourly`, or `never`; default: `daily`).
+    #[arg(long, value_name = "CADENCE")]
+    pub log_rotation: Option<LogRotation>,
+
+    /// Maximum active log file size in MiB before rolling (default: 100; 0 disables size rotation).
+    #[arg(long, value_name = "MB")]
+    pub log_max_size_mb: Option<u64>,
+
+    /// Maximum rotated archive log files kept on disk (default: 14; 0 disables pruning).
+    #[arg(long, value_name = "COUNT")]
+    pub log_max_files: Option<usize>,
+
+    /// Periodic live-status log interval in seconds (default: 5; 0 disables periodic heartbeats
+    /// while preserving state transitions and lifecycle logs).
+    #[arg(long, value_name = "SECS")]
+    pub status_interval_secs: Option<u64>,
+
+    /// Locally produced block log verbosity (`round` or `block`; defaults to `block` in `spring`
+    /// format and `round` otherwise).
+    #[arg(long, value_name = "MODE")]
+    pub log_produced_blocks: Option<ProducedBlockLogMode>,
 }
 
 impl RunNodeArgs {
@@ -1398,6 +1460,14 @@ impl RunNodeArgs {
             http_max_response_time_ms: self.http_max_response_time_ms,
             http_max_scanned_rows: self.http_max_scanned_rows,
             http_read_mode: self.http_read_mode,
+            log_format: self.log_format,
+            log_filter: self.log_filter,
+            log_file: self.log_file,
+            log_rotation: self.log_rotation,
+            log_max_size_mb: self.log_max_size_mb,
+            log_max_files: self.log_max_files,
+            status_interval_secs: self.status_interval_secs,
+            log_produced_blocks: self.log_produced_blocks,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -1493,6 +1563,14 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
+            .field("log_format", &self.log_format)
+            .field("log_filter", &self.log_filter)
+            .field("log_file", &self.log_file)
+            .field("log_rotation", &self.log_rotation)
+            .field("log_max_size_mb", &self.log_max_size_mb)
+            .field("log_max_files", &self.log_max_files)
+            .field("status_interval_secs", &self.status_interval_secs)
+            .field("log_produced_blocks", &self.log_produced_blocks)
             .finish()
     }
 }
@@ -1948,8 +2026,24 @@ async fn run_shadow_cmd(args: ShadowArgs) -> Result<()> {
 
 async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     let (config_path, opts) = args.resolve()?;
+    let log_cfg = opts.log_config();
+    logging::init_logging_with_config(
+        &log_cfg,
+        opts.cli_log_filter.as_deref(),
+        opts.toml_log_filter.as_deref(),
+        std::io::stderr().is_terminal(),
+    )?;
     if let Some(path) = &config_path {
-        println!(
+        tracing::info!(
+            target: "node",
+            config = %path.display(),
+            backend = %opts.backend,
+            engine = %opts.engine,
+            peers = opts.p2p_peers.len(),
+            data_dir = %opts.data_dir.display(),
+            log_format = %log_cfg.format,
+            status_interval_secs = log_cfg.status_interval_secs,
+            log_file = ?log_cfg.file,
             "CONFIG {} ({}/{}, peers={}, data={})",
             path.display(),
             opts.backend,
@@ -1957,7 +2051,6 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
             opts.p2p_peers.len(),
             opts.data_dir.display(),
         );
-        let _ = std::io::Write::flush(&mut std::io::stdout());
     }
 
     let spec = ChainSpec::from_toml_file(&opts.spec)
@@ -2070,13 +2163,19 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     let handle =
         NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg).await?;
     let initial = handle.head_state().await?;
-    let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    // Live operator status logger (1 Hz while head advances, 10s heartbeat when idle).
+    // Structured operator status logger: emits at `status_interval_secs` (default 5s) when active,
+    // immediately on state transitions (`SYNC` / `LIVE` / `IDLE`), and every 10s when stalled.
+    let status_interval_secs = log_cfg.status_interval_secs;
+    let spring_format = log_cfg.format == LogFormat::Spring;
     let mut last_head = initial.block_num;
-    let mut idle_ticks: u32 = 0;
+    let mut last_emit_at = Instant::now();
+    let mut last_state_tag: Option<&'static str> = None;
+    let mut idle_secs: u64 = 0;
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate first tick so elapsed time is >= 1s on the first status sample.
+    ticker.tick().await;
 
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
@@ -2088,34 +2187,73 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
             _ = ticker.tick() => {
                 if let Ok(head) = handle.head_state().await {
                     let delta = head.block_num.saturating_sub(last_head);
-                    if delta > 0 || idle_ticks >= 10 {
+                    let elapsed = last_emit_at.elapsed();
+                    let elapsed_secs = elapsed.as_secs();
+                    let age_ms = timing
+                        .slot_to_timestamp_us(head.slot)
+                        .map(|slot_us| current_unix_us().saturating_sub(slot_us) / 1_000)
+                        .unwrap_or(0);
+                    let state_tag = if delta == 0 {
+                        idle_secs = idle_secs.saturating_add(1);
+                        "IDLE"
+                    } else {
+                        idle_secs = 0;
+                        if age_ms <= 5_000 { "LIVE" } else { "SYNC" }
+                    };
+                    let state_changed = last_state_tag.is_some_and(|prev| prev != state_tag);
+                    let periodic_due = status_interval_secs > 0
+                        && if state_tag == "IDLE" {
+                            idle_secs >= status_interval_secs.max(10)
+                        } else {
+                            elapsed_secs >= status_interval_secs
+                        };
+                    // In Spring mode, every live block already emits `Received block` /
+                    // `Produced block`; only log periodic SYNC progress or stale IDLE warnings.
+                    let should_emit = if spring_format {
+                        (state_tag == "SYNC" && periodic_due)
+                            || (state_tag == "IDLE" && idle_secs >= 10 && periodic_due)
+                    } else {
+                        (state_changed && (state_tag != "IDLE" || idle_secs >= 5))
+                            || periodic_due
+                    };
+
+                    if should_emit {
                         let mempool = handle.mempool_len().await.unwrap_or(0);
                         let peers = handle.connected_peers();
                         let id_hex = head.block_id.to_string();
                         let short_id = &id_hex[..id_hex.len().min(16)];
-                        let age_ms = timing
-                            .slot_to_timestamp_us(head.slot)
-                            .map(|slot_us| current_unix_us().saturating_sub(slot_us) / 1_000)
-                            .unwrap_or(0);
                         let age_str = format_block_age(age_ms);
-                        let state_tag = if delta == 0 {
-                            "IDLE"
-                        } else if age_ms <= 5_000 {
-                            "LIVE"
+                        let blk_per_sec = if elapsed.as_secs_f64() > 0.0 {
+                            (delta as f64) / elapsed.as_secs_f64()
                         } else {
-                            "SYNC"
+                            delta as f64
                         };
-                        println!(
-                            "{state_tag:<6} #{} lib=#{} {:>4} blk/s  age={age_str}  peers={peers}  mempool={mempool}  id={short_id}",
-                            head.block_num,
-                            head.last_irreversible_block_num,
-                            format!("+{delta}"),
-                        );
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        let ha_info = if let Some(ha) = handle.ha_mesh() {
+                            ha.status().await.ok().map(|s| (s.state.as_str(), s.epoch))
+                        } else {
+                            None
+                        };
+                        logging::log_status_line(&NodeStatusLogLine {
+                            state_tag,
+                            block_num: head.block_num,
+                            lib_block_num: head.last_irreversible_block_num,
+                            blk_per_sec,
+                            age_ms,
+                            age_display: &age_str,
+                            peers,
+                            mempool,
+                            ha_state: ha_info.map(|(st, _)| st),
+                            ha_epoch: ha_info.map(|(_, ep)| ep),
+                            short_id,
+                        });
                         last_head = head.block_num;
-                        idle_ticks = 0;
-                    } else {
-                        idle_ticks = idle_ticks.saturating_add(1);
+                        last_emit_at = Instant::now();
+                        last_state_tag = Some(state_tag);
+                        if state_tag == "IDLE" {
+                            idle_secs = 0;
+                        }
+                    } else if delta > 0 && last_state_tag.is_none() {
+                        last_state_tag = Some(state_tag);
                     }
                 }
             }
@@ -2127,29 +2265,35 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         Err(err) => {
             // A critical thread (e.g. the chain writer) died: never report this as a graceful
             // drain. Tear down what is left and exit non-zero with the failure (PRR-078).
-            tracing::error!("node runtime failed: {err:#}");
-            eprintln!("FATAL  node runtime failed: {err:#}");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            tracing::error!(target: "node", error = %err, "FATAL node runtime failed: {err:#}");
             if let Err(stop_err) = handle.wait_stopped().await {
-                tracing::error!("shutdown after runtime failure: {stop_err:#}");
+                tracing::error!(target: "node", error = %stop_err, "shutdown after runtime failure: {stop_err:#}");
             }
             return Err(err);
         }
     };
 
     let final_head = handle.head_state().await.ok();
-    println!("STOP   received {signal_name}, flushing fork_db, BlockLog & finalized state...");
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+    tracing::info!(
+        target: "node",
+        signal = signal_name,
+        "STOP received {signal_name}, flushing fork_db, BlockLog & finalized state..."
+    );
     handle.wait_stopped().await?;
     if let Some(h) = final_head {
-        println!(
-            "STOP   clean shutdown at head=#{} lib=#{} id={}",
-            h.block_num, h.last_irreversible_block_num, h.block_id
+        tracing::info!(
+            target: "node",
+            head = h.block_num,
+            lib = h.last_irreversible_block_num,
+            id = %h.block_id,
+            "STOP clean shutdown at head=#{} lib=#{} id={}",
+            h.block_num,
+            h.last_irreversible_block_num,
+            h.block_id
         );
     } else {
-        println!("STOP   clean shutdown");
+        tracing::info!(target: "node", "STOP clean shutdown");
     }
-    let _ = std::io::Write::flush(&mut std::io::stdout());
     Ok(())
 }
 
@@ -2445,25 +2589,10 @@ fn run_snapshot_cmd(args: SnapshotArgs) -> Result<()> {
     }
 }
 
-/// Environment variable holding the `tracing` filter directives (standard `RUST_LOG` syntax,
-/// for example `info` or `warn,antelope_node=debug`).
-const LOG_FILTER_ENV: &str = "RUST_LOG";
-/// Filter used when `RUST_LOG` is unset, empty or invalid.
-const DEFAULT_LOG_FILTER: &str = "info";
-
 /// Parses the operator's log filter, falling back to [`DEFAULT_LOG_FILTER`]. Returns the
 /// rejected directive and parse error when `raw` is present but invalid.
 fn log_filter_from_env(raw: Option<&str>) -> (EnvFilter, Option<String>) {
-    match raw.map(str::trim).filter(|spec| !spec.is_empty()) {
-        None => (EnvFilter::new(DEFAULT_LOG_FILTER), None),
-        Some(spec) => match EnvFilter::try_new(spec) {
-            Ok(filter) => (filter, None),
-            Err(err) => (
-                EnvFilter::new(DEFAULT_LOG_FILTER),
-                Some(format!("{spec:?}: {err}")),
-            ),
-        },
-    }
+    logging::parse_log_filter(raw)
 }
 
 /// Builds the process log subscriber: human-readable lines on `writer`, filtered by `filter`.
@@ -2471,16 +2600,11 @@ fn log_subscriber<W>(filter: EnvFilter, writer: W, ansi: bool) -> impl Subscribe
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(writer)
-        .with_ansi(ansi)
-        .finish()
+    logging::build_single_writer_subscriber(LogFormat::Compact, filter, writer, ansi)
 }
 
-/// Installs the process-wide `tracing` subscriber (PRR-063) so `tracing::error!`/`warn!`/`info!`
-/// events from the runtime, block log and storage layers reach the operator. Logs go to stderr,
-/// leaving stdout to command output; `log`-crate records from dependencies are bridged too.
+/// Installs the default process-wide `tracing` subscriber (PRR-063) for CLI subcommands that do
+/// not load a node TOML logging section. Logs go to stderr, leaving stdout to command output.
 fn init_logging() {
     let raw = std::env::var(LOG_FILTER_ENV).ok();
     let (filter, rejected) = log_filter_from_env(raw.as_deref());
@@ -2497,7 +2621,6 @@ fn init_logging() {
 }
 
 fn main() -> Result<()> {
-    init_logging();
     // PRR-075: every subcommand runs on an execution-sized thread and Tokio runtime. The
     // platform main thread (about 1 MiB on Windows) is too small for block application and
     // WASM execution, which `replay` and `shadow` perform from the async command body. The
@@ -2512,18 +2635,48 @@ fn main() -> Result<()> {
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Some(Commands::LightClient(args)) => run_light_client(args).await,
-        Some(Commands::Replay(args)) => run_replay_cmd(args).await,
         Some(Commands::Run(args)) => run_full_node_cmd(*args).await,
-        Some(Commands::Shadow(args)) => run_shadow_cmd(args).await,
-        Some(Commands::Keygen(args)) => run_keygen_cmd(args),
-        Some(Commands::Snapshot(args)) => run_snapshot_cmd(args),
-        Some(Commands::Drain(args)) => run_drain_cmd(args).await,
         Some(Commands::Witness(args)) => run_witness_cmd(args).await,
-        Some(Commands::Ha(args)) => run_ha_cmd(args).await,
-        Some(Commands::Blocks(args)) => run_blocks_cmd(args),
-        Some(Commands::Ship(args)) => run_ship_cmd(args).await,
-        None => run_scaffold(cli),
+        Some(Commands::LightClient(args)) => {
+            init_logging();
+            run_light_client(args).await
+        }
+        Some(Commands::Replay(args)) => {
+            init_logging();
+            run_replay_cmd(args).await
+        }
+        Some(Commands::Shadow(args)) => {
+            init_logging();
+            run_shadow_cmd(args).await
+        }
+        Some(Commands::Keygen(args)) => {
+            init_logging();
+            run_keygen_cmd(args)
+        }
+        Some(Commands::Snapshot(args)) => {
+            init_logging();
+            run_snapshot_cmd(args)
+        }
+        Some(Commands::Drain(args)) => {
+            init_logging();
+            run_drain_cmd(args).await
+        }
+        Some(Commands::Ha(args)) => {
+            init_logging();
+            run_ha_cmd(args).await
+        }
+        Some(Commands::Blocks(args)) => {
+            init_logging();
+            run_blocks_cmd(args)
+        }
+        Some(Commands::Ship(args)) => {
+            init_logging();
+            run_ship_cmd(args).await
+        }
+        None => {
+            init_logging();
+            run_scaffold(cli)
+        }
     }
 }
 
@@ -2705,6 +2858,23 @@ fn run_ship_repair_cmd(args: &ShipRepairArgs) -> Result<()> {
 }
 
 async fn run_witness_cmd(args: WitnessArgs) -> Result<()> {
+    let format = args.log_format.unwrap_or(LogFormat::Compact);
+    let log_cfg = LogConfig {
+        format,
+        filter: args.log_filter.clone(),
+        file: args.log_file,
+        rotation: args.log_rotation.unwrap_or(LogRotation::Daily),
+        max_size_mb: args.log_max_size_mb.unwrap_or(DEFAULT_LOG_MAX_SIZE_MB),
+        max_files: args.log_max_files.unwrap_or(DEFAULT_LOG_MAX_FILES),
+        status_interval_secs: 0,
+        produced_blocks: ProducedBlockLogMode::default_for(format),
+    };
+    logging::init_logging_with_config(
+        &log_cfg,
+        args.log_filter.as_deref(),
+        None,
+        std::io::stderr().is_terminal(),
+    )?;
     let mut cfg = antelope_node::ha_mesh::witness::load_witness_config_file(&args.config)?;
     if let Some(listen) = args.listen {
         cfg.listen = listen;

@@ -873,7 +873,12 @@ impl WorkerRunner {
                 "Finalizer active: emitted first Savanna vote on #{} (strong={})",
                 job.block_num, votes[0].strong
             );
-            eprintln!("VOTE   {msg}");
+            tracing::info!(
+                target: "finalizer",
+                block_num = job.block_num,
+                strong = votes[0].strong,
+                "VOTE {msg}"
+            );
             self.telemetry.record_event("info", "finalizer", msg);
         }
         let wire: Vec<WireVoteMessage> = votes.iter().map(finality_vote_to_wire).collect();

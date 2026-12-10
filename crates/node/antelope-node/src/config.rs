@@ -28,6 +28,10 @@ use crate::deep_api::{
     DeepApiConfig, ScanSlotPolicy, check_deep_api_exposure,
 };
 use crate::ha_mesh::HaMeshConfig;
+use crate::logging::{
+    DEFAULT_LOG_MAX_FILES, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_STATUS_INTERVAL_SECS, LogConfig,
+    LogFormat, LogRotation, ProducedBlockLogMode,
+};
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
@@ -202,6 +206,27 @@ pub struct NodeConfigSection {
     /// Threads verifying peer Savanna votes (Spring `vote-threads`, default 4). `0` disables
     /// vote processing: peer votes are dropped on arrival and never relayed, as in Spring.
     pub vote_threads: Option<u16>,
+    /// Operator log output format (`"compact"`, `"json"`, or `"spring"`; default `"compact"`).
+    pub log_format: Option<LogFormat>,
+    /// Optional `tracing` `EnvFilter` directive string (e.g. `"info,libmdbx=warn"`). Overridden
+    /// by `--log-filter` and `RUST_LOG`.
+    pub log_filter: Option<String>,
+    /// Optional path to a native rolling log file (teed alongside stderr with ANSI disabled).
+    pub log_file: Option<PathBuf>,
+    /// Time-based rolling schedule for `log_file` (`"daily"`, `"hourly"`, or `"never"`;
+    /// default `"daily"`).
+    pub log_rotation: Option<LogRotation>,
+    /// Maximum active log file size in MiB before rolling (default `100`; `0` disables size
+    /// rotation).
+    pub log_max_size_mb: Option<u64>,
+    /// Maximum rotated log archive files kept on disk (default `14`; `0` disables pruning).
+    pub log_max_files: Option<usize>,
+    /// Periodic live-status log interval in seconds (default `5`; `0` disables periodic
+    /// heartbeats while keeping state transitions and lifecycle logs active).
+    pub status_interval_secs: Option<u64>,
+    /// Locally produced block log verbosity (`"round"` or `"block"`; defaults to `"block"`
+    /// when `log_format = "spring"` and `"round"` otherwise).
+    pub log_produced_blocks: Option<ProducedBlockLogMode>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -1140,6 +1165,14 @@ pub struct RunCliOverrides {
     pub http_max_response_time_ms: Option<i64>,
     pub http_max_scanned_rows: Option<u64>,
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
+    pub log_format: Option<LogFormat>,
+    pub log_filter: Option<String>,
+    pub log_file: Option<PathBuf>,
+    pub log_rotation: Option<LogRotation>,
+    pub log_max_size_mb: Option<u64>,
+    pub log_max_files: Option<usize>,
+    pub status_interval_secs: Option<u64>,
+    pub log_produced_blocks: Option<ProducedBlockLogMode>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1233,6 +1266,14 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
+            .field("log_format", &self.log_format)
+            .field("log_filter", &self.log_filter)
+            .field("log_file", &self.log_file)
+            .field("log_rotation", &self.log_rotation)
+            .field("log_max_size_mb", &self.log_max_size_mb)
+            .field("log_max_files", &self.log_max_files)
+            .field("status_interval_secs", &self.status_interval_secs)
+            .field("log_produced_blocks", &self.log_produced_blocks)
             .finish()
     }
 }
@@ -1335,6 +1376,24 @@ pub struct ResolvedRunOptions {
     pub http_read_mode: crate::read_view::HttpReadMode,
     /// `[http] read_view_concurrency`.
     pub http_read_view_concurrency: u32,
+    /// `[node] log_format` (`compact`, `json`, or `spring`).
+    pub log_format: LogFormat,
+    /// Explicit CLI `--log-filter` directive (highest precedence over `RUST_LOG` and TOML).
+    pub cli_log_filter: Option<String>,
+    /// Explicit TOML `[node].log_filter` directive (used when CLI and `RUST_LOG` are unset).
+    pub toml_log_filter: Option<String>,
+    /// `[node] log_file` path for native rolling file output.
+    pub log_file: Option<PathBuf>,
+    /// `[node] log_rotation` (`daily`, `hourly`, or `never`).
+    pub log_rotation: LogRotation,
+    /// `[node] log_max_size_mb` (`0` disables size-based rotation).
+    pub log_max_size_mb: u64,
+    /// `[node] log_max_files` (`0` disables pruning).
+    pub log_max_files: usize,
+    /// `[node] status_interval_secs` (`0` disables periodic heartbeats).
+    pub status_interval_secs: u64,
+    /// `[node] log_produced_blocks` (`round` or `block`).
+    pub log_produced_blocks: ProducedBlockLogMode,
 }
 
 impl ResolvedRunOptions {
@@ -1371,6 +1430,24 @@ impl ResolvedRunOptions {
             reversible_wal_dir: self.reversible_wal_dir.clone(),
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
             reversible_max_resident_bytes: self.reversible_max_resident_bytes,
+        }
+    }
+
+    /// Extracts the resolved [`LogConfig`] for initializing the process-wide `tracing` subscriber.
+    #[must_use]
+    pub fn log_config(&self) -> LogConfig {
+        LogConfig {
+            format: self.log_format,
+            filter: self
+                .cli_log_filter
+                .clone()
+                .or_else(|| self.toml_log_filter.clone()),
+            file: self.log_file.clone(),
+            rotation: self.log_rotation,
+            max_size_mb: self.log_max_size_mb,
+            max_files: self.log_max_files,
+            status_interval_secs: self.status_interval_secs,
+            produced_blocks: self.log_produced_blocks,
         }
     }
 }
@@ -1496,6 +1573,15 @@ impl fmt::Debug for ResolvedRunOptions {
                 "http_read_view_concurrency",
                 &self.http_read_view_concurrency,
             )
+            .field("log_format", &self.log_format)
+            .field("cli_log_filter", &self.cli_log_filter)
+            .field("toml_log_filter", &self.toml_log_filter)
+            .field("log_file", &self.log_file)
+            .field("log_rotation", &self.log_rotation)
+            .field("log_max_size_mb", &self.log_max_size_mb)
+            .field("log_max_files", &self.log_max_files)
+            .field("status_interval_secs", &self.status_interval_secs)
+            .field("log_produced_blocks", &self.log_produced_blocks)
             .finish()
     }
 }
@@ -1970,6 +2056,46 @@ pub fn resolve_run_options(
         http_max_scanned_rows,
         http_read_mode,
         http_read_view_concurrency,
+        log_format: {
+            cli.log_format
+                .or(cfg.node.log_format)
+                .unwrap_or(LogFormat::Compact)
+        },
+        cli_log_filter: cli
+            .log_filter
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        toml_log_filter: cfg
+            .node
+            .log_filter
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        log_file: non_empty_path(cli.log_file.or(cfg.node.log_file)),
+        log_rotation: cli
+            .log_rotation
+            .or(cfg.node.log_rotation)
+            .unwrap_or(LogRotation::Daily),
+        log_max_size_mb: cli
+            .log_max_size_mb
+            .or(cfg.node.log_max_size_mb)
+            .unwrap_or(DEFAULT_LOG_MAX_SIZE_MB),
+        log_max_files: cli
+            .log_max_files
+            .or(cfg.node.log_max_files)
+            .unwrap_or(DEFAULT_LOG_MAX_FILES),
+        status_interval_secs: cli
+            .status_interval_secs
+            .or(cfg.node.status_interval_secs)
+            .unwrap_or(DEFAULT_STATUS_INTERVAL_SECS),
+        log_produced_blocks: {
+            let resolved_fmt = cli
+                .log_format
+                .or(cfg.node.log_format)
+                .unwrap_or(LogFormat::Compact);
+            cli.log_produced_blocks
+                .or(cfg.node.log_produced_blocks)
+                .unwrap_or_else(|| ProducedBlockLogMode::default_for(resolved_fmt))
+        },
     })
 }
 
@@ -4247,5 +4373,63 @@ trace_history_debug_mode = true
         )
         .expect("CLI resolves");
         assert!(from_cli.ship_trace_history_debug_mode);
+    }
+
+    #[test]
+    fn node_logging_options_resolve_defaults_toml_spring_mode_and_cli_overrides() {
+        let base = "[chain]\nspec = \"specs/alcor-testnet.toml\"\n";
+        let defaults = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base).expect("parses TOML")),
+            RunCliOverrides::default(),
+        )
+        .expect("defaults resolve");
+        assert_eq!(defaults.log_format, LogFormat::Compact);
+        assert_eq!(defaults.log_rotation, LogRotation::Daily);
+        assert_eq!(defaults.log_max_size_mb, DEFAULT_LOG_MAX_SIZE_MB);
+        assert_eq!(defaults.log_max_files, DEFAULT_LOG_MAX_FILES);
+        assert_eq!(defaults.status_interval_secs, DEFAULT_STATUS_INTERVAL_SECS);
+        assert_eq!(defaults.log_produced_blocks, ProducedBlockLogMode::Round);
+        assert!(defaults.log_file.is_none());
+
+        let spring_toml = format!(
+            "{base}[node]\nlog_format = \"spring\"\nlog_filter = \"info,ha_mesh=debug\"\nlog_file = \"logs/node.log\"\nlog_rotation = \"hourly\"\nlog_max_size_mb = 50\nlog_max_files = 7\nstatus_interval_secs = 15\n"
+        );
+        let from_toml = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(&spring_toml).expect("parses TOML")),
+            RunCliOverrides::default(),
+        )
+        .expect("spring TOML resolves");
+        assert_eq!(from_toml.log_format, LogFormat::Spring);
+        assert_eq!(
+            from_toml.toml_log_filter.as_deref(),
+            Some("info,ha_mesh=debug")
+        );
+        assert_eq!(from_toml.log_file, Some(PathBuf::from("logs/node.log")));
+        assert_eq!(from_toml.log_rotation, LogRotation::Hourly);
+        assert_eq!(from_toml.log_max_size_mb, 50);
+        assert_eq!(from_toml.log_max_files, 7);
+        assert_eq!(from_toml.status_interval_secs, 15);
+        assert_eq!(
+            from_toml.log_produced_blocks,
+            ProducedBlockLogMode::Block,
+            "spring format must default log_produced_blocks to block"
+        );
+
+        let from_cli = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(&spring_toml).expect("parses TOML")),
+            RunCliOverrides {
+                log_format: Some(LogFormat::Json),
+                log_filter: Some("warn".to_owned()),
+                status_interval_secs: Some(0),
+                log_produced_blocks: Some(ProducedBlockLogMode::Round),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI overrides resolve");
+        assert_eq!(from_cli.log_format, LogFormat::Json);
+        assert_eq!(from_cli.cli_log_filter.as_deref(), Some("warn"));
+        assert_eq!(from_cli.status_interval_secs, 0);
+        assert_eq!(from_cli.log_produced_blocks, ProducedBlockLogMode::Round);
+        assert_eq!(from_cli.log_config().format, LogFormat::Json);
     }
 }

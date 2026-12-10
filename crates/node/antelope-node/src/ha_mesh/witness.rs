@@ -57,7 +57,15 @@ pub async fn run_witness_daemon(
         spawn_witness_status_http(http_addr.clone(), handle.clone()).await?;
     }
 
-    println!(
+    tracing::info!(
+        target: "ha_mesh",
+        cluster = %config.cluster_id,
+        node = %config.node_id,
+        listen = %handle.local_addr(),
+        quorum = %format!("{}/{}", config.quorum_size(), config.total_nodes()),
+        state = %config.state_file.display(),
+        mirror = %mirror_path.display(),
+        http = ?http_status_listen,
         "WITNESS READY cluster={} node={} listen={} quorum={}/{} state={} mirror={}{}",
         config.cluster_id,
         config.node_id,
@@ -89,7 +97,10 @@ pub async fn run_witness_daemon(
     tokio::signal::ctrl_c()
         .await
         .context("failed awaiting shutdown signal")?;
-    println!("WITNESS STOP received Ctrl+C; shutting down cleanly...");
+    tracing::info!(
+        target: "ha_mesh",
+        "WITNESS STOP received Ctrl+C; shutting down cleanly..."
+    );
     handle.shutdown();
     event_logger.abort();
     Ok(())

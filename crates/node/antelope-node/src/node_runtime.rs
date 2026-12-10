@@ -5013,8 +5013,10 @@ impl NodeRuntime {
             ResumeDecision::Resumed => (None, None),
             ResumeDecision::BootstrapFromSnapshot { legacy_upgrade } => {
                 if legacy_upgrade {
-                    println!(
-                        "INFO   uncheckpointed legacy state in {}; re-bootstrapping once from snapshot to enable instant resume",
+                    tracing::info!(
+                        target: "storage",
+                        data_dir = %config.data_dir.display(),
+                        "uncheckpointed legacy state in {}; re-bootstrapping once from snapshot to enable instant resume",
                         config.data_dir.display()
                     );
                 }
@@ -5516,9 +5518,18 @@ impl NodeRuntime {
                                 let target_ready = ha_handoff_ready_rx.borrow_and_update().clone();
                                 if let Some(target_id) = target_ready {
                                     if let Err(err) = ha_handle.complete_handoff_drain().await {
-                                        eprintln!("HA     handoff transfer to '{target_id}' failed: {err}");
+                                        tracing::error!(
+                                            target: "ha_mesh",
+                                            target_id = %target_id,
+                                            error = %err,
+                                            "HA handoff transfer to '{target_id}' failed: {err}"
+                                        );
                                     } else {
-                                        eprintln!("HA     transferred active lease & safety.dat to '{target_id}' (now hot standby)");
+                                        tracing::info!(
+                                            target: "ha_mesh",
+                                            target_id = %target_id,
+                                            "HA transferred active lease & safety.dat to '{target_id}' (now hot standby)"
+                                        );
                                     }
                                 }
                             }
@@ -5960,16 +5971,22 @@ impl NodeRuntime {
                 let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_err_log: Option<Instant> = None;
+                let mut round_tracker = crate::logging::ProducerRoundLogTracker::default();
+                let mut idle_flush_counter: u32 = 0;
                 loop {
                     tokio::select! {
                         changed = prod_shutdown.changed() => {
                             if changed.is_err() || *prod_shutdown.borrow() {
+                                if let Some(summary) = round_tracker.flush() {
+                                    crate::logging::emit_round_summary(&summary);
+                                }
                                 break;
                             }
                         }
                         _ = ticker.tick() => {
                             match prod_writer.produce_block(None).await {
                                 Ok(Some(produced)) => {
+                                    idle_flush_counter = 0;
                                     let bn = produced.detailed.outcome.block_num;
                                     let prod_name = produced.signed_block.signed_header.header.producer;
                                     let slot = produced.detailed.outcome.slot.as_u32();
@@ -5977,23 +5994,53 @@ impl NodeRuntime {
                                     let has_qc = extract_qc_from_signed_block(&produced.signed_block).is_some();
                                     let bytes = produced.raw_signed_block.len();
                                     let us = produced.detailed.profile.total_us;
+                                    let block_id_hex = produced.detailed.outcome.block_id.to_string();
+                                    let lib_block_num = produced.detailed.outcome.last_irreversible_block_num;
                                     prod_gossip.broadcast_raw_signed_block(produced.raw_signed_block);
                                     // PRR-043: released before its timestamp, as in Spring.
-                                    let lead_ms = prod_timing
+                                    let block_timestamp_us = prod_timing
                                         .slot_to_timestamp_us(produced.detailed.outcome.slot)
-                                        .map_or(0, |ts| ts.saturating_sub(prod_clock()) / 1_000);
+                                        .unwrap_or(0);
+                                    let lead_ms = block_timestamp_us
+                                        .saturating_sub(prod_clock())
+                                        / 1_000;
                                     let queue_wait = prod_telemetry.producer_writer_queue_wait_us();
-                                    eprintln!(
-                                        "PROD   #{bn} ({prod_name}) slot={slot} txs={txs} qc={has_qc} {bytes}B in {us}us lead={lead_ms}ms queue_wait={queue_wait}us"
-                                    );
+                                    let entry = crate::logging::ProducedBlockLogEntry {
+                                        block_num: bn,
+                                        block_id_hex,
+                                        block_timestamp_us,
+                                        producer: prod_name.to_string(),
+                                        slot,
+                                        blocks_per_round: prod_timing.blocks_per_round,
+                                        transactions_applied: txs as usize,
+                                        has_qc,
+                                        lib_block_num,
+                                        bytes,
+                                        exec_us: us,
+                                        lead_ms,
+                                        queue_wait_us: queue_wait,
+                                    };
+                                    crate::logging::log_produced_block(&mut round_tracker, &entry);
                                 }
-                                Ok(None) => {}
+                                Ok(None) => {
+                                    idle_flush_counter = idle_flush_counter.saturating_add(1);
+                                    if idle_flush_counter >= 20 {
+                                        idle_flush_counter = 0;
+                                        if let Ok(now_slot) =
+                                            prod_timing.timestamp_ms_to_slot(prod_clock() / 1_000)
+                                            && let Some(summary) =
+                                                round_tracker.flush_if_past_slot(now_slot.as_u32())
+                                        {
+                                            crate::logging::emit_round_summary(&summary);
+                                        }
+                                    }
+                                }
                                 Err(err) => {
                                     let should_log = last_err_log
                                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
                                     if should_log {
                                         let msg = format!("Block production error: {err:#}");
-                                        eprintln!("PROD   {msg}");
+                                        tracing::error!(target: "producer", "PROD {msg}");
                                         prod_telemetry.record_event("error", "producer", msg);
                                         last_err_log = Some(Instant::now());
                                     }
@@ -6069,8 +6116,13 @@ impl NodeRuntime {
         } else {
             format!(" {}", endpoints.join(" "))
         };
-        println!(
-            "READY  {} head=#{} lib=#{} ({boot_desc}){endpoints_str}",
+        tracing::info!(
+            target: "node",
+            network = %config.spec.network.name,
+            head = startup.initial_head.block_num,
+            lib = startup.initial_head.last_irreversible_block_num,
+            boot = %boot_desc,
+            "READY {} head=#{} lib=#{} ({boot_desc}){endpoints_str}",
             config.spec.network.name,
             startup.initial_head.block_num,
             startup.initial_head.last_irreversible_block_num,
@@ -7851,9 +7903,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 reason = %reason,
                 "corrupt fork_db.dat quarantined; resuming cleanly from finalized state + BlockLog + P2P"
             );
-            eprintln!(
-                "WARN   fork_db.dat corrupt ({reason}); quarantined and resuming cleanly from finalized state + BlockLog + P2P"
-            );
         }
         // PRR-054: the block log must continue exactly where the committed state is, before
         // `fork_db` is pruned: repair a lost block log tail from `fork_db.dat`, or fail fast.
@@ -8815,7 +8864,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     if let Some(worker) = ctx.finalizer_worker.as_ref()
                         && let Err(err) = worker.reload_safety_blocking(HA_PROMOTION_RELOAD_TIMEOUT)
                     {
-                        eprintln!("HA     failed reloading safety.dat before promotion: {err}");
+                        tracing::error!(
+                            target: "ha_mesh",
+                            error = %err,
+                            "HA failed reloading safety.dat before promotion: {err}"
+                        );
                         ctx.paused = true;
                         ctx.finalizer_paused = true;
                         ctx.ha_gate.revoke();
@@ -8824,13 +8877,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     ctx.ha_handoff_armed = None;
                     ctx.paused = false;
                     resume_local_finalizer_voting(&mut ctx);
-                    eprintln!("HA     {reason}");
+                    tracing::info!(target: "ha_mesh", "HA {reason}");
                     ctx.telemetry.record_event("info", "ha_mesh", reason);
                 } else {
                     ctx.paused = true;
                     ctx.finalizer_paused = true;
                     ctx.ha_handoff_armed = None;
-                    eprintln!("HA     {reason}");
+                    tracing::warn!(target: "ha_mesh", "HA {reason}");
                     ctx.telemetry.record_event("warn", "ha_mesh", reason);
                 }
             }
@@ -8856,8 +8909,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
                     complete_ha_handoff(&mut ctx, target_id, min_quiet_seconds);
                 } else {
-                    eprintln!(
-                        "HA     coordinated handoff armed for '{target_id}'; finishing current round safely"
+                    tracing::info!(
+                        target: "ha_mesh",
+                        target_id = %target_id,
+                        "HA coordinated handoff armed for '{target_id}'; finishing current round safely"
                     );
                     ctx.ha_handoff_armed = Some((target_id, min_quiet_seconds));
                 }
@@ -9787,10 +9842,6 @@ fn reconcile_block_log_with_state(
                 to = num,
                 blocks = repaired,
                 "BlockLog was behind the committed chain state; re-appended the missing finalized blocks from fork_db.dat"
-            );
-            eprintln!(
-                "WARN   BlockLog at {dir} ended at #{last} behind committed state #{num}; repaired #{}..=#{num} ({repaired} blocks) from fork_db.dat",
-                last.saturating_add(1)
             );
             Ok(repaired)
         }
@@ -11004,6 +11055,8 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             ctx.monitor_enabled,
         );
         let block_num = parsed.block_num();
+        let block_producer = parsed.signed_header.header.producer;
+        let block_slot = parsed.signed_header.header.timestamp;
         let (outcome, emitted_votes) = record_canonical_block_side_effects(
             ctx,
             side_effects,
@@ -11023,6 +11076,17 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                 "block #{block_num} passed validation but recording it failed: {e:#}"
             )))
         })?;
+        let block_ts_us = ctx.timing.slot_to_timestamp_us(block_slot).unwrap_or(0);
+        let latency_ms = (ctx.clock)().saturating_sub(block_ts_us) / 1_000;
+        crate::logging::log_received_block(
+            outcome.block_num,
+            &block_id.to_string(),
+            block_ts_us,
+            &block_producer.to_string(),
+            outcome.transactions_applied as usize,
+            outcome.last_irreversible_block_num,
+            latency_ms,
+        );
         return Ok(WriterBlockApplyResult {
             outcome,
             applied_block_id: block_id,
@@ -12941,13 +13005,13 @@ fn trigger_drain_exit<B: FinalizedBackend>(
     match drain_exit_after_pause(pause, &mut ctx.drain_state, &ctx.drain_trigger_tx, grace) {
         Ok(()) => {
             ctx.drain_exit_waiting = None;
-            eprintln!("DRAIN  {reason}");
+            tracing::info!(target: "producer", "DRAIN {reason}");
             ctx.telemetry.record_event("info", "producer", reason);
         }
         Err(err) => {
             let msg = drain_exit_waiting_message(err);
             if operator_request || ctx.drain_exit_waiting.is_none() {
-                eprintln!("DRAIN  {msg}");
+                tracing::warn!(target: "producer", "DRAIN {msg}");
                 ctx.telemetry.record_event("warn", "producer", msg.clone());
             }
             ctx.drain_exit_waiting = Some(msg);
@@ -13004,7 +13068,7 @@ fn complete_ha_handoff<B: FinalizedBackend>(
             if !ctx.ha_handoff_waiting_reported {
                 ctx.ha_handoff_waiting_reported = true;
                 let msg = format!("coordinated handoff waiting: {err}");
-                eprintln!("HA     {msg}");
+                tracing::warn!(target: "ha_mesh", "HA {msg}");
                 ctx.telemetry.record_event("warn", "ha_mesh", msg);
             }
         }
@@ -13062,7 +13126,7 @@ fn handle_producer_drain_in_writer<B: FinalizedBackend>(
                     resumed.join(" and ")
                 ));
             }
-            eprintln!("DRAIN  {msg}");
+            tracing::info!(target: "producer", "DRAIN {msg}");
             ctx.telemetry.record_event("info", "producer", msg);
         }
         return build_producer_drain_status(ctx, explicit_now_slot);
@@ -13113,7 +13177,7 @@ fn handle_producer_drain_in_writer<B: FinalizedBackend>(
                 min_quiet_seconds
             )
         };
-        eprintln!("DRAIN  {msg}");
+        tracing::info!(target: "producer", "DRAIN {msg}");
         ctx.telemetry.record_event("info", "producer", msg);
     }
 

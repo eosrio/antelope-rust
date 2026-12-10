@@ -19,6 +19,7 @@ mod finalizer_worker;
 pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;
+pub mod logging;
 pub mod manifest;
 pub mod monitor;
 pub mod node_runtime;
