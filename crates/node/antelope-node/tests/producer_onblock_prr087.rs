@@ -767,6 +767,17 @@ struct ShipTrace {
     status: u8,
     /// `(receiver, account, name)` of every `action_trace_v1`, in order.
     actions: Vec<(Name, Name, Name)>,
+    /// The trace's `partial_transaction_v0`, when present.
+    partial: Option<ShipPartial>,
+}
+
+/// The parts of a SHiP `partial_transaction_v0` this suite checks.
+#[derive(Debug)]
+struct ShipPartial {
+    expiration: u32,
+    ref_block_num: u16,
+    ref_block_prefix: u32,
+    signatures: usize,
 }
 
 fn read_u64_le(r: &mut FcReader<'_>) -> u64 {
@@ -779,6 +790,40 @@ fn read_name(r: &mut FcReader<'_>) -> Name {
 
 fn read_absent_optional(r: &mut FcReader<'_>, what: &str) {
     assert!(!r.read_bool().expect(what), "unexpected {what}");
+}
+
+/// Decodes an optional `partial_transaction_v0` (Spring `serialization.hpp`). Signatures are
+/// K1 or R1 only, which is all this suite signs with.
+fn read_partial(r: &mut FcReader<'_>) -> Option<ShipPartial> {
+    if !r.read_bool().expect("partial") {
+        return None;
+    }
+    assert_eq!(r.read_varuint32().unwrap(), 0, "partial_transaction_v0 tag");
+    let expiration = u32::from_le_bytes(r.read_exact_array::<4>().expect("expiration"));
+    let ref_block_num = u16::from_le_bytes(r.read_exact_array::<2>().expect("ref_block_num"));
+    let ref_block_prefix = u32::from_le_bytes(r.read_exact_array::<4>().expect("ref_block_prefix"));
+    r.read_varuint32().unwrap(); // max_net_usage_words
+    r.read_u8().unwrap(); // max_cpu_usage_ms
+    r.read_varuint32().unwrap(); // delay_sec
+    for _ in 0..r.read_varuint32().unwrap() {
+        r.read_exact(2).unwrap(); // extension type
+        r.read_bytes().unwrap(); // extension data
+    }
+    let signatures = r.read_varuint32().unwrap() as usize;
+    for _ in 0..signatures {
+        let kind = r.read_varuint32().unwrap();
+        assert!(kind <= 1, "unexpected signature type {kind}");
+        r.read_exact(65).unwrap();
+    }
+    for _ in 0..r.read_varuint32().unwrap() {
+        r.read_bytes().unwrap(); // context_free_data
+    }
+    Some(ShipPartial {
+        expiration,
+        ref_block_num,
+        ref_block_prefix,
+        signatures,
+    })
 }
 
 /// Decodes a SHiP `traces` stream (`vector<transaction_trace>`) and requires it to be consumed
@@ -837,14 +882,15 @@ fn decode_ship_traces(bytes: &[u8]) -> Vec<ShipTrace> {
             "except",
             "error_code",
             "failed_dtrx_trace",
-            "partial",
         ] {
             read_absent_optional(&mut r, what);
         }
+        let partial = read_partial(&mut r);
         out.push(ShipTrace {
             id,
             status,
             actions,
+            partial,
         });
     }
     assert_eq!(r.remaining(), 0, "trailing bytes after SHiP traces");
@@ -864,6 +910,25 @@ async fn ship_traces(archive: &ShipArchive, block_num: u32) -> Vec<ShipTrace> {
             .as_deref()
             .unwrap_or_else(|| panic!("SHiP traces for #{block_num}")),
     )
+}
+
+/// Requires `trace` to carry a `partial_transaction_v0` whose expiration and TaPoS equal
+/// `expected` and which holds `signatures` signatures.
+fn assert_partial(trace: &ShipTrace, expected: &TransactionHeader, signatures: usize, what: &str) {
+    let partial = trace
+        .partial
+        .as_ref()
+        .unwrap_or_else(|| panic!("{what} must carry a partial_transaction_v0: {trace:?}"));
+    assert_eq!(partial.expiration, expected.expiration, "{what} expiration");
+    assert_eq!(
+        partial.ref_block_num, expected.ref_block_num,
+        "{what} ref_block_num"
+    );
+    assert_eq!(
+        partial.ref_block_prefix, expected.ref_block_prefix,
+        "{what} ref_block_prefix"
+    );
+    assert_eq!(partial.signatures, signatures, "{what} signatures");
 }
 
 fn is_onblock(trace: &ShipTrace) -> bool {
@@ -1166,6 +1231,24 @@ async fn prr087_ship_traces_omit_rejected_onblock_like_spring() {
         assert_eq!(t102[0].status, 0, "{role} #102 onblock status executed");
         assert_eq!(t102[1].id, setcode_id, "{role} #102 setcode trace");
         assert!(!is_onblock(&t102[1]));
+        // Spring's trace_converter keeps the packed trx of every trace, onblock included. With
+        // NO_DUPLICATE_DEFERRED_ID active, onblock has zero expiration and TaPoS
+        // (controller.cpp `set_trx_expiration`) and no signatures.
+        let onblock_header = TransactionHeader {
+            expiration: 0,
+            ref_block_num: 0,
+            ref_block_prefix: 0,
+            max_net_usage_words: VarUint32(0),
+            max_cpu_usage_ms: 0,
+            delay_sec: VarUint32(0),
+        };
+        assert_partial(&t102[0], &onblock_header, 0, "#102 onblock");
+        let setcode_header = trx_header(
+            &fx.spec,
+            b101.detailed.outcome.block_id,
+            b101.detailed.outcome.slot,
+        );
+        assert_partial(&t102[1], &setcode_header, 1, "#102 setcode");
 
         // Rejected onblock: no receipt, so Spring keeps no trace for it; alice's stays.
         let t103 = ship_traces(archive, 103).await;
@@ -1181,6 +1264,12 @@ async fn prr087_ship_traces_omit_rejected_onblock_like_spring() {
             vec![(n("alice"), n("alice"), n("noop"))],
             "{role} #103 noop actions"
         );
+        let noop_header = trx_header(
+            &fx.spec,
+            b102.detailed.outcome.block_id,
+            b102.detailed.outcome.slot,
+        );
+        assert_partial(&t103[0], &noop_header, 1, "#103 noop");
 
         // A rejected onblock in an otherwise empty block leaves an empty trace list.
         let t104 = ship_traces(archive, 104).await;
