@@ -3,6 +3,28 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.9] - 2026-12-10
+
+Alcor Testnet field-hardening, Savanna Genesis Bootstrap, and Spring v1.2.2 HTTP/ABI Parity release of **`antelope-rust`**, shipping FIPS 204 `env.mldsa_verify` (`ML-DSA-44/65/87`) & genesis `env.ed25519_verify` alignment, Savanna genesis chain creation (`init-genesis` / `--genesis-json`), separate block-log storage (`[blocks].dir`), all **12** fixes from Alcor Testnet `v0.1.0-beta.8` operator field testing & cross-wave audit, `antelope-mpc` observer bootstrap fallback hardening, and the P2P topology gossip & encrypted BP auto-peering RFC.
+
+### Highlights
+
+- **Alcor Testnet Field Report & Cross-Wave Hardening (12 Fixes):**
+  - **Core, P2P, RPC & Replay Ops:** Hardens `[ha_mesh]` / `[node]` `vote_threads` configuration and clamping, RPC `TransactionReceiptTrx` variant handling, P2P reconnect backoff / protocol v11 handshake / dial timeouts, and accurate `tx_us_avg` replay reporting.
+  - **Shadow Comparator Hardening (`antelope-node shadow`):** Adds resilient P2P keepalives, automatic HTTP RPC retries with crash-safe periodic report flushes, moving-head `onblock` system-table tolerance, and Alcor chain timing/key decoding alignment.
+  - **Spring v1.2.2 HTTP Chain API & ABI Parity:** Adds `/v1/chain/get_table_by_scope` (with bounded deadline enforcement), `/v1/chain/get_producer_schedule`, `/v1/chain/get_finalizer_info`, and `/v1/chain/get_activated_protocol_features` (including off-writer `read_mode = "irreversible"` support); expands `/v1/chain/get_block` with decoded Savanna header/block extensions (`new_protocol_features`, `new_producer_schedule`, `finality_extension`, `additional_signatures`, `qc_extension`); and aligns `get_table_rows` JSON ABI formatting (`TimingSpec` `block_timestamp_type`, lowercase hex, 64-bit integer thresholds, fixed-17 floats, and legacy `EOS...` K1 keys).
+- **Alcor Post-Quantum & Genesis Crypto Intrinsic Parity:**
+  - Aligns `env.mldsa_verify` across FIPS 204 **`ML-DSA-44`**, **`ML-DSA-65`**, and **`ML-DSA-87`** gated by protocol feature `MLDSA_VERIFY` (`500001`), alongside genesis-enabled `env.ed25519_verify`, verified across `wasmi`, `winch`, and `cranelift` against a 60-case oracle corpus.
+- **Savanna Genesis Bootstrap & Separate Blocks Directory:**
+  - Ships `antelope-node init-genesis` and `--genesis-json` / `[chain].genesis_json` for bootstrapping new Savanna networks directly from genesis without a snapshot.
+  - Adds `[blocks].dir` / `--blocks-dir` so block logs can live on a separate volume from MDBX/redb state storage.
+- **Threshold MPC Observer Resilience (`antelope-mpc`):**
+  - Prefers and falls back to `bootstrap_json_path` in `init_observer` when the RPC node head has already advanced past `trust_anchor`.
+- **Research & Architecture (`docs/research/p2p-topology-gossip.md`):**
+  - Publishes the draft RFC for P2P topology gossip, encrypted `+bpauth1` / `SentryPeeringCert` zero-restart BP auto-peering, `validated_only` BP transaction relay, post-resolution DNS SSRF protection, and deterministic producer schedule latency optimization.
+- **CI Reliability:**
+  - Stabilizes `validate_receipt_block_apply_ignores_local_wall_clock_deadline` under contended debug CI runners and keeps the Privacy & Secret Leak Scan green without RFC 1918 false positives.
+
 ## [0.1.0-beta.8] - 2026-12-10
 
 Production Readiness, Post-Quantum Wave 3, and Dynamic MPC Committee milestone release of **`antelope-rust`**, closing all **88/88** Phase 0 production readiness findings with **43,199-block** bit-exact Spring `v1.2.3-alpha1` replay parity (`0` snapshot diffs, `0` delta diffs), shipping live Post-Quantum Savanna & `AMPC02` (`ML-DSA-65`, experimental `FN-DSA-512`/`1024`), verifiable `2-of-3 ↔ 3-of-5` MPC committee resharing with native Bitcoin Taproot & Reference Relayer, and unified operator logging (`compact`/`json`/`spring` + native rolling files).
