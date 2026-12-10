@@ -5515,7 +5515,22 @@ impl WormDbPushWorker {
     /// to its parent), so the in-memory window no longer describes it. The next connection
     /// re-probes `meta:head` and `meta:lib` and reloads the undo records from what WormDB really
     /// holds; a block unwound twice gets the same values written again.
+    ///
+    /// The window is closed until the re-probe reopens it: a `meta:head` reply the re-probe
+    /// cannot use leaves only the continuity tracker's startup check, as on a first probe,
+    /// instead of an unwind from a top WormDB may no longer hold. The undo keys the window
+    /// loaded stop being tracked, so the reload tracks only the ones that still exist.
     fn restart_startup_probe(&mut self) {
+        if let Some(top) = self.undo.startup_top.take() {
+            let lo = self.undo.startup_meta_lib.saturating_add(1);
+            let hi = top.saturating_add(1);
+            if lo <= hi {
+                let stale: Vec<u32> = self.undo.persisted.range(lo..=hi).copied().collect();
+                for k in stale {
+                    self.undo.persisted.remove(&k);
+                }
+            }
+        }
         self.probe_done = false;
         self.undo.startup_headers = None;
         self.undo.clear_startup_records();

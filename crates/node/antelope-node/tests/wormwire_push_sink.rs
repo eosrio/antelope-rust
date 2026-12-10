@@ -62,6 +62,8 @@ struct MockWormState {
     get_history: Vec<Vec<u8>>,
     /// Set once the `drop_after_set_key_containing` connection drop happened.
     dropped_once: bool,
+    /// `SET`s matching `drop_after_set_key_containing` seen so far.
+    drop_set_matches: usize,
     set_history: Vec<(Vec<u8>, Vec<u8>, u8)>,
     del_history: Vec<Vec<u8>>,
     pub_history: Vec<RecordedPub>,
@@ -76,11 +78,16 @@ struct MockServerConfig {
     status_payload: Vec<u8>,
     /// `SET` of a key containing this byte string answers `ERR` (a server-side row rejection).
     reject_set_key_containing: Option<Vec<u8>>,
-    /// The first `SET` of a key containing this byte string is applied, then the connection is
+    /// The first `SET` of a key containing this byte string (after `drop_after_set_skip` of
+    /// them) is applied, then the connection is
     /// closed without a response (a transport failure in the middle of a pipelined burst).
     drop_after_set_key_containing: Option<Vec<u8>>,
     /// `GET` of a key containing this byte string answers `ERR`.
     reject_get_key_containing: Option<Vec<u8>>,
+    /// Matching `GET`s answered normally before `reject_get_key_containing` applies.
+    reject_get_skip: usize,
+    /// Matching `SET`s applied normally before `drop_after_set_key_containing` drops.
+    drop_after_set_skip: usize,
     /// The first `DEL` of a key containing this byte string is applied, then the connection is
     /// closed without a response (the rest of the pipelined burst is never executed).
     drop_after_del_key_containing: Option<Vec<u8>>,
@@ -96,6 +103,8 @@ impl Default for MockServerConfig {
             reject_set_key_containing: None,
             drop_after_set_key_containing: None,
             reject_get_key_containing: None,
+            reject_get_skip: 0,
+            drop_after_set_skip: 0,
             drop_after_del_key_containing: None,
         }
     }
@@ -293,15 +302,23 @@ async fn handle_mock_connection(
                     let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing GET bytes").await;
                     continue;
                 }
-                let found = {
+                let (found, matching_gets) = {
                     let mut guard = state.lock().unwrap();
                     guard.get_history.push(key.clone());
-                    guard.kv.get(&key).cloned()
+                    let matching = cfg.reject_get_key_containing.as_ref().map_or(0, |needle| {
+                        guard
+                            .get_history
+                            .iter()
+                            .filter(|k| k.windows(needle.len()).any(|w| w == needle.as_slice()))
+                            .count()
+                    });
+                    (guard.kv.get(&key).cloned(), matching)
                 };
                 if cfg
                     .reject_get_key_containing
                     .as_ref()
                     .is_some_and(|needle| key.windows(needle.len()).any(|w| w == needle.as_slice()))
+                    && matching_gets > cfg.reject_get_skip
                 {
                     if write_mock_response(&mut stream, RESP_ERR, b"read refused by policy")
                         .await
@@ -368,8 +385,11 @@ async fn handle_mock_connection(
                                     key.windows(needle.len()).any(|w| w == needle.as_slice())
                                 })
                         {
-                            guard.dropped_once = true;
-                            drop_now = true;
+                            guard.drop_set_matches += 1;
+                            if guard.drop_set_matches > cfg.drop_after_set_skip {
+                                guard.dropped_once = true;
+                                drop_now = true;
+                            }
                         }
                         guard.set_history.push((key.clone(), val.clone(), flags));
                         guard.kv.insert(key, StoredEntry { value: val, flags });
@@ -4059,10 +4079,12 @@ async fn fork_a_server_with(
 }
 
 /// Applies 51B on top of the fork A seed and checks WormDB ends exactly as a clean unwind of
-/// 52A and 51A followed by 51B leaves it.
+/// 52A and 51A followed by 51B leaves it. `r_sets` is every value written to R, in order (a
+/// rollback interrupted after R's `SET` writes it again).
 async fn apply_51b_and_check_fork_a_unwound(
     state: &Arc<Mutex<MockWormState>>,
     cfg: WormDbPushConfig,
+    r_sets: &[&[u8]],
 ) {
     let r_key = full_key(&rel_row(0x94, 1));
     let s_key = full_key(&rel_row(0x94, 2));
@@ -4102,7 +4124,7 @@ async fn apply_51b_and_check_fork_a_unwound(
     );
     assert_eq!(
         set_values(state, &r_key),
-        vec![b"r51a".to_vec(), b"r50".to_vec(), b"r51b".to_vec()]
+        r_sets.iter().map(|v| v.to_vec()).collect::<Vec<_>>()
     );
     assert_eq!(stored(state, &r_key).as_deref(), Some(b"r51b".as_slice()));
     assert!(stored(state, &s_key).is_none());
@@ -4118,8 +4140,15 @@ async fn apply_51b_and_check_fork_a_unwound(
     let head: WormDbHeadWatermark =
         serde_json::from_slice(&stored(state, &full_key("meta:head")).unwrap()).unwrap();
     assert_eq!((head.block_num, head.block_id), (51, id_51b));
+    assert_eq!(
+        snap.undo_records, 1,
+        "only undo:51 is left in WormDB, so only it is tracked"
+    );
     handle.shutdown().await;
 }
+
+/// R's values in a clean unwind of 52A and 51A followed by 51B.
+const FORK_A_R_SETS: [&[u8]; 3] = [b"r51a", b"r50", b"r51b"];
 
 #[tokio::test]
 async fn kv_startup_unwind_interrupted_mid_burst_re_probes_and_finishes() {
@@ -4135,13 +4164,90 @@ async fn kv_startup_unwind_interrupted_mid_burst_re_probes_and_finishes() {
     )
     .await;
     let cfg = fast_reconnect_cfg(server.endpoint());
-    apply_51b_and_check_fork_a_unwound(&state, cfg).await;
+    apply_51b_and_check_fork_a_unwound(&state, cfg, &FORK_A_R_SETS).await;
     assert!(state.lock().unwrap().dropped_once);
     assert_eq!(
         head_history(&state, PFX),
         vec![51, 50, 51],
         "52A unwound once before the drop, 51A after the reconnect, then 51B"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_unwind_interrupted_inside_the_second_block_re_probes_and_finishes() {
+    // The unwind burst reaches WormDB through 52A's `DEL undo:52` and 51A's first row rollback
+    // (R back to r50; R's first SET in the burst is 52A's), then the connection drops: undo:52 is
+    // gone and meta:head still says 51A. The reconnect must unwind 51A again from undo:51.
+    let (server, state) = fork_a_server_with(
+        MockServerConfig {
+            drop_after_set_key_containing: Some(full_key(&rel_row(0x94, 1))),
+            drop_after_set_skip: 1,
+            ..MockServerConfig::default()
+        },
+        &[],
+    )
+    .await;
+    let cfg = fast_reconnect_cfg(server.endpoint());
+    apply_51b_and_check_fork_a_unwound(&state, cfg, &[b"r51a", b"r50", b"r50", b"r51b"]).await;
+    assert!(state.lock().unwrap().dropped_once);
+    assert_eq!(
+        head_history(&state, PFX),
+        vec![51, 50, 51],
+        "52A unwound before the drop, 51A's meta:head written after the reconnect, then 51B"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_unwind_interrupted_then_unusable_head_reply_falls_back_to_continuity_check() {
+    // The unwind burst drops after 52A's `DEL undo:52`, and the re-probe's meta:head read is
+    // refused. The window opened by the first probe (top 52) no longer describes WormDB, so the
+    // worker must not report undo:52 as missing; it falls back to the continuity tracker's check,
+    // as when the first probe cannot use meta:head.
+    let (server, state) = fork_a_server_with(
+        MockServerConfig {
+            drop_after_del_key_containing: Some(full_key("undo:52")),
+            reject_get_key_containing: Some(full_key("meta:head")),
+            reject_get_skip: 1,
+            ..MockServerConfig::default()
+        },
+        &[],
+    )
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        fork_id(51, 0xB),
+        block_id(50),
+        vec![kv_row(0x94, 1, b"r51b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(3), || {
+        let snap = stats.snapshot();
+        snap.blocks_pushed == 1 || snap.gap_latched
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert!(
+        !snap.gap_latched,
+        "{:?} at {}",
+        snap.gap_reason, snap.gap_first_missing_block
+    );
+    assert!(stored_gap_marker(&state, PFX).is_none());
+    assert_eq!(snap.blocks_pushed, 1);
+    assert!(state.lock().unwrap().dropped_once);
+    assert_eq!(
+        get_count(&state, &full_key("meta:head")),
+        2,
+        "the reconnect re-probed meta:head"
+    );
+    assert!(stored(&state, &full_key("undo:52")).is_none());
+    assert_eq!(snap.undo_records, 1, "only undo:51 is left in WormDB");
+    handle.shutdown().await;
     server.stop().await;
 }
 
@@ -4172,7 +4278,7 @@ async fn kv_startup_probe_interrupted_after_clearing_gap_re_probes_head() {
         clear_gap_on_start: true,
         ..fast_reconnect_cfg(server.endpoint())
     };
-    apply_51b_and_check_fork_a_unwound(&state, cfg).await;
+    apply_51b_and_check_fork_a_unwound(&state, cfg, &FORK_A_R_SETS).await;
     assert!(state.lock().unwrap().dropped_once);
     assert_eq!(head_history(&state, PFX), vec![51, 50, 51]);
     server.stop().await;
