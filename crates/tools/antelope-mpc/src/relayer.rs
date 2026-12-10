@@ -1544,25 +1544,24 @@ pub fn build_action_proof_request_json(mpc_contract: &str, req: &PendingContract
     if let Some(idx) = req.action_index {
         serde_json::json!({
             "block_num_or_id": req.created_block,
-            "block_num": req.created_block,
             "action_index": idx,
         })
         .to_string()
     } else if !req.payload_hash.is_empty() {
         serde_json::json!({
             "block_num_or_id": req.created_block,
-            "block_num": req.created_block,
             "account": mpc_contract,
             "action_name": "sign",
+            "receiver": mpc_contract,
             "data_contains_hex": normalize_hex_str(&req.payload_hash),
         })
         .to_string()
     } else {
         serde_json::json!({
             "block_num_or_id": req.created_block,
-            "block_num": req.created_block,
             "account": mpc_contract,
             "action_name": "sign",
+            "receiver": mpc_contract,
         })
         .to_string()
     }
@@ -2748,10 +2747,11 @@ mod tests {
         let auto_q: Value =
             serde_json::from_str(&build_action_proof_request_json("mpc.signer", &req_auto))
                 .unwrap();
-        assert_eq!(auto_q["block_num"], 101);
         assert_eq!(auto_q["block_num_or_id"], 101);
+        assert!(auto_q.get("block_num").is_none());
         assert_eq!(auto_q["account"], "mpc.signer");
         assert_eq!(auto_q["action_name"], "sign");
+        assert_eq!(auto_q["receiver"], "mpc.signer");
         assert_eq!(auto_q["data_contains_hex"], payload_hash.to_string());
         assert!(auto_q.get("action_index").is_none());
 
@@ -2760,6 +2760,8 @@ mod tests {
         req_idx.action_index = Some(1);
         let idx_q: Value =
             serde_json::from_str(&build_action_proof_request_json("mpc.signer", &req_idx)).unwrap();
+        assert_eq!(idx_q["block_num_or_id"], 101);
+        assert!(idx_q.get("block_num").is_none());
         assert_eq!(idx_q["action_index"], 1);
         assert!(idx_q.get("account").is_none());
 

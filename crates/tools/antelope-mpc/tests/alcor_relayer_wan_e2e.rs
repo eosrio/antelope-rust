@@ -639,17 +639,25 @@ fn spawn_mock_alcor_node(state: Arc<Mutex<MockAlcorNodeState>>) -> (String, Arc<
                             } else {
                                 let acct = req["account"].as_str();
                                 let aname = req["action_name"].as_str();
+                                let recv = req["receiver"].as_str();
                                 let needle = req["data_contains_hex"]
                                     .as_str()
                                     .map(|h| h.trim_start_matches("0x").to_ascii_lowercase());
-                                st.target_block.actions.iter().position(|(act, _, _, _)| {
-                                    let acct_ok = acct.is_none_or(|a| act.account.to_string() == a);
-                                    let name_ok = aname.is_none_or(|n| act.name.to_string() == n);
-                                    let data_ok = needle
-                                        .as_deref()
-                                        .is_none_or(|h| hex::encode(&act.data).contains(h));
-                                    acct_ok && name_ok && data_ok
-                                })
+                                st.target_block
+                                    .actions
+                                    .iter()
+                                    .position(|(act, _, rcpt, _)| {
+                                        let acct_ok =
+                                            acct.is_none_or(|a| act.account.to_string() == a);
+                                        let name_ok =
+                                            aname.is_none_or(|n| act.name.to_string() == n);
+                                        let recv_ok =
+                                            recv.is_none_or(|r| rcpt.receiver.to_string() == r);
+                                        let data_ok = needle
+                                            .as_deref()
+                                            .is_none_or(|h| hex::encode(&act.data).contains(h));
+                                        acct_ok && name_ok && recv_ok && data_ok
+                                    })
                             };
                             match selected_idx {
                                 Some(idx) => {
@@ -984,10 +992,13 @@ fn o1_observer_jump_55k_blocks_enriched_leaf_index_1_mode2_relayer_and_multipair
     );
     assert_eq!(mst.fetched_header_blocks.len(), 6); // 2 headers * 3 nodes
 
-    // Enriched action proof query filtered by account/action_name/data_contains_hex (skipping onblock).
+    // Enriched action proof query filtered by account/action_name/receiver/data_contains_hex (skipping onblock).
     assert_eq!(mst.action_proof_queries.len(), 1);
+    assert_eq!(mst.action_proof_queries[0]["block_num_or_id"], 55_100);
+    assert!(mst.action_proof_queries[0].get("block_num").is_none());
     assert_eq!(mst.action_proof_queries[0]["account"], "mpc.signer");
     assert_eq!(mst.action_proof_queries[0]["action_name"], "sign");
+    assert_eq!(mst.action_proof_queries[0]["receiver"], "mpc.signer");
     assert_eq!(
         mst.action_proof_queries[0]["data_contains_hex"],
         payload_hash.to_string()
