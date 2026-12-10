@@ -2091,6 +2091,15 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
         self.engines.is_empty()
     }
 
+    /// Returns the public keys of the local finalizers, in engine order.
+    #[must_use]
+    pub fn local_public_keys(&self) -> Vec<BlsPublicKey> {
+        self.engines
+            .iter()
+            .filter_map(SavannaFinalityEngine::local_public_key)
+            .collect()
+    }
+
     /// Returns a handle to the underlying shared [`SafetyStore`].
     #[must_use]
     pub const fn shared_store(&self) -> &SharedSafetyStore<S> {

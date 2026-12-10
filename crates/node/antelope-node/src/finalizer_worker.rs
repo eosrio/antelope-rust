@@ -22,16 +22,24 @@
 //! oldest vote job is dropped and counted (`antelope_finalizer_vote_jobs_dropped_total`): a
 //! vote on an old block is worth less than one on the newest. In front of the first queued
 //! vote job, between two vote jobs and behind the last one at most one fast-forward-only job
-//! (no vote is wanted: startup replay, catch-up, paused finalizer, closed `[ha_mesh]` gate)
-//! and one fire-and-forget safety reload wait: a newer fast-forward replaces the queued one,
-//! a queued reload covers a newer request, and the jobs left in front of an evicted vote job
-//! are coalesced again with the ones already in front of the next. Only blocking (promotion)
-//! reloads are never coalesced. So the queue stays bounded even when the worker stalls (at
-//! most `capacity` vote jobs plus `2 * (capacity + 1)` other jobs, besides blocking reloads
-//! the writer waits on). On one branch the newest
-//! verified strong QC claims at least as much as the older ones; across a fork switch the
-//! replaced job may have claimed a higher QC target, which is only lost information, never a
-//! safety risk (a fast-forward never signs and the strict persist rejects any regression).
+//! per local key (no vote is wanted: startup replay, catch-up, paused finalizer, closed
+//! `[ha_mesh]` gate) and one fire-and-forget safety reload wait: queued fast-forwards are
+//! merged, a queued reload covers a newer request, and the jobs left in front of an evicted
+//! vote job are coalesced again with the ones already in front of the next. Only blocking
+//! (promotion) reloads are never coalesced. So the queue stays bounded even when the worker
+//! stalls (at most `capacity` vote jobs plus `(max(1, keys) + 1) * (capacity + 1)` other jobs,
+//! besides blocking reloads the writer waits on).
+//!
+//! Merging fast-forwards must not lose a lock: a fast-forward is never persisted before it
+//! runs, so a dropped one is gone for good (an `[ha_mesh]` standby promoted afterwards would
+//! vote with a lower lock than the one its key already committed to). Spring runs
+//! `maybe_update_fsi` for every block and only ever raises the lock (`finalizer.cpp:118-127,
+//! 162-191`), so a merge keeps, for each local key, the job that dominates among those whose QC
+//! holds the key's strong vote: the highest `(lock, last_vote)` it fast-forwards to (the QC
+//! target's latest QC claim and the target), ties to the newer job. The newest job does not
+//! always dominate: a fork block can carry a QC on a lower target than the head's. The kept
+//! jobs run highest first, so a lower one never pre-empts a higher one (the core only
+//! fast-forwards to a strictly later lock and last vote).
 //!
 //! [`FinalizerWorker::pause_voting_and_wait`] is the hard stop of `pause_finalizer`, drains and
 //! HA handoffs (PRR-069, PRR-067): once the pause is set no job that starts afterwards signs a
@@ -52,10 +60,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use antelope_crypto::BlsPublicKey;
 use antelope_finality::{
-    FinalityError, SafetyStoreError, SavannaBlockHeaderState, VoteMessage as FinalityVoteMessage,
+    FinalityError, FinalizerPolicy, SafetyStoreError, SavannaBlockHeaderState,
+    VoteMessage as FinalityVoteMessage,
 };
-use antelope_primitives::Qc;
+use antelope_primitives::{BlockSlot, Qc, QcSig};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::ha_mesh::{HaSafetyStore, HaSigningGate};
@@ -168,20 +178,154 @@ fn after_last_vote_job(queue: &VecDeque<Queued>) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Coalesces the messages in front of the first queued vote job (the whole queue if there is
-/// none) after a vote job was evicted: keeps the newest fast-forward, the newest
-/// fire-and-forget safety reload and every blocking (promotion) reload, in their order.
-/// Dropping an older fast-forward follows the coalescing rule of [`FinalizerWorker::submit`]
-/// and a later fire-and-forget reload covers an earlier one. The sequence numbers of the
-/// dropped messages count as completed once a later message is processed.
-fn compact_before_first_vote_job(queue: &mut VecDeque<Queued>) {
-    let end = queue
+/// What a queued fast-forward-only job can change, for merging (PRR-069).
+struct FastForwardRank {
+    /// `(lock, last_vote)` timestamps the job fast-forwards to: the latest QC claim of the QC
+    /// target and the target itself. `None` if the job changes nothing (no strong QC).
+    order: Option<(BlockSlot, BlockSlot)>,
+    /// Per local key (pool order): the QC holds the key's strong vote, so the job may
+    /// fast-forward that key.
+    voted: Vec<bool>,
+}
+
+/// Mirrors the core's check in `maybe_update_fsi_from_qc` (Spring `has_voted_strong`,
+/// `finalizer.cpp:151-160`): `key` is in `policy` and its strong vote bit is set in `sig`.
+fn has_voted_strong(policy: &FinalizerPolicy, sig: &QcSig, key: &BlsPublicKey) -> bool {
+    sig.is_strong()
+        && sig.strong_votes.as_ref().is_some_and(|bits| {
+            policy
+                .finalizers
+                .iter()
+                .position(|f| f.public_key == *key)
+                .is_some_and(|idx| bits.get(idx) == Some(true))
+        })
+}
+
+/// Ranks a fast-forward-only job with the inputs the core's `maybe_update_fsi_from_qc` uses.
+fn fast_forward_rank(msg: &Message, local_keys: &[BlsPublicKey]) -> FastForwardRank {
+    let noop = || FastForwardRank {
+        order: None,
+        voted: vec![false; local_keys.len()],
+    };
+    let Message::Job { job, .. } = msg else {
+        return noop();
+    };
+    let (Some(qc), Some(target)) = (job.received_qc.as_ref(), job.qc_target_hs.as_ref()) else {
+        return noop();
+    };
+    if !qc.is_strong() {
+        return noop();
+    }
+    let core = target.core();
+    let Ok(lock) = core.get_block_reference(core.latest_qc_claim().block_num) else {
+        return noop();
+    };
+    let active = target.active_finalizer_policy();
+    let pending = target.pending_finalizer_policy().map(|(_, p)| p);
+    let voted = local_keys
         .iter()
-        .position(|q| q.msg.is_vote_job())
-        .unwrap_or(queue.len());
-    let newest_fast_forward = queue
-        .range(..end)
-        .rposition(|q| q.msg.is_fast_forward_job());
+        .map(|key| {
+            has_voted_strong(active, &qc.active_policy_sig, key)
+                || match (pending, qc.pending_policy_sig.as_ref()) {
+                    (Some(policy), Some(sig)) => has_voted_strong(policy, sig, key),
+                    _ => false,
+                }
+        })
+        .collect();
+    FastForwardRank {
+        order: Some((lock.timestamp, target.timestamp())),
+        voted,
+    }
+}
+
+/// Merges the fast-forward-only jobs in `queue[start..end]` (see the module docs): keeps, for
+/// each local key, the job with the highest `(lock, last_vote)` among those whose QC holds the
+/// key's strong vote, ties to the newer job; if no job holds one (every job is a no-op), only
+/// the highest job overall. The kept jobs fill the last fast-forward slots of the range,
+/// highest first, and keep those slots' sequence numbers, so the queue stays in sequence order
+/// and the newest sequence number is completed only after every kept job ran. The sequence
+/// numbers of the dropped jobs count as completed once a later message is processed.
+fn merge_fast_forwards(
+    queue: &mut VecDeque<Queued>,
+    start: usize,
+    end: usize,
+    local_keys: &[BlsPublicKey],
+) {
+    if queue
+        .range(start..end)
+        .filter(|q| q.msg.is_fast_forward_job())
+        .count()
+        < 2
+    {
+        return;
+    }
+    let after = queue.split_off(end);
+    let segment = queue.split_off(start);
+    // `None` marks a fast-forward slot.
+    let mut layout: Vec<Option<Queued>> = Vec::with_capacity(segment.len());
+    let mut slot_seqs = Vec::new();
+    let mut jobs = Vec::new();
+    for q in segment {
+        if q.msg.is_fast_forward_job() {
+            layout.push(None);
+            slot_seqs.push(q.seq);
+            jobs.push(q.msg);
+        } else {
+            layout.push(Some(q));
+        }
+    }
+    let ranks: Vec<FastForwardRank> = jobs
+        .iter()
+        .map(|msg| fast_forward_rank(msg, local_keys))
+        .collect();
+    let mut jobs: Vec<Option<Message>> = jobs.into_iter().map(Some).collect();
+    let dominating = |holds: &dyn Fn(&FastForwardRank) -> bool| {
+        (0..ranks.len())
+            .filter(|&j| holds(&ranks[j]))
+            .max_by_key(|&j| (ranks[j].order, j))
+    };
+    let mut kept: Vec<usize> = (0..local_keys.len())
+        .filter_map(|k| dominating(&|r| r.voted[k]))
+        .collect();
+    if kept.is_empty() {
+        kept.extend(dominating(&|_| true));
+    }
+    kept.sort_unstable_by_key(|&j| std::cmp::Reverse((ranks[j].order, j)));
+    kept.dedup();
+    let first_kept_slot = slot_seqs.len() - kept.len();
+    let mut kept_jobs = kept.into_iter().map(|j| jobs[j].take().expect("kept once"));
+    let mut slot = 0usize;
+    for entry in layout {
+        match entry {
+            Some(q) => queue.push_back(q),
+            None => {
+                if slot >= first_kept_slot {
+                    queue.push_back(Queued {
+                        seq: slot_seqs[slot],
+                        msg: kept_jobs.next().expect("one kept job per kept slot"),
+                    });
+                }
+                slot += 1;
+            }
+        }
+    }
+    queue.extend(after);
+}
+
+/// Coalesces the messages in front of the first queued vote job (the whole queue if there is
+/// none) after a vote job was evicted: merges the fast-forwards ([`merge_fast_forwards`]) and
+/// keeps the newest fire-and-forget safety reload and every blocking (promotion) reload, in
+/// their order. A later fire-and-forget reload covers an earlier one. The sequence numbers of
+/// the dropped messages count as completed once a later message is processed.
+fn compact_before_first_vote_job(queue: &mut VecDeque<Queued>, local_keys: &[BlsPublicKey]) {
+    let first_vote_job = |queue: &VecDeque<Queued>| {
+        queue
+            .iter()
+            .position(|q| q.msg.is_vote_job())
+            .unwrap_or(queue.len())
+    };
+    merge_fast_forwards(queue, 0, first_vote_job(queue), local_keys);
+    let end = first_vote_job(queue);
     let newest_reload = queue
         .range(..end)
         .rposition(|q| matches!(q.msg, Message::ReloadSafety { reply: None }));
@@ -193,7 +337,6 @@ fn compact_before_first_vote_job(queue: &mut VecDeque<Queued>) {
             return true;
         }
         match &q.msg {
-            Message::Job { .. } if q.msg.is_fast_forward_job() => Some(idx) == newest_fast_forward,
             Message::ReloadSafety { reply: None } => Some(idx) == newest_reload,
             _ => true,
         }
@@ -324,6 +467,8 @@ pub(crate) struct FinalizerWorker {
     shared: Arc<Shared>,
     telemetry: Arc<TelemetryHub>,
     capacity: usize,
+    /// Public keys of the pool's finalizers, for merging queued fast-forwards.
+    local_keys: Vec<BlsPublicKey>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -359,6 +504,7 @@ impl FinalizerWorker {
     ) -> std::io::Result<Self> {
         // The pool's signers re-check this flag right before each signature.
         let voting_paused = pool.voting_pause_flag();
+        let local_keys = pool.local_public_keys();
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState::default()),
             work: Condvar::new(),
@@ -406,6 +552,7 @@ impl FinalizerWorker {
             shared,
             telemetry,
             capacity: capacity.max(1),
+            local_keys,
             thread: Some(thread),
         })
     }
@@ -431,19 +578,8 @@ impl FinalizerWorker {
         st.submitted += 1;
         let seq = st.submitted;
         let mut dropped = 0u64;
-        if msg.is_fast_forward_job() {
-            // The newest fast-forward replaces the ones queued after the last vote job (none
-            // is moved across a vote), so the queue stays bounded when the worker stalls on an
-            // `[ha_mesh]` standby (one fast-forward plus one replicated-safety reload per block).
-            let mut i = st.queue.len().min(after_last_vote_job(&st.queue));
-            while i < st.queue.len() {
-                if st.queue[i].msg.is_fast_forward_job() {
-                    st.queue.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-        } else if msg.is_vote_job() {
+        let fast_forward = msg.is_fast_forward_job();
+        if msg.is_vote_job() {
             let queued_votes = st.queue.iter().filter(|q| q.msg.is_vote_job()).count();
             if queued_votes >= self.capacity
                 && let Some(oldest) = st.queue.iter().position(|q| q.msg.is_vote_job())
@@ -452,10 +588,18 @@ impl FinalizerWorker {
                 dropped = 1;
                 // The jobs that waited in front of the evicted vote now sit in front of the
                 // new first vote job, next to the ones already there: coalesce them again.
-                compact_before_first_vote_job(&mut st.queue);
+                compact_before_first_vote_job(&mut st.queue, &self.local_keys);
             }
         }
         st.queue.push_back(Queued { seq, msg });
+        if fast_forward {
+            // Merged with the fast-forwards queued after the last vote job (none is moved
+            // across a vote), so the queue stays bounded when the worker stalls on an
+            // `[ha_mesh]` standby (one fast-forward plus one replicated-safety reload per
+            // block) without losing the dominating lock.
+            let (from, end) = (after_last_vote_job(&st.queue), st.queue.len());
+            merge_fast_forwards(&mut st.queue, from, end, &self.local_keys);
+        }
         // Published under the queue lock so the gauge never goes backwards.
         self.telemetry
             .set_finalizer_vote_queue(st.queue.len() as u64);
@@ -868,6 +1012,7 @@ pub(crate) mod tests {
 
     use antelope_finality::{
         BlsSecretKey, FileSafetyStore, FinalizerSafetyInfo, FinalizerVoteSigner, SafetyStore,
+        bls_sign_vote,
     };
     use antelope_primitives::{BlockSlot, Checksum256, TimingSpec};
     use tempfile::TempDir;
@@ -876,6 +1021,7 @@ pub(crate) mod tests {
     use crate::ha_mesh::fsi_store::FsiReplicateCommand;
     use crate::ha_mesh::{FsiReplicationDispatcher, FsiSyncMode, ManualClock};
     use crate::monitor::TelemetryInit;
+    use crate::producer::SavannaForkTree;
     use crate::producer::tests::{build_genesis_state, sign_empty_child};
 
     pub(crate) fn telemetry() -> Arc<TelemetryHub> {
@@ -1585,6 +1731,291 @@ pub(crate) mod tests {
         assert_eq!(
             classify_vote_failure(&io("failed to create safety directory: denied")),
             "io"
+        );
+    }
+
+    /// Genesis plus `len` empty children (#101 ..) with a fork tree, where each child from
+    /// #102 on carries a strong QC (`fin_sks[0]`, `fin_sks[1]`) on its parent, so the lock a
+    /// fast-forward to block #n reaches is #n-1. Returns the QC on each block but the last.
+    fn qc_chain(
+        len: u32,
+    ) -> (
+        SavannaBlockHeaderState,
+        Vec<Arc<SavannaBlockHeaderState>>,
+        Vec<Qc>,
+        Vec<BlsSecretKey>,
+        SavannaForkTree,
+    ) {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _) = build_genesis_state();
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+        let (mut blocks, mut qcs) = (Vec::new(), Vec::new());
+        let (mut parent, mut valid) = (gen_hs.clone(), gen_valid);
+        for i in 1..=len {
+            let qc = (i > 1).then(|| {
+                let qc = strong_qc(&mut tree, &parent, &[&fin_sks[0], &fin_sks[1]]);
+                qcs.push(qc.clone());
+                qc
+            });
+            let (hs, v, raw) = sign_empty_child(
+                &parent,
+                BlockSlot(100 + i),
+                &sk_a,
+                qc.clone(),
+                &valid,
+                &timing,
+            );
+            tree.record_applied_block(hs.clone(), v.clone(), raw, qc.as_ref())
+                .unwrap();
+            blocks.push(Arc::new(hs.clone()));
+            parent = hs;
+            valid = v;
+        }
+        (gen_hs, blocks, qcs, fin_sks, tree)
+    }
+
+    /// Strong QC on `hs` signed by exactly `signers`.
+    fn strong_qc(
+        tree: &mut SavannaForkTree,
+        hs: &SavannaBlockHeaderState,
+        signers: &[&BlsSecretKey],
+    ) -> Qc {
+        for sk in signers {
+            tree.ingest_vote(&FinalityVoteMessage {
+                block_id: hs.block_id(),
+                strong: true,
+                finalizer_key: sk.public_key(),
+                sig: bls_sign_vote(sk, &hs.strong_digest(), true).unwrap(),
+            })
+            .unwrap();
+        }
+        let qc = tree
+            .get_qc_data(&hs.block_id())
+            .unwrap()
+            .expect("strong QC formed");
+        assert!(qc.is_strong());
+        qc
+    }
+
+    /// Fast-forward-only job from the strong `qc` on `target` (a block carrying that QC).
+    fn qc_fast_forward_job(target: &SavannaBlockHeaderState, qc: &Qc) -> FinalizerJob {
+        FinalizerJob {
+            block_num: target.block_num() + 1,
+            latest_hs: None,
+            received_qc: Some(qc.clone()),
+            qc_target_hs: Some(target.clone()),
+            mode: FinalizerJobMode::FastForwardOnly,
+        }
+    }
+
+    /// ACKs every quorum replication until the worker is idle.
+    fn ack_until_idle(worker: &FinalizerWorker, leader: &mut LeaderStore) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !worker.wait_idle(Duration::from_millis(10)) {
+            assert!(Instant::now() < deadline, "worker did not become idle");
+            while let Ok(cmd) = leader.replication.try_recv() {
+                ack(cmd);
+            }
+        }
+    }
+
+    /// Each key's persisted safety record is at `(lock, last_vote)`, and so is its in-memory
+    /// one: the fast-forwards in `below` (lower than the record of every key they hold) change
+    /// nothing, so they neither persist nor wait for a replication ACK.
+    fn assert_safety_reached(
+        worker: &FinalizerWorker,
+        leader: &mut LeaderStore,
+        expected: &[(
+            &BlsSecretKey,
+            &SavannaBlockHeaderState,
+            &SavannaBlockHeaderState,
+        )],
+        below: Vec<FinalizerJob>,
+    ) {
+        for (key, lock, last_vote) in expected {
+            let fsi = leader
+                .store
+                .load(&key.public_key())
+                .unwrap()
+                .expect("fast-forwarded record on disk");
+            assert_eq!(
+                (fsi.lock.unwrap().block_id, fsi.last_vote.unwrap().block_id),
+                (lock.block_id(), last_vote.block_id()),
+                "persisted lock and last vote"
+            );
+        }
+        for job in below {
+            worker.submit(job);
+            assert!(
+                worker.wait_idle(Duration::from_secs(10)),
+                "the in-memory safety info lags the persisted one"
+            );
+            assert!(leader.replication.try_recv().is_err());
+        }
+    }
+
+    /// Spawns a leader worker for `keys` and stalls it on the quorum replication of a
+    /// fast-forward to #102 (lock #101, QC held by `fin_sks[0]`, which `keys` must start with);
+    /// returns the pending replication.
+    fn stalled_leader_worker(
+        gen_hs: &SavannaBlockHeaderState,
+        blocks: &[Arc<SavannaBlockHeaderState>],
+        qcs: &[Qc],
+        keys: Vec<BlsSecretKey>,
+        capacity: usize,
+    ) -> (LeaderStore, FinalizerWorker, FsiReplicateCommand) {
+        let mut leader = leader_store();
+        let pool = FinalizerVoterPool::new_with_store(leader.store.clone(), gen_hs, keys).unwrap();
+        let (worker, _gossip, _hub) = spawn_worker(pool, leader.gate.clone(), capacity);
+        worker.submit(qc_fast_forward_job(&blocks[1], &qcs[1]));
+        let stalled = leader
+            .replication
+            .blocking_recv()
+            .expect("replication of the fast-forward to #102");
+        (leader, worker, stalled)
+    }
+
+    /// A stalled `[ha_mesh]` standby gets the head's fast-forward (QC on #105, lock #104) and
+    /// then a fork block's fast-forward from a QC on a lower target (#103, lock #102). Before
+    /// the fix the newest fast-forward replaced the queued one, so the key's lock from its
+    /// strong vote on #105 was never applied (nor persisted), and a promotion would have voted
+    /// with a lower lock than the one the key already committed to. Spring runs every
+    /// fast-forward, and the lock only ever rises.
+    #[test]
+    fn prr069_merged_fast_forwards_keep_the_dominating_lock() {
+        let (gen_hs, blocks, qcs, fin_sks, mut tree) = qc_chain(5);
+        let qc105 = strong_qc(&mut tree, &blocks[4], &[&fin_sks[0], &fin_sks[1]]);
+        let (mut leader, worker, stalled) = stalled_leader_worker(
+            &gen_hs,
+            &blocks,
+            &qcs,
+            vec![fin_sks[0].clone()],
+            FINALIZER_VOTE_QUEUE_CAPACITY,
+        );
+
+        worker.submit(qc_fast_forward_job(&blocks[4], &qc105));
+        worker.submit(qc_fast_forward_job(&blocks[2], &qcs[2]));
+        assert_eq!(lock(&worker.shared.state).queue.len(), 1, "merged");
+        ack(stalled);
+        ack_until_idle(&worker, &mut leader);
+
+        assert_safety_reached(
+            &worker,
+            &mut leader,
+            &[(&fin_sks[0], &blocks[3], &blocks[4])],
+            vec![qc_fast_forward_job(&blocks[2], &qcs[2])],
+        );
+    }
+
+    /// A merge keeps the dominating fast-forward per local key: a higher QC that does not hold
+    /// the key's strong vote (its leader died before voting) changes nothing for the key, so
+    /// it must not replace the lower one that does.
+    #[test]
+    fn prr069_merged_fast_forwards_keep_each_keys_dominating_lock() {
+        let (gen_hs, blocks, qcs, fin_sks, mut tree) = qc_chain(5);
+        let qc105_without_key = strong_qc(&mut tree, &blocks[4], &[&fin_sks[1], &fin_sks[2]]);
+        let (mut leader, worker, stalled) = stalled_leader_worker(
+            &gen_hs,
+            &blocks,
+            &qcs,
+            vec![fin_sks[0].clone()],
+            FINALIZER_VOTE_QUEUE_CAPACITY,
+        );
+
+        worker.submit(qc_fast_forward_job(&blocks[2], &qcs[2]));
+        worker.submit(qc_fast_forward_job(&blocks[4], &qc105_without_key));
+        assert_eq!(lock(&worker.shared.state).queue.len(), 1, "merged");
+        ack(stalled);
+        ack_until_idle(&worker, &mut leader);
+
+        assert_safety_reached(
+            &worker,
+            &mut leader,
+            &[(&fin_sks[0], &blocks[1], &blocks[2])],
+            vec![qc_fast_forward_job(&blocks[1], &qcs[1])],
+        );
+    }
+
+    /// With several local keys a merge keeps one fast-forward per key: here the lower QC holds
+    /// only the first key's strong vote and the higher one only the second key's, so both are
+    /// kept and each key reaches its own lock.
+    #[test]
+    fn prr069_merged_fast_forwards_keep_one_job_per_local_key() {
+        let (gen_hs, blocks, qcs, fin_sks, mut tree) = qc_chain(5);
+        let qc105_second_key = strong_qc(&mut tree, &blocks[4], &[&fin_sks[1], &fin_sks[2]]);
+        let (mut leader, worker, stalled) = stalled_leader_worker(
+            &gen_hs,
+            &blocks,
+            &qcs,
+            vec![fin_sks[0].clone(), fin_sks[2].clone()],
+            FINALIZER_VOTE_QUEUE_CAPACITY,
+        );
+
+        worker.submit(qc_fast_forward_job(&blocks[2], &qcs[2]));
+        worker.submit(qc_fast_forward_job(&blocks[4], &qc105_second_key));
+        worker.submit(qc_fast_forward_job(&blocks[3], &qcs[3]));
+        let queued: Vec<u32> = lock(&worker.shared.state)
+            .queue
+            .iter()
+            .map(|q| match &q.msg {
+                Message::Job { job, .. } => job.block_num,
+                Message::ReloadSafety { .. } => 0,
+            })
+            .collect();
+        // The first key's dominating job (#104) and the second key's (#105), highest first.
+        assert_eq!(queued, vec![106, 105]);
+        ack(stalled);
+        ack_until_idle(&worker, &mut leader);
+
+        assert_safety_reached(
+            &worker,
+            &mut leader,
+            &[
+                (&fin_sks[0], &blocks[2], &blocks[3]),
+                (&fin_sks[2], &blocks[3], &blocks[4]),
+            ],
+            vec![
+                qc_fast_forward_job(&blocks[2], &qcs[2]),
+                qc_fast_forward_job(&blocks[4], &qc105_second_key),
+            ],
+        );
+    }
+
+    /// The fast-forwards left in front of an evicted vote job are merged with the same rule:
+    /// the dominating one is kept, not the newest.
+    #[test]
+    fn prr069_evicting_a_vote_job_keeps_the_dominating_fast_forward() {
+        const CAPACITY: usize = 2;
+        let (gen_hs, blocks, qcs, fin_sks, mut tree) = qc_chain(5);
+        let qc105 = strong_qc(&mut tree, &blocks[4], &[&fin_sks[0], &fin_sks[1]]);
+        let (mut leader, worker, stalled) =
+            stalled_leader_worker(&gen_hs, &blocks, &qcs, vec![fin_sks[0].clone()], CAPACITY);
+        // The vote jobs below only fast-forward (they carry no QC), so they change nothing.
+        worker.set_voting_paused(true);
+
+        worker.submit(qc_fast_forward_job(&blocks[4], &qc105));
+        worker.submit(vote_job(&blocks[0]));
+        worker.submit(qc_fast_forward_job(&blocks[2], &qcs[2]));
+        worker.submit(vote_job(&blocks[1]));
+        // Evicts the vote on #101: both fast-forwards now sit in front of the vote on #102.
+        worker.submit(vote_job(&blocks[2]));
+        let queued: Vec<(u32, bool)> = lock(&worker.shared.state)
+            .queue
+            .iter()
+            .map(|q| match &q.msg {
+                Message::Job { job, .. } => (job.block_num, job.mode == FinalizerJobMode::Vote),
+                Message::ReloadSafety { .. } => (0, false),
+            })
+            .collect();
+        assert_eq!(queued, vec![(106, false), (102, true), (103, true)]);
+        ack(stalled);
+        ack_until_idle(&worker, &mut leader);
+
+        assert_safety_reached(
+            &worker,
+            &mut leader,
+            &[(&fin_sks[0], &blocks[3], &blocks[4])],
+            vec![qc_fast_forward_job(&blocks[2], &qcs[2])],
         );
     }
 }
