@@ -210,11 +210,17 @@ pub struct NetNodeConfig {
     /// `ANTELOPE_MPC_VAULT_PASSPHRASE` env var if empty).
     #[serde(default)]
     pub vault_passphrase: String,
-    /// Optional `antelope-node` HTTP RPC URL for auto Savanna light-client bootstrap & sync.
+    /// Optional `antelope-node` HTTP RPC URL for Savanna light-client bootstrap & block header
+    /// sync. Always requires a pinned [`Self::trust_anchor`]. When `bootstrap_json_path` is also
+    /// configured and exists on disk, initial bootstrap loads from that local file (strictly
+    /// verified against `trust_anchor`) while `antelope_rpc_url` continues to serve subsequent
+    /// block header catch-up.
     #[serde(default)]
     pub antelope_rpc_url: Option<String>,
-    /// Optional local bootstrap JSON file path (alternative to `antelope_rpc_url` for offline/devnet
-    /// tests). Must contain a `chain_id`; it is operator-supplied and therefore trusted as an anchor.
+    /// Optional local bootstrap JSON file path (used offline or alongside `antelope_rpc_url` so
+    /// late-starting committee members can bootstrap from a shared older `[trust_anchor]` even
+    /// after the RPC node's `LightProofCache` has rolled past `trust_anchor.block_num`). Must
+    /// contain a `chain_id`, and is strictly verified against `trust_anchor` whenever set.
     #[serde(default)]
     pub bootstrap_json_path: Option<String>,
     /// Where the verified light-client head is persisted and resumed from on restart
@@ -235,8 +241,9 @@ pub struct NetNodeConfig {
     /// submit finalized `SavannaActionProof` envelopes (every peer verifies the proof itself).
     #[serde(default)]
     pub public_observe_and_sign: bool,
-    /// Pinned light-client trust anchor. Required when bootstrapping from `antelope_rpc_url`; when
-    /// set together with `bootstrap_json_path` the local file must match it too.
+    /// Pinned light-client trust anchor. Required whenever `antelope_rpc_url` is set (even if
+    /// `bootstrap_json_path` is also configured); when set together with `bootstrap_json_path`,
+    /// the local file must strictly match it too.
     #[serde(default)]
     pub trust_anchor: Option<TrustAnchor>,
     /// Full committee peer directory (must include all `n` participants in ascending ID order).
@@ -1482,8 +1489,12 @@ fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<Node
 
 /// Bootstraps the embedded light client, in order of preference:
 /// 1. previously verified state persisted at `state_path` (never rolled back behind the anchor);
-/// 2. `antelope_rpc_url`, accepted only if it matches the pinned `trust_anchor`;
-/// 3. the operator-supplied `bootstrap_json_path` (checked against `trust_anchor` if set).
+/// 2. the operator-supplied `bootstrap_json_path` when configured and present on disk (strictly
+///    checked against `trust_anchor` whenever set, so late-starting committee members can
+///    bootstrap from a shared older anchor even after `antelope_rpc_url`'s `LightProofCache` has
+///    rolled past `trust_anchor.block_num`, then catch up over RPC);
+/// 3. `antelope_rpc_url`, accepted only if it matches the pinned `trust_anchor` (also used as
+///    fallback if `bootstrap_json_path` is unset or not present on disk).
 fn init_observer(
     config: &NetNodeConfig,
     obs_cfg: ObserverConfig,
@@ -1526,16 +1537,26 @@ fn init_observer(
         }
         return Ok(Some(obs));
     }
-    if let (Some(url), Some(a)) = (rpc_url, anchor) {
-        return SavannaMpcObserver::bootstrap_from_http(obs_cfg, url, a).map(Some);
-    }
     if let Some(path) = boot_path {
-        let raw = read_bounded_file(Path::new(path))?;
-        return match anchor {
-            Some(a) => SavannaMpcObserver::from_pinned_bootstrap_json(obs_cfg, &raw, a),
-            None => SavannaMpcObserver::from_bootstrap_json(obs_cfg, &raw),
+        let p = Path::new(path);
+        if p.exists() || rpc_url.is_none() {
+            let raw = read_bounded_file(p)?;
+            return match anchor {
+                Some(a) => SavannaMpcObserver::from_pinned_bootstrap_json(obs_cfg, &raw, a),
+                None => SavannaMpcObserver::from_bootstrap_json(obs_cfg, &raw),
+            }
+            .map(Some);
         }
-        .map(Some);
+    }
+    if let (Some(url), Some(a)) = (rpc_url, anchor) {
+        return SavannaMpcObserver::bootstrap_from_http(obs_cfg, url, a)
+            .map(Some)
+            .map_err(|e| match boot_path {
+                Some(path) => MpcError::Observer(format!(
+                    "bootstrap_json_path {path} not found and RPC bootstrap failed: {e}"
+                )),
+                None => e,
+            });
     }
     Ok(None)
 }
@@ -1801,8 +1822,9 @@ impl MpcNetNode {
     /// Starts the encrypted P2P peer server and HTTP control API for `config`.
     ///
     /// Automatically loads an existing encrypted vault from `config.vault_path` if present and
-    /// bootstraps the embedded Savanna light client (persisted state first, then the pinned
-    /// `trust_anchor` over `config.antelope_rpc_url`, then `config.bootstrap_json_path`).
+    /// bootstraps the embedded Savanna light client (persisted state first, then
+    /// `config.bootstrap_json_path` when present on disk, then the pinned `trust_anchor` over
+    /// `config.antelope_rpc_url`).
     ///
     /// Refuses to start unless mutating HTTP routes are protected by an `admin_token`, or the
     /// operator explicitly opted into `insecure_unauthenticated_admin` on a loopback listener.
@@ -8142,6 +8164,159 @@ mod tests {
         let back: NetNodeConfig = toml::from_str(&text).unwrap();
         assert_eq!(back.trust_anchor, cfg.trust_anchor);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prr070_bootstrap_json_path_preferred_over_stale_rpc_with_strict_anchor_pinning() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = test_dir("boot-precedence");
+        let chain_id = Checksum256([0x4c; 32]);
+        let mut devnet = SavannaDevnet::new(chain_id).unwrap();
+        let anchor_100 = TrustAnchor::from_bootstrap_json(&devnet.genesis_bootstrap_json).unwrap();
+        assert_eq!(anchor_100.block_num, 100);
+
+        // Produce block #101 and export a valid bootstrap at #101 to simulate an RPC node whose
+        // LightProofCache has rolled past the committee's shared pinned trust_anchor (#100).
+        let mut obs_101 = SavannaMpcObserver::from_bootstrap_json(
+            ObserverConfig::default_for_chain(chain_id),
+            &devnet.genesis_bootstrap_json,
+        )
+        .unwrap();
+        let b101 = devnet.produce_block(Vec::new(), true).unwrap();
+        obs_101
+            .apply_signed_block_bytes(&b101.raw_signed_block)
+            .unwrap();
+        let rpc_bootstrap_101 = obs_101.export_state_json().unwrap();
+        let anchor_101 = TrustAnchor::from_bootstrap_json(&rpc_bootstrap_101).unwrap();
+        assert_eq!(anchor_101.block_num, 101);
+
+        // Local mock RPC server always serving the newer #101 bootstrap.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let rpc_hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let hits_bg = Arc::clone(&rpc_hits);
+        let body_bg = rpc_bootstrap_101.clone();
+        let server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_bg.len(),
+                            body_bg
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let boot_100 = dir.join("bootstrap_100.json");
+        fs::write(&boot_100, &devnet.genesis_bootstrap_json).unwrap();
+        let boot_101 = dir.join("bootstrap_101.json");
+        fs::write(&boot_101, &rpc_bootstrap_101).unwrap();
+
+        // 1. Both antelope_rpc_url (serving #101) AND bootstrap_json_path (serving pinned #100)
+        //    configured with trust_anchor=#100 -> succeeds from bootstrap_json_path without hitting
+        //    RPC, persists state, and keeps antelope_rpc_url available for subsequent sync.
+        let mut cfg = test_config(&dir);
+        cfg.antelope_rpc_url = Some(format!("http://{rpc_addr}"));
+        cfg.bootstrap_json_path = Some(boot_100.to_string_lossy().into_owned());
+        cfg.trust_anchor = Some(anchor_100.clone());
+        let ctx = build_context(cfg.clone(), AdminAuth::Token(TOKEN.into()))
+            .expect("bootstrap_json_path matching pinned trust_anchor must succeed even when RPC serves a newer block");
+        let head = lock_state(&ctx)
+            .observer
+            .as_ref()
+            .map(|o| o.status().head_block_num);
+        assert_eq!(head, Some(100));
+        assert_eq!(rpc_hits.load(Ordering::SeqCst), 0);
+        assert!(ctx.observer_state_path.exists());
+        drop(ctx);
+
+        // 2. Security invariant: trust_anchor is STILL mandatory whenever antelope_rpc_url is set,
+        //    even when bootstrap_json_path is also configured.
+        let dir_no_anchor = test_dir("boot-precedence-no-anchor");
+        let mut no_anchor_cfg = test_config(&dir_no_anchor);
+        no_anchor_cfg.antelope_rpc_url = Some(format!("http://{rpc_addr}"));
+        no_anchor_cfg.bootstrap_json_path = Some(boot_100.to_string_lossy().into_owned());
+        no_anchor_cfg.trust_anchor = None;
+        let err = build_context(no_anchor_cfg, AdminAuth::Token(TOKEN.into()))
+            .err()
+            .expect("antelope_rpc_url without trust_anchor must still fail closed");
+        assert!(err.to_string().contains("trust_anchor"), "{err}");
+
+        // 3. Security invariant: a local bootstrap_json_path that does NOT match trust_anchor
+        //    fails closed even when antelope_rpc_url is also configured.
+        let dir_mismatch = test_dir("boot-precedence-mismatch");
+        let mut mismatch_cfg = test_config(&dir_mismatch);
+        mismatch_cfg.antelope_rpc_url = Some(format!("http://{rpc_addr}"));
+        mismatch_cfg.bootstrap_json_path = Some(boot_101.to_string_lossy().into_owned());
+        mismatch_cfg.trust_anchor = Some(anchor_100.clone());
+        let err = build_context(mismatch_cfg, AdminAuth::Token(TOKEN.into()))
+            .err()
+            .expect("mismatched local bootstrap_json_path must fail closed against trust_anchor");
+        assert!(err.to_string().contains("trust_anchor"), "{err}");
+
+        // 4. Fallback: when bootstrap_json_path does not exist on disk and RPC serves the pinned
+        //    anchor (#101), init_observer falls back to RPC and succeeds.
+        let dir_rpc_ok = test_dir("boot-precedence-rpc-ok");
+        let mut rpc_ok_cfg = test_config(&dir_rpc_ok);
+        rpc_ok_cfg.antelope_rpc_url = Some(format!("http://{rpc_addr}"));
+        rpc_ok_cfg.bootstrap_json_path = Some(
+            dir_rpc_ok
+                .join("missing.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        rpc_ok_cfg.trust_anchor = Some(anchor_101);
+        let ctx_rpc = build_context(rpc_ok_cfg, AdminAuth::Token(TOKEN.into()))
+            .expect("missing bootstrap_json_path should fall back to RPC matching trust_anchor");
+        let head_rpc = lock_state(&ctx_rpc)
+            .observer
+            .as_ref()
+            .map(|o| o.status().head_block_num);
+        assert_eq!(head_rpc, Some(101));
+        assert_eq!(rpc_hits.load(Ordering::SeqCst), 1);
+
+        // 5. Fallback failure: missing bootstrap_json_path + RPC serving a different block (#101
+        //    vs pinned #100) fails closed with both context details.
+        let dir_rpc_err = test_dir("boot-precedence-rpc-err");
+        let mut rpc_err_cfg = test_config(&dir_rpc_err);
+        rpc_err_cfg.antelope_rpc_url = Some(format!("http://{rpc_addr}"));
+        rpc_err_cfg.bootstrap_json_path = Some(
+            dir_rpc_err
+                .join("missing.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        rpc_err_cfg.trust_anchor = Some(anchor_100);
+        let err = build_context(rpc_err_cfg, AdminAuth::Token(TOKEN.into()))
+            .err()
+            .expect("missing bootstrap_json_path with mismatched RPC must fail closed");
+        assert!(err.to_string().contains("bootstrap_json_path"), "{err}");
+        assert!(err.to_string().contains("trust_anchor"), "{err}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_no_anchor);
+        let _ = fs::remove_dir_all(&dir_mismatch);
+        let _ = fs::remove_dir_all(&dir_rpc_ok);
+        let _ = fs::remove_dir_all(&dir_rpc_err);
     }
 
     // ------------------------------- PRR-072 -------------------------------

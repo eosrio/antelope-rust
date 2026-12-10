@@ -86,7 +86,15 @@ finalizer_policy_digest = "4f8a..."
 finality_digest = "9c3d..."
 ```
 
-All operators verify and embed the identical `[trust_anchor]` table in their node configs.
+All operators verify and embed the identical `[trust_anchor]` table in their node configs — and **keep/distribute the verified `bootstrap.json` file** alongside it (configured via `bootstrap_json_path`). Because an `antelope-node`'s `LightProofCache` only serves the most recent ~512 blocks (~100 s on 200 ms Alcor Testnet), a committee member starting minutes later will otherwise see an RPC `get_light_bootstrap` mismatch against the shared older `[trust_anchor]`.
+
+### Observer Bootstrap Precedence (`init_observer`)
+
+On startup, `antelope-mpc node` initializes the embedded Savanna light client in the following order (while always requiring `[trust_anchor]` whenever `antelope_rpc_url` is configured):
+
+1. **Persisted verified state (`observer_state_path`):** Resumes from `<vault_path>.observer.json` if present (refusing any state whose head is older than `trust_anchor.block_num`).
+2. **Local `bootstrap_json_path` (when configured and present on disk):** Loads the initial bootstrap locally and **strictly verifies it against `[trust_anchor]`** (if set). This lets late-starting nodes bootstrap cleanly against a shared older anchor and then catch up to chain head over `antelope_rpc_url`.
+3. **HTTP RPC (`antelope_rpc_url`):** Fetches `/v1/chain/get_light_bootstrap` at `trust_anchor.block_num` and strictly verifies every `[trust_anchor]` field (used when `bootstrap_json_path` is unset or not present on disk).
 
 ---
 
@@ -160,8 +168,12 @@ public_observe_and_sign = true
 # Optional: verified light-client head persistence path (defaults to <vault_path>.observer.json)
 observer_state_path = "/var/lib/antelope-mpc/node1.observer.json"
 
-# Savanna HTTP RPC for light-client bootstrap & block header sync (requires [trust_anchor])
+# Savanna HTTP RPC for block header sync & fallback light-client bootstrap (requires [trust_anchor])
 antelope_rpc_url = "https://alcor-rpc.example.net"
+
+# Recommended: shared verified bootstrap JSON matching [trust_anchor] (preferred over RPC on cold
+# start so late-starting nodes bootstrap cleanly even after the RPC LightProofCache rolls past it)
+bootstrap_json_path = "/var/lib/antelope-mpc/bootstrap.json"
 
 [trust_anchor]
 block_num = 12345678
