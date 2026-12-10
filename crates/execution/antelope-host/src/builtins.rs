@@ -12,12 +12,12 @@ use antelope_crypto::{
     BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN, CanonicalCheckMode, CryptoBackend,
     DefaultCryptoBackend, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, FNDSA512_PUBLIC_KEY_LEN,
     FNDSA512_SIGNATURE_LEN, FNDSA512_WIRE_SIGNATURE_PAYLOAD_LEN, FNDSA1024_PUBLIC_KEY_LEN,
-    FNDSA1024_SIGNATURE_LEN, FNDSA1024_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA65_PUBLIC_KEY_LEN,
-    MLDSA65_SIGNATURE_LEN, MLDSA65_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA87_PUBLIC_KEY_LEN,
-    MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN,
-    P256_DIGEST_LEN, P256_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN, PublicKey, Signature,
-    fndsa_verify_bytes, lms_verify_bytes, mldsa_any_verify_bytes, recover_k1,
-    recover_k1_uncompressed, recover_r1, verify_ed25519, verify_p256_ecdsa, verify_schnorr_bip340,
+    FNDSA1024_SIGNATURE_LEN, FNDSA1024_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA_MAX_CONTEXT_LEN,
+    MLDSA44_PUBLIC_KEY_LEN, MLDSA44_SIGNATURE_LEN, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
+    MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_DIGEST_LEN,
+    P256_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN, PublicKey, Signature, fndsa_verify_bytes,
+    lms_verify_bytes, mldsa_fips204_verify_bytes, recover_k1, recover_k1_uncompressed, recover_r1,
+    verify_ed25519, verify_p256_ecdsa, verify_schnorr_bip340,
 };
 use antelope_primitives::{
     Checksum256, FcDecode, FcEncode, FcReader, FcWriter, MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN,
@@ -1120,41 +1120,50 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             Some(u64::from(rc as u32))
         }
         IntrinsicId::MldsaVerify => {
-            // FIPS 204 ML-DSA-65 (1952 B pk / 3309 or 3341 B sig) & ML-DSA-87 (2592 B pk / 4627 or 4659 B sig):
-            // env.mldsa_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
-            // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
-            let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-            let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
-            let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
-            if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
-                return Err(HostError::Crypto {
-                    reason: format!(
-                        "mldsa_verify message length {} exceeds cap {MAX_PQ_VERIFY_MESSAGE_LEN}",
-                        msg_r.len()
-                    ),
+            // Cross-client FIPS 204 pure ML-DSA verification (Algorithm 3 with context string),
+            // aligned bit-for-bit with Spring C++ (`alcor-chain` `MLDSA_VERIFY`):
+            //   env.mldsa_verify(msg_ptr, msg_len, ctx_ptr, ctx_len,
+            //                    sig_ptr, sig_len, pub_ptr, pub_len) -> i32
+            //
+            // Parameter set follows strictly from raw FIPS 204 Table 2 sizes (no key_hint):
+            //   - ML-DSA-44: 1312 B pub / 2420 B sig
+            //   - ML-DSA-65: 1952 B pub / 3309 B sig
+            //   - ML-DSA-87: 2592 B pub / 4627 B sig
+            //
+            // Consensus rules:
+            //   - Span bounds checked via GuardPageSemantics::validate_span (OOB or missing
+            //     memory traps, including len==0 with ptr > mem_len).
+            //   - Non-empty overlapping spans trap (`core_precondition` / `check_no_aliasing`).
+            //   - Returns `0` if valid, `-1` if invalid, wrong sizes, `ctx_len > 255`, or
+            //     `msg_len > 64 KiB` (never traps on oversized msg/ctx or mismatched sizes).
+            if args.len() < 8 {
+                return Err(HostError::Execution {
+                    reason: format!("mldsa_verify requires 8 arguments, got {}", args.len()),
                 });
             }
+            let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let ctx_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let sig_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            let pub_r = GuardPageSemantics::validate_span(view, args[6] as u32, args[7] as u32, 1)?;
+            check_no_aliasing(&[&msg_r, &ctx_r, &sig_r, &pub_r])?;
+            if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN || ctx_r.len() > MLDSA_MAX_CONTEXT_LEN {
+                return Ok(Some(Some(u64::from((-1i32) as u32))));
+            }
+            let valid_dims = matches!(
+                (pub_r.len(), sig_r.len()),
+                (MLDSA44_PUBLIC_KEY_LEN, MLDSA44_SIGNATURE_LEN)
+                    | (MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN)
+                    | (MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN)
+            );
+            if !valid_dims {
+                return Ok(Some(Some(u64::from((-1i32) as u32))));
+            }
+            let ok = mldsa_fips204_verify_bytes(&mem[pub_r], &mem[msg_r], &mem[ctx_r], &mem[sig_r])
+                .unwrap_or(false);
             backend
                 .check_deadline()
                 .map_err(|_| HostError::DeadlineExceeded)?;
-            let valid_dims = match pk_r.len() {
-                MLDSA65_PUBLIC_KEY_LEN => {
-                    sig_r.len() == MLDSA65_SIGNATURE_LEN
-                        || sig_r.len() == MLDSA65_WIRE_SIGNATURE_PAYLOAD_LEN
-                }
-                MLDSA87_PUBLIC_KEY_LEN => {
-                    sig_r.len() == MLDSA87_SIGNATURE_LEN
-                        || sig_r.len() == MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN
-                }
-                _ => false,
-            };
-            if !valid_dims {
-                Some(0)
-            } else {
-                let ok =
-                    mldsa_any_verify_bytes(&mem[pk_r], &mem[msg_r], &mem[sig_r]).unwrap_or(false);
-                Some(u64::from(ok))
-            }
+            Some(if ok { 0 } else { u64::from((-1i32) as u32) })
         }
         IntrinsicId::FndsaVerify => {
             // Draft FIPS 206 FN-DSA-512 (897 B pk / 666 or 698 B sig) & FN-DSA-1024 (1793 B pk / 1280 or 1312 B sig):
@@ -1234,18 +1243,22 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
     Ok(Some(res))
 }
 
-/// Dispatches Modern Execution Profile `(0, 1)` cross-chain cryptographic verification intrinsics
+/// Dispatches cross-chain cryptographic verification intrinsics
 /// (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
 ///
-/// Callers MUST verify [`crate::ActivationGate::ModernCryptoV1`] is active before invoking this
-/// dispatcher (enforced by [`crate::HostRuntime`]).
+/// Callers MUST verify activation gating before invoking this dispatcher (enforced by
+/// [`crate::HostRuntime`]).
 ///
 /// Semantics:
-/// - Returns `Ok(Some(Some(1)))` on a valid signature.
-/// - Returns `Ok(Some(Some(0)))` on a cryptographically invalid, tampered, wrong-length,
-///   high-S (P-256), off-curve, or small-order key/signature.
-/// - Returns `Err(HostError::Pointer(_))` on out-of-bounds linear memory pointers or missing
-///   memory section, and `Err(HostError::Crypto { .. })` on oversized message buffer cap breach.
+/// - `ed25519_verify(msg_ptr, msg_len, sig_ptr, sig_len, pub_ptr, pub_len) -> i32`:
+///   aligned bit-for-bit with Spring C++ (`alcor-chain` `crypto.cpp:228-235`):
+///   enforces `core_precondition` no-aliasing on non-empty spans, returns **`0`** on a valid
+///   strict Ed25519 signature and **`-1`** (`u64::from((-1i32) as u32)`) on invalid signature,
+///   wrong sizes, small-order/non-canonical encodings, or `msg_len > 64 KiB` (never traps on
+///   oversized messages).
+/// - `schnorr_bip340_verify` / `p256_verify`:
+///   return `1` on valid, `0` on invalid/wrong-length/high-S/off-curve, and trap on OOB pointers
+///   or oversized `schnorr_bip340_verify` message buffer (`> 64 KiB`).
 #[inline(never)]
 pub fn try_dispatch_modern_crypto<B: HostBackend>(
     symbol: &str,
@@ -1270,25 +1283,22 @@ pub fn try_dispatch_modern_crypto<B: HostBackend>(
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
 
-    let ok = match symbol {
-        "ed25519_verify" => {
-            if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
-                return Err(HostError::Crypto {
-                    reason: format!(
-                        "ed25519_verify message length {} exceeds cap {MAX_MODERN_CRYPTO_MESSAGE_LEN}",
-                        first_r.len()
-                    ),
-                });
-            }
-            backend
-                .check_deadline()
-                .map_err(|_| HostError::DeadlineExceeded)?;
-            if sig_r.len() != ED25519_SIGNATURE_LEN || pub_r.len() != ED25519_PUBLIC_KEY_LEN {
-                false
-            } else {
-                verify_ed25519(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
-            }
+    if symbol == "ed25519_verify" {
+        check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
+        if sig_r.len() != ED25519_SIGNATURE_LEN
+            || pub_r.len() != ED25519_PUBLIC_KEY_LEN
+            || first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN
+        {
+            return Ok(Some(Some(u64::from((-1i32) as u32))));
         }
+        let ok = verify_ed25519(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false);
+        backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+        return Ok(Some(Some(if ok { 0 } else { u64::from((-1i32) as u32) })));
+    }
+
+    let ok = match symbol {
         "schnorr_bip340_verify" => {
             if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
                 return Err(HostError::Crypto {
@@ -1850,7 +1860,9 @@ mod tests {
         let alice = Name::from_str("alice").unwrap();
         let backend = InMemoryHostBackend::new(alice);
 
-        // 1. ML-DSA-87 valid + tampered + wrong length + OOB trap.
+        // 1. ML-DSA-87 valid (0) + tampered (-1) + context ("ZOND") + wrong ctx (-1)
+        //    + ctx > 255 (-1) + aliasing trap + OOB trap (incl. 0-len OOB!).
+        let rc_fail = u64::from((-1i32) as u32);
         let mldsa_sk = MlDsaSecretKey::generate_from_seed(&[0x42u8; 32]);
         let mldsa_pk = mldsa_sk.public_key();
         let msg = b"antelope-cnsa2-host-mldsa";
@@ -1859,6 +1871,7 @@ mod tests {
         let mut mem = vec![0u8; 65_536];
         let view = LinearMemoryView::with_bytes(mem.len() as u32);
         let msg_ptr = 64u32;
+        let ctx_ptr = 512u32;
         let sig_ptr = 1024u32;
         let pk_ptr = 8192u32;
         mem[msg_ptr as usize..msg_ptr as usize + msg.len()].copy_from_slice(msg);
@@ -1867,11 +1880,14 @@ mod tests {
         mem[pk_ptr as usize..pk_ptr as usize + mldsa_pk.as_bytes().len()]
             .copy_from_slice(mldsa_pk.as_bytes());
 
+        // Empty context (ctx_ptr = 0, ctx_len = 0) and exact end-of-memory boundary (ctx_ptr = 65536, ctx_len = 0) both return 0.
         let valid = try_dispatch_crypto(
             "mldsa_verify",
             &[
                 u64::from(msg_ptr),
                 msg.len() as u64,
+                0,
+                0,
                 u64::from(sig_ptr),
                 sig.as_bytes().len() as u64,
                 u64::from(pk_ptr),
@@ -1882,15 +1898,129 @@ mod tests {
             &backend,
         )
         .expect("mldsa_verify dispatch");
-        assert_eq!(valid, Some(Some(1)));
+        assert_eq!(valid, Some(Some(0)));
 
-        // Flip 1 byte in signature -> returns 0 (invalid).
+        let valid_end_boundary = try_dispatch_crypto(
+            "mldsa_verify",
+            &[
+                u64::from(msg_ptr),
+                msg.len() as u64,
+                mem.len() as u64,
+                0,
+                u64::from(sig_ptr),
+                sig.as_bytes().len() as u64,
+                u64::from(pk_ptr),
+                mldsa_pk.as_bytes().len() as u64,
+            ],
+            &mut mem,
+            view,
+            &backend,
+        )
+        .expect("mldsa_verify 0-len at mem_len");
+        assert_eq!(valid_end_boundary, Some(Some(0)));
+
+        // 0-length context with ptr == mem_len + 1 traps with Pointer OOB!
+        assert!(matches!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    (mem.len() + 1) as u64,
+                    0,
+                    u64::from(sig_ptr),
+                    sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    mldsa_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            ),
+            Err(HostError::Pointer(_))
+        ));
+
+        // Explicit context string ("ZOND") verifies; wrong context returns -1; ctx_len == 256 returns -1 (no trap).
+        let zond_ctx = b"ZOND";
+        let zond_sig = mldsa_sk
+            .sign_with_context(msg, zond_ctx)
+            .expect("mldsa sign ZOND");
+        mem[ctx_ptr as usize..ctx_ptr as usize + zond_ctx.len()].copy_from_slice(zond_ctx);
+        mem[sig_ptr as usize..sig_ptr as usize + zond_sig.as_bytes().len()]
+            .copy_from_slice(zond_sig.as_bytes());
+        assert_eq!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(ctx_ptr),
+                    zond_ctx.len() as u64,
+                    u64::from(sig_ptr),
+                    zond_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    mldsa_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("mldsa_verify ZOND"),
+            Some(Some(0))
+        );
+        assert_eq!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(ctx_ptr),
+                    256,
+                    u64::from(sig_ptr),
+                    zond_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    mldsa_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("ctx_len=256 returns -1"),
+            Some(Some(rc_fail))
+        );
+
+        // Non-empty aliasing spans trap cleanly (`core_precondition`).
+        assert!(matches!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(msg_ptr),
+                    4,
+                    u64::from(sig_ptr),
+                    zond_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    mldsa_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            ),
+            Err(HostError::Execution { .. })
+        ));
+
+        // Restore uncontextualized sig and flip 1 byte -> returns -1 (invalid).
+        mem[sig_ptr as usize..sig_ptr as usize + sig.as_bytes().len()]
+            .copy_from_slice(sig.as_bytes());
         mem[sig_ptr as usize + 100] ^= 0x01;
         let tampered = try_dispatch_crypto(
             "mldsa_verify",
             &[
                 u64::from(msg_ptr),
                 msg.len() as u64,
+                0,
+                0,
                 u64::from(sig_ptr),
                 sig.as_bytes().len() as u64,
                 u64::from(pk_ptr),
@@ -1901,7 +2031,7 @@ mod tests {
             &backend,
         )
         .expect("tampered mldsa_verify");
-        assert_eq!(tampered, Some(Some(0)));
+        assert_eq!(tampered, Some(Some(rc_fail)));
 
         // Out-of-bounds memory pointer traps cleanly.
         assert!(matches!(
@@ -1910,6 +2040,8 @@ mod tests {
                 &[
                     u64::from(msg_ptr),
                     msg.len() as u64,
+                    0,
+                    0,
                     u64::from(sig_ptr),
                     sig.as_bytes().len() as u64,
                     65_500,
@@ -1965,28 +2097,31 @@ mod tests {
         .expect("tampered lms_verify");
         assert_eq!(lms_bad, Some(Some(0)));
 
-        // Message length > 64 KiB cap rejects with HostError::Crypto.
+        // Message length > 64 KiB cap returns -1 (no trap, matching Spring/alcor-chain).
         let mut big_mem = vec![0u8; 131_072];
         let big_view = LinearMemoryView::with_bytes(big_mem.len() as u32);
-        assert!(matches!(
+        assert_eq!(
             try_dispatch_crypto(
                 "mldsa_verify",
                 &[
                     0,
                     (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64,
+                    70_000,
                     0,
+                    70_000,
                     MLDSA87_SIGNATURE_LEN as u64,
-                    0,
+                    80_000,
                     MLDSA87_PUBLIC_KEY_LEN as u64,
                 ],
                 &mut big_mem,
                 big_view,
                 &backend,
-            ),
-            Err(HostError::Crypto { .. })
-        ));
+            )
+            .expect("oversized mldsa_verify returns -1"),
+            Some(Some(rc_fail))
+        );
 
-        // 3. ML-DSA-65 via env.mldsa_verify (valid + tampered).
+        // 3. ML-DSA-65 via env.mldsa_verify (valid 0 + tampered -1).
         let m65_sk = antelope_crypto::MlDsa65SecretKey::generate_from_seed(&[0x65u8; 32]);
         let m65_pk = m65_sk.public_key();
         let m65_sig = m65_sk.sign(msg).expect("mldsa65 sign");
@@ -2000,6 +2135,8 @@ mod tests {
                 &[
                     u64::from(msg_ptr),
                     msg.len() as u64,
+                    0,
+                    0,
                     u64::from(sig_ptr),
                     m65_sig.as_bytes().len() as u64,
                     u64::from(pk_ptr),
@@ -2010,7 +2147,7 @@ mod tests {
                 &backend,
             )
             .expect("mldsa65 verify"),
-            Some(Some(1))
+            Some(Some(0))
         );
         mem[sig_ptr as usize + 50] ^= 0x01;
         assert_eq!(
@@ -2019,6 +2156,8 @@ mod tests {
                 &[
                     u64::from(msg_ptr),
                     msg.len() as u64,
+                    0,
+                    0,
                     u64::from(sig_ptr),
                     m65_sig.as_bytes().len() as u64,
                     u64::from(pk_ptr),
@@ -2029,7 +2168,7 @@ mod tests {
                 &backend,
             )
             .expect("tampered mldsa65"),
-            Some(Some(0))
+            Some(Some(rc_fail))
         );
 
         // 4. FN-DSA-512 & FN-DSA-1024 via env.fndsa_verify (valid + tampered + wrong dims + cap).

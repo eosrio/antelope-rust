@@ -76,6 +76,11 @@ impl ProfileId {
 /// Exact WebAssembly MVP type signatures for post-quantum `env.*` host intrinsics
 /// (`mldsa_verify`, `lms_verify`, `fndsa_verify`).
 ///
+/// - `mldsa_verify(msg_ptr, msg_len, ctx_ptr, ctx_len, sig_ptr, sig_len, pub_ptr, pub_len) -> i32`
+///   (`0` valid / `-1` invalid, raw FIPS 204 ML-DSA-44/65/87; aligned with `alcor-chain` Spring C++).
+/// - `lms_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32`
+/// - `fndsa_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32`
+///
 /// Never included in `ENV_HOST_SIGNATURES` (exact 197 Spring intrinsics) or [`LegacyProfile`]
 /// unless explicitly enabled via Modern Profile `(0, 1)` or `ChainSpec::extensions.custom_intrinsics`.
 pub const PQ_ENV_HOST_SIGNATURES: [HostFnSignature; 3] = [
@@ -83,6 +88,8 @@ pub const PQ_ENV_HOST_SIGNATURES: [HostFnSignature; 3] = [
         module: "env",
         name: "mldsa_verify",
         params: &[
+            WasmValType::I32,
+            WasmValType::I32,
             WasmValType::I32,
             WasmValType::I32,
             WasmValType::I32,
@@ -302,7 +309,9 @@ impl ExecutionProfile for ModernProfile {
 }
 
 fn is_allowed_extension_for_profile(profile_id: ProfileId, name: &str) -> bool {
-    is_pq_intrinsic(name) || (profile_id.is_modern() && is_modern_crypto_intrinsic(name))
+    is_pq_intrinsic(name)
+        || name == "ed25519_verify"
+        || (profile_id.is_modern() && is_modern_crypto_intrinsic(name))
 }
 
 fn lookup_extension_signature_for_profile(
@@ -313,7 +322,7 @@ fn lookup_extension_signature_for_profile(
     if let Some(sig) = lookup_pq_host_signature(module, name) {
         return Some(sig);
     }
-    if profile_id.is_modern() {
+    if name == "ed25519_verify" || profile_id.is_modern() {
         return lookup_modern_crypto_host_signature(module, name);
     }
     None
@@ -383,21 +392,9 @@ fn validate_module_with_extension_policy(
         return Err(legacy_err);
     }
 
-    // Because extension imports are substituted with `env.k1_recover` below and `k1_recover` is
-    // added to `surrogate_wl`, reject any original `env.k1_recover` import when not whitelisted.
-    if enforce_deploy_caps
-        && !whitelist_set.contains("k1_recover")
-        && decoded
-            .imports
-            .iter()
-            .any(|imp| imp.module == "env" && imp.field == "k1_recover")
-    {
-        return Err(FrontendError::ValidationFailed {
-            reason: "no mapping for imported function env.k1_recover".to_owned(),
-        });
-    }
-
     let mut surrogate = decoded.clone();
+    let mut used_k1_recover_surrogate = false;
+    let mut used_mod_exp_surrogate = false;
     for imp in &mut surrogate.imports {
         if imp.module == "env" && is_allowed_extension_for_profile(profile_id, &imp.field) {
             if enforce_deploy_caps && (imp.field.len() as u32) > config.max_symbol_bytes {
@@ -437,17 +434,57 @@ fn validate_module_with_extension_policy(
                     ),
                 });
             }
-            // Substitute with `k1_recover`, which has the identical `(i32*6) -> i32` signature
-            // and shorter/equal byte length (10 bytes), so `validate_legacy_module` enforces 100%
-            // of Antelope's WasmConfig limits, section bounds, and `apply` export checks verbatim.
-            imp.field = "k1_recover".to_owned();
+            // Substitute with an arity-matching Spring builtin of shorter/equal symbol length so
+            // `validate_legacy_module` enforces 100% of Antelope's WasmConfig limits, section
+            // bounds, and `apply` export checks verbatim:
+            // - `(i32*8) -> i32` (`mldsa_verify`) -> `mod_exp` (7 bytes <= 12 bytes)
+            // - `(i32*6) -> i32` (`lms_verify`, `fndsa_verify`, `ed25519_verify`,
+            //   `schnorr_bip340_verify`, `p256_verify`) -> `k1_recover` (10 bytes)
+            if expected.params.len() == 8 {
+                used_mod_exp_surrogate = true;
+                imp.field = "mod_exp".to_owned();
+            } else {
+                used_k1_recover_surrogate = true;
+                imp.field = "k1_recover".to_owned();
+            }
+        }
+    }
+
+    // Because extension imports are substituted with `env.k1_recover` / `env.mod_exp` above and
+    // those surrogates are added to `surrogate_wl`, reject any original non-whitelisted import of
+    // those exact surrogate symbols before running `validate_legacy_module`.
+    if enforce_deploy_caps {
+        if used_k1_recover_surrogate
+            && !whitelist_set.contains("k1_recover")
+            && decoded
+                .imports
+                .iter()
+                .any(|imp| imp.module == "env" && imp.field == "k1_recover")
+        {
+            return Err(FrontendError::ValidationFailed {
+                reason: "no mapping for imported function env.k1_recover".to_owned(),
+            });
+        }
+        if used_mod_exp_surrogate
+            && !whitelist_set.contains("mod_exp")
+            && decoded
+                .imports
+                .iter()
+                .any(|imp| imp.module == "env" && imp.field == "mod_exp")
+        {
+            return Err(FrontendError::ValidationFailed {
+                reason: "no mapping for imported function env.mod_exp".to_owned(),
+            });
         }
     }
 
     let surrogate_wasm = encode_mvp_module(&surrogate);
     let mut surrogate_wl: Vec<&str> = whitelisted_intrinsics.to_vec();
-    if !surrogate_wl.contains(&"k1_recover") {
+    if used_k1_recover_surrogate && !surrogate_wl.contains(&"k1_recover") {
         surrogate_wl.push("k1_recover");
+    }
+    if used_mod_exp_surrogate && !surrogate_wl.contains(&"mod_exp") {
+        surrogate_wl.push("mod_exp");
     }
     let mut surrogate_cfg = *config;
     // Original `wasm.len()` was already checked against `config.max_module_bytes` above.
@@ -701,10 +738,11 @@ mod tests {
         };
 
         let make_pq_contract = |import_name: &str, bad_sig: bool| -> Vec<u8> {
+            let expected_arity = if import_name == "mldsa_verify" { 8 } else { 6 };
             let pq_params = if bad_sig {
-                vec![WasmValType::I32; 5]
+                vec![WasmValType::I32; expected_arity - 1]
             } else {
-                vec![WasmValType::I32; 6]
+                vec![WasmValType::I32; expected_arity]
             };
             let m = MvpModule {
                 types: vec![
@@ -891,7 +929,7 @@ mod tests {
             imports: vec![
                 MvpFuncImport {
                     module: "env".to_owned(),
-                    field: "mldsa_verify".to_owned(),
+                    field: "lms_verify".to_owned(),
                     type_idx: 0,
                 },
                 MvpFuncImport {
@@ -915,7 +953,7 @@ mod tests {
         let dual_import_wasm = encode_mvp_module(&m);
         let cfg = WasmConfig::SPRING_DEFAULT;
 
-        // Whitelist permits ONLY `mldsa_verify` (NOT `k1_recover`) -> Setcode MUST reject!
+        // Whitelist permits ONLY `lms_verify` (NOT `k1_recover`) -> Setcode MUST reject!
         let modern = ModernProfile;
         let err = modern
             .validate(
@@ -923,7 +961,7 @@ mod tests {
                 &dual_import_wasm,
                 ValidationMode::Setcode,
                 &cfg,
-                &["mldsa_verify"],
+                &["lms_verify"],
             )
             .expect_err("Setcode MUST NOT allow un-whitelisted env.k1_recover via PQ surrogate");
         assert!(
@@ -941,20 +979,20 @@ mod tests {
                     &dual_import_wasm,
                     ValidationMode::Setcode,
                     &cfg,
-                    &["mldsa_verify"],
-                    &["mldsa_verify"],
+                    &["lms_verify"],
+                    &["lms_verify"],
                 )
                 .is_err()
         );
 
-        // Explicitly whitelisting BOTH `mldsa_verify` and `k1_recover` succeeds cleanly.
+        // Explicitly whitelisting BOTH `lms_verify` and `k1_recover` succeeds cleanly.
         modern
             .validate(
                 Checksum256::ZERO,
                 &dual_import_wasm,
                 ValidationMode::Setcode,
                 &cfg,
-                &["mldsa_verify", "k1_recover"],
+                &["lms_verify", "k1_recover"],
             )
             .expect("both whitelisted imports accepted on Modern Profile");
     }
@@ -1024,8 +1062,11 @@ mod tests {
         for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
             let wasm = make_contract(&[(name, sig6.clone(), res1.clone())]);
 
-            // 1. Legacy Profile (0, 0) strictly REJECTS in Setcode and Apply modes,
-            //    even if the caller erroneously includes the name in the whitelist or custom_intrinsics!
+            // 1. Legacy Profile (0, 0) strictly REJECTS via `LegacyProfile::validate` and with
+            //    empty `custom_intrinsics`. For `schnorr_bip340_verify` and `p256_verify`, even
+            //    passing them in `custom_intrinsics` under Legacy (0, 0) is rejected; for
+            //    `ed25519_verify`, an explicit ChainSpec `custom_intrinsics` allowlist (e.g.
+            //    Alcor Testnet genesis) enables it under (0, 0) while non-Alcor specs remain locked.
             for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
                 assert!(
                     legacy
@@ -1048,11 +1089,31 @@ mod tests {
                             mode,
                             &cfg,
                             &modern_200,
-                            &[name],
+                            &[],
                         )
                         .is_err(),
-                    "Legacy (0, 0) must reject ModernCryptoV1 {name} even if passed as custom_intrinsic"
+                    "Legacy (0, 0) with empty custom_intrinsics must reject {name} in {mode:?}"
                 );
+                let custom_res = frontend.validate_for_profile(
+                    ProfileId::LEGACY,
+                    Checksum256::ZERO,
+                    &wasm,
+                    mode,
+                    &cfg,
+                    &modern_200,
+                    &[name],
+                );
+                if name == "ed25519_verify" {
+                    assert!(
+                        custom_res.is_ok(),
+                        "Legacy (0, 0) with explicit custom_intrinsics=[\"ed25519_verify\"] must accept ed25519_verify in {mode:?}"
+                    );
+                } else {
+                    assert!(
+                        custom_res.is_err(),
+                        "Legacy (0, 0) must reject ModernCryptoV1 {name} even if passed as custom_intrinsic"
+                    );
+                }
             }
 
             // 2. Modern Profile (0, 1) REJECTS in Setcode when FEAT_MODERN_CRYPTO_V1 is NOT whitelisted.
@@ -1149,7 +1210,7 @@ mod tests {
         // 6. Surrogate safety: importing modern crypto + k1_recover when k1_recover is NOT whitelisted MUST fail!
         let dual_with_k1 = make_contract(&[
             ("schnorr_bip340_verify", sig6.clone(), res1.clone()),
-            ("k1_recover", sig6, res1),
+            ("k1_recover", sig6.clone(), res1.clone()),
         ]);
         let err = modern
             .validate(
@@ -1163,6 +1224,86 @@ mod tests {
         assert!(
             err.to_string().contains("env.k1_recover"),
             "unexpected error: {err}"
+        );
+
+        // 7. 8-arg `env.mldsa_verify(msg, ctx, sig, pub) -> i32` validation, old 6-arg rejection,
+        //    Legacy (0, 0) custom_intrinsics gating, and `mod_exp` surrogate safety!
+        let sig8 = vec![WasmValType::I32; 8];
+        let mldsa_v8 = make_contract(&[("mldsa_verify", sig8.clone(), res1.clone())]);
+        let mldsa_old6 = make_contract(&[("mldsa_verify", sig6, res1.clone())]);
+        let mut wl_with_mldsa = legacy_197.clone();
+        wl_with_mldsa.push("mldsa_verify");
+
+        // Legacy (0, 0) without custom_intrinsics rejects 8-arg mldsa_verify.
+        assert!(
+            legacy
+                .validate(
+                    Checksum256::ZERO,
+                    &mldsa_v8,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &wl_with_mldsa,
+                )
+                .is_err()
+        );
+        // Legacy (0, 0) WITH custom_intrinsics=["mldsa_verify"] + whitelisted accepts 8-arg,
+        // rejects old 6-arg, and rejects unwhitelisted Setcode.
+        assert!(
+            frontend
+                .validate_for_profile(
+                    ProfileId::LEGACY,
+                    Checksum256::ZERO,
+                    &mldsa_v8,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &wl_with_mldsa,
+                    &["mldsa_verify"],
+                )
+                .is_ok()
+        );
+        assert!(
+            frontend
+                .validate_for_profile(
+                    ProfileId::LEGACY,
+                    Checksum256::ZERO,
+                    &mldsa_old6,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &wl_with_mldsa,
+                    &["mldsa_verify"],
+                )
+                .is_err()
+        );
+        assert!(
+            frontend
+                .validate_for_profile(
+                    ProfileId::LEGACY,
+                    Checksum256::ZERO,
+                    &mldsa_v8,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &legacy_197,
+                    &["mldsa_verify"],
+                )
+                .is_err()
+        );
+        // Surrogate safety: importing mldsa_verify + mod_exp when mod_exp is NOT whitelisted MUST fail!
+        let dual_with_mod_exp = make_contract(&[
+            ("mldsa_verify", sig8.clone(), res1.clone()),
+            ("mod_exp", sig8, res1),
+        ]);
+        let err_mod = modern
+            .validate(
+                Checksum256::ZERO,
+                &dual_with_mod_exp,
+                ValidationMode::Setcode,
+                &cfg,
+                &["mldsa_verify"],
+            )
+            .expect_err("surrogate must never bypass mod_exp whitelist check");
+        assert!(
+            err_mod.to_string().contains("env.mod_exp"),
+            "unexpected error: {err_mod}"
         );
     }
 }

@@ -534,6 +534,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     execution_deadline: Option<std::time::Instant>,
     cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     cached_num_supported_key_types: Option<u32>,
+    ed25519_verify_enabled: bool,
     // Pending `set_resource_limits` overrides (deferred to `finish_block` totals, PRR-002):
     tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
     block_pending_limits: Option<&'a BTreeMap<u64, ResourceLimitsRow>>,
@@ -717,6 +718,14 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Enables or disables standalone `env.ed25519_verify` (e.g. Alcor Testnet genesis custom
+    /// intrinsic) without activating the full Modern Crypto V1 suite.
+    #[must_use]
+    pub const fn with_ed25519_verify_enabled(mut self, enabled: bool) -> Self {
+        self.ed25519_verify_enabled = enabled;
+        self
+    }
+
     /// Returns `true` iff executing inside a speculative block.
     #[must_use]
     pub const fn is_speculative_block(&self) -> bool {
@@ -756,6 +765,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             execution_deadline: None,
             cancel_flag: None,
             cached_num_supported_key_types: None,
+            ed25519_verify_enabled: false,
             tx_pending_limits: None,
             block_pending_limits: None,
             local_pending_limits: BTreeMap::new(),
@@ -1027,6 +1037,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok()
             .flatten()
             .map_or(3, |ps| ps.num_supported_key_types)
+    }
+
+    fn is_ed25519_verify_active(&self) -> bool {
+        self.ed25519_verify_enabled || self.is_modern_crypto_v1_active()
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {

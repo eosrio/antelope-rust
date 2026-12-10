@@ -105,8 +105,16 @@ impl<B: HostBackend> HostRuntime<B> {
             .check_deadline()
             .map_err(|_| HostError::DeadlineExceeded)?;
 
-        // Precondition 2: enforce Modern Profile `(0, 1)` `ModernCryptoV1` activation gate.
-        if !self.is_modern_crypto_v1_active() {
+        // Precondition 2: enforce activation gate (`ed25519_verify` may be enabled standalone
+        // via chain-spec genesis `custom_intrinsics`, e.g. Alcor Testnet, without exposing
+        // `schnorr_bip340_verify` or `p256_verify`).
+        let gate_active = if meta.name == "ed25519_verify" {
+            self.modern_crypto_v1_override
+                .unwrap_or_else(|| self.backend.is_ed25519_verify_active())
+        } else {
+            self.is_modern_crypto_v1_active()
+        };
+        if !gate_active {
             return Err(HostError::FeatureGateInactive {
                 gate: meta.gate,
                 name: meta.name,
@@ -2376,6 +2384,7 @@ mod tests {
         mem[128..192].copy_from_slice(&ed_sig);
         mem[256..288].copy_from_slice(&ed_pub);
 
+        let rc_fail = u64::from((-1i32) as u32);
         assert_eq!(
             rt.call_host_id(
                 UNKNOWN_INTRINSIC_ID,
@@ -2384,35 +2393,44 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(1)
+            Some(0)
         );
-        // Tampered sig -> 0
+        // Tampered sig -> -1
         mem[130] ^= 0x01;
         assert_eq!(
             rt.dispatch("ed25519_verify", &[64, 1, 128, 64, 256, 32], Some(&mut mem))
                 .unwrap(),
-            Some(0)
+            Some(rc_fail)
         );
         mem[130] ^= 0x01;
-        // Wrong sig len / wrong pub len -> 0
+        // Wrong sig len / wrong pub len -> -1
         assert_eq!(
             rt.dispatch("ed25519_verify", &[64, 1, 128, 63, 256, 32], Some(&mut mem))
                 .unwrap(),
-            Some(0)
+            Some(rc_fail)
         );
         assert_eq!(
             rt.dispatch("ed25519_verify", &[64, 1, 128, 64, 256, 31], Some(&mut mem))
                 .unwrap(),
-            Some(0)
+            Some(rc_fail)
         );
-        // Small-order identity key -> 0
+        // Small-order identity key -> -1
         mem[320..352].fill(0);
         mem[320] = 0x01;
         assert_eq!(
             rt.dispatch("ed25519_verify", &[64, 1, 128, 64, 320, 32], Some(&mut mem))
                 .unwrap(),
-            Some(0)
+            Some(rc_fail)
         );
+        // Non-empty aliasing spans trap cleanly (`core_precondition`).
+        assert!(matches!(
+            rt.dispatch(
+                "ed25519_verify",
+                &[128, 1, 128, 64, 256, 32],
+                Some(&mut mem)
+            ),
+            Err(HostError::Execution { .. })
+        ));
         // OOB pointer -> clean TrapKind::MemoryOutOfBounds
         assert!(matches!(
             rt.call_host_id(
@@ -2611,16 +2629,26 @@ mod tests {
             Err(TrapKind::MemoryOutOfBounds { .. })
         ));
 
-        // 3. Oversized message buffer cap (> 64 KiB) traps cleanly with HostError::Crypto.
+        // 3. Oversized message buffer cap (> 64 KiB):
+        //    - `ed25519_verify` returns -1 (no trap, matching Spring/alcor-chain).
+        //    - `schnorr_bip340_verify` traps cleanly with HostError::Crypto.
         let mut big_mem = vec![0u8; 131_072];
-        assert!(matches!(
+        assert_eq!(
             rt.dispatch(
                 "ed25519_verify",
-                &[0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                &[
+                    0,
+                    (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64,
+                    70_000,
+                    64,
+                    70_128,
+                    32,
+                ],
                 Some(&mut big_mem),
-            ),
-            Err(HostError::Crypto { .. })
-        ));
+            )
+            .expect("oversized ed25519_verify returns -1"),
+            Some(rc_fail)
+        );
         assert!(matches!(
             rt.dispatch(
                 "schnorr_bip340_verify",
@@ -2649,7 +2677,7 @@ mod tests {
                 Some(&mut mem)
             )
             .unwrap(),
-            Some(1)
+            Some(0)
         );
 
         let bip_v15_pub =

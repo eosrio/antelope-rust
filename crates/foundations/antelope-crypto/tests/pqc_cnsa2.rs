@@ -1687,3 +1687,107 @@ fn benchmark_lms_15_of_21(
     let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
     (pks, qc, wire, verify_ms)
 }
+
+#[test]
+fn mldsa_fips204_matches_noble_post_quantum_60_case_oracle_corpus() {
+    use antelope_crypto::{
+        MLDSA_MAX_CONTEXT_LEN, MLDSA44_PUBLIC_KEY_LEN, MLDSA44_SIGNATURE_LEN,
+        MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN, MLDSA87_PUBLIC_KEY_LEN,
+        MLDSA87_SIGNATURE_LEN, mldsa_fips204_verify_bytes,
+    };
+
+    let raw: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/mldsa_oracle_corpus.json"))
+            .expect("parse mldsa_oracle_corpus.json");
+    let max_message_size = raw["max_message_size"].as_u64().expect("max_message_size") as usize;
+    assert_eq!(max_message_size, 65_536);
+
+    let keys_obj = raw["keys"].as_object().expect("keys object");
+    let mut keys: std::collections::BTreeMap<u32, Vec<u8>> = std::collections::BTreeMap::new();
+    for (k, v) in keys_obj {
+        let lvl: u32 = k.parse().expect("level key");
+        keys.insert(lvl, hex::decode(v.as_str().expect("key hex")).expect("hex"));
+    }
+    assert_eq!(keys[&44].len(), MLDSA44_PUBLIC_KEY_LEN);
+    assert_eq!(keys[&65].len(), MLDSA65_PUBLIC_KEY_LEN);
+    assert_eq!(keys[&87].len(), MLDSA87_PUBLIC_KEY_LEN);
+
+    let cases = raw["cases"].as_array().expect("cases array");
+    assert_eq!(cases.len(), 60);
+
+    type ValidCaseBytes = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let mut valid_count = 0usize;
+    let mut invalid_count = 0usize;
+    let mut first_valid_by_level: std::collections::BTreeMap<u32, ValidCaseBytes> =
+        std::collections::BTreeMap::new();
+
+    for c in cases {
+        let level = c["level"].as_u64().expect("level") as u32;
+        let name = c["case"].as_str().expect("case");
+        let expect = c["expect"].as_i64().expect("expect") as i32;
+        let noble_valid = c["noble_valid"].as_bool().expect("noble_valid");
+        let ctx = hex::decode(c["ctx"].as_str().expect("ctx")).expect("ctx hex");
+        let sig = hex::decode(c["sig"].as_str().expect("sig")).expect("sig hex");
+        let pk = match c.get("pub").and_then(|v| v.as_str()) {
+            Some(h) => hex::decode(h).expect("pub hex"),
+            None => keys[&level].clone(),
+        };
+        let msg = if let Some(rep) = c.get("msg_repeat").and_then(|v| v.as_array()) {
+            let b = hex::decode(rep[0].as_str().expect("rep hex")).expect("rep byte")[0];
+            let n = rep[1].as_u64().expect("rep count") as usize;
+            vec![b; n]
+        } else {
+            hex::decode(c["msg"].as_str().expect("msg")).expect("msg hex")
+        };
+
+        let ok = mldsa_fips204_verify_bytes(&pk, &msg, &ctx, &sig)
+            .unwrap_or_else(|e| panic!("unexpected error on ML-DSA-{level}/{name}: {e}"));
+        assert_eq!(
+            ok, noble_valid,
+            "FIPS 204 mismatch vs @noble/post-quantum on ML-DSA-{level} / {name}"
+        );
+        let host_rc = if msg.len() <= max_message_size && ok {
+            0
+        } else {
+            -1
+        };
+        assert_eq!(
+            host_rc, expect,
+            "host return code mismatch on ML-DSA-{level} / {name}"
+        );
+        if ok {
+            valid_count += 1;
+            first_valid_by_level
+                .entry(level)
+                .or_insert_with(|| (pk, msg, ctx, sig));
+        } else {
+            invalid_count += 1;
+        }
+    }
+    assert_eq!(valid_count, 21); // 7 valid per level (including 64 KiB + 1 valid in crypto layer)
+    assert_eq!(invalid_count, 39);
+
+    // Negative size / context / key_hint-prefix rejections:
+    let (pk44, msg44, ctx44, sig44) = &first_valid_by_level[&44];
+    let (pk65, _, _, sig65) = &first_valid_by_level[&65];
+    let (pk87, _, _, sig87) = &first_valid_by_level[&87];
+    assert_eq!(sig44.len(), MLDSA44_SIGNATURE_LEN);
+    assert_eq!(sig65.len(), MLDSA65_SIGNATURE_LEN);
+    assert_eq!(sig87.len(), MLDSA87_SIGNATURE_LEN);
+
+    // 256-byte context rejected cleanly (Ok(false)).
+    let ctx256 = vec![0xAAu8; MLDSA_MAX_CONTEXT_LEN + 1];
+    assert!(!mldsa_fips204_verify_bytes(pk44, msg44, &ctx256, sig44).unwrap());
+
+    // Cross-level mismatches and key_hint-prefixed wire payloads strictly rejected.
+    assert!(!mldsa_fips204_verify_bytes(pk44, msg44, ctx44, sig87).unwrap());
+    assert!(!mldsa_fips204_verify_bytes(pk87, msg44, ctx44, sig44).unwrap());
+    assert!(!mldsa_fips204_verify_bytes(pk65, msg44, ctx44, sig87).unwrap());
+    let mut hinted65 = vec![0u8; 32];
+    hinted65.extend_from_slice(sig65);
+    assert!(!mldsa_fips204_verify_bytes(pk65, msg44, ctx44, &hinted65).unwrap());
+    let mut hinted87 = vec![0u8; 32];
+    hinted87.extend_from_slice(sig87);
+    assert!(!mldsa_fips204_verify_bytes(pk87, msg44, ctx44, &hinted87).unwrap());
+    assert!(!mldsa_fips204_verify_bytes(&[], &[], &[], &[]).unwrap());
+}

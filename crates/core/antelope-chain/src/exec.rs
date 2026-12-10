@@ -4641,12 +4641,26 @@ impl<'a> BlockExecEnv<'a> {
         }
     }
 
+    fn effective_custom_intrinsics(&self) -> Vec<&str> {
+        let mut refs: Vec<&str> = self
+            .spec
+            .extensions
+            .custom_intrinsics
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if self.features.is_alcor_mldsa_verify_activated() && !refs.contains(&"mldsa_verify") {
+            refs.push("mldsa_verify");
+        }
+        refs
+    }
+
     fn ensure_whitelisted_intrinsics<B: FinalizedBackend>(
         &self,
         state: &ChainState<B>,
     ) -> Result<(), ChainError> {
         if self.cached_whitelisted_intrinsics.borrow().is_none() {
-            let loaded = load_whitelisted_intrinsics_for_spec(state, self.spec)?;
+            let loaded = load_whitelisted_intrinsics_for_spec(state, self.spec, self.features)?;
             *self.cached_whitelisted_intrinsics.borrow_mut() = Some(loaded);
         }
         Ok(())
@@ -5006,12 +5020,16 @@ fn load_whitelisted_intrinsics<B: FinalizedBackend>(
 fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
     state: &ChainState<B>,
     spec: &ChainSpec,
+    features: &FeatureSet,
 ) -> Result<Vec<String>, ChainError> {
     let mut wl = load_whitelisted_intrinsics(state)?;
     for custom in &spec.extensions.custom_intrinsics {
         if !wl.iter().any(|existing| existing == custom) {
             wl.push(custom.clone());
         }
+    }
+    if features.is_alcor_mldsa_verify_activated() && !wl.iter().any(|e| e == "mldsa_verify") {
+        wl.push("mldsa_verify".to_owned());
     }
     Ok(wl)
 }
@@ -6177,6 +6195,13 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         },
     )
     .with_num_supported_key_types(num_key_types)
+    .with_ed25519_verify_enabled(
+        env.spec
+            .extensions
+            .custom_intrinsics
+            .iter()
+            .any(|s| s == "ed25519_verify"),
+    )
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)
     .with_pending_limits(tx_pending_limits, block_pending_ref);
@@ -6414,13 +6439,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             let is_setcode = act.name == well_known_name("setcode");
             let native_out = if is_setcode {
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
-                let custom_intrinsics_refs: Vec<&str> = env
-                    .spec
-                    .extensions
-                    .custom_intrinsics
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
+                let custom_intrinsics_refs = env.effective_custom_intrinsics();
                 let setcode_profile = peek_setcode_profile(act);
                 env.ensure_whitelisted_intrinsics(state)?;
                 env.with_cached_whitelisted_intrinsics(|wl_refs| {
@@ -6519,13 +6538,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                         block_num: env.block_num,
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
-                let custom_refs: Vec<&str> = env
-                    .spec
-                    .extensions
-                    .custom_intrinsics
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
+                let custom_refs = env.effective_custom_intrinsics();
                 let compile_t0 = Instant::now();
                 let (slot, savepoint) = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {
@@ -6656,13 +6669,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                         block_num: env.block_num,
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
-                let custom_refs: Vec<&str> = env
-                    .spec
-                    .extensions
-                    .custom_intrinsics
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
+                let custom_refs = env.effective_custom_intrinsics();
                 let fb_compile_t0 = Instant::now();
                 let fb_slot = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {

@@ -15,7 +15,7 @@ use antelope_primitives::{
     WIRE_MLDSA87_SIGNATURE_LEN, WIRE_PQ_KEY_HINT_LEN, WirePublicKey, WireSignature,
 };
 use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa65, MlDsa87, Seed,
+    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa44, MlDsa65, MlDsa87, Seed,
     Signature as RawMlDsaSignature, SigningKey as RawMlDsaSigningKey,
     VerifyingKey as RawMlDsaVerifyingKey,
 };
@@ -25,6 +25,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keys::CryptoError;
 use crate::signer::{base58_decode, base58_encode};
+
+/// Raw byte length of a FIPS 204 `ML-DSA-44` public key (`1,312` bytes, FIPS 204 Table 2).
+pub const MLDSA44_PUBLIC_KEY_LEN: usize = 1_312;
+
+/// Raw byte length of a FIPS 204 `ML-DSA-44` signature (`2,420` bytes, FIPS 204 Table 2).
+pub const MLDSA44_SIGNATURE_LEN: usize = 2_420;
+
+/// Maximum byte length of a FIPS 204 context string `ctx` (`255` bytes, FIPS 204 Algorithm 3).
+pub const MLDSA_MAX_CONTEXT_LEN: usize = 255;
 
 /// Raw byte length of a FIPS 204 `ML-DSA-87` public key (`2,592` bytes).
 pub const MLDSA87_PUBLIC_KEY_LEN: usize = WIRE_MLDSA87_PUBLIC_KEY_LEN;
@@ -1116,8 +1125,70 @@ pub fn mldsa65_verify_bytes(
     }
 }
 
+/// Unified FIPS 204 pure ML-DSA verifier (`Algorithm 3: ML-DSA.Verify`) with explicit context
+/// string `ctx` (`0..=255` bytes), dispatching strictly on raw FIPS 204 Table 2 byte lengths:
+/// - `ML-DSA-44`: `1,312`-byte public key, `2,420`-byte signature
+/// - `ML-DSA-65`: `1,952`-byte public key, `3,309`-byte signature
+/// - `ML-DSA-87`: `2,592`-byte public key, `4,627`-byte signature
+///
+/// Rejects (`Ok(false)`) any `key_hint`-prefixed wire payload, mismatched or unknown sizes,
+/// `ctx.len() > 255`, malformed encodings, norm-bound failures, or invalid signatures.
+/// Used by the cross-client `env.mldsa_verify(msg, ctx, sig, pub)` WASM host intrinsic.
+pub fn mldsa_fips204_verify_bytes(
+    pk_bytes: &[u8],
+    msg: &[u8],
+    ctx: &[u8],
+    sig_bytes: &[u8],
+) -> Result<bool, CryptoError> {
+    if ctx.len() > MLDSA_MAX_CONTEXT_LEN {
+        return Ok(false);
+    }
+    match (pk_bytes.len(), sig_bytes.len()) {
+        (MLDSA44_PUBLIC_KEY_LEN, MLDSA44_SIGNATURE_LEN) => {
+            let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa44>::try_from(pk_bytes) else {
+                return Ok(false);
+            };
+            let Ok(enc_sig) = EncodedSignature::<MlDsa44>::try_from(sig_bytes) else {
+                return Ok(false);
+            };
+            let Some(parsed_sig) = RawMlDsaSignature::<MlDsa44>::decode(&enc_sig) else {
+                return Ok(false);
+            };
+            let vk = RawMlDsaVerifyingKey::<MlDsa44>::decode(&enc_vk);
+            Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+        }
+        (MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN) => {
+            let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa65>::try_from(pk_bytes) else {
+                return Ok(false);
+            };
+            let Ok(enc_sig) = EncodedSignature::<MlDsa65>::try_from(sig_bytes) else {
+                return Ok(false);
+            };
+            let Some(parsed_sig) = RawMlDsaSignature::<MlDsa65>::decode(&enc_sig) else {
+                return Ok(false);
+            };
+            let vk = RawMlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
+            Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+        }
+        (MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN) => {
+            let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa87>::try_from(pk_bytes) else {
+                return Ok(false);
+            };
+            let Ok(enc_sig) = EncodedSignature::<MlDsa87>::try_from(sig_bytes) else {
+                return Ok(false);
+            };
+            let Some(parsed_sig) = RawMlDsaSignature::<MlDsa87>::decode(&enc_sig) else {
+                return Ok(false);
+            };
+            let vk = RawMlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
+            Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Unified FIPS 204 verifier dispatching by exact public key byte length (`1,952 B` = `ML-DSA-65`,
-/// `2,592 B` = `ML-DSA-87`), used by the `env.mldsa_verify` host intrinsic.
+/// `2,592 B` = `ML-DSA-87`), accepting both raw and `key_hint`-prefixed Antelope wire payloads.
 pub fn mldsa_any_verify_bytes(
     pk_bytes: &[u8],
     msg: &[u8],

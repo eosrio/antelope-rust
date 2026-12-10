@@ -187,16 +187,22 @@ Because Antelope's `AuthorityChecker` (`antelope-chain/src/authority.rs`) and bl
 
 #### Smart Contract Host Intrinsics & Resource Calibration
 
-- **New Host Intrinsic (`ActivationGate::PqSignatures`):**
+- **New Host Intrinsic (`ActivationGate::PqSignatures` / Alcor `MLDSA_VERIFY`):**
   ```rust
-  // Added in Modern Profile (0, 1) and/or gated by PQ_SIGNATURES; never exposed in legacy Profile (0, 0)
+  // Cross-client Spring C++ (alcor-chain) & antelope-rust FIPS 204 ABI:
+  // Available in Modern Profile (0, 1) under PQ_SIGNATURES, or on Legacy Profile (0, 0)
+  // chains that opt in via protocol feature MLDSA_VERIFY (e.g. specs/alcor-testnet.toml,
+  // digest 322e3f07e8951a5508ced293aa585632bee482a423c26c2ac00cf8d846e896be).
+  // Standard Spring chains (vaulta.toml, telos.toml, jungle4.toml) keep Legacy (0, 0)
+  // locked to the exact 197 upstream intrinsics.
   fn mldsa_verify(
-      pub_ptr: *const u8, pub_len: u32,
       msg_ptr: *const u8, msg_len: u32,
+      ctx_ptr: *const u8, ctx_len: u32,
       sig_ptr: *const u8, sig_len: u32,
-  ) -> i32; // 1 = valid, 0 = invalid (strictly constant-time verification; traps on out-of-bounds memory)
+      pub_ptr: *const u8, pub_len: u32,
+  ) -> i32; // 0 = valid, -1 = invalid; raw FIPS 204 ML-DSA-44/65/87 bytes; ctx <= 255, msg <= 64 KiB; traps on OOB or overlapping non-empty spans
   ```
-  *(Optional companion intrinsics: `lms_verify` for verifying SP 800-208 proofs on-chain and `slhdsa_verify` for FIPS 205 recovery contracts.)*
+  *(Optional companion intrinsics: `lms_verify` for verifying SP 800-208 proofs on-chain and `fndsa_verify` for Falcon/FN-DSA verification.)*
 - **NET & Block-Budget Calibration:** A single ML-DSA-87 signature is `4,659 B` (~71× a 65 B K1 signature) and lattice signatures are cryptographically uniform (incompressible under zlib). Chains activating `PQ_SIGNATURES` should:
   - Keep `MAX_DECOMPRESSED_TRX_BYTES` (`1 MiB`) and default `max_block_net_usage` (`1 MiB`) unchanged — a `1 MiB` block comfortably holds ~190–200 ML-DSA-87 signed user transactions (380–400 TPS on 500 ms chains, 950–1,000 TPS on 200 ms chains) even before any batching/aggregation.
   - Apply an explicit **PQ signature NET weight discount** (or raise per-account free NET / `target_block_net_usage_pct`) via `set_parameters_packed` (`BLOCKCHAIN_PARAMETERS`) so migrating users are not penalized 70× in NET fees for adopting quantum-safe signatures.

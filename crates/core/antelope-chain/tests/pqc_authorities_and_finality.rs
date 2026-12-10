@@ -1189,8 +1189,25 @@ fn non_pq_specs_strictly_reject_pq_keys_signatures_blocks_and_modern_setcode() {
     for spec in [&vaulta, &telos, &alcor] {
         assert!(!spec.supports_key_type("MLDSA"));
         assert!(!spec.supports_key_type("LMS"));
+        for pq_intrinsic in ["mldsa_verify", "lms_verify", "fndsa_verify"] {
+            assert!(
+                !spec
+                    .extensions
+                    .custom_intrinsics
+                    .iter()
+                    .any(|s| s == pq_intrinsic),
+                "non-PQ spec {} must not enable {pq_intrinsic} at genesis",
+                spec.network.name
+            );
+        }
+    }
+    for spec in [&vaulta, &telos] {
         assert!(spec.extensions.custom_intrinsics.is_empty());
     }
+    assert_eq!(
+        alcor.extensions.custom_intrinsics,
+        vec!["ed25519_verify".to_string()]
+    );
 
     let (k1_sk, k1_pk) = deterministic_k1(60);
     let (pq_sk, pq_pk) = deterministic_mldsa(61);
@@ -1389,11 +1406,13 @@ fn push_import_func(sec: &mut Vec<u8>, module: &str, field: &str, type_idx: u32)
 
 /// Builds a pure-MVP WASM contract.
 ///
-/// When `import_pq == true`, imports `env.mldsa_verify`, `env.lms_verify`,
-/// `env.read_action_data`, and `env.eosio_assert`. Action data layout at offset `1024`:
+/// When `import_pq == true`, imports `env.mldsa_verify` (8-arg FIPS 204 `0/-1`), `env.lms_verify`
+/// (6-arg `1/0`), `env.read_action_data`, and `env.eosio_assert`. Action data layout at offset `1024`:
 /// `[msg_len: u32 LE][sig_len: u32 LE][pk_len: u32 LE][msg][sig][pk]`.
-/// - On action `verifymldsa`: calls `env.mldsa_verify(...)` and asserts result == 1!
-/// - On action `verifylms`: calls `env.lms_verify(...)` and asserts result == 1!
+/// - On action `verifymldsa`: calls `env.mldsa_verify(msg, msg_len, 0, 0, sig, sig_len, pk, pk_len)`
+///   and asserts result == 0!
+/// - On action `verifylms`: calls `env.lms_verify(msg, msg_len, sig, sig_len, pk, pk_len)`
+///   and asserts result == 1!
 fn build_pq_verifier_wasm(import_pq: bool) -> Vec<u8> {
     let mut wasm = WASM_HEADER.to_vec();
 
@@ -1436,12 +1455,20 @@ fn build_pq_verifier_wasm(import_pq: bool) -> Vec<u8> {
     }
 
     // Type section:
-    //   0: (i32, i32, i32, i32, i32, i32) -> (i32)   [mldsa_verify / lms_verify]
-    //   1: (i32, i32) -> (i32)                       [read_action_data]
-    //   2: (i32, i32) -> ()                          [eosio_assert]
-    //   3: (i64, i64, i64) -> ()                     [apply]
+    //   0: (i32 * 8) -> (i32)                        [mldsa_verify]
+    //   1: (i32 * 6) -> (i32)                        [lms_verify]
+    //   2: (i32, i32) -> (i32)                       [read_action_data]
+    //   3: (i32, i32) -> ()                          [eosio_assert]
+    //   4: (i64, i64, i64) -> ()                     [apply]
     let mut type_sec = Vec::new();
-    push_leb_u32(&mut type_sec, 4);
+    push_leb_u32(&mut type_sec, 5);
+    push_func_type(
+        &mut type_sec,
+        &[
+            TY_I32, TY_I32, TY_I32, TY_I32, TY_I32, TY_I32, TY_I32, TY_I32,
+        ],
+        &[TY_I32],
+    );
     push_func_type(
         &mut type_sec,
         &[TY_I32, TY_I32, TY_I32, TY_I32, TY_I32, TY_I32],
@@ -1454,21 +1481,21 @@ fn build_pq_verifier_wasm(import_pq: bool) -> Vec<u8> {
 
     // Import section:
     //   func 0: env.mldsa_verify (type 0)
-    //   func 1: env.lms_verify (type 0)
-    //   func 2: env.read_action_data (type 1)
-    //   func 3: env.eosio_assert (type 2)
+    //   func 1: env.lms_verify (type 1)
+    //   func 2: env.read_action_data (type 2)
+    //   func 3: env.eosio_assert (type 3)
     let mut import_sec = Vec::new();
     push_leb_u32(&mut import_sec, 4);
     push_import_func(&mut import_sec, "env", "mldsa_verify", 0);
-    push_import_func(&mut import_sec, "env", "lms_verify", 0);
-    push_import_func(&mut import_sec, "env", "read_action_data", 1);
-    push_import_func(&mut import_sec, "env", "eosio_assert", 2);
+    push_import_func(&mut import_sec, "env", "lms_verify", 1);
+    push_import_func(&mut import_sec, "env", "read_action_data", 2);
+    push_import_func(&mut import_sec, "env", "eosio_assert", 3);
     push_section(&mut wasm, 2, &import_sec);
 
-    // Function section: func 4 = apply (type 3)
+    // Function section: func 4 = apply (type 4)
     let mut func_sec = Vec::new();
     push_leb_u32(&mut func_sec, 1);
-    push_leb_u32(&mut func_sec, 3);
+    push_leb_u32(&mut func_sec, 4);
     push_section(&mut wasm, 3, &func_sec);
 
     // Memory section: 1 page (64 KiB — plenty for 4,627 B sig + 2,592 B pk + msg!)
@@ -1567,9 +1594,15 @@ fn build_pq_verifier_wasm(import_pq: bool) -> Vec<u8> {
         ops.push(0x6A); // i32.add
         local_set(ops, 8);
 
-        // ok = verify_fn(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len)
+        // Call verify_fn:
+        //   - mldsa_verify (fn 0): 8 args with empty context (0, 0), returns 0 on valid
+        //   - lms_verify   (fn 1): 6 args, returns 1 on valid
         local_get(ops, 6);
         local_get(ops, 3);
+        if verify_fn == 0 {
+            i32_const(ops, 0);
+            i32_const(ops, 0);
+        }
         local_get(ops, 7);
         local_get(ops, 4);
         local_get(ops, 8);
@@ -1577,9 +1610,9 @@ fn build_pq_verifier_wasm(import_pq: bool) -> Vec<u8> {
         call(ops, verify_fn);
         local_set(ops, 9);
 
-        // eosio_assert(ok == 1, 0)
+        // eosio_assert(ok == expected_ok, 0)
         local_get(ops, 9);
-        i32_const(ops, 1);
+        i32_const(ops, if verify_fn == 0 { 0 } else { 1 });
         ops.push(0x46); // i32.eq
         i32_const(ops, 0);
         call(ops, 3);

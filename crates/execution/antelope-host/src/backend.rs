@@ -237,6 +237,14 @@ pub trait HostBackend {
         false
     }
 
+    /// Returns `true` when `env.ed25519_verify` is active for the current action (either via
+    /// [`Self::is_modern_crypto_v1_active`] OR via chain-spec genesis `custom_intrinsics`, e.g.
+    /// Alcor Testnet). Defaults to [`Self::is_modern_crypto_v1_active`] so non-Alcor chains remain
+    /// strictly locked.
+    fn is_ed25519_verify_active(&self) -> bool {
+        self.is_modern_crypto_v1_active()
+    }
+
     /// Checks whether the transaction wall-clock deadline has been exceeded (`checktime`).
     fn check_deadline(&self) -> Result<(), TrapKind> {
         Ok(())

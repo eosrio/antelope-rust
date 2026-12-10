@@ -14,6 +14,34 @@ use thiserror::Error;
 /// First feature ID reserved for private/downstream chain forks in Spring (`protocol_feature_manager.hpp:42`).
 pub const RESERVED_PRIVATE_FORK_FEATURE_ID: u32 = 500_000;
 
+/// Alcor Chain (`alcor-chain` Spring C++) private-fork protocol feature ID for `MLDSA_VERIFY`
+/// (`builtin_protocol_feature_t::mldsa_verify = 500001`).
+pub const ALCOR_MLDSA_VERIFY_FEATURE_ID: u32 = RESERVED_PRIVATE_FORK_FEATURE_ID + 1;
+
+/// `ChainSpec::extensions.custom_features` gate enabling Alcor's `MLDSA_VERIFY` protocol feature.
+pub const ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE: &str = "alcor_mldsa_verify";
+
+/// SHA-256 of the exact `MLDSA_VERIFY` builtin protocol feature description in `alcor-chain`.
+pub const ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX: &str =
+    "ec71ac7a128e4b677e8b0c71c770833c1849bed0c7619738eb96afd39fbe82a6";
+
+/// Computes the exact Alcor Chain `MLDSA_VERIFY` protocol feature digest
+/// (`322e3f07e8951a5508ced293aa585632bee482a423c26c2ac00cf8d846e896be`), matching Spring C++
+/// `builtin_protocol_feature::digest()` (`protocol_feature_manager.cpp:460-468`):
+/// `SHA-256(u32_le(0) || description_digest || varuint32(0) || u32_le(500001))`.
+#[must_use]
+pub fn alcor_mldsa_verify_feature_digest() -> Checksum256 {
+    let desc: Checksum256 = ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX
+        .parse()
+        .expect("valid ALCOR_MLDSA_VERIFY description digest hex");
+    let mut h = FcSha256Writer::new();
+    h.write_u32(0);
+    h.write_raw(desc.as_bytes());
+    h.write_varuint32(0);
+    h.write_u32(ALCOR_MLDSA_VERIFY_FEATURE_ID);
+    h.finalize()
+}
+
 /// Spring `protocol_feature_set::recognized_t` (`protocol_feature_manager.cpp:508-522`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FeatureRecognitionStatus {
@@ -495,8 +523,22 @@ impl FeatureSet {
     }
 
     /// Registers a chain-specific fork feature (from `ChainSpec::extensions.custom_features`).
+    ///
+    /// When [`ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE`] (`"alcor_mldsa_verify"`) is enabled, this
+    /// automatically registers Alcor's `MLDSA_VERIFY` custom protocol feature specification
+    /// ([`alcor_mldsa_verify_feature_digest`]) so `preactivate_feature` and block-header
+    /// activation recognize it with preactivation required and zero dependencies.
     pub fn enable_custom_feature(&mut self, name: impl Into<String>) {
-        self.custom_features.insert(name.into());
+        let name = name.into();
+        if name == ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE {
+            self.register_alcor_mldsa_verify_feature();
+        }
+        self.custom_features.insert(name);
+    }
+
+    /// Registers Alcor Chain's `MLDSA_VERIFY` custom protocol feature spec on this [`FeatureSet`].
+    pub fn register_alcor_mldsa_verify_feature(&mut self) {
+        self.register_custom_feature_spec(alcor_mldsa_verify_feature_digest(), Vec::new(), true, 0);
     }
 
     /// Subjectively disables a protocol feature digest (`protocol_feature_subjective_restrictions::enabled = false`).
@@ -788,6 +830,14 @@ impl FeatureSet {
         self.custom_features.contains(name)
     }
 
+    /// Returns `true` iff Alcor's `MLDSA_VERIFY` protocol feature is both gated on via
+    /// `ChainSpec::extensions.custom_features` (`"alcor_mldsa_verify"`) AND activated on-chain.
+    #[must_use]
+    pub fn is_alcor_mldsa_verify_activated(&self) -> bool {
+        self.has_custom_feature(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE)
+            && self.is_digest_activated(&alcor_mldsa_verify_feature_digest())
+    }
+
     /// Returns `true` iff `PQ_SIGNATURES` is activated or enabled via `custom_features`.
     #[must_use]
     pub fn is_pq_signatures_enabled(&self) -> bool {
@@ -990,5 +1040,34 @@ mod tests {
             fs.validate_header_activations(100, &empty, &[dep, dep]),
             Err(FeatureError::DigestAlreadyActivated(dep))
         );
+    }
+
+    #[test]
+    fn alcor_mldsa_verify_feature_digest_matches_spring_cpp_and_is_spec_gated() {
+        let digest = alcor_mldsa_verify_feature_digest();
+        assert_eq!(
+            digest.to_string(),
+            "322e3f07e8951a5508ced293aa585632bee482a423c26c2ac00cf8d846e896be"
+        );
+
+        // Standard Spring chain (no `alcor_mldsa_verify` custom feature) MUST NOT recognize it.
+        let standard = FeatureSet::all_savanna_active(1);
+        assert!(!standard.is_alcor_mldsa_verify_activated());
+        assert_eq!(
+            standard.validate_preactivate(&digest, 100, &[], &[]),
+            Err(FeatureError::Unrecognized(digest))
+        );
+
+        // Alcor chain with `alcor_mldsa_verify` recognizes it, requires preactivation,
+        // and only reports activated once the digest is activated.
+        let mut alcor = FeatureSet::all_savanna_active(1);
+        alcor.enable_custom_feature(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
+        assert!(!alcor.is_alcor_mldsa_verify_activated());
+        assert!(alcor.requires_preactivation(&digest));
+        alcor
+            .validate_preactivate(&digest, 100, &[], &[])
+            .expect("alcor recognizes MLDSA_VERIFY preactivation");
+        alcor.activate_digest_at(digest, 2);
+        assert!(alcor.is_alcor_mldsa_verify_activated());
     }
 }

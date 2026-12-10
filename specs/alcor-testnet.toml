@@ -16,5 +16,5 @@ default_key_prefix = "EOS"
 
 [extensions]
 key_types = ["K1", "R1", "WA", "BLS", "EM", "ED"]
-custom_intrinsics = []
-custom_features = ["em_ed_keys", "priority_actions"]
+custom_intrinsics = ["ed25519_verify"]
+custom_features = ["em_ed_keys", "priority_actions", "alcor_mldsa_verify"]

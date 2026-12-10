@@ -1487,17 +1487,41 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
 
     if !activations.is_empty() {
         ps.preactivated_protocol_features.clear();
+        let alcor_mldsa_digest = crate::features::alcor_mldsa_verify_feature_digest();
+        let alcor_mldsa_enabled =
+            features.has_custom_feature(crate::features::ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
         for digest in activations {
             ps.activated_protocol_features
                 .push(ActivatedProtocolFeature {
                     feature_digest: *digest.as_bytes(),
                     activation_block_num: block_num,
                 });
+            if alcor_mldsa_enabled && *digest == alcor_mldsa_digest {
+                add_whitelisted_intrinsic_preserving_defaults(
+                    &mut ps.whitelisted_intrinsics,
+                    "mldsa_verify",
+                );
+            }
         }
         state.put_protocol_state(&ps)?;
     }
 
     Ok(())
+}
+
+fn add_whitelisted_intrinsic_preserving_defaults(whitelisted: &mut Vec<String>, intrinsic: &str) {
+    if whitelisted.is_empty() {
+        whitelisted.extend(
+            antelope_wasm_frontend::whitelisted_intrinsics_for_mask(
+                antelope_wasm_frontend::FEAT_ALL,
+            )
+            .into_iter()
+            .map(str::to_owned),
+        );
+    }
+    if !whitelisted.iter().any(|existing| existing == intrinsic) {
+        whitelisted.push(intrinsic.to_owned());
+    }
 }
 
 /// Records newly activated protocol features into `protocol_state_object` (and removes them
@@ -1513,6 +1537,7 @@ pub fn apply_protocol_feature_activations<B: FinalizedBackend>(
     let Some(mut ps) = state.get_protocol_state()? else {
         return Ok(());
     };
+    let alcor_mldsa_digest = crate::features::alcor_mldsa_verify_feature_digest();
     for digest in activations {
         let raw = *digest.as_bytes();
         ps.preactivated_protocol_features.retain(|d| d != &raw);
@@ -1526,6 +1551,12 @@ pub fn apply_protocol_feature_activations<B: FinalizedBackend>(
                     feature_digest: raw,
                     activation_block_num: block_num,
                 });
+        }
+        if *digest == alcor_mldsa_digest {
+            add_whitelisted_intrinsic_preserving_defaults(
+                &mut ps.whitelisted_intrinsics,
+                "mldsa_verify",
+            );
         }
     }
     state.put_protocol_state(&ps)?;
