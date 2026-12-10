@@ -1952,8 +1952,6 @@ dependencies = [
 [[package]]
 name = "mdbx-sys"
 version = "14.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f7c4502adb435d9aee303b3675aafa3f2f70465fff32c64c37859ccf340fd48"
 dependencies = [
  "bindgen",
  "cc",

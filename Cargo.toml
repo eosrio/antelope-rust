@@ -25,6 +25,11 @@ members = [
     "spikes/storage-bench",
 ]
 
+# Backport the Darwin host_statistics64 count fix until libmdbx-rs packages it.
+# Upstream: https://github.com/erthink/libmdbx/blob/c34457748d1ff6db1c5391af1127d0463baa017d/mdbx.c#L9110-L9119
+[patch.crates-io]
+mdbx-sys = { path = "vendor/mdbx-sys" }
+
 [workspace.package]
 version = "0.1.0-beta.10"
 edition = "2024"
