@@ -7,6 +7,9 @@
 //! 2. A deterministically rejected `onblock` is rolled back, logged at error level and counted in
 //!    `antelope_producer_onblock_failures_total`, and production continues (Spring
 //!    `controller.cpp` "onblock ... is REJECTING"); a validator accepts the same blocks.
+//! 3. SHiP `traces` for a block whose `onblock` was rejected omit the `onblock` trace and keep
+//!    the block's other transactions, on both the producer and a validator (Spring
+//!    `trace_converter.cpp` `add_transaction` keeps a trace only `if (trace->receipt)`).
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -30,7 +33,8 @@ use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::producer::{ProducerNodeConfig, current_unix_us};
 use antelope_node::replay::ReplayBackendKind;
-use antelope_primitives::codec::{FcEncode, FcWriter};
+use antelope_node::ship_server::ShipArchive;
+use antelope_primitives::codec::{FcEncode, FcReader, FcWriter};
 use antelope_primitives::{
     Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
     Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, ForkExtensions,
@@ -753,6 +757,122 @@ fn metric_value(metrics: &str, name: &str) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// SHiP `transaction_trace[]` decoding (Spring `state_history/serialization.hpp`)
+// ---------------------------------------------------------------------------------------------
+
+/// The parts of a SHiP `transaction_trace_v0` this suite checks.
+#[derive(Debug)]
+struct ShipTrace {
+    id: Checksum256,
+    status: u8,
+    /// `(receiver, account, name)` of every `action_trace_v1`, in order.
+    actions: Vec<(Name, Name, Name)>,
+}
+
+fn read_u64_le(r: &mut FcReader<'_>) -> u64 {
+    u64::from_le_bytes(r.read_exact_array::<8>().expect("u64"))
+}
+
+fn read_name(r: &mut FcReader<'_>) -> Name {
+    Name(read_u64_le(r))
+}
+
+fn read_absent_optional(r: &mut FcReader<'_>, what: &str) {
+    assert!(!r.read_bool().expect(what), "unexpected {what}");
+}
+
+/// Decodes a SHiP `traces` stream (`vector<transaction_trace>`) and requires it to be consumed
+/// exactly.
+fn decode_ship_traces(bytes: &[u8]) -> Vec<ShipTrace> {
+    let mut r = FcReader::new(bytes);
+    let count = r.read_varuint32().expect("trace count");
+    let mut out = Vec::new();
+    for _ in 0..count {
+        assert_eq!(r.read_varuint32().unwrap(), 0, "transaction_trace_v0 tag");
+        let id = Checksum256::from_bytes(r.read_exact_array::<32>().unwrap());
+        let status = r.read_u8().unwrap();
+        r.read_exact(4).unwrap(); // cpu_usage_us
+        r.read_varuint32().unwrap(); // net_usage_words
+        read_u64_le(&mut r); // elapsed
+        read_u64_le(&mut r); // net_usage
+        r.read_bool().unwrap(); // scheduled
+        let n_actions = r.read_varuint32().unwrap();
+        let mut actions = Vec::new();
+        for _ in 0..n_actions {
+            assert_eq!(r.read_varuint32().unwrap(), 1, "action_trace_v1 tag");
+            r.read_varuint32().unwrap(); // action_ordinal
+            r.read_varuint32().unwrap(); // creator_action_ordinal
+            if r.read_bool().unwrap() {
+                assert_eq!(r.read_varuint32().unwrap(), 0, "action_receipt_v0 tag");
+                read_name(&mut r); // receiver
+                r.read_exact(32).unwrap(); // act_digest
+                read_u64_le(&mut r); // global_sequence
+                read_u64_le(&mut r); // recv_sequence
+                for _ in 0..r.read_varuint32().unwrap() {
+                    r.read_exact(16).unwrap(); // (account, sequence)
+                }
+                r.read_varuint32().unwrap(); // code_sequence
+                r.read_varuint32().unwrap(); // abi_sequence
+            }
+            let receiver = read_name(&mut r);
+            let account = read_name(&mut r);
+            let name = read_name(&mut r);
+            for _ in 0..r.read_varuint32().unwrap() {
+                r.read_exact(16).unwrap(); // permission_level
+            }
+            r.read_bytes().unwrap(); // data
+            r.read_bool().unwrap(); // context_free
+            read_u64_le(&mut r); // elapsed
+            r.read_string().unwrap(); // console
+            for _ in 0..r.read_varuint32().unwrap() {
+                r.read_exact(16).unwrap(); // account_delta
+            }
+            read_absent_optional(&mut r, "action except");
+            read_absent_optional(&mut r, "action error_code");
+            r.read_bytes().unwrap(); // return_value
+            actions.push((receiver, account, name));
+        }
+        for what in [
+            "account_ram_delta",
+            "except",
+            "error_code",
+            "failed_dtrx_trace",
+            "partial",
+        ] {
+            read_absent_optional(&mut r, what);
+        }
+        out.push(ShipTrace {
+            id,
+            status,
+            actions,
+        });
+    }
+    assert_eq!(r.remaining(), 0, "trailing bytes after SHiP traces");
+    out
+}
+
+/// Reads block `block_num`'s SHiP traces from `archive` once the SHiP writer has stored them.
+async fn ship_traces(archive: &ShipArchive, block_num: u32) -> Vec<ShipTrace> {
+    let archive = archive.clone();
+    let record = tokio::task::spawn_blocking(move || archive.get_block(block_num))
+        .await
+        .expect("SHiP read task")
+        .unwrap_or_else(|| panic!("SHiP record for #{block_num}"));
+    decode_ship_traces(
+        record
+            .traces
+            .as_deref()
+            .unwrap_or_else(|| panic!("SHiP traces for #{block_num}")),
+    )
+}
+
+fn is_onblock(trace: &ShipTrace) -> bool {
+    trace.actions.first().is_some_and(|&(_, account, name)| {
+        account == EOSIO_ACCOUNT && name == well_known_name("onblock")
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
 
@@ -951,6 +1071,121 @@ async fn prr087_rejected_onblock_is_logged_counted_and_production_continues() {
         text.contains("onblock is REJECTING in block #103"),
         "validator must log the rejected onblock:\n{text}"
     );
+
+    producer.shutdown();
+    validator.shutdown();
+    producer.wait_stopped().await.expect("producer stops");
+    validator.wait_stopped().await.expect("validator stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prr087_ship_traces_omit_rejected_onblock_like_spring() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0x89);
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut producer_rt = runtime_cfg(&fx, tmp.path().join("producer"), false);
+    producer_rt.ship_listen = Some(loopback);
+    let mut validator_rt = runtime_cfg(&fx, tmp.path().join("validator"), false);
+    validator_rt.ship_listen = Some(loopback);
+    let producer = NodeRuntime::start_with_producer(producer_rt, producer_cfg(&fx))
+        .await
+        .expect("start producer");
+    let validator = NodeRuntime::start(validator_rt)
+        .await
+        .expect("start validator");
+
+    let b101 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 1)))
+        .await
+        .expect("produce #101")
+        .expect("#101 produced");
+    let setcode = build_eosio_setcode_tx(
+        &fx,
+        b101.detailed.outcome.block_id,
+        b101.detailed.outcome.slot,
+        &build_trapping_onblock_contract(),
+    );
+    let setcode_id = setcode.id().unwrap();
+    producer
+        .push_transaction(setcode, false)
+        .await
+        .expect("push eosio setcode");
+    // #102: onblock runs before the setcode lands, so it succeeds.
+    let b102 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 2)))
+        .await
+        .expect("produce #102")
+        .expect("#102 produced");
+    assert!(b102.detailed.onblock_error.is_none());
+    assert!(b102.detailed.onblock_trace.is_some());
+
+    // #103: onblock traps and is rolled back; alice's transaction still lands in the block.
+    let noop = build_alice_noop_tx(
+        &fx,
+        b102.detailed.outcome.block_id,
+        b102.detailed.outcome.slot,
+    );
+    let noop_id = noop.id().unwrap();
+    producer
+        .push_transaction(noop, false)
+        .await
+        .expect("push alice noop");
+    let b103 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 3)))
+        .await
+        .expect("a rejected onblock must not abort production")
+        .expect("#103 produced");
+    assert!(b103.detailed.onblock_error.is_some());
+    assert!(b103.detailed.onblock_trace.is_none());
+    assert_eq!(b103.detailed.outcome.transactions_applied, 1);
+
+    // Production continues after the rejected onblock.
+    let b104 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 4)))
+        .await
+        .expect("production continues after a rejected onblock")
+        .expect("#104 produced");
+    assert!(b104.detailed.onblock_error.is_some());
+    assert_eq!(producer.head_state().await.unwrap().block_num, 104);
+
+    for blk in [&b101, &b102, &b103, &b104] {
+        let applied = validator
+            .apply_raw_block(blk.raw_signed_block.clone())
+            .await
+            .expect("validator accepts the block");
+        assert_eq!(applied.block_id, blk.detailed.outcome.block_id);
+    }
+
+    for (role, node) in [("producer", &producer), ("validator", &validator)] {
+        let archive = node.ship_archive().expect("SHiP archive enabled");
+
+        // Accepted onblock: Spring emits it first, then the block's transactions.
+        let t102 = ship_traces(archive, 102).await;
+        assert_eq!(t102.len(), 2, "{role} #102 traces: {t102:?}");
+        assert!(is_onblock(&t102[0]), "{role} #102 must lead with onblock");
+        assert_eq!(t102[0].status, 0, "{role} #102 onblock status executed");
+        assert_eq!(t102[1].id, setcode_id, "{role} #102 setcode trace");
+        assert!(!is_onblock(&t102[1]));
+
+        // Rejected onblock: no receipt, so Spring keeps no trace for it; alice's stays.
+        let t103 = ship_traces(archive, 103).await;
+        assert!(
+            !t103.iter().any(is_onblock),
+            "{role} #103 must carry no onblock trace: {t103:?}"
+        );
+        assert_eq!(t103.len(), 1, "{role} #103 traces: {t103:?}");
+        assert_eq!(t103[0].id, noop_id, "{role} #103 alice noop trace");
+        assert_eq!(t103[0].status, 0, "{role} #103 noop status executed");
+        assert_eq!(
+            t103[0].actions,
+            vec![(n("alice"), n("alice"), n("noop"))],
+            "{role} #103 noop actions"
+        );
+
+        // A rejected onblock in an otherwise empty block leaves an empty trace list.
+        let t104 = ship_traces(archive, 104).await;
+        assert!(t104.is_empty(), "{role} #104 traces: {t104:?}");
+    }
 
     producer.shutdown();
     validator.shutdown();
