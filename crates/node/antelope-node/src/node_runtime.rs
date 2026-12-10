@@ -19142,11 +19142,21 @@ mod prr047_p2p_tests {
             ReplayBackendKind::Mem,
         );
         cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_keepalive_interval = FIXTURE_KEEPALIVE;
         let chain_id = cfg.chain_id;
         let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
         let addr = handle.p2p_local_addr().expect("p2p listen addr");
         (handle, addr, chain_id)
     }
+
+    /// Keepalive interval of the fixture nodes. The fake peers never answer the node's
+    /// keepalive pings, so with Spring's default (10 s, heartbeat timeout 20 s) a stall of the
+    /// test process (a loaded host) let the node idle-close them and drop the blocks they had
+    /// queued. Tests of the heartbeat timeout build their own config.
+    pub(super) const FIXTURE_KEEPALIVE: Duration = Duration::from_secs(300);
+
+    /// Failure-only bound of [`wait_head`]: it returns as soon as the head is reached.
+    const HEAD_WAIT: Duration = Duration::from_secs(120);
 
     /// Connects an inbound peer and completes the handshake; returns the node's handshake.
     pub(super) async fn connect_peer(
@@ -19188,7 +19198,7 @@ mod prr047_p2p_tests {
     }
 
     pub(super) async fn wait_head(handle: &NodeRuntimeHandle, num: u32, reg: &PeerRegistry) {
-        let deadline = Instant::now() + FAKE_IO;
+        let deadline = Instant::now() + HEAD_WAIT;
         loop {
             let h = handle.head_state().await.expect("head state");
             if h.block_num >= num {
@@ -20595,6 +20605,7 @@ mod prr046_vote_tests {
         cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         cfg.p2p_peers = vec![fake_listener.local_addr().expect("fake addr").to_string()];
         cfg.sync_batch_size = 16;
+        cfg.p2p_keepalive_interval = super::prr047_p2p_tests::FIXTURE_KEEPALIVE;
         let chain_id = cfg.chain_id;
         let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
         let addr = handle.p2p_local_addr().expect("p2p listen addr");
