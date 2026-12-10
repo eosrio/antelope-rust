@@ -4200,11 +4200,12 @@ async fn kv_startup_unwind_interrupted_inside_the_second_block_re_probes_and_fin
 }
 
 #[tokio::test]
-async fn kv_startup_unwind_interrupted_then_unusable_head_reply_falls_back_to_continuity_check() {
-    // The unwind burst drops after 52A's `DEL undo:52`, and the re-probe's meta:head read is
-    // refused. The window opened by the first probe (top 52) no longer describes WormDB, so the
-    // worker must not report undo:52 as missing; it falls back to the continuity tracker's check,
-    // as when the first probe cannot use meta:head.
+async fn kv_startup_unwind_interrupted_then_unusable_head_reply_latches_a_gap() {
+    // The unwind burst drops after 52A's `DEL undo:52` (meta:head now says 51A), and the
+    // re-probe's meta:head read is refused. WormDB still holds 51A, which the node does not
+    // follow, and the worker cannot unwind it without a usable head: it must latch a gap, not
+    // push 51B over 51A (that would leave 51A's action key and rewrite undo:51 with 51A's
+    // value of R as 51B's pre-image).
     let (server, state) = fork_a_server_with(
         MockServerConfig {
             drop_after_del_key_containing: Some(full_key("undo:52")),
@@ -4232,21 +4233,43 @@ async fn kv_startup_unwind_interrupted_then_unusable_head_reply_falls_back_to_co
     .await;
 
     let snap = stats.snapshot();
-    assert!(
-        !snap.gap_latched,
-        "{:?} at {}",
-        snap.gap_reason, snap.gap_first_missing_block
-    );
-    assert!(stored_gap_marker(&state, PFX).is_none());
-    assert_eq!(snap.blocks_pushed, 1);
+    assert!(snap.gap_latched, "the unusable re-probe must latch a gap");
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::StartupDivergence));
+    assert_eq!(snap.gap_first_missing_block, 51);
+    assert_eq!(snap.blocks_pushed, 0, "51B is never written over 51A");
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&state, PFX).is_some()
+    })
+    .await;
+    let marker = stored_gap_marker(&state, PFX).expect("gap marker persisted");
+    assert_eq!(marker.reason, WormDbGapReason::StartupDivergence);
+    assert_eq!(marker.first_missing_block, 51);
     assert!(state.lock().unwrap().dropped_once);
     assert_eq!(
         get_count(&state, &full_key("meta:head")),
         2,
         "the reconnect re-probed meta:head"
     );
+    // WormDB is exactly as the dropped burst left it: 52A unwound, 51A untouched.
+    let seed: HashMap<String, Vec<u8>> = fork_a_seed().into_iter().collect();
     assert!(stored(&state, &full_key("undo:52")).is_none());
-    assert_eq!(snap.undo_records, 1, "only undo:51 is left in WormDB");
+    assert_eq!(
+        stored(&state, &full_key("undo:51")),
+        seed.get(&format!("{PFX}undo:51")).cloned(),
+        "undo:51 still holds 51A's record"
+    );
+    assert_eq!(
+        stored(&state, &full_key("action:51:1")).as_deref(),
+        Some(b"x".as_slice()),
+        "51A's action key is still there"
+    );
+    assert_eq!(
+        stored(&state, &full_key(&rel_row(0x94, 1))).as_deref(),
+        Some(b"r51a".as_slice())
+    );
+    let head: WormDbHeadWatermark =
+        serde_json::from_slice(&stored(&state, &full_key("meta:head")).unwrap()).unwrap();
+    assert_eq!((head.block_num, head.block_id), (51, fork_id(51, 0xA)));
     handle.shutdown().await;
     server.stop().await;
 }

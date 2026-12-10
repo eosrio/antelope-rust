@@ -3158,6 +3158,10 @@ pub struct WormDbPushWorker {
     /// The persisted `meta:gap` was handled by a completed probe: a later re-probe reads only
     /// `meta:head` and `meta:lib` (it must not delete or restore a marker this run wrote).
     gap_probe_done: bool,
+    /// The pending probe follows a startup unwind a transport failure interrupted: WormDB may
+    /// hold part of the window the first probe found, so a `meta:head` reply the re-probe
+    /// cannot use latches a gap instead of letting the replay overwrite that window.
+    startup_reprobe: bool,
     first_gap_persisted: bool,
     /// Reversible undo journal (KV modes with `irreversible_only = false`).
     undo: UndoJournal,
@@ -3475,6 +3479,7 @@ impl WormDbPushWorker {
             last_good_block: 0,
             probe_done: false,
             gap_probe_done: false,
+            startup_reprobe: false,
             first_gap_persisted: false,
             undo: UndoJournal::default(),
         };
@@ -4636,6 +4641,9 @@ impl WormDbPushWorker {
         };
         self.probe_done = true;
         if responses.len() != frames.len() {
+            if probe_head {
+                self.reprobe_head_unusable("short reply");
+            }
             return true;
         }
         let head_index = usize::from(probe_gap);
@@ -4665,6 +4673,7 @@ impl WormDbPushWorker {
                 WormWireResponse::Value(raw) => {
                     match serde_json::from_slice::<WormDbHeadWatermark>(raw) {
                         Ok(head) => {
+                            self.startup_reprobe = false;
                             self.tracker.startup_head = Some((head.block_num, head.block_id));
                             self.last_good_block = head.block_num;
                             if probe_lib {
@@ -4696,22 +4705,52 @@ impl WormDbPushWorker {
                                 "WormDB stored meta:head found; the first pushed block is checked against it"
                             );
                         }
-                        Err(err) => tracing::warn!(
-                            endpoint = %self.config.endpoint,
-                            error = %err,
-                            "unparseable WormDB meta:head; startup continuity check skipped"
-                        ),
+                        Err(err) => {
+                            tracing::warn!(
+                                endpoint = %self.config.endpoint,
+                                error = %err,
+                                "unparseable WormDB meta:head; startup continuity check skipped"
+                            );
+                            self.reprobe_head_unusable("unparseable meta:head");
+                        }
                     }
                 }
-                WormWireResponse::Null => {}
-                other => tracing::warn!(
-                    endpoint = %self.config.endpoint,
-                    response_kind = other.kind_name(),
-                    "unexpected WormDB response probing meta:head; startup continuity check skipped"
-                ),
+                WormWireResponse::Null => self.reprobe_head_unusable("no meta:head"),
+                other => {
+                    tracing::warn!(
+                        endpoint = %self.config.endpoint,
+                        response_kind = other.kind_name(),
+                        "unexpected WormDB response probing meta:head; startup continuity check skipped"
+                    );
+                    self.reprobe_head_unusable(other.kind_name());
+                }
             }
         }
         true
+    }
+
+    /// The probe could not use `meta:head`. On a first probe the worker knows nothing about
+    /// WormDB and falls back to the continuity tracker. After an interrupted startup unwind it
+    /// does: WormDB may still hold reversible blocks of a fork the node no longer follows, which
+    /// only a usable `meta:head` lets it unwind, so it latches a gap rather than write over them.
+    fn reprobe_head_unusable(&mut self, detail: &str) {
+        if !std::mem::take(&mut self.startup_reprobe) {
+            return;
+        }
+        let first_missing_block = self.undo.startup_meta_lib.saturating_add(1);
+        tracing::error!(
+            endpoint = %self.config.endpoint,
+            first_missing_block,
+            error = %detail,
+            "meta:head could not be re-read after an interrupted startup unwind; latching a gap"
+        );
+        self.enter_gap_delivery(GapRecord {
+            reason: WormDbGapReason::StartupDivergence,
+            first_missing_block,
+            from_sender: false,
+            reset_on_persist: false,
+            last_good_block: None,
+        });
     }
 
     /// Returns `false` on a transport failure.
@@ -5516,12 +5555,13 @@ impl WormDbPushWorker {
     /// re-probes `meta:head` and `meta:lib` and reloads the undo records from what WormDB really
     /// holds; a block unwound twice gets the same values written again.
     ///
-    /// The window is closed until the re-probe reopens it: a `meta:head` reply the re-probe
-    /// cannot use leaves only the continuity tracker's startup check, as on a first probe,
-    /// instead of an unwind from a top WormDB may no longer hold. The undo keys the window
-    /// loaded stop being tracked, so the reload tracks only the ones that still exist.
+    /// The window is closed until the re-probe reopens it, so the replay never unwinds from a top
+    /// WormDB may no longer hold; a `meta:head` reply the re-probe cannot use latches a gap
+    /// (`startup_reprobe`). The undo keys the window loaded stop being tracked, so the reload
+    /// tracks only the ones that still exist.
     fn restart_startup_probe(&mut self) {
         if let Some(top) = self.undo.startup_top.take() {
+            self.startup_reprobe = true;
             let lo = self.undo.startup_meta_lib.saturating_add(1);
             let hi = top.saturating_add(1);
             if lo <= hi {
