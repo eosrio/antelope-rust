@@ -3871,19 +3871,23 @@ impl CriticalFailureSlot {
 
     /// Logs `message` at error level and keeps the first recorded failure.
     fn record(&self, thread: &str, message: String) {
-        tracing::error!(thread, "critical runtime thread failed: {message}");
+        let mut recorded = false;
         let failure = CriticalThreadFailure {
             thread: thread.to_owned(),
-            message,
+            message: message.clone(),
         };
         self.tx.send_if_modified(|cur| {
             if cur.is_none() {
                 *cur = Some(failure);
+                recorded = true;
                 true
             } else {
                 false
             }
         });
+        if recorded {
+            tracing::error!(thread, "critical runtime thread failed: {message}");
+        }
     }
 
     fn get(&self) -> Option<CriticalThreadFailure> {
@@ -7355,6 +7359,9 @@ struct WriterContext<B: FinalizedBackend> {
     /// (PRR-054); once set the writer applies no further blocks and its command loop stops the
     /// node.
     fatal_error: Option<String>,
+    /// Shared process-level critical failure slot published before sending any fatal command reply
+    /// so callers observing `WriterUnavailableError` always see `critical_failure().is_some()`.
+    critical_failure: Arc<CriticalFailureSlot>,
     /// Reports an active `wasm_config` that outgrows this thread's stack (PRR-075).
     exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor,
     /// Spring `_producer_watermarks` double-sign protection (PRR-041): the highest block signed
@@ -8360,6 +8367,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             account_query_hook_cap,
             account_query_hook_dropped_at: None,
             fatal_error: None,
+            critical_failure: Arc::clone(&critical_failure),
             exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor::for_current_thread(
                 "antelope-chain-writer",
             ),
@@ -10116,7 +10124,10 @@ fn mark_writer_fatal<B: FinalizedBackend>(
         "chain writer stopping after a fatal block log, SHiP or state commit failure: {msg}"
     );
     if ctx.fatal_error.is_none() {
-        ctx.fatal_error = Some(msg);
+        ctx.fatal_error = Some(msg.clone());
+        // Publish to the shared slot BEFORE the command's oneshot reply wakes callers so
+        // `handle.critical_failure()` and `/healthz` observe the failure with zero race window.
+        ctx.critical_failure.record("antelope-chain-writer", msg);
     }
     local_writer_fatal(err)
 }
