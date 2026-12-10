@@ -3578,10 +3578,21 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_wormdb_events_dropped_total {}",
         worm.events_dropped
     );
+
+    // The per-reason breakdown is its own family: labeled samples inside
+    // `antelope_wormdb_events_dropped_total` would double any `sum()` over the bare name.
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_events_dropped_by_reason_total WormDB push events dropped, by reason."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_wormdb_events_dropped_by_reason_total counter"
+    );
     for reason in WormDbDropReason::ALL {
         let _ = writeln!(
             out,
-            "antelope_wormdb_events_dropped_total{{reason=\"{}\"}} {}",
+            "antelope_wormdb_events_dropped_by_reason_total{{reason=\"{}\"}} {}",
             reason.as_str(),
             worm.drops.get(reason)
         );
@@ -4963,11 +4974,37 @@ mod tests {
             ..WormDbSinkStatsSnapshot::default()
         });
         let prom = render_prometheus_metrics(&snap);
-        // The unlabeled total stays for existing dashboards.
+        // The unlabeled total stays the only series of its family, so a `sum()` over the bare
+        // name keeps matching the real drop count.
         assert!(prom.contains("antelope_wormdb_events_dropped_total 9\n"));
-        assert!(prom.contains("antelope_wormdb_events_dropped_total{reason=\"queue_full\"} 1"));
-        assert!(prom.contains("antelope_wormdb_events_dropped_total{reason=\"gap_halted\"} 8"));
-        assert!(prom.contains("antelope_wormdb_events_dropped_total{reason=\"queue_bytes\"} 0"));
+        assert!(!prom.contains("antelope_wormdb_events_dropped_total{"));
+        let total_series = prom
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter(|l| l.split([' ', '{']).next() == Some("antelope_wormdb_events_dropped_total"))
+            .count();
+        assert_eq!(total_series, 1);
+        // The per-reason breakdown is a separate counter family.
+        assert!(prom.contains("# TYPE antelope_wormdb_events_dropped_by_reason_total counter"));
+        assert!(
+            prom.contains(
+                "antelope_wormdb_events_dropped_by_reason_total{reason=\"queue_full\"} 1\n"
+            )
+        );
+        assert!(
+            prom.contains(
+                "antelope_wormdb_events_dropped_by_reason_total{reason=\"gap_halted\"} 8\n"
+            )
+        );
+        assert!(prom.contains(
+            "antelope_wormdb_events_dropped_by_reason_total{reason=\"queue_bytes\"} 0\n"
+        ));
+        for reason in WormDbDropReason::ALL {
+            assert!(prom.contains(&format!(
+                "antelope_wormdb_events_dropped_by_reason_total{{reason=\"{}\"}} ",
+                reason.as_str()
+            )));
+        }
         assert!(prom.contains("# TYPE antelope_wormdb_gap_latched gauge"));
         assert!(prom.contains("antelope_wormdb_gap_latched 1"));
         assert!(prom.contains("antelope_wormdb_gap_first_missing_block 777"));

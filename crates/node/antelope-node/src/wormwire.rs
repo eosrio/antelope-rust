@@ -2160,7 +2160,7 @@ pub struct WormDbGapMarker {
     pub on_gap: WormDbGapPolicy,
 }
 
-/// Why an event was dropped (label of `antelope_wormdb_events_dropped_total{reason}`).
+/// Why an event was dropped (label of `antelope_wormdb_events_dropped_by_reason_total{reason}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WormDbDropReason {
     /// Bounded queue full.
