@@ -13,25 +13,32 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
     AccountQueryInfo, ChainController, ExecutionTier, SavannaChainController, TableIndexKind,
-    TableRowsRequest, symbol_code_to_u64,
+    TableRowsRequest, get_abi_bytes, symbol_code_to_u64,
 };
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode, Name};
 use antelope_state::{ChainState, DurabilityMode, FinalizedBackend, SnapshotInput};
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, Response};
+use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
-use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
+use crate::p2p::{
+    DEFAULT_SYNC_BATCH_SIZE, GoAwayMessage, NetMessage, P2pClient, P2pError, SignedBlock,
+    TimeMessage,
+};
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::open_scratch_reversible_wal;
 use crate::rpc::DEFAULT_MAX_RPC_RESPONSE_BYTES;
@@ -44,6 +51,32 @@ const MAX_P2P_RECONNECTS: usize = 5;
 
 /// Maximum error response body bytes read from non-2xx HTTP RPC errors (`64 KiB`).
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Default periodic `time_message` keepalive ping interval while connected to a P2P peer.
+///
+/// Spring's `net_plugin` sends a re-handshake if it receives no blocks for 10 s and drops
+/// any peer it has received nothing from for 20 s (`heartbeat timed out`). Pinging every
+/// 5 s keeps the peer's heartbeat timer continuously fresh even at live tip or across
+/// silent-producer gaps.
+const P2P_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Bounded exponential backoff schedule for transient reference-API HTTP errors
+/// (3 retry sleeps: `500 ms`, `1.5 s`, `3 s` -> 4 total attempts).
+const DEFAULT_RPC_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1_500),
+    Duration::from_millis(3_000),
+];
+
+/// Hard threshold of consecutive reference-API probe failures (after retries) before
+/// aborting a shadow run as unreachable (after flushing its partial JSON report).
+const MAX_CONSECUTIVE_PROBE_ERRORS: u64 = 25;
+
+/// Maximum diagnostic probe error samples retained in [`ShadowReport`].
+const MAX_PROBE_ERROR_SAMPLES: usize = 64;
+
+/// Minimum interval between periodic atomic JSON report checkpoint flushes during long runs.
+const REPORT_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Monotonic counter for unique atomic temp filenames.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -74,6 +107,19 @@ pub struct ShadowMismatch {
     pub local_value: String,
     /// Reference `nodeos` HTTP RPC value.
     pub reference_value: String,
+}
+
+/// Single reference-API probe failure recorded after bounded retries were exhausted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowProbeError {
+    /// Local head block number when the probe failed.
+    pub block_num: u32,
+    /// Endpoint class (`"get_info"`, `"get_block"`, `"get_account"`, `"get_currency_balance"`, `"get_table_rows"`).
+    pub check_kind: String,
+    /// Target identifier (block number, account name, or `code::scope::table`).
+    pub target: String,
+    /// Concise error description.
+    pub error: String,
 }
 
 /// Full runtime configuration for [`run_shadow`].
@@ -181,6 +227,22 @@ pub struct ShadowReport {
     pub currency_balance_checks: u64,
     /// Total `/v1/chain/get_table_rows` cross-checks performed.
     pub table_rows_checks: u64,
+    /// Total reference-API probes that failed after bounded retries.
+    #[serde(default)]
+    pub probe_errors: u64,
+    /// Total cross-checks skipped because reference-API probes failed after retries.
+    #[serde(default)]
+    pub skipped_checks: u64,
+    /// Total table checks whose only raw-row differences were known per-block `onblock`
+    /// volatile fields while `reference_head_block_num != local_head_block_num`.
+    #[serde(default)]
+    pub moving_head_skips: u64,
+    /// Bounded diagnostic sample of recent reference-API probe failures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_error_samples: Vec<ShadowProbeError>,
+    /// Exit disposition (`"completed"`, `"interrupted"`, `"diverged"`, `"in_progress"`, or `"error: ..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
     /// Every detected divergence (must be empty for zero-divergence pass).
     pub divergences: Vec<ShadowMismatch>,
     /// Wall-clock shadow execution duration in seconds (excludes snapshot load/export).
@@ -296,15 +358,153 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
     Ok((summary.uncompressed_sha256, summary.total_rows_written))
 }
 
+/// Atomically writes `report` as pretty-printed JSON to `report_path` using a sibling
+/// temporary file, `sync_all`, and atomic rename (with Windows overwrite handling).
+pub fn write_shadow_report_atomic(report_path: &Path, report: &ShadowReport) -> Result<()> {
+    let parent = report_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed creating report parent dir {}", parent.display()))?;
+
+    let payload =
+        serde_json::to_string_pretty(report).context("failed serializing shadow JSON report")?;
+    let file_name = report_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shadow-report.json");
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".tmp-{}-{}-{file_name}", std::process::id(), seq));
+
+    {
+        let mut f = File::create(&tmp_path).with_context(|| {
+            format!(
+                "failed creating temporary shadow report {}",
+                tmp_path.display()
+            )
+        })?;
+        if let Err(e) = f.write_all(payload.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!(
+                    "failed writing temporary shadow report {}",
+                    tmp_path.display()
+                )
+            });
+        }
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, report_path) {
+        if report_path.exists() {
+            let _ = fs::remove_file(report_path);
+            if let Err(retry_err) = fs::rename(&tmp_path, report_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(retry_err).with_context(|| {
+                    format!(
+                        "failed atomically renaming {} -> {}",
+                        tmp_path.display(),
+                        report_path.display()
+                    )
+                });
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(rename_err).with_context(|| {
+                format!(
+                    "failed atomically renaming {} -> {}",
+                    tmp_path.display(),
+                    report_path.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Retry schedule for transient reference-API HTTP errors.
+#[derive(Debug, Clone)]
+pub(crate) struct RpcRetryPolicy {
+    /// Sleep durations between consecutive retry attempts.
+    /// Total attempts executed = `backoffs.len() + 1`.
+    pub backoffs: Vec<Duration>,
+}
+
+impl Default for RpcRetryPolicy {
+    fn default() -> Self {
+        Self {
+            backoffs: DEFAULT_RPC_RETRY_BACKOFFS.to_vec(),
+        }
+    }
+}
+
+/// Internal runtime tuning knobs (production defaults in [`Default`]; overridable in tests).
+#[derive(Debug, Clone)]
+pub(crate) struct ShadowRuntimeTuning {
+    pub keepalive_interval: Duration,
+    pub retry_policy: RpcRetryPolicy,
+    pub max_consecutive_probe_errors: u64,
+    pub report_flush_interval: Duration,
+}
+
+impl Default for ShadowRuntimeTuning {
+    fn default() -> Self {
+        Self {
+            keepalive_interval: P2P_KEEPALIVE_INTERVAL,
+            retry_policy: RpcRetryPolicy::default(),
+            max_consecutive_probe_errors: MAX_CONSECUTIVE_PROBE_ERRORS,
+            report_flush_interval: REPORT_FLUSH_INTERVAL,
+        }
+    }
+}
+
+enum RpcAttemptError {
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+fn is_retryable_http_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+}
+
+async fn retry_rpc_op<T, F, Fut>(policy: &RpcRetryPolicy, op_desc: &str, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, RpcAttemptError>>,
+{
+    let total_attempts = policy.backoffs.len() + 1;
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(RpcAttemptError::Permanent(e)) => return Err(e),
+            Err(RpcAttemptError::Transient(e)) => {
+                if attempt >= policy.backoffs.len() {
+                    return Err(e.context(format!(
+                        "{op_desc} failed after {total_attempts} attempt(s)"
+                    )));
+                }
+                let delay = policy.backoffs[attempt];
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 async fn read_bounded_http_body(
     mut resp: Response,
     max_bytes: usize,
     url: &str,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, RpcAttemptError> {
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
     {
-        bail!("HTTP response from {url} declared Content-Length {cl} > limit {max_bytes}");
+        return Err(RpcAttemptError::Permanent(anyhow!(
+            "HTTP response from {url} declared Content-Length {cl} > limit {max_bytes}"
+        )));
     }
     let prealloc = resp
         .content_length()
@@ -315,73 +515,109 @@ async fn read_bounded_http_body(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .with_context(|| format!("reading response chunk from {url}"))?
+        .with_context(|| format!("reading response chunk from {url}"))
+        .map_err(RpcAttemptError::Transient)?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("HTTP response body from {url} exceeded limit of {max_bytes} bytes");
+            return Err(RpcAttemptError::Permanent(anyhow!(
+                "HTTP response body from {url} exceeded limit of {max_bytes} bytes"
+            )));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
 }
 
-async fn post_json_bounded(
+async fn post_json_bounded_once(
     client: &Client,
     url: &str,
     payload: &Value,
     max_response_bytes: usize,
-) -> Result<Value> {
+) -> std::result::Result<Value, RpcAttemptError> {
     let resp = client
         .post(url)
         .json(payload)
         .send()
         .await
-        .with_context(|| format!("POST {url} failed"))?;
+        .with_context(|| format!("POST {url} failed"))
+        .map_err(RpcAttemptError::Transient)?;
     let status = resp.status();
     if !status.is_success() {
         let err_cap = max_response_bytes.min(MAX_ERROR_BODY_BYTES);
         let err_body = read_bounded_http_body(resp, err_cap, url)
             .await
             .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_else(|e| format!("<unreadable error body: {e}>"));
-        bail!("POST {url} returned HTTP {status}: {err_body}");
+            .unwrap_or_else(|e| match e {
+                RpcAttemptError::Transient(err) | RpcAttemptError::Permanent(err) => {
+                    format!("<unreadable error body: {err}>")
+                }
+            });
+        let err = anyhow!("POST {url} returned HTTP {status}: {err_body}");
+        return if is_retryable_http_status(status) {
+            Err(RpcAttemptError::Transient(err))
+        } else {
+            Err(RpcAttemptError::Permanent(err))
+        };
     }
     let bytes = read_bounded_http_body(resp, max_response_bytes, url).await?;
-    serde_json::from_slice(&bytes).with_context(|| format!("failed parsing JSON from {url}"))
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed parsing JSON from {url}"))
+        .map_err(RpcAttemptError::Transient)
 }
 
-async fn get_info_rpc(
+async fn post_json_with_retry(
     client: &Client,
-    reference_rpc: &str,
+    url: &str,
+    payload: &Value,
     max_response_bytes: usize,
-) -> Result<(Checksum256, u32, u32, String)> {
-    let url = format!("{}/v1/chain/get_info", reference_rpc.trim_end_matches('/'));
+    policy: &RpcRetryPolicy,
+) -> Result<Value> {
+    retry_rpc_op(policy, &format!("POST {url}"), || {
+        post_json_bounded_once(client, url, payload, max_response_bytes)
+    })
+    .await
+}
+
+async fn get_info_rpc_once(
+    client: &Client,
+    url: &str,
+    max_response_bytes: usize,
+) -> std::result::Result<(Checksum256, u32, u32, String), RpcAttemptError> {
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
-        .with_context(|| format!("GET {url} failed"))?;
+        .with_context(|| format!("GET {url} failed"))
+        .map_err(RpcAttemptError::Transient)?;
     let status = resp.status();
     if !status.is_success() {
         let err_cap = max_response_bytes.min(MAX_ERROR_BODY_BYTES);
-        let body = read_bounded_http_body(resp, err_cap, &url)
+        let body = read_bounded_http_body(resp, err_cap, url)
             .await
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        bail!("GET {url} returned HTTP {status}: {body}");
+        let err = anyhow!("GET {url} returned HTTP {status}: {body}");
+        return if is_retryable_http_status(status) {
+            Err(RpcAttemptError::Transient(err))
+        } else {
+            Err(RpcAttemptError::Permanent(err))
+        };
     }
-    let bytes = read_bounded_http_body(resp, max_response_bytes, &url).await?;
-    let val: Value =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse get_info from {url}"))?;
-    let cid_str = val
-        .get("chain_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("reference get_info missing 'chain_id'"))?;
+    let bytes = read_bounded_http_body(resp, max_response_bytes, url).await?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse get_info from {url}"))
+        .map_err(RpcAttemptError::Transient)?;
+    let cid_str = val.get("chain_id").and_then(Value::as_str).ok_or_else(|| {
+        RpcAttemptError::Permanent(anyhow!("reference get_info missing 'chain_id'"))
+    })?;
     let chain_id = Checksum256::from_str(cid_str)
-        .with_context(|| format!("invalid chain_id '{cid_str}' in get_info"))?;
+        .with_context(|| format!("invalid chain_id '{cid_str}' in get_info"))
+        .map_err(RpcAttemptError::Permanent)?;
     let head = parse_json_u64(val.get("head_block_num"))
         .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| anyhow!("reference get_info missing 'head_block_num'"))?;
+        .ok_or_else(|| {
+            RpcAttemptError::Permanent(anyhow!("reference get_info missing 'head_block_num'"))
+        })?;
     let lib = parse_json_u64(val.get("last_irreversible_block_num"))
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
@@ -391,6 +627,19 @@ async fn get_info_rpc(
         .unwrap_or("unknown")
         .to_owned();
     Ok((chain_id, head, lib, version))
+}
+
+async fn get_info_rpc_with_retry(
+    client: &Client,
+    reference_rpc: &str,
+    max_response_bytes: usize,
+    policy: &RpcRetryPolicy,
+) -> Result<(Checksum256, u32, u32, String)> {
+    let url = format!("{}/v1/chain/get_info", reference_rpc.trim_end_matches('/'));
+    retry_rpc_op(policy, &format!("GET {url}"), || {
+        get_info_rpc_once(client, &url, max_response_bytes)
+    })
+    .await
 }
 
 fn parse_json_i64(val: Option<&Value>) -> Option<i64> {
@@ -420,12 +669,37 @@ pub async fn cross_check_block_against_rpc(
     local_action_mroot: Checksum256,
     max_response_bytes: usize,
 ) -> Result<Option<ShadowMismatch>> {
+    cross_check_block_against_rpc_with_retry(
+        client,
+        reference_rpc,
+        block_num,
+        local_block_id,
+        local_tx_mroot,
+        local_action_mroot,
+        max_response_bytes,
+        &RpcRetryPolicy::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cross_check_block_against_rpc_with_retry(
+    client: &Client,
+    reference_rpc: &str,
+    block_num: u32,
+    local_block_id: Checksum256,
+    local_tx_mroot: Checksum256,
+    local_action_mroot: Checksum256,
+    max_response_bytes: usize,
+    retry_policy: &RpcRetryPolicy,
+) -> Result<Option<ShadowMismatch>> {
     let url = format!("{}/v1/chain/get_block", reference_rpc.trim_end_matches('/'));
-    let val = post_json_bounded(
+    let val = post_json_with_retry(
         client,
         &url,
         &json!({ "block_num_or_id": block_num.to_string() }),
         max_response_bytes,
+        retry_policy,
     )
     .await?;
 
@@ -607,16 +881,36 @@ pub async fn cross_check_account_against_rpc(
     local_account: &AccountQueryInfo,
     max_response_bytes: usize,
 ) -> Result<Vec<ShadowMismatch>> {
+    cross_check_account_against_rpc_with_retry(
+        client,
+        reference_rpc,
+        block_num,
+        local_account,
+        max_response_bytes,
+        &RpcRetryPolicy::default(),
+    )
+    .await
+}
+
+async fn cross_check_account_against_rpc_with_retry(
+    client: &Client,
+    reference_rpc: &str,
+    block_num: u32,
+    local_account: &AccountQueryInfo,
+    max_response_bytes: usize,
+    retry_policy: &RpcRetryPolicy,
+) -> Result<Vec<ShadowMismatch>> {
     let acct_name = local_account.account_name.to_string();
     let url = format!(
         "{}/v1/chain/get_account",
         reference_rpc.trim_end_matches('/')
     );
-    let val = post_json_bounded(
+    let val = post_json_with_retry(
         client,
         &url,
         &json!({ "account_name": acct_name }),
         max_response_bytes,
+        retry_policy,
     )
     .await?;
 
@@ -688,6 +982,32 @@ pub async fn cross_check_currency_balance_against_rpc(
     local_balances: &[String],
     max_response_bytes: usize,
 ) -> Result<Option<ShadowMismatch>> {
+    cross_check_currency_balance_against_rpc_with_retry(
+        client,
+        reference_rpc,
+        block_num,
+        code,
+        account,
+        symbol,
+        local_balances,
+        max_response_bytes,
+        &RpcRetryPolicy::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cross_check_currency_balance_against_rpc_with_retry(
+    client: &Client,
+    reference_rpc: &str,
+    block_num: u32,
+    code: &str,
+    account: &str,
+    symbol: Option<&str>,
+    local_balances: &[String],
+    max_response_bytes: usize,
+    retry_policy: &RpcRetryPolicy,
+) -> Result<Option<ShadowMismatch>> {
     let url = format!(
         "{}/v1/chain/get_currency_balance",
         reference_rpc.trim_end_matches('/')
@@ -699,7 +1019,8 @@ pub async fn cross_check_currency_balance_against_rpc(
     if let Some(sym) = symbol {
         payload["symbol"] = Value::String(sym.to_owned());
     }
-    let val = post_json_bounded(client, &url, &payload, max_response_bytes).await?;
+    let val =
+        post_json_with_retry(client, &url, &payload, max_response_bytes, retry_policy).await?;
     let arr = val.as_array().ok_or_else(|| {
         anyhow!("get_currency_balance({code}, {account}) did not return JSON array")
     })?;
@@ -724,16 +1045,108 @@ pub async fn cross_check_currency_balance_against_rpc(
     Ok(None)
 }
 
-/// Cross-checks raw hex table rows against `POST {reference_rpc}/v1/chain/get_table_rows`
-/// (`json: false`).
-pub async fn cross_check_table_rows_against_rpc(
+/// Returns the known per-block `eosio::onblock` volatile fields for `(code, table)`.
+///
+/// These fields are mutated on every single block by `eosio::onblock`, so when the
+/// reference RPC node is at a different head height (`ref_head != local_head`), diffs
+/// confined strictly to these fields reflect moving-head timing skew rather than
+/// consensus divergence.
+#[must_use]
+pub fn onblock_volatile_fields(code: &str, table: &str) -> &'static [&'static str] {
+    match (code, table) {
+        ("eosio", "producers") => &["unpaid_blocks"],
+        ("eosio", "global") => &["total_unpaid_blocks", "last_producer_schedule_update"],
+        _ => &[],
+    }
+}
+
+/// Returns `true` iff `local_head != ref_head`, `(code, table)` has known `onblock`
+/// volatile fields, `local_rows_json` and `ref_rows_json` have the same row count and
+/// differ, and stripping ONLY [`onblock_volatile_fields(code, table)`] makes every row
+/// strictly equal.
+///
+/// Never returns `true` when `local_head == ref_head` or when any non-volatile field differs.
+#[must_use]
+pub fn table_rows_diff_is_only_onblock_volatile(
+    code: &str,
+    table: &str,
+    local_head: u32,
+    ref_head: u32,
+    local_rows_json: &[Value],
+    ref_rows_json: &[Value],
+) -> bool {
+    if local_head == ref_head {
+        return false;
+    }
+    let volatile = onblock_volatile_fields(code, table);
+    if volatile.is_empty() || local_rows_json.len() != ref_rows_json.len() {
+        return false;
+    }
+
+    let mut saw_volatile_diff = false;
+    for (local_row, ref_row) in local_rows_json.iter().zip(ref_rows_json.iter()) {
+        if local_row == ref_row {
+            continue;
+        }
+        let (Some(local_obj), Some(ref_obj)) = (local_row.as_object(), ref_row.as_object()) else {
+            return false;
+        };
+        let mut local_stripped = local_obj.clone();
+        let mut ref_stripped = ref_obj.clone();
+        for &field in volatile {
+            local_stripped.remove(field);
+            ref_stripped.remove(field);
+        }
+        if local_stripped != ref_stripped {
+            return false;
+        }
+        saw_volatile_diff = true;
+    }
+    saw_volatile_diff
+}
+
+fn decode_table_rows_with_abi(
+    abi_bytes: &[u8],
+    table: Name,
+    rows_bin: &[Vec<u8>],
+) -> Result<Vec<Value>> {
+    let options = rs_abieos::CodecOptions::default()
+        .with_limits(rs_abieos::CodecLimits::default().with_max_duration_ms(Some(500)));
+    let mut handle = rs_abieos::AbiHandle::from_bin_with_options(abi_bytes, options)
+        .map_err(|e| anyhow!("failed parsing ABI for table '{table}': {e}"))?;
+    let table_type = handle
+        .type_for_table(table.as_u64())
+        .ok_or_else(|| anyhow!("ABI has no table type for '{table}'"))?
+        .to_owned();
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::with_capacity(rows_bin.len());
+    for row in rows_bin {
+        let mut json_str = String::new();
+        handle
+            .bin_to_json_into_with_cancel(&table_type, row, &mut json_str, &cancel)
+            .map_err(|e| anyhow!("ABI decode failed for table '{table}' ({table_type}): {e}"))?;
+        let val: Value = serde_json::from_str(&json_str).map_err(|e| {
+            anyhow!("decoded table '{table}' ({table_type}) is not valid JSON: {e}")
+        })?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TableCheckOutcome {
+    Matched,
+    MovingHeadVolatileOnly { ref_head: u32 },
+    Diverged(ShadowMismatch),
+}
+
+async fn fetch_ref_table_rows_raw(
     client: &Client,
     reference_rpc: &str,
-    block_num: u32,
     check: &ShadowTableCheck,
-    local_rows_hex: &[String],
     max_response_bytes: usize,
-) -> Result<Option<ShadowMismatch>> {
+    retry_policy: &RpcRetryPolicy,
+) -> Result<Vec<String>> {
     let url = format!(
         "{}/v1/chain/get_table_rows",
         reference_rpc.trim_end_matches('/')
@@ -745,7 +1158,8 @@ pub async fn cross_check_table_rows_against_rpc(
         "json": false,
         "limit": check.limit.clamp(1, 1_000),
     });
-    let val = post_json_bounded(client, &url, &payload, max_response_bytes).await?;
+    let val =
+        post_json_with_retry(client, &url, &payload, max_response_bytes, retry_policy).await?;
     let arr = val.get("rows").and_then(Value::as_array).ok_or_else(|| {
         anyhow!(
             "get_table_rows({}::{}::{}) missing 'rows' array",
@@ -755,14 +1169,33 @@ pub async fn cross_check_table_rows_against_rpc(
         )
     })?;
 
-    let ref_rows: Vec<String> = arr
-        .iter()
+    arr.iter()
         .map(|v| {
             v.as_str()
                 .map(str::to_ascii_lowercase)
                 .ok_or_else(|| anyhow!("non-string hex row in get_table_rows(json=false)"))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+
+/// Cross-checks raw hex table rows against `POST {reference_rpc}/v1/chain/get_table_rows`
+/// (`json: false`).
+pub async fn cross_check_table_rows_against_rpc(
+    client: &Client,
+    reference_rpc: &str,
+    block_num: u32,
+    check: &ShadowTableCheck,
+    local_rows_hex: &[String],
+    max_response_bytes: usize,
+) -> Result<Option<ShadowMismatch>> {
+    let ref_rows = fetch_ref_table_rows_raw(
+        client,
+        reference_rpc,
+        check,
+        max_response_bytes,
+        &RpcRetryPolicy::default(),
+    )
+    .await?;
 
     let local_lower: Vec<String> = local_rows_hex
         .iter()
@@ -779,6 +1212,77 @@ pub async fn cross_check_table_rows_against_rpc(
         }));
     }
     Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cross_check_table_rows_with_moving_head(
+    client: &Client,
+    reference_rpc: &str,
+    block_num: u32,
+    ref_head: &mut u32,
+    check: &ShadowTableCheck,
+    table_name: Name,
+    local_rows_bin: &[Vec<u8>],
+    abi_bytes: Option<&[u8]>,
+    max_response_bytes: usize,
+    retry_policy: &RpcRetryPolicy,
+) -> Result<TableCheckOutcome> {
+    let ref_rows = fetch_ref_table_rows_raw(
+        client,
+        reference_rpc,
+        check,
+        max_response_bytes,
+        retry_policy,
+    )
+    .await?;
+
+    let local_lower: Vec<String> = local_rows_bin.iter().map(hex::encode).collect();
+    if local_lower == ref_rows {
+        return Ok(TableCheckOutcome::Matched);
+    }
+
+    if !onblock_volatile_fields(&check.code, &check.table).is_empty() {
+        // If `ref_head` looked equal before the table fetch, re-query `get_info` once to see
+        // if the reference node advanced while serving `get_table_rows`. If it is still at
+        // `block_num`, never mask any difference.
+        if *ref_head == block_num
+            && let Ok((_, latest_ref_head, _, _)) =
+                get_info_rpc_with_retry(client, reference_rpc, max_response_bytes, retry_policy)
+                    .await
+        {
+            *ref_head = latest_ref_head;
+        }
+
+        if *ref_head != block_num
+            && let Some(abi) = abi_bytes
+            && let Ok(ref_rows_bin) = ref_rows
+                .iter()
+                .map(hex::decode)
+                .collect::<std::result::Result<Vec<_>, _>>()
+            && let Ok(local_json) = decode_table_rows_with_abi(abi, table_name, local_rows_bin)
+            && let Ok(ref_json) = decode_table_rows_with_abi(abi, table_name, &ref_rows_bin)
+            && table_rows_diff_is_only_onblock_volatile(
+                &check.code,
+                &check.table,
+                block_num,
+                *ref_head,
+                &local_json,
+                &ref_json,
+            )
+        {
+            return Ok(TableCheckOutcome::MovingHeadVolatileOnly {
+                ref_head: *ref_head,
+            });
+        }
+    }
+
+    Ok(TableCheckOutcome::Diverged(ShadowMismatch {
+        block_num,
+        check_kind: "get_table_rows".to_owned(),
+        target: format!("{}::{}::{}", check.code, check.scope, check.table),
+        local_value: format!("{local_lower:?}"),
+        reference_value: format!("{ref_rows:?}"),
+    }))
 }
 
 struct TempDownloadGuard(PathBuf);
@@ -894,22 +1398,252 @@ struct ShadowMetrics {
     account_checks: u64,
     currency_balance_checks: u64,
     table_rows_checks: u64,
+    probe_errors: u64,
+    skipped_checks: u64,
+    moving_head_skips: u64,
+    consecutive_probe_errors: u64,
+    probe_error_samples: Vec<ShadowProbeError>,
     last_checked_block: u32,
     reference_head_block_num: u32,
     last_block_roots: Option<(u32, Checksum256, Checksum256, Checksum256)>,
     divergences: Vec<ShadowMismatch>,
+    started_at: Instant,
+    last_report_flush: Instant,
+    has_flushed_report: bool,
+}
+
+impl ShadowMetrics {
+    fn new(initial_ref_head: u32) -> Self {
+        let now = Instant::now();
+        Self {
+            blocks_applied: 0,
+            txs_applied: 0,
+            actions_executed: 0,
+            qcs_verified: 0,
+            block_checks: 0,
+            account_checks: 0,
+            currency_balance_checks: 0,
+            table_rows_checks: 0,
+            probe_errors: 0,
+            skipped_checks: 0,
+            moving_head_skips: 0,
+            consecutive_probe_errors: 0,
+            probe_error_samples: Vec::new(),
+            last_checked_block: 0,
+            reference_head_block_num: initial_ref_head,
+            last_block_roots: None,
+            divergences: Vec::new(),
+            started_at: now,
+            last_report_flush: now,
+            has_flushed_report: false,
+        }
+    }
+
+    fn record_probe_ok(&mut self) {
+        self.consecutive_probe_errors = 0;
+    }
+
+    fn record_probe_error(
+        &mut self,
+        block_num: u32,
+        check_kind: &str,
+        target: String,
+        err: &anyhow::Error,
+        counts_as_skipped_check: bool,
+        max_consecutive: u64,
+    ) -> Result<()> {
+        self.probe_errors += 1;
+        if counts_as_skipped_check {
+            self.skipped_checks += 1;
+        }
+        self.consecutive_probe_errors += 1;
+        let err_msg = format!("{err:#}");
+        eprintln!(
+            "antelope-node shadow: reference RPC probe error ({}/{}) at block #{block_num} [{check_kind} {target}]: {err_msg}",
+            self.consecutive_probe_errors, max_consecutive
+        );
+        if self.probe_error_samples.len() < MAX_PROBE_ERROR_SAMPLES {
+            self.probe_error_samples.push(ShadowProbeError {
+                block_num,
+                check_kind: check_kind.to_owned(),
+                target: target.clone(),
+                error: err_msg.clone(),
+            });
+        }
+        if self.consecutive_probe_errors >= max_consecutive {
+            bail!(
+                "reference RPC probe error threshold exceeded ({}/{max_consecutive} consecutive failures); latest at block #{block_num} [{check_kind} {target}]: {err_msg}",
+                self.consecutive_probe_errors
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_report<B: FinalizedBackend>(
+        &self,
+        cfg: &ShadowConfig,
+        ctrl: &SavannaChainController<B>,
+        snapshot_block_num: u32,
+        exported_snapshot_path: Option<String>,
+        exported_snapshot_sha256: Option<String>,
+        exit_reason: Option<String>,
+    ) -> ShadowReport {
+        let elapsed_s = self.started_at.elapsed().as_secs_f64();
+        let blk_per_s = if self.blocks_applied > 0 {
+            (self.blocks_applied as f64) / elapsed_s.max(1e-6)
+        } else {
+            0.0
+        };
+        let head = ctrl.head();
+        let at_live_tip = head.block_num.abs_diff(self.reference_head_block_num) <= 20;
+        ShadowReport {
+            network: cfg.spec.network.name.clone(),
+            chain_id: ctrl.chain_id().to_string(),
+            backend: cfg.backend.as_str().to_owned(),
+            engine: ctrl.execution_tier().as_str().to_owned(),
+            p2p_peer: cfg.p2p_peer.clone(),
+            reference_rpc: cfg.reference_rpc.clone(),
+            snapshot_block_num,
+            blocks_applied: self.blocks_applied,
+            txs_applied: self.txs_applied,
+            actions_executed: self.actions_executed,
+            qcs_verified: self.qcs_verified,
+            head_block_num: head.block_num,
+            head_block_id: head.block_id.to_string(),
+            lib_final: head.last_irreversible_block_num,
+            reference_head_block_num: self.reference_head_block_num,
+            at_live_tip,
+            block_checks: self.block_checks,
+            account_checks: self.account_checks,
+            currency_balance_checks: self.currency_balance_checks,
+            table_rows_checks: self.table_rows_checks,
+            probe_errors: self.probe_errors,
+            skipped_checks: self.skipped_checks,
+            moving_head_skips: self.moving_head_skips,
+            probe_error_samples: self.probe_error_samples.clone(),
+            exit_reason,
+            divergences: self.divergences.clone(),
+            elapsed_s,
+            blk_per_s,
+            exported_snapshot_path,
+            exported_snapshot_sha256,
+        }
+    }
+
+    fn maybe_flush_periodic_report<B: FinalizedBackend>(
+        &mut self,
+        cfg: &ShadowConfig,
+        ctrl: &SavannaChainController<B>,
+        snapshot_block_num: u32,
+        flush_interval: Duration,
+    ) {
+        let Some(report_path) = &cfg.json_report else {
+            return;
+        };
+        if self.has_flushed_report && self.last_report_flush.elapsed() < flush_interval {
+            return;
+        }
+        let report = self.build_report(
+            cfg,
+            ctrl,
+            snapshot_block_num,
+            None,
+            None,
+            Some("in_progress".to_owned()),
+        );
+        if let Err(err) = write_shadow_report_atomic(report_path, &report) {
+            eprintln!(
+                "antelope-node shadow: periodic JSON report flush to {} failed: {err:#}",
+                report_path.display()
+            );
+        } else {
+            self.last_report_flush = Instant::now();
+            self.has_flushed_report = true;
+        }
+    }
+}
+
+fn spawn_shutdown_signal_listener() -> (watch::Sender<bool>, watch::Receiver<bool>, JoinHandle<()>)
+{
+    let (tx, rx) = watch::channel(false);
+    let tx_bg = tx.clone();
+    let handle = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        eprintln!("antelope-node shadow: shutdown signal received; flushing report and exiting...");
+        let _ = tx_bg.send(true);
+    });
+    (tx, rx, handle)
+}
+
+fn print_shadow_summary(report: &ShadowReport) {
+    println!(
+        "antelope-node shadow SUMMARY: network={} backend={} engine={} blocks={} txs={} actions={} qcs={} head={} lib={} ref_head={} at_tip={} checks=(blk={},acct={},bal={},tbl={}) moving_head_skips={} probe_errors={} skipped_checks={} divergences={} exit_reason={} elapsed={:.2}s rate={:.1} blk/s",
+        report.network,
+        report.backend,
+        report.engine,
+        report.blocks_applied,
+        report.txs_applied,
+        report.actions_executed,
+        report.qcs_verified,
+        report.head_block_num,
+        report.lib_final,
+        report.reference_head_block_num,
+        report.at_live_tip,
+        report.block_checks,
+        report.account_checks,
+        report.currency_balance_checks,
+        report.table_rows_checks,
+        report.moving_head_skips,
+        report.probe_errors,
+        report.skipped_checks,
+        report.divergences.len(),
+        report.exit_reason.as_deref().unwrap_or("unknown"),
+        report.elapsed_s,
+        report.blk_per_s,
+    );
 }
 
 /// Runs the live tip shadowing harness (`antelope-node shadow`), validating blocks from
 /// `--p2p-peer` and continuously cross-checking outputs & state against `--reference-rpc`.
 ///
-/// Writes `--json-report` before returning `Err` if any divergence is detected so full
-/// machine-readable diagnostics are always preserved.
+/// Always atomically writes `--json-report` on normal completion, `Ctrl-C` / shutdown
+/// signal, divergence, or fatal runtime error (plus periodic checkpoints during long runs)
+/// so machine-readable diagnostics are never lost.
 ///
 /// Applies blocks on the polling thread, which needs an execution-sized stack (PRR-075,
 /// see [`crate::exec_stack`]); the `antelope-node` binary provides one, and a smaller
 /// thread is reported with a warning once the snapshot's `wasm_config` is known.
 pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
+    let (_tx, rx, sig_handle) = spawn_shutdown_signal_listener();
+    let res = run_shadow_tuned(cfg, ShadowRuntimeTuning::default(), rx).await;
+    sig_handle.abort();
+    res
+}
+
+pub(crate) async fn run_shadow_tuned(
+    cfg: ShadowConfig,
+    tuning: ShadowRuntimeTuning,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<ShadowReport> {
     cfg.spec.validate().context("invalid chain specification")?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
@@ -939,8 +1673,13 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
         .build()
         .context("failed building HTTP client for reference RPC")?;
 
-    let (ref_cid, ref_head, ref_lib, ref_ver) =
-        get_info_rpc(&rpc_client, &cfg.reference_rpc, max_rpc_bytes).await?;
+    let (ref_cid, ref_head, ref_lib, ref_ver) = get_info_rpc_with_retry(
+        &rpc_client,
+        &cfg.reference_rpc,
+        max_rpc_bytes,
+        &tuning.retry_policy,
+    )
+    .await?;
     if ref_cid != cfg.chain_id {
         bail!(
             "reference RPC {} chain_id mismatch: expected {}, remote reported {}",
@@ -969,13 +1708,15 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
             // a private WAL during finality stalls instead of hitting the in-memory cap.
             let (limits, _wal_guard) = open_scratch_reversible_wal(None)?;
             let state = ChainState::new_in_memory(limits);
-            run_shadow_with_state(
+            run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
                 state,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
+                &tuning,
+                shutdown_rx,
             )
             .await
         }
@@ -987,13 +1728,15 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
             let state = ChainState::open_redb(path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed opening redb state at {}", path.display()))?;
-            run_shadow_with_state(
+            run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
                 state,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
+                &tuning,
+                shutdown_rx,
             )
             .await
         }
@@ -1005,26 +1748,37 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
             let state = ChainState::open_mdbx(path, DurabilityMode::NoMetaSync, limits)
                 .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
-            run_shadow_with_state(
+            run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
                 state,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
+                &tuning,
+                shutdown_rx,
             )
             .await
         }
     }
 }
 
-async fn run_shadow_with_state<B: FinalizedBackend + Send>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowStopReason {
+    Completed,
+    Interrupted,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     cfg: &ShadowConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
     rpc_client: &Client,
     max_rpc_bytes: usize,
     initial_ref_head: u32,
+    tuning: &ShadowRuntimeTuning,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ShadowReport> {
     let t_load = Instant::now();
     let load_summary = state
@@ -1081,29 +1835,36 @@ async fn run_shadow_with_state<B: FinalizedBackend + Send>(
     // enforce: the controller keeps its default in-line LIB commits (`set_defer_lib_commit`
     // stays `false`). Only the node runtime, which owns a block log, defers them.
 
-    let mut metrics = ShadowMetrics {
-        blocks_applied: 0,
-        txs_applied: 0,
-        actions_executed: 0,
-        qcs_verified: 0,
-        block_checks: 0,
-        account_checks: 0,
-        currency_balance_checks: 0,
-        table_rows_checks: 0,
-        last_checked_block: 0,
-        reference_head_block_num: initial_ref_head,
-        last_block_roots: None,
-        divergences: Vec::new(),
+    let mut metrics = ShadowMetrics::new(initial_ref_head);
+
+    let loop_res = shadow_from_p2p(
+        cfg,
+        &mut ctrl,
+        snapshot_block_num,
+        rpc_client,
+        max_rpc_bytes,
+        tuning,
+        &mut shutdown_rx,
+        &mut metrics,
+    )
+    .await;
+
+    let mut fatal_err: Option<anyhow::Error> = None;
+    let stop_reason = match loop_res {
+        Ok(reason) => reason,
+        Err(err) => {
+            fatal_err = Some(err);
+            ShadowStopReason::Interrupted
+        }
     };
 
-    let t_shadow = Instant::now();
-    shadow_from_p2p(cfg, &mut ctrl, rpc_client, max_rpc_bytes, &mut metrics).await?;
-
-    // Always run a final cross-check at the final head block if not already checked there.
-    if let Some((bnum, bid, tx_mroot, act_mroot)) = metrics.last_block_roots
+    // On clean completion (not error or Ctrl-C), always run a final cross-check at the final
+    // head block if not already checked there.
+    if fatal_err.is_none()
+        && stop_reason == ShadowStopReason::Completed
+        && let Some((bnum, bid, tx_mroot, act_mroot)) = metrics.last_block_roots
         && metrics.last_checked_block != bnum
-    {
-        run_checkpoint_checks(
+        && let Err(err) = run_checkpoint_checks(
             cfg,
             &ctrl,
             rpc_client,
@@ -1112,93 +1873,75 @@ async fn run_shadow_with_state<B: FinalizedBackend + Send>(
             bid,
             tx_mroot,
             act_mroot,
+            tuning,
+            &shutdown_rx,
             &mut metrics,
         )
-        .await?;
+        .await
+    {
+        fatal_err = Some(err);
     }
 
-    let elapsed_s = t_shadow.elapsed().as_secs_f64();
-    let blk_per_s = if metrics.blocks_applied > 0 {
-        (metrics.blocks_applied as f64) / elapsed_s.max(1e-6)
+    if let Err(sync_err) = ctrl.state().backend().sync() {
+        if fatal_err.is_none() {
+            fatal_err = Some(sync_err.into());
+        } else {
+            eprintln!("antelope-node shadow: backend sync failed during error exit: {sync_err:#}");
+        }
+    }
+
+    let (exported_snapshot_path, exported_snapshot_sha256) = if fatal_err.is_none()
+        && stop_reason == ShadowStopReason::Completed
+        && let Some(out_path) = &cfg.export_snapshot
+    {
+        match export_snapshot_v8_atomic(&mut ctrl, out_path) {
+            Ok((sha, _rows)) => (Some(out_path.display().to_string()), Some(sha.to_string())),
+            Err(err) => {
+                fatal_err = Some(err);
+                (None, None)
+            }
+        }
     } else {
-        0.0
+        (None, None)
     };
 
-    ctrl.state().backend().sync()?;
+    let exit_reason = if let Some(ref err) = fatal_err {
+        Some(format!("error: {err:#}"))
+    } else if !metrics.divergences.is_empty() {
+        Some("diverged".to_owned())
+    } else if stop_reason == ShadowStopReason::Interrupted {
+        Some("interrupted".to_owned())
+    } else {
+        Some("completed".to_owned())
+    };
 
-    let (exported_snapshot_path, exported_snapshot_sha256) =
-        if let Some(out_path) = &cfg.export_snapshot {
-            let (sha, _rows) = export_snapshot_v8_atomic(&mut ctrl, out_path)?;
-            (Some(out_path.display().to_string()), Some(sha.to_string()))
-        } else {
-            (None, None)
-        };
-
-    let head = ctrl.head();
-    let at_live_tip = head.block_num.abs_diff(metrics.reference_head_block_num) <= 20;
-
-    let report = ShadowReport {
-        network: cfg.spec.network.name.clone(),
-        chain_id: ctrl.chain_id().to_string(),
-        backend: cfg.backend.as_str().to_owned(),
-        engine: ctrl.execution_tier().as_str().to_owned(),
-        p2p_peer: cfg.p2p_peer.clone(),
-        reference_rpc: cfg.reference_rpc.clone(),
+    let report = metrics.build_report(
+        cfg,
+        &ctrl,
         snapshot_block_num,
-        blocks_applied: metrics.blocks_applied,
-        txs_applied: metrics.txs_applied,
-        actions_executed: metrics.actions_executed,
-        qcs_verified: metrics.qcs_verified,
-        head_block_num: head.block_num,
-        head_block_id: head.block_id.to_string(),
-        lib_final: head.last_irreversible_block_num,
-        reference_head_block_num: metrics.reference_head_block_num,
-        at_live_tip,
-        block_checks: metrics.block_checks,
-        account_checks: metrics.account_checks,
-        currency_balance_checks: metrics.currency_balance_checks,
-        table_rows_checks: metrics.table_rows_checks,
-        divergences: metrics.divergences,
-        elapsed_s,
-        blk_per_s,
         exported_snapshot_path,
         exported_snapshot_sha256,
-    };
-
-    println!(
-        "antelope-node shadow SUMMARY: network={} backend={} engine={} blocks={} txs={} actions={} qcs={} head={} lib={} ref_head={} at_tip={} checks=(blk={},acct={},bal={},tbl={}) divergences={} elapsed={:.2}s rate={:.1} blk/s",
-        report.network,
-        report.backend,
-        report.engine,
-        report.blocks_applied,
-        report.txs_applied,
-        report.actions_executed,
-        report.qcs_verified,
-        report.head_block_num,
-        report.lib_final,
-        report.reference_head_block_num,
-        report.at_live_tip,
-        report.block_checks,
-        report.account_checks,
-        report.currency_balance_checks,
-        report.table_rows_checks,
-        report.divergences.len(),
-        report.elapsed_s,
-        report.blk_per_s,
+        exit_reason,
     );
 
-    if let Some(report_path) = &cfg.json_report {
-        if let Some(parent) = report_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(report_path, serde_json::to_string_pretty(&report)?).with_context(|| {
-            format!(
-                "failed writing shadow JSON report to {}",
+    print_shadow_summary(&report);
+
+    // ALWAYS write the JSON report before returning — normal exit, Ctrl-C, divergence, or fatal error.
+    if let Some(report_path) = &cfg.json_report
+        && let Err(write_err) = write_shadow_report_atomic(report_path, &report)
+    {
+        if let Some(orig_err) = fatal_err {
+            eprintln!(
+                "antelope-node shadow: failed writing partial JSON report to {}: {write_err:#}",
                 report_path.display()
-            )
-        })?;
+            );
+            return Err(orig_err);
+        }
+        return Err(write_err);
+    }
+
+    if let Some(err) = fatal_err {
+        return Err(err);
     }
 
     if !report.divergences.is_empty() {
@@ -1227,13 +1970,14 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
     block_id: Checksum256,
     tx_mroot: Checksum256,
     header_action_mroot: Checksum256,
+    tuning: &ShadowRuntimeTuning,
+    shutdown_rx: &watch::Receiver<bool>,
     metrics: &mut ShadowMetrics,
 ) -> Result<()> {
     metrics.last_checked_block = block_num;
 
     // 1. Always verify exact historical block header roots against reference nodeos.
-    metrics.block_checks += 1;
-    if let Some(mismatch) = cross_check_block_against_rpc(
+    match cross_check_block_against_rpc_with_retry(
         rpc_client,
         &cfg.reference_rpc,
         block_num,
@@ -1241,17 +1985,56 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
         tx_mroot,
         header_action_mroot,
         max_rpc_bytes,
+        &tuning.retry_policy,
     )
-    .await?
+    .await
     {
-        metrics.divergences.push(mismatch);
+        Ok(maybe_mismatch) => {
+            metrics.record_probe_ok();
+            metrics.block_checks += 1;
+            if let Some(mismatch) = maybe_mismatch {
+                metrics.divergences.push(mismatch);
+            }
+        }
+        Err(err) => {
+            metrics.record_probe_error(
+                block_num,
+                "get_block",
+                format!("block#{block_num}"),
+                &err,
+                true,
+                tuning.max_consecutive_probe_errors,
+            )?;
+        }
+    }
+
+    if *shutdown_rx.borrow() {
+        return Ok(());
     }
 
     // Refresh reference head to track live-tip alignment accurately.
-    if let Ok((_, ref_head, _, _)) =
-        get_info_rpc(rpc_client, &cfg.reference_rpc, max_rpc_bytes).await
+    match get_info_rpc_with_retry(
+        rpc_client,
+        &cfg.reference_rpc,
+        max_rpc_bytes,
+        &tuning.retry_policy,
+    )
+    .await
     {
-        metrics.reference_head_block_num = ref_head;
+        Ok((_, ref_head, _, _)) => {
+            metrics.record_probe_ok();
+            metrics.reference_head_block_num = ref_head;
+        }
+        Err(err) => {
+            metrics.record_probe_error(
+                block_num,
+                "get_info",
+                "get_info".to_owned(),
+                &err,
+                false,
+                tuning.max_consecutive_probe_errors,
+            )?;
+        }
     }
 
     let at_tip = block_num.abs_diff(metrics.reference_head_block_num) <= 20;
@@ -1267,20 +2050,39 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
         )
     })?;
     for acct_str in &cfg.check_accounts {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
         let acct_name = Name::from_str(acct_str)
             .map_err(|e| anyhow!("invalid check_account '{}': {e}", acct_str))?;
 
         if let Some(local_info) = ctrl.get_account_info(acct_name)? {
-            metrics.account_checks += 1;
-            let acct_diffs = cross_check_account_against_rpc(
+            match cross_check_account_against_rpc_with_retry(
                 rpc_client,
                 &cfg.reference_rpc,
                 block_num,
                 &local_info,
                 max_rpc_bytes,
+                &tuning.retry_policy,
             )
-            .await?;
-            metrics.divergences.extend(acct_diffs);
+            .await
+            {
+                Ok(acct_diffs) => {
+                    metrics.record_probe_ok();
+                    metrics.account_checks += 1;
+                    metrics.divergences.extend(acct_diffs);
+                }
+                Err(err) => {
+                    metrics.record_probe_error(
+                        block_num,
+                        "get_account",
+                        acct_str.clone(),
+                        &err,
+                        true,
+                        tuning.max_consecutive_probe_errors,
+                    )?;
+                }
+            }
         } else {
             metrics.account_checks += 1;
             metrics.divergences.push(ShadowMismatch {
@@ -1292,11 +2094,14 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
             });
         }
 
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
         let local_assets =
             ctrl.get_currency_balance(token_code, acct_name, cfg.check_currency_symbol.as_deref())?;
         let local_strs: Vec<String> = local_assets.iter().map(|a| a.format_string()).collect();
-        metrics.currency_balance_checks += 1;
-        if let Some(mismatch) = cross_check_currency_balance_against_rpc(
+        match cross_check_currency_balance_against_rpc_with_retry(
             rpc_client,
             &cfg.reference_rpc,
             block_num,
@@ -1305,15 +2110,37 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
             cfg.check_currency_symbol.as_deref(),
             &local_strs,
             max_rpc_bytes,
+            &tuning.retry_policy,
         )
-        .await?
+        .await
         {
-            metrics.divergences.push(mismatch);
+            Ok(maybe_mismatch) => {
+                metrics.record_probe_ok();
+                metrics.currency_balance_checks += 1;
+                if let Some(mismatch) = maybe_mismatch {
+                    metrics.divergences.push(mismatch);
+                }
+            }
+            Err(err) => {
+                metrics.record_probe_error(
+                    block_num,
+                    "get_currency_balance",
+                    format!("{}:{acct_str}", cfg.check_currency_code),
+                    &err,
+                    true,
+                    tuning.max_consecutive_probe_errors,
+                )?;
+            }
         }
     }
 
-    // 3. Cross-check `get_table_rows` (`json: false`) byte-exact raw hex rows.
+    // 3. Cross-check `get_table_rows` (`json: false`) byte-exact raw hex rows, with
+    //    moving-head volatile-field filtering strictly for known `onblock` fields when
+    //    `reference_head_block_num != block_num`.
     for tbl in &cfg.check_tables {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
         let code = Name::from_str(&tbl.code)
             .map_err(|e| anyhow!("invalid table check code '{}': {e}", tbl.code))?;
         let scope = parse_scope_u64(&tbl.scope)?;
@@ -1332,23 +2159,51 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
             show_payer: false,
         };
         let local_raw = ctrl.get_table_rows_raw(&req)?;
-        let local_hex: Vec<String> = local_raw
-            .rows
-            .iter()
-            .map(|r| hex::encode(&r.data))
-            .collect();
-        metrics.table_rows_checks += 1;
-        if let Some(mismatch) = cross_check_table_rows_against_rpc(
+        let local_rows_bin: Vec<Vec<u8>> = local_raw.rows.into_iter().map(|r| r.data).collect();
+        let abi_bytes = if !onblock_volatile_fields(&tbl.code, &tbl.table).is_empty() {
+            get_abi_bytes(ctrl.state(), code)?
+        } else {
+            None
+        };
+        let mut ref_head = metrics.reference_head_block_num;
+        match cross_check_table_rows_with_moving_head(
             rpc_client,
             &cfg.reference_rpc,
             block_num,
+            &mut ref_head,
             tbl,
-            &local_hex,
+            table,
+            &local_rows_bin,
+            abi_bytes.as_deref(),
             max_rpc_bytes,
+            &tuning.retry_policy,
         )
-        .await?
+        .await
         {
-            metrics.divergences.push(mismatch);
+            Ok(outcome) => {
+                metrics.record_probe_ok();
+                metrics.reference_head_block_num = ref_head;
+                metrics.table_rows_checks += 1;
+                match outcome {
+                    TableCheckOutcome::Matched => {}
+                    TableCheckOutcome::MovingHeadVolatileOnly { .. } => {
+                        metrics.moving_head_skips += 1;
+                    }
+                    TableCheckOutcome::Diverged(mismatch) => {
+                        metrics.divergences.push(mismatch);
+                    }
+                }
+            }
+            Err(err) => {
+                metrics.record_probe_error(
+                    block_num,
+                    "get_table_rows",
+                    format!("{}::{}::{}", tbl.code, tbl.scope, tbl.table),
+                    &err,
+                    true,
+                    tuning.max_consecutive_probe_errors,
+                )?;
+            }
         }
     }
 
@@ -1369,24 +2224,311 @@ fn should_stop(cfg: &ShadowConfig, head_block_num: u32, blocks_applied: u64) -> 
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalHeadState {
+    lib_num: u32,
+    lib_id: Checksum256,
+    head_num: u32,
+    head_id: Checksum256,
+}
+
+fn current_head_state<B: FinalizedBackend>(ctrl: &SavannaChainController<B>) -> LocalHeadState {
+    let head = ctrl.head();
+    let lib_num = head.last_irreversible_block_num;
+    let lib_id = ctrl
+        .header_state()
+        .core()
+        .get_block_reference(lib_num)
+        .map_or(head.block_id, |r| r.block_id);
+    LocalHeadState {
+        lib_num,
+        lib_id,
+        head_num: head.block_num,
+        head_id: head.block_id,
+    }
+}
+
+enum ShadowOutbound {
+    TimeReply(TimeMessage),
+    SendHandshake(LocalHeadState),
+    SyncRequest { start: u32, end: u32 },
+}
+
+enum ShadowInbound {
+    SignedBlock(Box<SignedBlock>),
+    Handshake { peer_head: u32 },
+    ChainSize { lib_num: u32 },
+    GoAway(GoAwayMessage),
+    Fatal(anyhow::Error),
+    Transient(P2pError),
+}
+
+/// Full-duplex P2P session transport decoupled from block execution and HTTP reference probes.
+///
+/// Dedicated reader and writer tasks answer incoming `time_message` pings and
+/// `handshake_message` keepalives immediately (sub-millisecond on loopback / local NIC) and
+/// emit periodic `time_message` keepalive pings every `keepalive_interval` even while the main
+/// shadow loop is busy applying blocks or awaiting slow reference-API HTTP checks.
+struct ShadowP2pTransport {
+    head_tx: watch::Sender<LocalHeadState>,
+    ctrl_tx: mpsc::Sender<ShadowOutbound>,
+    inbound_rx: mpsc::Receiver<ShadowInbound>,
+    writer_dead_rx: oneshot::Receiver<P2pError>,
+    shutdown_tx: watch::Sender<bool>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl ShadowP2pTransport {
+    fn spawn(
+        client: P2pClient,
+        chain_id: Checksum256,
+        peer_addr: String,
+        initial_head: LocalHeadState,
+        io_timeout: Duration,
+        keepalive_interval: Duration,
+    ) -> Self {
+        let (mut rx_half, mut tx_half) = client.into_split();
+        let (head_tx, head_rx) = watch::channel(initial_head);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ShadowOutbound>(64);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<ShadowInbound>(MAX_P2P_PENDING_BLOCKS);
+        let (shutdown_tx, mut writer_shutdown) = watch::channel(false);
+        let mut reader_shutdown = shutdown_tx.subscribe();
+        let (writer_dead_tx, writer_dead_rx) = oneshot::channel::<P2pError>();
+        let writer_shutdown_signal = shutdown_tx.clone();
+
+        let writer_task = tokio::spawn(async move {
+            let mut keepalive = tokio::time::interval(keepalive_interval);
+            keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Consume the immediate 0ms tick so the first ping fires after one interval.
+            keepalive.tick().await;
+
+            let err_opt: Option<P2pError> = loop {
+                tokio::select! {
+                    biased;
+                    changed = writer_shutdown.changed() => {
+                        if changed.is_err() || *writer_shutdown.borrow() {
+                            break None;
+                        }
+                    }
+                    ctrl = ctrl_rx.recv() => match ctrl {
+                        Some(ShadowOutbound::TimeReply(tm)) => {
+                            if let Err(e) = tx_half.send_time_reply(&tm, io_timeout).await {
+                                break Some(e);
+                            }
+                        }
+                        Some(ShadowOutbound::SendHandshake(hs)) => {
+                            if let Err(e) = tx_half
+                                .send_handshake(
+                                    chain_id,
+                                    hs.lib_num,
+                                    hs.lib_id,
+                                    hs.head_num,
+                                    hs.head_id,
+                                    io_timeout,
+                                )
+                                .await
+                            {
+                                break Some(e);
+                            }
+                        }
+                        Some(ShadowOutbound::SyncRequest { start, end }) => {
+                            if let Err(e) = tx_half.request_sync_blocks(start, end, io_timeout).await {
+                                break Some(e);
+                            }
+                        }
+                        None => break None,
+                    },
+                    _ = keepalive.tick() => {
+                        if let Err(e) = tx_half.send_time_ping(io_timeout).await {
+                            break Some(e);
+                        }
+                    }
+                }
+            };
+
+            if let Some(err) = err_opt {
+                let _ = writer_shutdown_signal.send(true);
+                let _ = writer_dead_tx.send(err);
+            }
+        });
+
+        let ctrl_tx_reader = ctrl_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let msg_res = tokio::select! {
+                    biased;
+                    changed = reader_shutdown.changed() => {
+                        if changed.is_err() || *reader_shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = rx_half.recv_message_with_raw(io_timeout) => res,
+                };
+
+                match msg_res {
+                    Ok((NetMessage::Time(tm), _)) => {
+                        // Peer-initiated ping (`org == 0 && xmt != 0`): reply immediately so
+                        // Spring's `Clock offset` stays sub-10ms. Pongs (`org != 0`) answer our
+                        // own periodic keepalive pings and must NOT be bounced back.
+                        if tm.xmt != 0
+                            && tm.org == 0
+                            && matches!(
+                                ctrl_tx_reader.try_send(ShadowOutbound::TimeReply(tm)),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            )
+                        {
+                            let _ = inbound_tx.try_send(ShadowInbound::Transient(P2pError::Closed));
+                            break;
+                        }
+                    }
+                    Ok((NetMessage::Handshake(hs), _)) => {
+                        if hs.chain_id != chain_id {
+                            let _ = inbound_tx
+                                .send(ShadowInbound::Fatal(anyhow!(
+                                    "peer {peer_addr} re-handshake chain_id mismatch: expected {chain_id}, got {}",
+                                    hs.chain_id
+                                )))
+                                .await;
+                            break;
+                        }
+                        // Spring sends a `handshake_message` as its 10s heartbeat probe when we
+                        // send no blocks; reply promptly with our current head/LIB/time so
+                        // Spring never disconnects us with `heartbeat timed out`.
+                        let cur = *head_rx.borrow();
+                        if matches!(
+                            ctrl_tx_reader.try_send(ShadowOutbound::SendHandshake(cur)),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            let _ = inbound_tx.try_send(ShadowInbound::Transient(P2pError::Closed));
+                            break;
+                        }
+                        let _ = inbound_tx.try_send(ShadowInbound::Handshake {
+                            peer_head: hs.fork_db_head_num,
+                        });
+                    }
+                    Ok((NetMessage::SignedBlock(sb), _)) => {
+                        if let Err(mpsc::error::TrySendError::Closed(_)) =
+                            inbound_tx.try_send(ShadowInbound::SignedBlock(sb))
+                        {
+                            break;
+                        }
+                    }
+                    Ok((NetMessage::GoAway(ga), _)) => {
+                        let _ = inbound_tx.send(ShadowInbound::GoAway(ga)).await;
+                        break;
+                    }
+                    Ok((NetMessage::ChainSize(cs), _)) => {
+                        let _ = inbound_tx.try_send(ShadowInbound::ChainSize {
+                            lib_num: cs.last_irreversible_block_num,
+                        });
+                    }
+                    Ok((_, _)) => {}
+                    Err(P2pError::GoAway { reason, detail }) => {
+                        let _ = inbound_tx
+                            .send(ShadowInbound::Fatal(anyhow!(
+                                "peer {peer_addr} sent go_away: {reason:?} ({detail})"
+                            )))
+                            .await;
+                        break;
+                    }
+                    Err(e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_))) => {
+                        let _ = inbound_tx.send(ShadowInbound::Transient(e)).await;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = inbound_tx
+                            .send(ShadowInbound::Fatal(anyhow::Error::from(e)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            head_tx,
+            ctrl_tx,
+            inbound_rx,
+            writer_dead_rx,
+            shutdown_tx,
+            reader_task,
+            writer_task,
+        }
+    }
+
+    fn update_head(&self, head: LocalHeadState) {
+        self.head_tx.send_replace(head);
+    }
+
+    async fn request_sync_blocks(&self, start: u32, end: u32) -> std::result::Result<(), P2pError> {
+        self.ctrl_tx
+            .send(ShadowOutbound::SyncRequest { start, end })
+            .await
+            .map_err(|_| P2pError::Closed)
+    }
+
+    async fn send_handshake(&self, head: LocalHeadState) -> std::result::Result<(), P2pError> {
+        self.head_tx.send_replace(head);
+        self.ctrl_tx
+            .send(ShadowOutbound::SendHandshake(head))
+            .await
+            .map_err(|_| P2pError::Closed)
+    }
+
+    fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+impl Drop for ShadowP2pTransport {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 enum P2pShadowErr {
     Transient(P2pError),
     Fatal(anyhow::Error),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn shadow_from_p2p<B: FinalizedBackend + Send>(
     cfg: &ShadowConfig,
     ctrl: &mut SavannaChainController<B>,
+    snapshot_block_num: u32,
     rpc_client: &Client,
     max_rpc_bytes: usize,
+    tuning: &ShadowRuntimeTuning,
+    shutdown_rx: &mut watch::Receiver<bool>,
     metrics: &mut ShadowMetrics,
-) -> Result<()> {
+) -> Result<ShadowStopReason> {
     let mut consecutive_disconnects = 0usize;
     while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_applied) {
+        if *shutdown_rx.borrow() {
+            return Ok(ShadowStopReason::Interrupted);
+        }
         let blocks_before = metrics.blocks_applied;
-        match shadow_p2p_session(cfg, ctrl, rpc_client, max_rpc_bytes, metrics).await {
-            Ok(()) => return Ok(()),
+        match shadow_p2p_session(
+            cfg,
+            ctrl,
+            snapshot_block_num,
+            rpc_client,
+            max_rpc_bytes,
+            tuning,
+            shutdown_rx,
+            metrics,
+        )
+        .await
+        {
+            Ok(reason) => return Ok(reason),
             Err(P2pShadowErr::Transient(err)) => {
+                if *shutdown_rx.borrow() {
+                    return Ok(ShadowStopReason::Interrupted);
+                }
                 if metrics.blocks_applied > blocks_before {
                     consecutive_disconnects = 0;
                 }
@@ -1406,24 +2548,35 @@ async fn shadow_from_p2p<B: FinalizedBackend + Send>(
                     cfg.p2p_peer,
                     ctrl.head().block_num,
                 );
-                tokio::time::sleep(Duration::from_millis(250 * consecutive_disconnects as u64))
-                    .await;
+                let backoff = Duration::from_millis(250 * consecutive_disconnects as u64);
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return Ok(ShadowStopReason::Interrupted);
+                        }
+                    }
+                }
             }
             Err(P2pShadowErr::Fatal(err)) => return Err(err),
         }
     }
-    Ok(())
+    Ok(ShadowStopReason::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_and_maybe_check<B: FinalizedBackend + Send>(
     cfg: &ShadowConfig,
     ctrl: &mut SavannaChainController<B>,
+    snapshot_block_num: u32,
     raw_block: &[u8],
     tx_mroot: Checksum256,
     header_action_mroot: Checksum256,
     rpc_client: &Client,
     max_rpc_bytes: usize,
+    tuning: &ShadowRuntimeTuning,
+    shutdown_rx: &watch::Receiver<bool>,
+    transport: &ShadowP2pTransport,
     metrics: &mut ShadowMetrics,
 ) -> std::result::Result<(), P2pShadowErr> {
     let detailed = ctrl
@@ -1435,6 +2588,10 @@ async fn apply_and_maybe_check<B: FinalizedBackend + Send>(
             )
         })
         .map_err(P2pShadowErr::Fatal)?;
+
+    // Publish updated head/LIB to the P2P transport immediately so any incoming
+    // heartbeat `handshake_message` carries our latest head even during HTTP checks.
+    transport.update_head(current_head_state(ctrl));
 
     metrics.blocks_applied += 1;
     metrics.txs_applied += u64::from(detailed.outcome.transactions_applied);
@@ -1458,22 +2615,42 @@ async fn apply_and_maybe_check<B: FinalizedBackend + Send>(
             bid,
             tx_mroot,
             header_action_mroot,
+            tuning,
+            shutdown_rx,
             metrics,
         )
         .await
         .map_err(P2pShadowErr::Fatal)?;
+        metrics.maybe_flush_periodic_report(
+            cfg,
+            ctrl,
+            snapshot_block_num,
+            tuning.report_flush_interval,
+        );
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn shadow_p2p_session<B: FinalizedBackend + Send>(
     cfg: &ShadowConfig,
     ctrl: &mut SavannaChainController<B>,
+    snapshot_block_num: u32,
     rpc_client: &Client,
     max_rpc_bytes: usize,
+    tuning: &ShadowRuntimeTuning,
+    shutdown_rx: &mut watch::Receiver<bool>,
     metrics: &mut ShadowMetrics,
-) -> std::result::Result<(), P2pShadowErr> {
+) -> std::result::Result<ShadowStopReason, P2pShadowErr> {
+    let is_reconnect = metrics.blocks_applied > 0;
+    let map_connect_err = |e: P2pError, ctx: String| match e {
+        e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_)) if is_reconnect => {
+            P2pShadowErr::Transient(e)
+        }
+        other => P2pShadowErr::Fatal(anyhow::Error::from(other).context(ctx)),
+    };
+
     let mut client = P2pClient::connect(
         &cfg.p2p_peer,
         cfg.chain_id,
@@ -1481,34 +2658,37 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
         cfg.max_frame_bytes,
     )
     .await
-    .with_context(|| format!("failed connecting P2P peer {}", cfg.p2p_peer))
-    .map_err(P2pShadowErr::Fatal)?;
+    .map_err(|e| map_connect_err(e, format!("failed connecting P2P peer {}", cfg.p2p_peer)))?;
 
-    let head = ctrl.head();
-    let lib_num = head.last_irreversible_block_num;
-    let lib_id = ctrl
-        .header_state()
-        .core()
-        .get_block_reference(lib_num)
-        .map_or(head.block_id, |r| r.block_id);
-
+    let initial_head = current_head_state(ctrl);
     let peer_hs = client
         .handshake(
             cfg.chain_id,
-            lib_num,
-            lib_id,
-            head.block_num,
-            head.block_id,
+            initial_head.lib_num,
+            initial_head.lib_id,
+            initial_head.head_num,
+            initial_head.head_id,
             cfg.timeout,
         )
         .await
-        .with_context(|| format!("P2P handshake failed with {}", cfg.p2p_peer))
-        .map_err(P2pShadowErr::Fatal)?;
+        .map_err(|e| map_connect_err(e, format!("P2P handshake failed with {}", cfg.p2p_peer)))?;
 
     let mut peer_head = peer_hs.fork_db_head_num;
     println!(
         "antelope-node shadow: P2P handshake OK peer={} agent='{}' peer_head={} peer_lib={}",
         cfg.p2p_peer, peer_hs.agent, peer_head, peer_hs.fork_db_root_num,
+    );
+
+    let effective_keepalive = tuning
+        .keepalive_interval
+        .min((cfg.timeout / 2).max(Duration::from_millis(50)));
+    let mut transport = ShadowP2pTransport::spawn(
+        client,
+        cfg.chain_id,
+        cfg.p2p_peer.clone(),
+        initial_head,
+        cfg.timeout,
+        effective_keepalive,
     );
 
     let batch_size = cfg.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
@@ -1543,32 +2723,39 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
     if let Some((start, end)) =
         compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_applied)
     {
-        client
-            .request_sync_blocks(start, end, cfg.timeout)
+        transport
+            .request_sync_blocks(start, end)
             .await
             .map_err(P2pShadowErr::Transient)?;
         inflight_end = end;
     }
 
     while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_applied) {
-        let msg = match client.recv_message(cfg.timeout).await {
-            Ok(m) => m,
-            Err(P2pError::GoAway { reason, detail }) => {
-                return Err(P2pShadowErr::Fatal(anyhow!(
-                    "peer {} sent go_away: {reason:?} ({detail})",
-                    cfg.p2p_peer
-                )));
+        if *shutdown_rx.borrow() {
+            return Ok(ShadowStopReason::Interrupted);
+        }
+
+        let evt = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_ok() && *shutdown_rx.borrow() {
+                    return Ok(ShadowStopReason::Interrupted);
+                }
+                continue;
             }
-            Err(e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_))) => {
-                return Err(P2pShadowErr::Transient(e));
+            writer_err = &mut transport.writer_dead_rx => {
+                return Err(P2pShadowErr::Transient(
+                    writer_err.unwrap_or(P2pError::Closed)
+                ));
             }
-            Err(e) => {
-                return Err(P2pShadowErr::Fatal(anyhow::Error::from(e)));
-            }
+            maybe_evt = transport.inbound_rx.recv() => match maybe_evt {
+                Some(evt) => evt,
+                None => return Err(P2pShadowErr::Transient(P2pError::Closed)),
+            },
         };
 
-        match msg {
-            NetMessage::SignedBlock(sb) => {
+        match evt {
+            ShadowInbound::SignedBlock(sb) => {
                 let bnum = sb.block_num();
                 if bnum > peer_head {
                     peer_head = bnum;
@@ -1588,15 +2775,22 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
                     apply_and_maybe_check(
                         cfg,
                         ctrl,
+                        snapshot_block_num,
                         &raw,
                         tx_mroot,
                         act_mroot,
                         rpc_client,
                         max_rpc_bytes,
+                        tuning,
+                        shutdown_rx,
+                        &transport,
                         metrics,
                     )
                     .await?;
                     while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_applied) {
+                        if *shutdown_rx.borrow() {
+                            return Ok(ShadowStopReason::Interrupted);
+                        }
                         let next = ctrl.head().block_num.saturating_add(1);
                         let Some((buf_raw, buf_tx, buf_act)) = pending.remove(&next) else {
                             break;
@@ -1604,11 +2798,15 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
                         apply_and_maybe_check(
                             cfg,
                             ctrl,
+                            snapshot_block_num,
                             &buf_raw,
                             buf_tx,
                             buf_act,
                             rpc_client,
                             max_rpc_bytes,
+                            tuning,
+                            shutdown_rx,
+                            &transport,
                             metrics,
                         )
                         .await?;
@@ -1625,63 +2823,44 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
                     if let Some((start, end)) =
                         compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_applied)
                     {
-                        client
-                            .request_sync_blocks(start, end, cfg.timeout)
+                        transport
+                            .request_sync_blocks(start, end)
                             .await
                             .map_err(P2pShadowErr::Transient)?;
                         inflight_end = end;
                     } else if inflight_end > 0 {
                         // Caught up to peer_head: advertise updated head so Spring `net_plugin`
                         // transitions this connection from `peer_sync` into live broadcast mode.
-                        let cur = ctrl.head();
-                        let lib_id = ctrl
-                            .header_state()
-                            .core()
-                            .get_block_reference(cur.last_irreversible_block_num)
-                            .map_or(cur.block_id, |r| r.block_id);
-                        client
-                            .send_handshake(
-                                cfg.chain_id,
-                                cur.last_irreversible_block_num,
-                                lib_id,
-                                cur.block_num,
-                                cur.block_id,
-                                cfg.timeout,
-                            )
+                        transport
+                            .send_handshake(current_head_state(ctrl))
                             .await
                             .map_err(P2pShadowErr::Transient)?;
                         inflight_end = 0;
                     }
                 }
             }
-            NetMessage::Handshake(hs) => {
-                if hs.chain_id != cfg.chain_id {
-                    return Err(P2pShadowErr::Fatal(anyhow!(
-                        "peer {} re-handshake chain_id mismatch: expected {}, got {}",
-                        cfg.p2p_peer,
-                        cfg.chain_id,
-                        hs.chain_id
-                    )));
-                }
-                if hs.fork_db_head_num > peer_head {
-                    peer_head = hs.fork_db_head_num;
+            ShadowInbound::Handshake { peer_head: hs_head } => {
+                if hs_head > peer_head {
+                    peer_head = hs_head;
                 }
                 if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_applied)
                     && ctrl.head().block_num >= inflight_end
                     && let Some((start, end)) =
                         compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_applied)
                 {
-                    client
-                        .request_sync_blocks(start, end, cfg.timeout)
+                    transport
+                        .request_sync_blocks(start, end)
                         .await
                         .map_err(P2pShadowErr::Transient)?;
                     inflight_end = end;
                 }
             }
-            NetMessage::Time(tm) => {
-                let _ = client.send_time_reply(&tm, cfg.timeout).await;
+            ShadowInbound::ChainSize { lib_num } => {
+                if lib_num > peer_head {
+                    peer_head = lib_num;
+                }
             }
-            NetMessage::GoAway(ga) => {
+            ShadowInbound::GoAway(ga) => {
                 return Err(P2pShadowErr::Fatal(anyhow!(
                     "peer {} sent go_away: {:?} ({})",
                     cfg.p2p_peer,
@@ -1689,14 +2868,12 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
                     ga.reason.as_str()
                 )));
             }
-            NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {
-                peer_head = cs.last_irreversible_block_num;
-            }
-            _ => {}
+            ShadowInbound::Transient(e) => return Err(P2pShadowErr::Transient(e)),
+            ShadowInbound::Fatal(e) => return Err(P2pShadowErr::Fatal(e)),
         }
     }
 
-    Ok(())
+    Ok(ShadowStopReason::Completed)
 }
 
 #[cfg(test)]
@@ -1835,5 +3012,907 @@ mod tests {
         .await
         .unwrap();
         assert!(tbl_diff.is_some());
+    }
+
+    async fn read_p2p_frame(stream: &mut tokio::net::TcpStream, timeout: Duration) -> NetMessage {
+        let mut hdr = [0u8; 4];
+        tokio::time::timeout(timeout, stream.read_exact(&mut hdr))
+            .await
+            .expect("read frame header timeout")
+            .expect("read frame header");
+        let len = u32::from_le_bytes(hdr) as usize;
+        let mut payload = vec![0u8; len];
+        tokio::time::timeout(timeout, stream.read_exact(&mut payload))
+            .await
+            .expect("read frame payload timeout")
+            .expect("read frame payload");
+        NetMessage::decode_payload(&payload).expect("decode NetMessage")
+    }
+
+    async fn write_p2p_frame(stream: &mut tokio::net::TcpStream, msg: &NetMessage) {
+        let payload = msg.encode_payload().expect("encode NetMessage");
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn p2p_transport_replies_to_rehandshake_and_emits_periodic_time_pings() {
+        use crate::p2p::HandshakeMessage;
+
+        let chain_id = Checksum256::from_bytes([0x42; 32]);
+        let peer_node_id = Checksum256::from_bytes([0x77; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let initial_head = LocalHeadState {
+            lib_num: 100,
+            lib_id: Checksum256::from_bytes([0x10; 32]),
+            head_num: 105,
+            head_id: Checksum256::from_bytes([0x15; 32]),
+        };
+
+        let client_fut = async move {
+            let mut client = P2pClient::connect(
+                &addr.to_string(),
+                chain_id,
+                Duration::from_secs(2),
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let _peer_hs = client
+                .handshake(
+                    chain_id,
+                    initial_head.lib_num,
+                    initial_head.lib_id,
+                    initial_head.head_num,
+                    initial_head.head_id,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            ShadowP2pTransport::spawn(
+                client,
+                chain_id,
+                addr.to_string(),
+                initial_head,
+                Duration::from_secs(2),
+                Duration::from_millis(80),
+            )
+        };
+
+        let server_fut = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let first = read_p2p_frame(&mut sock, Duration::from_secs(2)).await;
+            assert!(matches!(first, NetMessage::Handshake(_)));
+            let peer_hs = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                100,
+                Checksum256::from_bytes([0x10; 32]),
+                105,
+                Checksum256::from_bytes([0x15; 32]),
+                1,
+            );
+            write_p2p_frame(&mut sock, &NetMessage::Handshake(Box::new(peer_hs))).await;
+            sock
+        };
+
+        let (mut transport, mut server_sock) = tokio::join!(client_fut, server_fut);
+
+        // 1. Periodic time_message keepalive ping must arrive proactively without any peer traffic.
+        let ping_msg = read_p2p_frame(&mut server_sock, Duration::from_secs(2)).await;
+        let ping_xmt = match ping_msg {
+            NetMessage::Time(tm) => {
+                assert_eq!(tm.org, 0, "keepalive ping must have org=0");
+                assert!(tm.xmt > 0, "keepalive ping must carry positive xmt");
+                tm.xmt
+            }
+            other => panic!("expected periodic NetMessage::Time ping, got {other:?}"),
+        };
+
+        // 2. Peer replies with a pong (`org = ping_xmt`): transport must NOT echo a pong back.
+        write_p2p_frame(
+            &mut server_sock,
+            &NetMessage::Time(TimeMessage {
+                org: ping_xmt,
+                rec: ping_xmt + 100,
+                xmt: ping_xmt + 200,
+                dst: 0,
+            }),
+        )
+        .await;
+
+        // 3. Advance local head and simulate Spring's 10s idle `handshake_message` probe.
+        let updated_head = LocalHeadState {
+            lib_num: 108,
+            lib_id: Checksum256::from_bytes([0x28; 32]),
+            head_num: 112,
+            head_id: Checksum256::from_bytes([0x32; 32]),
+        };
+        transport.update_head(updated_head);
+
+        let idle_probe = HandshakeMessage::new_full_node(
+            chain_id,
+            peer_node_id,
+            110,
+            Checksum256::from_bytes([0x2A; 32]),
+            120,
+            Checksum256::from_bytes([0x3A; 32]),
+            2,
+        );
+        write_p2p_frame(
+            &mut server_sock,
+            &NetMessage::Handshake(Box::new(idle_probe)),
+        )
+        .await;
+
+        // Read frames until we see the handshake reply (a keepalive ping might interleave).
+        let mut got_rehandshake = None;
+        for _ in 0..4 {
+            match read_p2p_frame(&mut server_sock, Duration::from_secs(2)).await {
+                NetMessage::Handshake(reply) => {
+                    got_rehandshake = Some(*reply);
+                    break;
+                }
+                NetMessage::Time(tm) => {
+                    assert_eq!(
+                        tm.org, 0,
+                        "transport must never bounce back a pong (org != 0)"
+                    );
+                }
+                other => panic!("unexpected frame from transport: {other:?}"),
+            }
+        }
+        let reply = got_rehandshake.expect("transport must reply promptly to incoming handshake");
+        assert_eq!(reply.chain_id, chain_id);
+        assert!(reply.generation >= 2, "re-handshake must bump generation");
+        assert_eq!(reply.fork_db_root_num, updated_head.lib_num);
+        assert_eq!(reply.fork_db_root_id, updated_head.lib_id);
+        assert_eq!(reply.fork_db_head_num, updated_head.head_num);
+        assert_eq!(reply.fork_db_head_id, updated_head.head_id);
+        assert!(reply.time > 0);
+
+        // Main loop must also receive the peer's updated head notification.
+        let evt = tokio::time::timeout(Duration::from_secs(2), transport.inbound_rx.recv())
+            .await
+            .expect("inbound handshake event timeout")
+            .expect("inbound channel open");
+        assert!(matches!(evt, ShadowInbound::Handshake { peer_head: 120 }));
+    }
+
+    #[tokio::test]
+    async fn p2p_time_and_handshake_replies_stay_fast_during_slow_http_probe() {
+        use crate::p2p::HandshakeMessage;
+
+        let chain_id = Checksum256::from_bytes([0x55; 32]);
+        let peer_node_id = Checksum256::from_bytes([0x66; 32]);
+        let p2p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2p_addr = p2p_listener.local_addr().unwrap();
+
+        // Spawn an HTTP server that sleeps 450ms before answering `get_block`.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let id = Checksum256::from_bytes([0x11; 32]);
+        let tx = Checksum256::from_bytes([0x22; 32]);
+        let act = Checksum256::from_bytes([0x33; 32]);
+        let body = json!({
+            "id": id.to_string(),
+            "transaction_mroot": tx.to_string(),
+            "action_mroot": act.to_string()
+        })
+        .to_string();
+        let (http_started_tx, http_started_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = http_started_tx.send(());
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let initial_head = LocalHeadState {
+            lib_num: 10,
+            lib_id: Checksum256::from_bytes([0x01; 32]),
+            head_num: 12,
+            head_id: Checksum256::from_bytes([0x02; 32]),
+        };
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = p2p_listener.accept().await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let _ = read_p2p_frame(&mut sock, Duration::from_secs(2)).await;
+            let hs = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                10,
+                Checksum256::from_bytes([0x01; 32]),
+                12,
+                Checksum256::from_bytes([0x02; 32]),
+                1,
+            );
+            write_p2p_frame(&mut sock, &NetMessage::Handshake(Box::new(hs))).await;
+
+            // Wait until the slow HTTP call is definitely in-flight before sending P2P probes.
+            http_started_rx.await.unwrap();
+
+            let t0 = Instant::now();
+            let ping_xmt = 1_700_000_000_000_000_000_i64;
+            write_p2p_frame(
+                &mut sock,
+                &NetMessage::Time(TimeMessage {
+                    org: 0,
+                    rec: 0,
+                    xmt: ping_xmt,
+                    dst: 0,
+                }),
+            )
+            .await;
+            let time_reply = read_p2p_frame(&mut sock, Duration::from_secs(2)).await;
+            let time_rtt = t0.elapsed();
+            match time_reply {
+                NetMessage::Time(tm) => {
+                    assert_eq!(tm.org, ping_xmt);
+                    assert!(tm.rec > 0 && tm.xmt > 0);
+                }
+                other => panic!("expected NetMessage::Time reply, got {other:?}"),
+            }
+
+            let t1 = Instant::now();
+            let rehs = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                10,
+                Checksum256::from_bytes([0x01; 32]),
+                13,
+                Checksum256::from_bytes([0x03; 32]),
+                2,
+            );
+            write_p2p_frame(&mut sock, &NetMessage::Handshake(Box::new(rehs))).await;
+            let hs_reply = read_p2p_frame(&mut sock, Duration::from_secs(2)).await;
+            let hs_rtt = t1.elapsed();
+            assert!(matches!(hs_reply, NetMessage::Handshake(_)));
+            (time_rtt, hs_rtt)
+        });
+
+        let mut client = P2pClient::connect(
+            &p2p_addr.to_string(),
+            chain_id,
+            Duration::from_secs(2),
+            crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let _ = client
+            .handshake(
+                chain_id,
+                initial_head.lib_num,
+                initial_head.lib_id,
+                initial_head.head_num,
+                initial_head.head_id,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let _transport = ShadowP2pTransport::spawn(
+            client,
+            chain_id,
+            p2p_addr.to_string(),
+            initial_head,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        );
+
+        let http_client = Client::new();
+        let check_res = cross_check_block_against_rpc(
+            &http_client,
+            &format!("http://{http_addr}"),
+            12,
+            id,
+            tx,
+            act,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert!(check_res.is_none());
+
+        let (time_rtt, hs_rtt) = server_task.await.unwrap();
+        assert!(
+            time_rtt < Duration::from_millis(150),
+            "time_message reply must NOT wait for 450ms HTTP probe (got {time_rtt:?})"
+        );
+        assert!(
+            hs_rtt < Duration::from_millis(150),
+            "handshake_message reply must NOT wait for 450ms HTTP probe (got {hs_rtt:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_retry_recovers_from_transient_503_and_dropped_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id = Checksum256::from_bytes([0xAA; 32]);
+        let tx = Checksum256::from_bytes([0xBB; 32]);
+        let act = Checksum256::from_bytes([0xCC; 32]);
+        let ok_body = json!({
+            "id": id.to_string(),
+            "transaction_mroot": tx.to_string(),
+            "action_mroot": act.to_string()
+        })
+        .to_string();
+
+        let attempts = std::sync::Arc::new(AtomicU64::new(0));
+        let attempts_srv = std::sync::Arc::clone(&attempts);
+        tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                match attempt {
+                    0 => {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    1 => {
+                        // Drop socket mid-response to simulate read timeout / reset.
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"id\":")
+                            .await;
+                        drop(s);
+                    }
+                    _ => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ok_body.len(),
+                            ok_body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let client = Client::new();
+        let policy = RpcRetryPolicy {
+            backoffs: vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+            ],
+        };
+        let res = cross_check_block_against_rpc_with_retry(
+            &client,
+            &format!("http://{addr}"),
+            123,
+            id,
+            tx,
+            act,
+            1024 * 1024,
+            &policy,
+        )
+        .await
+        .expect("should recover on 3rd attempt after 503 + truncated body");
+        assert!(res.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn rpc_retry_does_not_retry_permanent_400_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(AtomicU64::new(0));
+        let attempts_srv = std::sync::Arc::clone(&attempts);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let resp =
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::new();
+        let policy = RpcRetryPolicy {
+            backoffs: vec![Duration::from_millis(10), Duration::from_millis(20)],
+        };
+        let err = post_json_with_retry(
+            &client,
+            &format!("http://{addr}/v1/chain/get_account"),
+            &json!({ "account_name": "eosio" }),
+            1024 * 1024,
+            &policy,
+        )
+        .await
+        .expect_err("HTTP 400 must fail immediately");
+        assert!(err.to_string().contains("400"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn probe_error_accounting_records_skips_resets_and_enforces_threshold() {
+        let mut m = ShadowMetrics::new(100);
+        let e = anyhow!("HTTP read timed out");
+        m.record_probe_error(100, "get_account", "eosio".to_owned(), &e, true, 3)
+            .unwrap();
+        m.record_probe_error(100, "get_info", "get_info".to_owned(), &e, false, 3)
+            .unwrap();
+        assert_eq!(m.probe_errors, 2);
+        assert_eq!(m.skipped_checks, 1);
+        assert_eq!(m.consecutive_probe_errors, 2);
+        assert_eq!(m.probe_error_samples.len(), 2);
+
+        // A single success resets the consecutive streak while preserving cumulative totals.
+        m.record_probe_ok();
+        assert_eq!(m.consecutive_probe_errors, 0);
+        assert_eq!(m.probe_errors, 2);
+
+        // Hitting max_consecutive (3) returns Err.
+        m.record_probe_error(101, "get_block", "block#101".to_owned(), &e, true, 3)
+            .unwrap();
+        m.record_probe_error(102, "get_block", "block#102".to_owned(), &e, true, 3)
+            .unwrap();
+        let fatal = m
+            .record_probe_error(103, "get_block", "block#103".to_owned(), &e, true, 3)
+            .expect_err("3rd consecutive probe error must trigger threshold error");
+        assert!(fatal.to_string().contains("threshold exceeded"));
+        assert_eq!(m.probe_errors, 5);
+        assert_eq!(m.skipped_checks, 4);
+    }
+
+    #[test]
+    fn onblock_volatile_fields_skip_only_when_ref_head_differs() {
+        let local_prod = vec![json!({
+            "owner": "bp.alcor",
+            "total_votes": "1000.0",
+            "is_active": 1,
+            "unpaid_blocks": 42
+        })];
+        let ref_prod_volatile_only = vec![json!({
+            "owner": "bp.alcor",
+            "total_votes": "1000.0",
+            "is_active": 1,
+            "unpaid_blocks": 49
+        })];
+        let ref_prod_real_diff = vec![json!({
+            "owner": "bp.alcor",
+            "total_votes": "9999.0",
+            "is_active": 1,
+            "unpaid_blocks": 49
+        })];
+
+        // Moving head + volatile-only diff -> skip (moving_head_skips).
+        assert!(table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "producers",
+            100,
+            107,
+            &local_prod,
+            &ref_prod_volatile_only,
+        ));
+        // Exact same head -> NEVER mask even volatile fields!
+        assert!(!table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "producers",
+            100,
+            100,
+            &local_prod,
+            &ref_prod_volatile_only,
+        ));
+        // Moving head + non-volatile field differs -> NEVER mask real divergence!
+        assert!(!table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "producers",
+            100,
+            107,
+            &local_prod,
+            &ref_prod_real_diff,
+        ));
+        // Unrelated table -> NEVER mask!
+        assert!(!table_rows_diff_is_only_onblock_volatile(
+            "eosio.token",
+            "stat",
+            100,
+            107,
+            &local_prod,
+            &ref_prod_volatile_only,
+        ));
+
+        let local_global = vec![json!({
+            "max_ram_size": "68719476736",
+            "total_unpaid_blocks": 1000,
+            "last_producer_schedule_update": "2026-12-10T11:38:54.200"
+        })];
+        let ref_global_volatile = vec![json!({
+            "max_ram_size": "68719476736",
+            "total_unpaid_blocks": 1005,
+            "last_producer_schedule_update": "2026-12-10T11:38:55.200"
+        })];
+        let ref_global_real_diff = vec![json!({
+            "max_ram_size": "12345",
+            "total_unpaid_blocks": 1005,
+            "last_producer_schedule_update": "2026-12-10T11:38:55.200"
+        })];
+
+        assert!(table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "global",
+            200,
+            205,
+            &local_global,
+            &ref_global_volatile,
+        ));
+        assert!(!table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "global",
+            200,
+            200,
+            &local_global,
+            &ref_global_volatile,
+        ));
+        assert!(!table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "global",
+            200,
+            205,
+            &local_global,
+            &ref_global_real_diff,
+        ));
+    }
+
+    #[tokio::test]
+    async fn cross_check_table_rows_with_moving_head_decodes_abi_and_never_masks_real_diffs() {
+        let abi_json = r#"{
+            "version": "eosio::abi/1.2",
+            "types": [],
+            "structs": [
+                {
+                    "name": "producer_info",
+                    "base": "",
+                    "fields": [
+                        {"name": "owner", "type": "name"},
+                        {"name": "total_votes", "type": "uint64"},
+                        {"name": "unpaid_blocks", "type": "uint32"}
+                    ]
+                }
+            ],
+            "actions": [],
+            "tables": [
+                {
+                    "name": "producers",
+                    "index_type": "i64",
+                    "key_names": [],
+                    "key_types": [],
+                    "type": "producer_info"
+                }
+            ],
+            "ricardian_clauses": [],
+            "variants": []
+        }"#;
+        let abi_bin = rs_abieos::Abieos::new()
+            .abi_json_to_bin(abi_json)
+            .expect("compile test ABI");
+        let mut enc = rs_abieos::AbiHandle::from_bin(&abi_bin).expect("load ABI");
+
+        let local_row = enc
+            .json_to_bin(
+                "producer_info",
+                r#"{"owner":"eosio","total_votes":500,"unpaid_blocks":10}"#,
+            )
+            .unwrap();
+        let ref_volatile_row = enc
+            .json_to_bin(
+                "producer_info",
+                r#"{"owner":"eosio","total_votes":500,"unpaid_blocks":17}"#,
+            )
+            .unwrap();
+        let ref_tampered_row = enc
+            .json_to_bin(
+                "producer_info",
+                r#"{"owner":"eosio","total_votes":999,"unpaid_blocks":17}"#,
+            )
+            .unwrap();
+
+        let check = ShadowTableCheck {
+            code: "eosio".to_owned(),
+            scope: "eosio".to_owned(),
+            table: "producers".to_owned(),
+            limit: 10,
+        };
+        let table_name = Name::from_str("producers").unwrap();
+        let client = Client::new();
+        let fast_retry = RpcRetryPolicy {
+            backoffs: vec![Duration::from_millis(5)],
+        };
+
+        // Case 1: ref_head != local_head and ONLY unpaid_blocks differs -> MovingHeadVolatileOnly.
+        let body_volatile: &'static str = Box::leak(
+            json!({ "rows": [hex::encode(&ref_volatile_row)], "more": false, "next_key": "" })
+                .to_string()
+                .into_boxed_str(),
+        );
+        let url1 = spawn_mock_rpc(body_volatile).await;
+        let mut ref_head_ahead = 110u32;
+        let out1 = cross_check_table_rows_with_moving_head(
+            &client,
+            &url1,
+            100,
+            &mut ref_head_ahead,
+            &check,
+            table_name,
+            std::slice::from_ref(&local_row),
+            Some(&abi_bin),
+            1024 * 1024,
+            &fast_retry,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out1,
+            TableCheckOutcome::MovingHeadVolatileOnly { ref_head: 110 }
+        );
+
+        // Case 2: ref_head == local_head (and get_info confirms 100) -> MUST report Diverged!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let ref_volatile_hex = hex::encode(&ref_volatile_row);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener2.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/v1/chain/get_info") {
+                    json!({
+                        "chain_id": Checksum256::from_bytes([0x11; 32]).to_string(),
+                        "head_block_num": 100,
+                        "last_irreversible_block_num": 90,
+                        "server_version_string": "mock"
+                    })
+                    .to_string()
+                } else {
+                    json!({ "rows": [&ref_volatile_hex], "more": false, "next_key": "" })
+                        .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut ref_head_same = 100u32;
+        let out2 = cross_check_table_rows_with_moving_head(
+            &client,
+            &format!("http://{addr2}"),
+            100,
+            &mut ref_head_same,
+            &check,
+            table_name,
+            std::slice::from_ref(&local_row),
+            Some(&abi_bin),
+            1024 * 1024,
+            &fast_retry,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out2, TableCheckOutcome::Diverged(_)),
+            "same-head volatile diff MUST still be reported as a real divergence"
+        );
+
+        // Case 3: ref_head != local_head, but non-volatile `total_votes` also differs -> Diverged!
+        let body_tampered: &'static str = Box::leak(
+            json!({ "rows": [hex::encode(&ref_tampered_row)], "more": false, "next_key": "" })
+                .to_string()
+                .into_boxed_str(),
+        );
+        let url3 = spawn_mock_rpc(body_tampered).await;
+        let mut ref_head_ahead3 = 110u32;
+        let out3 = cross_check_table_rows_with_moving_head(
+            &client,
+            &url3,
+            100,
+            &mut ref_head_ahead3,
+            &check,
+            table_name,
+            std::slice::from_ref(&local_row),
+            Some(&abi_bin),
+            1024 * 1024,
+            &fast_retry,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out3, TableCheckOutcome::Diverged(_)),
+            "non-volatile field diff on moving head MUST be reported as a real divergence"
+        );
+    }
+
+    #[test]
+    fn atomic_shadow_report_write_and_roundtrip_preserves_hardening_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("shadow_report.json");
+        let report = ShadowReport {
+            network: "alcor-testnet".to_owned(),
+            chain_id: Checksum256::from_bytes([0x11; 32]).to_string(),
+            backend: "mem".to_owned(),
+            engine: "wasmi".to_owned(),
+            p2p_peer: "127.0.0.1:9876".to_owned(),
+            reference_rpc: "http://127.0.0.1:8888".to_owned(),
+            snapshot_block_num: 100,
+            blocks_applied: 50,
+            txs_applied: 10,
+            actions_executed: 60,
+            qcs_verified: 50,
+            head_block_num: 150,
+            head_block_id: Checksum256::from_bytes([0x22; 32]).to_string(),
+            lib_final: 145,
+            reference_head_block_num: 155,
+            at_live_tip: true,
+            block_checks: 5,
+            account_checks: 4,
+            currency_balance_checks: 4,
+            table_rows_checks: 10,
+            probe_errors: 2,
+            skipped_checks: 1,
+            moving_head_skips: 6,
+            probe_error_samples: vec![ShadowProbeError {
+                block_num: 120,
+                check_kind: "get_account".to_owned(),
+                target: "eosio".to_owned(),
+                error: "timed out".to_owned(),
+            }],
+            exit_reason: Some("interrupted".to_owned()),
+            divergences: Vec::new(),
+            elapsed_s: 12.5,
+            blk_per_s: 4.0,
+            exported_snapshot_path: None,
+            exported_snapshot_sha256: None,
+        };
+        write_shadow_report_atomic(&path, &report).unwrap();
+        // Overwrite atomically a second time to test Windows rename-over-existing.
+        let mut updated = report.clone();
+        updated.exit_reason = Some("completed".to_owned());
+        write_shadow_report_atomic(&path, &updated).unwrap();
+
+        let parsed: ShadowReport =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.probe_errors, 2);
+        assert_eq!(parsed.skipped_checks, 1);
+        assert_eq!(parsed.moving_head_skips, 6);
+        assert_eq!(parsed.probe_error_samples.len(), 1);
+        assert_eq!(parsed.exit_reason.as_deref(), Some("completed"));
+    }
+
+    #[tokio::test]
+    async fn run_shadow_tuned_flushes_json_report_on_ctrl_c_shutdown_signal() {
+        use crate::p2p::HandshakeMessage;
+
+        let spec_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("specs")
+            .join("telos-testnet.toml");
+        let spec = ChainSpec::from_toml_file(&spec_path).unwrap();
+        let chain_id = spec.network.chain_id;
+        let snap_gz = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("core")
+            .join("antelope-chain")
+            .join("tests")
+            .join("fixtures")
+            .join("telos_testnet_458494128_minimal.bin.gz");
+
+        let info_body: &'static str = Box::leak(
+            json!({
+                "chain_id": chain_id.to_string(),
+                "head_block_num": 458_494_128_u32,
+                "last_irreversible_block_num": 458_494_126_u32,
+                "server_version_string": "mock-spring"
+            })
+            .to_string()
+            .into_boxed_str(),
+        );
+        let http_url = spawn_mock_rpc(info_body).await;
+
+        let p2p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2p_addr = p2p_listener.local_addr().unwrap();
+        let (connected_tx, connected_rx) = oneshot::channel::<()>();
+        let p2p_task = tokio::spawn(async move {
+            let (mut sock, _) = p2p_listener.accept().await.unwrap();
+            let _ = read_p2p_frame(&mut sock, Duration::from_secs(5)).await;
+            let hs = HandshakeMessage::new_full_node(
+                chain_id,
+                Checksum256::from_bytes([0xAB; 32]),
+                458_494_126,
+                Checksum256::from_bytes([0x01; 32]),
+                458_494_128,
+                Checksum256::from_bytes([0x02; 32]),
+                1,
+            );
+            write_p2p_frame(&mut sock, &NetMessage::Handshake(Box::new(hs))).await;
+            let _ = connected_tx.send(());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let report_path = dir.path().join("interrupted_report.json");
+        let cfg = ShadowConfig {
+            spec,
+            chain_id,
+            allow_chain_id_override: false,
+            snapshot: snap_gz.to_string_lossy().into_owned(),
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mem,
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_peer: p2p_addr.to_string(),
+            reference_rpc: http_url,
+            max_blocks: None,
+            end_block: None,
+            check_every_n_blocks: 10,
+            check_accounts: Vec::new(),
+            check_currency_code: "eosio.token".to_owned(),
+            check_currency_symbol: None,
+            check_tables: Vec::new(),
+            require_tip_state_match: true,
+            export_snapshot: None,
+            json_report: Some(report_path.clone()),
+            timeout: Duration::from_secs(5),
+            max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 100,
+            max_rpc_response_bytes: None,
+            contracts_console: false,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let trigger_task = tokio::spawn(async move {
+            connected_rx.await.unwrap();
+            // Trigger graceful shutdown signal (simulating Ctrl-C while idling at live tip).
+            shutdown_tx.send(true).unwrap();
+        });
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_shadow_tuned(
+                cfg,
+                ShadowRuntimeTuning {
+                    keepalive_interval: Duration::from_millis(100),
+                    ..ShadowRuntimeTuning::default()
+                },
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("shutdown must exit promptly")
+        .expect("graceful Ctrl-C with 0 divergences must return Ok(report)");
+        trigger_task.await.unwrap();
+        p2p_task.abort();
+
+        assert_eq!(report.exit_reason.as_deref(), Some("interrupted"));
+        assert!(report_path.exists());
+        let saved: ShadowReport =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(saved.exit_reason.as_deref(), Some("interrupted"));
+        assert_eq!(saved.snapshot_block_num, 458_494_128);
     }
 }
