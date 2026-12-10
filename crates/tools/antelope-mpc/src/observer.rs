@@ -10,14 +10,15 @@
 //!    receipt.act_digest`, `receipt.digest_savanna(...) == proof.receipt_digest`, caller
 //!    authorization match) and replay protection by `(block_num, global_sequence)`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use antelope_finality::{
-    PqFinalizerPolicy, SavannaActionProof, SavannaBlockHeaderState, SavannaBootstrapState,
+    FinalizerPolicy, PqFinalizerPolicy, SavannaActionProof, SavannaActionProofContext,
+    SavannaBlockHeaderState, SavannaBootstrapState, verify_savanna_action_proof,
 };
 use antelope_light_wasm::verifier::{
     AppliedBlockSummary, CorePqSavannaLightClient, CoreSavannaLightClient, LightClientStatus,
@@ -46,6 +47,14 @@ pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Overall wall-clock deadline for one light-client RPC request (connect + write + read).
 pub const RPC_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum follow-up block headers fetched after `target_block_num` to prove Savanna 2-chain
+/// finality during an O(1) same-generation jump (normally 2 blocks: `B+1` and `B+2`).
+pub const MAX_FINALITY_JUMP_FOLLOW_BLOCKS: u32 = 16;
+/// Maximum block gap synced sequentially header-by-header before switching to an O(1)
+/// same-generation Savanna finality jump.
+const SEQUENTIAL_SYNC_THRESHOLD: u32 = 16;
+/// Bounded cache size for O(1) jump-verified finalized block anchors.
+const MAX_JUMP_ANCHOR_CACHE: usize = 1024;
 
 /// Operator-pinned Savanna light-client trust anchor.
 ///
@@ -391,12 +400,35 @@ impl ObserverConfig {
     }
 }
 
+/// Verified finalized block + BLS-certified `finality_mroot_claim` recorded during an O(1)
+/// same-generation Savanna finality jump.
+#[derive(Debug, Clone)]
+struct VerifiedJumpAnchor {
+    block_id: Checksum256,
+    timestamp: BlockSlot,
+    parent_timestamp: Option<BlockSlot>,
+    strong_digest: Checksum256,
+    claimed_finality_mroot: Checksum256,
+    certified_by_block_num: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JumpAnchorBase {
+    block_id: Checksum256,
+    timestamp: BlockSlot,
+    parent_timestamp: Option<BlockSlot>,
+    strong_digest: Checksum256,
+}
+
 /// Trustless light-client observer verifying finalized `mpc.signer::sign` action receipts via
 /// [`CoreSavannaLightClient`] + [`antelope_finality::verify_savanna_action_proof`].
 pub struct SavannaMpcObserver {
     config: ObserverConfig,
     light_client: CoreSavannaLightClient,
     seen_requests: BTreeSet<(u32, u64)>,
+    known_certified_blocks: BTreeSet<u32>,
+    verified_jump_anchors: BTreeMap<u32, VerifiedJumpAnchor>,
+    jump_anchor_order: VecDeque<u32>,
 }
 
 impl SavannaMpcObserver {
@@ -427,6 +459,9 @@ impl SavannaMpcObserver {
             config,
             light_client,
             seen_requests: BTreeSet::new(),
+            known_certified_blocks: BTreeSet::new(),
+            verified_jump_anchors: BTreeMap::new(),
+            jump_anchor_order: VecDeque::new(),
         })
     }
 
@@ -438,6 +473,9 @@ impl SavannaMpcObserver {
             config,
             light_client,
             seen_requests: BTreeSet::new(),
+            known_certified_blocks: BTreeSet::new(),
+            verified_jump_anchors: BTreeMap::new(),
+            jump_anchor_order: VecDeque::new(),
         })
     }
 
@@ -483,17 +521,23 @@ impl SavannaMpcObserver {
 
     /// Applies and cryptographically verifies a raw `fc::raw`-encoded `SignedBlock`.
     pub fn apply_signed_block_bytes(&mut self, raw_block: &[u8]) -> MpcResult<AppliedBlockSummary> {
-        self.light_client
+        let summary = self
+            .light_client
             .apply_signed_block_bytes(raw_block)
-            .map_err(MpcError::Observer)
+            .map_err(MpcError::Observer)?;
+        self.note_applied_summary(&summary);
+        Ok(summary)
     }
 
     /// Applies and cryptographically verifies a `/v1/chain/get_block_header` JSON response
     /// (`include_extensions: true`).
     pub fn apply_rpc_block_json(&mut self, block_json: &str) -> MpcResult<AppliedBlockSummary> {
-        self.light_client
+        let summary = self
+            .light_client
             .apply_rpc_block_json(block_json)
-            .map_err(MpcError::Observer)
+            .map_err(MpcError::Observer)?;
+        self.note_applied_summary(&summary);
+        Ok(summary)
     }
 
     /// Fetches block `block_num` from `<base_url>/v1/chain/get_block_header` (`include_extensions:
@@ -503,13 +547,398 @@ impl SavannaMpcObserver {
         base_url: &str,
         block_num: u32,
     ) -> MpcResult<AppliedBlockSummary> {
-        let body = serde_json::json!({
-            "block_num_or_id": block_num,
-            "include_extensions": true,
-        })
-        .to_string();
-        let resp = http_post_json(base_url, "/v1/chain/get_block_header", &body)?;
+        let resp = fetch_block_header_json_from_http(base_url, block_num)?;
         self.apply_rpc_block_json(&resp)
+    }
+
+    /// Returns the observer's currently trusted active [`FinalizerPolicy`].
+    pub fn active_finalizer_policy(&self) -> MpcResult<FinalizerPolicy> {
+        let inner = self
+            .light_client
+            .export_bootstrap_json()
+            .map_err(MpcError::Observer)?;
+        let bs: SavannaBootstrapState = serde_json::from_str(&inner)
+            .map_err(|e| MpcError::Observer(format!("decode active bootstrap state: {e}")))?;
+        Ok(bs.active_finalizer_policy)
+    }
+
+    /// Performs an O(1) same-generation Savanna finality jump to `target_block_num` using a
+    /// candidate `/v1/chain/get_light_bootstrap` payload at `target_block_num` and consecutive
+    /// follow-up `/v1/chain/get_block_header` (`include_extensions: true`) JSON payloads proving
+    /// 2-chain BLS12-381 Strong QC finality under the observer's currently trusted
+    /// [`FinalizerPolicy`].
+    ///
+    /// Security invariants (fail-closed; `self` is never mutated on error):
+    /// 1. `chain_id` in `bootstrap_json` MUST equal `self.config.chain_id`.
+    /// 2. `bootstrap.header.block_num() == target_block_num` and `core.last_final_block_num() < target_block_num`.
+    /// 3. `bootstrap.active_finalizer_policy` MUST match the observer's trusted active
+    ///    `FinalizerPolicy` identically (same generation, threshold, finalizers, and policy digest).
+    /// 4. Follow-up headers MUST verify against `candidate` (producer ECDSA sigs, header linkage,
+    ///    and BLS12-381 QCs signed by the trusted finalizers), directly certifying
+    ///    `target_block_num`'s `finality_mroot_claim` AND advancing `LIB >= target_block_num` with
+    ///    at least two verified Strong QCs (`2-chain` Savanna finality).
+    /// 5. Advances `self.light_client` iff `candidate.head_block_num > self.head_block_num` (never
+    ///    rolling head backwards) and caches the verified anchor for `target_block_num`.
+    pub fn apply_same_gen_jump_proof(
+        &mut self,
+        target_block_num: u32,
+        bootstrap_json: &str,
+        follow_block_jsons: &[String],
+    ) -> MpcResult<AppliedBlockSummary> {
+        let (mut candidate, anchor_base) =
+            self.prepare_same_gen_jump_candidate(target_block_num, bootstrap_json)?;
+        let mut certified_mroot: Option<(u32, Checksum256)> = None;
+        let mut last_summary: Option<AppliedBlockSummary> = None;
+
+        for hdr_json in follow_block_jsons {
+            let summary = candidate.apply_rpc_block_json(hdr_json).map_err(|e| {
+                MpcError::Observer(format!("O(1) jump follow-up header failed: {e}"))
+            })?;
+            if summary.qc_verified && summary.qc_claim_block_num == target_block_num {
+                let claim = Checksum256::from_str(&summary.finality_mroot_claim).map_err(|e| {
+                    MpcError::Observer(format!("invalid finality_mroot_claim hex: {e}"))
+                })?;
+                if claim != Checksum256::ZERO {
+                    certified_mroot = Some((summary.block_num, claim));
+                }
+            }
+            last_summary = Some(summary);
+            let st = candidate.status();
+            if certified_mroot.is_some()
+                && st.last_irreversible_block_num >= target_block_num
+                && st.strong_qcs_verified >= 2
+            {
+                break;
+            }
+        }
+
+        let summary = self.commit_same_gen_jump_candidate(
+            target_block_num,
+            candidate,
+            anchor_base,
+            certified_mroot,
+            last_summary,
+        )?;
+        Ok(summary)
+    }
+
+    /// Synchronizes the observer so `target_block_num` is cryptographically verified, has a
+    /// BLS-certified `finality_mroot_claim`, and satisfies `target_block_num <= LIB`.
+    ///
+    /// - If `target_block_num` is already verified & finalized, returns immediately (0 HTTP calls).
+    /// - For small gaps (`<= 16` blocks ahead of `head`), syncs headers sequentially through
+    ///   `target_block_num` and follow-up QC blocks until `LIB >= target_block_num`.
+    /// - For multi-thousand-block gaps (e.g. `#6720541 -> #6776382`) or historical same-generation
+    ///   blocks not in the in-memory cache, performs an **O(1) same-generation jump**: fetches
+    ///   `/v1/chain/get_light_bootstrap` at `target_block_num` plus follow-up
+    ///   `/v1/chain/get_block_header` (`include_extensions: true`) blocks (`B+1`, `B+2`, ...) and
+    ///   verifies 2-chain BLS12-381 Strong QC finality strictly against the observer's trusted
+    ///   active [`FinalizerPolicy`].
+    pub fn sync_to_finalized_block_from_http(
+        &mut self,
+        base_url: &str,
+        target_block_num: u32,
+    ) -> MpcResult<LightClientStatus> {
+        let st = self.light_client.status();
+        if target_block_num <= st.last_irreversible_block_num
+            && (self.verified_jump_anchors.contains_key(&target_block_num)
+                || self.known_certified_blocks.contains(&target_block_num))
+        {
+            return Ok(st);
+        }
+
+        let head = st.head_block_num;
+        // Case 1: Target is within the small sequential window ahead of head (works even across
+        // finalizer policy transitions).
+        if target_block_num > head && target_block_num - head <= SEQUENTIAL_SYNC_THRESHOLD {
+            for bn in (head + 1)..=target_block_num {
+                self.sync_block_header_from_http(base_url, bn)?;
+            }
+            for offset in 1..=MAX_FINALITY_JUMP_FOLLOW_BLOCKS {
+                let cur = self.light_client.status();
+                if cur.last_irreversible_block_num >= target_block_num
+                    && self.known_certified_blocks.contains(&target_block_num)
+                {
+                    return Ok(cur);
+                }
+                let next_bn = target_block_num.saturating_add(offset);
+                self.sync_block_header_from_http(base_url, next_bn)?;
+            }
+            let cur = self.light_client.status();
+            if cur.last_irreversible_block_num >= target_block_num
+                && self.known_certified_blocks.contains(&target_block_num)
+            {
+                return Ok(cur);
+            }
+            return Err(MpcError::Observer(format!(
+                "block #{target_block_num} did not reach Savanna finality within {MAX_FINALITY_JUMP_FOLLOW_BLOCKS} follow-up blocks (LIB=#{})",
+                cur.last_irreversible_block_num
+            )));
+        }
+
+        // Case 2: Target was already applied sequentially (head >= target) and only needs the next
+        // 1-2 QC blocks to finalize.
+        if target_block_num <= head
+            && head - target_block_num <= MAX_FINALITY_JUMP_FOLLOW_BLOCKS
+            && st.last_irreversible_block_num < target_block_num
+            && self.known_certified_blocks.contains(&target_block_num)
+        {
+            let max_bn = target_block_num.saturating_add(MAX_FINALITY_JUMP_FOLLOW_BLOCKS);
+            for bn in (head + 1)..=max_bn {
+                self.sync_block_header_from_http(base_url, bn)?;
+                let cur = self.light_client.status();
+                if cur.last_irreversible_block_num >= target_block_num {
+                    return Ok(cur);
+                }
+            }
+            return Err(MpcError::Observer(format!(
+                "block #{target_block_num} did not reach Savanna finality within {MAX_FINALITY_JUMP_FOLLOW_BLOCKS} follow-up blocks (LIB=#{})",
+                self.light_client.status().last_irreversible_block_num
+            )));
+        }
+
+        // Case 3: O(1) same-generation finality jump across arbitrary block gaps (e.g. +55k blocks)
+        // or historical same-gen blocks missing from the in-memory cache after restart.
+        let boot_body = serde_json::json!({ "block_num_or_id": target_block_num }).to_string();
+        let boot_resp = http_post_json(base_url, "/v1/chain/get_light_bootstrap", &boot_body)?;
+        let (mut candidate, anchor_base) =
+            self.prepare_same_gen_jump_candidate(target_block_num, &boot_resp)?;
+
+        let mut certified_mroot: Option<(u32, Checksum256)> = None;
+        let mut last_summary: Option<AppliedBlockSummary> = None;
+
+        for offset in 1..=MAX_FINALITY_JUMP_FOLLOW_BLOCKS {
+            let bn = target_block_num.saturating_add(offset);
+            let hdr_resp = fetch_block_header_json_from_http(base_url, bn)?;
+            let summary = candidate.apply_rpc_block_json(&hdr_resp).map_err(|e| {
+                MpcError::Observer(format!(
+                    "O(1) jump verification failed on follow-up block #{bn}: {e}"
+                ))
+            })?;
+            if summary.qc_verified && summary.qc_claim_block_num == target_block_num {
+                let claim = Checksum256::from_str(&summary.finality_mroot_claim).map_err(|e| {
+                    MpcError::Observer(format!("invalid finality_mroot_claim hex: {e}"))
+                })?;
+                if claim != Checksum256::ZERO {
+                    certified_mroot = Some((summary.block_num, claim));
+                }
+            }
+            last_summary = Some(summary);
+            let cst = candidate.status();
+            if certified_mroot.is_some()
+                && cst.last_irreversible_block_num >= target_block_num
+                && cst.strong_qcs_verified >= 2
+            {
+                break;
+            }
+        }
+
+        self.commit_same_gen_jump_candidate(
+            target_block_num,
+            candidate,
+            anchor_base,
+            certified_mroot,
+            last_summary,
+        )?;
+        Ok(self.light_client.status())
+    }
+
+    fn prepare_same_gen_jump_candidate(
+        &self,
+        target_block_num: u32,
+        bootstrap_json: &str,
+    ) -> MpcResult<(CoreSavannaLightClient, JumpAnchorBase)> {
+        let val: Value = serde_json::from_str(bootstrap_json)
+            .map_err(|e| MpcError::Observer(format!("invalid jump bootstrap JSON: {e}")))?;
+        let cid_str = val.get("chain_id").and_then(Value::as_str).ok_or_else(|| {
+            MpcError::Observer("jump bootstrap JSON missing required chain_id".into())
+        })?;
+        let parsed_cid = Checksum256::from_str(cid_str)
+            .map_err(|e| MpcError::Observer(format!("invalid jump bootstrap chain_id: {e}")))?;
+        if parsed_cid != self.config.chain_id {
+            return Err(MpcError::Observer(format!(
+                "jump bootstrap chain_id {parsed_cid} != expected {}",
+                self.config.chain_id
+            )));
+        }
+
+        let inner = val
+            .get("bootstrap")
+            .filter(|v| v.is_object())
+            .unwrap_or(&val);
+        let bs: SavannaBootstrapState = serde_json::from_value(inner.clone())
+            .map_err(|e| MpcError::Observer(format!("invalid jump SavannaBootstrapState: {e}")))?;
+
+        let got_bn = bs.header.block_num();
+        if got_bn != target_block_num {
+            return Err(MpcError::Observer(format!(
+                "jump bootstrap block_num #{got_bn} != requested #{target_block_num}"
+            )));
+        }
+        if bs.core.last_final_block_num() >= target_block_num {
+            return Err(MpcError::Observer(format!(
+                "jump bootstrap at #{target_block_num} has invalid pre-finalized LIB #{}",
+                bs.core.last_final_block_num()
+            )));
+        }
+
+        // Strict same-generation policy continuity check against our trusted active policy.
+        let trusted_policy = self.active_finalizer_policy()?;
+        let trusted_digest = trusted_policy
+            .digest()
+            .map_err(|e| MpcError::Observer(format!("trusted policy digest: {e}")))?;
+        let candidate_digest = bs
+            .active_finalizer_policy
+            .digest()
+            .map_err(|e| MpcError::Observer(format!("candidate policy digest: {e}")))?;
+        if bs.active_finalizer_policy.generation != trusted_policy.generation
+            || candidate_digest != trusted_digest
+            || bs.active_finalizer_policy != trusted_policy
+        {
+            return Err(MpcError::Observer(format!(
+                "O(1) jump refused: finalizer policy mismatch at block #{target_block_num} \
+                 (observer trusts generation {} digest {}, candidate has generation {} digest {}); \
+                 cross-generation transitions require sequential header verification or a new pinned trust_anchor",
+                trusted_policy.generation,
+                trusted_digest,
+                bs.active_finalizer_policy.generation,
+                candidate_digest
+            )));
+        }
+
+        let parent_ts = target_block_num
+            .checked_sub(1)
+            .and_then(|prev| bs.core.get_block_reference(prev).ok())
+            .map(|r| r.timestamp);
+        let header_state = SavannaBlockHeaderState::from_bootstrap(bs)
+            .map_err(|e| MpcError::Observer(format!("invalid jump bootstrap state: {e}")))?;
+        let block_id = header_state.block_id();
+        let timestamp = header_state.timestamp();
+        let strong_digest = header_state.strong_digest();
+
+        let candidate =
+            CoreSavannaLightClient::from_bootstrap_json(bootstrap_json, self.config.timing)
+                .map_err(MpcError::Observer)?;
+        Ok((
+            candidate,
+            JumpAnchorBase {
+                block_id,
+                timestamp,
+                parent_timestamp: parent_ts,
+                strong_digest,
+            },
+        ))
+    }
+
+    fn commit_same_gen_jump_candidate(
+        &mut self,
+        target_block_num: u32,
+        candidate: CoreSavannaLightClient,
+        anchor_base: JumpAnchorBase,
+        certified_mroot: Option<(u32, Checksum256)>,
+        last_summary: Option<AppliedBlockSummary>,
+    ) -> MpcResult<AppliedBlockSummary> {
+        let Some((certified_by_block_num, claimed_finality_mroot)) = certified_mroot else {
+            return Err(MpcError::Observer(format!(
+                "O(1) jump to #{target_block_num} failed: no follow-up block carried a verified BLS12-381 QC certifying #{target_block_num}"
+            )));
+        };
+        let cst = candidate.status();
+        if cst.last_irreversible_block_num < target_block_num || cst.strong_qcs_verified < 2 {
+            return Err(MpcError::Observer(format!(
+                "O(1) jump to #{target_block_num} failed: 2-chain Savanna finality not proven \
+                 (LIB=#{}, strong_qcs_verified={})",
+                cst.last_irreversible_block_num, cst.strong_qcs_verified
+            )));
+        }
+        let summary = last_summary.ok_or_else(|| {
+            MpcError::Observer(format!(
+                "O(1) jump to #{target_block_num} requires follow-up QC blocks"
+            ))
+        })?;
+
+        self.record_jump_anchor(
+            target_block_num,
+            VerifiedJumpAnchor {
+                block_id: anchor_base.block_id,
+                timestamp: anchor_base.timestamp,
+                parent_timestamp: anchor_base.parent_timestamp,
+                strong_digest: anchor_base.strong_digest,
+                claimed_finality_mroot,
+                certified_by_block_num,
+            },
+        );
+        self.known_certified_blocks.insert(target_block_num);
+
+        // Advance the active light client iff the jumped head strictly exceeds our current head
+        // (never rolling head backwards on historical same-generation lookups).
+        if cst.head_block_num > self.light_client.status().head_block_num {
+            self.light_client = candidate;
+        }
+        Ok(summary)
+    }
+
+    fn note_applied_summary(&mut self, summary: &AppliedBlockSummary) {
+        if summary.qc_verified
+            && let Ok(claim) = Checksum256::from_str(&summary.finality_mroot_claim)
+            && claim != Checksum256::ZERO
+        {
+            self.known_certified_blocks
+                .insert(summary.qc_claim_block_num);
+        }
+    }
+
+    fn record_jump_anchor(&mut self, block_num: u32, anchor: VerifiedJumpAnchor) {
+        if self
+            .verified_jump_anchors
+            .insert(block_num, anchor)
+            .is_none()
+        {
+            self.jump_anchor_order.push_back(block_num);
+            while self.jump_anchor_order.len() > MAX_JUMP_ANCHOR_CACHE {
+                if let Some(old_bn) = self.jump_anchor_order.pop_front() {
+                    self.verified_jump_anchors.remove(&old_bn);
+                }
+            }
+        }
+    }
+
+    fn verify_action_proof_finalized(
+        &self,
+        proof: &SavannaActionProof,
+    ) -> MpcResult<VerifiedActionProofSummary> {
+        match self.light_client.verify_finalized_action_proof(proof, true) {
+            Ok(summary) => Ok(summary),
+            Err(primary_err) => {
+                let target_bn = proof.finality_leaf.block_num;
+                let Some(anchor) = self.verified_jump_anchors.get(&target_bn) else {
+                    return Err(MpcError::Observer(primary_err));
+                };
+                let ctx = SavannaActionProofContext {
+                    expected_block_num: target_bn,
+                    expected_timestamp: anchor.timestamp,
+                    expected_parent_timestamp: anchor.parent_timestamp,
+                    expected_strong_digest: anchor.strong_digest,
+                    claimed_finality_mroot: anchor.claimed_finality_mroot,
+                };
+                let verified_action_mroot =
+                    verify_savanna_action_proof(&ctx, proof).map_err(|e| {
+                        MpcError::Observer(format!("Savanna action proof rejected: {e}"))
+                    })?;
+                Ok(VerifiedActionProofSummary {
+                    verified: true,
+                    finalized: true,
+                    block_num: target_bn,
+                    block_id: anchor.block_id.to_string(),
+                    certified_by_block_num: anchor.certified_by_block_num,
+                    action_mroot: verified_action_mroot.to_string(),
+                    claimed_finality_mroot: anchor.claimed_finality_mroot.to_string(),
+                    receipt_digest: proof.receipt_digest.to_string(),
+                    leaf_index: proof.action_proof.leaf_index,
+                    leaf_count: proof.action_proof.leaf_count,
+                })
+            }
+        }
     }
 
     /// Fetches a raw [`SavannaActionProof`] from `<base_url>/v1/chain/get_action_proof`.
@@ -550,9 +979,7 @@ impl SavannaMpcObserver {
         envelope: &SignRequestProofEnvelope,
     ) -> MpcResult<VerifiedSignRequest> {
         verify_sign_request_envelope(&self.config, &self.seen_requests, envelope, true, |proof| {
-            self.light_client
-                .verify_finalized_action_proof(proof, true)
-                .map_err(MpcError::Observer)
+            self.verify_action_proof_finalized(proof)
         })
     }
 
@@ -568,11 +995,7 @@ impl SavannaMpcObserver {
             &self.seen_requests,
             envelope,
             false,
-            |proof| {
-                self.light_client
-                    .verify_finalized_action_proof(proof, true)
-                    .map_err(MpcError::Observer)
-            },
+            |proof| self.verify_action_proof_finalized(proof),
         )?;
         let observed = self
             .seen_requests
@@ -882,6 +1305,15 @@ where
     })
 }
 
+fn fetch_block_header_json_from_http(base_url: &str, block_num: u32) -> MpcResult<String> {
+    let body = serde_json::json!({
+        "block_num_or_id": block_num,
+        "include_extensions": true,
+    })
+    .to_string();
+    http_post_json(base_url, "/v1/chain/get_block_header", &body)
+}
+
 /// Minimal pure-std HTTP/1.1 JSON POST helper for talking to `antelope-node` light-client RPCs
 /// (`/v1/chain/{get_light_bootstrap,get_block_header,get_action_proof}`) with zero external HTTP
 /// client crates.
@@ -986,11 +1418,28 @@ fn http_post_json_limited(
         }
         raw.extend_from_slice(&chunk[..n]);
     }
-    let text = String::from_utf8(raw)
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            MpcError::Observer("malformed HTTP response (missing header separator)".into())
+        })?;
+    let head = std::str::from_utf8(&raw[..sep])
+        .map_err(|e| MpcError::Observer(format!("non-UTF-8 HTTP headers: {e}")))?;
+    let body_bytes = &raw[sep + 4..];
+    let is_chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let decoded_body = if is_chunked {
+        decode_observer_chunked_body(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+    let resp_body = String::from_utf8(decoded_body)
         .map_err(|e| MpcError::Observer(format!("non-UTF-8 HTTP response: {e}")))?;
-    let (head, resp_body) = text.split_once("\r\n\r\n").ok_or_else(|| {
-        MpcError::Observer("malformed HTTP response (missing header separator)".into())
-    })?;
     let status_line = head.lines().next().unwrap_or("");
     let code: u16 = status_line
         .split_whitespace()
@@ -1002,7 +1451,42 @@ fn http_post_json_limited(
             "HTTP {code} from {full_path}: {resp_body}"
         )));
     }
-    Ok(resp_body.to_owned())
+    Ok(resp_body)
+}
+
+fn decode_observer_chunked_body(mut data: &[u8]) -> MpcResult<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            return Err(MpcError::Observer("truncated chunked HTTP body".into()));
+        };
+        let len_str = std::str::from_utf8(&data[..pos])
+            .map_err(|_| MpcError::Observer("non-UTF-8 chunk length".into()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| MpcError::Observer("invalid hex chunk length".into()))?;
+        data = &data[pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        let needed = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| MpcError::Observer("chunk length overflow".into()))?;
+        if data.len() < needed {
+            return Err(MpcError::Observer("truncated chunk payload".into()));
+        }
+        if &data[chunk_len..needed] != b"\r\n" {
+            return Err(MpcError::Observer(
+                "malformed chunked HTTP body: missing CRLF terminator".into(),
+            ));
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[needed..];
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

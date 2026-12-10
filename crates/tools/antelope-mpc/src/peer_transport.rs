@@ -36,8 +36,11 @@ pub const MPC_P2P_MAGIC_PQ: &[u8; 6] = b"AMPC02";
 pub const MAX_PEER_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Anti-replay handshake clock skew window (`30 seconds`).
 pub const MAX_HANDSHAKE_SKEW_MS: u64 = 30_000;
-/// Peer socket I/O timeout (`15 seconds`).
-pub const PEER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default peer socket I/O timeout for standard RPC rounds (`60 seconds`).
+pub const PEER_IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default peer socket I/O timeout for heavy interactive ceremonies (`dkg`, `triples`, `refresh`,
+/// `reshare`) across high-latency WAN links (`300 seconds`).
+pub const CEREMONY_IO_TIMEOUT: Duration = Duration::from_secs(300);
 /// Bounded TCP connect timeout for standard peer RPC rounds (`2 seconds`).
 pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Fast TCP connect timeout for peer liveness probes and block-sync fan-out (`350 ms`).
@@ -88,8 +91,20 @@ impl EncryptedPeerStream {
         self.hybrid_pq
     }
 
+    /// Updates both read and write socket timeouts on this encrypted peer stream.
+    pub fn set_io_timeout(&mut self, timeout: Duration) -> MpcResult<()> {
+        let timeout = timeout.max(Duration::from_secs(1));
+        self.stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| MpcError::Protocol(format!("set peer read timeout: {e}")))?;
+        self.stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| MpcError::Protocol(format!("set peer write timeout: {e}")))?;
+        Ok(())
+    }
+
     /// Connects to `addr` using **`AMPC02`** hybrid post-quantum (`X25519MLKEM768` + pinned
-    /// Ed25519) key exchange with [`PEER_CONNECT_TIMEOUT`].
+    /// Ed25519) key exchange with [`PEER_CONNECT_TIMEOUT`] and [`PEER_IO_TIMEOUT`].
     pub fn connect_pq(
         addr: &str,
         cluster_id: &str,
@@ -98,7 +113,7 @@ impl EncryptedPeerStream {
         expected_peer_id: u16,
         expected_peer_pk: &MeshIdentityPublic,
     ) -> MpcResult<Self> {
-        Self::connect_pq_with_timeout(
+        Self::connect_pq_with_timeouts(
             addr,
             cluster_id,
             my_id,
@@ -106,11 +121,12 @@ impl EncryptedPeerStream {
             expected_peer_id,
             expected_peer_pk,
             PEER_CONNECT_TIMEOUT,
+            PEER_IO_TIMEOUT,
         )
     }
 
     /// Connects to `addr` using **`AMPC02`** hybrid post-quantum (`X25519MLKEM768` + pinned
-    /// Ed25519) key exchange with an explicit TCP `connect_timeout`.
+    /// Ed25519) key exchange with an explicit TCP `connect_timeout` and default [`PEER_IO_TIMEOUT`].
     pub fn connect_pq_with_timeout(
         addr: &str,
         cluster_id: &str,
@@ -120,7 +136,33 @@ impl EncryptedPeerStream {
         expected_peer_pk: &MeshIdentityPublic,
         connect_timeout: Duration,
     ) -> MpcResult<Self> {
-        let mut stream = connect_tcp_with_timeout(addr, expected_peer_id, connect_timeout)?;
+        Self::connect_pq_with_timeouts(
+            addr,
+            cluster_id,
+            my_id,
+            my_secret,
+            expected_peer_id,
+            expected_peer_pk,
+            connect_timeout,
+            PEER_IO_TIMEOUT,
+        )
+    }
+
+    /// Connects to `addr` using **`AMPC02`** hybrid post-quantum (`X25519MLKEM768` + pinned
+    /// Ed25519) key exchange with explicit TCP `connect_timeout` and socket read/write `io_timeout`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_pq_with_timeouts(
+        addr: &str,
+        cluster_id: &str,
+        my_id: u16,
+        my_secret: &MeshIdentitySecret,
+        expected_peer_id: u16,
+        expected_peer_pk: &MeshIdentityPublic,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> MpcResult<Self> {
+        let mut stream =
+            connect_tcp_with_timeouts(addr, expected_peer_id, connect_timeout, io_timeout)?;
 
         let cluster_hash = sha256(cluster_id.as_bytes());
         let eph = X25519MlKem768KeyPair::generate();
@@ -236,9 +278,9 @@ impl EncryptedPeerStream {
         )
     }
 
-    /// Connects to `addr` with an explicit TCP `connect_timeout`, authenticates against
-    /// `expected_peer_id` + `expected_peer_pk`, and establishes forward-secret `ChaCha20-Poly1305`
-    /// session keys.
+    /// Connects to `addr` with an explicit TCP `connect_timeout` and default [`PEER_IO_TIMEOUT`],
+    /// authenticates against `expected_peer_id` + `expected_peer_pk`, and establishes
+    /// forward-secret `ChaCha20-Poly1305` session keys.
     pub fn connect_with_timeout(
         addr: &str,
         cluster_id: &str,
@@ -248,7 +290,34 @@ impl EncryptedPeerStream {
         expected_peer_pk: &MeshIdentityPublic,
         connect_timeout: Duration,
     ) -> MpcResult<Self> {
-        let mut stream = connect_tcp_with_timeout(addr, expected_peer_id, connect_timeout)?;
+        Self::connect_with_timeouts(
+            addr,
+            cluster_id,
+            my_id,
+            my_secret,
+            expected_peer_id,
+            expected_peer_pk,
+            connect_timeout,
+            PEER_IO_TIMEOUT,
+        )
+    }
+
+    /// Connects to `addr` with explicit TCP `connect_timeout` and socket read/write `io_timeout`,
+    /// authenticates against `expected_peer_id` + `expected_peer_pk`, and establishes
+    /// forward-secret `ChaCha20-Poly1305` session keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_timeouts(
+        addr: &str,
+        cluster_id: &str,
+        my_id: u16,
+        my_secret: &MeshIdentitySecret,
+        expected_peer_id: u16,
+        expected_peer_pk: &MeshIdentityPublic,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> MpcResult<Self> {
+        let mut stream =
+            connect_tcp_with_timeouts(addr, expected_peer_id, connect_timeout, io_timeout)?;
 
         let cluster_hash = sha256(cluster_id.as_bytes());
         let eph = MeshEphemeralKeyPair::generate();
@@ -332,17 +401,39 @@ impl EncryptedPeerStream {
         })
     }
 
-    /// Accepts an inbound peer TCP connection, authenticates the remote peer against the pinned
-    /// `allowlist`, and transparently auto-negotiates either **`AMPC02`** (hybrid post-quantum
-    /// `X25519MLKEM768`) or **`AMPC01`** (classical X25519) forward-secret handshakes.
+    /// Accepts an inbound peer TCP connection using [`PEER_IO_TIMEOUT`], authenticates the remote
+    /// peer against the pinned `allowlist`, and transparently auto-negotiates either **`AMPC02`**
+    /// (hybrid post-quantum `X25519MLKEM768`) or **`AMPC01`** (classical X25519) forward-secret
+    /// handshakes.
     pub fn accept(
-        mut stream: TcpStream,
+        stream: TcpStream,
         cluster_id: &str,
         my_id: u16,
         my_secret: &MeshIdentitySecret,
         allowlist: &BTreeMap<u16, MeshIdentityPublic>,
     ) -> MpcResult<Self> {
-        configure_stream(&stream)?;
+        Self::accept_with_io_timeout(
+            stream,
+            cluster_id,
+            my_id,
+            my_secret,
+            allowlist,
+            PEER_IO_TIMEOUT,
+        )
+    }
+
+    /// Accepts an inbound peer TCP connection with an explicit socket read/write `io_timeout`,
+    /// authenticates the remote peer against the pinned `allowlist`, and transparently
+    /// auto-negotiates either **`AMPC02`** or **`AMPC01`**.
+    pub fn accept_with_io_timeout(
+        mut stream: TcpStream,
+        cluster_id: &str,
+        my_id: u16,
+        my_secret: &MeshIdentitySecret,
+        allowlist: &BTreeMap<u16, MeshIdentityPublic>,
+        io_timeout: Duration,
+    ) -> MpcResult<Self> {
+        configure_stream(&stream, io_timeout)?;
 
         let mut magic = [0u8; 6];
         stream
@@ -607,10 +698,11 @@ impl EncryptedPeerStream {
     }
 }
 
-fn connect_tcp_with_timeout(
+fn connect_tcp_with_timeouts(
     addr: &str,
     expected_peer_id: u16,
     connect_timeout: Duration,
+    io_timeout: Duration,
 ) -> MpcResult<TcpStream> {
     let sock_addrs: Vec<_> = addr
         .to_socket_addrs()
@@ -640,19 +732,20 @@ fn connect_tcp_with_timeout(
                 .unwrap_or_else(|| "connect failed".into())
         ))
     })?;
-    configure_stream(&stream)?;
+    configure_stream(&stream, io_timeout)?;
     Ok(stream)
 }
 
-fn configure_stream(stream: &TcpStream) -> MpcResult<()> {
+fn configure_stream(stream: &TcpStream, io_timeout: Duration) -> MpcResult<()> {
+    let io_timeout = io_timeout.max(Duration::from_secs(1));
     stream
         .set_nonblocking(false)
         .map_err(|e| MpcError::Protocol(e.to_string()))?;
     stream
-        .set_read_timeout(Some(PEER_IO_TIMEOUT))
+        .set_read_timeout(Some(io_timeout))
         .map_err(|e| MpcError::Protocol(e.to_string()))?;
     stream
-        .set_write_timeout(Some(PEER_IO_TIMEOUT))
+        .set_write_timeout(Some(io_timeout))
         .map_err(|e| MpcError::Protocol(e.to_string()))?;
     let _ = stream.set_nodelay(true);
     Ok(())
@@ -831,6 +924,69 @@ mod tests {
             EncryptedPeerStream::connect_pq(&addr, "pq-mpc-cluster", 1, &sk_rogue, 2, &pk2)
                 .is_err()
         );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn wan_io_timeouts_are_configurable_and_applied_to_sockets() {
+        assert_eq!(PEER_IO_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(CEREMONY_IO_TIMEOUT, Duration::from_secs(300));
+
+        let sk1 = MeshIdentitySecret::generate().unwrap();
+        let pk1 = sk1.public_key();
+        let sk2 = MeshIdentitySecret::generate().unwrap();
+        let pk2 = sk2.public_key();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let mut allowlist = BTreeMap::new();
+        allowlist.insert(1, pk1);
+        let sk2_srv = sk2.clone();
+        let srv = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut ch = EncryptedPeerStream::accept_with_io_timeout(
+                s,
+                "wan-cluster",
+                2,
+                &sk2_srv,
+                &allowlist,
+                Duration::from_secs(90),
+            )
+            .unwrap();
+            assert_eq!(
+                ch.stream.read_timeout().unwrap(),
+                Some(Duration::from_secs(90))
+            );
+            ch.set_io_timeout(Duration::from_secs(300)).unwrap();
+            assert_eq!(
+                ch.stream.read_timeout().unwrap(),
+                Some(Duration::from_secs(300))
+            );
+            assert_eq!(
+                ch.stream.write_timeout().unwrap(),
+                Some(Duration::from_secs(300))
+            );
+            let msg: String = ch.read_json().unwrap();
+            assert_eq!(msg, "ceremony-ping");
+            ch.write_json(&"ceremony-pong".to_owned()).unwrap();
+        });
+
+        let mut ch = EncryptedPeerStream::connect_pq_with_timeouts(
+            &addr,
+            "wan-cluster",
+            1,
+            &sk1,
+            2,
+            &pk2,
+            PEER_CONNECT_TIMEOUT,
+            CEREMONY_IO_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(ch.stream.read_timeout().unwrap(), Some(CEREMONY_IO_TIMEOUT));
+        ch.write_json(&"ceremony-ping".to_owned()).unwrap();
+        let reply: String = ch.read_json().unwrap();
+        assert_eq!(reply, "ceremony-pong");
         srv.join().unwrap();
     }
 }

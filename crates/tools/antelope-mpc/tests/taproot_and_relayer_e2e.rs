@@ -358,6 +358,8 @@ fn three_process_networked_taproot_bip340_derive_sign_and_cli_e2e() {
             admin_token: ADMIN_TOKEN.into(),
             insecure_unauthenticated_admin: false,
             public_observe_and_sign: false,
+            peer_io_timeout_secs: 60,
+            ceremony_io_timeout_secs: 300,
             peers: peers.clone(),
         };
         let cp = dir.join(format!("node{id}.toml"));

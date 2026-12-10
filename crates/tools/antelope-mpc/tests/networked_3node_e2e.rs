@@ -192,6 +192,8 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
             admin_token: ADMIN_TOKEN.into(),
             insecure_unauthenticated_admin: false,
             public_observe_and_sign: true,
+            peer_io_timeout_secs: 60,
+            ceremony_io_timeout_secs: 300,
             peers: peers.clone(),
         };
         let cp = dir.join(format!("node{id}.toml"));

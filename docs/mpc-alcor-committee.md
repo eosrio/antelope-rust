@@ -111,12 +111,17 @@ Authorization: Bearer <admin_token>
 Security rules enforced by `antelope-mpc node`:
 
 - `admin_token` MUST be at least **32 characters** (`MIN_ADMIN_TOKEN_LEN = 32`) and is verified in constant time (SHA-256 digest fold).
-- Generate one high-entropy token per operator host (each operator manages their own local admin token independently!):
+- Generate high-entropy secrets per operator host with `umask 077` so the environment file is created mode `0600` from the start (each operator manages their own local vault passphrase and admin token independently!):
   ```bash
-  # Example (32 random bytes -> 64 hex chars):
-  openssl rand -hex 32
+  (
+    umask 077
+    cat <<EOF > /etc/antelope-mpc/node1.env
+  ANTELOPE_MPC_VAULT_PASSPHRASE=$(openssl rand -hex 32)
+  ANTELOPE_MPC_ADMIN_TOKEN=$(openssl rand -hex 32)
+  EOF
+  )
   ```
-- Leave `admin_token = ""` and `vault_passphrase = ""` in TOML and pass both via environment variables (`ANTELOPE_MPC_ADMIN_TOKEN` and `ANTELOPE_MPC_VAULT_PASSPHRASE`) from your secret manager or systemd `EnvironmentFile` (`chmod 0600`).
+- Leave `admin_token = ""` and `vault_passphrase = ""` in TOML and inject both via `EnvironmentFile=/etc/antelope-mpc/node1.env` (systemd) or your secret manager.
 - Bind `http_listen = "127.0.0.1:8787"` on loopback. `antelope-mpc node` refuses to start without an admin token (`insecure_unauthenticated_admin = true` is a devnet-only escape hatch rejected on non-loopback listeners).
 - If you want external relayers to submit finalized `SavannaActionProof` envelopes without holding your admin token, set `public_observe_and_sign = true` and reverse-proxy only `GET /v1/mpc/status`, `GET /v1/mpc/public_key`, `GET /v1/mpc/signature/*`, and `POST /v1/mpc/observe_and_sign`. Every peer still verifies the finalized Savanna proof independently before releasing a signing share.
 
@@ -164,6 +169,13 @@ insecure_unauthenticated_admin = false
 
 # Optional: allow untrusted relayers to call POST /v1/mpc/observe_and_sign without admin token
 public_observe_and_sign = true
+
+# Optional: peer socket I/O timeouts for cross-continent WAN committees (seconds)
+# Standard peer RPCs (ping, signing, block sync) default to 60 s; heavy interactive ceremonies
+# (dkg, triples, refresh, reshare) default to 300 s so multi-continent 1-of-16 OT rounds never hit
+# premature read timeouts.
+peer_io_timeout_secs = 60
+ceremony_io_timeout_secs = 300
 
 # Optional: verified light-client head persistence path (defaults to <vault_path>.observer.json)
 observer_state_path = "/var/lib/antelope-mpc/node1.observer.json"
@@ -249,7 +261,7 @@ public_key = "ed25519:3333333333333333333333333333333333333333333333333333333333
    - Every operator queries their own `GET /v1/mpc/status` and confirms `"has_keys": true`, `"epoch": 0`, and identical `root_public_key_hex` across all three domains.
    - Re-calling `POST /v1/mpc/dkg` now fails closed (`400`) on every peer so an accidental or compromised admin call can never overwrite custody keys.
 
-5. **Precompute offline Beaver triple pairs** for Domain 0 ECDSA:
+5. **Precompute offline Beaver triple pairs** for Domain 0 ECDSA (`POST /v1/mpc/triples` generates and commits pairs incrementally using `ceremony_io_timeout_secs`, default `300 s`, so already-committed pairs are never lost across WAN links):
 
    ```bash
    curl -fsS -X POST http://127.0.0.1:8787/v1/mpc/triples \
@@ -529,7 +541,7 @@ The built-in reference relayer (`antelope-mpc relayer`) closes the on-chain requ
 
 1. Polls `/v1/chain/get_info` and `/v1/chain/get_table_rows` (`mpc.signer::requests`, `status == 0`) with pagination.
 2. Enforces Savanna finality (`created_block <= last_irreversible_block_num` when `require_irreversible = true`) and persists an atomic JSON cursor/dedup state file (`state_path`) so restarts never double-submit or stall.
-3. Calls the local MPC node's authenticated `POST /v1/mpc/sign` with `Authorization: Bearer <token>` (or `POST /v1/mpc/observe_and_sign` when `use_action_proofs = true`). HTTP `401`/`403` auth errors fail closed immediately without mutating cursor state.
+3. Calls the local MPC node's authenticated `POST /v1/mpc/sign` with `Authorization: Bearer <token>` (or, when `use_action_proofs = true`, syncs the committee's embedded Savanna observer to `created_block` in **O(1)** across same-generation block gaps, fetches the enriched `/v1/chain/get_action_proof` filtered to `mpc.signer::sign` skipping `eosio::onblock`, and calls `POST /v1/mpc/observe_and_sign`). HTTP `401`/`403` auth errors fail closed immediately without mutating cursor state.
 4. Packs exact `fc::raw` bytes for `mpc.signer::respond(responder, request_id, derived_pubkey, signature)`, signs with a dedicated relayer key loaded strictly from file or environment variable, and pushes `/v1/chain/push_transaction` with bounded exponential-backoff retry on transient `5xx`/`429`/network errors.
 5. Defaults safely to **Antelope `respond`-only mode**; optional `[target_chain]` broadcasters can forward signed foreign transactions to EVM (`eth_sendRawTransaction`), Solana (`sendTransaction`), Bitcoin (`sendrawtransaction`), or a custom webhook.
 

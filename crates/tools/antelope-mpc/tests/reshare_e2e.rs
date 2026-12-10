@@ -533,6 +533,8 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
             admin_token: ADMIN_TOKEN.into(),
             insecure_unauthenticated_admin: false,
             public_observe_and_sign: false,
+            peer_io_timeout_secs: 60,
+            ceremony_io_timeout_secs: 300,
             peers,
         };
         let cp = dir.join(format!("node{id}.toml"));

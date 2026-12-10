@@ -119,6 +119,11 @@ const PENDING_RESOLVE_GRACE: Duration = Duration::from_secs(20);
 /// Minimum spacing between two committee resolution attempts for a staged epoch.
 const PENDING_RESOLVE_RETRY: Duration = Duration::from_secs(2);
 
+/// Default per-RPC peer socket I/O timeout in seconds for standard operations (`60 s`).
+pub const DEFAULT_PEER_IO_TIMEOUT_SECS: u64 = 60;
+/// Default per-RPC peer socket I/O timeout in seconds for heavy interactive ceremonies
+/// (`dkg`, `triples`, `refresh`, `reshare`) across high-latency WAN links (`300 s`).
+pub const DEFAULT_CEREMONY_IO_TIMEOUT_SECS: u64 = 300;
 /// Minimum accepted length of the HTTP admin bearer token.
 pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 /// Environment variable consulted when `admin_token` is empty in the node config.
@@ -246,6 +251,13 @@ pub struct NetNodeConfig {
     /// the local file must strictly match it too.
     #[serde(default)]
     pub trust_anchor: Option<TrustAnchor>,
+    /// Per-RPC peer socket read/write timeout in seconds for standard operations (default `60`).
+    #[serde(default = "default_peer_io_timeout_secs")]
+    pub peer_io_timeout_secs: u64,
+    /// Per-RPC peer socket read/write timeout in seconds for heavy interactive ceremonies
+    /// (`dkg`, `triples`, `refresh`, `reshare`; default `300`).
+    #[serde(default = "default_ceremony_io_timeout_secs")]
+    pub ceremony_io_timeout_secs: u64,
     /// Full committee peer directory (must include all `n` participants in ascending ID order).
     pub peers: Vec<PeerEntry>,
 }
@@ -258,7 +270,31 @@ const fn default_timing_ms() -> u32 {
     500
 }
 
+const fn default_peer_io_timeout_secs() -> u64 {
+    DEFAULT_PEER_IO_TIMEOUT_SECS
+}
+
+const fn default_ceremony_io_timeout_secs() -> u64 {
+    DEFAULT_CEREMONY_IO_TIMEOUT_SECS
+}
+
 impl NetNodeConfig {
+    /// Effective socket read/write timeout for standard peer RPCs (clamped to `>= 1 s`).
+    #[must_use]
+    pub fn peer_io_timeout(&self) -> Duration {
+        Duration::from_secs(self.peer_io_timeout_secs.max(1))
+    }
+
+    /// Effective socket read/write timeout for heavy interactive ceremonies (`dkg`, `triples`,
+    /// `refresh`, `reshare`), clamped to at least [`Self::peer_io_timeout`].
+    #[must_use]
+    pub fn ceremony_io_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.ceremony_io_timeout_secs
+                .max(self.peer_io_timeout_secs)
+                .max(1),
+        )
+    }
     fn resolve_passphrase(&self) -> MpcResult<String> {
         if !self.vault_passphrase.is_empty() {
             return Ok(self.vault_passphrase.clone());
@@ -1998,6 +2034,48 @@ fn note_peer_unreachable(ctx: &NodeContext, target_id: u16) {
     }
 }
 
+/// Returns `true` iff `req` belongs to a heavy interactive ceremony (`dkg`, `triples`, `refresh`,
+/// `reshare`, or two-phase epoch commit) that requires `ceremony_io_timeout_secs` over WAN links.
+const fn is_ceremony_rpc(req: &PeerRequest) -> bool {
+    matches!(
+        req,
+        PeerRequest::DkgStart { .. }
+            | PeerRequest::DkgDistribute { .. }
+            | PeerRequest::DkgEchoConfirm { .. }
+            | PeerRequest::DeliverDkgShare { .. }
+            | PeerRequest::DkgFinalize { .. }
+            | PeerRequest::RefreshStart { .. }
+            | PeerRequest::RefreshDistribute { .. }
+            | PeerRequest::RefreshEchoConfirm { .. }
+            | PeerRequest::DeliverRefreshShare { .. }
+            | PeerRequest::RefreshFinalize { .. }
+            | PeerRequest::ReshareStart { .. }
+            | PeerRequest::ReshareDistribute { .. }
+            | PeerRequest::ReshareEchoConfirm { .. }
+            | PeerRequest::DeliverReshareShare { .. }
+            | PeerRequest::ReshareFinalize { .. }
+            | PeerRequest::CeremonyCommit { .. }
+            | PeerRequest::CeremonyAbort { .. }
+            | PeerRequest::CeremonyStatus { .. }
+            | PeerRequest::TripleInit { .. }
+            | PeerRequest::TripleRunOt { .. }
+            | PeerRequest::OtQuery { .. }
+            | PeerRequest::OtFinish { .. }
+            | PeerRequest::TripleShareDistribute { .. }
+            | PeerRequest::DeliverTripleEval { .. }
+            | PeerRequest::TripleSacrificeOpen { .. }
+            | PeerRequest::TripleCommit { .. }
+    )
+}
+
+fn peer_rpc_io_timeout(ctx: &NodeContext, req: &PeerRequest) -> Duration {
+    if is_ceremony_rpc(req) {
+        ctx.config.ceremony_io_timeout()
+    } else {
+        ctx.config.peer_io_timeout()
+    }
+}
+
 fn call_peer(ctx: &Arc<NodeContext>, target_id: u16, req: PeerRequest) -> MpcResult<PeerResponse> {
     call_peer_with_timeout(ctx, target_id, req, PEER_CONNECT_TIMEOUT)
 }
@@ -2026,7 +2104,8 @@ fn call_peer_at(
     if target_id == ctx.config.participant_id {
         return handle_peer_rpc(ctx, target_id, req);
     }
-    let mut ch = match EncryptedPeerStream::connect_pq_with_timeout(
+    let io_timeout = peer_rpc_io_timeout(ctx, &req);
+    let mut ch = match EncryptedPeerStream::connect_pq_with_timeouts(
         addr,
         &ctx.config.cluster_id,
         ctx.config.participant_id,
@@ -2034,6 +2113,7 @@ fn call_peer_at(
         target_id,
         pk,
         connect_timeout,
+        io_timeout,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -2128,14 +2208,18 @@ where
 
 fn handle_peer_conn(stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> {
     let allowlist = effective_peer_allowlist(ctx);
-    let mut ch = EncryptedPeerStream::accept(
+    let mut ch = EncryptedPeerStream::accept_with_io_timeout(
         stream,
         &ctx.config.cluster_id,
         ctx.config.participant_id,
         &ctx.identity_secret,
         &allowlist,
+        ctx.config.peer_io_timeout(),
     )?;
     let req: PeerRequest = ch.read_json()?;
+    if is_ceremony_rpc(&req) {
+        ch.set_io_timeout(ctx.config.ceremony_io_timeout())?;
+    }
     let resp = match handle_peer_rpc(ctx, ch.peer_id, req) {
         Ok(r) => r,
         Err(e) => PeerResponse::Err(e.to_string()),
@@ -2313,7 +2397,7 @@ fn handle_peer_rpc(
                     ctx.config.antelope_rpc_url.as_deref().ok_or_else(|| {
                         MpcError::Observer("antelope_rpc_url not configured".into())
                     })?;
-                obs.sync_block_header_from_http(url, bn)?;
+                obs.sync_to_finalized_block_from_http(url, bn)?;
             } else {
                 return Err(MpcError::InvalidParameters(
                     "SyncBlock requires raw_signed_block_hex or block_num".into(),
@@ -6594,8 +6678,9 @@ fn orchestrate_sign(
 
 fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let http_io = ctx.config.peer_io_timeout().max(Duration::from_secs(30));
+    let _ = stream.set_read_timeout(Some(http_io));
+    let _ = stream.set_write_timeout(Some(http_io));
 
     let HttpRequest {
         method,
@@ -6699,11 +6784,25 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
             let pairs = serde_json::from_slice::<Req>(&body)
                 .map(|r| r.pairs)
                 .unwrap_or(1);
-            let mut ids = Vec::new();
+            // Generate and commit one Beaver triple pair at a time so each pair gets fresh
+            // per-RPC ceremony I/O timeouts across WAN links and already-committed pairs are
+            // never lost if a later pair encounters a transient peer error.
+            let mut ids = Vec::with_capacity(pairs.saturating_mul(2));
+            let mut pairs_completed = 0usize;
             let mut err = None;
-            for _ in 0..(pairs * 2) {
+            for _ in 0..pairs {
                 match orchestrate_one_triple(ctx) {
-                    Ok(tid) => ids.push(hex::encode(tid)),
+                    Ok(tid1) => ids.push(hex::encode(tid1)),
+                    Err(e) => {
+                        err = Some(e.to_string());
+                        break;
+                    }
+                }
+                match orchestrate_one_triple(ctx) {
+                    Ok(tid2) => {
+                        ids.push(hex::encode(tid2));
+                        pairs_completed += 1;
+                    }
                     Err(e) => {
                         err = Some(e.to_string());
                         break;
@@ -6713,9 +6812,23 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
             match err {
                 None => (
                     200,
-                    serde_json::json!({ "triples_generated": ids.len(), "triple_ids": ids }),
+                    serde_json::json!({
+                        "pairs_requested": pairs,
+                        "pairs_completed": pairs_completed,
+                        "triples_generated": ids.len(),
+                        "triple_ids": ids,
+                    }),
                 ),
-                Some(e) => (400, serde_json::json!({ "error": e })),
+                Some(e) => (
+                    400,
+                    serde_json::json!({
+                        "error": e,
+                        "pairs_requested": pairs,
+                        "pairs_completed": pairs_completed,
+                        "triples_generated": ids.len(),
+                        "triple_ids": ids,
+                    }),
+                ),
             }
         }
         ("POST", "/v1/mpc/sync_block") => {
@@ -6733,13 +6846,17 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
                         .into_iter()
                         .filter(|&id| !peer_in_backoff(ctx, id))
                         .collect();
-                    let replies =
-                        call_peers_parallel(ctx, &targets, PEER_PROBE_CONNECT_TIMEOUT, |_| {
-                            PeerRequest::SyncBlock {
-                                raw_signed_block_hex: r.raw_signed_block_hex.clone(),
-                                block_num: r.block_num,
-                            }
-                        });
+                    let connect_timeout = if r.block_num.is_some() {
+                        PEER_CONNECT_TIMEOUT
+                    } else {
+                        PEER_PROBE_CONNECT_TIMEOUT
+                    };
+                    let replies = call_peers_parallel(ctx, &targets, connect_timeout, |_| {
+                        PeerRequest::SyncBlock {
+                            raw_signed_block_hex: r.raw_signed_block_hex.clone(),
+                            block_num: r.block_num,
+                        }
+                    });
                     let mut synced = Vec::new();
                     let mut last_err = None;
                     for (id, res) in replies {
@@ -7626,6 +7743,8 @@ mod tests {
             admin_token: TOKEN.into(),
             insecure_unauthenticated_admin: false,
             public_observe_and_sign: false,
+            peer_io_timeout_secs: DEFAULT_PEER_IO_TIMEOUT_SECS,
+            ceremony_io_timeout_secs: DEFAULT_CEREMONY_IO_TIMEOUT_SECS,
             peers,
         }
     }
@@ -10077,6 +10196,56 @@ mod tests {
             ),
             Ok(PeerResponse::TaprootR2Reply { .. })
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn net_node_config_wan_io_timeout_defaults_and_overrides() {
+        let dir = test_dir("wan-timeouts");
+        let base = test_config(&dir);
+        // Strip timeout fields from TOML to verify serde defaults apply cleanly.
+        let mut val: toml::Value = toml::Value::try_from(&base).unwrap();
+        val.as_table_mut().unwrap().remove("peer_io_timeout_secs");
+        val.as_table_mut()
+            .unwrap()
+            .remove("ceremony_io_timeout_secs");
+        let stripped = toml::to_string(&val).unwrap();
+        let defaulted: NetNodeConfig = toml::from_str(&stripped).unwrap();
+        assert_eq!(defaulted.peer_io_timeout_secs, 60);
+        assert_eq!(defaulted.ceremony_io_timeout_secs, 300);
+        assert_eq!(defaulted.peer_io_timeout(), Duration::from_secs(60));
+        assert_eq!(defaulted.ceremony_io_timeout(), Duration::from_secs(300));
+
+        // Custom overrides and clamping (ceremony_io_timeout >= peer_io_timeout >= 1s).
+        let mut custom = defaulted.clone();
+        custom.peer_io_timeout_secs = 90;
+        custom.ceremony_io_timeout_secs = 420;
+        assert_eq!(custom.peer_io_timeout(), Duration::from_secs(90));
+        assert_eq!(custom.ceremony_io_timeout(), Duration::from_secs(420));
+
+        custom.peer_io_timeout_secs = 120;
+        custom.ceremony_io_timeout_secs = 30;
+        assert_eq!(custom.ceremony_io_timeout(), Duration::from_secs(120));
+
+        custom.peer_io_timeout_secs = 0;
+        custom.ceremony_io_timeout_secs = 0;
+        assert_eq!(custom.peer_io_timeout(), Duration::from_secs(1));
+        assert_eq!(custom.ceremony_io_timeout(), Duration::from_secs(1));
+
+        // Ceremony classification check.
+        assert!(is_ceremony_rpc(&PeerRequest::TripleRunOt {
+            session_id: "s".into()
+        }));
+        assert!(is_ceremony_rpc(&PeerRequest::DkgStart {
+            session_id: "s".into(),
+            epoch: 0
+        }));
+        assert!(!is_ceremony_rpc(&PeerRequest::Ping));
+        assert!(!is_ceremony_rpc(&PeerRequest::SyncBlock {
+            raw_signed_block_hex: None,
+            block_num: Some(100),
+        }));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

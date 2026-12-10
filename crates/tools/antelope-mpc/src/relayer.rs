@@ -36,10 +36,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antelope_crypto::{PrivateKey, base58_encode};
+use antelope_finality::SavannaActionProof;
 use antelope_primitives::{
-    Action, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name, PermissionLevel,
-    Transaction, TransactionHeader, VarUint32, WireSignature,
+    Action, ActionReceipt, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name,
+    PermissionLevel, Transaction, TransactionHeader, VarUint32, WireSignature,
 };
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -246,21 +248,152 @@ const fn default_max_backoff_ms() -> u64 {
     5_000
 }
 
+/// Normalizes an optional `0x`-prefixed or mixed-case hex string to canonical lowercase hex.
+fn normalize_hex_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+fn deserialize_u64_from_num_or_str<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct NumOrStrVisitor;
+    impl de::Visitor<'_> for NumOrStrVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a non-negative integer or base-10 unsigned integer string")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+            u64::try_from(v).map_err(|_| E::custom(format!("negative integer {v} not allowed")))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<u64, E> {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.starts_with('+') {
+                return Err(E::custom(format!("invalid unsigned decimal string '{v}'")));
+            }
+            trimmed
+                .parse::<u64>()
+                .map_err(|e| E::custom(format!("invalid unsigned integer string '{v}': {e}")))
+        }
+    }
+    deserializer.deserialize_any(NumOrStrVisitor)
+}
+
+fn deserialize_u32_from_num_or_str<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = deserialize_u64_from_num_or_str(deserializer)?;
+    u32::try_from(v).map_err(|_| de::Error::custom(format!("integer {v} overflows u32")))
+}
+
+fn deserialize_u8_from_num_or_str<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = deserialize_u64_from_num_or_str(deserializer)?;
+    u8::try_from(v).map_err(|_| de::Error::custom(format!("integer {v} overflows u8")))
+}
+
+fn deserialize_opt_usize_from_num_or_str<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let v = n.as_u64().ok_or_else(|| {
+                de::Error::custom(format!("expected non-negative integer, got {n}"))
+            })?;
+            usize::try_from(v)
+                .map(Some)
+                .map_err(|_| de::Error::custom(format!("integer {v} overflows usize")))
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.starts_with('+') {
+                return Err(de::Error::custom(format!(
+                    "invalid unsigned decimal string '{s}'"
+                )));
+            }
+            let v: u64 = trimmed
+                .parse()
+                .map_err(|e| de::Error::custom(format!("invalid unsigned integer '{s}': {e}")))?;
+            usize::try_from(v)
+                .map(Some)
+                .map_err(|_| de::Error::custom(format!("integer {v} overflows usize")))
+        }
+        Some(other) => Err(de::Error::custom(format!(
+            "expected integer, decimal string, or null; got {other}"
+        ))),
+    }
+}
+
+fn deserialize_hex_lowercase<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_hex_str(&raw))
+}
+
+fn deserialize_opt_hex_lowercase<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(|s| normalize_hex_str(&s)))
+}
+
+fn deserialize_string_or_num_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s),
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        Some(other) => Err(de::Error::custom(format!(
+            "expected string, number, or null for next_key; got {other}"
+        ))),
+    }
+}
+
 /// On-chain pending request row decoded from `mpc.signer`'s `requests` table.
+///
+/// Accepts both JSON integers (Spring / `beta.9`) and decimal strings (Alcor `beta.8` and
+/// Spring `u64 > u32::MAX`) for numeric fields, and normalizes hex checksums case-insensitively.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingContractRequest {
     /// Monotonic primary key in `mpc.signer::requests`.
+    #[serde(deserialize_with = "deserialize_u64_from_num_or_str")]
     pub request_id: u64,
     /// Authenticated caller Antelope account name.
     pub caller: String,
     /// Target MPC domain ID (`0`, `1`, `2`, `3`).
+    #[serde(deserialize_with = "deserialize_u64_from_num_or_str")]
     pub domain_id: u64,
     /// Caller derivation path.
     pub path: String,
-    /// 32-byte payload hash hex.
+    /// 32-byte payload hash hex (normalized to lowercase).
+    #[serde(deserialize_with = "deserialize_hex_lowercase")]
     pub payload_hash: String,
-    /// On-chain computed SHA3-256 tweak hex (optional in minimal mocks).
-    #[serde(default)]
+    /// On-chain computed SHA3-256 tweak hex (optional in minimal mocks; normalized to lowercase).
+    #[serde(default, deserialize_with = "deserialize_hex_lowercase")]
     pub tweak: String,
     /// Mode 1 callback contract (`""` for Mode 2).
     #[serde(default)]
@@ -269,15 +402,16 @@ pub struct PendingContractRequest {
     #[serde(default)]
     pub callback_action: String,
     /// Request status (`0 = pending`, `1 = fulfilled`, `2 = cancelled`).
+    #[serde(deserialize_with = "deserialize_u8_from_num_or_str")]
     pub status: u8,
     /// Block number in which `sign` executed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_from_num_or_str")]
     pub created_block: u32,
     /// Optional action index inside `created_block` (used when `use_action_proofs = true`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_usize_from_num_or_str")]
     pub action_index: Option<usize>,
     /// Optional raw unsigned foreign transaction hex attached by an external solver/bridge.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_hex_lowercase")]
     pub raw_foreign_tx_hex: Option<String>,
 }
 
@@ -963,7 +1097,7 @@ impl MpcRelayer {
                 continue;
             }
 
-            let signed = match self.request_mpc_signature(&req) {
+            let signed = match self.request_mpc_signature(&info, &req) {
                 Ok(resp) => {
                     self.metrics
                         .mpc_sign_ok_total
@@ -1252,13 +1386,15 @@ impl MpcRelayer {
 
     fn request_mpc_signature(
         &self,
+        info: &AntelopeChainInfo,
         req: &PendingContractRequest,
     ) -> Result<SignedResponse, RelayerError> {
         let token = (!self.mpc_admin_token.is_empty()).then_some(self.mpc_admin_token.as_str());
         if self.config.use_action_proofs {
-            // Sync block header onto MPC committee and submit the finalized SignRequestProofEnvelope.
+            // Sync block header / O(1) same-generation jump onto MPC committee so every peer has
+            // `req.created_block` finalized before verifying the `SignRequestProofEnvelope`.
             let sync_body = serde_json::json!({ "block_num": req.created_block }).to_string();
-            let _ = self.with_retry(|| {
+            match self.with_retry(|| {
                 http_request_json(
                     "POST",
                     &self.config.mpc_node_url,
@@ -1266,12 +1402,23 @@ impl MpcRelayer {
                     token,
                     Some(&sync_body),
                 )
-            });
-            let proof_req = serde_json::json!({
-                "block_num_or_id": req.created_block,
-                "action_index": req.action_index.unwrap_or(0),
-            })
-            .to_string();
+            }) {
+                Ok(_) => {}
+                Err(e @ RelayerError::AuthFailed { .. }) if token.is_some() => return Err(e),
+                Err(e) => {
+                    log_json(
+                        "WARN",
+                        "observer_sync_warn",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "created_block": req.created_block,
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
+            }
+
+            let proof_req = build_action_proof_request_json(&self.config.mpc_contract, req);
             let env_raw = self.with_retry(|| {
                 http_request_json(
                     "POST",
@@ -1281,12 +1428,7 @@ impl MpcRelayer {
                     Some(&proof_req),
                 )
             })?;
-            let envelope: SignRequestProofEnvelope =
-                serde_json::from_str(&env_raw).map_err(|e| {
-                    RelayerError::Permanent(format!(
-                        "invalid SignRequestProofEnvelope from RPC: {e}"
-                    ))
-                })?;
+            let envelope = parse_action_proof_envelope(&env_raw, Some(info.chain_id))?;
             let body = serde_json::json!({
                 "envelope": envelope,
                 "eosio_canonical": self.config.eosio_canonical && req.domain_id == DOMAIN_ECDSA_SECP256K1,
@@ -1388,8 +1530,351 @@ struct TableRowsResponse {
     rows: Vec<PendingContractRequest>,
     #[serde(default)]
     more: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_num_default")]
     next_key: String,
+}
+
+/// Builds the JSON request body for `POST /v1/chain/get_action_proof`.
+///
+/// Uses explicit `action_index` when provided on the request row; otherwise queries by
+/// `(account, action_name = "sign", data_contains_hex)` so `eosio::onblock` at `leaf_index = 0`
+/// is skipped and the exact `mpc.signer::sign` receipt is proven.
+#[must_use]
+pub fn build_action_proof_request_json(mpc_contract: &str, req: &PendingContractRequest) -> String {
+    if let Some(idx) = req.action_index {
+        serde_json::json!({
+            "block_num_or_id": req.created_block,
+            "block_num": req.created_block,
+            "action_index": idx,
+        })
+        .to_string()
+    } else if !req.payload_hash.is_empty() {
+        serde_json::json!({
+            "block_num_or_id": req.created_block,
+            "block_num": req.created_block,
+            "account": mpc_contract,
+            "action_name": "sign",
+            "data_contains_hex": normalize_hex_str(&req.payload_hash),
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "block_num_or_id": req.created_block,
+            "block_num": req.created_block,
+            "account": mpc_contract,
+            "action_name": "sign",
+        })
+        .to_string()
+    }
+}
+
+/// Parses a `/v1/chain/get_action_proof` response into a [`SignRequestProofEnvelope`].
+///
+/// Supports both:
+/// 1. Already-nested [`SignRequestProofEnvelope`] JSON (mock servers & existing tests).
+/// 2. Enriched flat `antelope-node` `ActionProofResponse` JSON (`chain_id`, `action`,
+///    `return_value`, `receipt` alongside top-level `finality_leaf`, `pre_validation_tree`,
+///    `receipt_digest`, `action_proof`), decoding `action.data` and `return_value` from either
+///    hex strings or JSON byte arrays.
+///
+/// Emits a clear actionable diagnostic error if an older `antelope-node` (`beta.9`) omits the
+/// enriched `action` / `receipt` fields.
+pub fn parse_action_proof_envelope(
+    raw_json: &str,
+    fallback_chain_id: Option<Checksum256>,
+) -> Result<SignRequestProofEnvelope, RelayerError> {
+    let val: Value = serde_json::from_str(raw_json).map_err(|e| {
+        RelayerError::Permanent(format!("invalid /v1/chain/get_action_proof JSON: {e}"))
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(RelayerError::Permanent(
+            "/v1/chain/get_action_proof response must be a JSON object".into(),
+        ));
+    };
+
+    // Path 1: Already-nested `SignRequestProofEnvelope` (`{ chain_id, action, return_value, receipt, proof }`).
+    if let Some(proof_val) = obj.get("proof").filter(|v| v.is_object()) {
+        if let Ok(env) = serde_json::from_value::<SignRequestProofEnvelope>(val.clone()) {
+            return Ok(env);
+        }
+        let chain_id = extract_envelope_chain_id(obj, fallback_chain_id)?;
+        let action_val = obj.get("action").ok_or_else(|| {
+            RelayerError::Permanent("SignRequestProofEnvelope missing 'action'".into())
+        })?;
+        let receipt_val = obj.get("receipt").ok_or_else(|| {
+            RelayerError::Permanent("SignRequestProofEnvelope missing 'receipt'".into())
+        })?;
+        let action = parse_action_value(action_val)?;
+        let return_value = parse_optional_bytes_or_hex(
+            obj.get("return_value")
+                .or_else(|| obj.get("return_value_hex")),
+            "return_value",
+        )?;
+        let receipt = parse_action_receipt_value(receipt_val)?;
+        let proof: SavannaActionProof = serde_json::from_value(proof_val.clone()).map_err(|e| {
+            RelayerError::Permanent(format!("invalid nested SavannaActionProof: {e}"))
+        })?;
+        return Ok(SignRequestProofEnvelope {
+            chain_id,
+            action,
+            return_value,
+            receipt,
+            proof,
+        });
+    }
+
+    // Path 2: Enriched flat `antelope-node` `ActionProofResponse`.
+    if obj.contains_key("finality_leaf") && obj.contains_key("action_proof") {
+        let action_opt = obj.get("action").filter(|v| !v.is_null());
+        let receipt_opt = obj.get("receipt").filter(|v| !v.is_null());
+        let (Some(action_val), Some(receipt_val)) = (action_opt, receipt_opt) else {
+            let block_num = obj.get("block_num").and_then(Value::as_u64).unwrap_or(0);
+            let leaf_index = obj.get("leaf_index").and_then(Value::as_u64).unwrap_or(0);
+            return Err(RelayerError::Permanent(format!(
+                "/v1/chain/get_action_proof response for block #{block_num} (leaf_index={leaf_index}) \
+                 is missing enriched 'action' and/or 'receipt' fields; consensus ActionReceipt \
+                 fields (global_sequence, recv_sequence, auth_sequence) are not present in \
+                 signed_block, so an antelope-node with enriched get_action_proof support is \
+                 required when use_action_proofs = true"
+            )));
+        };
+
+        let chain_id = extract_envelope_chain_id(obj, fallback_chain_id)?;
+        let action = parse_action_value(action_val)?;
+        let return_value = parse_optional_bytes_or_hex(
+            obj.get("return_value")
+                .or_else(|| obj.get("return_value_hex")),
+            "return_value",
+        )?;
+        let receipt = parse_action_receipt_value(receipt_val)?;
+        let proof: SavannaActionProof = serde_json::from_value(serde_json::json!({
+            "finality_leaf": obj.get("finality_leaf").cloned().unwrap_or(Value::Null),
+            "pre_validation_tree": obj.get("pre_validation_tree").cloned().unwrap_or(Value::Null),
+            "receipt_digest": obj.get("receipt_digest").cloned().unwrap_or(Value::Null),
+            "action_proof": obj.get("action_proof").cloned().unwrap_or(Value::Null),
+        }))
+        .map_err(|e| {
+            RelayerError::Permanent(format!(
+                "invalid SavannaActionProof fields in get_action_proof response: {e}"
+            ))
+        })?;
+        return Ok(SignRequestProofEnvelope {
+            chain_id,
+            action,
+            return_value,
+            receipt,
+            proof,
+        });
+    }
+
+    Err(RelayerError::Permanent(
+        "unrecognized /v1/chain/get_action_proof response shape (expected nested SignRequestProofEnvelope or enriched ActionProofResponse)".into(),
+    ))
+}
+
+fn extract_envelope_chain_id(
+    obj: &serde_json::Map<String, Value>,
+    fallback_chain_id: Option<Checksum256>,
+) -> Result<Checksum256, RelayerError> {
+    if let Some(cid_val) = obj.get("chain_id").filter(|v| !v.is_null()) {
+        let cid_str = cid_val.as_str().ok_or_else(|| {
+            RelayerError::Permanent(
+                "get_action_proof 'chain_id' must be a 64-char hex string".into(),
+            )
+        })?;
+        return Checksum256::from_str(&normalize_hex_str(cid_str)).map_err(|e| {
+            RelayerError::Permanent(format!("invalid chain_id in get_action_proof: {e}"))
+        });
+    }
+    fallback_chain_id.ok_or_else(|| {
+        RelayerError::Permanent(
+            "get_action_proof response missing 'chain_id' and no fallback chain_id available"
+                .into(),
+        )
+    })
+}
+
+fn parse_bytes_or_hex_value(val: &Value, field: &str) -> Result<Vec<u8>, RelayerError> {
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => {
+            let norm = normalize_hex_str(s);
+            if norm.is_empty() {
+                return Ok(Vec::new());
+            }
+            hex::decode(&norm).map_err(|e| {
+                RelayerError::Permanent(format!("invalid hex in action proof '{field}': {e}"))
+            })
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let b = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        RelayerError::Permanent(format!(
+                            "invalid byte entry in action proof '{field}'"
+                        ))
+                    })?;
+                out.push(b);
+            }
+            Ok(out)
+        }
+        other => Err(RelayerError::Permanent(format!(
+            "expected hex string or byte array for '{field}', got {other}"
+        ))),
+    }
+}
+
+fn parse_optional_bytes_or_hex(val: Option<&Value>, field: &str) -> Result<Vec<u8>, RelayerError> {
+    match val {
+        None => Ok(Vec::new()),
+        Some(v) => parse_bytes_or_hex_value(v, field),
+    }
+}
+
+fn parse_action_value(val: &Value) -> Result<Action, RelayerError> {
+    if let Ok(act) = serde_json::from_value::<Action>(val.clone()) {
+        return Ok(act);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(RelayerError::Permanent(
+            "get_action_proof 'action' must be a JSON object".into(),
+        ));
+    };
+    let account_str = obj
+        .get("account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RelayerError::Permanent("action missing string 'account'".into()))?;
+    let name_str = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RelayerError::Permanent("action missing string 'name'".into()))?;
+    let account = Name::from_str(account_str).map_err(|e| {
+        RelayerError::Permanent(format!("invalid action.account '{account_str}': {e}"))
+    })?;
+    let name = Name::from_str(name_str)
+        .map_err(|e| RelayerError::Permanent(format!("invalid action.name '{name_str}': {e}")))?;
+    let auth_val = obj
+        .get("authorization")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let authorization: Vec<PermissionLevel> = serde_json::from_value(auth_val)
+        .map_err(|e| RelayerError::Permanent(format!("invalid action.authorization: {e}")))?;
+    let data = parse_optional_bytes_or_hex(
+        obj.get("data").or_else(|| obj.get("hex_data")),
+        "action.data",
+    )?;
+    Ok(Action {
+        account,
+        name,
+        authorization,
+        data,
+    })
+}
+
+fn parse_u64_json_value(val: &Value, field: &str) -> Result<u64, RelayerError> {
+    match val {
+        Value::Number(n) => n.as_u64().ok_or_else(|| {
+            RelayerError::Permanent(format!("field '{field}' must be an unsigned integer"))
+        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| RelayerError::Permanent(format!("invalid u64 string for '{field}': {e}"))),
+        other => Err(RelayerError::Permanent(format!(
+            "expected integer or decimal string for '{field}', got {other}"
+        ))),
+    }
+}
+
+fn parse_action_receipt_value(val: &Value) -> Result<ActionReceipt, RelayerError> {
+    if let Ok(rcpt) = serde_json::from_value::<ActionReceipt>(val.clone()) {
+        return Ok(rcpt);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(RelayerError::Permanent(
+            "get_action_proof 'receipt' must be a JSON object".into(),
+        ));
+    };
+    let receiver_str = obj
+        .get("receiver")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RelayerError::Permanent("receipt missing string 'receiver'".into()))?;
+    let receiver = Name::from_str(receiver_str).map_err(|e| {
+        RelayerError::Permanent(format!("invalid receipt.receiver '{receiver_str}': {e}"))
+    })?;
+    let act_digest_str = obj
+        .get("act_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RelayerError::Permanent("receipt missing string 'act_digest'".into()))?;
+    let act_digest = Checksum256::from_str(&normalize_hex_str(act_digest_str))
+        .map_err(|e| RelayerError::Permanent(format!("invalid receipt.act_digest: {e}")))?;
+    let global_sequence = parse_u64_json_value(
+        obj.get("global_sequence")
+            .ok_or_else(|| RelayerError::Permanent("receipt missing 'global_sequence'".into()))?,
+        "receipt.global_sequence",
+    )?;
+    let recv_sequence = parse_u64_json_value(
+        obj.get("recv_sequence")
+            .ok_or_else(|| RelayerError::Permanent("receipt missing 'recv_sequence'".into()))?,
+        "receipt.recv_sequence",
+    )?;
+    let mut auth_sequence = BTreeMap::new();
+    match obj.get("auth_sequence") {
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                let actor = Name::from_str(k).map_err(|e| {
+                    RelayerError::Permanent(format!("invalid auth_sequence actor '{k}': {e}"))
+                })?;
+                let seq = parse_u64_json_value(v, "receipt.auth_sequence")?;
+                auth_sequence.insert(actor, seq);
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for entry in arr {
+                let pair = entry.as_array().filter(|p| p.len() == 2).ok_or_else(|| {
+                    RelayerError::Permanent(
+                        "receipt.auth_sequence array entries must be [actor, seq] pairs".into(),
+                    )
+                })?;
+                let k = pair[0].as_str().ok_or_else(|| {
+                    RelayerError::Permanent("receipt.auth_sequence actor must be string".into())
+                })?;
+                let actor = Name::from_str(k).map_err(|e| {
+                    RelayerError::Permanent(format!("invalid auth_sequence actor '{k}': {e}"))
+                })?;
+                let seq = parse_u64_json_value(&pair[1], "receipt.auth_sequence")?;
+                auth_sequence.insert(actor, seq);
+            }
+        }
+        None | Some(Value::Null) => {}
+        Some(other) => {
+            return Err(RelayerError::Permanent(format!(
+                "invalid receipt.auth_sequence: {other}"
+            )));
+        }
+    }
+    let code_sequence = u32::try_from(parse_u64_json_value(
+        obj.get("code_sequence").unwrap_or(&Value::from(0u64)),
+        "receipt.code_sequence",
+    )?)
+    .map_err(|_| RelayerError::Permanent("receipt.code_sequence overflows u32".into()))?;
+    let abi_sequence = u32::try_from(parse_u64_json_value(
+        obj.get("abi_sequence").unwrap_or(&Value::from(0u64)),
+        "receipt.abi_sequence",
+    )?)
+    .map_err(|_| RelayerError::Permanent("receipt.abi_sequence overflows u32".into()))?;
+    Ok(ActionReceipt {
+        receiver,
+        act_digest,
+        global_sequence,
+        recv_sequence,
+        auth_sequence,
+        code_sequence: VarUint32(code_sequence),
+        abi_sequence: VarUint32(abi_sequence),
+    })
 }
 
 /// Extracts `(derived_pubkey_bytes, signature_bytes)` formatted for `mpc.signer::respond` from a
@@ -2122,5 +2607,212 @@ mod tests {
         .unwrap_err();
         assert!(err_ovf.is_transient());
         assert!(err_ovf.to_string().contains("out of u32 range"));
+    }
+
+    #[test]
+    fn pending_contract_request_deserializes_beta8_strings_beta9_numbers_and_large_u64() {
+        // 1. Live Alcor beta.8 format: stringified u64/u32/u8, extra `created_time`, uppercase hex.
+        let beta8_json = serde_json::json!({
+            "request_id": "1",
+            "caller": "alice",
+            "domain_id": "0",
+            "path": "evm/0",
+            "payload_hash": "0xAABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB",
+            "tweak": "FFEEDDCCBBAA99887766554433221100FFEEDDCCBBAA99887766554433221100",
+            "callback_contract": "",
+            "callback_action": "",
+            "status": "0",
+            "created_block": "6776382",
+            "created_time": "1765400000",
+            "action_index": "1"
+        });
+        let req_b8: PendingContractRequest = serde_json::from_value(beta8_json).unwrap();
+        assert_eq!(req_b8.request_id, 1);
+        assert_eq!(req_b8.domain_id, 0);
+        assert_eq!(req_b8.status, 0);
+        assert_eq!(req_b8.created_block, 6_776_382);
+        assert_eq!(req_b8.action_index, Some(1));
+        assert_eq!(
+            req_b8.payload_hash,
+            "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb"
+        );
+        assert_eq!(
+            req_b8.tweak,
+            "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+        );
+
+        // 2. Spring / beta.9 numeric format with null/omitted action_index.
+        let beta9_json = serde_json::json!({
+            "request_id": 2,
+            "caller": "bob",
+            "domain_id": 3,
+            "path": "btc/0",
+            "payload_hash": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "status": 0,
+            "created_block": 6776390
+        });
+        let req_b9: PendingContractRequest = serde_json::from_value(beta9_json).unwrap();
+        assert_eq!(req_b9.request_id, 2);
+        assert_eq!(req_b9.domain_id, 3);
+        assert_eq!(req_b9.status, 0);
+        assert_eq!(req_b9.created_block, 6_776_390);
+        assert_eq!(req_b9.action_index, None);
+
+        // 3. Spring > u32::MAX stringified u64 values (including u64::MAX).
+        let big_id = u64::from(u32::MAX) + 42;
+        let big_json = serde_json::json!({
+            "request_id": big_id.to_string(),
+            "caller": "carol",
+            "domain_id": u64::MAX.to_string(),
+            "path": "sol/0",
+            "payload_hash": "11".repeat(32),
+            "status": 0,
+            "created_block": 100
+        });
+        let req_big: PendingContractRequest = serde_json::from_value(big_json).unwrap();
+        assert_eq!(req_big.request_id, big_id);
+        assert_eq!(req_big.domain_id, u64::MAX);
+
+        // 4. Negative or non-numeric strings fail cleanly.
+        let neg_json = serde_json::json!({
+            "request_id": -1,
+            "caller": "alice",
+            "domain_id": 0,
+            "path": "p",
+            "payload_hash": "00".repeat(32),
+            "status": 0
+        });
+        assert!(serde_json::from_value::<PendingContractRequest>(neg_json).is_err());
+
+        let bad_str = serde_json::json!({
+            "request_id": "not-a-number",
+            "caller": "alice",
+            "domain_id": 0,
+            "path": "p",
+            "payload_hash": "00".repeat(32),
+            "status": 0
+        });
+        assert!(serde_json::from_value::<PendingContractRequest>(bad_str).is_err());
+    }
+
+    #[test]
+    fn action_proof_request_and_envelope_parser_handle_enriched_nested_and_legacy_nodes() {
+        use crate::devnet::SavannaDevnet;
+        use crate::observer::SignActionPayload;
+
+        let chain_id = Checksum256([0x5a; 32]);
+        let mut devnet = SavannaDevnet::new(chain_id).unwrap();
+        let payload_hash = Checksum256([0xab; 32]);
+        let sign_payload = SignActionPayload {
+            caller: Name::from_str("alice").unwrap(),
+            domain_id: 0,
+            path: "evm/0".into(),
+            payload_hash,
+            callback_contract: Name::from_raw(0),
+            callback_action: Name::from_raw(0),
+        };
+        let onblock = Action {
+            account: Name::from_str("eosio").unwrap(),
+            name: Name::from_str("onblock").unwrap(),
+            authorization: vec![PermissionLevel {
+                actor: Name::from_str("eosio").unwrap(),
+                permission: Name::from_str("active").unwrap(),
+            }],
+            data: vec![0xde, 0xad],
+        };
+        let sign_act = SavannaDevnet::build_sign_action(&sign_payload).unwrap();
+        let ret_val = vec![0x01, 0x02, 0x03, 0x04];
+        let _b101 = devnet
+            .produce_block(
+                vec![(onblock, Vec::new()), (sign_act, ret_val.clone())],
+                false,
+            )
+            .unwrap();
+        let expected_env = devnet.build_sign_proof_envelope(101, 1).unwrap();
+
+        // 1. Request builder: without action_index -> filter by account/action_name/data_contains_hex.
+        let req_auto = PendingContractRequest {
+            request_id: 2,
+            caller: "alice".into(),
+            domain_id: 0,
+            path: "evm/0".into(),
+            payload_hash: payload_hash.to_string().to_ascii_uppercase(),
+            tweak: String::new(),
+            callback_contract: String::new(),
+            callback_action: String::new(),
+            status: 0,
+            created_block: 101,
+            action_index: None,
+            raw_foreign_tx_hex: None,
+        };
+        let auto_q: Value =
+            serde_json::from_str(&build_action_proof_request_json("mpc.signer", &req_auto))
+                .unwrap();
+        assert_eq!(auto_q["block_num"], 101);
+        assert_eq!(auto_q["block_num_or_id"], 101);
+        assert_eq!(auto_q["account"], "mpc.signer");
+        assert_eq!(auto_q["action_name"], "sign");
+        assert_eq!(auto_q["data_contains_hex"], payload_hash.to_string());
+        assert!(auto_q.get("action_index").is_none());
+
+        // With explicit action_index -> pass action_index directly.
+        let mut req_idx = req_auto.clone();
+        req_idx.action_index = Some(1);
+        let idx_q: Value =
+            serde_json::from_str(&build_action_proof_request_json("mpc.signer", &req_idx)).unwrap();
+        assert_eq!(idx_q["action_index"], 1);
+        assert!(idx_q.get("account").is_none());
+
+        // 2. Parse enriched flat antelope-node ActionProofResponse (hex action.data & return_value).
+        let enriched_json = serde_json::json!({
+            "block_num": 101,
+            "block_id": Checksum256([0x12; 32]),
+            "action_mroot": expected_env.proof.finality_leaf.action_mroot,
+            "finality_mroot": Checksum256([0x34; 32]),
+            "finality_leaf": expected_env.proof.finality_leaf,
+            "pre_validation_tree": expected_env.proof.pre_validation_tree,
+            "receipt_digest": expected_env.proof.receipt_digest,
+            "leaf_index": 1,
+            "leaf_count": 2,
+            "action_proof": expected_env.proof.action_proof,
+            "chain_id": chain_id.to_string(),
+            "action": {
+                "account": expected_env.action.account.to_string(),
+                "name": expected_env.action.name.to_string(),
+                "authorization": expected_env.action.authorization,
+                "data": hex::encode(&expected_env.action.data),
+            },
+            "return_value": hex::encode(&ret_val),
+            "receipt": expected_env.receipt,
+        })
+        .to_string();
+        let parsed_enriched = parse_action_proof_envelope(&enriched_json, None).unwrap();
+        assert_eq!(parsed_enriched, expected_env);
+
+        // 3. Parse already-nested SignRequestProofEnvelope (backwards-compatible with mocks).
+        let nested_json = serde_json::to_string(&expected_env).unwrap();
+        let parsed_nested = parse_action_proof_envelope(&nested_json, None).unwrap();
+        assert_eq!(parsed_nested, expected_env);
+
+        // 4. Older beta.9 un-enriched response (omits action & receipt) returns a clear diagnostic.
+        let legacy_json = serde_json::json!({
+            "block_num": 101,
+            "block_id": Checksum256([0x12; 32]),
+            "action_mroot": expected_env.proof.finality_leaf.action_mroot,
+            "finality_mroot": Checksum256([0x34; 32]),
+            "finality_leaf": expected_env.proof.finality_leaf,
+            "pre_validation_tree": expected_env.proof.pre_validation_tree,
+            "receipt_digest": expected_env.proof.receipt_digest,
+            "leaf_index": 0,
+            "leaf_count": 2,
+            "action_proof": expected_env.proof.action_proof,
+        })
+        .to_string();
+        let err = parse_action_proof_envelope(&legacy_json, Some(chain_id)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("action") && msg.contains("receipt") && msg.contains("enriched"),
+            "expected clear diagnostic for un-enriched node, got: {msg}"
+        );
     }
 }
