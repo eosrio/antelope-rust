@@ -8634,6 +8634,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             #[cfg(test)]
             WriterCommand::InstallFinalizerWorkerForTest { worker, reply } => {
                 ctx.finalizer_worker = Some(*worker);
+                // Job sequence numbers belong to the replaced worker.
+                ctx.last_local_vote_job = None;
                 let _ = reply.send(());
             }
             #[cfg(test)]
@@ -10794,11 +10796,22 @@ fn local_vote_wait_before_produce<B: FinalizedBackend>(ctx: &WriterContext<B>) -
 }
 
 /// Before production: lets the finalizer worker finish the vote job of the newest committed
-/// block and the jobs before it (at most [`local_vote_wait_before_produce`]) and aggregates the
-/// votes.
-fn await_local_votes_before_produce<B: FinalizedBackend>(ctx: &mut WriterContext<B>) {
+/// block and the jobs before it and aggregates the votes. Scheduled production waits at most
+/// [`local_vote_wait_before_produce`], so the production deadline (PRR-043) is unchanged.
+/// Explicit-slot production (tooling, tests) is deterministic instead: it waits up to
+/// [`LOCAL_VOTE_FLUSH_TIMEOUT`] so the block carries the QC including this node's own vote on
+/// its parent, as when votes were cast inline on the writer.
+fn await_local_votes_before_produce<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    explicit_slot: Option<BlockSlot>,
+) {
     if let (Some(worker), Some(seq)) = (ctx.finalizer_worker.as_ref(), ctx.last_local_vote_job) {
-        let _ = worker.wait_for_job(seq, local_vote_wait_before_produce(ctx));
+        let wait = if explicit_slot.is_some() {
+            LOCAL_VOTE_FLUSH_TIMEOUT
+        } else {
+            local_vote_wait_before_produce(ctx)
+        };
+        let _ = worker.wait_for_job(seq, wait);
     }
     ingest_own_finalizer_votes(ctx);
 }
@@ -12607,7 +12620,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
 
     // Spring `async_voting`: the votes on the committed blocks run on the finalizer worker.
     // Give the latest round a moment so this block's QC can include this node's own votes.
-    await_local_votes_before_produce(ctx);
+    await_local_votes_before_produce(ctx, explicit_slot);
     let (qc, qc_proof) = match ctx.fork_tree.best_qc_for_parent_with_proof(&head.block_id) {
         Some((qc, proof)) => (Some(qc), proof),
         None => (None, None),
@@ -23390,12 +23403,6 @@ mod drain_handoff_wiring_tests {
         )
         .await
         .expect("start producing NodeRuntime");
-        let BlockedRound {
-            first,
-            _leader,
-            _gossip,
-            _hub,
-        } = install_worker_with_blocked_round(&handle).await;
 
         // The only scheduled producer is local: the drain arms for the rest of the round with
         // production running.
@@ -23414,16 +23421,13 @@ mod drain_handoff_wiring_tests {
             BlockSlot::new(hs.header().timestamp.as_u32() + 1)
         };
         let mut produced_blocks = 0u32;
-        loop {
+        while !is_last_block_of_round(slot, &timing) {
             let produced = handle
                 .produce_block_for_slot(Some(slot))
                 .await
                 .expect("production request");
             assert!(produced.is_some(), "no block produced at slot {slot:?}");
             produced_blocks += 1;
-            if is_last_block_of_round(slot, &timing) {
-                break;
-            }
             let st = drain_status(&handle).await;
             assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
             assert!(!st.producer_paused && !st.finalizer_paused, "{st:?}");
@@ -23433,6 +23437,20 @@ mod drain_handoff_wiring_tests {
             );
             slot = BlockSlot::new(slot.as_u32() + 1);
         }
+        // A vote round blocked in its safety persist is running when the last block of the
+        // round is produced (installed only now: explicit-slot production waits for the vote
+        // on the parent, which would wait behind it for every block).
+        let BlockedRound {
+            first,
+            _leader,
+            _gossip,
+            _hub,
+        } = install_worker_with_blocked_round(&handle).await;
+        let produced = handle
+            .produce_block_for_slot(Some(slot))
+            .await
+            .expect("production request");
+        assert!(produced.is_some(), "no block produced at slot {slot:?}");
 
         // The last block of the round: the exit is held back by the running vote round.
         let st = drain_status(&handle).await;
@@ -23564,6 +23582,93 @@ mod drain_handoff_wiring_tests {
         handle.wait_stopped().await.expect("clean shutdown");
     }
 
+    /// PRR-069: explicit-slot production (tooling, tests) waits for the node's own vote on the
+    /// parent, so the next block always carries that QC. Here every vote round needs its
+    /// quorum `safety.dat` replication acknowledged, which takes 150 ms, three times the
+    /// scheduled-production wait (a tenth of the 500 ms block interval). Before the fix the
+    /// explicit-slot call used that short wait too, so the child was built without the QC
+    /// whenever the vote was slower than 50 ms (a loaded debug build).
+    #[tokio::test]
+    async fn prr069_explicit_slot_production_carries_the_qc_of_a_slow_own_vote() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fx = producing_fixture::build(tmp.path());
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        cfg.chain_id = fx.spec.network.chain_id;
+        cfg.spec = fx.spec.clone();
+        cfg.snapshot = Some(fx.snapshot_path.display().to_string());
+        let handle = NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_producer_api: true,
+                enable_production_loop: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start producing NodeRuntime");
+
+        // The fixture's only finalizer votes through a quorum leader store whose replication
+        // a runtime task acknowledges 150 ms after each round asks for it.
+        let mut leader = leader_store();
+        let (_unused_tx, unused_rx) = tokio_mpsc::unbounded_channel();
+        let mut replication = std::mem::replace(&mut leader.replication, unused_rx);
+        let head_hs = Arc::clone(
+            &handle
+                .writer
+                .latest_header_state
+                .read()
+                .expect("header state"),
+        );
+        let pool = FinalizerVoterPool::new_with_store(
+            leader.store.clone(),
+            &head_hs,
+            vec![fx.finalizer_key.clone()],
+        )
+        .expect("voter pool");
+        let (worker, _gossip, _hub) =
+            spawn_worker(pool, leader.gate.clone(), FINALIZER_VOTE_QUEUE_CAPACITY);
+        let (reply, rx) = oneshot::channel();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::InstallFinalizerWorkerForTest {
+                worker: Box::new(worker),
+                reply,
+            })
+            .await
+            .expect("dispatch worker install");
+        rx.await.expect("worker installed");
+        let acker = tokio::spawn(async move {
+            while let Some(cmd) = replication.recv().await {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                ack(cmd);
+            }
+        });
+
+        let mut slot = BlockSlot::new(head_hs.header().timestamp.as_u32() + 1);
+        let mut parent_num = None;
+        for _ in 0..3 {
+            let produced = handle
+                .produce_block_for_slot(Some(slot))
+                .await
+                .expect("production request")
+                .expect("block produced");
+            let block_num = produced.signed_block.block_num();
+            if let Some(parent_num) = parent_num {
+                let qc = extract_qc_from_signed_block(&produced.signed_block)
+                    .unwrap_or_else(|| panic!("block #{block_num} carries no QC"));
+                assert_eq!(qc.block_num, parent_num, "QC of block #{block_num}");
+            }
+            parent_num = Some(block_num);
+            slot = BlockSlot::new(slot.as_u32() + 1);
+        }
+
+        handle.shutdown();
+        handle.wait_stopped().await.expect("clean shutdown");
+        acker.abort();
+    }
+
     /// A single-producer (`proda`), single-finalizer chain whose block signing key the test
     /// holds, so the node produces real blocks at explicit slots.
     mod producing_fixture {
@@ -23605,6 +23710,8 @@ mod drain_handoff_wiring_tests {
             pub(super) producer: Name,
             /// `PUB=KEY:PVT` block signing provider of `producer`.
             pub(super) signature_provider: String,
+            /// BLS key of the only finalizer (threshold 1).
+            pub(super) finalizer_key: BlsSecretKey,
         }
 
         fn scalar(tag: u8) -> [u8; 32] {
@@ -23979,6 +24086,7 @@ mod drain_handoff_wiring_tests {
                 snapshot_path,
                 producer,
                 signature_provider: format!("{public}=KEY:{}", prod_sk.to_pvt_string()),
+                finalizer_key: fin_sk,
             }
         }
     }
