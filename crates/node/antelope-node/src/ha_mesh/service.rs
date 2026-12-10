@@ -163,9 +163,47 @@ async fn wait_shutdown(sd: &mut watch::Receiver<bool>) {
     let _ = sd.wait_for(|&v| v).await;
 }
 
+/// Most bytes a link's outbound queue may hold, written-out frames excluded, for the leader
+/// to still attach a cosign raw block trailer to it. A trailer is only useful if it arrives
+/// within the cosign wait; queued behind a backlog of a peer that stopped reading (paused
+/// process, hung host, blackholed route with no RST) it never does, and each one would keep a
+/// full block in memory until the socket finally fails. Past this bound the producer gets the
+/// request without the trailer and waits for the block over P2P (PRR-068 Stage B).
+const MAX_LINK_TRAILER_BACKLOG_BYTES: usize = 2 * super::transport::MAX_MESH_FRAME_BYTES;
+
+/// Outbound frame queue of one mesh link, counting the bytes queued and not yet written.
+struct LinkSender {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes sent into `tx` that the link's writer has not finished writing yet.
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl LinkSender {
+    fn new(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Queues `frame` for the link's writer. Counted before it is queued, so the writer's
+    /// release after the write can never run first.
+    fn send(&self, frame: Vec<u8>) {
+        let len = frame.len();
+        self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        if self.tx.send(frame).is_err() {
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+        }
+    }
+
+    fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+}
+
 struct ActivePeerLink {
     conn_id: u64,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: LinkSender,
     /// Dropping this sender immediately cancels the link's reader/writer tasks.
     _close_tx: oneshot::Sender<()>,
     /// `true` iff initiated by the lexicographically smaller `node_id`.
@@ -203,7 +241,7 @@ struct PeerInbound {
 
 enum PeerInboundEvent {
     Connected {
-        tx: mpsc::UnboundedSender<Vec<u8>>,
+        tx: LinkSender,
         close_tx: oneshot::Sender<()>,
         primary_initiated: bool,
     },
@@ -1176,6 +1214,8 @@ async fn run_peer_connection(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let out_tx = LinkSender::new(out_tx);
+    let queued_bytes = Arc::clone(&out_tx.queued_bytes);
     let (close_tx, mut close_rx) = oneshot::channel::<()>();
     if inbound_tx
         .send(PeerInbound {
@@ -1195,7 +1235,9 @@ async fn run_peer_connection(
     let (write_err_tx, mut write_err_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
-            if writer.write_frame(&frame).await.is_err() {
+            let written = writer.write_frame(&frame).await;
+            queued_bytes.fetch_sub(frame.len(), Ordering::AcqRel);
+            if written.is_err() {
                 let _ = write_err_tx.send(());
                 break;
             }
@@ -2231,14 +2273,18 @@ fn fill_vote_grant_safety_bytes(actions: &mut [QuorumAction], safety_store: &HaS
 
 /// Sends a `ThresholdSignRequest` to every connected peer. The raw block trailer (up to
 /// [`super::protocol::MAX_COSIGN_BLOCK_TRAILER_BYTES`]) goes only to producer peers: a witness
-/// cannot validate a block and never reads it, so it gets the request without the trailer.
+/// cannot validate a block and never reads it, so it gets the request without the trailer. A
+/// producer whose link backlog would pass [`MAX_LINK_TRAILER_BACKLOG_BYTES`] with the trailer
+/// also gets it without, and resolves the block over P2P.
 fn dispatch_threshold_sign_request(
     peer_senders: &HashMap<String, ActivePeerLink>,
     config: &HaMeshConfig,
     request: &HaWireMessage,
 ) {
     let HaWireMessage::ThresholdSignRequest {
-        has_block: true, ..
+        request_id,
+        has_block: true,
+        ..
     } = request
     else {
         dispatch_actions(peer_senders, vec![QuorumAction::Broadcast(request.clone())]);
@@ -2267,9 +2313,20 @@ fn dispatch_threshold_sign_request(
         let bytes = if witnesses.contains(peer_id.as_str()) {
             &without_bytes
         } else {
-            &with_bytes
+            let backlog = link.tx.queued_bytes();
+            if backlog.saturating_add(with_bytes.len()) <= MAX_LINK_TRAILER_BACKLOG_BYTES {
+                &with_bytes
+            } else {
+                tracing::debug!(
+                    "ha_mesh cosign request {} to '{}' sent without its block trailer: {} bytes already queued on the link",
+                    request_id,
+                    peer_id,
+                    backlog
+                );
+                &without_bytes
+            }
         };
-        let _ = link.tx.send(bytes.clone());
+        link.tx.send(bytes.clone());
     }
 }
 
@@ -2280,13 +2337,13 @@ fn dispatch_actions(peer_senders: &HashMap<String, ActivePeerLink>, actions: Vec
                 if let Some(link) = peer_senders.get(&peer_id)
                     && let Ok(bytes) = msg.encode()
                 {
-                    let _ = link.tx.send(bytes);
+                    link.tx.send(bytes);
                 }
             }
             QuorumAction::Broadcast(msg) => {
                 if let Ok(bytes) = msg.encode() {
                     for link in peer_senders.values() {
-                        let _ = link.tx.send(bytes.clone());
+                        link.tx.send(bytes.clone());
                     }
                 }
             }
@@ -3061,7 +3118,7 @@ mod tests {
             "prod-1".to_owned(),
             ActivePeerLink {
                 conn_id: 1,
-                tx,
+                tx: LinkSender::new(tx),
                 _close_tx: close_tx,
                 primary_initiated: true,
                 connected_at: tokio::time::Instant::now(),
@@ -3910,35 +3967,14 @@ mod tests {
             "witness-1".to_owned(),
             ActivePeerLink {
                 conn_id: 2,
-                tx,
+                tx: LinkSender::new(tx),
                 _close_tx: close_tx,
                 primary_initiated: true,
                 connected_at: tokio::time::Instant::now(),
             },
         );
-        let br = BlockRef::new(
-            Checksum256::from_bytes([0x11; 32]),
-            BlockSlot::new(42),
-            Checksum256::from_bytes([0x22; 32]),
-            1,
-            0,
-        );
         let raw = vec![0xAB; 4_096];
-        let request = HaWireMessage::ThresholdSignRequest {
-            epoch: 3,
-            request_id: 9,
-            group_public_key: bls_public_key_from_secret(&[0x42; 32]).unwrap(),
-            block_id: br.block_id,
-            finality_digest: br.finality_digest,
-            strong: true,
-            proposed_fsi: FinalizerSafetyInfo {
-                last_vote: Some(br.clone()),
-                lock: Some(br),
-                other_branch_latest_time: BlockSlot::ZERO,
-            },
-            has_block: true,
-            raw_block: raw.clone(),
-        };
+        let request = cosign_request_with_trailer(9, raw.clone());
         dispatch_threshold_sign_request(&links, engine.config(), &request);
         let to_producer = HaWireMessage::decode(&producer_rx.try_recv().unwrap()).unwrap();
         assert_eq!(to_producer, request, "the producer gets the trailer");
@@ -3957,6 +3993,155 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// A `ThresholdSignRequest` for block 42 carrying `raw_block` as its trailer.
+    fn cosign_request_with_trailer(request_id: u64, raw_block: Vec<u8>) -> HaWireMessage {
+        let br = BlockRef::new(
+            Checksum256::from_bytes([0x11; 32]),
+            BlockSlot::new(42),
+            Checksum256::from_bytes([0x22; 32]),
+            1,
+            0,
+        );
+        HaWireMessage::ThresholdSignRequest {
+            epoch: 3,
+            request_id,
+            group_public_key: bls_public_key_from_secret(&[0x42; 32]).unwrap(),
+            block_id: br.block_id,
+            finality_digest: br.finality_digest,
+            strong: true,
+            proposed_fsi: FinalizerSafetyInfo {
+                last_vote: Some(br.clone()),
+                lock: Some(br),
+                other_branch_latest_time: BlockSlot::ZERO,
+            },
+            has_block: true,
+            raw_block,
+        }
+    }
+
+    /// PRR-068 Stage B: a producer link whose writer has stopped draining (the peer stopped
+    /// reading but the socket stays open) must not take one more block per cosign request.
+    /// Once the trailer would push the queued bytes past the bound, the producer gets the
+    /// request without it; it gets the trailer again once the backlog has drained.
+    #[test]
+    fn threshold_sign_request_trailer_is_skipped_on_a_backlogged_producer_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, links, mut producer_rx) = offline_prod2_engine(dir.path());
+        let link = &links["prod-1"].tx;
+        let raw = vec![0xCD; 64 * 1024];
+
+        // Backlog just under the bound: one more trailer would pass it.
+        let stalled = MAX_LINK_TRAILER_BACKLOG_BYTES - raw.len();
+        link.queued_bytes.store(stalled, Ordering::Release);
+        for request_id in 1..=3 {
+            dispatch_threshold_sign_request(
+                &links,
+                engine.config(),
+                &cosign_request_with_trailer(request_id, raw.clone()),
+            );
+            let frame = producer_rx.try_recv().unwrap();
+            assert!(frame.len() < raw.len(), "no trailer on a backlogged link");
+            match HaWireMessage::decode(&frame).unwrap() {
+                HaWireMessage::ThresholdSignRequest {
+                    request_id: got,
+                    has_block,
+                    raw_block,
+                    ..
+                } => {
+                    assert_eq!(got, request_id);
+                    assert!(!has_block);
+                    assert!(raw_block.is_empty());
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(
+            link.queued_bytes() < MAX_LINK_TRAILER_BACKLOG_BYTES,
+            "the requests sent without trailer are still counted, and stay under the bound"
+        );
+        assert!(link.queued_bytes() > stalled);
+
+        // The writer drained the link: the next request carries its trailer again.
+        link.queued_bytes.store(0, Ordering::Release);
+        let request = cosign_request_with_trailer(4, raw.clone());
+        dispatch_threshold_sign_request(&links, engine.config(), &request);
+        let frame = producer_rx.try_recv().unwrap();
+        assert_eq!(HaWireMessage::decode(&frame).unwrap(), request);
+        assert_eq!(link.queued_bytes(), frame.len(), "the trailer is counted");
+    }
+
+    /// The link writer of `run_peer_connection` releases each frame's bytes from the link's
+    /// queued count once written, so the trailer backlog bound tracks only unwritten frames.
+    #[tokio::test]
+    async fn link_writer_releases_queued_bytes_once_frames_are_written() {
+        let sk_a = MeshIdentitySecret::generate().unwrap();
+        let sk_b = MeshIdentitySecret::generate().unwrap();
+        let pk_a = sk_a.public_key();
+        let pk_b = sk_b.public_key();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let pinned = HashMap::from([("node-a".to_owned(), pk_a)]);
+            accept_authenticated(sock, "link-queue", "node-b", &sk_b, &pinned)
+                .await
+                .unwrap()
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let client = connect_authenticated(sock, "link-queue", "node-a", &sk_a, "node-b", &pk_b)
+            .await
+            .unwrap();
+        let mut srv = server.await.unwrap();
+
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let conn = tokio::spawn(run_peer_connection(
+            "node-b".to_owned(),
+            1,
+            true,
+            client.reader,
+            client.writer,
+            inbound_tx,
+            shutdown_rx,
+        ));
+        let Some(PeerInbound {
+            event: PeerInboundEvent::Connected { tx, close_tx, .. },
+            ..
+        }) = inbound_rx.recv().await
+        else {
+            panic!("expected the Connected event first");
+        };
+        // Dropping `close_tx` would close the link, as for a superseded one.
+        let _close_tx = close_tx;
+
+        let frames = [vec![1u8; 10_000], vec![2u8; 20_000], vec![3u8; 30_000]];
+        for frame in &frames {
+            tx.send(frame.clone());
+        }
+        for frame in &frames {
+            let got = tokio::time::timeout(Duration::from_secs(5), srv.reader.read_frame())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got, frame);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tx.queued_bytes() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "written frames must be released, {} bytes still counted",
+                tx.queued_bytes()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), conn)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// PRR-068 Stage B: the leader stops waiting as soon as enough cosigners refused that the
