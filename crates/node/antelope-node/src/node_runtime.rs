@@ -4977,7 +4977,10 @@ impl NodeRuntime {
 
         fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("failed creating data_dir {}", config.data_dir.display()))?;
-        let blocks_dir = config.data_dir.join("blocks");
+        let blocks_dir = storage_cfg
+            .blocks_dir
+            .clone()
+            .unwrap_or_else(|| config.data_dir.join("blocks"));
         let fork_db_path = config.data_dir.join("fork_db.dat");
         let allow_snapshot_api = config.enable_admin_snapshot_api;
         let allow_producer_api = producer_cfg.enable_producer_api;
@@ -16728,10 +16731,12 @@ mod tests {
             };
 
         // -------------------------------------------------------------------------
-        // 1. NativeV2 boot + hot-path stream skips (`deltas=false`, `finality=false`).
+        // 1. NativeV2 boot + custom `[blocks].dir` + hot-path stream skips (`deltas=false`, `finality=false`).
         // -------------------------------------------------------------------------
+        let v2_blocks_dir = tmp.path().join("custom-v2-blocks");
         let v2_ship_dir = tmp.path().join("v2-ship");
         let v2_storage = NodeStorageConfig {
+            blocks_dir: Some(v2_blocks_dir.clone()),
             blocks_format: BlockLogFormat::NativeV2,
             ship_format: ShipStorageFormat::NativeV2,
             ship_trace_history: true,
@@ -16822,6 +16827,13 @@ mod tests {
                 .exists(),
             "NativeV2 SHiP must not create legacy NativeV1 ship_history.log"
         );
+        assert!(
+            v2_blocks_dir.exists() && !tmp.path().join("node-v2").join("blocks").exists(),
+            "custom [blocks].dir must store BlockLog outside <data_dir>/blocks"
+        );
+        let reopened_custom_blocks =
+            BlockLog::open(&v2_blocks_dir).expect("reopen BlockLog at custom [blocks].dir");
+        assert_eq!(reopened_custom_blocks.format(), BlockLogFormat::NativeV2);
 
         // Synthetic block #458,494,128 used to seed irreversible Spring `blocks.log` headers
         // (matching snapshot height) for cold Auto-detect resume and Hybrid cross-cutoff tests.

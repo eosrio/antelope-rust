@@ -1026,6 +1026,10 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
+    /// Optional explicit directory for on-disk block log storage (Spring `blocks-dir`; defaults to `<data-dir>/blocks`).
+    #[arg(long, value_name = "DIR")]
+    pub blocks_dir: Option<PathBuf>,
+
     /// Block log storage format (`auto`, `native-v1`, `native-v2`, `spring`, or `hybrid`; default: `auto`).
     #[arg(long, value_enum)]
     pub blocks_format: Option<StorageFormatArg>,
@@ -1395,6 +1399,7 @@ impl RunNodeArgs {
             data_dir: self.data_dir,
             redb_path: self.redb_path,
             mdbx_path: self.mdbx_path,
+            blocks_dir: self.blocks_dir,
             blocks_format: self.blocks_format.map(Into::into),
             blocks_stride: self.blocks_stride,
             blocks_max_retained_files: self.blocks_max_retained_files,
@@ -1490,6 +1495,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("snapshot", &self.snapshot)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
+            .field("blocks_dir", &self.blocks_dir)
             .field("blocks_format", &self.blocks_format)
             .field("blocks_stride", &self.blocks_stride)
             .field("blocks_max_retained_files", &self.blocks_max_retained_files)
@@ -4275,6 +4281,8 @@ finality_data_history = false
             "run",
             "--spec",
             "specs/alcor-testnet.toml",
+            "--blocks-dir",
+            "sas/blocks",
             "--blocks-format",
             "hybrid",
             "--blocks-stride",
@@ -4309,6 +4317,7 @@ finality_data_history = false
         match run_cli.command {
             Some(Commands::Run(args)) => {
                 let (_, resolved) = (*args).resolve().expect("storage run flags resolve");
+                assert_eq!(resolved.blocks_dir, Some(PathBuf::from("sas/blocks")));
                 assert_eq!(resolved.blocks_format, ConfigStorageFormat::Hybrid);
                 assert_eq!(resolved.blocks_stride, 500_000);
                 assert_eq!(resolved.blocks_max_retained_files, Some(10));
@@ -4333,6 +4342,7 @@ finality_data_history = false
                 assert!(!resolved.ship_chain_state_history);
 
                 let sc = resolved.storage_config();
+                assert_eq!(sc.blocks_dir, Some(PathBuf::from("sas/blocks")));
                 assert_eq!(sc.blocks_format, BlockLogFormat::Hybrid);
                 assert_eq!(sc.ship_format, ShipStorageFormat::Hybrid);
                 assert!(!sc.ship_trace_history);

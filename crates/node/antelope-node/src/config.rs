@@ -526,6 +526,10 @@ impl FromStr for ConfigStorageFormat {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BlocksConfigSection {
+    /// Optional explicit directory for on-disk block log storage (Spring `blocks-dir`).
+    /// Defaults to `<data_dir>/blocks` when omitted, allowing operators to place finalized
+    /// state on SSD (`[node].data_dir` / `mdbx_path`) and block logs on separate storage.
+    pub dir: Option<PathBuf>,
     /// On-disk block log format (`"auto"`, `"native-v1"`, `"native-v2"`, `"spring"`, or
     /// `"hybrid"`; default: `"auto"`).
     pub format: Option<ConfigStorageFormat>,
@@ -603,6 +607,8 @@ pub struct ShipConfigSection {
 /// [`crate::node_runtime::NodeRuntime::start_with_producer_and_storage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeStorageConfig {
+    /// Optional explicit directory for on-disk block log storage (`None` = `<data_dir>/blocks`).
+    pub blocks_dir: Option<PathBuf>,
     /// Block log storage format (`Auto`, `NativeV1`, `NativeV2`, `Spring`, or `Hybrid`).
     pub blocks_format: BlockLogFormat,
     /// Block log stride in blocks (`0` = single unrotated file; default `1_000_000`).
@@ -672,6 +678,7 @@ pub struct NodeStorageConfig {
 impl Default for NodeStorageConfig {
     fn default() -> Self {
         Self {
+            blocks_dir: None,
             blocks_format: BlockLogFormat::Auto,
             blocks_stride: DEFAULT_STORAGE_STRIDE,
             blocks_max_retained_files: None,
@@ -1093,6 +1100,7 @@ pub struct RunCliOverrides {
     pub data_dir: Option<PathBuf>,
     pub redb_path: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
+    pub blocks_dir: Option<PathBuf>,
     pub blocks_format: Option<ConfigStorageFormat>,
     pub blocks_stride: Option<u32>,
     pub blocks_max_retained_files: Option<u32>,
@@ -1184,6 +1192,7 @@ impl fmt::Debug for RunCliOverrides {
             .field("delete_state_history", &self.delete_state_history)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
+            .field("blocks_dir", &self.blocks_dir)
             .field("blocks_format", &self.blocks_format)
             .field("blocks_stride", &self.blocks_stride)
             .field("blocks_max_retained_files", &self.blocks_max_retained_files)
@@ -1291,6 +1300,7 @@ pub struct ResolvedRunOptions {
     pub data_dir: PathBuf,
     pub redb_path: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
+    pub blocks_dir: Option<PathBuf>,
     pub blocks_format: ConfigStorageFormat,
     pub blocks_stride: u32,
     pub blocks_max_retained_files: Option<u32>,
@@ -1402,6 +1412,7 @@ impl ResolvedRunOptions {
     #[must_use]
     pub fn storage_config(&self) -> NodeStorageConfig {
         NodeStorageConfig {
+            blocks_dir: self.blocks_dir.clone(),
             blocks_format: self.blocks_format.into(),
             blocks_stride: self.blocks_stride,
             blocks_max_retained_files: self.blocks_max_retained_files,
@@ -1460,6 +1471,7 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("snapshot", &self.snapshot)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
+            .field("blocks_dir", &self.blocks_dir)
             .field("blocks_format", &self.blocks_format)
             .field("blocks_stride", &self.blocks_stride)
             .field("blocks_max_retained_files", &self.blocks_max_retained_files)
@@ -1674,6 +1686,7 @@ pub fn resolve_run_options(
         "p2p keepalive_interval_ms must be greater than 0"
     );
 
+    let blocks_dir = non_empty_path(cli.blocks_dir.or(cfg.blocks.dir));
     let blocks_format = cli
         .blocks_format
         .or(cfg.blocks.format)
@@ -1936,6 +1949,7 @@ pub fn resolve_run_options(
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
         redb_path: cli.redb_path.or(cfg.node.redb_path),
         mdbx_path: cli.mdbx_path.or(cfg.node.mdbx_path),
+        blocks_dir,
         blocks_format,
         blocks_stride,
         blocks_max_retained_files,
@@ -4114,6 +4128,8 @@ read_batch_max_bytes = 65536
                 .expect("minimal config parses");
         let resolved_defaults =
             resolve_run_options(Some(minimal), RunCliOverrides::default()).expect("resolves");
+        assert_eq!(resolved_defaults.blocks_dir, None);
+        assert_eq!(resolved_defaults.storage_config().blocks_dir, None);
         assert_eq!(resolved_defaults.blocks_format, ConfigStorageFormat::Auto);
         assert_eq!(resolved_defaults.blocks_stride, 1_000_000);
         assert_eq!(resolved_defaults.blocks_max_retained_files, None);
@@ -4189,6 +4205,7 @@ read_batch_max_bytes = 65536
 spec = "specs/alcor-testnet.toml"
 
 [blocks]
+dir = "sas/blocks"
 format = "hybrid"
 stride = 500000
 max_retained_files = 12
@@ -4216,6 +4233,11 @@ hybrid_cutoff_block = 420000000
         let hybrid_cfg = NodeConfigFile::from_toml_str(hybrid_toml).expect("valid hybrid config");
         let resolved = resolve_run_options(Some(hybrid_cfg.clone()), RunCliOverrides::default())
             .expect("hybrid config resolves");
+        assert_eq!(resolved.blocks_dir, Some(PathBuf::from("sas/blocks")));
+        assert_eq!(
+            resolved.storage_config().blocks_dir,
+            Some(PathBuf::from("sas/blocks"))
+        );
         assert_eq!(resolved.blocks_format, ConfigStorageFormat::Hybrid);
         assert_eq!(resolved.blocks_stride, 500_000);
         assert_eq!(resolved.blocks_max_retained_files, Some(12));
@@ -4258,6 +4280,7 @@ hybrid_cutoff_block = 420000000
         let overridden = resolve_run_options(
             Some(hybrid_cfg),
             RunCliOverrides {
+                blocks_dir: Some(PathBuf::from("cli/blocks")),
                 blocks_stride: Some(0),
                 blocks_max_retained_files: Some(4),
                 ship_stride: Some(100_000),
@@ -4268,12 +4291,28 @@ hybrid_cutoff_block = 420000000
             },
         )
         .expect("CLI overrides resolve");
+        assert_eq!(overridden.blocks_dir, Some(PathBuf::from("cli/blocks")));
+        assert_eq!(
+            overridden.storage_config().blocks_dir,
+            Some(PathBuf::from("cli/blocks"))
+        );
         assert_eq!(overridden.blocks_stride, 0);
         assert_eq!(overridden.blocks_max_retained_files, Some(4));
         assert_eq!(overridden.ship_stride, 100_000);
         assert_eq!(overridden.ship_zlib_level, 9);
         assert!(!overridden.ship_trace_history);
         assert!(overridden.ship_chain_state_history);
+
+        // Empty `[blocks].dir` normalizes to `None` via `non_empty_path`.
+        let empty_blocks_dir = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[blocks]\ndir = \"\"\n",
+        )
+        .expect("empty [blocks].dir TOML parses");
+        let resolved_empty_dir =
+            resolve_run_options(Some(empty_blocks_dir), RunCliOverrides::default())
+                .expect("empty [blocks].dir resolves");
+        assert_eq!(resolved_empty_dir.blocks_dir, None);
+        assert_eq!(resolved_empty_dir.storage_config().blocks_dir, None);
 
         // 4. Validation failures: zlib_level > 9, hybrid_cutoff_block == 0, Hybrid-only keys on
         //    non-Hybrid formats, and unknown keys under `[blocks]` / `[ship]`.

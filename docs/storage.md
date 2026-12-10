@@ -110,6 +110,7 @@ All configuration sections enforce `#[serde(deny_unknown_fields)]`. See [`docs/e
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `dir` | Path | `<data_dir>/blocks` | CLI `--blocks-dir`. Optional explicit block-log directory (Spring `blocks-dir`) for splitting SSD state and SAS/HDD blocks. |
 | `format` | String | `"auto"` | Storage backend: `"auto"`, `"native-v1"`, `"native-v2"`, `"spring"`, or `"hybrid"`. |
 | `stride` | Integer | `1000000` | Rotate active block log every `N` blocks (`0` disables automatic rotation). |
 | `max_retained_files` | Integer | Unlimited | Maximum rotated stride segments retained locally before archival or `O(1)` deletion. |

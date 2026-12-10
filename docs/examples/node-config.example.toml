@@ -89,6 +89,7 @@ enable_producer_api = false
 
 # [blocks]
 # Multi-TB block log storage (`docs/storage.md`).
+# dir = "data/node-run/blocks"   # Optional explicit blocks directory (Spring `blocks-dir`; defaults to `<data_dir>/blocks`)
 # format = "auto"                # "auto" (default) | "native-v2" | "spring" | "hybrid" | "native-v1"
 # stride = 1_000_000             # Rotate segments every N blocks (0 disables automatic rotation)
 # max_retained_files = 10        # Optional cap on locally retained rotated segments (omit for unlimited)

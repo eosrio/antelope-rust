@@ -67,6 +67,7 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `dir` | Path | `<data_dir>/blocks` | CLI `--blocks-dir`. Optional explicit directory for on-disk block log storage (Spring `blocks-dir`), allowing operators to keep finalized state on SSD (`[node].data_dir` / `mdbx_path`) and block logs on separate storage (e.g., SAS/HDD). |
 | `format` | String | `"auto"` | CLI `--blocks-format`. `"auto"`, `"native-v2"`, `"spring"`, `"hybrid"`, or `"native-v1"`. Auto-detects existing directories and defaults empty directories to `"native-v2"`. |
 | `stride` | Integer (`u32`) | `1000000` | CLI `--blocks-stride`. Segment rotation stride in blocks (`0` disables automatic rotation). |
 | `max_retained_files` | Integer (`u32`) | None | CLI `--blocks-max-retained-files`. Optional cap on locally retained rotated segments (`None` = unlimited). |
