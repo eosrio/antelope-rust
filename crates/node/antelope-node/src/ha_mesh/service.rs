@@ -270,18 +270,21 @@ struct PendingThresholdWaiter {
     asked: BTreeSet<String>,
     /// Asked peers that answered with a verified partial signature.
     answered: BTreeSet<String>,
-    /// Asked peers that refused it (each at most once, never after a partial), with their
-    /// reasons.
+    /// Asked peers that refused it and have not answered with a partial since (each at most
+    /// once, never after a partial), with their reasons.
     refusals: Vec<(String, String)>,
     reply_tx: std::sync::mpsc::SyncSender<Result<Vec<BlsPartialSignature>, String>>,
     deadline_ms: u64,
 }
 
 impl PendingThresholdWaiter {
-    /// Records that `peer` answered with a verified partial signature.
+    /// Records that `peer` answered with a verified partial signature. A refusal it sent
+    /// earlier no longer counts: its share is in `partials` now, so keeping the refusal
+    /// would take it off the outstanding peers twice.
     fn record_partial_from(&mut self, peer: &str) {
         if self.asked.contains(peer) {
             self.answered.insert(peer.to_owned());
+            self.refusals.retain(|(p, _)| p != peer);
         }
     }
 
@@ -4182,6 +4185,47 @@ mod tests {
         assert!(!w.unreachable(), "2 shares + s2 outstanding still reach 3");
         assert!(w.record_refusal("s2", "decision_mismatch".to_owned()));
         assert!(w.unreachable(), "2 shares + 0 outstanding cannot reach 3");
+    }
+
+    /// PRR-068: a cosigner that refused and then sent a verified partial signature is
+    /// counted once, as a share; its earlier refusal no longer takes it off the outstanding
+    /// peers, so the leader does not give up one share early.
+    #[test]
+    fn threshold_waiter_drops_refusal_once_partial_arrives() {
+        let share = |share_index| BlsPartialSignature {
+            share_index,
+            signature: antelope_crypto::BlsSignature([0u8; antelope_crypto::BLS_SIGNATURE_LEN]),
+        };
+        let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+        let mut w = PendingThresholdWaiter {
+            epoch: 1,
+            request_id: 1,
+            finality_digest: Checksum256::ZERO,
+            strong: true,
+            threshold: 3,
+            partials: Vec::new(),
+            seen_share_indices: BTreeSet::new(),
+            asked: ["s1", "s2", "s3"].map(str::to_owned).into(),
+            answered: BTreeSet::new(),
+            refusals: Vec::new(),
+            reply_tx,
+            deadline_ms: 0,
+        };
+        // s1 refuses: 0 shares + 2 outstanding cannot reach 3 any more.
+        assert!(w.record_refusal("s1", "unknown_block".to_owned()));
+        assert!(w.unreachable());
+        // s1 changes its mind and its partial verifies: 1 share + s2, s3 outstanding.
+        w.partials.push(share(1));
+        w.record_partial_from("s1");
+        assert!(w.refusals.is_empty(), "the refusal must no longer count");
+        assert!(!w.unreachable(), "1 share + 2 outstanding still reach 3");
+        assert!(!w.record_refusal("s1", "again".to_owned()));
+        w.partials.push(share(2));
+        w.record_partial_from("s2");
+        assert!(!w.unreachable(), "2 shares + s3 outstanding still reach 3");
+        assert!(w.record_refusal("s3", "decision_mismatch".to_owned()));
+        assert!(w.unreachable(), "2 shares + 0 outstanding cannot reach 3");
+        assert_eq!(w.refusals.len(), 1, "only s3's refusal is left");
     }
 
     #[test]
