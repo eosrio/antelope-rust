@@ -5675,7 +5675,12 @@ fn discard_pending_spring_initial_state(
         _ => return Ok(()),
     }
     let stream = SpringShipStream::ChainStateHistory;
-    let retained = resolve_spring_retained_dir_opt(dir, options.retained_dir.as_deref());
+    // The retained dir is relative to the SHiP dir (empty when segments rotate in place), as
+    // in the catalog itself; never resolve it against the process working directory.
+    let retained = resolve_subdir(
+        dir,
+        &resolve_spring_retained_dir_opt(dir, options.retained_dir.as_deref()),
+    );
     let sealed = fs::read_dir(&retained).is_ok_and(|entries| {
         entries.flatten().any(|e| {
             e.file_name()
@@ -9982,6 +9987,63 @@ mod initial_state_tests {
             ShipDiskStore::open_with_options(torn_copy.path(), spring_opts()).is_err(),
             "a large torn entry 0 is not a bounded torn tail"
         );
+    }
+
+    /// A crash after the initial entry rotated into a sealed segment, before its manifest was
+    /// completed: the sealed segment in the SHiP dir's retained dir (not the process CWD) proves
+    /// the entry whole, so the open completes the marker instead of dropping it.
+    #[test]
+    fn spring_pending_initial_entry_in_a_sealed_segment_is_completed_on_open() {
+        // Default `retained/`, a relative custom dir, and segments rotated into the dir itself.
+        for retained_dir in [None, Some(PathBuf::from("sealed")), Some(PathBuf::new())] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sealed_dir = match retained_dir.as_deref() {
+                None => tmp.path().join(DEFAULT_SPRING_RETAINED_DIR),
+                Some(sub) => resolve_subdir(tmp.path(), sub),
+            };
+            let options = ShipDiskStoreOptions {
+                // `H` is a multiple of the stride, so entry `H` rotates right after its write.
+                stride: 10,
+                retained_dir: retained_dir.clone(),
+                ..spring_opts()
+            };
+            let data = payload(64 * 1024, 13);
+            {
+                let mut store =
+                    ShipDiskStore::open_with_options(tmp.path(), options.clone()).unwrap();
+                write_initial(&mut store, &data);
+            }
+            let sealed_name = format!("chain_state_history-{H}-{H}.log");
+            assert!(
+                sealed_dir.join(&sealed_name).is_file(),
+                "entry {H} rotated into {} ({retained_dir:?})",
+                sealed_dir.display()
+            );
+            // Simulate a crash before the completing manifest write.
+            let manifest_path = tmp.path().join(SHIP_INITIAL_STATE_MANIFEST_FILENAME);
+            let mut manifest: ShipInitialStateManifest =
+                toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            manifest.complete = false;
+            fs::write(&manifest_path, toml::to_string(&manifest).unwrap()).unwrap();
+
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), options).unwrap();
+            let state = store
+                .initial_state()
+                .unwrap_or_else(|| panic!("the marker is kept ({retained_dir:?})"));
+            assert_eq!(state.block_num, H);
+            assert!(state.complete, "the open completes the marker");
+            let manifest: ShipInitialStateManifest =
+                toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            assert!(manifest.complete, "the completed marker is persisted");
+            assert_eq!(store.delta_block_range(), (H, H + 1));
+            let rec = store.get_block(H).unwrap().expect("entry H");
+            assert_eq!(rec.deltas.as_deref(), Some(data.as_slice()));
+            assert!(matches!(
+                store.truncate_from(H),
+                Err(ShipStoreError::WouldRemoveInitialState { requested, initial_state_block })
+                    if requested == H && initial_state_block == H
+            ));
+        }
     }
 
     #[test]
