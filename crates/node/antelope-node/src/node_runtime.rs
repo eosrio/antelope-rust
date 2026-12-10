@@ -1462,7 +1462,7 @@ enum WriterApiJob {
     },
     PushTransaction {
         packed_trx: PackedTransaction,
-        pre_recovered: Option<PreRecoveredTx>,
+        pre_recovered: Option<Box<PreRecoveredTx>>,
         mode: ApiTrxMode,
         reply: ApiReply<Result<(TransactionTrace, bool), ChainError>>,
     },
@@ -2956,7 +2956,7 @@ impl RuntimeChainApiService {
         let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, read_only);
         let job = |reply| WriterApiJob::PushTransaction {
             packed_trx: packed_trx.clone(),
-            pre_recovered,
+            pre_recovered: pre_recovered.map(Box::new),
             mode,
             reply,
         };
@@ -5681,6 +5681,7 @@ impl NodeRuntime {
             }
             let pump_writer = writer_client.clone();
             let pump_gossip = gossip.clone();
+            let pump_telemetry = Arc::clone(&telemetry);
             let pump_registry = Arc::clone(&peer_registry);
             let pump_votes = vote_processor.clone();
             let mut pump_shutdown = shutdown_rx.clone();
@@ -9754,7 +9755,7 @@ fn run_api_job<B: FinalizedBackend>(
             let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
                 ctx,
                 packed_trx,
-                pre_recovered,
+                pre_recovered.map(|b| *b),
                 &opts,
             )));
         }
