@@ -647,11 +647,14 @@ mod tests {
             )
         );
 
-        // The former 16 MiB writer stack cannot run this config natively: the engine routes the
-        // call to the interpreter fallback (same result, slower).
+        // An undersized thread (e.g. Rust/Tokio's default 2 MiB stack) cannot run this 22 MiB
+        // Winch config natively: the engine routes the call to the interpreter fallback (same
+        // result, slower). Use `2 * MIB` rather than `16 * MIB` because Linux glibc `nptl`
+        // recycles exited stacks up to `4x` the requested size (`16 MiB` reuses the exited
+        // `32 MiB` stack above, whereas `4 * 2 MiB = 8 MiB` stays strictly below `22.5 MiB`).
         if current_thread_stack_remaining_bytes().is_some() {
             let (outcome, fallbacks) = std::thread::Builder::new()
-                .stack_size(16 * MIB)
+                .stack_size(2 * MIB)
                 .spawn(move || run_deep_recursion_on_current_thread(cfg, 1_000))
                 .expect("spawn")
                 .join()
@@ -659,7 +662,7 @@ mod tests {
             assert_eq!(outcome, ExecutionOutcome::Completed);
             assert_eq!(
                 fallbacks, 1,
-                "16 MiB thread must not run 1,024-deep Winch natively"
+                "2 MiB thread must not run 1,024-deep Winch natively"
             );
         }
     }
