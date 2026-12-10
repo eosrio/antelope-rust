@@ -2657,6 +2657,8 @@ struct RuntimeChainApiService {
     max_scanned_rows: usize,
     /// Writer-time limit of those two scans (`[http] max_response_time_ms`; `None` =
     /// unlimited), so one scan cannot hold a waiting block for a full `max_scanned_rows` walk.
+    /// Applied through [`Self::writer_scan_time_limit`], never below
+    /// [`MIN_WRITER_SCAN_TIME_LIMIT`].
     scan_time_limit: Option<Duration>,
     /// Authorizer index behind `get_accounts_by_authorizers` (`None` unless
     /// `enable_account_queries`, PRR-044).
@@ -2708,6 +2710,13 @@ impl HeaderSource for RuntimeHeaderSource {
     }
 }
 
+/// Floor of the writer-time limit of a `get_currency_balance` / `get_currency_stats` scan:
+/// Spring's default `http-max-response-time-ms` (15 ms). Spring walks these scopes without a
+/// time limit, so `max_response_time_ms = 0` (accepted, as in Spring) must not stop the walk
+/// before its first row and answer 408 for every request (PRR-045).
+const MIN_WRITER_SCAN_TIME_LIMIT: Duration =
+    Duration::from_millis(crate::http_api::DEFAULT_HTTP_MAX_RESPONSE_TIME_MS.unsigned_abs());
+
 /// `get_accounts_by_authorizers` from the authorizer index (PRR-044): HTTP 503 while it is
 /// seeding or when account queries are disabled.
 fn account_queries_from_index(
@@ -2758,6 +2767,13 @@ impl RuntimeChainApiService {
             max_scanned_rows: None,
             cancel: Some(Arc::clone(&ctx.cancel)),
         }
+    }
+
+    /// Writer-time limit of a `get_currency_balance` / `get_currency_stats` scan on the chain
+    /// writer: `[http] max_response_time_ms`, floored at [`MIN_WRITER_SCAN_TIME_LIMIT`].
+    fn writer_scan_time_limit(&self) -> Option<Duration> {
+        self.scan_time_limit
+            .map(|limit| limit.max(MIN_WRITER_SCAN_TIME_LIMIT))
     }
 
     /// Budget of a whole-scope scan in the read view: `max_scanned_rows` and the request
@@ -3161,7 +3177,7 @@ impl ChainApiService for RuntimeChainApiService {
             })?
         } else {
             let filter = symbol_filter.map(str::to_owned);
-            let time_limit = self.scan_time_limit;
+            let time_limit = self.writer_scan_time_limit();
             self.call_api(|reply| WriterApiJob::GetCurrencyBalance {
                 code,
                 account,
@@ -3199,7 +3215,7 @@ impl ChainApiService for RuntimeChainApiService {
             })?
         } else {
             let sym = symbol.to_owned();
-            let time_limit = self.scan_time_limit;
+            let time_limit = self.writer_scan_time_limit();
             self.call_api(|reply| WriterApiJob::GetCurrencyStats {
                 code,
                 symbol: sym,
@@ -22314,31 +22330,53 @@ mod prr012_prr045_api_queue_tests {
         let _ = handle.wait_stopped().await;
     }
 
-    /// `get_currency_balance` scans stop at the `max_response_time_ms` writer time limit and
-    /// answer 408 (here `0`, a value operators can set). Before, the scope was walked on the
-    /// writer bounded only by the request deadline.
+    /// `[http] max_response_time_ms = 0` (accepted, as in Spring) still answers
+    /// `get_currency_balance` and `get_currency_stats` on the chain writer: the scan time limit
+    /// is floored at Spring's default, so the walk is not stopped before its first row. Spring
+    /// walks these scopes without a time limit and answers 200. Before, every such request
+    /// answered 408, even for a one-row token scope.
     #[tokio::test]
-    async fn prr045_currency_balance_scan_time_limit_answers_deadline() {
+    async fn prr045_zero_max_response_time_still_answers_currency_scans() {
         let (_tmp, handle) = start(false).await;
-        let limited = api_service_with_scan_time_limit(
+        let zero = api_service_with_scan_time_limit(
             &handle,
             Duration::from_secs(60),
             100_000,
             Some(Duration::ZERO),
         );
-        let err = tokio::task::spawn_blocking(move || {
-            limited.get_currency_balance(n("eosio.token"), n("bp.alcor"), Some("TLOS"))
+        assert_eq!(
+            zero.writer_scan_time_limit(),
+            Some(MIN_WRITER_SCAN_TIME_LIMIT)
+        );
+        let (balances, all_balances, stats) = tokio::task::spawn_blocking(move || {
+            (
+                zero.get_currency_balance(n("eosio.token"), n("bp.alcor"), Some("TLOS")),
+                zero.get_currency_balance(n("eosio.token"), n("bp.alcor"), None),
+                zero.get_currency_stats(n("eosio.token"), "TLOS"),
+            )
         })
         .await
-        .expect("join")
-        .expect_err("time limit reached");
+        .expect("join");
+        let balances = balances.expect("balance with max_response_time_ms = 0");
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].symbol, "TLOS");
+        let all_balances = all_balances.expect("all balances with max_response_time_ms = 0");
         assert!(
-            matches!(err, ApiError::Spring(SpringRpcError::DeadlineException(ref m)) if m.contains("max_response_time_ms")),
-            "{err:?}"
+            all_balances.iter().any(|a| a.symbol == "TLOS"),
+            "{all_balances:?}"
         );
-        let svc = api_service(&handle, Duration::from_secs(60), 1);
+        let stats = stats.expect("stats with max_response_time_ms = 0");
+        assert!(stats.contains_key("TLOS"), "{stats:?}");
+
+        // A configured limit above the floor is kept, and `-1` stays unlimited.
+        let longer = Duration::from_millis(250);
+        let svc =
+            api_service_with_scan_time_limit(&handle, Duration::from_secs(60), 1, Some(longer));
+        assert_eq!(svc.writer_scan_time_limit(), Some(longer));
+        let unlimited = api_service(&handle, Duration::from_secs(60), 1);
+        assert_eq!(unlimited.writer_scan_time_limit(), None);
         let balances = tokio::task::spawn_blocking(move || {
-            svc.get_currency_balance(n("eosio.token"), n("bp.alcor"), Some("TLOS"))
+            unlimited.get_currency_balance(n("eosio.token"), n("bp.alcor"), Some("TLOS"))
         })
         .await
         .expect("join")

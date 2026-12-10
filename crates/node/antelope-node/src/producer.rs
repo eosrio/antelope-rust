@@ -157,7 +157,9 @@ pub struct ProducerNodeConfig {
     /// (Spring `abi-serializer-max-time-ms`, default `15`, PRR-045).
     pub abi_serializer_max_time_ms: u64,
     /// Row-walk time limit of `get_table_rows` / `get_producers` in milliseconds (Spring
-    /// `http-max-response-time-ms`, default `15`, `-1` = unlimited, PRR-045).
+    /// `http-max-response-time-ms`, default `15`, `-1` = unlimited, PRR-045). On the chain
+    /// writer it also limits `get_currency_balance` / `get_currency_stats` scans, never below
+    /// 15 ms.
     pub http_max_response_time_ms: i64,
     /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
     /// scan in one request (`[http] max_scanned_rows`, default `100000`, PRR-045).

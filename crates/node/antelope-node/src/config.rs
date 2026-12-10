@@ -256,7 +256,9 @@ pub struct HttpConfigSection {
     /// Spring `read-only-read-window-time-us` (default `60000`, must be `> 10000`).
     pub read_only_read_window_time_us: Option<u32>,
     /// Spring `http-max-response-time-ms`: row-walk time limit of `get_table_rows` and
-    /// `get_producers` (default `15`, `-1` = unlimited; PRR-045).
+    /// `get_producers` (default `15`, `-1` = unlimited; PRR-045). In `read_mode = "head"` it
+    /// also limits the chain writer time of a `get_currency_balance` / `get_currency_stats`
+    /// scan, never below 15 ms, so `0` still answers them as Spring does.
     pub max_response_time_ms: Option<i64>,
     /// Rows `get_currency_balance` and `get_currency_stats` may scan in one request (default
     /// `100000`, must be `>= 1`; PRR-045). `get_accounts_by_authorizers` uses an index (PRR-044).

@@ -1290,7 +1290,8 @@ pub struct RunNodeArgs {
     pub read_only_read_window_time_us: Option<u32>,
 
     /// Row-walk time limit of `get_table_rows` / `get_producers` in milliseconds (Spring
-    /// `http-max-response-time-ms`; default: 15; -1 = unlimited).
+    /// `http-max-response-time-ms`; default: 15; -1 = unlimited). On the chain writer it also
+    /// limits `get_currency_balance` / `get_currency_stats` scans, never below 15 ms.
     #[arg(long, allow_hyphen_values = true, value_name = "MS")]
     pub http_max_response_time_ms: Option<i64>,
 
