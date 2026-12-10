@@ -83,6 +83,7 @@ use crate::deep_api::{
 use crate::finalizer_worker::{
     FinalizerJob, FinalizerJobMode, FinalizerWorker, FinalizerWorkerProbe,
 };
+use crate::genesis::{ResolvedGenesis, build_genesis_v8_snapshot_bytes, load_and_resolve_genesis};
 use crate::ha_mesh::{
     HaBlockIngest, HaChainHealth, HaGatedBlockSigner, HaGatedLocalBlsSigner, HaHandoffRequest,
     HaHandoffResponse, HaIngestFuture, HaMeshHandle, HaMeshService, HaMeshStatus, HaRoleEvent,
@@ -193,9 +194,20 @@ pub struct NodeRuntimeConfig {
     pub allow_chain_id_override: bool,
     /// Spring v8 portable snapshot local path or `https://` URL.
     ///
-    /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `data_dir`;
-    /// required on fresh bootstrap, with `--backend mem`, or when `reset_from_snapshot` is `true`.
+    /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `data_dir` or
+    /// bootstrapping from `genesis_json`; required on fresh snapshot bootstrap, with `--backend
+    /// mem` (without `genesis_json`), or when `reset_from_snapshot` is `true`.
     pub snapshot: Option<String>,
+    /// Optional path to a Spring-compatible `genesis.json` (with optional `"savanna"` section)
+    /// for bootstrapping an empty `data_dir` directly into Savanna block `#1`.
+    ///
+    /// Mutually exclusive with `snapshot`, `reset_from_snapshot`, and `snapshot_sha256`. On
+    /// subsequent restarts when persisted `mdbx` / `redb` state already exists in `data_dir`, the
+    /// node resumes from persisted state + `fork_db.dat` without wiping existing state.
+    pub genesis_json: Option<PathBuf>,
+    /// Optional initial BLS12-381 finalizer public keys (`PUB_BLS_...`) used with `genesis_json`
+    /// when `genesis.json` omits `savanna.initial_finalizers` (or to override them).
+    pub genesis_finalizer_keys: Vec<String>,
     /// Force wiping and re-importing `snapshot` even when valid persisted state already exists.
     pub reset_from_snapshot: bool,
     /// Optional expected SHA-256 hex digest pinning `snapshot`.
@@ -277,6 +289,11 @@ pub enum BootMode {
     /// Bootstrapped fresh state from a Spring v8 portable snapshot.
     Snapshot {
         /// Snapshot head block height.
+        block_num: u32,
+    },
+    /// Bootstrapped fresh Savanna genesis state (`#1`) directly from `genesis.json`.
+    Genesis {
+        /// Genesis block height (always `1`).
         block_num: u32,
     },
     /// Resumed directly from persisted `MDBX` or `Redb` finalized state (+ optional `fork_db.dat` replay).
@@ -4719,6 +4736,12 @@ enum ResumeDecision {
     BootstrapFromSnapshot { legacy_upgrade: bool },
 }
 
+enum BootstrapSource {
+    Resumed,
+    Snapshot(PathBuf),
+    Genesis(Box<ResolvedGenesis>),
+}
+
 fn inspect_persisted_state<B: FinalizedBackend>(
     state: &ChainState<B>,
     expected_chain_id: Checksum256,
@@ -4909,7 +4932,7 @@ impl NodeRuntime {
     /// Full runtime entrypoint accepting explicit [`NodeRuntimeConfig`], [`ProducerNodeConfig`],
     /// and multi-format [`NodeStorageConfig`] options (`[blocks]` + extended `[ship]`).
     pub async fn start_with_producer_and_storage(
-        config: NodeRuntimeConfig,
+        mut config: NodeRuntimeConfig,
         mut producer_cfg: ProducerNodeConfig,
         storage_cfg: NodeStorageConfig,
     ) -> Result<NodeRuntimeHandle> {
@@ -4917,6 +4940,73 @@ impl NodeRuntime {
             .spec
             .validate()
             .context("invalid chain specification")?;
+        if config.genesis_json.is_some() && config.snapshot.is_some() {
+            bail!(
+                "--genesis-json / [chain].genesis_json is mutually exclusive with --snapshot / [chain].snapshot"
+            );
+        }
+        if config.genesis_json.is_some() && config.reset_from_snapshot {
+            bail!(
+                "--genesis-json / [chain].genesis_json is mutually exclusive with --reset-from-snapshot"
+            );
+        }
+        if config.genesis_json.is_some() && config.snapshot_sha256.is_some() {
+            bail!(
+                "--snapshot-sha256 / [chain].snapshot_sha256 cannot be combined with --genesis-json / [chain].genesis_json"
+            );
+        }
+        if !config.genesis_finalizer_keys.is_empty() && config.genesis_json.is_none() {
+            bail!(
+                "--finalizer-key / [chain].genesis_finalizer_keys requires --genesis-json / [chain].genesis_json"
+            );
+        }
+
+        let resolved_genesis = if let Some(ref genesis_path) = config.genesis_json {
+            let resolved = load_and_resolve_genesis(
+                genesis_path,
+                &config.spec,
+                &config.genesis_finalizer_keys,
+            )?;
+            let derived_cid = resolved.chain_id;
+            if config.allow_chain_id_override {
+                if config.chain_id != derived_cid {
+                    bail!(
+                        "explicit --chain-id {} conflicts with canonical genesis.json chain_id {}",
+                        config.chain_id,
+                        derived_cid
+                    );
+                }
+            } else if config.chain_id == Checksum256::ZERO
+                || config.chain_id == config.spec.network.chain_id
+            {
+                if derived_cid != config.spec.network.chain_id {
+                    tracing::info!(
+                        target: "node",
+                        spec = %config.spec.network.name,
+                        spec_chain_id = %config.spec.network.chain_id,
+                        genesis_chain_id = %derived_cid,
+                        "deriving active chain_id {} from genesis.json (overriding spec chain_id {})",
+                        derived_cid,
+                        config.spec.network.chain_id
+                    );
+                }
+                config.chain_id = derived_cid;
+                config.allow_chain_id_override = true;
+            } else if config.chain_id != derived_cid {
+                bail!(
+                    "configured chain_id {} conflicts with canonical genesis.json chain_id {}",
+                    config.chain_id,
+                    derived_cid
+                );
+            }
+            Some(resolved)
+        } else {
+            None
+        };
+        let genesis_bytes_for_block_log = resolved_genesis
+            .as_ref()
+            .map(|g| g.spring_genesis_bytes.clone());
+
         anyhow::ensure!(
             config.chain_id != Checksum256::ZERO,
             "chain_id must not be all zeros"
@@ -5063,45 +5153,56 @@ impl NodeRuntime {
         let shared_backend = opened_state.shared_backend();
         let writer_stack_bytes = opened_state.writer_stack_bytes();
 
-        let (snapshot_path, _tmp_snap_guard) = match resume_decision {
-            ResumeDecision::Resumed => (None, None),
+        let (bootstrap_source, _tmp_snap_guard) = match resume_decision {
+            ResumeDecision::Resumed => (BootstrapSource::Resumed, None),
             ResumeDecision::BootstrapFromSnapshot { legacy_upgrade } => {
-                if legacy_upgrade {
-                    tracing::info!(
-                        target: "storage",
-                        data_dir = %config.data_dir.display(),
-                        "uncheckpointed legacy state in {}; re-bootstrapping once from snapshot to enable instant resume",
-                        config.data_dir.display()
-                    );
-                }
-                let snap_spec = config.snapshot.as_deref().ok_or_else(|| {
+                if let Some(genesis) = resolved_genesis {
                     if legacy_upgrade {
-                        anyhow!(
-                            "persisted state in {} predates atomic checkpoints; pass --snapshot <PATH_OR_URL> once to upgrade it",
+                        bail!(
+                            "persisted uncheckpointed state found in {}; refusing to overwrite it with --genesis-json",
                             config.data_dir.display()
-                        )
-                    } else {
-                        anyhow!(
-                            "no persisted state found in {}; pass --snapshot <PATH_OR_URL> or set [chain].snapshot in --config",
-                            config.data_dir.display()
-                        )
+                        );
                     }
-                })?;
-                let (path, guard) = resolve_runtime_snapshot(
-                    snap_spec,
-                    config.snapshot_sha256,
-                    config.allow_insecure_http,
-                    config.io_timeout,
-                )
-                .await?;
-                (Some(path), guard)
+                    (BootstrapSource::Genesis(Box::new(genesis)), None)
+                } else {
+                    if legacy_upgrade {
+                        tracing::info!(
+                            target: "storage",
+                            data_dir = %config.data_dir.display(),
+                            "uncheckpointed legacy state in {}; re-bootstrapping once from snapshot to enable instant resume",
+                            config.data_dir.display()
+                        );
+                    }
+                    let snap_spec = config.snapshot.as_deref().ok_or_else(|| {
+                        if legacy_upgrade {
+                            anyhow!(
+                                "persisted state in {} predates atomic checkpoints; pass --snapshot <PATH_OR_URL> once to upgrade it",
+                                config.data_dir.display()
+                            )
+                        } else {
+                            anyhow!(
+                                "no persisted state found in {}; pass --snapshot <PATH_OR_URL>, --genesis-json <PATH>, or set [chain].snapshot / [chain].genesis_json in --config",
+                                config.data_dir.display()
+                            )
+                        }
+                    })?;
+                    let (path, guard) = resolve_runtime_snapshot(
+                        snap_spec,
+                        config.snapshot_sha256,
+                        config.allow_insecure_http,
+                        config.io_timeout,
+                    )
+                    .await?;
+                    (BootstrapSource::Snapshot(path), guard)
+                }
             }
         };
 
         let state_path_for_telemetry = persistent_state_path(&config);
-        let boot_label_placeholder = match resume_decision {
-            ResumeDecision::Resumed => format!("resumed {}", config.backend.as_str()),
-            ResumeDecision::BootstrapFromSnapshot { .. } => "snapshot".to_owned(),
+        let boot_label_placeholder = match &bootstrap_source {
+            BootstrapSource::Resumed => format!("resumed {}", config.backend.as_str()),
+            BootstrapSource::Snapshot(_) => "snapshot".to_owned(),
+            BootstrapSource::Genesis(_) => "genesis".to_owned(),
         };
         let finalizer_keys_count = key_store.finalizer_key_count();
         let wormdb_endpoint_label = config.wormdb.as_ref().map(|w| w.endpoint.clone());
@@ -5234,7 +5335,6 @@ impl NodeRuntime {
         let writer_cfg = config.clone();
         let writer_prod_cfg = producer_cfg.clone();
         let writer_storage_cfg = storage_cfg.clone();
-        let snap_for_thread = snapshot_path.clone();
         let snap_dir_for_thread = default_snapshot_dir.clone();
         let writer_gossip = gossip.clone();
         // PRR-069: local finalizer votes are cast on the finalizer worker thread (and a
@@ -5277,7 +5377,8 @@ impl NodeRuntime {
                             writer_storage_cfg,
                             key_store,
                             opened_state,
-                            snap_for_thread,
+                            bootstrap_source,
+                            genesis_bytes_for_block_log,
                             blocks_dir,
                             fork_db_path,
                             snap_dir_for_thread,
@@ -6129,6 +6230,7 @@ impl NodeRuntime {
 
         let boot_desc = match &startup.boot_mode {
             BootMode::Snapshot { block_num } => format!("snapshot #{block_num}"),
+            BootMode::Genesis { block_num } => format!("genesis #{block_num}"),
             BootMode::Resumed {
                 backend,
                 checkpoint_block_num,
@@ -6263,7 +6365,8 @@ fn run_writer_thread(
     storage_cfg: NodeStorageConfig,
     key_store: LocalKeyStore,
     opened_state: OpenedChainState,
-    snapshot_path: Option<PathBuf>,
+    bootstrap_source: BootstrapSource,
+    genesis_bytes: Option<Vec<u8>>,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
@@ -6301,7 +6404,8 @@ fn run_writer_thread(
                 producer_cfg,
                 storage_cfg,
                 key_store,
-                snapshot_path,
+                bootstrap_source,
+                genesis_bytes,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
@@ -6337,7 +6441,8 @@ fn run_writer_thread(
                 producer_cfg,
                 storage_cfg,
                 key_store,
-                snapshot_path,
+                bootstrap_source,
+                genesis_bytes,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
@@ -6373,7 +6478,8 @@ fn run_writer_thread(
                 producer_cfg,
                 storage_cfg,
                 key_store,
-                snapshot_path,
+                bootstrap_source,
+                genesis_bytes,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
@@ -7762,7 +7868,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     producer_cfg: ProducerNodeConfig,
     storage_cfg: NodeStorageConfig,
     key_store: LocalKeyStore,
-    snapshot_path: Option<PathBuf>,
+    bootstrap_source: BootstrapSource,
+    genesis_bytes: Option<Vec<u8>>,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
@@ -7788,73 +7895,124 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     critical_failure: Arc<CriticalFailureSlot>,
 ) {
     let init_res = (|| -> Result<(WriterContext<B>, WriterStartupState)> {
-        let resumed_checkpoint = if let Some(snap_path) = &snapshot_path {
-            // PRR-058: the backend persists the finalized checkpoint early in the import, so a
-            // durable marker records that the import is in progress until it fully succeeded.
-            let import_marker = persistent_state_path(&config)
-                .map(|state_path| {
-                    SnapshotImportMarker::begin(&state_path).with_context(|| {
-                        format!(
-                            "failed creating snapshot import marker for state at {}",
-                            state_path.display()
-                        )
+        let mut boot_is_genesis = false;
+        let resumed_checkpoint = match bootstrap_source {
+            BootstrapSource::Snapshot(snap_path) => {
+                // PRR-058: the backend persists the finalized checkpoint early in the import, so a
+                // durable marker records that the import is in progress until it fully succeeded.
+                let import_marker = persistent_state_path(&config)
+                    .map(|state_path| {
+                        SnapshotImportMarker::begin(&state_path).with_context(|| {
+                            format!(
+                                "failed creating snapshot import marker for state at {}",
+                                state_path.display()
+                            )
+                        })
                     })
-                })
-                .transpose()?;
-            let load_res = state.load_from_v8_snapshot(SnapshotInput::Path(snap_path));
-            if let Err(err) = &load_res
-                && let Some(marker) = &import_marker
-            {
-                tracing::error!(
-                    snapshot = %snap_path.display(),
-                    marker = %marker.path().display(),
-                    error = %err,
-                    "snapshot import failed; the partial state is marked incomplete and will not be resumed"
-                );
-            }
-            let _summary = load_res.with_context(|| {
-                let marker_note = import_marker.as_ref().map_or_else(String::new, |m| {
+                    .transpose()?;
+                let load_res = state.load_from_v8_snapshot(SnapshotInput::Path(&snap_path));
+                if let Err(err) = &load_res
+                    && let Some(marker) = &import_marker
+                {
+                    tracing::error!(
+                        snapshot = %snap_path.display(),
+                        marker = %marker.path().display(),
+                        error = %err,
+                        "snapshot import failed; the partial state is marked incomplete and will not be resumed"
+                    );
+                }
+                let _summary = load_res.with_context(|| {
+                    let marker_note = import_marker.as_ref().map_or_else(String::new, |m| {
+                        format!(
+                            " (the partial import is marked by {}; restart with --reset-from-snapshot to import again)",
+                            m.path().display()
+                        )
+                    });
                     format!(
-                        " (the partial import is marked by {}; restart with --reset-from-snapshot to import again)",
-                        m.path().display()
-                    )
-                });
-                format!(
-                    "failed loading Spring v8 snapshot from {}{marker_note}",
-                    snap_path.display()
-                )
-            })?;
-            if config.reset_from_snapshot && fork_db_path.exists() {
-                let _ = fs::remove_file(&fork_db_path);
-            }
-            // PRR-058: a successful import clears the in-DB loading sentinel together with its
-            // final checkpoint; never retire the marker file while the sentinel is still set.
-            anyhow::ensure!(
-                !state
-                    .has_incomplete_snapshot_load()
-                    .context("failed checking the snapshot load sentinel after import")?,
-                "snapshot import from {} returned but the state still carries the in-progress snapshot load sentinel; refusing to use it",
-                snap_path.display()
-            );
-            if let Some(marker) = import_marker {
-                state
-                    .sync_backend()
-                    .context("failed syncing state after snapshot import")?;
-                let marker_path = marker.path().to_path_buf();
-                marker.complete().with_context(|| {
-                    format!(
-                        "failed removing snapshot import marker {}",
-                        marker_path.display()
+                        "failed loading Spring v8 snapshot from {}{marker_note}",
+                        snap_path.display()
                     )
                 })?;
+                if config.reset_from_snapshot && fork_db_path.exists() {
+                    let _ = fs::remove_file(&fork_db_path);
+                }
+                // PRR-058: a successful import clears the in-DB loading sentinel together with its
+                // final checkpoint; never retire the marker file while the sentinel is still set.
+                anyhow::ensure!(
+                    !state
+                        .has_incomplete_snapshot_load()
+                        .context("failed checking the snapshot load sentinel after import")?,
+                    "snapshot import from {} returned but the state still carries the in-progress snapshot load sentinel; refusing to use it",
+                    snap_path.display()
+                );
+                if let Some(marker) = import_marker {
+                    state
+                        .sync_backend()
+                        .context("failed syncing state after snapshot import")?;
+                    let marker_path = marker.path().to_path_buf();
+                    marker.complete().with_context(|| {
+                        format!(
+                            "failed removing snapshot import marker {}",
+                            marker_path.display()
+                        )
+                    })?;
+                }
+                None
             }
-            None
-        } else {
-            let ckpt = state.get_finalized_checkpoint()?.ok_or_else(|| {
-                anyhow!("persisted state missing finalized checkpoint metadata during resume")
-            })?;
-            state.set_committed_lib_block_num(ckpt.block_num);
-            Some(ckpt)
+            BootstrapSource::Genesis(resolved_genesis) => {
+                boot_is_genesis = true;
+                let (v8_bytes, _export_summary) =
+                    build_genesis_v8_snapshot_bytes(&resolved_genesis)
+                        .context("failed building Savanna genesis v8 state")?;
+                let import_marker = persistent_state_path(&config)
+                    .map(|state_path| {
+                        SnapshotImportMarker::begin(&state_path).with_context(|| {
+                            format!(
+                                "failed creating genesis import marker for state at {}",
+                                state_path.display()
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let load_res = state.load_from_v8_snapshot(SnapshotInput::Bytes(&v8_bytes));
+                if let Err(err) = &load_res
+                    && let Some(marker) = &import_marker
+                {
+                    tracing::error!(
+                        marker = %marker.path().display(),
+                        error = %err,
+                        "genesis state bootstrap failed; the partial state is marked incomplete and will not be resumed"
+                    );
+                }
+                let _summary =
+                    load_res.context("failed loading generated Savanna genesis v8 state")?;
+                anyhow::ensure!(
+                    !state
+                        .has_incomplete_snapshot_load()
+                        .context("failed checking the snapshot load sentinel after genesis init")?,
+                    "genesis bootstrap returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
+                );
+                if let Some(marker) = import_marker {
+                    state
+                        .sync_backend()
+                        .context("failed syncing state after genesis bootstrap")?;
+                    let marker_path = marker.path().to_path_buf();
+                    marker.complete().with_context(|| {
+                        format!(
+                            "failed removing genesis import marker {}",
+                            marker_path.display()
+                        )
+                    })?;
+                }
+                None
+            }
+            BootstrapSource::Resumed => {
+                let ckpt = state.get_finalized_checkpoint()?.ok_or_else(|| {
+                    anyhow!("persisted state missing finalized checkpoint metadata during resume")
+                })?;
+                state.set_committed_lib_block_num(ckpt.block_num);
+                Some(ckpt)
+            }
         };
 
         if let Some(gp) = state.get_global_property()? {
@@ -7948,6 +8106,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             max_retained_files: storage_cfg.blocks_max_retained_files.map(|n| n as usize),
             archive_dir: storage_cfg.blocks_archive_dir.clone(),
             chain_id: Some(config.chain_id),
+            genesis_bytes,
             spring_dir: storage_cfg.blocks_spring_dir.clone(),
             spring_retained_dir: storage_cfg.blocks_spring_retained_dir.clone(),
             hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
@@ -7993,7 +8152,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             None => {
                 let head = ctrl.head();
                 BlockLogBase {
-                    origin: StateOrigin::Snapshot,
+                    origin: if boot_is_genesis {
+                        StateOrigin::Genesis
+                    } else {
+                        StateOrigin::Snapshot
+                    },
                     block_num: head.block_num,
                     block_id: head.block_id,
                 }
@@ -8566,6 +8729,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 backend: config.backend.as_str(),
                 checkpoint_block_num: ckpt.block_num,
                 replayed_fork_db_blocks: replayed,
+            }
+        } else if boot_is_genesis {
+            BootMode::Genesis {
+                block_num: base_head.block_num,
             }
         } else {
             BootMode::Snapshot {
@@ -9819,6 +9986,8 @@ fn sync_telemetry_active_schedule<B: FinalizedBackend>(
 enum StateOrigin {
     /// Freshly loaded from a Spring v8 snapshot.
     Snapshot,
+    /// Freshly bootstrapped from `genesis.json` at block `#1`.
+    Genesis,
     /// Resumed from the persisted finalized-backend checkpoint.
     Resumed,
 }
@@ -9859,7 +10028,7 @@ fn reconcile_block_log_with_state(
     let next = num.saturating_add(1);
     let dir = block_log.dir().display().to_string();
     match base.origin {
-        StateOrigin::Snapshot => {
+        StateOrigin::Snapshot | StateOrigin::Genesis => {
             ensure!(
                 first <= next && num <= last,
                 "BlockLog at {dir} holds blocks #{first}..=#{last} but contains neither the snapshot head block #{num} nor the block right after it. Move the blocks directory aside to start a new block log at #{next}, or start from a snapshot whose head is between #{} and #{last}",
@@ -15376,6 +15545,8 @@ mod tests {
             spec,
             allow_chain_id_override: false,
             snapshot: Some(snap_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
             reset_from_snapshot: false,
             snapshot_sha256: None,
             allow_insecure_http: false,
@@ -15779,6 +15950,8 @@ mod tests {
             spec: spec.clone(),
             allow_chain_id_override: false,
             snapshot: Some(snap_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
             reset_from_snapshot: false,
             snapshot_sha256: None,
             allow_insecure_http: false,
@@ -15917,6 +16090,8 @@ mod tests {
             spec: spec.clone(),
             allow_chain_id_override: false,
             snapshot: Some(snap_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
             reset_from_snapshot: false,
             snapshot_sha256: None,
             allow_insecure_http: false,
@@ -16147,6 +16322,8 @@ mod tests {
             spec: spec.clone(),
             allow_chain_id_override: false,
             snapshot: Some(snap_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
             reset_from_snapshot: false,
             snapshot_sha256: None,
             allow_insecure_http: false,
@@ -16543,6 +16720,8 @@ mod tests {
                 spec: spec.clone(),
                 allow_chain_id_override: false,
                 snapshot: Some(snap_path.display().to_string()),
+                genesis_json: None,
+                genesis_finalizer_keys: Vec::new(),
                 reset_from_snapshot: false,
                 snapshot_sha256: None,
                 allow_insecure_http: false,
@@ -16698,6 +16877,8 @@ mod tests {
                 spec: spec.clone(),
                 allow_chain_id_override: false,
                 snapshot,
+                genesis_json: None,
+                genesis_finalizer_keys: Vec::new(),
                 reset_from_snapshot: false,
                 snapshot_sha256: None,
                 allow_insecure_http: false,
@@ -17471,6 +17652,8 @@ mod prr052_prr078_runtime_tests {
             spec,
             allow_chain_id_override: false,
             snapshot: Some(snap_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
             reset_from_snapshot: false,
             snapshot_sha256: None,
             allow_insecure_http: false,

@@ -6,7 +6,7 @@
 
 - Every configuration section enforces `#[serde(deny_unknown_fields)]`: typos or unsupported keys fail fast at startup instead of silently falling back to defaults.
 - **Scalar precedence:** Explicit CLI flags override scalar values from `--config`.
-- **List precedence:** Repeatable flags (`--p2p-peer`, `--p2p-tx-isolated-peer`, `--producer-name`, `--signature-provider`) append after entries in the config file with order-preserving deduplication.
+- **List precedence:** Repeatable flags (`--finalizer-key`, `--p2p-peer`, `--p2p-tx-isolated-peer`, `--producer-name`, `--signature-provider`) append after entries in the config file with order-preserving deduplication.
 - **CLI-only destructive flags:** `--reset-from-snapshot` and `--delete-state-history` are command-line only (matching Spring) and are rejected in TOML so a config file cannot wipe state or SHiP history on every restart.
 - **Relative paths:** Resolve against the current working directory, matching CLI flags verbatim.
 - **Secret redaction:** `signature_providers`, `[deep_api].auth_token`, and `[wormdb].auth_token` are redacted in all `Debug` output and TOML parse errors omit raw source lines so secrets never leak to logs.
@@ -31,8 +31,10 @@
 | --- | --- | --- | --- |
 | `spec` | Path | Required | CLI `--spec`. Path to a public chain specification TOML file (e.g. `specs/alcor-testnet.toml`). |
 | `chain_id` | String | From spec | CLI `--chain-id`. Optional 64-char hex chain ID override. |
-| `snapshot` | String | None | CLI `--snapshot`. Local Spring v8 snapshot path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL. Used only on initial bootstrap or with `--reset-from-snapshot` (which preserves SHiP history through the snapshot head and fails closed if the stored block ID at that height disagrees). |
-| `snapshot_sha256` | String | None | CLI `--snapshot-sha256`. Optional 64-char hex SHA-256 digest pinning `snapshot`. |
+| `snapshot` | String | None | CLI `--snapshot`. Local Spring v8 snapshot path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL. Used only on initial bootstrap or with `--reset-from-snapshot` (which preserves SHiP history through the snapshot head and fails closed if the stored block ID at that height disagrees). Mutually exclusive with `genesis_json`. |
+| `genesis_json` | Path | None | CLI `--genesis-json`. Local Spring-compatible `genesis.json` (with optional `"savanna"` extension) that boots an empty `data_dir` directly into Savanna block `#1` using the exact same deterministic builder as `antelope-node init-genesis`. Mutually exclusive with `snapshot`, `snapshot_sha256`, and `--reset-from-snapshot`. On subsequent restarts with persisted `mdbx`/`redb` state, resumes cleanly without wiping. Automatically derives the active `chain_id` strictly from the 3 standard Spring fields (`initial_timestamp`, `initial_key`, `initial_configuration`) unless an explicit `--chain-id` is supplied (which must match or startup fails closed). |
+| `genesis_finalizer_keys` | Array of String | `[]` | CLI `--finalizer-key <PUB_BLS_...>` (repeatable). Optional BLS12-381 initial finalizer public key(s) (`weight = 1`, descriptions `fin-0`, `fin-1`, ...) used when `genesis_json` omits `savanna.initial_finalizers` (or to override them). Requires `genesis_json`; if neither `savanna.initial_finalizers` nor `genesis_finalizer_keys` is provided, startup fails closed without fabricating keys. |
+| `snapshot_sha256` | String | None | CLI `--snapshot-sha256`. Optional 64-char hex SHA-256 digest pinning `snapshot` (cannot be combined with `genesis_json`). |
 | `allow_insecure_http` | Bool | `false` | CLI `--allow-insecure-http[=true\|false]`. Explicitly allow plain `http://` URLs for `snapshot`. |
 | `abi_serializer_max_time_ms` | Integer (`u64`) | `15` | CLI `--abi-serializer-max-time-ms <MS>`. Per-call ABI (de)serialization deadline in milliseconds for all HTTP API endpoints and Deep API `decode_abi` (Spring `abi-serializer-max-time-ms`; must be `>= 1`, `0` fails startup). |
 

@@ -26,6 +26,9 @@ use antelope_node::config::{
     resolve_run_options,
 };
 use antelope_node::exec_stack;
+use antelope_node::genesis::{
+    InitGenesisReport, load_and_resolve_genesis, write_genesis_v8_snapshot_atomic,
+};
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::logging::{
     self, DEFAULT_LOG_FILTER, DEFAULT_LOG_MAX_FILES, DEFAULT_LOG_MAX_SIZE_MB, LOG_FILTER_ENV,
@@ -86,6 +89,8 @@ pub enum Commands {
     Shadow(ShadowArgs),
     /// Generate CSPRNG Antelope classical (`k1`/`r1`/`bls`) or post-quantum (`mldsa`/`mldsa65`/`fndsa512`/`fndsa1024`/`lms`) keys + PoP.
     Keygen(KeygenArgs),
+    /// Build a deterministic Spring v8 Savanna genesis snapshot (`#1`) from a Spring-compatible `genesis.json`.
+    InitGenesis(InitGenesisArgs),
     /// Sign or verify Spring v8 snapshots and release artifacts with FIPS 204 ML-DSA-87 manifests.
     Snapshot(SnapshotArgs),
     /// Trigger or inspect a zero-missed-blocks graceful producer drain before upgrading a running node.
@@ -729,6 +734,34 @@ pub struct KeygenArgs {
     pub json: bool,
 }
 
+/// CLI arguments for `antelope-node init-genesis`.
+#[derive(Debug, Args)]
+pub struct InitGenesisArgs {
+    /// Path to a chain specification TOML file (e.g. `specs/vaulta.toml`, `specs/alcor-testnet.toml`).
+    #[arg(long, alias = "chain-spec", value_name = "PATH")]
+    pub spec: PathBuf,
+
+    /// Path to a Spring-compatible `genesis.json` (with optional `"savanna"` extension).
+    #[arg(long, value_name = "PATH")]
+    pub genesis_json: PathBuf,
+
+    /// Destination path for the atomic Spring v8 Savanna genesis snapshot (`.bin` or `.bin.gz`).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Initial Savanna BLS12-381 finalizer public key (`PUB_BLS_...`, repeatable; sets or overrides `savanna.initial_finalizers`).
+    #[arg(long = "finalizer-key", value_name = "PUB_BLS")]
+    pub finalizer_keys: Vec<String>,
+
+    /// Optional expected 64-character hex canonical chain ID (verified against `SpringGenesisState::compute_chain_id()`).
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
 /// CLI arguments for `antelope-node snapshot`.
 #[derive(Debug, Args)]
 pub struct SnapshotArgs {
@@ -991,6 +1024,17 @@ pub struct RunNodeArgs {
     /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `--data-dir`.
     #[arg(long, value_name = "PATH_OR_URL")]
     pub snapshot: Option<String>,
+
+    /// Path to a Spring-compatible `genesis.json` (with optional `"savanna"` extension) to
+    /// bootstrap an empty `--data-dir` directly into Savanna block `#1`. Mutually exclusive with
+    /// `--snapshot` and `--reset-from-snapshot`.
+    #[arg(long, value_name = "PATH")]
+    pub genesis_json: Option<PathBuf>,
+
+    /// Initial Savanna BLS12-381 finalizer public key (`PUB_BLS_...`, repeatable; used with
+    /// `--genesis-json` when `genesis.json` omits `savanna.initial_finalizers` or to override them).
+    #[arg(long = "finalizer-key", value_name = "PUB_BLS")]
+    pub genesis_finalizer_keys: Vec<String>,
 
     /// Force wiping persisted state and re-importing `--snapshot` / `[chain].snapshot`.
     /// The SHiP history is kept through the snapshot head (its block id must match).
@@ -1391,6 +1435,8 @@ impl RunNodeArgs {
             spec: self.spec,
             chain_id: self.chain_id,
             snapshot: self.snapshot,
+            genesis_json: self.genesis_json,
+            genesis_finalizer_keys: self.genesis_finalizer_keys,
             reset_from_snapshot: self.reset_from_snapshot,
             delete_state_history: self.delete_state_history,
             snapshot_sha256: self.snapshot_sha256,
@@ -1493,6 +1539,8 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("spec", &self.spec)
             .field("chain_id", &self.chain_id)
             .field("snapshot", &self.snapshot)
+            .field("genesis_json", &self.genesis_json)
+            .field("genesis_finalizer_keys", &self.genesis_finalizer_keys)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
             .field("blocks_dir", &self.blocks_dir)
@@ -2090,6 +2138,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         chain_id,
         allow_chain_id_override,
         snapshot: opts.snapshot,
+        genesis_json: opts.genesis_json,
+        genesis_finalizer_keys: opts.genesis_finalizer_keys,
         reset_from_snapshot: opts.reset_from_snapshot,
         snapshot_sha256,
         allow_insecure_http: opts.allow_insecure_http,
@@ -2601,6 +2651,59 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
     Ok(())
 }
 
+fn execute_init_genesis(args: InitGenesisArgs) -> Result<InitGenesisReport> {
+    let spec = ChainSpec::from_toml_file(&args.spec)
+        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let resolved = load_and_resolve_genesis(&args.genesis_json, &spec, &args.finalizer_keys)?;
+    if let Some(hex_id) = &args.chain_id {
+        let expected = Checksum256::from_str(hex_id)
+            .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?;
+        anyhow::ensure!(
+            expected == resolved.chain_id,
+            "explicit --chain-id {expected} does not match canonical genesis.json chain_id {}",
+            resolved.chain_id
+        );
+    }
+    write_genesis_v8_snapshot_atomic(&resolved, &args.out)
+}
+
+fn run_init_genesis_cmd(args: InitGenesisArgs) -> Result<()> {
+    let as_json = args.json;
+    let report = execute_init_genesis(args)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("snapshot_out: {}", report.snapshot_out.display());
+        println!("chain_id: {}", report.chain_id);
+        println!("genesis_block_num: {}", report.genesis_block_num);
+        println!("genesis_block_id: {}", report.genesis_block_id);
+        println!(
+            "genesis_timestamp: {} (slot={})",
+            report.genesis_timestamp, report.genesis_slot
+        );
+        println!("initial_key: {}", report.initial_key);
+        println!("initial_producers: {}", report.initial_producers.join(", "));
+        println!(
+            "finalizers: {} (threshold={}/{})",
+            report.finalizer_count, report.finalizer_threshold, report.finalizer_total_weight
+        );
+        println!("activated_features: {}", report.activated_features_count);
+        println!(
+            "whitelisted_intrinsics: {}",
+            report.whitelisted_intrinsics_count
+        );
+        println!("snapshot_sha256: {}", report.snapshot_sha256);
+        if report.uncompressed_sha256 != report.snapshot_sha256 {
+            println!("uncompressed_sha256: {}", report.uncompressed_sha256);
+        }
+        println!(
+            "size_bytes: {} (uncompressed={}, rows={})",
+            report.file_bytes, report.uncompressed_bytes, report.total_rows
+        );
+    }
+    Ok(())
+}
+
 fn run_snapshot_cmd(args: SnapshotArgs) -> Result<()> {
     match args.command {
         SnapshotCommands::Sign(sign_args) => {
@@ -2722,6 +2825,10 @@ async fn run_cli() -> Result<()> {
         Some(Commands::Keygen(args)) => {
             init_logging();
             run_keygen_cmd(args)
+        }
+        Some(Commands::InitGenesis(args)) => {
+            init_logging();
+            run_init_genesis_cmd(args)
         }
         Some(Commands::Snapshot(args)) => {
             init_logging();
@@ -4710,5 +4817,167 @@ finality_data_history = false
         rust_clean.wait_stopped().await;
         rust_tampered.wait_stopped().await;
         rust_wrong_chain.wait_stopped().await;
+    }
+
+    #[test]
+    fn cli_init_genesis_and_run_genesis_flags_work_and_fail_closed_on_conflicts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let spec_path = tmp.path().join("spec.toml");
+        std::fs::write(
+            &spec_path,
+            r#"
+[network]
+name = "cli-genesis-test"
+chain_id = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+"#,
+        )
+        .expect("write spec");
+
+        let sk = PrivateKey::from_k1_bytes([0x21; 32]).unwrap();
+        let pk_str = format_ecdsa_public_key(&sk.public_key()).unwrap();
+        let bls_sk = bls_secret_key_from_seed(&[0x31; 32]).unwrap();
+        let bls_pk_str = bls_public_key_to_str(&bls_public_key_from_secret(&bls_sk).unwrap());
+
+        let genesis_path = tmp.path().join("genesis.json");
+        std::fs::write(
+            &genesis_path,
+            format!(
+                r#"{{
+                    "initial_timestamp": "2026-12-10T00:00:00.000",
+                    "initial_key": "{pk_str}"
+                }}"#
+            ),
+        )
+        .expect("write genesis.json");
+        let out_path = tmp.path().join("genesis.bin");
+
+        // 1. `init-genesis` succeeds with `--finalizer-key` and produces valid report.
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "init-genesis",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--genesis-json",
+            genesis_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--finalizer-key",
+            &bls_pk_str,
+            "--json",
+        ])
+        .expect("parse init-genesis");
+        let Some(Commands::InitGenesis(init_args)) = cli.command else {
+            panic!("expected InitGenesis");
+        };
+        let report = execute_init_genesis(init_args).expect("execute init-genesis");
+        assert_eq!(report.genesis_block_num, 1);
+        assert_eq!(report.finalizer_count, 1);
+        assert_eq!(report.finalizer_threshold, 1);
+        assert!(out_path.is_file());
+
+        // 2. `--chain-id` verification rejects mismatch, accepts exact match.
+        let bad_cli = Cli::try_parse_from([
+            "antelope-node",
+            "init-genesis",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--genesis-json",
+            genesis_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--finalizer-key",
+            &bls_pk_str,
+            "--chain-id",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+        ])
+        .expect("parse bad chain-id init-genesis");
+        let Some(Commands::InitGenesis(bad_args)) = bad_cli.command else {
+            panic!("expected InitGenesis");
+        };
+        assert!(execute_init_genesis(bad_args).is_err());
+
+        let good_cli = Cli::try_parse_from([
+            "antelope-node",
+            "init-genesis",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--genesis-json",
+            genesis_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--finalizer-key",
+            &bls_pk_str,
+            "--chain-id",
+            &report.chain_id,
+        ])
+        .expect("parse matching chain-id init-genesis");
+        let Some(Commands::InitGenesis(good_args)) = good_cli.command else {
+            panic!("expected InitGenesis");
+        };
+        let report2 = execute_init_genesis(good_args).expect("matching chain-id succeeds");
+        assert_eq!(report2.snapshot_sha256, report.snapshot_sha256);
+
+        // 3. `run --genesis-json` resolves cleanly and rejects `--snapshot` / `--reset-from-snapshot`.
+        let run_ok = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--genesis-json",
+            genesis_path.to_str().unwrap(),
+            "--finalizer-key",
+            &bls_pk_str,
+        ])
+        .expect("parse run --genesis-json");
+        let Some(Commands::Run(run_args)) = run_ok.command else {
+            panic!("expected Run");
+        };
+        let (_, resolved) = run_args.resolve().expect("resolve run --genesis-json");
+        assert_eq!(
+            resolved.genesis_json.as_deref(),
+            Some(genesis_path.as_path())
+        );
+        assert_eq!(resolved.genesis_finalizer_keys, vec![bls_pk_str.clone()]);
+
+        let run_conflict = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--genesis-json",
+            genesis_path.to_str().unwrap(),
+            "--snapshot",
+            out_path.to_str().unwrap(),
+        ])
+        .expect("parse conflicting run");
+        let Some(Commands::Run(conflict_args)) = run_conflict.command else {
+            panic!("expected Run");
+        };
+        assert!(conflict_args.resolve().is_err());
+
+        let run_reset_conflict = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--genesis-json",
+            genesis_path.to_str().unwrap(),
+            "--reset-from-snapshot",
+        ])
+        .expect("parse reset conflicting run");
+        let Some(Commands::Run(reset_args)) = run_reset_conflict.command else {
+            panic!("expected Run");
+        };
+        assert!(reset_args.resolve().is_err());
     }
 }

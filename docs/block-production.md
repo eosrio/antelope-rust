@@ -198,3 +198,108 @@ address = "witness.example.net:19443"
 public_key = "ed25519:<64-hex>"
 role = "witness"
 ```
+
+## 7. Starting a New Savanna Chain from Genesis
+
+`antelope-node` supports bootstrapping a brand-new Savanna chain directly at block `#1` via two zero-drift workflows built on the exact same deterministic Spring v8 state seeder:
+
+- **`antelope-node init-genesis`**: offline generator that validates `genesis.json`, emits an atomic Spring v8 Savanna snapshot (`.bin` or `.bin.gz`), and prints `chain_id`, `genesis_block_id`, `initial_key`, finalizer policy summary, and the on-disk `snapshot_sha256` (ready to pin in `[chain].snapshot_sha256`).
+- **`antelope-node run --genesis-json <PATH>`** (or `[chain].genesis_json`): boots an empty `data_dir` directly into Savanna block `#1`, propagates packed `SpringGenesisState` bytes to the block log, and resumes persisted `mdbx` / `redb` state on subsequent restarts without ever wiping it.
+
+### `genesis.json` Schema (Spring-Compatible + Optional `"savanna"` Extension)
+
+The canonical `chain_id = SHA-256(fc::raw::pack(genesis_state))` is derived **strictly** from the three standard Spring fields (`initial_timestamp`, `initial_key`, `initial_configuration`) and is completely unaffected by the optional `"savanna"` block, matching Spring `nodeos` bit-for-bit:
+
+```json
+{
+  "initial_timestamp": "2026-12-10T00:00:00.000",
+  "initial_key": "PUB_K1_...",
+  "initial_configuration": {
+    "max_block_net_usage": 1048576,
+    "target_block_net_usage_pct": 1000,
+    "max_transaction_net_usage": 524288,
+    "base_per_transaction_net_usage": 12,
+    "net_usage_leeway": 500,
+    "context_free_discount_net_usage_num": 20,
+    "context_free_discount_net_usage_den": 100,
+    "max_block_cpu_usage": 200000,
+    "target_block_cpu_usage_pct": 1000,
+    "max_transaction_cpu_usage": 150000,
+    "min_transaction_cpu_usage": 100,
+    "max_transaction_lifetime": 3600,
+    "deferred_trx_expiration_window": 600,
+    "max_transaction_delay": 3888000,
+    "max_inline_action_size": 524288,
+    "max_inline_action_depth": 4,
+    "max_authority_depth": 6
+  },
+  "savanna": {
+    "initial_finalizers": [
+      {
+        "description": "fin-0",
+        "weight": 1,
+        "public_key": "PUB_BLS_..."
+      }
+    ],
+    "finalizer_threshold": 1,
+    "initial_producers": [
+      {
+        "producer_name": "eosio",
+        "block_signing_key": "PUB_K1_..."
+      }
+    ],
+    "activated_features": "all_spring"
+  }
+}
+```
+
+Key schema rules:
+- **Finalizer keys (fail closed):** At least one BLS12-381 finalizer key must be supplied either via `savanna.initial_finalizers` or via repeatable `--finalizer-key <PUB_BLS_...>` (`[chain].genesis_finalizer_keys` in TOML). If neither is present, `init-genesis` and `run` fail closed and never fabricate random keys. Generate keys with `antelope-node keygen --type bls`.
+- **Threshold (`savanna.finalizer_threshold`):** Optional; defaults to standard BFT quorum (`floor(2 * total_weight / 3) + 1`).
+- **Producers (`savanna.initial_producers`):** Optional; defaults to the chain spec's system account (`eosio`) using `initial_key`. Distinct initial producer accounts are seeded automatically alongside `eosio` (privileged), `eosio.prods`, and `eosio.null`.
+- **Protocol features (`savanna.activated_features`):** Optional; defaults to `"all_spring"` (all 23 standard Spring builtin protocol features and the 197 whitelisted WASM intrinsics plus any spec `custom_intrinsics`). May also be an explicit array of feature codenames or 64-char hex digests (must include `SAVANNA` and `PREACTIVATE_FEATURE`).
+
+### Option A: Pre-Generate a Pinned Spring v8 Genesis Snapshot (`init-genesis`)
+
+Recommended for multi-node testnets so every validator pins the exact same snapshot digest:
+
+```bash
+# 1. Generate K1 block-signing key + BLS12-381 finalizer key
+./target/release/antelope-node keygen --type k1  --provider-out keys/signing_providers.txt
+./target/release/antelope-node keygen --type bls --provider-out keys/signing_providers.txt
+
+# 2. Build an atomic Spring v8 Savanna genesis snapshot (.bin or .bin.gz)
+./target/release/antelope-node init-genesis \
+  --spec specs/telos-testnet.toml \
+  --genesis-json genesis.json \
+  --out snapshots/genesis-v8.bin.gz
+
+# 3. Boot a producer from the generated snapshot (pinning printed chain_id & snapshot_sha256)
+./target/release/antelope-node run \
+  --spec specs/telos-testnet.toml \
+  --chain-id <PRINTED_CHAIN_ID> \
+  --snapshot snapshots/genesis-v8.bin.gz \
+  --snapshot-sha256 <PRINTED_SNAPSHOT_SHA256> \
+  --data-dir data/genesis-node \
+  --producer-name eosio \
+  --signature-provider-file keys/signing_providers.txt \
+  --enable-stale-production
+```
+
+### Option B: Boot Directly from `genesis.json` (`run --genesis-json`)
+
+Ideal for single-node devnets and rapid local testnets. `--genesis-json` is strictly mutually exclusive with `--snapshot`, `--snapshot-sha256`, and `--reset-from-snapshot`, derives `chain_id` automatically from `genesis.json` (failing closed if an explicit `--chain-id` disagrees), and resumes cleanly from MDBX/Redb on restart:
+
+```bash
+# Works with either a Savanna-extended genesis.json or a plain Spring genesis.json + --finalizer-key
+./target/release/antelope-node run \
+  --spec specs/telos-testnet.toml \
+  --genesis-json genesis.json \
+  --finalizer-key PUB_BLS_... \
+  --data-dir data/genesis-node \
+  --producer-name eosio \
+  --signature-provider-file keys/signing_providers.txt \
+  --enable-stale-production
+```
+
+On Windows development hosts without POSIX parent-directory `fsync`, add `--allow-non-durable-safety-store` for `safety.dat`.

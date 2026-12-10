@@ -160,6 +160,13 @@ pub struct ChainConfigSection {
     pub chain_id: Option<String>,
     /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL.
     pub snapshot: Option<String>,
+    /// Optional Spring-compatible `genesis.json` path (with optional `"savanna"` extension) for
+    /// bootstrapping an empty `data_dir` directly into Savanna block `#1`. Mutually exclusive
+    /// with `snapshot` and `--reset-from-snapshot`.
+    pub genesis_json: Option<PathBuf>,
+    /// Optional initial BLS12-381 finalizer public keys (`PUB_BLS_...`) used with `genesis_json`
+    /// when `genesis.json` omits `savanna.initial_finalizers` (or to override them).
+    pub genesis_finalizer_keys: Vec<String>,
     /// Optional expected SHA-256 hex digest pinning `snapshot`.
     pub snapshot_sha256: Option<String>,
     /// Explicitly allow plain `http://` URLs for `snapshot` (disabled by default).
@@ -1090,6 +1097,8 @@ pub struct RunCliOverrides {
     pub spec: Option<PathBuf>,
     pub chain_id: Option<String>,
     pub snapshot: Option<String>,
+    pub genesis_json: Option<PathBuf>,
+    pub genesis_finalizer_keys: Vec<String>,
     pub reset_from_snapshot: bool,
     /// `--delete-state-history` (PRR-074). Command line only, like Spring: a config file entry
     /// would delete the SHiP history on every restart.
@@ -1189,6 +1198,8 @@ impl fmt::Debug for RunCliOverrides {
             .field("spec", &self.spec)
             .field("chain_id", &self.chain_id)
             .field("snapshot", &self.snapshot)
+            .field("genesis_json", &self.genesis_json)
+            .field("genesis_finalizer_keys", &self.genesis_finalizer_keys)
             .field("delete_state_history", &self.delete_state_history)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
@@ -1293,6 +1304,8 @@ pub struct ResolvedRunOptions {
     pub spec: PathBuf,
     pub chain_id: Option<String>,
     pub snapshot: Option<String>,
+    pub genesis_json: Option<PathBuf>,
+    pub genesis_finalizer_keys: Vec<String>,
     pub reset_from_snapshot: bool,
     pub snapshot_sha256: Option<String>,
     pub allow_insecure_http: bool,
@@ -1469,6 +1482,8 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("spec", &self.spec)
             .field("chain_id", &self.chain_id)
             .field("snapshot", &self.snapshot)
+            .field("genesis_json", &self.genesis_json)
+            .field("genesis_finalizer_keys", &self.genesis_finalizer_keys)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
             .field("blocks_dir", &self.blocks_dir)
@@ -1620,6 +1635,41 @@ pub fn resolve_run_options(
         }
         None => None,
     };
+    let genesis_json = match cli.genesis_json.or(cfg.chain.genesis_json) {
+        Some(path) => {
+            if path.to_string_lossy().trim().is_empty() {
+                bail!("genesis_json path must not be empty");
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    let genesis_finalizer_keys = merge_trimmed_dedup(
+        cfg.chain.genesis_finalizer_keys,
+        cli.genesis_finalizer_keys,
+        "genesis finalizer key",
+    )?;
+    if genesis_json.is_some() && snapshot.is_some() {
+        bail!(
+            "--genesis-json / [chain].genesis_json is mutually exclusive with --snapshot / [chain].snapshot"
+        );
+    }
+    if genesis_json.is_some() && cli.reset_from_snapshot {
+        bail!(
+            "--genesis-json / [chain].genesis_json is mutually exclusive with --reset-from-snapshot"
+        );
+    }
+    let snapshot_sha256 = cli.snapshot_sha256.or(cfg.chain.snapshot_sha256);
+    if genesis_json.is_some() && snapshot_sha256.is_some() {
+        bail!(
+            "--snapshot-sha256 / [chain].snapshot_sha256 cannot be combined with --genesis-json / [chain].genesis_json"
+        );
+    }
+    if !genesis_finalizer_keys.is_empty() && genesis_json.is_none() {
+        bail!(
+            "--finalizer-key / [chain].genesis_finalizer_keys requires --genesis-json / [chain].genesis_json"
+        );
+    }
     if cli.reset_from_snapshot && snapshot.is_none() {
         bail!(
             "--reset-from-snapshot requires a snapshot: pass --snapshot <PATH_OR_URL> or set [chain].snapshot in --config"
@@ -1933,8 +1983,10 @@ pub fn resolve_run_options(
         spec,
         chain_id: cli.chain_id.or(cfg.chain.chain_id),
         snapshot,
+        genesis_json,
+        genesis_finalizer_keys,
         reset_from_snapshot: cli.reset_from_snapshot,
-        snapshot_sha256: cli.snapshot_sha256.or(cfg.chain.snapshot_sha256),
+        snapshot_sha256,
         allow_insecure_http: cli
             .allow_insecure_http
             .or(cfg.chain.allow_insecure_http)
@@ -4470,5 +4522,81 @@ trace_history_debug_mode = true
         assert_eq!(from_cli.status_interval_secs, 0);
         assert_eq!(from_cli.log_produced_blocks, ProducedBlockLogMode::Round);
         assert_eq!(from_cli.log_config().format, LogFormat::Json);
+    }
+
+    #[test]
+    fn resolves_genesis_json_and_enforces_mutual_exclusions() {
+        let toml_cfg = r#"
+[chain]
+spec = "specs/vaulta.toml"
+genesis_json = "genesis.json"
+genesis_finalizer_keys = ["PUB_BLS_from_toml"]
+"#;
+        let parsed = NodeConfigFile::from_toml_str(toml_cfg).expect("genesis TOML parses");
+        let resolved = resolve_run_options(
+            Some(parsed.clone()),
+            RunCliOverrides {
+                genesis_finalizer_keys: vec![
+                    "PUB_BLS_from_toml".to_owned(),
+                    "PUB_BLS_from_cli".to_owned(),
+                ],
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("genesis options resolve");
+        assert_eq!(resolved.genesis_json, Some(PathBuf::from("genesis.json")));
+        assert_eq!(
+            resolved.genesis_finalizer_keys,
+            vec![
+                "PUB_BLS_from_toml".to_owned(),
+                "PUB_BLS_from_cli".to_owned()
+            ]
+        );
+        assert!(resolved.snapshot.is_none());
+
+        // Mutually exclusive with `--snapshot` / `[chain].snapshot`.
+        let err = resolve_run_options(
+            Some(parsed.clone()),
+            RunCliOverrides {
+                snapshot: Some("bootstrap.bin".to_owned()),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect_err("genesis_json + snapshot must be rejected");
+        assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
+
+        // Mutually exclusive with `--reset-from-snapshot`.
+        let err = resolve_run_options(
+            Some(parsed.clone()),
+            RunCliOverrides {
+                reset_from_snapshot: true,
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect_err("genesis_json + reset_from_snapshot must be rejected");
+        assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
+
+        // Mutually exclusive with `--snapshot-sha256`.
+        let err = resolve_run_options(
+            Some(parsed),
+            RunCliOverrides {
+                snapshot_sha256: Some("00".repeat(32)),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect_err("genesis_json + snapshot_sha256 must be rejected");
+        assert!(err.to_string().contains("snapshot_sha256"), "got: {err}");
+
+        // `--finalizer-key` without `--genesis-json` rejected.
+        let err = resolve_run_options(
+            None,
+            RunCliOverrides {
+                spec: Some(PathBuf::from("specs/vaulta.toml")),
+                genesis_finalizer_keys: vec!["PUB_BLS_orphan".to_owned()],
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect_err("finalizer keys without genesis_json must be rejected");
+        assert!(err.to_string().contains("requires"), "got: {err}");
     }
 }

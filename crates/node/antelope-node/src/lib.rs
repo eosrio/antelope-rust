@@ -16,6 +16,7 @@ pub mod config;
 pub mod deep_api;
 pub mod exec_stack;
 mod finalizer_worker;
+pub mod genesis;
 pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;

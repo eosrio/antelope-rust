@@ -633,6 +633,8 @@ fn node_runtime_cfg(
         chain_id: spec.network.chain_id,
         allow_chain_id_override: false,
         snapshot: Some(snapshot_path.display().to_string()),
+        genesis_json: None,
+        genesis_finalizer_keys: Vec::new(),
         reset_from_snapshot: false,
         snapshot_sha256: None,
         allow_insecure_http: false,

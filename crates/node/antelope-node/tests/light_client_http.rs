@@ -621,6 +621,8 @@ fn base_runtime_config(
         chain_id: spec.network.chain_id,
         allow_chain_id_override: false,
         snapshot: Some(snapshot_path.to_string_lossy().into_owned()),
+        genesis_json: None,
+        genesis_finalizer_keys: Vec::new(),
         reset_from_snapshot: false,
         snapshot_sha256: None,
         allow_insecure_http: false,

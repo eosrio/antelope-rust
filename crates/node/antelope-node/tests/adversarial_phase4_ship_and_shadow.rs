@@ -720,6 +720,8 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
         chain_id,
         allow_chain_id_override: false,
         snapshot: Some(snap_gz.to_string_lossy().into_owned()),
+        genesis_json: None,
+        genesis_finalizer_keys: Vec::new(),
         reset_from_snapshot: false,
         snapshot_sha256: None,
         allow_insecure_http: false,

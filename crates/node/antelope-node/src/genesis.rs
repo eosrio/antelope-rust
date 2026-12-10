@@ -1,0 +1,2218 @@
+//! Deterministic Savanna genesis bootstrap (`antelope-node init-genesis` and
+//! `antelope-node run --genesis-json`).
+//!
+//! Single shared implementation used by both entrypoints so there is **zero drift** between:
+//! 1. `antelope-node init-genesis --spec ... --genesis-json ... --out genesis.bin` followed by
+//!    `antelope-node run --snapshot genesis.bin`, and
+//! 2. `antelope-node run --spec ... --genesis-json ...` booting an empty `data_dir` directly
+//!    into Savanna block `#1`.
+//!
+//! # Canonical `chain_id` Parity with `AntelopeIO/spring`
+//! `chain_id = SHA-256(fc::raw::pack(SpringGenesisState))` is computed strictly from the 3
+//! standard Spring `genesis.json` fields (`initial_timestamp`, `initial_key`,
+//! `initial_configuration`) and NEVER includes the optional `"savanna"` JSON extension,
+//! matching Spring `nodeos` bit-for-bit.
+//!
+//! Zero `unsafe` code.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use antelope_chain::{
+    ACCOUNT_FLAG_PRIVILEGED, ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, Authority, ChainPermissionRow,
+    MAX_FINALIZER_DESCRIPTION_SIZE, MAX_FINALIZERS, PermissionLevelWeight, ProtocolFeature,
+    SavannaChainController, alcor_mldsa_verify_feature_digest, eos_percent, put_chain_permission,
+    validate_chain_config_v1, well_known_name,
+};
+use antelope_crypto::{
+    bls_public_key_from_str, format_public_key, parse_ecdsa_public_key_str, parse_public_key_str,
+};
+use antelope_finality::{
+    FinalizerAuthority, FinalizerPolicy, QuorumThresholds, SavannaBlockHeaderState,
+};
+use antelope_primitives::{
+    BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec, Checksum256,
+    FcEncode, FcWriter, FinalityExtension, FinalityLeafNode, HeaderExtension,
+    IncrementalMerkleTree, KeyWeight, Name, PermissionLevel, ProducerAuthority,
+    ProducerAuthoritySchedule, QcClaim, SavannaValidState, WirePublicKey,
+};
+use antelope_state::types::{
+    AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
+    DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow,
+    ProducerAuthoritySchedule as StateProducerAuthoritySchedule, ProtocolStateRow, Ratio,
+    ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    UsageAccumulator, WasmConfig as StateWasmConfig,
+};
+use antelope_state::{
+    ChainState, FinalizedBackend, ReversibleLimits, SINGLETON_KEY, SnapshotExportSummary,
+    StorageSlot,
+};
+use antelope_wasm_frontend::{
+    FEAT_ACTION_RETURN_VALUE, FEAT_BLOCKCHAIN_PARAMETERS, FEAT_BLS_PRIMITIVES,
+    FEAT_CONFIGURABLE_WASM_LIMITS, FEAT_CRYPTO_PRIMITIVES, FEAT_GET_BLOCK_NUM, FEAT_GET_CODE_HASH,
+    FEAT_GET_SENDER, FEAT_PREACTIVATE, FEAT_SAVANNA, FEAT_WTMSIG_BLOCK_SIGNATURES,
+    WasmConfig as FrontendWasmConfig, whitelisted_intrinsics_for_mask,
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use sha2::{Digest, Sha256};
+
+use crate::block_log_spring::{SpringChainConfigV0, SpringGenesisState};
+use crate::http_api::format_time_point_us;
+use crate::segment_catalog::sync_dir;
+
+/// Spring `config::default_max_action_return_value_size` (`256` bytes).
+pub const SPRING_DEFAULT_MAX_ACTION_RETURN_VALUE_SIZE: u32 = 256;
+
+/// Spring default genesis block number (`1`).
+pub const GENESIS_BLOCK_NUM: u32 = 1;
+
+static GENESIS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Spring-compatible `genesis.json` with an optional `"savanna"` section for initializing a
+/// Savanna instant-finality chain directly at block `#1`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisJson {
+    /// ISO-8601 UTC timestamp (e.g. `"2026-12-10T00:00:00.000"` or `"2026-12-10T00:00:00.000Z"`).
+    pub initial_timestamp: String,
+    /// Initial privileged system account (`eosio`) public key (`EOS...`, `PUB_K1_...`, `PUB_R1_...`).
+    pub initial_key: String,
+    /// Standard 17-field Spring `chain_config_v0` (omitted fields fall back to Spring defaults).
+    #[serde(default)]
+    pub initial_configuration: GenesisConfigurationJson,
+    /// Optional Savanna genesis bootstrap parameters (NEVER hashed into `chain_id`).
+    #[serde(default)]
+    pub savanna: Option<SavannaGenesisJson>,
+}
+
+fn default_max_block_net_usage() -> u64 {
+    SpringChainConfigV0::default().max_block_net_usage
+}
+fn default_target_block_net_usage_pct() -> u32 {
+    SpringChainConfigV0::default().target_block_net_usage_pct
+}
+fn default_max_transaction_net_usage() -> u32 {
+    SpringChainConfigV0::default().max_transaction_net_usage
+}
+fn default_base_per_transaction_net_usage() -> u32 {
+    SpringChainConfigV0::default().base_per_transaction_net_usage
+}
+fn default_net_usage_leeway() -> u32 {
+    SpringChainConfigV0::default().net_usage_leeway
+}
+fn default_context_free_discount_net_usage_num() -> u32 {
+    SpringChainConfigV0::default().context_free_discount_net_usage_num
+}
+fn default_context_free_discount_net_usage_den() -> u32 {
+    SpringChainConfigV0::default().context_free_discount_net_usage_den
+}
+fn default_max_block_cpu_usage() -> u32 {
+    SpringChainConfigV0::default().max_block_cpu_usage
+}
+fn default_target_block_cpu_usage_pct() -> u32 {
+    SpringChainConfigV0::default().target_block_cpu_usage_pct
+}
+fn default_max_transaction_cpu_usage() -> u32 {
+    SpringChainConfigV0::default().max_transaction_cpu_usage
+}
+fn default_min_transaction_cpu_usage() -> u32 {
+    SpringChainConfigV0::default().min_transaction_cpu_usage
+}
+fn default_max_transaction_lifetime() -> u32 {
+    SpringChainConfigV0::default().max_transaction_lifetime
+}
+fn default_deferred_trx_expiration_window() -> u32 {
+    SpringChainConfigV0::default().deferred_trx_expiration_window
+}
+fn default_max_transaction_delay() -> u32 {
+    SpringChainConfigV0::default().max_transaction_delay
+}
+fn default_max_inline_action_size() -> u32 {
+    SpringChainConfigV0::default().max_inline_action_size
+}
+fn default_max_inline_action_depth() -> u16 {
+    SpringChainConfigV0::default().max_inline_action_depth
+}
+fn default_max_authority_depth() -> u16 {
+    SpringChainConfigV0::default().max_authority_depth
+}
+fn default_finalizer_weight() -> u32 {
+    1
+}
+
+/// Deserializes a JSON integer or stringified unsigned integer into `u64` (Spring JSON tooling
+/// occasionally emits 64-bit fields such as `max_block_net_usage` as strings).
+fn deserialize_u64_or_str<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct U64OrStrVisitor;
+
+    impl de::Visitor<'_> for U64OrStrVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a non-negative 64-bit integer or decimal string")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            u64::try_from(v).map_err(|_| E::custom(format!("expected non-negative u64, got {v}")))
+        }
+
+        fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            s.trim()
+                .parse::<u64>()
+                .map_err(|_| E::custom(format!("invalid u64 string '{s}'")))
+        }
+    }
+
+    deserializer.deserialize_any(U64OrStrVisitor)
+}
+
+/// Standard 17-field Spring `initial_configuration` JSON object with Spring defaults for any
+/// omitted field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisConfigurationJson {
+    #[serde(
+        default = "default_max_block_net_usage",
+        deserialize_with = "deserialize_u64_or_str"
+    )]
+    pub max_block_net_usage: u64,
+    #[serde(default = "default_target_block_net_usage_pct")]
+    pub target_block_net_usage_pct: u32,
+    #[serde(default = "default_max_transaction_net_usage")]
+    pub max_transaction_net_usage: u32,
+    #[serde(default = "default_base_per_transaction_net_usage")]
+    pub base_per_transaction_net_usage: u32,
+    #[serde(default = "default_net_usage_leeway")]
+    pub net_usage_leeway: u32,
+    #[serde(default = "default_context_free_discount_net_usage_num")]
+    pub context_free_discount_net_usage_num: u32,
+    #[serde(default = "default_context_free_discount_net_usage_den")]
+    pub context_free_discount_net_usage_den: u32,
+    #[serde(default = "default_max_block_cpu_usage")]
+    pub max_block_cpu_usage: u32,
+    #[serde(default = "default_target_block_cpu_usage_pct")]
+    pub target_block_cpu_usage_pct: u32,
+    #[serde(default = "default_max_transaction_cpu_usage")]
+    pub max_transaction_cpu_usage: u32,
+    #[serde(default = "default_min_transaction_cpu_usage")]
+    pub min_transaction_cpu_usage: u32,
+    #[serde(default = "default_max_transaction_lifetime")]
+    pub max_transaction_lifetime: u32,
+    #[serde(default = "default_deferred_trx_expiration_window")]
+    pub deferred_trx_expiration_window: u32,
+    #[serde(default = "default_max_transaction_delay")]
+    pub max_transaction_delay: u32,
+    #[serde(default = "default_max_inline_action_size")]
+    pub max_inline_action_size: u32,
+    #[serde(default = "default_max_inline_action_depth")]
+    pub max_inline_action_depth: u16,
+    #[serde(default = "default_max_authority_depth")]
+    pub max_authority_depth: u16,
+}
+
+impl Default for GenesisConfigurationJson {
+    fn default() -> Self {
+        Self::from(SpringChainConfigV0::default())
+    }
+}
+
+impl From<SpringChainConfigV0> for GenesisConfigurationJson {
+    fn from(c: SpringChainConfigV0) -> Self {
+        Self {
+            max_block_net_usage: c.max_block_net_usage,
+            target_block_net_usage_pct: c.target_block_net_usage_pct,
+            max_transaction_net_usage: c.max_transaction_net_usage,
+            base_per_transaction_net_usage: c.base_per_transaction_net_usage,
+            net_usage_leeway: c.net_usage_leeway,
+            context_free_discount_net_usage_num: c.context_free_discount_net_usage_num,
+            context_free_discount_net_usage_den: c.context_free_discount_net_usage_den,
+            max_block_cpu_usage: c.max_block_cpu_usage,
+            target_block_cpu_usage_pct: c.target_block_cpu_usage_pct,
+            max_transaction_cpu_usage: c.max_transaction_cpu_usage,
+            min_transaction_cpu_usage: c.min_transaction_cpu_usage,
+            max_transaction_lifetime: c.max_transaction_lifetime,
+            deferred_trx_expiration_window: c.deferred_trx_expiration_window,
+            max_transaction_delay: c.max_transaction_delay,
+            max_inline_action_size: c.max_inline_action_size,
+            max_inline_action_depth: c.max_inline_action_depth,
+            max_authority_depth: c.max_authority_depth,
+        }
+    }
+}
+
+impl From<GenesisConfigurationJson> for SpringChainConfigV0 {
+    fn from(c: GenesisConfigurationJson) -> Self {
+        Self {
+            max_block_net_usage: c.max_block_net_usage,
+            target_block_net_usage_pct: c.target_block_net_usage_pct,
+            max_transaction_net_usage: c.max_transaction_net_usage,
+            base_per_transaction_net_usage: c.base_per_transaction_net_usage,
+            net_usage_leeway: c.net_usage_leeway,
+            context_free_discount_net_usage_num: c.context_free_discount_net_usage_num,
+            context_free_discount_net_usage_den: c.context_free_discount_net_usage_den,
+            max_block_cpu_usage: c.max_block_cpu_usage,
+            target_block_cpu_usage_pct: c.target_block_cpu_usage_pct,
+            max_transaction_cpu_usage: c.max_transaction_cpu_usage,
+            min_transaction_cpu_usage: c.min_transaction_cpu_usage,
+            max_transaction_lifetime: c.max_transaction_lifetime,
+            deferred_trx_expiration_window: c.deferred_trx_expiration_window,
+            max_transaction_delay: c.max_transaction_delay,
+            max_inline_action_size: c.max_inline_action_size,
+            max_inline_action_depth: c.max_inline_action_depth,
+            max_authority_depth: c.max_authority_depth,
+        }
+    }
+}
+
+/// Optional `"savanna"` extension object inside `genesis.json` (never hashed into `chain_id`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SavannaGenesisJson {
+    /// Initial BLS12-381 Savanna finalizer set (generation 1).
+    pub initial_finalizers: Option<Vec<GenesisFinalizerJson>>,
+    /// Quorum threshold for generation 1 (defaults to standard BFT `floor(2*W/3) + 1`).
+    pub finalizer_threshold: Option<u64>,
+    /// Initial active block producers (defaults to `[spec.identity.system_account]` with `initial_key`).
+    pub initial_producers: Option<Vec<GenesisProducerJson>>,
+    /// Activated protocol features at block `#1` (defaults to `"all_spring"` — all 23 Spring builtins).
+    pub activated_features: Option<GenesisActivatedFeatures>,
+}
+
+/// Finalizer entry under `savanna.initial_finalizers`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisFinalizerJson {
+    /// Human-readable finalizer description (`<= 256` bytes).
+    #[serde(default)]
+    pub description: String,
+    /// Voting weight (`>= 1`, default `1`).
+    #[serde(default = "default_finalizer_weight")]
+    pub weight: u32,
+    /// Spring BLS12-381 public key (`PUB_BLS_...`).
+    pub public_key: String,
+}
+
+/// Initial block producer entry under `savanna.initial_producers`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisProducerJson {
+    /// Antelope producer account name (e.g. `"eosio"`, `"proda"`).
+    pub producer_name: String,
+    /// Producer block-signing public key (`EOS...`, `PUB_K1_...`, `PUB_R1_...`, etc.).
+    pub block_signing_key: String,
+}
+
+/// Protocol feature selector accepted by `savanna.activated_features`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum GenesisActivatedFeatures {
+    /// Named preset (`"all_spring"`).
+    Preset(String),
+    /// Explicit list of Spring protocol feature codenames or 64-char hex digests.
+    Explicit(Vec<String>),
+}
+
+/// Fully validated, deterministic Savanna genesis bundle shared by `init-genesis` and
+/// `antelope-node run --genesis-json`.
+#[derive(Debug, Clone)]
+pub struct ResolvedGenesis {
+    /// Standard 3-field Spring `genesis_state`.
+    pub spring_genesis: SpringGenesisState,
+    /// Canonical `fc::raw::pack(spring_genesis)` bytes.
+    pub spring_genesis_bytes: Vec<u8>,
+    /// Canonical `SHA-256(spring_genesis_bytes)` matching Spring `nodeos` bit-for-bit.
+    pub chain_id: Checksum256,
+    /// Aligned genesis block `#1` slot (`spec.timing.timestamp_ms_to_slot`).
+    pub genesis_slot: BlockSlot,
+    /// Exact Unix timestamp in microseconds for `genesis_slot`.
+    pub genesis_slot_time_us: i64,
+    /// Canonical string formatting of `initial_key`.
+    pub initial_key_str: String,
+    /// Validated generation-1 Savanna finalizer policy.
+    pub active_finalizer_policy: FinalizerPolicy,
+    /// Validated initial producer schedule (`version = 1`).
+    pub initial_producers: Vec<ProducerAuthority>,
+    /// Sorted set of activated protocol feature digests at block `#1`.
+    pub activated_protocol_features: BTreeSet<Checksum256>,
+    /// Exact whitelisted WASM intrinsics active at block `#1`.
+    pub whitelisted_intrinsics: Vec<String>,
+    /// `protocol_state_object.num_supported_key_types`.
+    pub num_supported_key_types: u32,
+    /// Verified Savanna header state for genesis block `#1`.
+    pub header_state: SavannaBlockHeaderState,
+    /// Savanna validation Merkle tree state with genesis leaf 0.
+    pub valid_state: SavannaValidState,
+    /// Chain specification used to resolve timing, identity, and extensions.
+    pub spec: ChainSpec,
+}
+
+impl ResolvedGenesis {
+    /// Canonical genesis block `#1` ID.
+    #[must_use]
+    pub const fn genesis_block_id(&self) -> Checksum256 {
+        self.header_state.block_id()
+    }
+
+    /// Total cumulative finalizer weight across `active_finalizer_policy`.
+    #[must_use]
+    pub fn finalizer_total_weight(&self) -> u64 {
+        self.active_finalizer_policy
+            .total_weight()
+            .expect("validated finalizer policy total weight")
+    }
+}
+
+/// Machine-readable report produced by [`write_genesis_v8_snapshot_atomic`] and `init-genesis`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitGenesisReport {
+    /// Final destination path of the written Spring v8 snapshot.
+    pub snapshot_out: PathBuf,
+    /// Canonical `chain_id` derived strictly from the 3 standard Spring fields.
+    pub chain_id: String,
+    /// Genesis block number (always `1`).
+    pub genesis_block_num: u32,
+    /// Canonical genesis block `#1` ID.
+    pub genesis_block_id: String,
+    /// Aligned genesis block `#1` ISO-8601 UTC timestamp.
+    pub genesis_timestamp: String,
+    /// Aligned genesis block `#1` wire slot.
+    pub genesis_slot: u32,
+    /// Canonical string formatting of `initial_key`.
+    pub initial_key: String,
+    /// Initial active producer account names.
+    pub initial_producers: Vec<String>,
+    /// Number of initial Savanna BLS12-381 finalizers.
+    pub finalizer_count: usize,
+    /// Finalizer quorum threshold.
+    pub finalizer_threshold: u64,
+    /// Finalizer cumulative total weight.
+    pub finalizer_total_weight: u64,
+    /// Number of activated protocol features at genesis block `#1`.
+    pub activated_features_count: usize,
+    /// Number of whitelisted WASM intrinsics at genesis block `#1`.
+    pub whitelisted_intrinsics_count: usize,
+    /// SHA-256 digest of the on-disk snapshot file (directly usable in `[chain].snapshot_sha256`).
+    pub snapshot_sha256: String,
+    /// SHA-256 digest of the uncompressed Spring v8 snapshot stream.
+    pub uncompressed_sha256: String,
+    /// On-disk snapshot size in bytes.
+    pub file_bytes: u64,
+    /// Uncompressed Spring v8 snapshot size in bytes.
+    pub uncompressed_bytes: u64,
+    /// Total rows serialized into the Spring v8 snapshot.
+    pub total_rows: u64,
+}
+
+/// Parses an ISO-8601 UTC timestamp string (`YYYY-MM-DDTHH:MM:SS[.f..ffffff][Z|+00:00]`) into
+/// exact microseconds since the Unix epoch (`fc::time_point`, `i64` LE).
+pub fn parse_iso8601_to_us(ts: &str) -> Result<i64> {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        bail!("initial_timestamp must not be empty");
+    }
+    let body = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .or_else(|| trimmed.strip_suffix("+00:00"))
+        .unwrap_or(trimmed);
+
+    let (date_part, time_part) = body.split_once('T').ok_or_else(|| {
+        anyhow!("invalid ISO-8601 initial_timestamp '{ts}': expected YYYY-MM-DDTHH:MM:SS[.fff][Z]")
+    })?;
+
+    let date_fields: Vec<&str> = date_part.split('-').collect();
+    if date_fields.len() != 3
+        || date_fields[0].len() != 4
+        || date_fields[1].len() != 2
+        || date_fields[2].len() != 2
+        || !date_fields
+            .iter()
+            .all(|f| f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!(
+            "invalid ISO-8601 date '{date_part}' in initial_timestamp '{ts}' (expected YYYY-MM-DD)"
+        );
+    }
+    let year: i64 = date_fields[0]
+        .parse()
+        .with_context(|| format!("invalid year in initial_timestamp '{ts}'"))?;
+    let month: u32 = date_fields[1]
+        .parse()
+        .with_context(|| format!("invalid month in initial_timestamp '{ts}'"))?;
+    let day: u32 = date_fields[2]
+        .parse()
+        .with_context(|| format!("invalid day in initial_timestamp '{ts}'"))?;
+
+    if !(1..=12).contains(&month) {
+        bail!("month {month} out of range 1..=12 in initial_timestamp '{ts}'");
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        bail!(
+            "day {day} out of range 1..={max_day} for {year:04}-{month:02} in initial_timestamp '{ts}'"
+        );
+    }
+
+    let (hms_part, frac_us) = match time_part.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || frac.len() > 6 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                bail!(
+                    "invalid fractional seconds '.{frac}' in initial_timestamp '{ts}' (expected 1..=6 ASCII digits)"
+                );
+            }
+            let raw: i64 = frac
+                .parse()
+                .with_context(|| format!("invalid fractional seconds in '{ts}'"))?;
+            let scale = 10i64.pow((6 - frac.len()) as u32);
+            (hms, raw * scale)
+        }
+        None => (time_part, 0i64),
+    };
+
+    let time_fields: Vec<&str> = hms_part.split(':').collect();
+    if time_fields.len() != 3
+        || !time_fields
+            .iter()
+            .all(|f| f.len() == 2 && f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("invalid ISO-8601 time '{hms_part}' in initial_timestamp '{ts}' (expected HH:MM:SS)");
+    }
+    let hour: i64 = time_fields[0]
+        .parse()
+        .with_context(|| format!("invalid hour in initial_timestamp '{ts}'"))?;
+    let minute: i64 = time_fields[1]
+        .parse()
+        .with_context(|| format!("invalid minute in initial_timestamp '{ts}'"))?;
+    let second: i64 = time_fields[2]
+        .parse()
+        .with_context(|| format!("invalid second in initial_timestamp '{ts}'"))?;
+
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        bail!("time {hour:02}:{minute:02}:{second:02} out of range in initial_timestamp '{ts}'");
+    }
+
+    let days = days_from_civil(year, month, day);
+    let unix_sec = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add(hour * 3_600 + minute * 60 + second))
+        .ok_or_else(|| anyhow!("timestamp seconds overflow for '{ts}'"))?;
+    let unix_us = unix_sec
+        .checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(frac_us))
+        .ok_or_else(|| anyhow!("timestamp microseconds overflow for '{ts}'"))?;
+    Ok(unix_us)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's exact civil-date-to-days-since-1970-01-01 algorithm.
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_genesis_public_key(raw: &str, spec: &ChainSpec, label: &str) -> Result<WirePublicKey> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "{label} must not be empty");
+    let key = match parse_public_key_str(trimmed) {
+        Ok(k) => k,
+        Err(first_err) => {
+            // Support custom legacy key prefixes (e.g. `TLOS...`) declared by `ChainSpec`.
+            let prefix = spec.identity.default_key_prefix.trim();
+            if !prefix.is_empty()
+                && !prefix.eq_ignore_ascii_case("EOS")
+                && !prefix.ends_with('_')
+                && !trimmed.contains('_')
+                && let Some(rest) = trimmed.strip_prefix(prefix)
+            {
+                parse_ecdsa_public_key_str(&format!("EOS{rest}"))
+                    .map_err(|e| anyhow!("invalid {label} '{trimmed}': {e}"))?
+            } else {
+                return Err(anyhow!("invalid {label} '{trimmed}': {first_err}"));
+            }
+        }
+    };
+    let kt = key.key_type_name();
+    ensure!(
+        spec.supports_key_type(kt),
+        "{label} uses key type '{kt}', which is not enabled by ChainSpec '{}'",
+        spec.network.name
+    );
+    Ok(key)
+}
+
+fn validate_block_signing_key(key: &WirePublicKey, label: &str) -> Result<()> {
+    ensure!(
+        !matches!(key, WirePublicKey::Em(_) | WirePublicKey::Ed(_)),
+        "{label} cannot use wallet-only key type '{}' for block signing",
+        key.key_type_name()
+    );
+    Ok(())
+}
+
+/// Reads a `genesis.json` file from disk, parses it, and resolves all Savanna genesis fields
+/// against `spec` and optional CLI/config `finalizer_key_overrides` (`PUB_BLS_...`).
+pub fn load_and_resolve_genesis(
+    path: impl AsRef<Path>,
+    spec: &ChainSpec,
+    finalizer_key_overrides: &[String],
+) -> Result<ResolvedGenesis> {
+    let path = path.as_ref();
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("failed reading genesis.json from {}", path.display()))?;
+    parse_and_resolve_genesis_str(&contents, spec, finalizer_key_overrides)
+        .with_context(|| format!("failed parsing genesis.json {}", path.display()))
+}
+
+/// Parses a `genesis.json` UTF-8 document and resolves all Savanna genesis fields against `spec`
+/// and optional `finalizer_key_overrides` (`PUB_BLS_...`).
+pub fn parse_and_resolve_genesis_str(
+    json_str: &str,
+    spec: &ChainSpec,
+    finalizer_key_overrides: &[String],
+) -> Result<ResolvedGenesis> {
+    spec.validate().context("invalid chain specification")?;
+    let parsed: GenesisJson =
+        serde_json::from_str(json_str).context("invalid genesis.json schema")?;
+    resolve_genesis(parsed, spec, finalizer_key_overrides)
+}
+
+/// Validates a parsed [`GenesisJson`] and constructs the deterministic [`ResolvedGenesis`] for
+/// Savanna block `#1`.
+pub fn resolve_genesis(
+    parsed: GenesisJson,
+    spec: &ChainSpec,
+    finalizer_key_overrides: &[String],
+) -> Result<ResolvedGenesis> {
+    spec.validate().context("invalid chain specification")?;
+
+    // 1. Parse and validate the 3 standard Spring genesis fields.
+    let initial_timestamp_us = parse_iso8601_to_us(&parsed.initial_timestamp)?;
+    let initial_timestamp_ms = initial_timestamp_us.div_euclid(1_000);
+    let genesis_slot = spec
+        .timing
+        .timestamp_ms_to_slot(initial_timestamp_ms)
+        .with_context(|| {
+            format!(
+                "initial_timestamp '{}' precedes chain spec '{}' epoch ({}ms)",
+                parsed.initial_timestamp, spec.network.name, spec.timing.epoch_ms
+            )
+        })?;
+    let genesis_slot_time_us = spec
+        .timing
+        .slot_to_timestamp_us(genesis_slot)
+        .context("genesis slot timestamp conversion overflow")?;
+
+    let initial_key = parse_genesis_public_key(&parsed.initial_key, spec, "initial_key")?;
+    let initial_key_str = format_public_key(&initial_key)
+        .map_err(|e| anyhow!("failed formatting initial_key: {e}"))?;
+
+    let spring_cfg: SpringChainConfigV0 = parsed.initial_configuration.into();
+    let chain_cfg = spring_config_to_chain_config(&spring_cfg);
+    validate_chain_config_v1(&chain_cfg, GENESIS_BLOCK_NUM)
+        .map_err(|e| anyhow!("invalid initial_configuration in genesis.json: {e}"))?;
+
+    // 2. Compute canonical Spring `chain_id` STRICTLY from the 3 standard fields.
+    let spring_genesis = SpringGenesisState {
+        initial_timestamp_us,
+        initial_key: initial_key.clone(),
+        initial_configuration: spring_cfg,
+    };
+    let spring_genesis_bytes = spring_genesis
+        .to_fc_bytes()
+        .map_err(|e| anyhow!("failed encoding SpringGenesisState: {e}"))?;
+    let chain_id = spring_genesis
+        .compute_chain_id()
+        .map_err(|e| anyhow!("failed computing canonical chain_id: {e}"))?;
+    ensure!(
+        !chain_id.is_zero(),
+        "computed canonical chain_id must not be all zeros"
+    );
+
+    let savanna = parsed.savanna.unwrap_or_default();
+
+    // 3. Resolve Savanna BLS12-381 initial finalizer policy (never fabricate random keys!).
+    let mut override_keys: Vec<&str> = Vec::with_capacity(finalizer_key_overrides.len());
+    for (i, raw) in finalizer_key_overrides.iter().enumerate() {
+        let trimmed = raw.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            "--finalizer-key / genesis_finalizer_keys[{i}] must not be empty"
+        );
+        override_keys.push(trimmed);
+    }
+    let json_had_finalizers = savanna
+        .initial_finalizers
+        .as_ref()
+        .is_some_and(|list| !list.is_empty());
+
+    let finalizers: Vec<FinalizerAuthority> = if !override_keys.is_empty() {
+        let mut out = Vec::with_capacity(override_keys.len());
+        for (i, raw_pk) in override_keys.iter().enumerate() {
+            let pk = bls_public_key_from_str(raw_pk).map_err(|e| {
+                anyhow!(
+                    "invalid --finalizer-key / genesis_finalizer_keys[{i}] '{raw_pk}': {e} (expected PUB_BLS_...)"
+                )
+            })?;
+            out.push(FinalizerAuthority {
+                description: format!("fin-{i}"),
+                weight: 1,
+                public_key: pk,
+            });
+        }
+        out
+    } else if let Some(json_fins) = savanna.initial_finalizers.as_ref()
+        && !json_fins.is_empty()
+    {
+        let mut out = Vec::with_capacity(json_fins.len());
+        for (i, entry) in json_fins.iter().enumerate() {
+            ensure!(
+                entry.weight > 0,
+                "savanna.initial_finalizers[{i}].weight must be >= 1"
+            );
+            ensure!(
+                entry.description.len() <= MAX_FINALIZER_DESCRIPTION_SIZE,
+                "savanna.initial_finalizers[{i}].description exceeds {MAX_FINALIZER_DESCRIPTION_SIZE} bytes"
+            );
+            let pk = bls_public_key_from_str(entry.public_key.trim()).map_err(|e| {
+                anyhow!(
+                    "invalid savanna.initial_finalizers[{i}].public_key '{}': {e} (expected PUB_BLS_...)",
+                    entry.public_key
+                )
+            })?;
+            let description = if entry.description.is_empty() {
+                format!("fin-{i}")
+            } else {
+                entry.description.clone()
+            };
+            out.push(FinalizerAuthority {
+                description,
+                weight: u64::from(entry.weight),
+                public_key: pk,
+            });
+        }
+        out
+    } else {
+        bail!(
+            "Savanna genesis requires at least one BLS12-381 finalizer public key: \
+             set savanna.initial_finalizers in genesis.json or pass --finalizer-key <PUB_BLS_...> / \
+             [chain].genesis_finalizer_keys (generate a key with `antelope-node keygen --type bls`)"
+        );
+    };
+
+    ensure!(
+        finalizers.len() <= MAX_FINALIZERS,
+        "initial finalizer count {} exceeds Spring MAX_FINALIZERS ({MAX_FINALIZERS})",
+        finalizers.len()
+    );
+
+    let total_weight: u64 = finalizers
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.weight))
+        .ok_or_else(|| anyhow!("sum of initial finalizer weights overflowed u64"))?;
+
+    // If `--finalizer-key` overrode a non-empty `savanna.initial_finalizers`, recompute default
+    // BFT quorum for the overridden key set rather than carrying over a mismatched threshold.
+    let explicit_threshold = if !override_keys.is_empty() && json_had_finalizers {
+        None
+    } else {
+        savanna.finalizer_threshold
+    };
+    let threshold = match explicit_threshold {
+        Some(t) => {
+            ensure!(
+                t >= 1 && t <= total_weight,
+                "invalid savanna.finalizer_threshold {t} for total weight {total_weight}: must satisfy 1 <= threshold <= {total_weight}"
+            );
+            t
+        }
+        None => {
+            QuorumThresholds::standard_bft(total_weight)
+                .map_err(|e| anyhow!("failed computing BFT finalizer threshold: {e}"))?
+                .threshold
+        }
+    };
+
+    let active_finalizer_policy = FinalizerPolicy {
+        generation: 1,
+        threshold,
+        finalizers,
+    };
+    active_finalizer_policy
+        .validate()
+        .map_err(|e| anyhow!("invalid Savanna initial finalizer policy: {e}"))?;
+
+    // 4. Resolve initial block producers (default: `[spec.identity.system_account]` with `initial_key`).
+    let reserved_prods =
+        Name::from_str(&format!("{}prods", spec.identity.system_account_prefix)).ok();
+    let reserved_null =
+        Name::from_str(&format!("{}null", spec.identity.system_account_prefix)).ok();
+    let initial_producers: Vec<ProducerAuthority> = match savanna.initial_producers {
+        None => {
+            validate_block_signing_key(
+                &initial_key,
+                "initial_key (default initial producer block signing key)",
+            )?;
+            vec![single_key_producer(
+                spec.identity.system_account,
+                initial_key.clone(),
+            )]
+        }
+        Some(entries) => {
+            ensure!(
+                !entries.is_empty(),
+                "savanna.initial_producers must not be empty (omit to default to '{}')",
+                spec.identity.system_account
+            );
+            let mut seen_names = HashSet::with_capacity(entries.len());
+            let mut out = Vec::with_capacity(entries.len());
+            for (i, entry) in entries.iter().enumerate() {
+                let prod_name = Name::from_str(entry.producer_name.trim()).with_context(|| {
+                    format!(
+                        "invalid savanna.initial_producers[{i}].producer_name '{}'",
+                        entry.producer_name
+                    )
+                })?;
+                ensure!(
+                    !prod_name.is_empty(),
+                    "savanna.initial_producers[{i}].producer_name must not be empty"
+                );
+                ensure!(
+                    reserved_prods != Some(prod_name) && reserved_null != Some(prod_name),
+                    "savanna.initial_producers[{i}].producer_name '{prod_name}' is a reserved system account"
+                );
+                ensure!(
+                    seen_names.insert(prod_name),
+                    "duplicate producer_name '{prod_name}' in savanna.initial_producers"
+                );
+                let label = format!("savanna.initial_producers[{i}].block_signing_key");
+                let signing_key = parse_genesis_public_key(&entry.block_signing_key, spec, &label)?;
+                validate_block_signing_key(&signing_key, &label)?;
+                out.push(single_key_producer(prod_name, signing_key));
+            }
+            out
+        }
+    };
+
+    // 5. Resolve activated protocol features & exact whitelisted WASM intrinsics.
+    let (activated_protocol_features, whitelisted_intrinsics, num_supported_key_types) =
+        resolve_activated_features(savanna.activated_features.as_ref(), spec)?;
+
+    // 6. Construct Savanna genesis block `#1` header, `SavannaBlockHeaderState`, and `SavannaValidState`.
+    let active_schedule = ProducerAuthoritySchedule {
+        version: 1,
+        producers: initial_producers.clone(),
+    };
+    let fin_diff = FinalizerPolicy::default()
+        .create_diff(&active_finalizer_policy)
+        .map_err(|e| anyhow!("failed building genesis finalizer policy diff: {e}"))?;
+    let gen_fin_ext = FinalityExtension {
+        qc_claim: QcClaim {
+            block_num: GENESIS_BLOCK_NUM,
+            is_strong_qc: false,
+        },
+        new_finalizer_policy_diff: Some(fin_diff),
+        new_proposer_policy_diff: None,
+    };
+    let gen_header = BlockHeader {
+        timestamp: genesis_slot,
+        producer: initial_producers[0].producer_name,
+        confirmed: 0,
+        previous: Checksum256::ZERO,
+        transaction_mroot: Checksum256::ZERO,
+        action_mroot: Checksum256::ZERO,
+        schedule_version: 1,
+        new_producers: None,
+        header_extensions: vec![
+            HeaderExtension::Finality(gen_fin_ext)
+                .to_extension()
+                .map_err(|e| anyhow!("failed encoding genesis FinalityExtension: {e}"))?,
+        ],
+    };
+    debug_assert_eq!(gen_header.block_num(), GENESIS_BLOCK_NUM);
+
+    let header_state = SavannaBlockHeaderState::from_savanna_genesis(
+        gen_header,
+        activated_protocol_features.clone(),
+        active_schedule,
+    )
+    .map_err(|e| anyhow!("failed building Savanna genesis block_header_state: {e}"))?;
+
+    let genesis_leaf = FinalityLeafNode::new(
+        GENESIS_BLOCK_NUM,
+        genesis_slot,
+        BlockSlot::ZERO,
+        header_state.strong_digest(),
+        Checksum256::ZERO,
+    );
+    let mut validation_tree = IncrementalMerkleTree::default();
+    validation_tree.append(
+        genesis_leaf
+            .digest()
+            .map_err(|e| anyhow!("failed hashing genesis FinalityLeafNode: {e}"))?,
+    );
+    let valid_state = SavannaValidState {
+        validation_mroots: vec![validation_tree.root()],
+        validation_tree,
+    };
+
+    Ok(ResolvedGenesis {
+        spring_genesis,
+        spring_genesis_bytes,
+        chain_id,
+        genesis_slot,
+        genesis_slot_time_us,
+        initial_key_str,
+        active_finalizer_policy,
+        initial_producers,
+        activated_protocol_features,
+        whitelisted_intrinsics,
+        num_supported_key_types,
+        header_state,
+        valid_state,
+        spec: spec.clone(),
+    })
+}
+
+fn single_key_producer(producer_name: Name, key: WirePublicKey) -> ProducerAuthority {
+    ProducerAuthority {
+        producer_name,
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight { key, weight: 1 }],
+        }),
+    }
+}
+
+fn spring_config_to_chain_config(c: &SpringChainConfigV0) -> ChainConfig {
+    ChainConfig {
+        max_block_net_usage: c.max_block_net_usage,
+        target_block_net_usage_pct: c.target_block_net_usage_pct,
+        max_transaction_net_usage: c.max_transaction_net_usage,
+        base_per_transaction_net_usage: c.base_per_transaction_net_usage,
+        net_usage_leeway: c.net_usage_leeway,
+        context_free_discount_net_usage_num: c.context_free_discount_net_usage_num,
+        context_free_discount_net_usage_den: c.context_free_discount_net_usage_den,
+        max_block_cpu_usage: c.max_block_cpu_usage,
+        target_block_cpu_usage_pct: c.target_block_cpu_usage_pct,
+        max_transaction_cpu_usage: c.max_transaction_cpu_usage,
+        min_transaction_cpu_usage: c.min_transaction_cpu_usage,
+        max_transaction_lifetime: c.max_transaction_lifetime,
+        deferred_trx_expiration_window: c.deferred_trx_expiration_window,
+        max_transaction_delay: c.max_transaction_delay,
+        max_inline_action_size: c.max_inline_action_size,
+        max_inline_action_depth: c.max_inline_action_depth,
+        max_authority_depth: c.max_authority_depth,
+        max_action_return_value_size: SPRING_DEFAULT_MAX_ACTION_RETURN_VALUE_SIZE,
+    }
+}
+
+fn feature_wasm_mask_bit(feature: ProtocolFeature) -> u32 {
+    match feature {
+        ProtocolFeature::PreactivateFeature => FEAT_PREACTIVATE,
+        ProtocolFeature::GetSender => FEAT_GET_SENDER,
+        ProtocolFeature::WtmsigBlockSignatures => FEAT_WTMSIG_BLOCK_SIGNATURES,
+        ProtocolFeature::ActionReturnValue => FEAT_ACTION_RETURN_VALUE,
+        ProtocolFeature::ConfigurableWasmLimits => FEAT_CONFIGURABLE_WASM_LIMITS,
+        ProtocolFeature::BlockchainParameters => FEAT_BLOCKCHAIN_PARAMETERS,
+        ProtocolFeature::GetCodeHash => FEAT_GET_CODE_HASH,
+        ProtocolFeature::GetBlockNum => FEAT_GET_BLOCK_NUM,
+        ProtocolFeature::CryptoPrimitives => FEAT_CRYPTO_PRIMITIVES,
+        ProtocolFeature::BlsPrimitives => FEAT_BLS_PRIMITIVES,
+        ProtocolFeature::Savanna => FEAT_SAVANNA,
+        _ => 0,
+    }
+}
+
+fn resolve_activated_features(
+    requested: Option<&GenesisActivatedFeatures>,
+    spec: &ChainSpec,
+) -> Result<(BTreeSet<Checksum256>, Vec<String>, u32)> {
+    let alcor_mldsa_digest = alcor_mldsa_verify_feature_digest();
+    let alcor_mldsa_enabled = spec
+        .extensions
+        .custom_features
+        .iter()
+        .any(|f| f == ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
+
+    let mut digests = BTreeSet::new();
+    match requested {
+        None => {
+            for f in ProtocolFeature::ALL {
+                digests.insert(f.default_digest());
+            }
+        }
+        Some(GenesisActivatedFeatures::Preset(preset)) => {
+            let norm = preset.trim();
+            if norm.eq_ignore_ascii_case("all_spring") {
+                for f in ProtocolFeature::ALL {
+                    digests.insert(f.default_digest());
+                }
+            } else {
+                bail!(
+                    "unknown savanna.activated_features preset '{preset}' (expected \"all_spring\" or an array of feature names / 64-char hex digests)"
+                );
+            }
+        }
+        Some(GenesisActivatedFeatures::Explicit(items)) => {
+            for raw in items {
+                let trimmed = raw.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    "empty entry in savanna.activated_features"
+                );
+                let upper = trimmed.to_ascii_uppercase();
+                if let Some(builtin) = ProtocolFeature::from_codename(&upper) {
+                    if let Some(gate) = builtin.custom_feature_gate() {
+                        ensure!(
+                            spec.extensions.custom_features.iter().any(|c| c == gate),
+                            "protocol feature '{}' requires custom_features gate '{gate}' in ChainSpec '{}'",
+                            builtin.codename(),
+                            spec.network.name
+                        );
+                    }
+                    digests.insert(builtin.default_digest());
+                } else if upper == "ALCOR_MLDSA_VERIFY" || upper == "MLDSA_VERIFY" {
+                    ensure!(
+                        alcor_mldsa_enabled,
+                        "protocol feature '{trimmed}' requires custom_features gate '{ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE}' in ChainSpec '{}'",
+                        spec.network.name
+                    );
+                    digests.insert(alcor_mldsa_digest);
+                } else if let Ok(hex_digest) = Checksum256::from_str(trimmed) {
+                    if let Some(builtin) = ProtocolFeature::from_default_digest(&hex_digest)
+                        && let Some(gate) = builtin.custom_feature_gate()
+                    {
+                        ensure!(
+                            spec.extensions.custom_features.iter().any(|c| c == gate),
+                            "protocol feature '{}' ({hex_digest}) requires custom_features gate '{gate}' in ChainSpec '{}'",
+                            builtin.codename(),
+                            spec.network.name
+                        );
+                    }
+                    if hex_digest == alcor_mldsa_digest {
+                        ensure!(
+                            alcor_mldsa_enabled,
+                            "protocol feature digest '{hex_digest}' (alcor_mldsa_verify) requires custom_features gate '{ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE}' in ChainSpec '{}'",
+                            spec.network.name
+                        );
+                    }
+                    digests.insert(hex_digest);
+                } else {
+                    bail!(
+                        "unrecognized protocol feature '{raw}' in savanna.activated_features \
+                         (expected a Spring codename such as SAVANNA / PREACTIVATE_FEATURE or a 64-char hex digest)"
+                    );
+                }
+            }
+            ensure!(
+                digests.contains(&ProtocolFeature::Savanna.default_digest()),
+                "savanna.activated_features must include SAVANNA for Savanna genesis (or omit / use \"all_spring\")"
+            );
+            ensure!(
+                digests.contains(&ProtocolFeature::PreactivateFeature.default_digest()),
+                "savanna.activated_features must include PREACTIVATE_FEATURE for Savanna genesis (or omit / use \"all_spring\")"
+            );
+        }
+    }
+
+    let mut wasm_mask = 0u32;
+    let mut has_webauthn = false;
+    for digest in &digests {
+        if let Some(f) = ProtocolFeature::from_default_digest(digest) {
+            wasm_mask |= feature_wasm_mask_bit(f);
+            if f == ProtocolFeature::WebauthnKey {
+                has_webauthn = true;
+            }
+        }
+    }
+
+    let mut whitelisted: Vec<String> = whitelisted_intrinsics_for_mask(wasm_mask)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for custom in &spec.extensions.custom_intrinsics {
+        if !whitelisted.iter().any(|existing| existing == custom) {
+            whitelisted.push(custom.clone());
+        }
+    }
+    if alcor_mldsa_enabled
+        && digests.contains(&alcor_mldsa_digest)
+        && !whitelisted.iter().any(|e| e == "mldsa_verify")
+    {
+        whitelisted.push("mldsa_verify".to_owned());
+    }
+
+    // Must exceed the highest enabled `WirePublicKey::key_type_tag()` (`0=K1..9=FNDSA1024`) so
+    // `host_adapter` accepts all key types enabled by `spec`.
+    let num_supported_key_types = if spec.supports_key_type("FNDSA1024") {
+        10
+    } else if spec.supports_key_type("FNDSA512") {
+        9
+    } else if spec.supports_key_type("MLDSA65") {
+        8
+    } else if spec.supports_key_type("LMS") {
+        7
+    } else if spec.supports_key_type("MLDSA") {
+        6
+    } else if spec.supports_key_type("ED") {
+        5
+    } else if spec.supports_key_type("EM") {
+        4
+    } else if has_webauthn {
+        3
+    } else {
+        2
+    };
+
+    Ok((digests, whitelisted, num_supported_key_types))
+}
+
+/// Encodes `(SavannaBlockHeaderState, SavannaValidState)` into exact Spring v8
+/// `eosio::chain::block_state` (`snapshot_block_state_data_v8`) wire bytes.
+pub fn encode_v8_block_state_bytes(
+    header_state: &SavannaBlockHeaderState,
+    valid_state: &SavannaValidState,
+) -> Result<Vec<u8>> {
+    let bs = header_state.to_bootstrap();
+    let mut w = FcWriter::new();
+    let err = |e: antelope_primitives::CodecError| anyhow!("encode v8 block_state: {e}");
+
+    false.fc_encode(&mut w).map_err(err)?; // no legacy bs_l
+    true.fc_encode(&mut w).map_err(err)?; // has savanna bs
+    bs.block_id.fc_encode(&mut w).map_err(err)?;
+    bs.header.fc_encode(&mut w).map_err(err)?;
+    let feats: Vec<Checksum256> = bs.activated_protocol_features.into_iter().collect();
+    Some(feats).fc_encode(&mut w).map_err(err)?;
+    bs.core.fc_encode(&mut w).map_err(err)?;
+    Some(bs.active_finalizer_policy)
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    Some(bs.active_proposer_policy)
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.latest_proposed_proposer_policy
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.latest_pending_proposer_policy
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    let proposed_wrapped: Vec<(u32, Option<FinalizerPolicy>)> = bs
+        .proposed_finalizer_policies
+        .into_iter()
+        .map(|(bn, pol)| (bn, Some(pol)))
+        .collect();
+    proposed_wrapped.fc_encode(&mut w).map_err(err)?;
+    let pending_wrapped = bs.pending_finalizer_policy.map(|(bn, pol)| (bn, Some(pol)));
+    pending_wrapped.fc_encode(&mut w).map_err(err)?;
+    bs.latest_qc_claim_block_active_finalizer_policy
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.finalizer_policy_generation
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.last_pending_finalizer_policy_digest
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.last_pending_finalizer_policy_start_timestamp
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    true.fc_encode(&mut w).map_err(err)?; // has valid_t
+    valid_state
+        .validation_tree
+        .mask
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    valid_state
+        .validation_tree
+        .trees
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    valid_state
+        .validation_mroots
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    Ok(w.into_bytes())
+}
+
+fn frontend_wasm_config_to_state(w: &FrontendWasmConfig) -> StateWasmConfig {
+    StateWasmConfig {
+        max_mutable_global_bytes: w.max_mutable_global_bytes,
+        max_table_elements: w.max_table_elements,
+        max_section_elements: w.max_section_elements,
+        max_linear_memory_init: w.max_linear_memory_init,
+        max_func_local_bytes: w.max_func_local_bytes,
+        max_nested_structures: w.max_nested_structures,
+        max_symbol_bytes: w.max_symbol_bytes,
+        max_module_bytes: w.max_module_bytes,
+        max_code_bytes: w.max_code_bytes,
+        max_pages: w.max_pages,
+        max_call_depth: w.max_call_depth,
+    }
+}
+
+fn single_key_authority(key: WirePublicKey) -> Authority {
+    Authority {
+        threshold: 1,
+        keys: vec![KeyWeight { key, weight: 1 }],
+        accounts: Vec::new(),
+        waits: Vec::new(),
+    }
+}
+
+/// Spring's unsatisfiable null authority (`threshold = 1`, zero factors: `0 < 1`).
+///
+/// Never uses `threshold = 0`, which `AuthorityChecker` treats as unconditionally satisfied.
+fn unsatisfiable_authority() -> Authority {
+    Authority {
+        threshold: 1,
+        keys: Vec::new(),
+        accounts: Vec::new(),
+        waits: Vec::new(),
+    }
+}
+
+fn seed_account<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    name: Name,
+    creation_slot: u32,
+    last_updated_us: i64,
+    owner_auth: Authority,
+    active_auth: Authority,
+    privileged: bool,
+) -> Result<()> {
+    state.put_account(&AccountRow {
+        name: name.as_u64(),
+        creation_date: creation_slot,
+        abi: Vec::new(),
+    })?;
+    state.put_account_metadata(&AccountMetadataRow {
+        name: name.as_u64(),
+        recv_sequence: 0,
+        auth_sequence: 0,
+        code_sequence: 0,
+        abi_sequence: 0,
+        code_hash: [0u8; 32],
+        last_code_update: 0,
+        flags: if privileged {
+            ACCOUNT_FLAG_PRIVILEGED
+        } else {
+            0
+        },
+        vm_type: 0,
+        vm_version: 0,
+    })?;
+    let owner_perm = well_known_name("owner").as_u64();
+    let active_perm = well_known_name("active").as_u64();
+    for (perm, parent, auth) in [
+        (owner_perm, 0u64, owner_auth),
+        (active_perm, owner_perm, active_auth),
+    ] {
+        put_chain_permission(
+            state,
+            &ChainPermissionRow {
+                owner: name.as_u64(),
+                name: perm,
+                parent,
+                last_updated: last_updated_us,
+                last_used: 0,
+                auth,
+            },
+        )
+        .map_err(|e| anyhow!("failed writing genesis permission for {name}: {e}"))?;
+        state.put_permission_usage(name.as_u64(), perm, 0)?;
+    }
+    state.put_resource_limits(&ResourceLimitsRow {
+        owner: name.as_u64(),
+        net_weight: -1,
+        cpu_weight: -1,
+        ram_bytes: -1,
+    })?;
+    state.put_resource_usage(&ResourceUsageRow {
+        owner: name.as_u64(),
+        net_usage: UsageAccumulator {
+            last_ordinal: 0,
+            value_ex: 0,
+            consumed: 0,
+        },
+        cpu_usage: UsageAccumulator {
+            last_ordinal: 0,
+            value_ex: 0,
+            consumed: 0,
+        },
+        ram_usage: 0,
+    })?;
+    Ok(())
+}
+
+/// Populates every required Spring v8 Savanna chainbase table into `state` for genesis block `#1`.
+pub fn seed_genesis_chain_state<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    genesis: &ResolvedGenesis,
+) -> Result<()> {
+    let raw_bs = encode_v8_block_state_bytes(&genesis.header_state, &genesis.valid_state)?;
+    state.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)?;
+
+    let chain_cfg = spring_config_to_chain_config(&genesis.spring_genesis.initial_configuration);
+    state.put_global_property(&GlobalPropertyRow {
+        proposed_schedule_block_num: None,
+        proposed_schedule: StateProducerAuthoritySchedule {
+            version: 0,
+            producers: Vec::new(),
+        },
+        configuration: chain_cfg,
+        chain_id: *genesis.chain_id.as_bytes(),
+        wasm_configuration: frontend_wasm_config_to_state(&FrontendWasmConfig::SPRING_DEFAULT),
+    })?;
+
+    state.put_dynamic_global_property(&DynamicGlobalPropertyRow {
+        global_action_sequence: 0,
+    })?;
+
+    state.put_protocol_state(&ProtocolStateRow {
+        activated_protocol_features: genesis
+            .activated_protocol_features
+            .iter()
+            .map(|d| ActivatedProtocolFeature {
+                feature_digest: *d.as_bytes(),
+                activation_block_num: GENESIS_BLOCK_NUM,
+            })
+            .collect(),
+        preactivated_protocol_features: Vec::new(),
+        whitelisted_intrinsics: genesis.whitelisted_intrinsics.clone(),
+        num_supported_key_types: genesis.num_supported_key_types,
+    })?;
+
+    state.put_block_summary(
+        (GENESIS_BLOCK_NUM & 0xFFFF) as u16,
+        &BlockSummaryRow {
+            block_id: *genesis.genesis_block_id().as_bytes(),
+        },
+    )?;
+
+    // Exact Spring elastic resource limits matching `sync_resource_limits_block_parameters`.
+    let interval_ms = genesis.spec.timing.block_interval_ms.max(1);
+    let periods = u32::try_from(60_000u64 / interval_ms).unwrap_or(120).max(1);
+    let account_window = u32::try_from((24 * 3_600 * 1_000u64) / interval_ms)
+        .unwrap_or(172_800)
+        .max(1);
+    let contract_rate = Ratio {
+        numerator: 99,
+        denominator: 100,
+    };
+    let expand_rate = Ratio {
+        numerator: 1_000,
+        denominator: 999,
+    };
+    let rl_cfg = ResourceLimitsConfigRow {
+        cpu_limit_parameters: ElasticLimitParameters {
+            target: eos_percent(
+                u64::from(chain_cfg.max_block_cpu_usage),
+                chain_cfg.target_block_cpu_usage_pct,
+            ),
+            max: u64::from(chain_cfg.max_block_cpu_usage),
+            periods,
+            max_multiplier: 1_000,
+            contract_rate,
+            expand_rate,
+        },
+        net_limit_parameters: ElasticLimitParameters {
+            target: eos_percent(
+                chain_cfg.max_block_net_usage,
+                chain_cfg.target_block_net_usage_pct,
+            ),
+            max: chain_cfg.max_block_net_usage,
+            periods,
+            max_multiplier: 1_000,
+            contract_rate,
+            expand_rate,
+        },
+        account_cpu_usage_average_window: account_window,
+        account_net_usage_average_window: account_window,
+    };
+    state.put_resource_limits_config(&rl_cfg)?;
+
+    state.put_resource_limits_state(&ResourceLimitsStateRow {
+        average_block_net_usage: UsageAccumulator {
+            last_ordinal: 0,
+            value_ex: 0,
+            consumed: 0,
+        },
+        average_block_cpu_usage: UsageAccumulator {
+            last_ordinal: 0,
+            value_ex: 0,
+            consumed: 0,
+        },
+        pending_net_usage: 0,
+        pending_cpu_usage: 0,
+        total_net_weight: 0,
+        total_cpu_weight: 0,
+        total_ram_bytes: 0,
+        virtual_net_limit: chain_cfg.max_block_net_usage,
+        virtual_cpu_limit: u64::from(chain_cfg.max_block_cpu_usage),
+    })?;
+
+    // Seed system account (`eosio`) with `ACCOUNT_FLAG_PRIVILEGED` and `initial_key`,
+    // plus Spring's standard `eosio.prods` / `eosio.null` system accounts and any distinct
+    // `savanna.initial_producers` accounts.
+    let creation_slot = genesis.genesis_slot.as_u32();
+    let last_updated_us = genesis.genesis_slot_time_us;
+    let mut seeded = HashSet::new();
+
+    let system_account = genesis.spec.identity.system_account;
+    let sys_auth = single_key_authority(genesis.spring_genesis.initial_key.clone());
+    seed_account(
+        state,
+        system_account,
+        creation_slot,
+        last_updated_us,
+        sys_auth.clone(),
+        sys_auth,
+        true,
+    )?;
+    seeded.insert(system_account);
+
+    let active_perm_name = well_known_name("active");
+    if let Ok(prods_name) = Name::from_str(&format!(
+        "{}prods",
+        genesis.spec.identity.system_account_prefix
+    )) && !prods_name.is_empty()
+        && seeded.insert(prods_name)
+    {
+        let n = genesis.initial_producers.len() as u32;
+        let threshold = (n * 2) / 3 + 1;
+        let mut accounts: Vec<PermissionLevelWeight> = genesis
+            .initial_producers
+            .iter()
+            .map(|p| PermissionLevelWeight {
+                permission: PermissionLevel {
+                    actor: p.producer_name,
+                    permission: active_perm_name,
+                },
+                weight: 1,
+            })
+            .collect();
+        accounts.sort_by_key(|a| (a.permission.actor, a.permission.permission));
+        let prods_active_auth = Authority {
+            threshold,
+            keys: Vec::new(),
+            accounts,
+            waits: Vec::new(),
+        };
+        seed_account(
+            state,
+            prods_name,
+            creation_slot,
+            last_updated_us,
+            unsatisfiable_authority(),
+            prods_active_auth,
+            false,
+        )?;
+    }
+
+    if let Ok(null_name) = Name::from_str(&format!(
+        "{}null",
+        genesis.spec.identity.system_account_prefix
+    )) && !null_name.is_empty()
+        && seeded.insert(null_name)
+    {
+        seed_account(
+            state,
+            null_name,
+            creation_slot,
+            last_updated_us,
+            unsatisfiable_authority(),
+            unsatisfiable_authority(),
+            false,
+        )?;
+    }
+
+    for prod in &genesis.initial_producers {
+        if !seeded.insert(prod.producer_name) {
+            continue;
+        }
+        let prod_key = match &prod.authority {
+            BlockSigningAuthority::V0(v0) => v0
+                .keys
+                .first()
+                .map(|kw| kw.key.clone())
+                .unwrap_or_else(|| genesis.spring_genesis.initial_key.clone()),
+        };
+        let auth = single_key_authority(prod_key);
+        seed_account(
+            state,
+            prod.producer_name,
+            creation_slot,
+            last_updated_us,
+            auth.clone(),
+            auth,
+            false,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Builds the exact 25-section Spring v8 Savanna genesis snapshot in memory using the shared
+/// deterministic builder, verifying that [`SavannaChainController`] initializes cleanly from it.
+pub fn build_genesis_v8_snapshot_bytes(
+    genesis: &ResolvedGenesis,
+) -> Result<(Vec<u8>, SnapshotExportSummary)> {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    seed_genesis_chain_state(&mut state, genesis)?;
+
+    // Self-verify that the seeded genesis state initializes `SavannaChainController` cleanly
+    // and that the controller's v8 block_state encoding matches bit-for-bit.
+    let mut spec_with_cid = genesis.spec.clone();
+    spec_with_cid.network.chain_id = genesis.chain_id;
+    let ctrl = SavannaChainController::from_chain_state(spec_with_cid, state)
+        .context("internal error: seeded Savanna genesis state failed controller validation")?;
+    let expected_bs = ctrl
+        .encode_v8_block_state_bytes()
+        .context("internal error: re-encoding genesis v8 block_state failed")?;
+    let stored_bs = ctrl
+        .state()
+        .get_block_state_raw()?
+        .ok_or_else(|| anyhow!("internal error: missing genesis block_state"))?;
+    ensure!(
+        expected_bs == stored_bs,
+        "internal error: seeded genesis v8 block_state diverged from controller encoding"
+    );
+
+    let mut out = Vec::with_capacity(2 * 1024 * 1024 + 64 * 1024);
+    let summary = ctrl
+        .state()
+        .export_to_v8_snapshot_writer(&mut out)
+        .context("failed serializing Spring v8 genesis snapshot")?;
+    Ok((out, summary))
+}
+
+fn sha256_file(path: &Path) -> Result<(Checksum256, u64)> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed opening {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("failed reading {} for SHA-256", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((Checksum256::from_bytes(digest), total))
+}
+
+/// Atomically writes a Spring v8 Savanna genesis snapshot (`.bin` or `.bin.gz`) to `out_path`
+/// via sibling temp file + `sync_all` + atomic rename, returning full operator metadata including
+/// the on-disk `snapshot_sha256` suitable for `[chain].snapshot_sha256`.
+pub fn write_genesis_v8_snapshot_atomic(
+    genesis: &ResolvedGenesis,
+    out_path: &Path,
+) -> Result<InitGenesisReport> {
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("zst" | "zstd")) {
+        bail!(
+            "unsupported snapshot export extension '.{}' for {}: use .bin (uncompressed) or .bin.gz (gzip)",
+            ext.unwrap_or_default(),
+            out_path.display()
+        );
+    }
+    let is_gz = ext.as_deref() == Some("gz");
+
+    let (raw_bytes, summary) = build_genesis_v8_snapshot_bytes(genesis)?;
+
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed creating snapshot directory {}", parent.display()))?;
+
+    let file_name = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("genesis.bin");
+    let seq = GENESIS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".tmp-{}-{seq}-{file_name}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let file = File::create(&tmp_path).with_context(|| {
+            format!("failed creating temporary snapshot {}", tmp_path.display())
+        })?;
+        if is_gz {
+            let mut gz = GzEncoder::new(BufWriter::new(file), Compression::fast());
+            gz.write_all(&raw_bytes)?;
+            let mut buf_w = gz.finish()?;
+            buf_w.flush()?;
+            buf_w.get_ref().sync_all()?;
+        } else {
+            let mut buf_w = BufWriter::new(file);
+            buf_w.write_all(&raw_bytes)?;
+            buf_w.flush()?;
+            buf_w.get_ref().sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let (file_sha256, file_bytes) = match sha256_file(&tmp_path) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(rename_err) = fs::rename(&tmp_path, out_path) {
+        if out_path.exists() {
+            let _ = fs::remove_file(out_path);
+            if let Err(retry_err) = fs::rename(&tmp_path, out_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(retry_err).with_context(|| {
+                    format!(
+                        "failed atomically renaming {} -> {}",
+                        tmp_path.display(),
+                        out_path.display()
+                    )
+                });
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(rename_err).with_context(|| {
+                format!(
+                    "failed atomically renaming {} -> {}",
+                    tmp_path.display(),
+                    out_path.display()
+                )
+            });
+        }
+    }
+    let _ = sync_dir(parent);
+
+    Ok(InitGenesisReport {
+        snapshot_out: out_path.to_path_buf(),
+        chain_id: genesis.chain_id.to_string(),
+        genesis_block_num: GENESIS_BLOCK_NUM,
+        genesis_block_id: genesis.genesis_block_id().to_string(),
+        genesis_timestamp: format_time_point_us(genesis.genesis_slot_time_us),
+        genesis_slot: genesis.genesis_slot.as_u32(),
+        initial_key: genesis.initial_key_str.clone(),
+        initial_producers: genesis
+            .initial_producers
+            .iter()
+            .map(|p| p.producer_name.to_string())
+            .collect(),
+        finalizer_count: genesis.active_finalizer_policy.finalizers.len(),
+        finalizer_threshold: genesis.active_finalizer_policy.threshold,
+        finalizer_total_weight: genesis.finalizer_total_weight(),
+        activated_features_count: genesis.activated_protocol_features.len(),
+        whitelisted_intrinsics_count: genesis.whitelisted_intrinsics.len(),
+        snapshot_sha256: file_sha256.to_string(),
+        uncompressed_sha256: summary.uncompressed_sha256.to_string(),
+        file_bytes,
+        uncompressed_bytes: summary.uncompressed_bytes,
+        total_rows: summary.total_rows_written,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use antelope_chain::ChainController;
+    use antelope_crypto::{
+        PrivateKey, bls_public_key_from_secret, bls_public_key_to_str, bls_secret_key_from_seed,
+        format_ecdsa_public_key,
+    };
+    use antelope_primitives::{ForkExtensions, IdentitySpec, NetworkSpec, TimingSpec};
+    use antelope_snapshot::{SnapshotSource, SnapshotVersion};
+    use antelope_state::SnapshotInput;
+
+    use crate::bootstrap::{SnapshotBootstrapOptions, load_snapshot_bootstrap_with_options};
+
+    fn test_spec() -> ChainSpec {
+        ChainSpec {
+            network: NetworkSpec {
+                name: "test-savanna".to_owned(),
+                chain_id: Checksum256([0x11; 32]),
+            },
+            timing: TimingSpec::ANTELOPE_500MS,
+            identity: IdentitySpec {
+                system_account: Name::from_str("eosio").unwrap(),
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: ForkExtensions::default(),
+        }
+    }
+
+    fn det_k1(seed: u8) -> (PrivateKey, String) {
+        let sk = PrivateKey::from_k1_bytes([seed; 32]).unwrap();
+        let pk = format_ecdsa_public_key(&sk.public_key()).unwrap();
+        (sk, pk)
+    }
+
+    fn det_bls(seed: u8) -> String {
+        let sk = bls_secret_key_from_seed(&[seed; 32]).unwrap();
+        let pk = bls_public_key_from_secret(&sk).unwrap();
+        bls_public_key_to_str(&pk)
+    }
+
+    #[test]
+    fn iso8601_timestamp_parser_exact_utc_microseconds() {
+        assert_eq!(
+            parse_iso8601_to_us("2000-01-01T00:00:00.000").unwrap(),
+            946_684_800_000_000
+        );
+        assert_eq!(
+            parse_iso8601_to_us("2000-01-01T00:00:00.500Z").unwrap(),
+            946_684_800_500_000
+        );
+        assert_eq!(
+            parse_iso8601_to_us("2024-02-29T23:59:59.123456Z").unwrap(),
+            parse_iso8601_to_us("2024-02-29T23:59:59.123456+00:00").unwrap()
+        );
+        assert_eq!(
+            parse_iso8601_to_us("2026-12-10T00:00:00").unwrap(),
+            parse_iso8601_to_us("2026-12-10T00:00:00.000Z").unwrap()
+        );
+        // Non-leap Feb 29 rejected.
+        assert!(parse_iso8601_to_us("2025-02-29T00:00:00.000").is_err());
+        // >6 fractional digits rejected.
+        assert!(parse_iso8601_to_us("2026-12-10T00:00:00.1234567").is_err());
+    }
+
+    #[test]
+    fn canonical_chain_id_matches_spring_and_ignores_savanna_section() {
+        let spec = test_spec();
+        let (sk, pk_str) = det_k1(0x42);
+        let bls_a = det_bls(0x11);
+        let bls_b = det_bls(0x22);
+        let bls_c = det_bls(0x33);
+
+        let expected_spring = SpringGenesisState {
+            initial_timestamp_us: parse_iso8601_to_us("2026-12-10T00:00:00.000").unwrap(),
+            initial_key: sk.public_key(),
+            initial_configuration: SpringChainConfigV0::default(),
+        };
+        let expected_chain_id = expected_spring.compute_chain_id().unwrap();
+
+        let json_plain = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}",
+                "initial_configuration": {{
+                    "max_block_net_usage": 1048576,
+                    "target_block_net_usage_pct": 1000,
+                    "max_transaction_net_usage": 524288,
+                    "base_per_transaction_net_usage": 12,
+                    "net_usage_leeway": 500,
+                    "context_free_discount_net_usage_num": 20,
+                    "context_free_discount_net_usage_den": 100,
+                    "max_block_cpu_usage": 200000,
+                    "target_block_cpu_usage_pct": 1000,
+                    "max_transaction_cpu_usage": 150000,
+                    "min_transaction_cpu_usage": 100,
+                    "max_transaction_lifetime": 3600,
+                    "deferred_trx_expiration_window": 600,
+                    "max_transaction_delay": 3888000,
+                    "max_inline_action_size": 524288,
+                    "max_inline_action_depth": 4,
+                    "max_authority_depth": 6
+                }}
+            }}"#
+        );
+
+        let json_with_savanna = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000Z",
+                "initial_key": "{pk_str}",
+                "savanna": {{
+                    "initial_finalizers": [
+                        {{ "description": "alpha", "weight": 2, "public_key": "{bls_a}" }},
+                        {{ "description": "beta", "weight": 2, "public_key": "{bls_b}" }},
+                        {{ "description": "gamma", "weight": 1, "public_key": "{bls_c}" }}
+                    ],
+                    "finalizer_threshold": 4,
+                    "initial_producers": [
+                        {{ "producer_name": "proda", "block_signing_key": "{pk_str}" }}
+                    ],
+                    "activated_features": ["PREACTIVATE_FEATURE", "SAVANNA"]
+                }}
+            }}"#
+        );
+
+        let resolved_plain =
+            parse_and_resolve_genesis_str(&json_plain, &spec, std::slice::from_ref(&bls_a))
+                .expect("resolve plain genesis with --finalizer-key");
+        let resolved_savanna = parse_and_resolve_genesis_str(&json_with_savanna, &spec, &[])
+            .expect("resolve genesis with savanna section");
+
+        assert_eq!(resolved_plain.chain_id, expected_chain_id);
+        assert_eq!(resolved_savanna.chain_id, expected_chain_id);
+        assert_eq!(
+            resolved_plain.spring_genesis_bytes,
+            resolved_savanna.spring_genesis_bytes
+        );
+        assert_eq!(resolved_savanna.active_finalizer_policy.finalizers.len(), 3);
+        assert_eq!(resolved_savanna.active_finalizer_policy.threshold, 4);
+        assert_eq!(resolved_savanna.finalizer_total_weight(), 5);
+        assert_eq!(resolved_plain.activated_protocol_features.len(), 23);
+        assert_eq!(resolved_plain.whitelisted_intrinsics.len(), 197);
+        assert_eq!(resolved_savanna.activated_protocol_features.len(), 2);
+    }
+
+    #[test]
+    fn missing_finalizer_keys_fails_closed_with_actionable_error() {
+        let spec = test_spec();
+        let (_, pk_str) = det_k1(0x55);
+        let json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}"
+            }}"#
+        );
+        let err = parse_and_resolve_genesis_str(&json, &spec, &[])
+            .expect_err("missing finalizers must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("savanna.initial_finalizers"), "got: {msg}");
+        assert!(msg.contains("--finalizer-key"), "got: {msg}");
+        assert!(msg.contains("keygen --type bls"), "got: {msg}");
+    }
+
+    #[test]
+    fn cli_finalizer_key_override_replaces_json_finalizers() {
+        let spec = test_spec();
+        let (_, pk_str) = det_k1(0x56);
+        let bls_json = det_bls(0x10);
+        let bls_cli_1 = det_bls(0x20);
+        let bls_cli_2 = det_bls(0x30);
+        let bls_cli_3 = det_bls(0x40);
+        let json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}",
+                "savanna": {{
+                    "initial_finalizers": [
+                        {{ "description": "old", "weight": 1, "public_key": "{bls_json}" }}
+                    ],
+                    "finalizer_threshold": 1
+                }}
+            }}"#
+        );
+        let resolved = parse_and_resolve_genesis_str(
+            &json,
+            &spec,
+            &[bls_cli_1.clone(), bls_cli_2.clone(), bls_cli_3.clone()],
+        )
+        .expect("cli override succeeds");
+        assert_eq!(resolved.active_finalizer_policy.finalizers.len(), 3);
+        assert_eq!(resolved.active_finalizer_policy.threshold, 3);
+        assert_eq!(
+            resolved.active_finalizer_policy.finalizers[0].description,
+            "fin-0"
+        );
+        assert_eq!(
+            bls_public_key_to_str(&resolved.active_finalizer_policy.finalizers[0].public_key),
+            bls_cli_1
+        );
+    }
+
+    #[test]
+    fn v8_snapshot_roundtrips_through_snapshot_reader_bootstrap_and_chain_state() {
+        let spec = test_spec();
+        let (_, pk_str) = det_k1(0x77);
+        let bls_pk = det_bls(0x88);
+        let json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}",
+                "savanna": {{
+                    "initial_finalizers": [
+                        {{ "description": "fin-0", "weight": 1, "public_key": "{bls_pk}" }}
+                    ]
+                }}
+            }}"#
+        );
+        let resolved = parse_and_resolve_genesis_str(&json, &spec, &[]).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        for fname in ["genesis.bin", "genesis.bin.gz"] {
+            let out_path = tmp.path().join(fname);
+            let report = write_genesis_v8_snapshot_atomic(&resolved, &out_path).unwrap();
+            assert_eq!(report.genesis_block_num, 1);
+            assert_eq!(report.chain_id, resolved.chain_id.to_string());
+            assert_eq!(report.finalizer_count, 1);
+            assert_eq!(report.finalizer_threshold, 1);
+            assert_eq!(report.activated_features_count, 23);
+            assert_eq!(report.whitelisted_intrinsics_count, 197);
+
+            // 1. Verify `antelope-snapshot` reader decodes header & sections.
+            let mut frame_reader = antelope_snapshot::stream::SnapshotFrameReader::open(
+                SnapshotSource::Path(&out_path),
+                false,
+            )
+            .unwrap();
+            assert_eq!(frame_reader.version(), SnapshotVersion::V8);
+            let mut section_count = 0usize;
+            while let Some(frame) = frame_reader.next_section().unwrap() {
+                frame_reader
+                    .section_stream(&frame)
+                    .skip_remaining()
+                    .unwrap();
+                section_count += 1;
+            }
+            assert_eq!(section_count, 24); // 24 sections after chain_snapshot_header = 25 total
+
+            // 2. Verify `bootstrap::load_snapshot_bootstrap_with_options` with pinned SHA-256 + chain_id.
+            let pinned_sha: Checksum256 = report.snapshot_sha256.parse().unwrap();
+            let loaded = load_snapshot_bootstrap_with_options(
+                &out_path,
+                &SnapshotBootstrapOptions {
+                    allow_insecure_http: false,
+                    expected_sha256: Some(pinned_sha),
+                    expected_chain_id: Some(resolved.chain_id),
+                },
+            )
+            .unwrap();
+            assert_eq!(loaded.snapshot_version, SnapshotVersion::V8);
+            assert_eq!(loaded.state.block_num(), 1);
+            assert_eq!(loaded.state.block_id(), resolved.genesis_block_id());
+            assert_eq!(loaded.snapshot_chain_id, Some(resolved.chain_id));
+
+            // 3. Verify `ChainState::load_from_v8_snapshot` + `SavannaChainController`.
+            let mut imported = ChainState::new_in_memory(ReversibleLimits::default());
+            let load_summary = imported
+                .load_from_v8_snapshot(SnapshotInput::Path(&out_path))
+                .unwrap();
+            assert_eq!(load_summary.version, 8);
+            assert_eq!(load_summary.head_block_num, Some(1));
+            let eosio_acct = imported
+                .get_account(Name::from_str("eosio").unwrap().as_u64())
+                .unwrap()
+                .expect("eosio account seeded");
+            assert_eq!(eosio_acct.creation_date, resolved.genesis_slot.as_u32());
+            let eosio_meta = imported
+                .get_account_metadata(Name::from_str("eosio").unwrap().as_u64())
+                .unwrap()
+                .expect("eosio metadata seeded");
+            assert_eq!(
+                eosio_meta.flags & ACCOUNT_FLAG_PRIVILEGED,
+                ACCOUNT_FLAG_PRIVILEGED
+            );
+
+            let mut run_spec = spec.clone();
+            run_spec.network.chain_id = resolved.chain_id;
+            let ctrl = SavannaChainController::from_chain_state(run_spec, imported).unwrap();
+            assert_eq!(ctrl.head().block_num, 1);
+            assert_eq!(ctrl.head().block_id, resolved.genesis_block_id());
+            assert_eq!(ctrl.chain_id(), resolved.chain_id);
+        }
+    }
+
+    #[test]
+    fn rejects_zst_export_extension_and_invalid_activated_features() {
+        let spec = test_spec();
+        let (_, pk_str) = det_k1(0x99);
+        let bls_pk = det_bls(0xaa);
+        let bad_features = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}",
+                "savanna": {{
+                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}],
+                    "activated_features": ["PREACTIVATE_FEATURE"]
+                }}
+            }}"#
+        );
+        assert!(parse_and_resolve_genesis_str(&bad_features, &spec, &[]).is_err());
+
+        let ok_json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}",
+                "savanna": {{
+                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
+                }}
+            }}"#
+        );
+        let resolved = parse_and_resolve_genesis_str(&ok_json, &spec, &[]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            write_genesis_v8_snapshot_atomic(&resolved, &tmp.path().join("g.bin.zst")).is_err()
+        );
+    }
+
+    #[test]
+    fn reserved_null_and_prods_owner_authorities_are_strictly_unsatisfiable() {
+        let spec = test_spec();
+        let (init_key, pk_str) = det_k1(0x21);
+        let bls_pk = det_bls(0x22);
+        let json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{pk_str}",
+                "savanna": {{
+                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
+                }}
+            }}"#
+        );
+        let resolved = parse_and_resolve_genesis_str(&json, &spec, &[]).unwrap();
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_genesis_chain_state(&mut state, &resolved).unwrap();
+
+        let lookup = antelope_chain::StatePermissionLookup(&state);
+        let empty_keys = BTreeSet::new();
+        let empty_perms = BTreeSet::new();
+        let mut empty_checker =
+            antelope_chain::AuthorityChecker::new(&lookup, 6, &empty_keys, &empty_perms, 0);
+
+        for (acct, perm) in [
+            ("eosio.prods", "owner"),
+            ("eosio.null", "owner"),
+            ("eosio.null", "active"),
+            ("eosio", "owner"),
+            ("eosio", "active"),
+            ("eosio.prods", "active"),
+        ] {
+            let level = PermissionLevel {
+                actor: Name::from_str(acct).unwrap(),
+                permission: Name::from_str(perm).unwrap(),
+            };
+            assert!(
+                !empty_checker.satisfied_permission(level),
+                "empty signatures must NEVER satisfy {acct}@{perm}"
+            );
+        }
+
+        // Even with the system initial key provided, `eosio.prods@owner` and `eosio.null@*`
+        // must remain strictly unsatisfiable (matching Spring `create_native_account`).
+        let mut with_init_key = BTreeSet::new();
+        with_init_key.insert(init_key.public_key());
+        let mut key_checker =
+            antelope_chain::AuthorityChecker::new(&lookup, 6, &with_init_key, &empty_perms, 0);
+        for (acct, perm) in [
+            ("eosio.prods", "owner"),
+            ("eosio.null", "owner"),
+            ("eosio.null", "active"),
+        ] {
+            let level = PermissionLevel {
+                actor: Name::from_str(acct).unwrap(),
+                permission: Name::from_str(perm).unwrap(),
+            };
+            assert!(
+                !key_checker.satisfied_permission(level),
+                "system key must NOT satisfy unsatisfiable {acct}@{perm}"
+            );
+        }
+        assert!(key_checker.satisfied_permission(PermissionLevel {
+            actor: Name::from_str("eosio").unwrap(),
+            permission: Name::from_str("owner").unwrap(),
+        }));
+        assert!(key_checker.satisfied_permission(PermissionLevel {
+            actor: Name::from_str("eosio").unwrap(),
+            permission: Name::from_str("active").unwrap(),
+        }));
+        assert!(key_checker.satisfied_permission(PermissionLevel {
+            actor: Name::from_str("eosio.prods").unwrap(),
+            permission: Name::from_str("active").unwrap(),
+        }));
+    }
+
+    #[test]
+    fn rejects_wallet_only_em_ed_block_signing_keys_and_reserved_producer_names() {
+        let mut alcor_spec = test_spec();
+        alcor_spec.extensions.key_types = vec![
+            "K1".into(),
+            "R1".into(),
+            "WA".into(),
+            "BLS".into(),
+            "EM".into(),
+            "ED".into(),
+        ];
+        let (k1_key, k1_str) = det_k1(0x31);
+        let k1_bytes = match k1_key.public_key() {
+            WirePublicKey::K1(b) => b,
+            _ => unreachable!(),
+        };
+        let bls_pk = det_bls(0x32);
+
+        // 1. Direct defense-in-depth check: wallet-only `EM` / `ED` keys must never be accepted as
+        // block-signing keys (even if string key parsers ever add `PUB_EM_` / `PUB_ED_` support).
+        for (wallet_key, label) in [
+            (WirePublicKey::Em(k1_bytes), "EM"),
+            (WirePublicKey::Ed([0x42; 32]), "ED"),
+        ] {
+            let err = validate_block_signing_key(&wallet_key, label).unwrap_err();
+            assert!(
+                err.to_string().contains("wallet-only key type"),
+                "expected wallet-only error for {label}, got: {err}"
+            );
+        }
+        // `K1` block-signing key is accepted.
+        validate_block_signing_key(&WirePublicKey::K1(k1_bytes), "K1").unwrap();
+
+        // 2. `PUB_EM_` / `PUB_ED_` strings fail closed in both `initial_key` and `initial_producers`.
+        for wallet_pk in ["PUB_EM_dummy", "PUB_ED_dummy"] {
+            let doc_default = format!(
+                r#"{{
+                    "initial_timestamp": "2026-12-10T00:00:00.000",
+                    "initial_key": "{wallet_pk}",
+                    "savanna": {{
+                        "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
+                    }}
+                }}"#
+            );
+            assert!(parse_and_resolve_genesis_str(&doc_default, &alcor_spec, &[]).is_err());
+
+            let doc_prod = format!(
+                r#"{{
+                    "initial_timestamp": "2026-12-10T00:00:00.000",
+                    "initial_key": "{k1_str}",
+                    "savanna": {{
+                        "initial_finalizers": [{{ "public_key": "{bls_pk}" }}],
+                        "initial_producers": [{{ "producer_name": "proda", "block_signing_key": "{wallet_pk}" }}]
+                    }}
+                }}"#
+            );
+            assert!(parse_and_resolve_genesis_str(&doc_prod, &alcor_spec, &[]).is_err());
+        }
+
+        // 3. Reserved system accounts (`eosio.prods` / `eosio.null`) rejected as initial producers.
+        for reserved in ["eosio.prods", "eosio.null"] {
+            let doc = format!(
+                r#"{{
+                    "initial_timestamp": "2026-12-10T00:00:00.000",
+                    "initial_key": "{k1_str}",
+                    "savanna": {{
+                        "initial_finalizers": [{{ "public_key": "{bls_pk}" }}],
+                        "initial_producers": [{{ "producer_name": "{reserved}", "block_signing_key": "{k1_str}" }}]
+                    }}
+                }}"#
+            );
+            let err = parse_and_resolve_genesis_str(&doc, &alcor_spec, &[]).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved system account"),
+                "expected reserved account error for {reserved}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn num_supported_key_types_covers_pq_key_tags_and_strict_iso8601_and_finalizer_overrides() {
+        // 1. Strict ISO-8601 width/sign rejection.
+        for bad_ts in [
+            "+999-+1-+1T+0:+0:+0",
+            "2026-1-01T00:00:00",
+            "2026-01-1T00:00:00",
+            "2026-01-01T0:00:00",
+            "2026-01-01T00:+0:00",
+            "-202-01-01T00:00:00",
+        ] {
+            assert!(
+                parse_iso8601_to_us(bad_ts).is_err(),
+                "must reject malformed ISO-8601 timestamp '{bad_ts}'"
+            );
+        }
+
+        // 2. Empty / whitespace `--finalizer-key` override must fail closed.
+        let spec = test_spec();
+        let (_, k1_str) = det_k1(0x41);
+        let bls_pk = det_bls(0x42);
+        let doc = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{k1_str}",
+                "savanna": {{
+                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
+                }}
+            }}"#
+        );
+        for bad_override in [
+            vec!["".to_owned()],
+            vec!["   ".to_owned()],
+            vec![bls_pk.clone(), "".to_owned()],
+        ] {
+            let err = parse_and_resolve_genesis_str(&doc, &spec, &bad_override).unwrap_err();
+            assert!(
+                err.to_string().contains("must not be empty"),
+                "expected empty override error, got: {err}"
+            );
+        }
+
+        // 3. `num_supported_key_types` covers all PQ key types (`MLDSA`..`FNDSA1024`).
+        let cases: &[(&[&str], u32)] = &[
+            (&["K1", "R1", "WA", "BLS"], 3),
+            (&["K1", "R1", "WA", "BLS", "EM"], 4),
+            (&["K1", "R1", "WA", "BLS", "EM", "ED"], 5),
+            (&["K1", "R1", "WA", "BLS", "MLDSA"], 6),
+            (&["K1", "R1", "WA", "BLS", "MLDSA", "LMS"], 7),
+            (&["K1", "R1", "WA", "BLS", "MLDSA65"], 8),
+            (&["K1", "R1", "WA", "BLS", "FNDSA512"], 9),
+            (&["K1", "R1", "WA", "BLS", "FNDSA1024"], 10),
+        ];
+        for &(key_types, expected_count) in cases {
+            let mut pq_spec = test_spec();
+            pq_spec.extensions.key_types = key_types.iter().map(|s| (*s).to_owned()).collect();
+            let resolved = parse_and_resolve_genesis_str(&doc, &pq_spec, &[]).unwrap();
+            assert_eq!(
+                resolved.num_supported_key_types, expected_count,
+                "key_types={key_types:?}"
+            );
+        }
+    }
+}

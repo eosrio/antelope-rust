@@ -4,8 +4,9 @@
 # your target chain spec, bootstrap snapshot, and public/private peer addresses.
 #
 # Precedence: explicit CLI flags override scalar values in this file.
-# Repeatable list flags (`--p2p-peer`, `--p2p-tx-isolated-peer`, `--producer-name`,
-# `--signature-provider`) append after entries listed here with order-preserving deduplication.
+# Repeatable list flags (`--finalizer-key`, `--p2p-peer`, `--p2p-tx-isolated-peer`,
+# `--producer-name`, `--signature-provider`) append after entries listed here with
+# order-preserving deduplication.
 # Relative paths resolve against the current working directory (matching CLI flags).
 # Destructive flags (`--reset-from-snapshot`, `--delete-state-history`) are CLI-only.
 # Structured logging is configured under `[node]` (`log_format`, `log_file`, `status_interval_secs`)
@@ -17,6 +18,11 @@ spec = "specs/alcor-testnet.toml"
 # `--reset-from-snapshot` keeps SHiP history through the snapshot head (use CLI `--delete-state-history` to wipe SHiP).
 # On subsequent restarts with `mdbx` / `redb`, the node resumes automatically from persisted state + `fork_db.dat`.
 snapshot = "snapshots/bootstrap.bin"
+# Or bootstrap a brand-new Savanna chain directly from `genesis.json` instead of `snapshot`
+# (mutually exclusive with `snapshot`, `snapshot_sha256`, and `--reset-from-snapshot`; see
+# `docs/block-production.md` for `antelope-node init-genesis` and the `"savanna"` schema):
+# genesis_json = "genesis.json"
+# genesis_finalizer_keys = ["PUB_BLS_..."]   # Required if `genesis.json` omits `savanna.initial_finalizers`
 # chain_id = "<64-char hex chain ID override>"
 # snapshot_sha256 = "<64-char hex SHA-256 pinning the snapshot>"
 # allow_insecure_http = false
