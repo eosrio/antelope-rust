@@ -69,8 +69,9 @@ pub const DEFAULT_P2P_KEEPALIVE_INTERVAL_MS: u64 = 10_000;
 /// [`DEFAULT_FOLLOWER_VOTE_THREADS`] (`0`) unless explicitly configured.
 pub const DEFAULT_VOTE_THREADS: u16 = 4;
 
-/// Default number of Savanna vote verification threads for pure follower nodes (no producer names
-/// or signature providers configured): `0` disables off-writer peer vote verification and relay.
+/// Default number of Savanna vote verification threads for pure follower nodes (no producer names,
+/// signature providers, or active `[ha_mesh]` configured): `0` disables off-writer peer vote
+/// verification and relay.
 pub const DEFAULT_FOLLOWER_VOTE_THREADS: u16 = 0;
 
 /// Default block production CPU effort percentage (`1..=100`).
@@ -1735,9 +1736,11 @@ pub fn resolve_run_options(
         .p2p_keepalive_interval_ms
         .or(cfg.p2p.keepalive_interval_ms)
         .unwrap_or(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS);
+    let ha_mesh_enabled = cfg.ha_mesh.as_ref().is_some_and(|hm| hm.enabled);
     let is_producer_or_finalizer = !producer_names.is_empty()
         || !signature_providers.is_empty()
-        || signature_provider_file.is_some();
+        || signature_provider_file.is_some()
+        || ha_mesh_enabled;
     let default_vote_threads = if is_producer_or_finalizer {
         DEFAULT_VOTE_THREADS
     } else {
@@ -3087,6 +3090,50 @@ finality_data_history = false
                 .expect("finalizer file defaults")
                 .vote_threads,
             4
+        );
+
+        // HA standby / threshold-BLS validating cosigner (`[ha_mesh] enabled = true`, no local
+        // full `[producer]` keys) must still default to 4 vote verification threads.
+        let ha_standby_toml = format!(
+            "[ha_mesh]\n\
+             enabled = true\n\
+             cluster_id = \"bp-ha\"\n\
+             node_id = \"standby-1\"\n\
+             listen = \"127.0.0.1:19443\"\n\
+             identity_key_file = \"id.key\"\n\
+             state_file = \"ha_state.dat\"\n\
+             threshold_bls_share_file = \"share-1.json\"\n\
+             [[ha_mesh.peers]]\n\
+             id = \"primary\"\n\
+             address = \"127.0.0.1:19444\"\n\
+             public_key = \"ed25519:{}\"\n\
+             [[ha_mesh.peers]]\n\
+             id = \"witness-1\"\n\
+             address = \"127.0.0.1:19445\"\n\
+             public_key = \"ed25519:{}\"\n\
+             role = \"witness\"\n",
+            "11".repeat(32),
+            "22".repeat(32),
+        );
+        let ha_standby =
+            NodeConfigFile::from_toml_str(&ha_standby_toml).expect("valid ha_mesh standby config");
+        assert_eq!(
+            resolve_run_options(Some(ha_standby.clone()), base())
+                .expect("ha_mesh standby defaults")
+                .vote_threads,
+            4
+        );
+        assert_eq!(
+            resolve_run_options(
+                Some(ha_standby),
+                RunCliOverrides {
+                    vote_threads: Some(0),
+                    ..base()
+                },
+            )
+            .expect("explicit 0 on ha_mesh standby")
+            .vote_threads,
+            0
         );
 
         // Explicit override on a pure follower (TOML or CLI) is respected.

@@ -24,7 +24,7 @@ use antelope_chain::{
     AccountQueryInfo, ChainController, ExecutionTier, SavannaChainController, TableIndexKind,
     TableRowsRequest, get_abi_bytes, symbol_code_to_u64,
 };
-use antelope_primitives::{ChainSpec, Checksum256, FcEncode, Name};
+use antelope_primitives::{ChainSpec, Checksum256, FcEncode, Name, TimingSpec};
 use antelope_state::{ChainState, DurabilityMode, FinalizedBackend, SnapshotInput};
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Response, StatusCode};
@@ -1109,9 +1109,9 @@ fn decode_table_rows_with_abi(
     abi_bytes: &[u8],
     table: Name,
     rows_bin: &[Vec<u8>],
+    timing: TimingSpec,
 ) -> Result<Vec<Value>> {
-    let options = rs_abieos::CodecOptions::default()
-        .with_limits(rs_abieos::CodecLimits::default().with_max_duration_ms(Some(500)));
+    let options = crate::abi_codec::codec_options_with_timing(Some(500), timing);
     let mut handle = rs_abieos::AbiHandle::from_bin_with_options(abi_bytes, options)
         .map_err(|e| anyhow!("failed parsing ABI for table '{table}': {e}"))?;
     let table_type = handle
@@ -1224,6 +1224,7 @@ async fn cross_check_table_rows_with_moving_head(
     table_name: Name,
     local_rows_bin: &[Vec<u8>],
     abi_bytes: Option<&[u8]>,
+    timing: TimingSpec,
     max_response_bytes: usize,
     retry_policy: &RpcRetryPolicy,
 ) -> Result<TableCheckOutcome> {
@@ -1259,8 +1260,9 @@ async fn cross_check_table_rows_with_moving_head(
                 .iter()
                 .map(hex::decode)
                 .collect::<std::result::Result<Vec<_>, _>>()
-            && let Ok(local_json) = decode_table_rows_with_abi(abi, table_name, local_rows_bin)
-            && let Ok(ref_json) = decode_table_rows_with_abi(abi, table_name, &ref_rows_bin)
+            && let Ok(local_json) =
+                decode_table_rows_with_abi(abi, table_name, local_rows_bin, timing)
+            && let Ok(ref_json) = decode_table_rows_with_abi(abi, table_name, &ref_rows_bin, timing)
             && table_rows_diff_is_only_onblock_volatile(
                 &check.code,
                 &check.table,
@@ -2175,6 +2177,7 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
             table,
             &local_rows_bin,
             abi_bytes.as_deref(),
+            cfg.spec.timing,
             max_rpc_bytes,
             &tuning.retry_policy,
         )
@@ -3655,6 +3658,7 @@ mod tests {
             table_name,
             std::slice::from_ref(&local_row),
             Some(&abi_bin),
+            crate::abi_codec::DEFAULT_CHAIN_TIMING,
             1024 * 1024,
             &fast_retry,
         )
@@ -3705,6 +3709,7 @@ mod tests {
             table_name,
             std::slice::from_ref(&local_row),
             Some(&abi_bin),
+            crate::abi_codec::DEFAULT_CHAIN_TIMING,
             1024 * 1024,
             &fast_retry,
         )
@@ -3732,6 +3737,7 @@ mod tests {
             table_name,
             std::slice::from_ref(&local_row),
             Some(&abi_bin),
+            crate::abi_codec::DEFAULT_CHAIN_TIMING,
             1024 * 1024,
             &fast_retry,
         )
@@ -3741,6 +3747,90 @@ mod tests {
             matches!(out3, TableCheckOutcome::Diverged(_)),
             "non-volatile field diff on moving head MUST be reported as a real divergence"
         );
+    }
+
+    #[test]
+    fn decode_table_rows_with_abi_respects_alcor_chain_timing_and_extended_keys() {
+        const ALCOR_TIMING: TimingSpec = TimingSpec {
+            block_interval_ms: 200,
+            epoch_ms: 1_735_689_600_000, // 2025-01-01T00:00:00.000Z
+            blocks_per_round: 12,
+        };
+        let abi_json = r#"{
+            "version": "eosio::abi/1.2",
+            "types": [],
+            "structs": [
+                {
+                    "name": "global_row",
+                    "base": "",
+                    "fields": [
+                        { "name": "total_unpaid_blocks", "type": "uint32" },
+                        { "name": "last_producer_schedule_update", "type": "block_timestamp_type" },
+                        { "name": "producer_key", "type": "public_key" }
+                    ]
+                }
+            ],
+            "actions": [],
+            "tables": [
+                {
+                    "name": "global",
+                    "index_type": "i64",
+                    "key_names": [],
+                    "key_types": [],
+                    "type": "global_row"
+                }
+            ],
+            "ricardian_clauses": [],
+            "variants": []
+        }"#;
+        let abi_bin = rs_abieos::Abieos::new()
+            .abi_json_to_bin(abi_json)
+            .expect("compile Alcor test ABI");
+
+        // Construct a raw binary row with Alcor slot `305_980_000` (2026-12-10T06:53:20.000)
+        // and an extended Alcor Ed25519 public key (variant tag 4 + 32 bytes).
+        let mut local_bin = Vec::new();
+        local_bin.extend_from_slice(&100u32.to_le_bytes());
+        local_bin.extend_from_slice(&305_980_000u32.to_le_bytes());
+        local_bin.push(4u8); // ED variant (Alcor extended key: K1=0, R1=1, WA=2, EM=3, ED=4)
+        local_bin.extend_from_slice(&[0x42u8; 32]);
+
+        let mut ref_bin = Vec::new();
+        ref_bin.extend_from_slice(&105u32.to_le_bytes());
+        ref_bin.extend_from_slice(&305_980_005u32.to_le_bytes());
+        ref_bin.push(4u8);
+        ref_bin.extend_from_slice(&[0x42u8; 32]);
+
+        let table = Name::from_str("global").unwrap();
+        let local_json =
+            decode_table_rows_with_abi(&abi_bin, table, &[local_bin], ALCOR_TIMING).unwrap();
+        let ref_json =
+            decode_table_rows_with_abi(&abi_bin, table, &[ref_bin], ALCOR_TIMING).unwrap();
+
+        assert_eq!(
+            local_json[0]["last_producer_schedule_update"],
+            "2026-12-10T06:53:20.000"
+        );
+        assert_eq!(
+            ref_json[0]["last_producer_schedule_update"],
+            "2026-12-10T06:53:21.000"
+        );
+        assert!(
+            local_json[0]["producer_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("PUB_ED_"),
+            "Alcor ED key must decode cleanly: {:?}",
+            local_json[0]["producer_key"]
+        );
+        assert!(table_rows_diff_is_only_onblock_volatile(
+            "eosio",
+            "global",
+            100,
+            105,
+            &local_json,
+            &ref_json,
+        ));
     }
 
     #[test]

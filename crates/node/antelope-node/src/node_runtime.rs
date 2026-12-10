@@ -3261,7 +3261,7 @@ impl ChainApiService for RuntimeChainApiService {
                 ) {
                     (Some(rem), Some(lim)) => Some(rem.min(lim)),
                     (Some(rem), None) => Some(rem),
-                    (None, lim) => lim,
+                    (None, _) => Some(Duration::ZERO),
                 };
                 query_table_by_scope(scope.state, req, effective)
             });
@@ -9967,7 +9967,7 @@ fn run_api_job<B: FinalizedBackend>(
             let effective = match (deadline.checked_duration_since(Instant::now()), time_limit) {
                 (Some(rem), Some(lim)) => Some(rem.min(lim)),
                 (Some(rem), None) => Some(rem),
-                (None, lim) => lim,
+                (None, _) => Some(Duration::ZERO),
             };
             let _ = reply.send(Ok(query_table_by_scope(ctx.ctrl.state(), &req, effective)));
         }

@@ -832,6 +832,7 @@ pub fn query_table_by_scope<B: FinalizedBackend>(
             .map_err(state_err)?
     };
 
+    let mut scanned: u64 = 0;
     while let Some((key, val)) = cursor {
         let in_bounds = if req.reverse {
             key.as_slice() >= start_key.as_slice()
@@ -843,6 +844,14 @@ pub fn query_table_by_scope<B: FinalizedBackend>(
         }
 
         let row = decode_table_id_bytes(&val)?;
+        // Enforce the deadline periodically even across non-matching `table` rows so a
+        // filter matching zero rows cannot cause an unbounded scan over millions of scopes.
+        if (scanned & 0x3f) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            more = row.scope.to_string();
+            break;
+        }
+        scanned += 1;
+
         let matches_table = req.table.is_none_or(|t| row.table == t);
         if matches_table {
             if rows.len() >= limit {
@@ -1449,5 +1458,47 @@ mod tests {
             .with_view(far(), &cancel, |scope| Ok(scope.head_time()))
             .expect("read");
         assert_eq!(got, Some((BlockSlot::new(2_000), v2_time)));
+    }
+
+    #[test]
+    fn query_table_by_scope_enforces_deadline_even_across_non_matching_tables() {
+        let backend = MemBackend::new();
+        let code = Name::from_str("eosio.token").unwrap();
+        let table = Name::from_str("accounts").unwrap();
+        let missing = Name::from_str("nonexistent").unwrap();
+
+        let mut ops = Vec::with_capacity(128);
+        for i in 1u64..=128 {
+            let key = encode_table_key(code.as_u64(), i, table.as_u64());
+            let mut val = Vec::with_capacity(36);
+            val.extend_from_slice(&code.as_u64().to_le_bytes());
+            val.extend_from_slice(&i.to_le_bytes());
+            val.extend_from_slice(&table.as_u64().to_le_bytes());
+            val.extend_from_slice(&code.as_u64().to_le_bytes());
+            val.extend_from_slice(&1u32.to_le_bytes());
+            ops.push(StorageWriteOp::Put {
+                slot: StorageSlot::TableId,
+                key: key.to_vec(),
+                value: val,
+            });
+        }
+        backend.apply_batch(&ops, None).expect("seed table ids");
+        let state = ChainState::with_backend(backend, antelope_state::ReversibleLimits::default());
+
+        // Zero time_limit with a non-matching table filter must stop immediately with `more`
+        // populated instead of scanning every scope.
+        let req = TableByScopeRequest {
+            code,
+            table: Some(missing),
+            lower_bound: None,
+            upper_bound: None,
+            limit: 10,
+            reverse: false,
+            show_payer: false,
+        };
+        let res =
+            query_table_by_scope(&state, &req, Some(Duration::ZERO)).expect("query_table_by_scope");
+        assert!(res.rows.is_empty());
+        assert_eq!(res.more, Name::from_raw(1).to_string());
     }
 }
