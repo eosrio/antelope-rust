@@ -52,6 +52,18 @@ const GENESIS_BLOCK_NUM: u32 = 100;
 /// Default initial RAM quota in bytes allocated to pre-funded test accounts (10 MiB).
 pub const DEFAULT_ACCOUNT_RAM_BYTES: i64 = 10 * 1024 * 1024;
 
+/// Per-transaction execution CPU budget enforced inside [`PlaygroundSandbox`] (`150 ms`),
+/// matching the sandbox genesis [`ChainConfig::max_transaction_cpu_usage`] rather than the
+/// mainnet `30 ms` speculative producer cap so debug-mode CI runners never spuriously trap
+/// cryptographic smart-contract actions (e.g. `mpc.signer::respond`).
+const PLAYGROUND_MAX_TRANSACTION_CPU_US: u64 = 150_000;
+
+fn configure_playground_controller(controller: &mut SavannaChainController<MemBackend>) {
+    controller.set_contracts_console(true);
+    controller.set_max_transaction_time_us(PLAYGROUND_MAX_TRANSACTION_CPU_US);
+    controller.set_read_only_max_transaction_time_us(PLAYGROUND_MAX_TRANSACTION_CPU_US);
+}
+
 /// Default pre-funded sandbox account names created at genesis.
 pub const DEFAULT_SANDBOX_ACCOUNTS: [&str; 5] = ["eosio", "alice", "bob", "charlie", "dev"];
 
@@ -1106,7 +1118,7 @@ impl PlaygroundSandbox {
             new_state,
             self.config.execution_tier,
         )?;
-        new_ctrl.set_contracts_console(true);
+        configure_playground_controller(&mut new_ctrl);
 
         self.controller = new_ctrl;
         self.keys = snap.keys;
@@ -1652,7 +1664,7 @@ impl PlaygroundSandbox {
             shadow_state,
             ExecutionTier::Lockstep,
         )?;
-        shadow.set_contracts_console(true);
+        configure_playground_controller(&mut shadow);
 
         let shadow_out: DetailedBlockOutcome = shadow
             .apply_block_detailed(&primary.raw_signed_block)
@@ -1686,7 +1698,7 @@ impl PlaygroundSandbox {
             shadow_state,
             ExecutionTier::Lockstep,
         )?;
-        shadow.set_contracts_console(true);
+        configure_playground_controller(&mut shadow);
 
         match shadow.push_transaction_speculative(packed, false) {
             Ok(_) => bail!(
@@ -2043,7 +2055,7 @@ impl PlaygroundSandbox {
             new_state,
             self.config.execution_tier,
         )?;
-        new_ctrl.set_contracts_console(true);
+        configure_playground_controller(&mut new_ctrl);
 
         self.controller = new_ctrl;
         self.mutation_epoch = self.mutation_epoch.saturating_add(1);
@@ -2278,7 +2290,7 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
                 context_free_discount_net_usage_den: 100,
                 max_block_cpu_usage: 200_000,
                 target_block_cpu_usage_pct: 1_000,
-                max_transaction_cpu_usage: 150_000,
+                max_transaction_cpu_usage: PLAYGROUND_MAX_TRANSACTION_CPU_US as u32,
                 min_transaction_cpu_usage: 100,
                 max_transaction_lifetime: 3_600,
                 deferred_trx_expiration_window: 600,
@@ -2367,7 +2379,7 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
         state,
         config.execution_tier,
     )?;
-    controller.set_contracts_console(true);
+    configure_playground_controller(&mut controller);
 
     Ok(GenesisBoot {
         spec,

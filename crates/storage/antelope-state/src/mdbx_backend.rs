@@ -1698,6 +1698,8 @@ mod tests {
     }
 
     #[test]
+    // `mdbx_sys` flag constants are `i32` on Windows and `u32` on Linux.
+    #[allow(clippy::unnecessary_cast)]
     fn prr077_mdbx_durability_modes_avoid_utterly_nosync_and_sync_async_flushes() {
         // 1. `DurabilityMode::NoMetaSync` -> `MDBX_NOMETASYNC`, never `UTTERLY_NOSYNC`,
         //    `SAFE_NOSYNC`, `LIFORECLAIM`, or `WRITEMAP`; `sync_async()` actually flushes to disk.

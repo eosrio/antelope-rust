@@ -413,8 +413,9 @@ fn boot_and_deploy(min_timeout_blocks: u32) -> DeployedFixture {
     let chain_id_hex = sb.status().expect("sandbox status").chain_id;
     assert_eq!(chain_id_hex.len(), 64);
 
-    // Warm the sandbox's Winch JIT module cache before billing `init` against the 150 ms
-    // objective CPU limit so debug-mode CI runners never flake on cold WASM compilation.
+    // Warm the sandbox's Winch JIT module cache for both `mpc.signer` and `receiver` before
+    // billing actions against the 150 ms sandbox CPU limit so debug-mode CI runners never
+    // flake on cold WASM compilation during the first `init` or inline `onsig` callback.
     let _ = sb.simulate_action(ActionRequest::json(
         "mpc.signer",
         "init",
@@ -423,6 +424,18 @@ fn boot_and_deploy(min_timeout_blocks: u32) -> DeployedFixture {
             "admin": "dev",
             "chain_id": chain_id_hex,
             "min_timeout_blocks": min_timeout_blocks,
+        }),
+    ));
+    let _ = sb.simulate_action(ActionRequest::json(
+        "receiver",
+        "onsig",
+        "receiver",
+        json!({
+            "request_id": 0,
+            "caller": "alice",
+            "payload_hash": "00".repeat(32),
+            "derived_pubkey": "",
+            "signature": "",
         }),
     ));
 
