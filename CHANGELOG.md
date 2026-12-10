@@ -3,6 +3,26 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.8] - 2026-12-10
+
+Production Readiness, Post-Quantum Wave 3, and Dynamic MPC Committee milestone release of **`antelope-rust`**, closing all **88/88** Phase 0 production readiness findings with **43,199-block** bit-exact Spring `v1.2.3-alpha1` replay parity (`0` snapshot diffs, `0` delta diffs), shipping live Post-Quantum Savanna & `AMPC02` (`ML-DSA-65`, experimental `FN-DSA-512`/`1024`), verifiable `2-of-3 ↔ 3-of-5` MPC committee resharing with native Bitcoin Taproot & Reference Relayer, and unified operator logging (`compact`/`json`/`spring` + native rolling files).
+
+### Highlights
+
+- **Phase 0 Production Readiness Hardening (`PRR-001`–`PRR-088`, 88/88 Closed & Bit-Exact Spring Parity):**
+  - **Empirical Consensus Parity (`telos-testnet`, Spring `v1.2.3-alpha1`):** Replayed **`43,199`** consecutive live blocks (`15,150,410` state rows, `2,053` transactions, `47,982` actions, `43,191` Savanna QCs on native Winch + MDBX) with **`0`** snapshot diffs and **`0`** SHiP delta diffs across all **25/25** snapshot sections.
+  - **Core Consensus, WASM & Codec Hardening:** Full Spring `onblock` classification and `TransactionReceiptTrx::Id` state machine (`Expired`/`Executed`/`SoftFail`/`HardFail`, `eosio::onerror`, RAM refund); upstream `rs-abieos` `CodecLimits`/`DecodeBudget` with cancelable JSON/binary conversion; strict FC extension caps (`MAX_*_EXTENSIONS = 64`); governance-aware OS execution thread stack sizing (`32 MiB` baseline + transparent `wasmi` fallback); and deterministic subjective/objective transaction CPU deadlines (`max-transaction-time`, `read-only-trx`).
+  - **Storage, SHiP, HA & Fail-Stop Reliability:** Strict block-log-and-SHiP-before-state durability ordering (`PRR-054`/`074`), MDBX `DurabilityMode` (`NoMetaSync`/`Deferred`/`Durable` avoiding `MDBX_UTTERLY_NOSYNC`, pinned RO snapshot scans, Checkpoint v2), O(1)-RAM SHiP full-state delta streaming (`PRR-061`), `PRR-069` reply-then-vote P2P broadcast, `PRR-041` producer watermarks & restart signing ceilings, `PRR-062`/`078` fail-stop `CriticalFailureSlot` supervision, and `BlockReverted` Deep API restore diffs.
+- **Track P1 Wave 3 — Post-Quantum Savanna & Hybrid PQ MPC (#2):**
+  - **Expanded PQ Cryptography (`ML-DSA-65` & Experimental `FN-DSA-512`/`1024`):** Adds FIPS 204 Level-3 `ML-DSA-65` and experimental FIPS 206 Falcon `FN-DSA-512`/`1024` alongside `ML-DSA-87` and `LMS`, exposing `env.fndsa_verify` and dual `ML-DSA-65`/`87` verification in Modern Execution Profile `(0, 1)`.
+  - **Live PQ Savanna Consensus, Mesh & Light Client Proofs:** Adds `VerifiedPqQcProof`, parallel PQ QC verification, off-thread PQ tx prechecking across all 5 PQ schemes (`block_gate`), live Header Extension ID 4, `safety.dat v2` voters, `AHAM02` hybrid PQ HA mesh, `PqSavannaMpcObserver`, `AMPC02` hybrid PQ MPC transport, `wasm32` PQ action proofs, and cryptographic binding of `finality_mroot_claim` to the QC-signed `finality_digest_data_v1` preimage.
+- **Track P6 Phase 2 — Dynamic Committee Resharing, Bitcoin Taproot & Reference Relayer (`antelope-mpc`):**
+  - **Zero-Key-Rotation Committee Resharing (`2-of-3 ↔ 3-of-5`):** Verifiable live threshold resharing across all domains (`secp256k1`, `Ed25519`, `BLS12-381`) keeping bit-identical root public keys and derived EVM/Solana/Antelope/BTC addresses while locking out removed operators and persisting updated committee metadata in encrypted vaults.
+  - **Domain 3 Native Bitcoin Taproot (BIP-340 / BIP-341 / BIP-350) & EOSIO-Canonical K1:** Adds 2-round FROST Schnorr signing with proof-gated key-path tweaking and `eosio_canonical` retry support for direct Antelope K1 transaction signing.
+  - **Reference Relayer & Control API Hardening:** Ships `antelope-mpc relayer` (LIB-gated chunked reader + broadcast), mandatory Bearer token auth on HTTP control endpoints, `CeremonyAbort` authentication, and the multi-operator committee runbook (`docs/mpc-alcor-committee.md`).
+- **Unified Structured Operator Logging (`[node].log_format`, Rolling Files & Live Alcor Proof):**
+  - Adds `[node].log_format = "compact" | "json" | "spring"` with UTC-millisecond timestamps, per-round `PROD` summary tracking, configurable `status_interval_secs`, default `libmdbx=warn,info` filtering, and pure-Rust cross-platform `[node].log_file` daily/hourly/size rolling archives (verified live on 3-node Alcor Testnet HA DVT with `30/30` zero-missed-blocks `rioblocks` rounds, avg `1.33 ms`, bit-exact with Spring `nodeos`).
+
 ## [0.1.0-beta.7] - 2026-12-09
 
 Track P6 Chain Signatures / Threshold MPC beta release of **`antelope-rust`**, shipping the hardened multi-process `antelope-mpc` companion network, zero-fork `#![no_std]` Rust `mpc.signer` contract (verified live on Alcor Testnet -> Ethereum Sepolia & finalized on Solana Devnet), the dual-client SHiP v1 shadow comparator (`antelope-node ship diff`), and the zero-dependency programmatic release video generator (`tools/release-video`).

@@ -1294,7 +1294,7 @@
       ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
       ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
       ctx.lineWidth = 1.2;
-      const badgeText = 'ZERO-UNSAFE RUST · ZSTD';
+      const badgeText = WOW.badge || 'ZERO-UNSAFE RUST · ZSTD';
       ctx.font = `600 12px ${FONT_MONO}`;
       const bw = ctx.measureText(badgeText).width + 24;
       roundRectPath(ctx, sx, hy + 2 + lift * 0.5, bw, 26, 4);
@@ -1334,13 +1334,13 @@
         ctx.font = `600 13px ${FONT_MONO}`;
         ctx.textBaseline = 'middle';
         ctx.fillStyle = '#94A3B8';
-        trackedText(ctx, bar.label, bx, SY + 26, 1.8, 'left');
+        const lblW = trackedText(ctx, bar.label, bx, SY + 26, 1.8, 'left');
 
         if (bar.delta) {
           ctx.fillStyle = '#7DD3FC';
           ctx.font = `700 14px ${FONT_MONO}`;
           ctx.textAlign = 'left';
-          ctx.fillText(bar.delta, bx + 112, SY + 26);
+          ctx.fillText(bar.delta, bx + Math.max(112, Math.ceil(lblW) + 18), SY + 26);
         }
 
         ctx.fillStyle = '#94A3B8';
@@ -1386,10 +1386,11 @@
         ctx.font = `600 26px ${FONT_DISPLAY}`;
         ctx.fillStyle = '#FDBA74';
         ctx.fillText(bar.unit, bx + vw + 10, SY + 132);
+        const uw = ctx.measureText(bar.unit).width;
 
         ctx.font = `500 15px ${FONT_DISPLAY}`;
         ctx.fillStyle = '#94A3B8';
-        ctx.fillText('live steady-state footprint', bx + vw + 72, SY + 128);
+        ctx.fillText(bar.caption || 'live steady-state footprint', bx + vw + Math.max(72, Math.ceil(uw) + 24), SY + 128);
       }
 
       // Vertical hairline divider
@@ -1430,7 +1431,7 @@
     }
 
     ctx.restore();
-    drawCornerChrome(1, 'TORQUE COMPRESSION', DATA.tag);
+    drawCornerChrome(1, WOW.chromeLabel || 'TORQUE COMPRESSION', DATA.tag);
 
     return {
       gearCenter: [cx, cy],
