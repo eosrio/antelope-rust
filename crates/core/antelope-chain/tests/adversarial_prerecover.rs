@@ -1785,7 +1785,7 @@ fn mixed_classical_k1_and_pq_mldsa_block_pre_recovers_k1_and_falls_back_cleanly_
                 candidate_transactions: vec![k1_pt, pq_pt],
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
-                max_transaction_time_us: None,
+                max_transaction_time_us: Some(150_000),
                 production_deadline: None,
             },
             &signer,

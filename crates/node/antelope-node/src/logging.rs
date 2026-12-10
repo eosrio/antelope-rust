@@ -410,6 +410,95 @@ impl tracing_subscriber::fmt::time::FormatTime for UtcMillisTimer {
     }
 }
 
+/// Custom `tracing_subscriber` event formatter for [`LogFormat::Compact`]:
+///
+/// `2026-12-10T03:15:05.002Z  INFO node: LIVE #6525475 lib=#6525473 +5.0 blk/s ...`
+///
+/// Curated operator summary lines (`LIVE`, `IDLE`, `PROD`, `READY`, `CONFIG`, `STOP`, `VOTE`,
+/// `WITNESS READY`) already embed all human-relevant values in their message text; omitting the
+/// redundant trailing `key=value` fields keeps compact operator logs crisp while [`LogFormat::Json`]
+/// continues emitting every typed structured field.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompactEventFormatter {
+    ansi: bool,
+}
+
+impl CompactEventFormatter {
+    const fn new(ansi: bool) -> Self {
+        Self { ansi }
+    }
+}
+
+fn is_self_contained_operator_message(msg: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "LIVE ",
+        "IDLE ",
+        "PROD ",
+        "READY ",
+        "CONFIG ",
+        "STOP ",
+        "VOTE ",
+        "WITNESS READY ",
+    ];
+    PREFIXES.iter().any(|p| msg.starts_with(p))
+}
+
+impl<S, N> FormatEvent<S, N> for CompactEventFormatter
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        let meta = event.metadata();
+        let ts = format_utc_ms(current_unix_ms());
+        let level = *meta.level();
+        let target = meta.target();
+
+        let mut visitor = SpringFieldVisitor::new();
+        event.record(&mut visitor);
+
+        if self.ansi {
+            let level_color = match level {
+                Level::ERROR => "\x1b[31m",
+                Level::WARN => "\x1b[33m",
+                Level::INFO => "\x1b[32m",
+                Level::DEBUG => "\x1b[34m",
+                Level::TRACE => "\x1b[35m",
+            };
+            write!(
+                writer,
+                "\x1b[2m{ts}\x1b[0m {level_color}{level:>5}\x1b[0m \x1b[2m{target}:\x1b[0m "
+            )?;
+        } else {
+            write!(writer, "{ts} {level:>5} {target}: ")?;
+        }
+
+        if let Some(msg) = &visitor.message {
+            writer.write_str(msg)?;
+        }
+        let suppress_fields = visitor
+            .message
+            .as_deref()
+            .is_some_and(is_self_contained_operator_message);
+        if !suppress_fields && !visitor.fields.is_empty() {
+            let mut first = visitor.message.is_none();
+            for (k, v) in &visitor.fields {
+                if !first {
+                    writer.write_char(' ')?;
+                }
+                first = false;
+                write!(writer, "{k}={v}")?;
+            }
+        }
+        writeln!(writer)
+    }
+}
+
 /// Custom `tracing_subscriber` event formatter producing Spring `nodeos`-compatible log lines:
 ///
 /// `info  2026-12-10T03:15:05.002 antelope  producer             ] Produced block ...`
@@ -785,10 +874,9 @@ where
         LogFormat::Compact => Box::new(
             tracing_subscriber::registry().with(filter).with(
                 tracing_subscriber::fmt::layer()
-                    .with_timer(UtcMillisTimer)
+                    .event_format(CompactEventFormatter::new(ansi))
                     .with_writer(writer)
-                    .with_ansi(ansi)
-                    .compact(),
+                    .with_ansi(ansi),
             ),
         ),
         LogFormat::Json => Box::new(
@@ -831,17 +919,15 @@ where
                 .with(filter)
                 .with(
                     tracing_subscriber::fmt::layer()
-                        .with_timer(UtcMillisTimer)
+                        .event_format(CompactEventFormatter::new(ansi_stderr))
                         .with_writer(stderr_writer)
-                        .with_ansi(ansi_stderr)
-                        .compact(),
+                        .with_ansi(ansi_stderr),
                 )
                 .with(
                     tracing_subscriber::fmt::layer()
-                        .with_timer(UtcMillisTimer)
+                        .event_format(CompactEventFormatter::new(false))
                         .with_writer(file_writer)
-                        .with_ansi(false)
-                        .compact(),
+                        .with_ansi(false),
                 ),
         ),
         LogFormat::Json => Box::new(
@@ -1468,6 +1554,10 @@ mod tests {
             "{compact}"
         );
         assert!(compact.contains("ha=active/e363"), "{compact}");
+        assert!(
+            !compact.contains("state=\"LIVE\""),
+            "compact operator summaries should not repeat structured k=v tails: {compact}"
+        );
 
         // 2. JSON format parses cleanly with serde_json and carries typed fields.
         let sink = CapturedSink::default();
