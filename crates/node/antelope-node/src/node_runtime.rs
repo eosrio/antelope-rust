@@ -23282,4 +23282,514 @@ mod drain_handoff_wiring_tests {
         handle.shutdown();
         handle.wait_stopped().await.expect("clean shutdown");
     }
+
+    /// PRR-069 / PRR-067: a drain armed during the node's own round with production running
+    /// exits on the last block of the round. When a vote round still running holds that exit
+    /// back, the drain stays `armed` with production and local voting paused, says why once,
+    /// and a cancel resumes both. Before the fix the pre-pause on the last block paused voting
+    /// without recording it as the drain's, so the cancel left local voting paused, silently.
+    #[tokio::test]
+    async fn prr069_drain_held_back_on_the_last_block_of_the_round_cancel_resumes_both() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fx = producing_fixture::build(tmp.path());
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        cfg.chain_id = fx.spec.network.chain_id;
+        cfg.spec = fx.spec.clone();
+        cfg.snapshot = Some(fx.snapshot_path.display().to_string());
+        let handle = NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_producer_api: true,
+                enable_production_loop: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start producing NodeRuntime");
+        let BlockedRound {
+            first,
+            _leader,
+            _gossip,
+            _hub,
+        } = install_worker_with_blocked_round(&handle).await;
+
+        // The only scheduled producer is local: the drain arms for the rest of the round with
+        // production running.
+        let st = drain(&handle, false).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.in_own_round && !st.producer_paused && !st.finalizer_paused);
+        assert_eq!(st.exit_waiting, None);
+
+        let timing = fx.spec.timing;
+        let mut slot = {
+            let hs = handle
+                .writer
+                .latest_header_state
+                .read()
+                .expect("header state");
+            BlockSlot::new(hs.header().timestamp.as_u32() + 1)
+        };
+        let mut produced_blocks = 0u32;
+        loop {
+            let produced = handle
+                .produce_block_for_slot(Some(slot))
+                .await
+                .expect("production request");
+            assert!(produced.is_some(), "no block produced at slot {slot:?}");
+            produced_blocks += 1;
+            if is_last_block_of_round(slot, &timing) {
+                break;
+            }
+            let st = drain_status(&handle).await;
+            assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+            assert!(!st.producer_paused && !st.finalizer_paused, "{st:?}");
+            assert!(
+                produced_blocks <= timing.blocks_per_round,
+                "round never ended"
+            );
+            slot = BlockSlot::new(slot.as_u32() + 1);
+        }
+
+        // The last block of the round: the exit is held back by the running vote round.
+        let st = drain_status(&handle).await;
+        assert_eq!(st.state, ProducerDrainState::Armed, "{st:?}");
+        assert!(st.producer_paused && st.finalizer_paused, "{st:?}");
+        assert!(st.exit_waiting.is_some(), "{st:?}");
+        assert_eq!(count_events(&handle, DRAIN_WAITING).await, 1);
+
+        // Cancel: the drain paused both, so both resume.
+        let st = drain(&handle, true).await;
+        assert_eq!(st.state, ProducerDrainState::Idle, "{st:?}");
+        assert!(!st.producer_paused, "drain cancel left production paused");
+        assert!(
+            !st.finalizer_paused,
+            "drain cancel left local voting paused"
+        );
+        assert_eq!(st.exit_waiting, None);
+
+        ack(first);
+        handle.shutdown();
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A single-producer (`proda`), single-finalizer chain whose block signing key the test
+    /// holds, so the node produces real blocks at explicit slots.
+    mod producing_fixture {
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+
+        use antelope_chain::{
+            ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ProtocolFeature,
+            SavannaChainController, put_chain_permission, well_known_name,
+        };
+        use antelope_crypto::{PrivateKey, format_ecdsa_public_key};
+        use antelope_finality::{
+            BlsSecretKey, FinalityCore, FinalizerAuthority, FinalizerPolicy,
+            SavannaBlockHeaderState, SavannaBootstrapState,
+        };
+        use antelope_primitives::codec::{FcEncode, FcWriter};
+        use antelope_primitives::{
+            BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
+            Checksum256, FinalityExtension, FinalityLeafNode, ForkExtensions, HeaderExtension,
+            IdentitySpec, IncrementalMerkleTree, KeyWeight, Name, NetworkSpec, ProducerAuthority,
+            ProducerAuthoritySchedule, ProposerPolicy, QcClaim, TimingSpec,
+        };
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, ActivatedProtocolFeature, ChainConfig,
+            DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow,
+            Ratio, ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow,
+            ResourceUsageRow, UsageAccumulator, WasmConfig as StateWasmConfig,
+        };
+        use antelope_state::{
+            ChainState, ReversibleLimits, SINGLETON_KEY, StateStore, StorageSlot,
+        };
+
+        const PROPER_SVNN_SCHEDULE_VERSION: u32 = 1u32 << 31;
+        const GENESIS_BLOCK_NUM: u32 = 100;
+
+        pub(super) struct Fixture {
+            pub(super) spec: ChainSpec,
+            pub(super) snapshot_path: PathBuf,
+            pub(super) producer: Name,
+            /// `PUB=KEY:PVT` block signing provider of `producer`.
+            pub(super) signature_provider: String,
+        }
+
+        fn scalar(tag: u8) -> [u8; 32] {
+            let mut s = [0u8; 32];
+            for (i, b) in s.iter_mut().enumerate() {
+                *b = tag
+                    .wrapping_mul(31)
+                    .wrapping_add((i as u8).wrapping_mul(47))
+                    .wrapping_add(7);
+            }
+            s[0] &= 0x3F;
+            s[31] |= 1;
+            s
+        }
+
+        /// Spring v8 `snapshot_block_state_data_v8` bytes of the genesis block.
+        fn encode_v8_block_state(
+            bootstrap: &SavannaBootstrapState,
+            tree: &IncrementalMerkleTree,
+            mroots: &[Checksum256],
+        ) -> Vec<u8> {
+            let mut w = FcWriter::new();
+            false.fc_encode(&mut w).unwrap(); // no legacy block state
+            true.fc_encode(&mut w).unwrap(); // Savanna block state
+            bootstrap.block_id.fc_encode(&mut w).unwrap();
+            bootstrap.header.fc_encode(&mut w).unwrap();
+            let feats: Vec<Checksum256> = bootstrap
+                .activated_protocol_features
+                .iter()
+                .copied()
+                .collect();
+            Some(feats).fc_encode(&mut w).unwrap();
+            bootstrap.core.fc_encode(&mut w).unwrap();
+            Some(bootstrap.active_finalizer_policy.clone())
+                .fc_encode(&mut w)
+                .unwrap();
+            Some(bootstrap.active_proposer_policy.clone())
+                .fc_encode(&mut w)
+                .unwrap();
+            bootstrap
+                .latest_proposed_proposer_policy
+                .fc_encode(&mut w)
+                .unwrap();
+            bootstrap
+                .latest_pending_proposer_policy
+                .fc_encode(&mut w)
+                .unwrap();
+            let prop_fin: Vec<(u32, Option<FinalizerPolicy>)> = bootstrap
+                .proposed_finalizer_policies
+                .iter()
+                .map(|(bn, p)| (*bn, Some(p.clone())))
+                .collect();
+            prop_fin.fc_encode(&mut w).unwrap();
+            let pend_fin: Option<(u32, Option<FinalizerPolicy>)> = bootstrap
+                .pending_finalizer_policy
+                .as_ref()
+                .map(|(bn, p)| (*bn, Some(p.clone())));
+            pend_fin.fc_encode(&mut w).unwrap();
+            bootstrap
+                .latest_qc_claim_block_active_finalizer_policy
+                .fc_encode(&mut w)
+                .unwrap();
+            bootstrap
+                .finalizer_policy_generation
+                .fc_encode(&mut w)
+                .unwrap();
+            bootstrap
+                .last_pending_finalizer_policy_digest
+                .fc_encode(&mut w)
+                .unwrap();
+            bootstrap
+                .last_pending_finalizer_policy_start_timestamp
+                .fc_encode(&mut w)
+                .unwrap();
+            true.fc_encode(&mut w).unwrap(); // valid state
+            tree.mask.fc_encode(&mut w).unwrap();
+            tree.trees.fc_encode(&mut w).unwrap();
+            mroots.to_vec().fc_encode(&mut w).unwrap();
+            w.into_bytes()
+        }
+
+        fn elastic(target: u64, max: u64) -> ElasticLimitParameters {
+            ElasticLimitParameters {
+                target,
+                max,
+                periods: 120,
+                max_multiplier: 1_000,
+                contract_rate: Ratio {
+                    numerator: 99,
+                    denominator: 100,
+                },
+                expand_rate: Ratio {
+                    numerator: 1_000,
+                    denominator: 999,
+                },
+            }
+        }
+
+        pub(super) fn build(tmp_dir: &Path) -> Fixture {
+            let spec = ChainSpec {
+                network: NetworkSpec {
+                    name: "prr069-drain-testnet".to_owned(),
+                    chain_id: Checksum256::from_bytes([0x69; 32]),
+                },
+                timing: TimingSpec {
+                    block_interval_ms: 500,
+                    epoch_ms: 946_684_800_000,
+                    blocks_per_round: 12,
+                },
+                identity: IdentitySpec {
+                    system_account: EOSIO_ACCOUNT,
+                    system_account_prefix: "eosio.".to_owned(),
+                    default_key_prefix: "EOS".to_owned(),
+                },
+                extensions: ForkExtensions::default(),
+            };
+            let genesis_slot = BlockSlot::new(1_000);
+            let producer: Name = "proda".parse().expect("producer name");
+            let prod_sk = PrivateKey::from_k1_bytes(scalar(0x69)).expect("producer key");
+            let fin_sk = BlsSecretKey::from_seed(b"antelope-prr069-drain-finalizer-seed-padding")
+                .expect("finalizer key");
+            let fin_policy = FinalizerPolicy {
+                generation: 1,
+                threshold: 1,
+                finalizers: vec![FinalizerAuthority {
+                    description: "fin-00".to_owned(),
+                    weight: 1,
+                    public_key: fin_sk.public_key(),
+                }],
+            };
+            let active_proposer_policy = ProposerPolicy {
+                proposal_time: genesis_slot,
+                proposer_schedule: ProducerAuthoritySchedule {
+                    version: 1,
+                    producers: vec![ProducerAuthority {
+                        producer_name: producer,
+                        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                            threshold: 1,
+                            keys: vec![KeyWeight {
+                                key: prod_sk.public_key(),
+                                weight: 1,
+                            }],
+                        }),
+                    }],
+                },
+            };
+
+            let mut prev_bytes = [0u8; 32];
+            prev_bytes[..4].copy_from_slice(&(GENESIS_BLOCK_NUM - 1).to_be_bytes());
+            prev_bytes[4..].fill(0x5A);
+            let fin_ext = HeaderExtension::Finality(FinalityExtension {
+                qc_claim: QcClaim {
+                    block_num: GENESIS_BLOCK_NUM,
+                    is_strong_qc: false,
+                },
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            })
+            .to_extension()
+            .expect("finality extension");
+            let header = BlockHeader {
+                timestamp: genesis_slot,
+                producer,
+                confirmed: 0,
+                previous: Checksum256::from_bytes(prev_bytes),
+                transaction_mroot: Checksum256::ZERO,
+                action_mroot: Checksum256::ZERO,
+                schedule_version: PROPER_SVNN_SCHEDULE_VERSION,
+                new_producers: None,
+                header_extensions: vec![fin_ext],
+            };
+            let genesis_id = header.block_id().expect("genesis id");
+            let activated: BTreeSet<Checksum256> = ProtocolFeature::ALL
+                .iter()
+                .map(|f| f.default_digest())
+                .collect();
+            let bootstrap = SavannaBootstrapState {
+                block_id: genesis_id,
+                header,
+                activated_protocol_features: activated.clone(),
+                core: FinalityCore::create_for_genesis_block(genesis_id, genesis_slot),
+                active_finalizer_policy: fin_policy.clone(),
+                active_proposer_policy,
+                latest_proposed_proposer_policy: None,
+                latest_pending_proposer_policy: None,
+                proposed_finalizer_policies: vec![],
+                pending_finalizer_policy: None,
+                latest_qc_claim_block_active_finalizer_policy: None,
+                finalizer_policy_generation: fin_policy.generation,
+                last_pending_finalizer_policy_digest: fin_policy.digest().expect("digest"),
+                last_pending_finalizer_policy_start_timestamp: genesis_slot,
+            };
+            let hs = SavannaBlockHeaderState::from_bootstrap(bootstrap.clone())
+                .expect("genesis header state");
+            let leaf = FinalityLeafNode {
+                major_version: antelope_finality::LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+                minor_version: antelope_finality::LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+                block_num: GENESIS_BLOCK_NUM,
+                timestamp: genesis_slot,
+                parent_timestamp: BlockSlot::ZERO,
+                finality_digest: hs.strong_digest(),
+                action_mroot: Checksum256::ZERO,
+            };
+            let mut val_tree = IncrementalMerkleTree::default();
+            val_tree.append(leaf.digest().expect("leaf digest"));
+            let bs_bytes = encode_v8_block_state(&bootstrap, &val_tree, &[val_tree.root()]);
+
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().expect("block session");
+            blk.put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                configuration: ChainConfig {
+                    max_block_net_usage: 1_048_576,
+                    target_block_net_usage_pct: 1_000,
+                    max_transaction_net_usage: 524_288,
+                    base_per_transaction_net_usage: 12,
+                    net_usage_leeway: 500,
+                    context_free_discount_net_usage_num: 20,
+                    context_free_discount_net_usage_den: 100,
+                    max_block_cpu_usage: 200_000,
+                    target_block_cpu_usage_pct: 1_000,
+                    max_transaction_cpu_usage: 150_000,
+                    min_transaction_cpu_usage: 100,
+                    max_transaction_lifetime: 3_600,
+                    deferred_trx_expiration_window: 600,
+                    max_transaction_delay: 3_888_000,
+                    max_inline_action_size: 524_288,
+                    max_inline_action_depth: 6,
+                    max_authority_depth: 6,
+                    max_action_return_value_size: 256,
+                },
+                chain_id: *spec.network.chain_id.as_bytes(),
+                wasm_configuration: StateWasmConfig {
+                    max_mutable_global_bytes: 1024,
+                    max_table_elements: 1024,
+                    max_section_elements: 8192,
+                    max_linear_memory_init: 65536,
+                    max_func_local_bytes: 8192,
+                    max_nested_structures: 1024,
+                    max_symbol_bytes: 8192,
+                    max_module_bytes: 20 * 1024 * 1024,
+                    max_code_bytes: 20 * 1024 * 1024,
+                    max_pages: 528,
+                    max_call_depth: 251,
+                },
+                ..GlobalPropertyRow::default()
+            })
+            .expect("global property");
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .expect("dynamic global property");
+            blk.put_protocol_state(&ProtocolStateRow {
+                activated_protocol_features: activated
+                    .iter()
+                    .map(|d| ActivatedProtocolFeature {
+                        feature_digest: *d.as_bytes(),
+                        activation_block_num: 1,
+                    })
+                    .collect(),
+                preactivated_protocol_features: vec![],
+                whitelisted_intrinsics: vec![],
+                num_supported_key_types: 3,
+            })
+            .expect("protocol state");
+            blk.put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: elastic(20_000, 200_000),
+                net_limit_parameters: elastic(104_857, 1_048_576),
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            })
+            .expect("resource limits config");
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                average_block_net_usage: UsageAccumulator::default(),
+                average_block_cpu_usage: UsageAccumulator::default(),
+                pending_net_usage: 0,
+                pending_cpu_usage: 0,
+                total_net_weight: 0,
+                total_cpu_weight: 0,
+                total_ram_bytes: 0,
+                virtual_net_limit: 1_048_576,
+                virtual_cpu_limit: 200_000,
+            })
+            .expect("resource limits state");
+            blk.record_block_summary(GENESIS_BLOCK_NUM, *genesis_id.as_bytes())
+                .expect("block summary");
+            for (acct, flags) in [
+                (EOSIO_ACCOUNT, ACCOUNT_FLAG_PRIVILEGED),
+                (well_known_name("eosio.prods"), 0),
+                (producer, 0),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: genesis_slot.as_u32(),
+                    abi: vec![],
+                })
+                .expect("account");
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags,
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .expect("account metadata");
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .expect("resource limits");
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .expect("resource usage");
+                let auth = Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: prod_sk.public_key(),
+                        weight: 1,
+                    }],
+                    accounts: vec![],
+                    waits: vec![],
+                };
+                for (parent, perm) in [(0, "owner"), (well_known_name("owner").as_u64(), "active")]
+                {
+                    put_chain_permission(
+                        &mut blk,
+                        &ChainPermissionRow {
+                            parent,
+                            owner: acct.as_u64(),
+                            name: well_known_name(perm).as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        },
+                    )
+                    .expect("permission");
+                }
+            }
+            blk.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), bs_bytes)
+                .expect("block state");
+            blk.commit_block(GENESIS_BLOCK_NUM, genesis_id)
+                .expect("commit genesis");
+            state
+                .commit_irreversible(GENESIS_BLOCK_NUM)
+                .expect("genesis irreversible");
+
+            let mut ctrl = SavannaChainController::from_chain_state(spec.clone(), state)
+                .expect("fixture controller");
+            let raw_bs = ctrl
+                .encode_v8_block_state_bytes()
+                .expect("encode block state");
+            ctrl.state_mut()
+                .set_block_state_raw(raw_bs)
+                .expect("set block state");
+            let snapshot_path = tmp_dir.join("prr069-drain-v8.bin");
+            ctrl.state()
+                .export_to_v8_snapshot_file(&snapshot_path)
+                .expect("export fixture snapshot");
+
+            let public = format_ecdsa_public_key(&prod_sk.public_key()).expect("public key");
+            Fixture {
+                spec,
+                snapshot_path,
+                producer,
+                signature_provider: format!("{public}=KEY:{}", prod_sk.to_pvt_string()),
+            }
+        }
+    }
 }
