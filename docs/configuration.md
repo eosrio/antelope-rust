@@ -110,6 +110,7 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 | `max_scanned_rows` | Integer (`u64`) | `100000` | CLI `--http-max-scanned-rows <ROWS>`. Maximum rows `get_currency_balance` and `get_currency_stats` may scan in one request (`>= 1`). |
 | `read_mode` | String | `"head"` | CLI `--http-read-mode <head\|irreversible>`. Source for HTTP chain reads: `"head"` runs on the chain writer's API query lane; `"irreversible"` serves chain reads off-writer from pinned finalized (committed LIB) MVCC snapshots (requires `mdbx` or `redb`; rejected with `mem`). Does not change block validation, P2P, production, or transaction submission behavior. |
 | `read_view_concurrency` | Integer (`u32`) | `8` | TOML-only (`1..=31`). Maximum concurrent HTTP reads holding a pinned finalized MVCC snapshot in `read_mode = "irreversible"` (caps pinned MDBX reader slots so page reuse is not starved). |
+| `light_proof_cache_blocks` | Integer (`usize`) | `18000` | CLI `--light-proof-cache-blocks <BLOCKS>` (`1..=100000`). Recent canonical blocks retained in the off-writer in-memory `LightProofCache` powering `/v1/chain/get_light_bootstrap` and `/v1/chain/get_action_proof` (~1 hour at 200 ms Alcor / ~2.5 hours at 500 ms chains; shares invariant policies via `Arc` for ~25 MiB on idle blocks). |
 
 ### `[ship]`
 

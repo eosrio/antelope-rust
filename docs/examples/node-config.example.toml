@@ -93,6 +93,8 @@ enable_producer_api = false
 # read_mode = "head"
 # Max concurrent pinned finalized snapshots in `read_mode = "irreversible"` (1..=31):
 # read_view_concurrency = 8
+# Recent canonical blocks retained in the in-memory Savanna light-client bootstrap & action-proof cache (1..=100000):
+# light_proof_cache_blocks = 18000
 
 # [blocks]
 # Multi-TB block log storage (`docs/storage.md`).

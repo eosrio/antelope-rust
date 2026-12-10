@@ -1390,6 +1390,11 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "MODE")]
     pub http_read_mode: Option<antelope_node::read_view::HttpReadMode>,
 
+    /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
+    /// action-proof cache (default: 18000; valid range 1..=100000).
+    #[arg(long, value_name = "BLOCKS")]
+    pub light_proof_cache_blocks: Option<usize>,
+
     /// Operator log format (`compact`, `json`, or `spring`; default: `compact`).
     #[arg(long, value_name = "FORMAT")]
     pub log_format: Option<LogFormat>,
@@ -1519,6 +1524,7 @@ impl RunNodeArgs {
             http_max_response_time_ms: self.http_max_response_time_ms,
             http_max_scanned_rows: self.http_max_scanned_rows,
             http_read_mode: self.http_read_mode,
+            light_proof_cache_blocks: self.light_proof_cache_blocks,
             log_format: self.log_format,
             log_filter: self.log_filter,
             log_file: self.log_file,
@@ -1625,6 +1631,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
+            .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
             .field("log_file", &self.log_file)
@@ -3950,6 +3957,11 @@ mod tests {
             Some(antelope_node::read_view::HttpReadMode::Irreversible)
         );
         assert!(parse(&["--http-read-mode", "speculative"]).is_err());
+
+        assert_eq!(none.light_proof_cache_blocks, None);
+        let cache_flag =
+            parse(&["--light-proof-cache-blocks", "24000"]).expect("light proof cache flag");
+        assert_eq!(cache_flag.light_proof_cache_blocks, Some(24_000));
 
         // Bare flag means true, even when followed by another flag.
         let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])

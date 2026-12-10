@@ -38,9 +38,9 @@ use antelope_crypto::{
 };
 use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
-    Action, BlockExtension, BlockSigningAuthority, BlockSlot, Checksum256, CompressionType,
-    DynamicBitset, Extension, FcDecode, FcEncode, FcReader, FinalityExtension, FinalityLeafNode,
-    FinalizerAuthority, FinalizerPolicy, FinalizerPolicyDiff, HeaderExtension,
+    Action, ActionReceipt, BlockExtension, BlockSigningAuthority, BlockSlot, Checksum256,
+    CompressionType, DynamicBitset, Extension, FcDecode, FcEncode, FcReader, FinalityExtension,
+    FinalityLeafNode, FinalizerAuthority, FinalizerPolicy, FinalizerPolicyDiff, HeaderExtension,
     IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
     ProducerAuthoritySchedule, ProposerPolicyDiff, Qc, QcSig, SignedBlock, SignedBlockHeader,
     TimingSpec, Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptTrx,
@@ -1172,11 +1172,59 @@ pub struct LightBootstrapResponse {
     pub bootstrap: SavannaBootstrapState,
 }
 
+/// Maximum decoded byte length accepted for `data_prefix_hex` / `data_contains_hex` filters on
+/// `POST /v1/chain/get_action_proof`.
+const MAX_ACTION_PROOF_FILTER_BYTES: usize = 64 * 1024;
+
+/// Compact executed Antelope action included in an enriched [`ActionProofResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionProofAction {
+    /// Contract account implementing the action.
+    pub account: Name,
+    /// Action name.
+    pub name: Name,
+    /// Declared authorizations (`[{ actor, permission }]`).
+    pub authorization: Vec<PermissionLevel>,
+    /// Lowercase hex-encoded `fc::raw` action data payload.
+    pub data: String,
+}
+
+/// Filter criteria for locating a specific action leaf in `POST /v1/chain/get_action_proof`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionProofFilter {
+    /// Match `action.account`.
+    pub account: Option<Name>,
+    /// Match `action.name`.
+    pub action_name: Option<Name>,
+    /// Optional match on `receipt.receiver`.
+    pub receiver: Option<Name>,
+    /// Optional match requiring `action.data.starts_with(prefix)`.
+    pub data_prefix: Option<Vec<u8>>,
+    /// Optional match requiring `action.data` to contain this contiguous byte slice.
+    pub data_contains: Option<Vec<u8>>,
+    /// 0-based index among matching leaves in the block (default `0`).
+    pub occurrence: usize,
+}
+
+/// Selector for choosing an action receipt leaf in `POST /v1/chain/get_action_proof`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionProofSelector {
+    /// Select by 0-based action receipt index inside the block (`action_index` / `leaf_index`).
+    Index(usize),
+    /// Select by exact Savanna action receipt digest (`receipt_digest`).
+    ReceiptDigest(Checksum256),
+    /// Select by action metadata filter (`account`, `action_name`, `receiver`,
+    /// `data_prefix_hex`, `data_contains_hex`, `occurrence`).
+    Filter(ActionProofFilter),
+}
+
 /// Complete two-step Savanna action inclusion proof returned by `POST /v1/chain/get_action_proof`.
 ///
-/// The fields (`finality_leaf`, `pre_validation_tree`, `receipt_digest`, `action_proof`) match
+/// The core fields (`finality_leaf`, `pre_validation_tree`, `receipt_digest`, `action_proof`) match
 /// `antelope_finality::SavannaActionProof` verbatim so browser light clients can verify the
-/// HTTP response body directly without reshaping.
+/// HTTP response body directly without reshaping. Optional enriched fields (`chain_id`, `action`,
+/// `return_value`, `receipt`) enable zero-extra-roundtrip assembly of MPC/IBC action-proof
+/// envelopes while remaining 100% backwards-compatible with existing consumers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionProofResponse {
     /// Block height containing the proven action receipt.
@@ -1200,6 +1248,18 @@ pub struct ActionProofResponse {
     pub leaf_count: usize,
     /// Savanna `bit_floor` Merkle inclusion proof inside `action_mroot`.
     pub action_proof: SavannaMerkleProof,
+    /// Chain ID of this node (lowercase 64-char hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<Checksum256>,
+    /// Compact executed action payload (omitted when not cached, e.g. `eosio::onblock`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ActionProofAction>,
+    /// Lowercase hex-encoded action return value (`""` when empty; omitted when not cached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_value: Option<String>,
+    /// Consensus [`ActionReceipt`] emitted by the Antelope VM (omitted when not cached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ActionReceipt>,
 }
 
 /// Metadata returned by `POST /v1/producer/create_snapshot` (`201 Created`).
@@ -1396,8 +1456,7 @@ pub trait ChainApiService: Send + Sync + 'static {
     fn get_action_proof(
         &self,
         lookup: BlockLookup,
-        _action_index: Option<usize>,
-        _receipt_digest: Option<Checksum256>,
+        _selector: ActionProofSelector,
     ) -> Result<ActionProofResponse, ApiError> {
         Err(ApiError::UnknownBlock(format!(
             "action proof not available for block lookup {lookup:?}"
@@ -3182,6 +3241,77 @@ fn handle_get_light_bootstrap(
     Ok((200, val))
 }
 
+fn parse_optional_usize_field(
+    params: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<usize>, ApiError> {
+    match params.get(field) {
+        Some(v) if !v.is_null() => {
+            let idx_u64 = v.as_u64().ok_or_else(|| {
+                ApiError::BadRequest(format!("field '{field}' must be a non-negative integer"))
+            })?;
+            let idx = usize::try_from(idx_u64)
+                .map_err(|_| ApiError::BadRequest(format!("field '{field}' overflows usize")))?;
+            Ok(Some(idx))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_optional_name_field(
+    params: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<Name>, ApiError> {
+    match params.get(field) {
+        Some(v) if !v.is_null() => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!("field '{field}' must be an Antelope name string"))
+                })?
+                .trim();
+            if s.is_empty() {
+                return Err(ApiError::BadRequest(format!(
+                    "field '{field}' must not be empty"
+                )));
+            }
+            let name = Name::from_str(s)
+                .map_err(|e| ApiError::BadRequest(format!("invalid '{field}': {e}")))?;
+            Ok(Some(name))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_optional_hex_bytes_field(
+    params: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    match params.get(field) {
+        Some(v) if !v.is_null() => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!("field '{field}' must be a hex string"))
+                })?
+                .trim();
+            let stripped = raw
+                .strip_prefix("0x")
+                .or_else(|| raw.strip_prefix("0X"))
+                .unwrap_or(raw);
+            if stripped.len() / 2 > MAX_ACTION_PROOF_FILTER_BYTES {
+                return Err(ApiError::BadRequest(format!(
+                    "field '{field}' exceeds maximum {MAX_ACTION_PROOF_FILTER_BYTES} bytes"
+                )));
+            }
+            let bytes = hex::decode(stripped)
+                .map_err(|e| ApiError::BadRequest(format!("invalid '{field}': {e}")))?;
+            Ok(Some(bytes))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn handle_get_action_proof(
     service: &dyn ChainApiService,
     body: &[u8],
@@ -3193,17 +3323,14 @@ fn handle_get_action_proof(
         .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
     let lookup = parse_block_lookup(val, "block_num_or_id")?;
 
-    let action_index = match params.get("action_index") {
-        Some(v) if !v.is_null() => {
-            let idx_u64 = v.as_u64().ok_or_else(|| {
-                ApiError::BadRequest("field 'action_index' must be a non-negative integer".into())
-            })?;
-            let idx = usize::try_from(idx_u64)
-                .map_err(|_| ApiError::BadRequest("field 'action_index' overflows usize".into()))?;
-            Some(idx)
-        }
-        _ => None,
-    };
+    let action_index_field = parse_optional_usize_field(&params, "action_index")?;
+    let leaf_index_field = parse_optional_usize_field(&params, "leaf_index")?;
+    if action_index_field.is_some() && leaf_index_field.is_some() {
+        return Err(ApiError::BadRequest(
+            "provide either 'action_index' or 'leaf_index', not both".into(),
+        ));
+    }
+    let action_index = action_index_field.or(leaf_index_field);
 
     let receipt_digest = match params.get("receipt_digest") {
         Some(v) if !v.is_null() => {
@@ -3218,13 +3345,52 @@ fn handle_get_action_proof(
         _ => None,
     };
 
-    if action_index.is_some() && receipt_digest.is_some() {
+    let account = parse_optional_name_field(&params, "account")?;
+    let action_name = parse_optional_name_field(&params, "action_name")?;
+    let receiver = parse_optional_name_field(&params, "receiver")?;
+    let data_prefix = parse_optional_hex_bytes_field(&params, "data_prefix_hex")?;
+    let data_contains = parse_optional_hex_bytes_field(&params, "data_contains_hex")?;
+    let occurrence = parse_optional_usize_field(&params, "occurrence")?;
+
+    let has_filter_predicate = account.is_some()
+        || action_name.is_some()
+        || receiver.is_some()
+        || data_prefix.is_some()
+        || data_contains.is_some();
+    let has_filter = has_filter_predicate || occurrence.is_some();
+
+    let selector_modes = usize::from(action_index.is_some())
+        + usize::from(receipt_digest.is_some())
+        + usize::from(has_filter);
+    if selector_modes > 1 {
         return Err(ApiError::BadRequest(
-            "provide either 'action_index' or 'receipt_digest', not both".into(),
+            "provide at most one selector: 'action_index'/'leaf_index', 'receipt_digest', or action filters ('account', 'action_name', 'receiver', 'data_prefix_hex', 'data_contains_hex', 'occurrence')".into(),
+        ));
+    }
+    if occurrence.is_some() && !has_filter_predicate {
+        return Err(ApiError::BadRequest(
+            "field 'occurrence' requires at least one action filter ('account', 'action_name', 'receiver', 'data_prefix_hex', or 'data_contains_hex')".into(),
         ));
     }
 
-    let resp = service.get_action_proof(lookup, action_index, receipt_digest)?;
+    let selector = if let Some(idx) = action_index {
+        ActionProofSelector::Index(idx)
+    } else if let Some(digest) = receipt_digest {
+        ActionProofSelector::ReceiptDigest(digest)
+    } else if has_filter_predicate {
+        ActionProofSelector::Filter(ActionProofFilter {
+            account,
+            action_name,
+            receiver,
+            data_prefix,
+            data_contains,
+            occurrence: occurrence.unwrap_or(0),
+        })
+    } else {
+        ActionProofSelector::Index(0)
+    };
+
+    let resp = service.get_action_proof(lookup, selector)?;
     let out = serde_json::to_value(&resp)
         .map_err(|e| ApiError::Internal(format!("failed serializing action proof: {e}")))?;
     Ok((200, out))

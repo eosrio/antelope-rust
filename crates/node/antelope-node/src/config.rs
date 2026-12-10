@@ -32,6 +32,7 @@ use crate::logging::{
     DEFAULT_LOG_MAX_FILES, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_STATUS_INTERVAL_SECS, LogConfig,
     LogFormat, LogRotation, ProducedBlockLogMode,
 };
+use crate::node_runtime::{DEFAULT_LIGHT_PROOF_CACHE_BLOCKS, MAX_LIGHT_PROOF_CACHE_BLOCKS};
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
@@ -309,6 +310,10 @@ pub struct HttpConfigSection {
     /// Reads that may hold a pinned finalized snapshot at once in `irreversible` read mode
     /// (default `8`, `1..=31`; PRR-045).
     pub read_view_concurrency: Option<u32>,
+    /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
+    /// action-proof cache (`GET/POST /v1/chain/get_light_bootstrap`,
+    /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `1..=100000`).
+    pub light_proof_cache_blocks: Option<usize>,
 }
 
 /// Retention setting accepted in `[ship].retain_blocks` (TOML) and `--ship-retain-blocks` (CLI).
@@ -687,6 +692,9 @@ pub struct NodeStorageConfig {
     /// Resident RAM byte cap for hot reversible blocks before spilling to the WAL (`0` = no
     /// cap and no `4x` live-overlay hard error; non-zero re-enables that guard).
     pub reversible_max_resident_bytes: u64,
+    /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
+    /// action-proof cache (default `18_000`, valid range `1..=100_000`).
+    pub light_proof_cache_blocks: usize,
 }
 
 impl Default for NodeStorageConfig {
@@ -721,6 +729,7 @@ impl Default for NodeStorageConfig {
             reversible_wal_dir: None,
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
             reversible_max_resident_bytes: DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
+            light_proof_cache_blocks: DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
         }
     }
 }
@@ -1189,6 +1198,7 @@ pub struct RunCliOverrides {
     pub http_max_response_time_ms: Option<i64>,
     pub http_max_scanned_rows: Option<u64>,
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
+    pub light_proof_cache_blocks: Option<usize>,
     pub log_format: Option<LogFormat>,
     pub log_filter: Option<String>,
     pub log_file: Option<PathBuf>,
@@ -1293,6 +1303,7 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
+            .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
             .field("log_file", &self.log_file)
@@ -1406,6 +1417,8 @@ pub struct ResolvedRunOptions {
     pub http_read_mode: crate::read_view::HttpReadMode,
     /// `[http] read_view_concurrency`.
     pub http_read_view_concurrency: u32,
+    /// `[http] light_proof_cache_blocks` (`1..=100000`, default `18000`).
+    pub light_proof_cache_blocks: usize,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
     pub log_format: LogFormat,
     /// Explicit CLI `--log-filter` directive (highest precedence over `RUST_LOG` and TOML).
@@ -1461,6 +1474,7 @@ impl ResolvedRunOptions {
             reversible_wal_dir: self.reversible_wal_dir.clone(),
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
             reversible_max_resident_bytes: self.reversible_max_resident_bytes,
+            light_proof_cache_blocks: self.light_proof_cache_blocks,
         }
     }
 
@@ -1607,6 +1621,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 "http_read_view_concurrency",
                 &self.http_read_view_concurrency,
             )
+            .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
             .field("log_format", &self.log_format)
             .field("cli_log_filter", &self.cli_log_filter)
             .field("toml_log_filter", &self.toml_log_filter)
@@ -1998,6 +2013,14 @@ pub fn resolve_run_options(
         .unwrap_or(crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY);
     crate::read_view::validate_read_view_concurrency(http_read_view_concurrency)
         .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
+    let light_proof_cache_blocks = cli
+        .light_proof_cache_blocks
+        .or(cfg.http.light_proof_cache_blocks)
+        .unwrap_or(DEFAULT_LIGHT_PROOF_CACHE_BLOCKS);
+    anyhow::ensure!(
+        (1..=MAX_LIGHT_PROOF_CACHE_BLOCKS).contains(&light_proof_cache_blocks),
+        "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 1..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
+    );
 
     Ok(ResolvedRunOptions {
         spec,
@@ -2140,6 +2163,7 @@ pub fn resolve_run_options(
         http_max_scanned_rows,
         http_read_mode,
         http_read_view_concurrency,
+        light_proof_cache_blocks,
         log_format: {
             cli.log_format
                 .or(cfg.node.log_format)
@@ -3394,6 +3418,45 @@ finality_data_history = false
         let err =
             resolve_toml("[http]\nmax_scanned_rows = 0\n", RunCliOverrides::default()).unwrap_err();
         assert!(format!("{err:#}").contains("max_scanned_rows"), "{err:#}");
+    }
+
+    #[test]
+    fn light_proof_cache_blocks_resolution_and_bounds() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert_eq!(defaults.light_proof_cache_blocks, 18_000);
+        assert_eq!(defaults.storage_config().light_proof_cache_blocks, 18_000);
+
+        let toml = "[http]\nlight_proof_cache_blocks = 25000\n";
+        let from_toml = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert_eq!(from_toml.light_proof_cache_blocks, 25_000);
+        assert_eq!(from_toml.storage_config().light_proof_cache_blocks, 25_000);
+
+        let cli = RunCliOverrides {
+            light_proof_cache_blocks: Some(4_096),
+            ..RunCliOverrides::default()
+        };
+        let from_cli = resolve_toml(toml, cli).unwrap();
+        assert_eq!(from_cli.light_proof_cache_blocks, 4_096);
+        assert_eq!(from_cli.storage_config().light_proof_cache_blocks, 4_096);
+
+        let at_cap = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 100000\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(at_cap.light_proof_cache_blocks, 100_000);
+
+        for bad in [0usize, 100_001] {
+            let err = resolve_toml(
+                &format!("[http]\nlight_proof_cache_blocks = {bad}\n"),
+                RunCliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("light_proof_cache_blocks"),
+                "{err:#}"
+            );
+        }
     }
 
     /// PRR-074: `--delete-state-history` is the only SHiP wipe and is command line only;

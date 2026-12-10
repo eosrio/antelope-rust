@@ -42,8 +42,11 @@ use antelope_finality::{
     SavannaActionProof, SavannaBootstrapState, VoteMessage, bls_sign_vote,
 };
 use antelope_light_wasm::verifier::CoreSavannaLightClient;
+use antelope_node::config::NodeStorageConfig;
 use antelope_node::http_api::{ActionProofResponse, LightBootstrapResponse};
-use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
+use antelope_node::node_runtime::{
+    DEFAULT_LIGHT_PROOF_CACHE_BLOCKS, NodeRuntime, NodeRuntimeConfig,
+};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::producer::ProducerNodeConfig;
 use antelope_node::replay::{ReplayBackendKind, read_blocks_file};
@@ -1602,6 +1605,492 @@ async fn real_telos_testnet_golden_blocks_http_light_client_and_action_proof() {
         // Must reject when `require_finalized = true` since LIB at #458,494,130 is #458,494,128.
         assert!(lc.verify_finalized_action_proof(&proof, true).is_err());
     }
+
+    handle.wait_stopped().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn enriched_action_proof_lookup_filters_and_onblock_preservation_over_http() {
+    let tmp = TempDir::new().expect("temp dir");
+    let spec = make_spec(0x73);
+    let genesis_slot = BlockSlot::new(3_000);
+
+    let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(11)).unwrap();
+    let eosio_sk = PrivateKey::from_k1_bytes(deterministic_scalar(12)).unwrap();
+    let user_sk = PrivateKey::from_k1_bytes(deterministic_scalar(13)).unwrap();
+    let fin_sks = [
+        deterministic_bls("efin1"),
+        deterministic_bls("efin2"),
+        deterministic_bls("efin3"),
+    ];
+
+    let producers = vec![ProducerAuthority {
+        producer_name: n("proda"),
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: prod_sk.public_key(),
+                weight: 1,
+            }],
+        }),
+    }];
+    let finalizer_policy = FinalizerPolicy {
+        generation: 1,
+        threshold: 2,
+        finalizers: fin_sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| FinalizerAuthority {
+                description: format!("efin{}", i + 1),
+                weight: 1,
+                public_key: sk.public_key(),
+            })
+            .collect(),
+    };
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec.clone(),
+        genesis_slot,
+        producers,
+        finalizer_policy,
+        vec![
+            (EOSIO_ACCOUNT, eosio_sk.public_key(), true),
+            (n("proda"), prod_sk.public_key(), false),
+        ],
+    );
+
+    let cfg = base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("node"));
+    let mut producer_cfg = ProducerNodeConfig {
+        producer_names: vec![n("proda")],
+        signature_providers: vec![
+            format_ecdsa_provider(&prod_sk),
+            format_bls_provider(&fin_sks[0]),
+            format_bls_provider(&fin_sks[1]),
+            format_bls_provider(&fin_sks[2]),
+        ],
+        safety_file: Some(tmp.path().join("safety.dat")),
+        allow_non_durable_safety_store: true,
+        enable_production_loop: false,
+        vote_only_when_live: false,
+        enable_stale_production: true,
+        ..ProducerNodeConfig::default()
+    };
+    producer_cfg.start_paused = false;
+
+    let handle = NodeRuntime::start_with_producer(cfg, producer_cfg)
+        .await
+        .expect("start NodeRuntime");
+    let base_url = format!("http://{}", handle.http_local_addr().expect("http addr"));
+    let http = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+
+    // Queue 3 distinct `eosio::newaccount` transactions into block #101 (leaf 0 is `eosio::onblock`,
+    // leaves 1..=3 are the three `newaccount` executions).
+    for acct_name in ["alice1", "bob2", "carol3"] {
+        let tx = mk_newaccount_tx(
+            &spec,
+            genesis.genesis_id,
+            genesis_slot,
+            EOSIO_ACCOUNT,
+            n(acct_name),
+            user_sk.public_key(),
+            &eosio_sk,
+        );
+        handle
+            .push_transaction(tx, false)
+            .await
+            .expect("queue newaccount tx");
+    }
+
+    let produced = handle
+        .produce_block_for_slot(Some(BlockSlot::new(genesis_slot.as_u32() + 1)))
+        .await
+        .expect("produce #101")
+        .expect("block #101");
+    assert_eq!(produced.detailed.outcome.block_num, 101);
+    assert_eq!(produced.detailed.action_receipt_digests.len(), 4);
+
+    // 1. Leaf 0 (`eosio::onblock`) is NEVER masked: returns all 10 standard fields + `chain_id`,
+    //    omitting `action` / `return_value` / `receipt` to keep idle blocks lean.
+    let onblock_resp: ActionProofResponse = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({ "block_num": 101, "action_index": 0 }))
+        .send()
+        .await
+        .expect("onblock proof")
+        .json()
+        .await
+        .expect("decode onblock proof");
+    assert_eq!(onblock_resp.leaf_index, 0);
+    assert_eq!(onblock_resp.leaf_count, 4);
+    assert_eq!(onblock_resp.chain_id, Some(spec.network.chain_id));
+    assert!(onblock_resp.action.is_none());
+    assert!(onblock_resp.return_value.is_none());
+    assert!(onblock_resp.receipt.is_none());
+
+    // 2. `leaf_index` alias works identically to `action_index`.
+    let by_leaf_idx: ActionProofResponse = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({ "block_num": 101, "leaf_index": 2 }))
+        .send()
+        .await
+        .expect("leaf_index proof")
+        .json()
+        .await
+        .expect("decode leaf_index proof");
+    assert_eq!(by_leaf_idx.leaf_index, 2);
+
+    // 3. Action filter `{ account, action_name }` skips `eosio::onblock` at leaf 0 and returns
+    //    leaf 1 (`alice1`) with full enriched `chain_id`, `action`, `return_value`, and `receipt`!
+    let filter_occ0_raw = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({
+            "block_num": 101,
+            "account": "eosio",
+            "action_name": "newaccount",
+            "occurrence": 0
+        }))
+        .send()
+        .await
+        .expect("filter occ 0")
+        .text()
+        .await
+        .expect("text");
+    let filter_occ0: ActionProofResponse =
+        serde_json::from_str(&filter_occ0_raw).expect("decode filter occ 0");
+    assert_eq!(filter_occ0.leaf_index, 1);
+    assert_eq!(filter_occ0.leaf_count, 4);
+    assert_eq!(filter_occ0.chain_id, Some(spec.network.chain_id));
+    let act0 = filter_occ0
+        .action
+        .as_ref()
+        .expect("enriched action present");
+    let rv0 = filter_occ0
+        .return_value
+        .as_deref()
+        .expect("enriched return_value present");
+    let rcpt0 = filter_occ0
+        .receipt
+        .as_ref()
+        .expect("enriched receipt present");
+    assert_eq!(act0.account, EOSIO_ACCOUNT);
+    assert_eq!(act0.name, n("newaccount"));
+    assert_eq!(act0.authorization.len(), 1);
+    assert_eq!(act0.authorization[0].actor, EOSIO_ACCOUNT);
+    assert_eq!(act0.authorization[0].permission, n("active"));
+    assert_eq!(rv0, "");
+    assert_eq!(rcpt0.receiver, EOSIO_ACCOUNT);
+
+    // Cryptographic binding check: `Action::digest(return_value) == receipt.act_digest` and
+    // `receipt.digest_savanna(action.account, action.name) == resp.receipt_digest`.
+    let reconstructed_action = Action {
+        account: act0.account,
+        name: act0.name,
+        authorization: act0.authorization.clone(),
+        data: hex::decode(&act0.data).expect("valid lowercase hex action data"),
+    };
+    assert_eq!(act0.data, act0.data.to_ascii_lowercase());
+    let reconstructed_rv = hex::decode(rv0).expect("valid hex return_value");
+    assert_eq!(
+        reconstructed_action
+            .digest(&reconstructed_rv)
+            .expect("action digest"),
+        rcpt0.act_digest
+    );
+    assert_eq!(
+        rcpt0
+            .digest_savanna(reconstructed_action.account, reconstructed_action.name)
+            .expect("receipt savanna digest"),
+        filter_occ0.receipt_digest
+    );
+
+    // Existing callers deserializing `SavannaActionProof` directly from HTTP JSON still work!
+    let raw_savanna_proof: SavannaActionProof =
+        serde_json::from_str(&filter_occ0_raw).expect("SavannaActionProof backwards-compatible");
+    assert_eq!(raw_savanna_proof.receipt_digest, filter_occ0.receipt_digest);
+
+    // 4. `data_contains_hex` (case-insensitive + optional `0x`) deterministically pinpoints
+    //    `bob2` at leaf 2 even with 3 `newaccount` actions in the same block!
+    let mut bob_writer = FcWriter::new();
+    n("bob2").fc_encode(&mut bob_writer).expect("encode bob2");
+    let bob_hex_upper = format!("0x{}", hex::encode(bob_writer.into_bytes()).to_uppercase());
+    let by_contains: ActionProofResponse = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({
+            "block_num": 101,
+            "account": "eosio",
+            "action_name": "newaccount",
+            "data_contains_hex": bob_hex_upper
+        }))
+        .send()
+        .await
+        .expect("data_contains_hex")
+        .json()
+        .await
+        .expect("decode data_contains_hex");
+    assert_eq!(by_contains, by_leaf_idx);
+    assert_eq!(by_contains.leaf_index, 2);
+
+    // 5. `data_prefix_hex` (creator + carol3) deterministically pinpoints `carol3` at leaf 3!
+    let mut prefix_writer = FcWriter::new();
+    EOSIO_ACCOUNT
+        .fc_encode(&mut prefix_writer)
+        .expect("encode creator");
+    n("carol3")
+        .fc_encode(&mut prefix_writer)
+        .expect("encode carol3");
+    let by_prefix: ActionProofResponse = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({
+            "block_num": 101,
+            "account": "eosio",
+            "action_name": "newaccount",
+            "data_prefix_hex": hex::encode(prefix_writer.into_bytes())
+        }))
+        .send()
+        .await
+        .expect("data_prefix_hex")
+        .json()
+        .await
+        .expect("decode data_prefix_hex");
+    assert_eq!(by_prefix.leaf_index, 3);
+
+    // 6. Error handling (`400 Bad Request`) for invalid combinations and misses.
+    for bad_body in [
+        json!({ "block_num": 101, "action_index": 1, "leaf_index": 1 }),
+        json!({ "block_num": 101, "action_index": 1, "account": "eosio" }),
+        json!({ "block_num": 101, "occurrence": 0 }),
+        json!({ "block_num": 101, "account": "eosio", "action_name": "newaccount", "occurrence": 3 }),
+        json!({ "block_num": 101, "account": "mpc.signer", "action_name": "sign" }),
+        json!({ "block_num": 101, "data_contains_hex": "not-hex!" }),
+    ] {
+        let resp = http
+            .post(format!("{base_url}/v1/chain/get_action_proof"))
+            .json(&bad_body)
+            .send()
+            .await
+            .expect("bad get_action_proof");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {bad_body}"
+        );
+    }
+
+    handle.wait_stopped().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn o1_same_generation_gap_jump_and_configurable_light_proof_cache_over_http() {
+    assert_eq!(DEFAULT_LIGHT_PROOF_CACHE_BLOCKS, 18_000);
+
+    let tmp = TempDir::new().expect("temp dir");
+    let spec = make_spec(0x74);
+    let genesis_slot = BlockSlot::new(4_000);
+
+    let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(21)).unwrap();
+    let eosio_sk = PrivateKey::from_k1_bytes(deterministic_scalar(22)).unwrap();
+    let user_sk = PrivateKey::from_k1_bytes(deterministic_scalar(23)).unwrap();
+    let fin_sks = [
+        deterministic_bls("jfin1"),
+        deterministic_bls("jfin2"),
+        deterministic_bls("jfin3"),
+    ];
+
+    let producers = vec![ProducerAuthority {
+        producer_name: n("proda"),
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: prod_sk.public_key(),
+                weight: 1,
+            }],
+        }),
+    }];
+    let finalizer_policy = FinalizerPolicy {
+        generation: 1,
+        threshold: 2,
+        finalizers: fin_sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| FinalizerAuthority {
+                description: format!("jfin{}", i + 1),
+                weight: 1,
+                public_key: sk.public_key(),
+            })
+            .collect(),
+    };
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec.clone(),
+        genesis_slot,
+        producers,
+        finalizer_policy,
+        vec![
+            (EOSIO_ACCOUNT, eosio_sk.public_key(), true),
+            (n("proda"), prod_sk.public_key(), false),
+        ],
+    );
+
+    let cfg = base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("node"));
+    let mut producer_cfg = ProducerNodeConfig {
+        producer_names: vec![n("proda")],
+        signature_providers: vec![
+            format_ecdsa_provider(&prod_sk),
+            format_bls_provider(&fin_sks[0]),
+            format_bls_provider(&fin_sks[1]),
+            format_bls_provider(&fin_sks[2]),
+        ],
+        safety_file: Some(tmp.path().join("safety.dat")),
+        allow_non_durable_safety_store: true,
+        enable_production_loop: false,
+        vote_only_when_live: false,
+        enable_stale_production: true,
+        ..ProducerNodeConfig::default()
+    };
+    producer_cfg.start_paused = false;
+    let storage_cfg = NodeStorageConfig {
+        light_proof_cache_blocks: 16,
+        ..NodeStorageConfig::default()
+    };
+
+    let handle = NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg)
+        .await
+        .expect("start NodeRuntime with custom light_proof_cache_blocks");
+    let base_url = format!("http://{}", handle.http_local_addr().expect("http addr"));
+    let http = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+
+    // Pin initial anchor at block #100 (capturing trusted active finalizer policy digest).
+    let anchor_bs: LightBootstrapResponse = http
+        .get(format!("{base_url}/v1/chain/get_light_bootstrap"))
+        .send()
+        .await
+        .expect("anchor bootstrap")
+        .json()
+        .await
+        .expect("decode anchor bootstrap");
+    assert_eq!(anchor_bs.block_num, 100);
+    let trusted_policy_digest = anchor_bs
+        .bootstrap
+        .active_finalizer_policy
+        .digest()
+        .expect("anchor policy digest");
+
+    // Produce 12 finalized Savanna blocks (#101..=#112) under the same finalizer policy generation,
+    // placing a real transaction in block #110.
+    let mut last_id = genesis.genesis_id;
+    let mut last_slot = genesis_slot;
+    for offset in 1..=12u32 {
+        let slot = BlockSlot::new(genesis_slot.as_u32() + offset);
+        if offset == 10 {
+            let tx = mk_newaccount_tx(
+                &spec,
+                last_id,
+                last_slot,
+                EOSIO_ACCOUNT,
+                n("jumpuser"),
+                user_sk.public_key(),
+                &eosio_sk,
+            );
+            handle
+                .push_transaction(tx, false)
+                .await
+                .expect("queue tx for #110");
+        }
+        let produced = handle
+            .produce_block_for_slot(Some(slot))
+            .await
+            .expect("produce block")
+            .expect("block");
+        last_id = produced.detailed.outcome.block_id;
+        last_slot = slot;
+    }
+
+    // O(1) same-generation jump from anchor #100 -> #110 (skipping #101..=#109 completely!)
+    // using ONLY 3 HTTP calls: `get_light_bootstrap(110)` + `get_block_header(111)` + `get_block_header(112)`.
+    let jump_bs_raw = http
+        .post(format!("{base_url}/v1/chain/get_light_bootstrap"))
+        .json(&json!({ "block_num_or_id": 110 }))
+        .send()
+        .await
+        .expect("jump bootstrap #110")
+        .text()
+        .await
+        .expect("text");
+    let jump_bs: LightBootstrapResponse =
+        serde_json::from_str(&jump_bs_raw).expect("decode jump bootstrap");
+    assert_eq!(jump_bs.chain_id, spec.network.chain_id);
+    assert_eq!(jump_bs.block_num, 110);
+    assert_eq!(
+        jump_bs
+            .bootstrap
+            .active_finalizer_policy
+            .digest()
+            .expect("jump policy digest"),
+        trusted_policy_digest,
+        "O(1) jump requires identical trusted finalizer policy digest"
+    );
+
+    let mut jumped_lc = CoreSavannaLightClient::from_bootstrap_json(&jump_bs_raw, spec.timing)
+        .expect("instantiate candidate light client at #110");
+    for bn in [111u32, 112u32] {
+        let hdr_raw = http
+            .post(format!("{base_url}/v1/chain/get_block_header"))
+            .json(&json!({ "block_num_or_id": bn, "include_extensions": true }))
+            .send()
+            .await
+            .expect("fetch certifying header")
+            .text()
+            .await
+            .expect("header text");
+        let applied = jumped_lc
+            .apply_rpc_block_json(&hdr_raw)
+            .unwrap_or_else(|e| panic!("BLS QC header #{bn} failed: {e}"));
+        assert!(applied.qc_verified);
+        assert_eq!(applied.qc_is_strong, Some(true));
+    }
+    assert!(
+        jumped_lc.status().last_irreversible_block_num >= 110,
+        "2-chain strong BLS QCs at #111 and #112 must finalize #110"
+    );
+
+    // Fetch enriched action proof for #110 via filter and verify with `require_finalized = true`!
+    let mut name_w = FcWriter::new();
+    n("jumpuser").fc_encode(&mut name_w).expect("encode name");
+    let proof_raw = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({
+            "block_num": 110,
+            "account": "eosio",
+            "action_name": "newaccount",
+            "data_contains_hex": hex::encode(name_w.into_bytes())
+        }))
+        .send()
+        .await
+        .expect("fetch #110 action proof")
+        .text()
+        .await
+        .expect("text");
+    let proof_resp: ActionProofResponse =
+        serde_json::from_str(&proof_raw).expect("decode ActionProofResponse");
+    assert_eq!(proof_resp.leaf_index, 1);
+    assert!(proof_resp.action.is_some());
+    assert!(proof_resp.receipt.is_some());
+
+    let proof: SavannaActionProof =
+        serde_json::from_str(&proof_raw).expect("decode SavannaActionProof");
+    let verified = jumped_lc
+        .verify_finalized_action_proof(&proof, true)
+        .expect("O(1) jumped light client must verify finalized action proof at #110");
+    assert!(verified.verified);
+    assert!(verified.finalized);
+    assert_eq!(verified.block_num, 110);
+    assert_eq!(verified.certified_by_block_num, 111);
 
     handle.wait_stopped().await.expect("clean shutdown");
 }
