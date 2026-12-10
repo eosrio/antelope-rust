@@ -1955,7 +1955,9 @@ fn build_finite_busy_contract(iters: i32) -> Vec<u8> {
 
 #[test]
 fn validate_receipt_block_apply_ignores_local_wall_clock_deadline() {
-    let wasm = build_finite_busy_contract(200_000);
+    // 30_000 iterations finishes well inside the 150 ms `max_transaction_cpu_usage` budget even
+    // under contended debug CI runners while still easily exceeding a 1 us speculative deadline.
+    let wasm = build_finite_busy_contract(30_000);
     let alice = n("alice");
 
     // Producer produces a valid block carrying a real finite-loop tx.
