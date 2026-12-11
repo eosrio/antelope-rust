@@ -648,10 +648,14 @@ describe("antelope-light-wasm real WASM runtime", () => {
           trustedAnchor: await pinnedAnchor(),
           fetch: async (input, init) => {
             const request = new Request(input, init);
+            expect(request.headers.get("authorization")).toBe(headers?.Authorization ?? null);
             const type = request.headers.get("content-type");
             mediaTypes.push(type);
             if (strict && request.method === "POST" && type !== "application/json") {
-              return new Response("JSON required", { status: 415 });
+              const body = new ReadableStream({
+                cancel() { throw new Error("stream cleanup failed"); },
+              });
+              return new Response(body, { status: 415 });
             }
             return mock.fetch(input, init);
           },
@@ -672,6 +676,10 @@ describe("antelope-light-wasm real WASM runtime", () => {
       expect(await observe("https://dapp.invalid")).toEqual(["application/json", null, "application/json"]);
       expect(await observe(crossOrigin, false, { "Content-Type": "application/json" }))
         .toEqual(["application/json", "application/json", "application/json"]);
+      expect(await observe(crossOrigin, false, { Authorization: "Bearer fixture" }))
+        .toEqual(["application/json", null, "application/json"]);
+      Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("about:blank") });
+      expect(await observe(crossOrigin)).toEqual(["application/json", null, "application/json"]);
     } finally {
       if (originalLocation) {
         Object.defineProperty(globalThis, "location", originalLocation);

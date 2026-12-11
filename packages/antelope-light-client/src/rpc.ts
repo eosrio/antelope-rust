@@ -309,6 +309,19 @@ function resolveTrustAnchor(options: BootstrapFromNodeOptions): LightBootstrapTr
   return null;
 }
 
+function isCrossOriginRpc(rpcUrl: string): boolean {
+  const location = globalThis.location;
+  if (typeof location?.href !== "string" || location.origin === "null") {
+    return false;
+  }
+  try {
+    return new URL(rpcUrl, location.href).origin !== location.origin;
+  } catch {
+    // A custom fetch may resolve URLs that cannot be resolved against this location.
+    return false;
+  }
+}
+
 function resolveFetch(options: RpcSyncBaseOptions): FetchLike {
   const fetchFn = options.fetch ?? globalThis.fetch?.bind(globalThis);
   if (typeof fetchFn !== "function") {
@@ -322,11 +335,7 @@ function resolveFetch(options: RpcSyncBaseOptions): FetchLike {
   }
   // Spring accepts JSON string bodies with the CORS-safelisted text/plain media type.
   // Only use it for cross-origin browser reads without caller-supplied headers.
-  const location = globalThis.location;
-  let useSimplePost =
-    location !== undefined &&
-    Object.keys(options.headers ?? {}).length === 0 &&
-    new URL(options.rpcUrl, location.href).origin !== location.origin;
+  let useSimplePost = Object.keys(options.headers ?? {}).length === 0 && isCrossOriginRpc(options.rpcUrl);
 
   return async (url, init) => {
     if (init?.method !== "POST") {
@@ -340,7 +349,8 @@ function resolveFetch(options: RpcSyncBaseOptions): FetchLike {
       if (response.status !== 415) {
         return response;
       }
-      await response.body?.cancel();
+      // A discarded response stream may already be locked. Its cleanup is best effort.
+      void response.body?.cancel().catch(() => {});
       // A strict JSON endpoint requires application/json for subsequent POSTs too.
       useSimplePost = false;
     }
