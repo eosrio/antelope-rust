@@ -268,10 +268,16 @@ impl Service {
             if &old.active == active && old.pending.as_ref() == pending {
                 return false;
             }
-            let mut bytes = active.to_fc_bytes().expect("producer schedule encodes");
-            if let Some(s) = pending {
-                bytes.extend(s.to_fc_bytes().expect("pending producer schedule encodes"));
-            }
+            let encoded = active.to_fc_bytes().and_then(|mut bytes| {
+                if let Some(schedule) = pending {
+                    bytes.extend(schedule.to_fc_bytes()?);
+                }
+                Ok(bytes)
+            });
+            let Ok(bytes) = encoded else {
+                *old = Arc::new(Membership::default());
+                return true;
+            };
             let h = antelope_crypto::sha256(&bytes);
             let epoch = (u64::from(active.version) << 32)
                 | u64::from(u32::from_le_bytes(h.0[..4].try_into().unwrap()));
@@ -862,12 +868,16 @@ mod tests {
         }
     }
     fn opts(cert: PathBuf, key: PathBuf, exchange: bool) -> BpOptions {
-        let mut opts = BpOptions::default();
-        opts.mode = Mode::Required;
-        opts.peering.enabled = exchange;
-        opts.peering.sentry_cert_path = Some(cert);
-        opts.peering.sentry_peering_key_path = Some(key);
-        opts
+        BpOptions {
+            mode: Mode::Required,
+            peering: super::super::PeeringConfig {
+                enabled: exchange,
+                sentry_cert_path: Some(cert),
+                sentry_peering_key_path: Some(key),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
     #[test]
     fn auth_only_accepts_a_pending_producer_and_revokes_an_existing_session() {
