@@ -1,3 +1,5 @@
+import { sampleAlcorHead, timelineProgress } from "./alcor-timeline.js";
+
 const DEFAULT_NODE = "light.alcor-test.eosrio.io";
 const DEFAULT_SOURCE = { url: `wss://${DEFAULT_NODE}/v1/chain/light_stream` };
 const params = new URLSearchParams(location.search);
@@ -10,28 +12,322 @@ const overrides = ["", "2"]
 const sources = overrides.length ? overrides : [DEFAULT_SOURCE];
 const rpcMode = params.get("mode") === "rpc";
 
+const snapshotMode = params.get("start") === "snapshot";
 const EXPLORER = "https://explorer.alcor.exchange/acc/block/";
 const el = (id) => document.getElementById(id);
-const numbers = new Intl.NumberFormat("en-US");
-const fmt = (value) => numbers.format(value);
-let worker, anchor, remoteHead, status;
-let desiredMode = "run";
-let commandId = 0;
-let pausePending = false;
+const fmt = new Intl.NumberFormat("en-US").format;
+const utc = (ms) => new Date(ms).toISOString().slice(11, 19) + " UTC";
+const LIVE_AGE_MS = 5000;
+const STALL_MS = 12000;
+let worker, anchor, status, sample;
+let session = "loading",
+  detail = "",
+  invalidOptions = false;
+let desired = "run",
+  commandId = 0,
+  connected = 0;
+let rateWindowAt = 0,
+  rateWindowHeight = 0,
+  rate = 0;
+let lastHeaderAt = 0,
+  commandAt = 0,
+  signedAt = 0;
+let sampling = false,
+  sampleFailed = false;
+let latestRows = [],
+  holdingPointer = false,
+  hoveringRows = false,
+  rowsChanged = false;
 
-function message(text, isError = false) {
-  if (el("message").textContent !== text) el("message").textContent = text;
-  el("message").toggleAttribute("data-error", isError);
+function write(id, value) {
+  const node = el(id);
+  if (node.textContent !== value) node.textContent = value;
 }
 
-function controls() {
-  el("toggle").disabled = Boolean(worker && !anchor);
-  el("toggle").textContent = !worker
-    ? "Reconnect"
-    : desiredMode === "pause"
-      ? "Resume verification"
-      : "Pause verification";
-  el("step").disabled = !anchor || desiredMode !== "pause" || pausePending;
+function signedAge(ms) {
+  if (ms < -1000) return "ahead of this device’s clock";
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 5) return (Math.max(0, ms) / 1000).toFixed(1) + " s ago";
+  if (secs < 60) return secs + " s ago";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return mins + " min ago";
+  return Math.floor(mins / 60) + " h " + (mins % 60) + " min ago";
+}
+
+function isOffline() {
+  return navigator.onLine === false;
+}
+
+function phase(now) {
+  if (snapshotMode && !history.state?.alcorSnapshotChosen)
+    return [
+      "paused",
+      "Choose starting point",
+      "Confirm the EOS Rio snapshot or keep verified replay.",
+    ];
+  if (session === "error") return ["error", "Verification stopped", detail];
+  if (desired === "pause" && session === "paused")
+    return ["paused", "Paused", "Your verified position is saved in this tab."];
+  if (isOffline())
+    return [
+      "offline",
+      "Offline",
+      "Waiting for the network. Your verified position is retained.",
+    ];
+  if (session === "loading")
+    return [
+      "loading",
+      "Starting verifier",
+      snapshotMode
+        ? "Checking EOS Rio’s snapshot against Alcor’s public chain…"
+        : "Checking the bundled checkpoint…",
+    ];
+  if (desired === "pause")
+    return ["paused", "Pausing", "Finishing the current header…"];
+  if (session === "retrying")
+    return [
+      "retry",
+      "Reconnecting",
+      detail.replace(/[.!?]$/, "") + ". The client will retry automatically.",
+    ];
+  if (desired === "step")
+    return [
+      "waiting",
+      "Verifying one block",
+      "Waiting for the next signed header.",
+    ];
+  if (session === "connecting" || session === "connected") {
+    if (now - commandAt >= STALL_MS)
+      return [
+        "waiting",
+        "Waiting for data",
+        "The source has not delivered a new verified header.",
+      ];
+    return [
+      "loading",
+      session === "connecting" ? "Connecting" : "Waiting for a header",
+      "Starting from your last verified position.",
+    ];
+  }
+  if (now - lastHeaderAt >= STALL_MS)
+    return [
+      "waiting",
+      "Waiting for data",
+      "The source has not delivered a new verified header.",
+    ];
+  const age = Date.now() - signedAt;
+  if (age < -LIVE_AGE_MS)
+    return [
+      "waiting",
+      "Check device clock",
+      "The signed block time is ahead of your device’s clock.",
+    ];
+  if (age > LIVE_AGE_MS)
+    return ["replay", "Catching up", "Verifying historical headers in order."];
+  return ["live", "Live", "Receiving and verifying recent Alcor headers."];
+}
+
+function renderPhase() {
+  const [state, label, text] = phase(performance.now());
+  write("phase", label);
+  el("phase").dataset.state = state;
+  write("message", text);
+  el("message").toggleAttribute(
+    "data-error",
+    state === "error" || state === "offline",
+  );
+  el("toggle").disabled = session === "loading";
+  write(
+    "toggle",
+    session === "error"
+      ? invalidOptions
+        ? "Edit connection"
+        : "Reconnect"
+      : desired === "pause"
+        ? "Resume verification"
+        : "Pause verification",
+  );
+  el("step").hidden = desired !== "pause" || session !== "paused" || !anchor;
+  el("step").disabled = el("step").hidden || isOffline();
+  el("retry").hidden = !(
+    anchor &&
+    desired !== "pause" &&
+    (state === "retry" || state === "waiting") &&
+    !isOffline()
+  );
+  const remaining = Math.max(
+    0,
+    (sample?.head ?? 0) - (status?.head_block_num ?? 0),
+  );
+  el("pace").hidden = !(state === "replay" && rate >= 0.1 && remaining);
+  if (!el("pace").hidden) {
+    const seconds = remaining / rate;
+    const duration =
+      seconds < 60
+        ? Math.max(1, Math.ceil(seconds)) + " s"
+        : Math.ceil(seconds / 60) + " min";
+    write(
+      "pace",
+      rate.toFixed(1) +
+        " blocks/s · about " +
+        duration +
+        " to the sampled height",
+    );
+  }
+  if (signedAt)
+    write(
+      "head-note",
+      utc(signedAt) + " · " + signedAge(Date.now() - signedAt),
+    );
+}
+
+function renderTimeline() {
+  const value = timelineProgress(
+    anchor?.block_num,
+    status?.head_block_num,
+    sample?.head,
+  );
+  const bar = el("progress"),
+    marker = document.querySelector(".position");
+  marker.hidden = !value;
+  if (value) {
+    bar.value = value.percent;
+    bar.parentElement.style.setProperty("--position", value.percent + "%");
+    const text = value.remaining
+      ? fmt(value.remaining) + " blocks to sampled head"
+      : "Sampled height reached";
+    write("remaining", text);
+    bar.setAttribute(
+      "aria-valuetext",
+      "Verified block " + fmt(status.head_block_num) + ". " + text,
+    );
+  } else {
+    bar.removeAttribute("value");
+    bar.removeAttribute("aria-valuetext");
+    write(
+      "remaining",
+      sample && anchor
+        ? "Sample predates checkpoint"
+        : !sample && sampleFailed
+          ? "Network reference unavailable"
+          : "Waiting for reference heights",
+    );
+  }
+  write("network-height", sample ? fmt(sample.head) : "—");
+  write(
+    "sample-time",
+    sample
+      ? (sampleFailed ? "Last successful sample " : "Alcor RPC · ") +
+          utc(sample.sampledAt)
+      : sampleFailed
+        ? "Verification can continue without a network sample."
+        : "Reading Alcor’s network head…",
+  );
+}
+
+async function refreshSample() {
+  if (sampling || isOffline()) return;
+  sampling = true;
+  el("refresh-head").disabled = true;
+  try {
+    sample = await sampleAlcorHead();
+    sampleFailed = false;
+  } catch {
+    sampleFailed = true;
+  } finally {
+    sampling = false;
+    el("refresh-head").disabled = false;
+    renderTimeline();
+  }
+}
+
+function renderState(next) {
+  status = next;
+  write(
+    "head-label",
+    status.blocks_verified ? "Verified block" : "Starting block",
+  );
+  write(
+    "lib-label",
+    status.blocks_verified ? "Finalized locally" : "Checkpoint finality",
+  );
+  signedAt =
+    anchor.epoch_ms + status.head_timestamp_slot * status.block_interval_ms;
+  write("head", fmt(status.head_block_num));
+  write("lib", fmt(status.last_irreversible_block_num));
+  write("qcs", fmt(status.strong_qcs_verified + status.weak_qcs_verified));
+  write(
+    "policy",
+    "Gen " +
+      status.active_finalizer_policy.generation +
+      " · " +
+      status.active_finalizer_policy.finalizers.length +
+      " finalizers",
+  );
+  write("count", fmt(status.blocks_verified) + " this session");
+  renderTimeline();
+}
+
+function renderRows() {
+  const rows = el("blocks");
+  const held =
+    rows.contains(document.activeElement) || holdingPointer || hoveringRows;
+  el("feed-held").hidden = !held;
+  if (held || !rowsChanged) return;
+  rowsChanged = false;
+  const fragment = document.createDocumentFragment();
+  for (const { block, elapsed } of latestRows) {
+    const row = document.createElement("tr");
+    const link = document.createElement("a");
+    link.href = EXPLORER + block.block_num;
+    link.textContent = fmt(block.block_num);
+    const time = document.createElement("time");
+    const iso = new Date(
+      anchor.epoch_ms + block.timestamp_slot * status.block_interval_ms,
+    ).toISOString();
+    time.dateTime = iso;
+    time.textContent = iso.slice(11, 23);
+    time.title = iso;
+    link.setAttribute(
+      "aria-label",
+      "Block " + fmt(block.block_num) + ", " + time.textContent + " UTC",
+    );
+    link.append(time);
+    row.insertCell().append(link);
+    row.insertCell().textContent = block.producer;
+    const qc = row.insertCell();
+    qc.textContent = block.qc_verified
+      ? block.qc_is_strong
+        ? "Strong QC"
+        : "Weak QC"
+      : "—";
+    qc.title = block.qc_verified
+      ? "Verified quorum certificate"
+      : "No certificate attached";
+    row.insertCell().textContent = elapsed.toFixed(1) + " ms";
+    fragment.append(row);
+  }
+  rows.replaceChildren(fragment);
+  el("empty").hidden = latestRows.length > 0;
+}
+
+function showCertificate(block) {
+  const strong = block.qc_strong_signer_indices.length;
+  const weak = block.qc_weak_signer_indices.length;
+  el("cert").textContent =
+    (block.qc_is_strong ? "Strong" : "Weak") +
+    " certificate for #" +
+    fmt(block.qc_target_block_num);
+  const votes =
+    strong + " strong votes · " + weak + " weak votes (active policy)";
+  if (el("vote-count").textContent === votes) return;
+  el("vote-count").textContent = votes;
+  const bars = Array.from({ length: strong + weak }, (_, i) => {
+    const bar = document.createElement("i");
+    if (i >= strong) bar.className = "weak";
+    return bar;
+  });
+  el("votes").replaceChildren(...bars);
 }
 
 async function discoverDefaultTransport() {
@@ -66,211 +362,295 @@ async function discoverDefaultTransport() {
   }
 }
 
-function renderState(snapshot) {
-  status = snapshot;
-  el("head").textContent = fmt(status.head_block_num);
-  const verifiedTime =
-    anchor.epoch_ms + status.head_timestamp_slot * status.block_interval_ms;
-  const ageMinutes = Math.floor((Date.now() - verifiedTime) / 60_000);
-  if (rpcMode && remoteHead !== undefined) {
-    el("head-note").textContent =
-      fmt(Math.max(0, remoteHead - status.head_block_num)) +
-      " behind sampled head";
-  } else {
-    el("head-note").textContent =
-      ageMinutes >= 1
-        ? "Replaying history · block time " + fmt(ageMinutes) + " min ago"
-        : "Verified block time " + new Date(verifiedTime).toLocaleTimeString();
-  }
-  el("lib").textContent = fmt(status.last_irreversible_block_num);
-  el("policy").textContent =
-    "Gen " +
-    status.active_finalizer_policy.generation +
-    " · " +
-    status.active_finalizer_policy.finalizers.length +
-    " finalizers";
-  el("qcs").textContent = fmt(
-    status.strong_qcs_verified + status.weak_qcs_verified,
-  );
-  el("count").textContent = fmt(status.blocks_verified) + " this session";
-}
-
-function showRows(batch) {
-  if (!batch.length) return;
-  const newRows = document.createDocumentFragment();
-  for (const { block, elapsed } of batch) {
-    const row = document.createElement("tr");
-    const link = document.createElement("a");
-    link.href = EXPLORER + block.block_num;
-    link.textContent = fmt(block.block_num);
-    row.insertCell().append(link);
-    row.insertCell().textContent = block.producer;
-    row.insertCell().textContent = block.qc_verified
-      ? block.qc_is_strong
-        ? "Strong QC"
-        : "Weak QC"
-      : "No QC attached";
-    row.insertCell().textContent = elapsed.toFixed(1) + " ms";
-    newRows.prepend(row);
-  }
-  const rows = el("blocks");
-  rows.prepend(newRows);
-  while (rows.rows.length > 12) rows.deleteRow(-1);
-  el("empty").hidden = true;
-}
-
-function showCertificate(block) {
-  const strong = block.qc_strong_signer_indices.length;
-  const weak = block.qc_weak_signer_indices.length;
-  el("cert").textContent =
-    (block.qc_is_strong ? "Strong" : "Weak") +
-    " QC for block " +
-    fmt(block.qc_target_block_num);
-  const votes =
-    strong + " strong votes · " + weak + " weak votes (active policy)";
-  if (el("vote-count").textContent === votes) return;
-  el("vote-count").textContent = votes;
-  const bars = Array.from({ length: strong + weak }, (_, i) => {
-    const bar = document.createElement("i");
-    if (i >= strong) bar.className = "weak";
-    return bar;
-  });
-  el("votes").replaceChildren(...bars);
-}
-
 function sendMode() {
-  if (!anchor) return;
-  const mode = document.hidden ? "pause" : desiredMode;
-  pausePending = mode === "pause";
-  worker.postMessage({ type: "mode", mode, id: ++commandId });
-  controls();
-  if (!rpcMode) el("remote").textContent = "0 / " + sources.length;
-  message(
-    mode === "pause"
-      ? "Pausing verification…"
-      : "Connecting from verified block " + fmt(status.head_block_num) + "…",
+  if (!worker || !anchor) return;
+  const mode = document.hidden || isOffline() ? "pause" : desired;
+  session = mode === "pause" ? "pausing" : "connecting";
+  connected = 0;
+  lastHeaderAt = 0;
+  rate = 0;
+  rateWindowAt = commandAt = performance.now();
+  rateWindowHeight = status.head_block_num;
+  write(
+    "remote",
+    mode === "pause" ? "Paused" : rpcMode ? "Spring RPC" : "Connecting",
   );
+  worker.postMessage({ type: "mode", mode, id: ++commandId });
+  renderPhase();
 }
 
-function failed(detail) {
-  worker?.terminate();
-  worker = undefined;
-  anchor = undefined;
-  controls();
-  message("Verification stopped. " + detail, true);
+function fail(reason) {
+  session = "error";
+  detail = reason;
+  desired = "pause";
+  connected = 0;
+  write("remote", "Disconnected");
+  renderPhase();
 }
 
 function receive(data) {
-  if (data.type === "fatal") return failed(data.message);
+  if (data.type === "fatal") {
+    worker?.terminate();
+    worker = undefined;
+    return fail(data.message);
+  }
   if (data.type === "ready") {
     anchor = data.anchor;
-    el("version").textContent = data.version;
-    el("anchor").textContent =
-      "Block " + fmt(anchor.block_num) + " · EOS Rio checkpoint";
-    el("anchor-id").textContent = anchor.block_id;
+    write("version", data.version);
+    write("anchor", fmt(anchor.block_num));
+    write("anchor-id", anchor.block_id);
+    write("start-height", fmt(anchor.block_num));
     renderState(data.status);
+    if (snapshotMode && !rpcMode) void refreshSample();
     sendMode();
     return;
   }
-  // Commands can cross in flight. Every progress message is committed verifier state,
-  // even the final snapshot of a subscription we just asked the worker to pause.
   if (data.type === "progress") {
     renderState(data.status);
-    showRows(data.rows);
-    if (data.certificate) showCertificate(data.certificate);
-    if (data.transport) el("last-transport").textContent = data.transport;
-    if (data.id === commandId && desiredMode !== "pause" && !document.hidden) {
-      message("Verifying consecutive finalized Alcor blocks.");
+    if (data.rows.length) {
+      latestRows = data.rows.slice().reverse().concat(latestRows).slice(0, 12);
+      rowsChanged = true;
+      renderRows();
     }
+    if (data.certificate) showCertificate(data.certificate);
+    if (data.transport) {
+      const [transport, host] = data.transport.split(" · ");
+      write("last-transport", transport + (host ? " · " + host : ""));
+    }
+    if (
+      data.id === commandId &&
+      desired !== "pause" &&
+      !document.hidden &&
+      !isOffline()
+    ) {
+      session = "verifying";
+      lastHeaderAt = performance.now();
+      const elapsed = (lastHeaderAt - rateWindowAt) / 1000;
+      if (elapsed >= 2) {
+        const measuredRate =
+          (status.head_block_num - rateWindowHeight) / elapsed;
+        rate = rate ? 0.5 * rate + 0.5 * measuredRate : measuredRate;
+        rateWindowAt = lastHeaderAt;
+        rateWindowHeight = status.head_block_num;
+      }
+      if (rpcMode) write("remote", "1 RPC");
+    }
+    renderPhase();
     return;
   }
   if (data.id !== commandId) return;
   if (data.type === "network") {
-    remoteHead = data.head;
-    el("remote").textContent = fmt(remoteHead);
-    el("remote-note").textContent =
-      "RPC sample at " + new Date(data.sampledAt).toLocaleTimeString();
+    if (!sample || sample.sampledAt <= data.sampledAt)
+      sample = { head: data.head, sampledAt: data.sampledAt };
+    sampleFailed = false;
+    renderTimeline();
   } else if (data.type === "connection") {
-    el("remote").textContent = data.connected + " / " + data.total;
-    if (data.state === "connected") {
-      message(
-        "Connected by " + data.detail + ". Waiting for a finalized header.",
-      );
-    } else if (data.connected === 0) {
-      message(
-        "Connecting from verified block " + fmt(status.head_block_num) + "…",
-      );
+    connected = data.connected;
+    write("remote", fmt(connected) + " / " + fmt(data.total));
+    if (
+      !connected &&
+      (data.state === "retrying" || data.state === "unavailable")
+    ) {
+      session = "retrying";
+      detail = data.detail || "Stream connection interrupted.";
+    } else if (
+      session !== "verifying" ||
+      performance.now() - lastHeaderAt > STALL_MS
+    ) {
+      session = connected ? "connected" : "connecting";
     }
-  } else if (data.type === "paused" || data.type === "error") {
-    pausePending = false;
-    if (!document.hidden || desiredMode === "step" || data.type === "error")
-      desiredMode = "pause";
-    if (!rpcMode) el("remote").textContent = "0 / " + sources.length;
-    controls();
-    message(
-      data.type === "error"
-        ? data.message
-        : "Paused at verified block " + fmt(status.head_block_num) + ".",
-      data.type === "error",
-    );
+    renderPhase();
+  } else if (data.type === "paused") {
+    if ((!document.hidden && !isOffline()) || desired === "step")
+      desired = "pause";
+    session = "paused";
+    write("remote", "Paused");
+    renderPhase();
+  } else if (data.type === "error") {
+    fail(data.message);
   }
 }
 
+function openSettings() {
+  el("settings").open = true;
+  el("settings").querySelector("summary").focus();
+}
+
+function validateEndpoint(value, protocols) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {}
+  if (
+    !url ||
+    !protocols.includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.hash
+  ) {
+    const expected =
+      protocols.length === 1
+        ? "an HTTPS WebTransport URL"
+        : "a ws:// or wss:// stream URL";
+    throw new Error(
+      "Enter " +
+        expected +
+        " without credentials or a fragment in Connection settings.",
+    );
+  }
+  return url.host;
+}
+
 async function connect() {
-  desiredMode = "run";
-  message("Loading the Rust verifier…");
+  desired = "run";
+  session = "loading";
+  renderPhase();
   try {
     if (!rpcMode) {
-      el("remote-note").textContent = sources
-        .map((source) => {
-          const url = new URL(source.url);
-          if (!["ws:", "wss:"].includes(url.protocol)) {
-            throw new Error("Use a ws:// or wss:// stream URL.");
-          }
-          return url.host;
-        })
-        .join(" · ");
+      invalidOptions = true;
+      const hosts = sources.map((source) => {
+        const host = validateEndpoint(source.url, ["ws:", "wss:"]);
+        if (source.webTransportUrl)
+          validateEndpoint(source.webTransportUrl, ["https:"]);
+        return host;
+      });
+      write("remote-note", hosts.join(" · "));
+      invalidOptions = false;
+    } else {
+      write("remote-note", "api.acc.alcor.exchange");
     }
     const current = new Worker(new URL("./alcor-worker.js", import.meta.url), {
       type: "module",
     });
     worker = current;
-    controls();
     current.onmessage = ({ data }) => {
       if (worker === current) receive(data);
     };
     current.onerror = (event) => {
-      if (worker === current)
-        failed(event.message || "The verification worker stopped.");
+      if (worker !== current) return;
+      current.terminate();
+      worker = undefined;
+      fail(event.message || "The verification worker stopped.");
     };
     if (!rpcMode && !overrides.length) await discoverDefaultTransport();
     if (worker === current)
-      current.postMessage({ type: "init", sources, rpcMode });
+      current.postMessage({
+        type: "init",
+        sources,
+        rpcMode,
+        startMode: snapshotMode ? "snapshot" : "pinned",
+      });
   } catch (error) {
-    failed(String(error.message ?? error));
+    fail(String(error.message ?? error));
+    if (invalidOptions) el("settings").open = true;
+  }
+}
+
+function setStart(snapshot) {
+  const url = new URL(location.href);
+  if (snapshot) url.searchParams.set("start", "snapshot");
+  else url.searchParams.delete("start");
+  url.hash = "";
+  if (snapshot) {
+    history.pushState({ alcorSnapshotChosen: true }, "", url);
+    location.reload();
+  } else {
+    location.assign(url.href);
   }
 }
 
 el("toggle").addEventListener("click", () => {
-  if (!worker) return location.reload();
-  desiredMode = desiredMode === "pause" ? "run" : "pause";
+  if (invalidOptions) return openSettings();
+  if (session === "error" && !worker) return location.reload();
+  desired = session === "error" || desired === "pause" ? "run" : "pause";
   sendMode();
 });
 el("step").addEventListener("click", () => {
-  desiredMode = "step";
+  desired = "step";
   sendMode();
 });
+el("retry").addEventListener("click", () => {
+  desired = "run";
+  sendMode();
+});
+el("refresh-head").addEventListener("click", refreshSample);
+el("change-start").addEventListener("click", () => {
+  if (snapshotMode) return setStart(false);
+  el("start-dialog").returnValue = "";
+  el("start-dialog").showModal();
+});
+el("start-dialog").addEventListener("close", () => {
+  if (el("start-dialog").returnValue === "snapshot") {
+    if (!snapshotMode) return setStart(true);
+    history.replaceState({ alcorSnapshotChosen: true }, "", location.href);
+    void connect();
+  } else if (snapshotMode && !history.state?.alcorSnapshotChosen) {
+    const url = new URL(location.href);
+    url.searchParams.delete("start");
+    location.replace(url.href);
+  }
+});
+el("settings-link").addEventListener("click", () => {
+  el("settings").open = true;
+});
+el("blocks").addEventListener("focusin", renderRows);
+el("blocks").addEventListener("focusout", () => queueMicrotask(renderRows));
+el("blocks").addEventListener("pointerenter", (event) => {
+  hoveringRows = event.pointerType === "mouse";
+  renderRows();
+});
+el("blocks").addEventListener("pointerleave", () => {
+  hoveringRows = false;
+  renderRows();
+});
+el("blocks").addEventListener("pointerdown", () => {
+  holdingPointer = true;
+});
+for (const type of ["pointerup", "pointercancel"]) {
+  window.addEventListener(type, () => {
+    if (holdingPointer) {
+      holdingPointer = false;
+      setTimeout(renderRows, 0);
+    }
+  });
+}
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && desiredMode === "step") desiredMode = "pause";
-  sendMode();
+  if (document.hidden && desired === "step") desired = "pause";
+  if (session !== "error") sendMode();
 });
+window.addEventListener("offline", () => {
+  if (session !== "error") sendMode();
+  renderPhase();
+});
+window.addEventListener("online", () => {
+  if (!sample) void refreshSample();
+  if (session !== "error") sendMode();
+  renderPhase();
+});
+setInterval(() => {
+  if (!document.hidden) renderPhase();
+}, 1000);
 el("stream-url").value = sources[0]?.url ?? "";
 el("wt-url").value = sources[0]?.webTransportUrl ?? "";
 el("stream-url-2").value = sources[1]?.url ?? "";
 el("wt-url-2").value = sources[1]?.webTransportUrl ?? "";
-if (!rpcMode) {
-  el("source-name").textContent = "antelope-node light stream";
-  el("remote-label").textContent = "Connected streams";
+if (sources[1]) el("second-source").open = true;
+if (snapshotMode) {
+  write("start-label", "EOS Rio snapshot");
+  write("change-start", "Use verified replay");
+  write(
+    "trust-description",
+    "You chose to trust the recent EOS Rio snapshot. Its finalized block ID is cross-checked against Alcor. This browser verifies headers after the snapshot.",
+  );
+  const input = document.createElement("input");
+  input.type = "hidden";
+  input.name = "start";
+  input.value = "snapshot";
+  el("settings").querySelector("form").append(input);
 }
-
-void connect();
+if (!rpcMode && !snapshotMode) void refreshSample();
+if (snapshotMode && !history.state?.alcorSnapshotChosen) {
+  el("start-dialog").showModal();
+} else {
+  void connect();
+}

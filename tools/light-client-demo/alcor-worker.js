@@ -4,11 +4,15 @@ import initWasm, {
 } from "./wasm/antelope_light_wasm.js";
 import { followLightStream } from "./wasm/light-stream.js";
 
-const RPC = "https://api.acc.alcor.exchange/v1/chain";
+import {
+  ALCOR_SPRING_RPC as RPC,
+  selectAlcorCheckpoint,
+} from "./alcor-snapshot.js";
+
 const CHAIN_ID =
   "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb";
 const CHECKPOINT_HASH =
-  "15415bfefd281eb10744da941d3229634080e97318685c630677de5237edc476";
+  "b1fc87bb60f344896b95e0bf220d389fd6753e7ac298d78bf85c7602d2c81920";
 const PUBLISH_INTERVAL_MS = 125;
 const DISPLAY_ROWS = 12;
 
@@ -31,20 +35,27 @@ async function read(url, options) {
   return response;
 }
 
+// Load local assets while the page discovers the operator's transports. Retain any
+// load error until init so the page receives it through the normal worker protocol.
+const fixture = new URL(
+  "./fixtures/alcor-testnet-bootstrap.json",
+  import.meta.url,
+);
+const assets = Promise.allSettled([
+  read(fixture, { signal: AbortSignal.timeout(15000) }).then((r) =>
+    r.arrayBuffer(),
+  ),
+  initWasm(),
+]);
+
 async function initialize(config) {
   try {
     sources = config.sources;
     rpcMode = config.rpcMode;
-    const fixture = new URL(
-      "./fixtures/alcor-testnet-bootstrap.json",
-      import.meta.url,
-    );
-    const [raw] = await Promise.all([
-      read(fixture, { signal: AbortSignal.timeout(15000) }).then((r) =>
-        r.arrayBuffer(),
-      ),
-      initWasm(),
-    ]);
+    const [checkpoint, wasm] = await assets;
+    if (checkpoint.status === "rejected") throw checkpoint.reason;
+    if (wasm.status === "rejected") throw wasm.reason;
+    const raw = checkpoint.value;
     const hash = Array.from(
       new Uint8Array(await crypto.subtle.digest("SHA-256", raw)),
       (b) => b.toString(16).padStart(2, "0"),
@@ -55,25 +66,38 @@ async function initialize(config) {
     const pin = JSON.parse(text);
     if (pin.chain_id !== CHAIN_ID)
       throw new Error("Checkpoint chain ID mismatch.");
+    const snapshotMode = config.startMode === "snapshot";
+    const selected = await selectAlcorCheckpoint(config.startMode, pin);
     client = SavannaLightClient.fromBootstrapJson(
-      text,
+      snapshotMode ? JSON.stringify(selected) : text,
       JSON.stringify(pin.timing_spec),
     );
     const status = JSON.parse(client.statusJson());
     head = status.head_block_num;
-    if (head !== pin.block_num || status.head_block_id !== pin.block_id) {
+    if (
+      head !== selected.block_num ||
+      status.head_block_id !== selected.block_id ||
+      status.last_irreversible_block_num !==
+        selected.last_irreversible_block_num
+    ) {
       throw new Error("Checkpoint header mismatch.");
     }
     const anchor = {
       block_num: head,
-      block_id: pin.block_id,
+      block_id: selected.block_id,
+      trust: snapshotMode ? "operator-snapshot" : "pinned",
       epoch_ms: pin.timing_spec.epoch_ms,
     };
     postMessage({ type: "ready", version: version(), anchor, status });
   } catch (error) {
     client?.free();
     client = undefined;
-    postMessage({ type: "fatal", message: String(error?.message ?? error) });
+    const reason = String(error?.message ?? error);
+    const message =
+      config.startMode === "snapshot"
+        ? "EOS Rio snapshot startup failed. " + reason
+        : reason;
+    postMessage({ type: "fatal", message });
   }
 }
 
