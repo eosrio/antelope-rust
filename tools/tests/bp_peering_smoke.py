@@ -225,6 +225,7 @@ class Tap:
             "proofs": {},
             "ping": None,
             "first_pong": None,
+            "last_pong": None,
         }
         self.sessions.append(s)
 
@@ -242,8 +243,10 @@ class Tap:
                     org, _, xmt, _ = struct.unpack("<qqqq", b[1:33])
                     if side == "client" and org == 0 and xmt:
                         s["ping"] = xmt
-                    if side == "server" and org == s["ping"] and org and s["first_pong"] is None:
-                        s["first_pong"] = time.monotonic()
+                    if side == "server" and org and org == s["ping"]:
+                        s["last_pong"] = time.monotonic()
+                        if s["first_pong"] is None:
+                            s["first_pong"] = s["last_pong"]
                 if b[0] == 16 and len(b) > 1:
                     s["subtags"][(side, b[1])] += 1
                     if b[1] == 1:
@@ -343,6 +346,18 @@ async def main():
 
         await wait_for("old endpoint promoted by the reconciler", primary_promoted, 10)
         print("old endpoint healthy", a, flush=True)
+        async def ordinary_connected():
+            return next(
+                (
+                    s for s in taps["tap"].sessions
+                    if s["client"] and s["server"] and s["first_pong"] and s["closed"] is None
+                ),
+                None,
+            )
+
+        # The public listener and ordinary connector start independently. Allow the
+        # native connector to redial before using this socket as a rotation witness.
+        ordinary = await wait_for("ordinary handshake and matched keepalive before rotation", ordinary_connected, 25)
         receiver_id = old["client"]
         changed = time.monotonic()
         (OUT / "prodb.initial.toml").write_text((OUT / "prodb.toml").read_text())
@@ -389,10 +404,14 @@ async def main():
             s["client"] == receiver_id and s["closed"] is None and len(s["proofs"]) == 2
             for s in taps["seed-a"].sessions
         ), "pinned relay disconnected after withdrawal"
-        plain_sessions = [s for s in taps["tap"].sessions if s["client"] and s["server"]]
-        assert plain_sessions and any(s["closed"] is None for s in plain_sessions), (
-            "ordinary peer did not stay connected"
-        )
+        withdrawal_complete = time.monotonic()
+
+        async def ordinary_survived():
+            if ordinary["closed"] is not None:
+                raise AssertionError("established ordinary peer disconnected during rotation or withdrawal")
+            return ordinary["last_pong"] > withdrawal_complete
+
+        await wait_for("same ordinary socket to answer a keepalive after withdrawal", ordinary_survived, 10)
         ordinary16 = sum(n for s in taps["tap"].sessions for (_, tag), n in s["tags"].items() if tag == 16)
         assert ordinary16 == 0, "ordinary peer received tag 16"
         encrypted_frames = sum(
@@ -406,7 +425,7 @@ async def main():
             "counts": counts,
             "post_migration": post,
             "post_withdrawal": final_status,
-            "ordinary_frames": sum(sum(s["tags"].values()) for s in plain_sessions),
+            "ordinary_frames": sum(ordinary["tags"].values()),
             "ordinary_tag_16": ordinary16,
             "encrypted_envelopes_received_from_pinned_relay": encrypted_frames,
             "old_peer_close_after_new_pong_ms": round((old["closed"] - new["first_pong"]) * 1000),
