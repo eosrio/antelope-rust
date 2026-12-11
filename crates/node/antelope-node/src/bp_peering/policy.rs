@@ -338,16 +338,16 @@ mod tests {
         let o = BpOptions::default();
         assert!(o.validate(None).is_ok() && !o.peering.enabled && o.mode == Mode::Off);
         let p = AddressPolicy::new(&PeeringConfig {
-            allow_private_cidrs: vec!["10.0.0.0/8".into()],
-            deny_cidrs: vec!["10.1.0.0/16".into()],
+            allow_private_cidrs: vec!["fd00::/8".into(), "127.20.0.0/16".into()],
+            deny_cidrs: vec!["fd00:1::/32".into()],
             ..Default::default()
         })
         .unwrap();
         for ip in [
-            "10.1.0.1",
+            "fd00:1::1",
             "127.0.0.1",
             "169.254.1.1",
-            "::ffff:10.2.0.1",
+            "::ffff:127.20.0.1",
             "::1",
             "2002:101:101::1",
             "64:ff9b::1",
@@ -355,7 +355,8 @@ mod tests {
         ] {
             assert!(!p.permits(ip.parse().unwrap()), "{ip}");
         }
-        assert!(p.permits("10.2.0.1".parse().unwrap()));
+        assert!(p.permits("fd00:2::1".parse().unwrap()));
+        assert!(p.permits("127.20.0.1".parse().unwrap()));
         assert!(p.permits("2606:4700:4700::1111".parse().unwrap()));
         assert!(
             p.checked(
