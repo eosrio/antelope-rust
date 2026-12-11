@@ -4,6 +4,8 @@ export interface LightStreamSource {
   transport?: "websocket" | "webtransport";
   /** Optional HTTPS WebTransport endpoint to try before the WebSocket endpoint. */
   webTransportUrl?: string;
+  /** Opt-in CA-trusted HTTPS discovery after WebTransport fails to open. Use the same hostname; the port may differ. */
+  webTransportDiscoveryUrl?: string;
 }
 
 export type LightStreamStatus =

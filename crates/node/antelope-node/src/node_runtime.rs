@@ -5366,7 +5366,7 @@ impl NodeRuntime {
         crate::http_api::validate_light_stream_origin(
             producer_cfg.light_stream_allowed_origin.as_deref(),
         )?;
-        // Bind QUIC and validate the TLS files before starting any node tasks.
+        // Validate discovery and bind the QUIC TLS listener before starting any node tasks.
         let webtransport = producer_cfg
             .light_webtransport
             .as_ref()
@@ -6535,6 +6535,9 @@ impl NodeRuntime {
                 .light_webtransport
                 .as_ref()
                 .and_then(|cfg| cfg.public_url.clone());
+            http_cfg.light_webtransport_certificate_sha256 = webtransport
+                .as_ref()
+                .and_then(crate::light_webtransport::Listener::certificate_sha256);
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
             http_cfg.enable_producer_api = allow_producer_api;
             http_cfg.enable_account_queries = enable_account_queries;
@@ -22833,8 +22836,8 @@ mod prr012_prr044_read_path_tests {
         let producer = ProducerNodeConfig {
             light_webtransport: Some(crate::light_webtransport::LightWebTransportConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
-                certificate: tmp.path().join("certificate.pem"),
-                private_key: tmp.path().join("key.pem"),
+                certificate: Some(tmp.path().join("certificate.pem")),
+                private_key: Some(tmp.path().join("key.pem")),
                 public_url: None,
             }),
             light_stream_allowed_origin: Some("https://example.org/path".into()),

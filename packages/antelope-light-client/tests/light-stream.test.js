@@ -4,6 +4,10 @@ import { initLightClientWasm, SavannaLightClient } from "../src/client.ts";
 import { followLightStream } from "@eosrio/antelope-light-client/stream";
 
 const { headers, light_bootstrap: bootstrap } = fixture.rpc_e2e;
+const WEBTRANSPORT_URL =
+  "https://example.invalid:8443/v1/chain/light_stream?chain=alcor";
+const DISCOVERY_URL = "https://example.invalid/v1/chain/get_light_stream_info";
+const CERTIFICATE_DIGEST = "0123456789abcdef".repeat(4);
 const cleanup = [];
 beforeAll(() => initLightClientWasm());
 afterEach(() => {
@@ -48,16 +52,17 @@ function frame(height) {
   return JSON.stringify({ type: "header", data: headers[height] });
 }
 
-function replaceWebTransport(FakeTransport) {
-  const old = Object.getOwnPropertyDescriptor(globalThis, "WebTransport");
-  Object.defineProperty(globalThis, "WebTransport", {
-    configurable: true,
-    value: FakeTransport,
-  });
+function replaceGlobal(name, value) {
+  const old = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis, name, { configurable: true, value });
   cleanup.push(() => {
-    if (old) Object.defineProperty(globalThis, "WebTransport", old);
-    else delete globalThis.WebTransport;
+    if (old) Object.defineProperty(globalThis, name, old);
+    else delete globalThis[name];
   });
+}
+
+function replaceWebTransport(FakeTransport) {
+  replaceGlobal("WebTransport", FakeTransport);
 }
 
 test("a WebSocket reconnect requests the next verified height, deduplicates overlaps, and never adopts a remote bootstrap", async () => {
@@ -150,12 +155,19 @@ test("WebTransport reassembles split NDJSON then WebSocket resumes from its veri
   const positions = [],
     seen = [],
     finished = Promise.withResolvers();
+  const discoveries = [];
+  const constructorOptions = [];
+  replaceGlobal("fetch", (url) => {
+    discoveries.push(url);
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
   replaceWebTransport(
     class {
       ready = Promise.resolve();
       closed = new Promise(() => {});
       close() {}
-      constructor(url) {
+      constructor(url, options) {
+        constructorOptions.push(options);
         positions.push(["wt", new URL(url).searchParams.get("from")]);
         const bytes = new TextEncoder().encode(
           frame(101) + "\n" + frame(102) + "\n",
@@ -186,7 +198,8 @@ test("WebTransport reassembles split NDJSON then WebSocket resumes from its veri
     sources: [
       {
         ...source,
-        webTransportUrl: "https://example.invalid/v1/chain/light_stream",
+        webTransportUrl: WEBTRANSPORT_URL,
+        webTransportDiscoveryUrl: DISCOVERY_URL,
       },
     ],
     ...local,
@@ -204,6 +217,194 @@ test("WebTransport reassembles split NDJSON then WebSocket resumes from its veri
     ["ws", "103"],
   ]);
   expect(seen).toEqual([101, 102, 103]);
+  expect(constructorOptions).toEqual([undefined]);
+  expect(discoveries).toEqual([]);
+});
+
+test.each([
+  ["CA handshake rejected", { pinned: true }],
+  ["CA constructor failed", { pinned: true, constructorFailure: true }],
+  ["advertised port differs", {
+    advertisedUrl: WEBTRANSPORT_URL.replace(":8443", ":9443"),
+  }],
+  ["advertised query differs", {
+    advertisedUrl: WEBTRANSPORT_URL.replace("chain=alcor", "chain=other"),
+  }],
+  ["malformed digest", { advertisedPin: CERTIFICATE_DIGEST + "\n" }],
+  ["no advertised digest", { advertisedPin: null }],
+  ["pinned handshake rejected", { pinned: true, pinnedFailure: true }],
+  ["discovery hostname differs", {
+    discoveryUrl: DISCOVERY_URL.replace("example.invalid", "other.invalid"),
+  }],
+  ["discovery is not HTTPS", {
+    discoveryUrl: DISCOVERY_URL.replace("https:", "http:"),
+  }],
+])("WebTransport certificate discovery: %s", async (_, {
+  pinned = false,
+  constructorFailure = false,
+  pinnedFailure = false,
+  discoveryUrl = DISCOVERY_URL,
+  advertisedUrl = WEBTRANSPORT_URL,
+  advertisedPin = CERTIFICATE_DIGEST,
+}) => {
+  const attempts = [];
+  const discoveries = [];
+  const fallback = [];
+  replaceGlobal("fetch", (url, options) => {
+    discoveries.push([url, options]);
+    return Promise.resolve(Response.json({
+      webtransport_url: advertisedUrl,
+      webtransport_certificate_sha256: advertisedPin,
+    }));
+  });
+  replaceWebTransport(class {
+    closed = new Promise(() => {});
+    constructor(url, options) {
+      attempts.push([url, options]);
+      if (!options && constructorFailure) throw new Error("CA constructor failed");
+      if (!options || pinnedFailure) {
+        this.ready = Promise.reject(new Error("Certificate rejected"));
+      } else {
+        this.ready = Promise.resolve();
+        this.incomingUnidirectionalStreams = ReadableStream.from([
+          ReadableStream.from([new TextEncoder().encode(frame(101) + "\n")]),
+        ]);
+      }
+    }
+    close() {}
+  });
+  const source = serve((socket) => {
+    fallback.push(socket.data.from);
+    socket.send(frame(101));
+  });
+  const finished = Promise.withResolvers();
+  const stream = listen({
+    sources: [{
+      ...source,
+      webTransportUrl: WEBTRANSPORT_URL,
+      webTransportDiscoveryUrl: discoveryUrl,
+    }],
+    ...verifier(),
+    onVerified(summary) {
+      stream.close();
+      finished.resolve(summary.block_num);
+    },
+  });
+  expect(await finished.promise).toBe(101);
+  expect(fallback).toEqual(pinned && !pinnedFailure ? [] : [101]);
+  expect(discoveries).toEqual(discoveryUrl === DISCOVERY_URL ? [[
+    DISCOVERY_URL,
+    {
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      signal: expect.any(AbortSignal),
+    },
+  ]] : []);
+  const requestUrl = WEBTRANSPORT_URL + "&from=101";
+  expect(attempts).toEqual(pinned ? [
+    [requestUrl, undefined],
+    [requestUrl, {
+      serverCertificateHashes: [{
+        algorithm: "sha-256",
+        value: Uint8Array.from(
+          CERTIFICATE_DIGEST.match(/../g), (pair) => parseInt(pair, 16),
+        ).buffer,
+      }],
+    }],
+  ] : [[requestUrl, undefined]]);
+});
+
+test("closing during certificate discovery cancels the lookup and prevents dialing", async () => {
+  const fetching = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  let attempts = 0;
+  let fallback = 0;
+  replaceGlobal("fetch", (_, { signal }) => {
+    fetching.resolve(signal);
+    return response.promise;
+  });
+  replaceWebTransport(class {
+    constructor() {
+      attempts++;
+      throw new Error("CA constructor failed");
+    }
+  });
+  const source = serve(() => { fallback++; });
+  const stream = listen({
+    sources: [{
+      ...source,
+      webTransportUrl: WEBTRANSPORT_URL,
+      webTransportDiscoveryUrl: DISCOVERY_URL,
+    }],
+    ...verifier(),
+  });
+  const signal = await fetching.promise;
+  stream.close();
+  expect(signal.aborted).toBe(true);
+  response.resolve(Response.json({
+    webtransport_url: WEBTRANSPORT_URL,
+    webtransport_certificate_sha256: CERTIFICATE_DIGEST,
+  }));
+  await Bun.sleep(0);
+  expect(attempts).toBe(1);
+  expect(fallback).toBe(0);
+});
+
+test("a WebTransport reconnect discovers the rotated pin at the verified cursor", async () => {
+  const digests = [CERTIFICATE_DIGEST, "fedcba9876543210".repeat(4)];
+  const attempts = [];
+  let lookups = 0;
+  replaceGlobal("fetch", () =>
+    Promise.resolve(Response.json({
+      webtransport_url: WEBTRANSPORT_URL,
+      webtransport_certificate_sha256: digests[lookups++],
+    })),
+  );
+  replaceWebTransport(
+    class {
+      closed = new Promise(() => {});
+      constructor(url, options) {
+        const from = Number(new URL(url).searchParams.get("from"));
+        const hash = options?.serverCertificateHashes[0].value;
+        attempts.push([from, hash ? Buffer.from(hash).toString("hex") : null]);
+        if (!hash) {
+          this.ready = Promise.reject(new Error("Certificate rejected"));
+          return;
+        }
+        this.ready = Promise.resolve();
+        this.incomingUnidirectionalStreams = ReadableStream.from([
+          ReadableStream.from([new TextEncoder().encode(frame(from) + "\n")]),
+        ]);
+      }
+      close() {}
+    },
+  );
+  const finished = Promise.withResolvers();
+  const stream = listen({
+    sources: [
+      {
+        url: WEBTRANSPORT_URL,
+        transport: "webtransport",
+        webTransportDiscoveryUrl: DISCOVERY_URL,
+      },
+    ],
+    ...verifier(),
+    onVerified(summary) {
+      if (summary.block_num === 102) {
+        stream.close();
+        finished.resolve();
+      }
+    },
+  });
+  await finished.promise;
+  expect(lookups).toBe(2);
+  expect(attempts).toEqual([
+    [101, null],
+    [101, digests[0]],
+    [102, null],
+    [102, digests[1]],
+  ]);
 });
 
 test("closing during reconnect backoff cancels subsequent socket attempts", async () => {
