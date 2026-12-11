@@ -2,7 +2,7 @@
 
 > **Try it live in your browser:** [Launch Interactive Savanna WASM Light Client Demo](light-client-demo/index.html) — verifies 16 real Telos Testnet Savanna blocks (21 finalizers, 15/21 BLS12-381 QCs), runs live cryptographic tamper attacks, proves two-step `SavannaActionProof` inclusion and Track P1 Post-Quantum (`ML-DSA-87` + `LMS`) QCs, and connects to any CORS-enabled `antelope-node` or Spring `nodeos` endpoint. Everything after the starting checkpoint is verified client-side; the checkpoint itself must come from a source you trust (see [Trust model](#trust-model)).
 
-[Open the Alcor Testnet light client](light-client-demo/alcor.html) to verify consecutive blocks from the pinned EOS Rio checkpoint against the public Spring RPC. The page shows the sampled network head alongside locally verified finality.
+[Open the Alcor Testnet light client](light-client-demo/alcor.html) to verify consecutive blocks from the pinned EOS Rio checkpoint using the EOS Rio node’s push stream. The page shows locally verified finality and which transport delivered the latest verified header.
 
 Track P7 compiles `antelope-rust`'s Layer-1 and Layer-4 consensus cryptography (`antelope-primitives`, `antelope-crypto`, and `antelope-finality`) directly to **`wasm32-unknown-unknown`** inside the zero-`unsafe` crate [`crates/tools/antelope-light-wasm`](../crates/tools/antelope-light-wasm/src/lib.rs), paired with a typed TypeScript/ESM SDK (`@eosrio/antelope-light-client`), lock-minimal `antelope-node` light-proof HTTP endpoints, and a standalone interactive browser verifier.
 
@@ -173,11 +173,13 @@ A client with a trusted block at height `H` requests `/v1/chain/light_stream?fro
 | `header` | `data` contains the compact `get_block_header` response including extensions. Pass it to `applyRpcBlockJson` to check the header and any attached quorum certificate. |
 | `error` | `error` describes a stream failure, such as a requested header the node cannot supply. Resume from the client's last verified height using a source that retains the required history. |
 
-To connect the Alcor demo, open **Connect to an Alcor node** and enter the operator’s WSS stream URL. Add its HTTPS WebTransport URL to prefer HTTP/3 with WebSocket fallback. The resulting page URL is shareable. In stream mode the page uses its bundled EOS Rio checkpoint, opens the subscription directly, and performs no chain RPC polling. Without a configured stream, the existing public Spring RPC demo remains available.
+The Alcor demo defaults to `wss://light.alcor-test.eosrio.io/v1/chain/light_stream`. Once per page load it requests `/v1/chain/get_light_stream_info` from that host over HTTPS. If the node advertises an HTTPS WebTransport endpoint on that hostname, the browser tries HTTP/3 first. If discovery fails, takes longer than two seconds, or the browser cannot connect over WebTransport, it uses WebSocket. The verifier consumes pushed headers continuously and displays the transport that delivered the most recently verified block.
+
+To choose other operators, open **Connect to an Alcor node**, enter each WSS stream URL and optionally its HTTPS WebTransport URL. Custom endpoints skip discovery. To use the polling transport, choose **Use public Spring RPC** or append `?mode=rpc` to the demo URL. All modes verify from the same pinned checkpoint.
 
 ### Alcor Testnet checkpoint
 
-The Alcor page starts every session from finalized block `6813590` (ID `0067f7963182f6667191b927d4988194b6099b8d3cbb4d5fccafaf6a63c3a500`). EOS Rio supplied the full bootstrap envelope. Its SHA-256 digest is `e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04`. The browser checks that digest before importing the checkpoint, then fetches signed blocks from the public Spring RPC and verifies them in order. A fresh tab can be far behind the network as the checkpoint ages.
+The Alcor page starts every session from finalized block `6813590` (ID `0067f7963182f6667191b927d4988194b6099b8d3cbb4d5fccafaf6a63c3a500`). EOS Rio supplied the full bootstrap envelope. Its SHA-256 digest is `e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04`. The browser checks that digest before importing the checkpoint, then verifies consecutive signed headers from the push stream, or signed blocks from Spring RPC when that mode is selected. A fresh tab can be far behind the network as the checkpoint ages.
 
 To refresh the anchor, obtain a new finalized bootstrap envelope from a trusted Alcor operator. Independently compare its chain and block IDs with the public chain, verify the next signed block with the WASM client, then update the fixture, its digest in `alcor.js`, and this record together.
 

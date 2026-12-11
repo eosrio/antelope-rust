@@ -44,7 +44,7 @@
         </div>
       </div>
       <p id="message" role="status">
-        Opening the public RPC and loading the Rust verifier…
+        Loading the Rust verifier…
       </p>
       <section class="metrics" aria-label="Chain and verifier status">
         <article>
@@ -93,6 +93,8 @@
         <aside>
           <h2>Verification details</h2>
           <dl>
+            <dt>Last verified via</dt>
+            <dd id="last-transport">Waiting for a block</dd>
             <dt>WASM build</dt>
             <dd id="version">—</dd>
             <dt>Block interval</dt>
@@ -146,7 +148,8 @@
                 </label>
               </details>
               <button type="submit">Connect to stream</button>
-              <a href="./alcor.html">Use public Spring RPC</a>
+              <a href="./alcor.html">Use default stream</a>
+              <a href="./alcor.html?mode=rpc">Use public Spring RPC</a>
             </form>
           </details>
           <h3>Trusted starting point</h3>
