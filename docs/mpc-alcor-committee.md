@@ -582,10 +582,17 @@ use_action_proofs = false
 eosio_canonical = false
 tx_expiration_secs = 60
 
-# Bounded retry with exponential backoff on transient 5xx/429/network faults
+# Bounded retry with exponential backoff on transient 5xx/429/409/network faults
 max_retries = 3
 initial_backoff_ms = 250
 max_backoff_ms = 5000
+
+# Companion MPC HTTP timeout (seconds; matches ceremony_io_timeout_secs while fast RPC polls stay at 30 s)
+mpc_http_timeout_secs = 300
+
+# Deterministic per-request leader stagger across active mpc.signer::committee responders
+# (rank 0 acts immediately; backup rank k waits k * leader_failover_delay_secs; 0 disables stagger)
+leader_failover_delay_secs = 20
 
 # Optional loopback Prometheus /metrics and /healthz server
 metrics_listen = "127.0.0.1:9109"

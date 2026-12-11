@@ -1219,9 +1219,11 @@ struct NodeState {
     keys: Option<NodeKeyBundle>,
     triples: BTreeMap<[u8; 32], BeaverTripleShare>,
     triple_order: VecDeque<[u8; 32]>,
-    observer: Option<SavannaMpcObserver>,
     responses: BTreeMap<String, SignedResponse>,
     response_order: VecDeque<String>,
+    /// In-flight proof-gated `(block_num, global_sequence)` signing ceremonies currently being
+    /// coordinated by this node (guarded by [`InFlightGuard`] RAII drop).
+    in_flight_requests: BTreeSet<(u32, u64)>,
     direct_counter: u64,
     // Active multi-round protocol sessions
     dkg_sessions: BTreeMap<String, DkgSession>,
@@ -1244,19 +1246,15 @@ struct NodeState {
 }
 
 impl NodeState {
-    fn new(
-        committee: CommitteeView,
-        keys: Option<NodeKeyBundle>,
-        observer: Option<SavannaMpcObserver>,
-    ) -> Self {
+    fn new(committee: CommitteeView, keys: Option<NodeKeyBundle>) -> Self {
         Self {
             committee,
             keys,
             triples: BTreeMap::new(),
             triple_order: VecDeque::new(),
-            observer,
             responses: BTreeMap::new(),
             response_order: VecDeque::new(),
+            in_flight_requests: BTreeSet::new(),
             direct_counter: 0,
             dkg_sessions: BTreeMap::new(),
             refresh_sessions: BTreeMap::new(),
@@ -1280,6 +1278,7 @@ impl NodeState {
     /// committee, verified triples, observer, cached responses) is only ever replaced by
     /// whole-value assignment and stays valid.
     fn abort_inflight_sessions(&mut self) {
+        self.in_flight_requests.clear();
         self.dkg_sessions.clear();
         self.refresh_sessions.clear();
         self.reshare_sessions.clear();
@@ -1304,7 +1303,27 @@ struct NodeContext {
     peer_backoff: Mutex<BTreeMap<u16, Instant>>,
     /// Serializes the key ceremonies (DKG / re-key / refresh / reshare) this node coordinates.
     ceremony_lock: Mutex<()>,
+    /// Core committee, vault, triple, and session state.
+    ///
+    /// Lock ordering invariant: never acquire `state` while holding `observer` (if both are
+    /// acquired simultaneously, always lock `state` first, then `observer`).
     state: Mutex<NodeState>,
+    /// Embedded Savanna light-client observer isolated in its own mutex so slow WAN HTTP block
+    /// syncs (`SyncBlock`) never stall peer handshakes, `Ping`, OT rounds, or signing RPCs.
+    observer: Mutex<Option<SavannaMpcObserver>>,
+}
+
+/// RAII guard removing `(block_num, global_sequence)` from `NodeState::in_flight_requests` on
+/// normal return, error, or panic.
+struct InFlightGuard {
+    ctx: Arc<NodeContext>,
+    key: (u32, u64),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock_state(&self.ctx).in_flight_requests.remove(&self.key);
+    }
 }
 
 /// Returns a cloned snapshot of this node's currently committed committee view.
@@ -1432,6 +1451,17 @@ fn lock_state(ctx: &NodeContext) -> MutexGuard<'_, NodeState> {
     }
 }
 
+/// Locks the embedded Savanna light-client observer, recovering from mutex poisoning cleanly.
+fn lock_observer(ctx: &NodeContext) -> MutexGuard<'_, Option<SavannaMpcObserver>> {
+    match ctx.observer.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            ctx.observer.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
 /// Fails unless the chosen admin authorization is acceptable for the bound HTTP address.
 fn check_admin_exposure(admin_auth: &AdminAuth, http_addr: SocketAddr) -> MpcResult<()> {
     match admin_auth {
@@ -1515,11 +1545,12 @@ fn build_context(config: NetNodeConfig, admin_auth: AdminAuth) -> MpcResult<Node
         peer_backoff: Mutex::new(BTreeMap::new()),
         ceremony_lock: Mutex::new(()),
         state: Mutex::new({
-            let mut st = NodeState::new(committee, keys, observer);
+            let mut st = NodeState::new(committee, keys);
             st.pending = pending;
             st.last_commit = last_commit;
             st
         }),
+        observer: Mutex::new(observer),
     })
 }
 
@@ -1904,7 +1935,8 @@ impl MpcNetNode {
 
         let stop = Arc::new(AtomicBool::new(false));
 
-        // P2P accept thread
+        // P2P accept thread — always accepts concurrently and spawns a dedicated handler thread
+        // per connection so long ceremonies or WAN handshakes never starve subsequent connects.
         let stop_p2p = Arc::clone(&stop);
         let ctx_p2p = Arc::clone(&ctx);
         let p2p_thread = thread::spawn(move || {
@@ -1918,6 +1950,17 @@ impl MpcNetNode {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
                     }
                     Err(_) => break,
                 }
@@ -1938,6 +1981,17 @@ impl MpcNetNode {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
                     }
                     Err(_) => break,
                 }
@@ -2206,6 +2260,43 @@ where
     })
 }
 
+/// Calls remote peers in `targets` in parallel first, and only executes the local self-shortcut
+/// (`participant_id`) if every remote peer succeeded. Preserves `targets` order in the returned
+/// vector.
+///
+/// Used for final share-releasing signing rounds (`EcdsaR3`, `FrostR2`, `TaprootR2`, `CkdEval`)
+/// so a transient WAN timeout on a remote peer never causes this coordinator node to burn its own
+/// `seen_requests` replay slot before threshold signing succeeds.
+fn call_peers_remote_first<F>(
+    ctx: &Arc<NodeContext>,
+    targets: &[u16],
+    connect_timeout: Duration,
+    make_req: F,
+) -> MpcResult<Vec<(u16, PeerResponse)>>
+where
+    F: Fn(u16) -> PeerRequest + Sync,
+{
+    let my_id = ctx.config.participant_id;
+    let remote_targets: Vec<u16> = targets.iter().copied().filter(|&id| id != my_id).collect();
+    let remote_replies = call_peers_parallel(ctx, &remote_targets, connect_timeout, &make_req);
+    let mut by_id: BTreeMap<u16, PeerResponse> = BTreeMap::new();
+    for (id, res) in remote_replies {
+        by_id.insert(id, res?);
+    }
+    if targets.contains(&my_id) {
+        let local_resp = handle_peer_rpc(ctx, my_id, make_req(my_id))?;
+        by_id.insert(my_id, local_resp);
+    }
+    let mut ordered = Vec::with_capacity(targets.len());
+    for &id in targets {
+        let resp = by_id
+            .remove(&id)
+            .ok_or_else(|| MpcError::Protocol(format!("missing reply from peer {id}")))?;
+        ordered.push((id, resp));
+    }
+    Ok(ordered)
+}
+
 fn handle_peer_conn(stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> {
     let allowlist = effective_peer_allowlist(ctx);
     let mut ch = EncryptedPeerStream::accept_with_io_timeout(
@@ -2383,9 +2474,10 @@ fn handle_peer_rpc(
             raw_signed_block_hex,
             block_num,
         } => {
-            let mut st = lock_state(ctx);
-            let obs = st
-                .observer
+            // Isolate observer HTTP sync from `ctx.state` so slow WAN RPC fetches never stall
+            // concurrent peer handshakes, `Ping`, OT rounds, or signing RPCs.
+            let mut obs_guard = lock_observer(ctx);
+            let obs = obs_guard
                 .as_mut()
                 .ok_or_else(|| MpcError::Observer("no observer attached on peer".into()))?;
             if let Some(raw_hex) = raw_signed_block_hex {
@@ -3507,20 +3599,32 @@ fn handle_peer_rpc(
             let tag = hex::decode(&tag_hex).map_err(|e| MpcError::Encoding(e.to_string()))?;
             let setup_bytes =
                 hex::decode(&setup_hex).map_err(|e| MpcError::Encoding(e.to_string()))?;
-            let mut st = lock_state(ctx);
-            let sess = st
-                .triple_sessions
-                .get_mut(&session_id)
-                .ok_or_else(|| MpcError::Protocol("unknown triple session in OtQuery".into()))?;
-            let (rx_state, query) = ot_receiver_query(
+            // Copy `b_add` under a brief lock and execute heavy secp256k1 1-of-16 OT crypto
+            // without holding `ctx.state`, so concurrent peer connects/pings never stall.
+            let mut b_add = {
+                let st = lock_state(ctx);
+                let sess = st.triple_sessions.get(&session_id).ok_or_else(|| {
+                    MpcError::Protocol("unknown triple session in OtQuery".into())
+                })?;
+                sess.b_add
+            };
+            let ot_res = ot_receiver_query(
                 tag,
                 &OtSenderSetup {
                     big_s_bytes: setup_bytes,
                 },
-                sess.b_add,
-            )?;
-            sess.ot_rx.insert((sender_id, slot), rx_state);
+                b_add,
+            );
+            b_add.zeroize();
+            let (rx_state, query) = ot_res?;
             let points_hex = query.points_bytes.iter().map(hex::encode).collect();
+            {
+                let mut st = lock_state(ctx);
+                let sess = st.triple_sessions.get_mut(&session_id).ok_or_else(|| {
+                    MpcError::Protocol("triple session vanished in OtQuery".into())
+                })?;
+                sess.ot_rx.insert((sender_id, slot), rx_state);
+            }
             Ok(PeerResponse::OtQueryReply { points_hex })
         }
         PeerRequest::OtFinish {
@@ -3537,20 +3641,26 @@ fn handle_peer_rpc(
                         .map_err(|e| MpcError::Encoding(e.to_string()))
                 })
                 .collect::<MpcResult<Vec<_>>>()?;
-            let mut st = lock_state(ctx);
-            let sess = st
-                .triple_sessions
-                .get_mut(&session_id)
-                .ok_or_else(|| MpcError::Protocol("unknown triple session in OtFinish".into()))?;
-            let rx_state = sess
-                .ot_rx
-                .remove(&(sender_id, slot))
-                .ok_or_else(|| MpcError::Protocol("missing OT receiver state".into()))?;
+            let rx_state = {
+                let mut st = lock_state(ctx);
+                let sess = st.triple_sessions.get_mut(&session_id).ok_or_else(|| {
+                    MpcError::Protocol("unknown triple session in OtFinish".into())
+                })?;
+                sess.ot_rx
+                    .remove(&(sender_id, slot))
+                    .ok_or_else(|| MpcError::Protocol("missing OT receiver state".into()))?
+            };
             let beta = ot_receiver_finish(rx_state, &OtSenderResponse { ciphertexts })?;
-            if slot == 0 {
-                sess.c_add += beta;
-            } else {
-                sess.cp_add += beta;
+            {
+                let mut st = lock_state(ctx);
+                let sess = st.triple_sessions.get_mut(&session_id).ok_or_else(|| {
+                    MpcError::Protocol("triple session vanished in OtFinish".into())
+                })?;
+                if slot == 0 {
+                    sess.c_add += beta;
+                } else {
+                    sess.cp_add += beta;
+                }
             }
             Ok(PeerResponse::Ack)
         }
@@ -3884,7 +3994,6 @@ fn handle_peer_rpc(
             ensure_key_fingerprint(&st, &key_fingerprint_hex)?;
             let verified_gate = verify_peer_proof_gate_ex(
                 ctx,
-                &st,
                 proof_gate.as_ref(),
                 DOMAIN_ECDSA_SECP256K1,
                 caller_name,
@@ -3990,7 +4099,7 @@ fn handle_peer_rpc(
             if let Some(mark) = gate.mark {
                 // An admitted retry was already marked by the first attempt.
                 if !gate.retry
-                    && let Some(obs) = st.observer.as_mut()
+                    && let Some(obs) = lock_observer(ctx).as_mut()
                 {
                     obs.mark_request_observed(mark.block_num, mark.global_sequence)?;
                 }
@@ -4044,7 +4153,6 @@ fn handle_peer_rpc(
             ensure_key_fingerprint(&st, &key_fingerprint_hex)?;
             let pending_mark = verify_peer_proof_gate(
                 ctx,
-                &st,
                 proof_gate.as_ref(),
                 DOMAIN_FROST_ED25519,
                 caller_name,
@@ -4064,7 +4172,7 @@ fn handle_peer_rpc(
             let tweak = derive_tweak(&ctx.chain_id, caller_name, &path);
             let share = frost_round2_sign_share(&ks, nonce_st, &coms, &msg_bytes, &tweak)?;
             if let Some(mark) = pending_mark
-                && let Some(obs) = st.observer.as_mut()
+                && let Some(obs) = lock_observer(ctx).as_mut()
             {
                 obs.mark_request_observed(mark.block_num, mark.global_sequence)?;
             }
@@ -4086,12 +4194,11 @@ fn handle_peer_rpc(
             let caller_name = Name::from_str(&caller)
                 .map_err(|e| MpcError::InvalidParameters(format!("caller: {e}")))?;
             let caller_key = parse_ckd_blinding_key(&a_g1_hex, &a_g2_hex)?;
-            let mut st = lock_state(ctx);
+            let st = lock_state(ctx);
             ensure_key_fingerprint(&st, &key_fingerprint_hex)?;
             // The finalized request's payload_hash must commit to this exact blinding key.
             let pending_mark = verify_peer_proof_gate(
                 ctx,
-                &st,
                 proof_gate.as_ref(),
                 DOMAIN_CKD_BLS12381,
                 caller_name,
@@ -4107,7 +4214,7 @@ fn handle_peer_rpc(
             let app_id = derive_app_id(&ctx.chain_id, caller_name, &path);
             let partial = ckd_partial_eval(&ks, &signers, &app_id, &caller_key)?;
             if let Some(mark) = pending_mark
-                && let Some(obs) = st.observer.as_mut()
+                && let Some(obs) = lock_observer(ctx).as_mut()
             {
                 obs.mark_request_observed(mark.block_num, mark.global_sequence)?;
             }
@@ -4173,7 +4280,6 @@ fn handle_peer_rpc(
             ensure_key_fingerprint(&st, &key_fingerprint_hex)?;
             let pending_mark = verify_peer_proof_gate(
                 ctx,
-                &st,
                 proof_gate.as_ref(),
                 DOMAIN_TAPROOT_BIP340,
                 caller_name,
@@ -4200,7 +4306,7 @@ fn handle_peer_rpc(
                 taproot_tweak,
             )?;
             if let Some(mark) = pending_mark
-                && let Some(obs) = st.observer.as_mut()
+                && let Some(obs) = lock_observer(ctx).as_mut()
             {
                 obs.mark_request_observed(mark.block_num, mark.global_sequence)?;
             }
@@ -5227,7 +5333,6 @@ fn try_resolve_pending(ctx: &Arc<NodeContext>) -> MpcResult<Option<bool>> {
 /// If no proof envelope is supplied, requires `config.allow_direct_sign == true`.
 fn verify_peer_proof_gate(
     ctx: &Arc<NodeContext>,
-    st: &NodeState,
     gate: Option<&WireProofGate>,
     domain_id: u64,
     caller: Name,
@@ -5235,7 +5340,7 @@ fn verify_peer_proof_gate(
     signing_bytes: &[u8],
 ) -> MpcResult<Option<PendingProofMark>> {
     Ok(
-        verify_peer_proof_gate_ex(ctx, st, gate, domain_id, caller, path, signing_bytes, false)?
+        verify_peer_proof_gate_ex(ctx, gate, domain_id, caller, path, signing_bytes, false)?
             .map(|(mark, _)| mark),
     )
 }
@@ -5246,7 +5351,6 @@ fn verify_peer_proof_gate(
 #[allow(clippy::too_many_arguments)]
 fn verify_peer_proof_gate_ex(
     ctx: &Arc<NodeContext>,
-    st: &NodeState,
     gate: Option<&WireProofGate>,
     domain_id: u64,
     caller: Name,
@@ -5262,8 +5366,8 @@ fn verify_peer_proof_gate_ex(
         }
         return Ok(None);
     };
-    let obs = st
-        .observer
+    let obs_guard = lock_observer(ctx);
+    let obs = obs_guard
         .as_ref()
         .ok_or_else(|| MpcError::Observer("peer has no SavannaMpcObserver attached".into()))?;
     let (verified, already_observed) = if allow_observed {
@@ -6279,19 +6383,32 @@ fn run_ecdsa_attempt(ctx: &Arc<NodeContext>, a: &EcdsaAttempt<'_>) -> MpcResult<
         }
     }
     let mut r3_outs = Vec::with_capacity(signers.len());
-    let r3_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+    let r3_replies = call_peers_remote_first(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
         PeerRequest::EcdsaR3 {
             session_id: session_id.clone(),
             r2_msgs: r2_msgs.clone(),
         }
-    });
+    })?;
     for (_, reply) in r3_replies {
-        match reply? {
+        match reply {
             PeerResponse::EcdsaR3Reply(o) => r3_outs.push(o.to_out()?),
             _ => return Err(MpcError::Protocol("unexpected EcdsaR3 reply".into())),
         }
     }
     ecdsa_combine_and_verify(a.root_pk, a.tweak, a.msg_hash, &signers, &r3_outs)
+}
+
+/// Extracts the remote peer ID from a `"peer <id>: duplicate sign request already observed..."`
+/// error so a coordinator with spare live peers (`ready.len() > t`) can fall back to a clean
+/// `t`-subset if a prior aborted partial round left a single remote peer marked.
+fn extract_duplicate_peer_id(err: &MpcError) -> Option<u16> {
+    let msg = err.to_string();
+    if !msg.contains("duplicate sign request already observed") {
+        return None;
+    }
+    let rest = msg.strip_prefix("peer ")?;
+    let (id_str, _) = rest.split_once(':')?;
+    id_str.trim().parse::<u16>().ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6353,8 +6470,6 @@ fn orchestrate_sign(
             ready.len()
         )));
     }
-    let mut signers: Vec<u16> = ready.iter().take(t).map(|p| p.id).collect();
-    signers.sort_unstable();
 
     let req_key = {
         let mut st = lock_state(ctx);
@@ -6367,299 +6482,369 @@ fn orchestrate_sign(
         }
     };
 
-    let resp = match domain_id {
-        DOMAIN_ECDSA_SECP256K1 => {
-            let msg_hash: [u8; 32] = payload_bytes.try_into().map_err(|_| {
-                MpcError::InvalidParameters("ECDSA msg_hash must be 32 bytes".into())
-            })?;
-            // Verified Beaver triples held by every selected live signer (discovery snapshot).
-            // Each is used at most once: popped here, and consumed by value on every peer.
-            let mut common_triples: VecDeque<[u8; 32]> = VecDeque::new();
-            if let Some(first) = ready.iter().find(|p| p.id == signers[0]) {
-                for &tid in &first.triple_ids {
-                    let all_have = signers.iter().all(|sid| {
-                        ready
-                            .iter()
-                            .find(|p| p.id == *sid)
-                            .is_some_and(|p| p.triple_ids.contains(&tid))
-                    });
-                    if all_have {
-                        common_triples.push_back(tid);
+    // Track proof dedup key so we NEVER burn local `seen_requests` on signing failure and always
+    // commit `seen_requests` + `cached_responses` only after threshold signing succeeds.
+    let proof_dedup_key: Option<(u32, u64)> = proof_gate.as_ref().map(|g| {
+        (
+            g.envelope.proof.finality_leaf.block_num,
+            g.envelope.receipt.global_sequence,
+        )
+    });
+    let local_was_observed = proof_dedup_key.is_some_and(|(bn, gseq)| {
+        lock_observer(ctx)
+            .as_ref()
+            .is_some_and(|obs| obs.is_request_observed(bn, gseq))
+    });
+
+    let mut excluded_peers: BTreeSet<u16> = BTreeSet::new();
+    let resp = loop {
+        let candidates: Vec<&LivePeer> = ready
+            .iter()
+            .filter(|p| !excluded_peers.contains(&p.id))
+            .collect();
+        if candidates.len() < t {
+            return Err(MpcError::Protocol(format!(
+                "only {} eligible live peers remain for epoch {epoch}, need threshold {t}",
+                candidates.len()
+            )));
+        }
+        let mut signers: Vec<u16> = candidates.iter().take(t).map(|p| p.id).collect();
+        signers.sort_unstable();
+
+        let attempt_res: MpcResult<SignedResponse> = match domain_id {
+            DOMAIN_ECDSA_SECP256K1 => (|| {
+                let msg_hash: [u8; 32] = payload_bytes.try_into().map_err(|_| {
+                    MpcError::InvalidParameters("ECDSA msg_hash must be 32 bytes".into())
+                })?;
+                // Verified Beaver triples held by every selected live signer (discovery snapshot).
+                // Each is used at most once: popped here, and consumed by value on every peer.
+                let mut common_triples: VecDeque<[u8; 32]> = VecDeque::new();
+                if let Some(first) = ready.iter().find(|p| p.id == signers[0]) {
+                    for &tid in &first.triple_ids {
+                        let all_have = signers.iter().all(|sid| {
+                            ready
+                                .iter()
+                                .find(|p| p.id == *sid)
+                                .is_some_and(|p| p.triple_ids.contains(&tid))
+                        });
+                        if all_have {
+                            common_triples.push_back(tid);
+                        }
                     }
                 }
-            }
-            let tweak = derive_tweak(&ctx.chain_id, caller, path);
-            let mut evidence: Option<EcdsaSignature> = None;
-            // With `eosio_canonical`, a non-canonical result is discarded and the whole protocol
-            // re-runs with a fresh session, fresh triple pair and fresh nonces (bounded).
-            let sig = sign_until_eosio_canonical(eosio_canonical, |attempt| {
-                if attempt > 0 {
-                    // Never continue across a key epoch switch.
-                    ensure_key_fingerprint(&lock_state(ctx), &fingerprint_hex)?;
-                }
-                let t1_id = match common_triples.pop_front() {
-                    Some(t) => t,
-                    None => orchestrate_one_triple(ctx)?,
-                };
-                let t2_id = match common_triples.pop_front() {
-                    Some(t) => t,
-                    None => orchestrate_one_triple(ctx)?,
-                };
-                let sig = run_ecdsa_attempt(
-                    ctx,
-                    &EcdsaAttempt {
-                        signers: &signers,
-                        fingerprint_hex: &fingerprint_hex,
-                        triple_ids: (t1_id, t2_id),
-                        caller,
-                        path,
-                        msg_hash: &msg_hash,
-                        proof_gate: proof_gate.as_ref(),
-                        eosio_canonical,
-                        noncanonical_evidence: evidence.take(),
-                        root_pk: &root_k1,
-                        tweak: &tweak,
-                    },
-                )?;
-                evidence = Some(sig.clone());
-                Ok(sig)
-            })?;
-            let derived_pk = derive_secp256k1_child_pk(&root_k1, &tweak);
-            SignedResponse {
-                request_key: req_key.clone(),
-                chain_id: ctx.chain_id.to_string(),
-                domain_id,
-                epoch,
-                signers,
-                caller: caller.to_string(),
-                path: path.to_owned(),
-                derived_public_key_hex: Secp256k1::point_to_hex(&derived_pk),
-                derivation_digest_hex: hex::encode(tweak),
-                output: ThresholdOutput::EcdsaSecp256k1 {
-                    antelope_compact_hex: hex::encode(sig.to_antelope_compact()),
-                    eth_65_hex: hex::encode(sig.to_eth_65()),
-                    signature: sig,
-                },
-            }
-        }
-        DOMAIN_FROST_ED25519 => {
-            let session_id = random_session_id("frost")?;
-            let mut wire_coms = Vec::with_capacity(signers.len());
-            let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
-                PeerRequest::FrostR1 {
-                    session_id: session_id.clone(),
-                    key_fingerprint_hex: fingerprint_hex.clone(),
-                }
-            });
-            for (_, reply) in r1_replies {
-                match reply? {
-                    PeerResponse::FrostR1Reply(c) => wire_coms.push(c),
-                    _ => return Err(MpcError::Protocol("unexpected FrostR1 reply".into())),
-                }
-            }
-            let mut sig_shares = Vec::with_capacity(signers.len());
-            let r2_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
-                PeerRequest::FrostR2 {
-                    session_id: session_id.clone(),
-                    key_fingerprint_hex: fingerprint_hex.clone(),
-                    commitments: wire_coms.clone(),
-                    caller: caller.to_string(),
-                    path: path.to_owned(),
-                    message_hex: hex::encode(payload_bytes),
-                    proof_gate: proof_gate.clone(),
-                }
-            });
-            for (_, reply) in r2_replies {
-                match reply? {
-                    PeerResponse::FrostR2Reply {
-                        participant_id,
-                        z_share_hex,
-                    } => sig_shares.push(FrostSignatureShare {
-                        participant_id,
-                        z_share: Ed25519::scalar_from_hex(&z_share_hex)?,
-                    }),
-                    _ => return Err(MpcError::Protocol("unexpected FrostR2 reply".into())),
-                }
-            }
-            let coms: Vec<FrostRound1Commitment> = wire_coms
-                .iter()
-                .map(WireFrostR1::to_com)
-                .collect::<MpcResult<Vec<_>>>()?;
-            let tweak = derive_tweak(&ctx.chain_id, caller, path);
-            let sig = frost_aggregate_and_verify(
-                &root_ed,
-                &ed_pks,
-                committee_threshold,
-                &committee_participants,
-                &coms,
-                &sig_shares,
-                payload_bytes,
-                &tweak,
-            )?;
-            let derived_pk = derive_ed25519_child_pk(&root_ed, &tweak);
-            SignedResponse {
-                request_key: req_key.clone(),
-                chain_id: ctx.chain_id.to_string(),
-                domain_id,
-                epoch,
-                signers,
-                caller: caller.to_string(),
-                path: path.to_owned(),
-                derived_public_key_hex: Ed25519::point_to_hex(&derived_pk),
-                derivation_digest_hex: hex::encode(tweak),
-                output: ThresholdOutput::FrostEd25519 {
-                    signature_hex: hex::encode(&sig.bytes),
-                    signature: sig,
-                },
-            }
-        }
-        DOMAIN_CKD_BLS12381 => {
-            let (a_g1_hex, a_g2_hex) = ckd_key_hex.ok_or_else(|| {
-                MpcError::InvalidParameters(
-                    "Domain 2 CKD requires ckd_a_g1_hex and ckd_a_g2_hex".into(),
-                )
-            })?;
-            let caller_key = parse_ckd_blinding_key(&a_g1_hex, &a_g2_hex)?;
-            let mut partials = Vec::with_capacity(signers.len());
-            let ckd_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
-                PeerRequest::CkdEval {
-                    key_fingerprint_hex: fingerprint_hex.clone(),
+                let tweak = derive_tweak(&ctx.chain_id, caller, path);
+                let mut evidence: Option<EcdsaSignature> = None;
+                // With `eosio_canonical`, a non-canonical result is discarded and the whole protocol
+                // re-runs with a fresh session, fresh triple pair and fresh nonces (bounded).
+                let sig = sign_until_eosio_canonical(eosio_canonical, |attempt| {
+                    if attempt > 0 {
+                        // Never continue across a key epoch switch.
+                        ensure_key_fingerprint(&lock_state(ctx), &fingerprint_hex)?;
+                    }
+                    let t1_id = match common_triples.pop_front() {
+                        Some(t) => t,
+                        None => orchestrate_one_triple(ctx)?,
+                    };
+                    let t2_id = match common_triples.pop_front() {
+                        Some(t) => t,
+                        None => orchestrate_one_triple(ctx)?,
+                    };
+                    let sig = run_ecdsa_attempt(
+                        ctx,
+                        &EcdsaAttempt {
+                            signers: &signers,
+                            fingerprint_hex: &fingerprint_hex,
+                            triple_ids: (t1_id, t2_id),
+                            caller,
+                            path,
+                            msg_hash: &msg_hash,
+                            proof_gate: proof_gate.as_ref(),
+                            eosio_canonical,
+                            noncanonical_evidence: evidence.take(),
+                            root_pk: &root_k1,
+                            tweak: &tweak,
+                        },
+                    )?;
+                    evidence = Some(sig.clone());
+                    Ok(sig)
+                })?;
+                let derived_pk = derive_secp256k1_child_pk(&root_k1, &tweak);
+                Ok(SignedResponse {
+                    request_key: req_key.clone(),
+                    chain_id: ctx.chain_id.to_string(),
+                    domain_id,
+                    epoch,
                     signers: signers.clone(),
                     caller: caller.to_string(),
                     path: path.to_owned(),
-                    a_g1_hex: a_g1_hex.clone(),
-                    a_g2_hex: a_g2_hex.clone(),
-                    proof_gate: proof_gate.clone(),
-                }
-            });
-            for (_, reply) in ckd_replies {
-                match reply? {
-                    PeerResponse::CkdEvalReply {
-                        participant_id,
-                        big_y_i_hex,
-                        big_c_i_hex,
-                    } => {
-                        partials.push(CkdPartialResponse {
-                            participant_id,
-                            big_y_i: parse_g1_hex(&big_y_i_hex)?,
-                            big_c_i: parse_g1_hex(&big_c_i_hex)?,
-                        });
+                    derived_public_key_hex: Secp256k1::point_to_hex(&derived_pk),
+                    derivation_digest_hex: hex::encode(tweak),
+                    output: ThresholdOutput::EcdsaSecp256k1 {
+                        antelope_compact_hex: hex::encode(sig.to_antelope_compact()),
+                        eth_65_hex: hex::encode(sig.to_eth_65()),
+                        signature: sig,
+                    },
+                })
+            })(),
+            DOMAIN_FROST_ED25519 => (|| {
+                let session_id = random_session_id("frost")?;
+                let mut wire_coms = Vec::with_capacity(signers.len());
+                let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                    PeerRequest::FrostR1 {
+                        session_id: session_id.clone(),
+                        key_fingerprint_hex: fingerprint_hex.clone(),
                     }
-                    _ => return Err(MpcError::Protocol("unexpected CkdEval reply".into())),
+                });
+                for (_, reply) in r1_replies {
+                    match reply? {
+                        PeerResponse::FrostR1Reply(c) => wire_coms.push(c),
+                        _ => return Err(MpcError::Protocol("unexpected FrostR1 reply".into())),
+                    }
                 }
-            }
-            let app_id = derive_app_id(&ctx.chain_id, caller, path);
-            let enc = ckd_combine_and_verify(
-                &root_bls,
-                &bls_pks,
-                committee_threshold,
-                &committee_participants,
-                &signers,
-                &app_id,
-                &caller_key,
-                &partials,
-            )?;
-            let h_app = ckd_hash_to_g1(&root_bls, &app_id);
-            SignedResponse {
-                request_key: req_key.clone(),
-                chain_id: ctx.chain_id.to_string(),
-                domain_id,
-                epoch,
-                signers,
-                caller: caller.to_string(),
-                path: path.to_owned(),
-                derived_public_key_hex: hex::encode(g1_to_spring_le(&h_app)),
-                derivation_digest_hex: hex::encode(app_id),
-                output: ThresholdOutput::CkdBls12381 {
-                    output: enc.to_wire(),
-                },
-            }
-        }
-        DOMAIN_TAPROOT_BIP340 => {
-            let session_id = random_session_id("taproot")?;
-            let mut wire_coms = Vec::with_capacity(signers.len());
-            let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
-                PeerRequest::TaprootR1 {
-                    session_id: session_id.clone(),
-                    key_fingerprint_hex: fingerprint_hex.clone(),
+                let mut sig_shares = Vec::with_capacity(signers.len());
+                let r2_replies =
+                    call_peers_remote_first(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                        PeerRequest::FrostR2 {
+                            session_id: session_id.clone(),
+                            key_fingerprint_hex: fingerprint_hex.clone(),
+                            commitments: wire_coms.clone(),
+                            caller: caller.to_string(),
+                            path: path.to_owned(),
+                            message_hex: hex::encode(payload_bytes),
+                            proof_gate: proof_gate.clone(),
+                        }
+                    })?;
+                for (_, reply) in r2_replies {
+                    match reply {
+                        PeerResponse::FrostR2Reply {
+                            participant_id,
+                            z_share_hex,
+                        } => sig_shares.push(FrostSignatureShare {
+                            participant_id,
+                            z_share: Ed25519::scalar_from_hex(&z_share_hex)?,
+                        }),
+                        _ => return Err(MpcError::Protocol("unexpected FrostR2 reply".into())),
+                    }
                 }
-            });
-            for (_, reply) in r1_replies {
-                match reply? {
-                    PeerResponse::TaprootR1Reply(c) => wire_coms.push(c),
-                    _ => return Err(MpcError::Protocol("unexpected TaprootR1 reply".into())),
-                }
-            }
-            let mut sig_shares = Vec::with_capacity(signers.len());
-            let r2_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
-                PeerRequest::TaprootR2 {
-                    session_id: session_id.clone(),
-                    key_fingerprint_hex: fingerprint_hex.clone(),
-                    commitments: wire_coms.clone(),
+                let coms: Vec<FrostRound1Commitment> = wire_coms
+                    .iter()
+                    .map(WireFrostR1::to_com)
+                    .collect::<MpcResult<Vec<_>>>()?;
+                let tweak = derive_tweak(&ctx.chain_id, caller, path);
+                let sig = frost_aggregate_and_verify(
+                    &root_ed,
+                    &ed_pks,
+                    committee_threshold,
+                    &committee_participants,
+                    &coms,
+                    &sig_shares,
+                    payload_bytes,
+                    &tweak,
+                )?;
+                let derived_pk = derive_ed25519_child_pk(&root_ed, &tweak);
+                Ok(SignedResponse {
+                    request_key: req_key.clone(),
+                    chain_id: ctx.chain_id.to_string(),
+                    domain_id,
+                    epoch,
+                    signers: signers.clone(),
                     caller: caller.to_string(),
                     path: path.to_owned(),
-                    message_hex: hex::encode(payload_bytes),
+                    derived_public_key_hex: Ed25519::point_to_hex(&derived_pk),
+                    derivation_digest_hex: hex::encode(tweak),
+                    output: ThresholdOutput::FrostEd25519 {
+                        signature_hex: hex::encode(&sig.bytes),
+                        signature: sig,
+                    },
+                })
+            })(),
+            DOMAIN_CKD_BLS12381 => (|| {
+                let (a_g1_hex, a_g2_hex) = ckd_key_hex.clone().ok_or_else(|| {
+                    MpcError::InvalidParameters(
+                        "Domain 2 CKD requires ckd_a_g1_hex and ckd_a_g2_hex".into(),
+                    )
+                })?;
+                let caller_key = parse_ckd_blinding_key(&a_g1_hex, &a_g2_hex)?;
+                let mut partials = Vec::with_capacity(signers.len());
+                let ckd_replies =
+                    call_peers_remote_first(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                        PeerRequest::CkdEval {
+                            key_fingerprint_hex: fingerprint_hex.clone(),
+                            signers: signers.clone(),
+                            caller: caller.to_string(),
+                            path: path.to_owned(),
+                            a_g1_hex: a_g1_hex.clone(),
+                            a_g2_hex: a_g2_hex.clone(),
+                            proof_gate: proof_gate.clone(),
+                        }
+                    })?;
+                for (_, reply) in ckd_replies {
+                    match reply {
+                        PeerResponse::CkdEvalReply {
+                            participant_id,
+                            big_y_i_hex,
+                            big_c_i_hex,
+                        } => {
+                            partials.push(CkdPartialResponse {
+                                participant_id,
+                                big_y_i: parse_g1_hex(&big_y_i_hex)?,
+                                big_c_i: parse_g1_hex(&big_c_i_hex)?,
+                            });
+                        }
+                        _ => return Err(MpcError::Protocol("unexpected CkdEval reply".into())),
+                    }
+                }
+                let app_id = derive_app_id(&ctx.chain_id, caller, path);
+                let enc = ckd_combine_and_verify(
+                    &root_bls,
+                    &bls_pks,
+                    committee_threshold,
+                    &committee_participants,
+                    &signers,
+                    &app_id,
+                    &caller_key,
+                    &partials,
+                )?;
+                let h_app = ckd_hash_to_g1(&root_bls, &app_id);
+                Ok(SignedResponse {
+                    request_key: req_key.clone(),
+                    chain_id: ctx.chain_id.to_string(),
+                    domain_id,
+                    epoch,
+                    signers: signers.clone(),
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    derived_public_key_hex: hex::encode(g1_to_spring_le(&h_app)),
+                    derivation_digest_hex: hex::encode(app_id),
+                    output: ThresholdOutput::CkdBls12381 {
+                        output: enc.to_wire(),
+                    },
+                })
+            })(),
+            DOMAIN_TAPROOT_BIP340 => (|| {
+                let session_id = random_session_id("taproot")?;
+                let mut wire_coms = Vec::with_capacity(signers.len());
+                let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                    PeerRequest::TaprootR1 {
+                        session_id: session_id.clone(),
+                        key_fingerprint_hex: fingerprint_hex.clone(),
+                    }
+                });
+                for (_, reply) in r1_replies {
+                    match reply? {
+                        PeerResponse::TaprootR1Reply(c) => wire_coms.push(c),
+                        _ => return Err(MpcError::Protocol("unexpected TaprootR1 reply".into())),
+                    }
+                }
+                let mut sig_shares = Vec::with_capacity(signers.len());
+                let r2_replies =
+                    call_peers_remote_first(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                        PeerRequest::TaprootR2 {
+                            session_id: session_id.clone(),
+                            key_fingerprint_hex: fingerprint_hex.clone(),
+                            commitments: wire_coms.clone(),
+                            caller: caller.to_string(),
+                            path: path.to_owned(),
+                            message_hex: hex::encode(payload_bytes),
+                            taproot_tweak,
+                            proof_gate: proof_gate.clone(),
+                        }
+                    })?;
+                for (_, reply) in r2_replies {
+                    match reply {
+                        PeerResponse::TaprootR2Reply {
+                            participant_id,
+                            z_share_hex,
+                        } => sig_shares.push(FrostSecp256k1SignatureShare {
+                            participant_id,
+                            z_share: Secp256k1::scalar_from_hex(&z_share_hex)?,
+                        }),
+                        _ => return Err(MpcError::Protocol("unexpected TaprootR2 reply".into())),
+                    }
+                }
+                let coms: Vec<FrostSecp256k1Commitment> = wire_coms
+                    .iter()
+                    .map(WireTaprootR1::to_com)
+                    .collect::<MpcResult<Vec<_>>>()?;
+                let tweak = derive_taproot_tweak(&ctx.chain_id, caller, path);
+                let (sig, derived) = frost_bip340_aggregate_and_verify(
+                    &root_k1,
+                    &ecdsa_pks,
+                    committee_threshold,
+                    &committee_participants,
+                    &coms,
+                    &sig_shares,
+                    payload_bytes,
+                    &tweak,
                     taproot_tweak,
-                    proof_gate: proof_gate.clone(),
-                }
-            });
-            for (_, reply) in r2_replies {
-                match reply? {
-                    PeerResponse::TaprootR2Reply {
-                        participant_id,
-                        z_share_hex,
-                    } => sig_shares.push(FrostSecp256k1SignatureShare {
-                        participant_id,
-                        z_share: Secp256k1::scalar_from_hex(&z_share_hex)?,
-                    }),
-                    _ => return Err(MpcError::Protocol("unexpected TaprootR2 reply".into())),
-                }
+                )?;
+                let output_pk_hex = hex::encode(derived.output_xonly);
+                Ok(SignedResponse {
+                    request_key: req_key.clone(),
+                    chain_id: ctx.chain_id.to_string(),
+                    domain_id,
+                    epoch,
+                    signers: signers.clone(),
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    derived_public_key_hex: output_pk_hex.clone(),
+                    derivation_digest_hex: hex::encode(tweak),
+                    output: ThresholdOutput::TaprootBip340 {
+                        signature_hex: hex::encode(&sig.bytes),
+                        signature: sig,
+                        internal_public_key_hex: hex::encode(derived.internal_xonly),
+                        output_public_key_hex: output_pk_hex,
+                        taproot_address_mainnet: derived.mainnet_address,
+                        taproot_address_testnet: derived.testnet_address,
+                    },
+                })
+            })(),
+            other => {
+                return Err(MpcError::InvalidParameters(format!(
+                    "unsupported domain_id {other}"
+                )));
             }
-            let coms: Vec<FrostSecp256k1Commitment> = wire_coms
-                .iter()
-                .map(WireTaprootR1::to_com)
-                .collect::<MpcResult<Vec<_>>>()?;
-            let tweak = derive_taproot_tweak(&ctx.chain_id, caller, path);
-            let (sig, derived) = frost_bip340_aggregate_and_verify(
-                &root_k1,
-                &ecdsa_pks,
-                committee_threshold,
-                &committee_participants,
-                &coms,
-                &sig_shares,
-                payload_bytes,
-                &tweak,
-                taproot_tweak,
-            )?;
-            let output_pk_hex = hex::encode(derived.output_xonly);
-            SignedResponse {
-                request_key: req_key.clone(),
-                chain_id: ctx.chain_id.to_string(),
-                domain_id,
-                epoch,
-                signers,
-                caller: caller.to_string(),
-                path: path.to_owned(),
-                derived_public_key_hex: output_pk_hex.clone(),
-                derivation_digest_hex: hex::encode(tweak),
-                output: ThresholdOutput::TaprootBip340 {
-                    signature_hex: hex::encode(&sig.bytes),
-                    signature: sig,
-                    internal_public_key_hex: hex::encode(derived.internal_xonly),
-                    output_public_key_hex: output_pk_hex,
-                    taproot_address_mainnet: derived.mainnet_address,
-                    taproot_address_testnet: derived.testnet_address,
-                },
+        };
+
+        match attempt_res {
+            Ok(signed) => break signed,
+            Err(err) => {
+                // Roll back any local replay mark created during this failed attempt so transient
+                // WAN errors NEVER permanently burn `seen_requests` on this node.
+                if let Some((bn, gseq)) = proof_dedup_key
+                    && !local_was_observed
+                {
+                    let mut st = lock_state(ctx);
+                    if let Some(obs) = lock_observer(ctx).as_mut() {
+                        obs.unmark_request_observed(bn, gseq);
+                    }
+                    st.canonical_retries.remove(&(bn, gseq));
+                    st.canonical_retry_order.retain(|k| *k != (bn, gseq));
+                }
+                if let Some(bad_peer) = extract_duplicate_peer_id(&err)
+                    && bad_peer != ctx.config.participant_id
+                    && excluded_peers.insert(bad_peer)
+                    && ready
+                        .iter()
+                        .filter(|p| !excluded_peers.contains(&p.id))
+                        .count()
+                        >= t
+                {
+                    continue;
+                }
+                return Err(err);
             }
-        }
-        other => {
-            return Err(MpcError::InvalidParameters(format!(
-                "unsupported domain_id {other}"
-            )));
         }
     };
 
+    // Commit `(block_num, global_seq)` into `seen_requests` + `cached_responses` atomically ONLY
+    // AFTER threshold signing has succeeded and been cryptographically verified.
     let mut st = lock_state(ctx);
+    if let Some((bn, gseq)) = proof_dedup_key
+        && let Some(obs) = lock_observer(ctx).as_mut()
+    {
+        obs.mark_request_observed_idempotent(bn, gseq);
+    }
     if !st.responses.contains_key(&req_key) {
         if st.response_order.len() >= MAX_CACHED_RESPONSES
             && let Some(evicted) = st.response_order.pop_front()
@@ -6678,9 +6863,13 @@ fn orchestrate_sign(
 
 fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> {
     let _ = stream.set_nonblocking(false);
-    let http_io = ctx.config.peer_io_timeout().max(Duration::from_secs(30));
-    let _ = stream.set_read_timeout(Some(http_io));
-    let _ = stream.set_write_timeout(Some(http_io));
+    let http_read = ctx.config.peer_io_timeout().max(Duration::from_secs(30));
+    let http_write = ctx
+        .config
+        .ceremony_io_timeout()
+        .max(Duration::from_secs(30));
+    let _ = stream.set_read_timeout(Some(http_read));
+    let _ = stream.set_write_timeout(Some(http_write));
 
     let HttpRequest {
         method,
@@ -7160,62 +7349,84 @@ fn http_reshare_arm(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_json::Va
 
 fn http_status(ctx: &Arc<NodeContext>) -> (u16, serde_json::Value) {
     let reachable_peers: Vec<u16> = discover_live_peers(ctx).into_iter().map(|p| p.id).collect();
-    let st = lock_state(ctx);
-    let (has_keys, epoch, domains) = match &st.keys {
-        Some(k) => (
-            true,
-            k.epoch,
-            vec![
-                DomainStatus {
-                    domain_id: DOMAIN_ECDSA_SECP256K1,
-                    curve: CurveKind::Secp256k1,
-                    purpose: "sign".into(),
-                    threshold: k.threshold,
-                    epoch: k.epoch,
-                    root_public_key_hex: Secp256k1::point_to_hex(&k.ecdsa.group_public_key),
-                },
-                DomainStatus {
-                    domain_id: DOMAIN_FROST_ED25519,
-                    curve: CurveKind::Ed25519,
-                    purpose: "sign".into(),
-                    threshold: k.threshold,
-                    epoch: k.epoch,
-                    root_public_key_hex: Ed25519::point_to_hex(&k.ed25519.group_public_key),
-                },
-                DomainStatus {
-                    domain_id: DOMAIN_CKD_BLS12381,
-                    curve: CurveKind::Bls12381,
-                    purpose: "ckd".into(),
-                    threshold: k.threshold,
-                    epoch: k.epoch,
-                    root_public_key_hex: Bls12381G2::point_to_hex(&k.bls.group_public_key),
-                },
-                DomainStatus {
-                    domain_id: DOMAIN_TAPROOT_BIP340,
-                    curve: CurveKind::Secp256k1,
-                    purpose: "taproot_bip340".into(),
-                    threshold: k.threshold,
-                    epoch: k.epoch,
-                    root_public_key_hex: Secp256k1::point_to_hex(&k.ecdsa.group_public_key),
-                },
-            ],
-        ),
-        None => (false, 0, Vec::new()),
+    let (
+        threshold,
+        participants,
+        beaver_triples_available,
+        cached_responses,
+        pending_epoch,
+        has_keys,
+        epoch,
+        domains,
+    ) = {
+        let st = lock_state(ctx);
+        let (has_keys, epoch, domains) = match &st.keys {
+            Some(k) => (
+                true,
+                k.epoch,
+                vec![
+                    DomainStatus {
+                        domain_id: DOMAIN_ECDSA_SECP256K1,
+                        curve: CurveKind::Secp256k1,
+                        purpose: "sign".into(),
+                        threshold: k.threshold,
+                        epoch: k.epoch,
+                        root_public_key_hex: Secp256k1::point_to_hex(&k.ecdsa.group_public_key),
+                    },
+                    DomainStatus {
+                        domain_id: DOMAIN_FROST_ED25519,
+                        curve: CurveKind::Ed25519,
+                        purpose: "sign".into(),
+                        threshold: k.threshold,
+                        epoch: k.epoch,
+                        root_public_key_hex: Ed25519::point_to_hex(&k.ed25519.group_public_key),
+                    },
+                    DomainStatus {
+                        domain_id: DOMAIN_CKD_BLS12381,
+                        curve: CurveKind::Bls12381,
+                        purpose: "ckd".into(),
+                        threshold: k.threshold,
+                        epoch: k.epoch,
+                        root_public_key_hex: Bls12381G2::point_to_hex(&k.bls.group_public_key),
+                    },
+                    DomainStatus {
+                        domain_id: DOMAIN_TAPROOT_BIP340,
+                        curve: CurveKind::Secp256k1,
+                        purpose: "taproot_bip340".into(),
+                        threshold: k.threshold,
+                        epoch: k.epoch,
+                        root_public_key_hex: Secp256k1::point_to_hex(&k.ecdsa.group_public_key),
+                    },
+                ],
+            ),
+            None => (false, 0, Vec::new()),
+        };
+        (
+            st.committee.threshold,
+            st.committee.participants.clone(),
+            st.triples.len(),
+            st.responses.len(),
+            st.pending.as_ref().map(|p| p.bundle.epoch),
+            has_keys,
+            epoch,
+            domains,
+        )
     };
+    let observer = lock_observer(ctx).as_ref().map(SavannaMpcObserver::status);
     let status = NetNodeStatus {
         participant_id: ctx.config.participant_id,
         cluster_id: ctx.config.cluster_id.clone(),
         chain_id: ctx.chain_id.to_string(),
-        threshold: st.committee.threshold,
-        participants: st.committee.participants.clone(),
+        threshold,
+        participants,
         has_keys,
         epoch,
         domains,
-        beaver_triples_available: st.triples.len(),
-        cached_responses: st.responses.len(),
+        beaver_triples_available,
+        cached_responses,
         reachable_peers,
-        observer: st.observer.as_ref().map(SavannaMpcObserver::status),
-        pending_epoch: st.pending.as_ref().map(|p| p.bundle.epoch),
+        observer,
+        pending_epoch,
     };
     (200, serde_json::to_value(status).expect("status json"))
 }
@@ -7500,12 +7711,14 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
             }
         }
     };
-    let verified = {
-        let st = lock_state(ctx);
-        let Some(obs) = st.observer.as_ref() else {
+    // Always verify the finalized Savanna proof envelope FIRST (even before checking cached
+    // responses) so unauthorized or tampered requests can never probe `cached_responses`.
+    let (verified, already_observed) = {
+        let obs_guard = lock_observer(ctx);
+        let Some(obs) = obs_guard.as_ref() else {
             return (400, serde_json::json!({ "error": "no observer attached" }));
         };
-        match obs.verify_sign_request(&envelope) {
+        match obs.verify_sign_request_allow_observed(&envelope) {
             Ok(v) => v,
             Err(e) => return (400, serde_json::json!({ "error": e.to_string() })),
         }
@@ -7514,7 +7727,18 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
         && let Some(raw_hex) = &ed_msg_hex
     {
         match hex::decode(raw_hex) {
-            Ok(b) => b,
+            Ok(b) => {
+                let digest: [u8; 32] = Sha256::digest(&b).into();
+                if &digest != verified.payload.payload_hash.as_bytes() {
+                    return (
+                        400,
+                        serde_json::json!({
+                            "error": "SHA-256(ed25519_message) != finalized payload_hash"
+                        }),
+                    );
+                }
+                b
+            }
             Err(e) => {
                 return (
                     400,
@@ -7527,14 +7751,57 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
     };
     // PRR-017: refuse up front a CKD blinding key the finalized request does not commit to
     // (every signing peer enforces the same binding independently).
-    if verified.payload.domain_id == DOMAIN_CKD_BLS12381
-        && let Some((a_g1_hex, a_g2_hex)) = &ckd_pair
-        && let Err(e) = parse_ckd_blinding_key(a_g1_hex, a_g2_hex)
+    if verified.payload.domain_id == DOMAIN_CKD_BLS12381 {
+        let Some((a_g1_hex, a_g2_hex)) = &ckd_pair else {
+            return (
+                400,
+                serde_json::json!({
+                    "error": "Domain 2 CKD requires ckd_a_g1_hex and ckd_a_g2_hex"
+                }),
+            );
+        };
+        if let Err(e) = parse_ckd_blinding_key(a_g1_hex, a_g2_hex)
             .and_then(|k| k.verify_request_binding(verified.payload.payload_hash.as_bytes()))
-    {
-        return (400, serde_json::json!({ "error": e.to_string() }));
+        {
+            return (400, serde_json::json!({ "error": e.to_string() }));
+        }
     }
+    let dedup_key = (verified.block_num, verified.global_sequence);
     let req_key = format!("{}:{}", verified.block_num, verified.global_sequence);
+    // Atomically check cached_responses (idempotent 200 OK), already_observed replay, and
+    // concurrent in-flight ceremony admission (409 Conflict).
+    let _in_flight = {
+        let mut st = lock_state(ctx);
+        if let Some(cached) = st.responses.get(&req_key) {
+            return (200, serde_json::to_value(cached).expect("cached resp json"));
+        }
+        if already_observed {
+            return (
+                400,
+                serde_json::json!({
+                    "error": format!(
+                        "duplicate sign request already observed at block #{} global_seq {}",
+                        dedup_key.0, dedup_key.1
+                    )
+                }),
+            );
+        }
+        if !st.in_flight_requests.insert(dedup_key) {
+            return (
+                409,
+                serde_json::json!({
+                    "error": format!(
+                        "signing ceremony already in flight for block #{} global_seq {}; retry shortly",
+                        dedup_key.0, dedup_key.1
+                    )
+                }),
+            );
+        }
+        InFlightGuard {
+            ctx: Arc::clone(ctx),
+            key: dedup_key,
+        }
+    };
     let gate = WireProofGate {
         envelope,
         ed25519_message_hex: ed_msg_hex,
@@ -8254,8 +8521,7 @@ mod tests {
 
         // Restart resumes from the persisted head (#101), not from the bootstrap file (#100).
         let ctx = build_context(cfg.clone(), AdminAuth::Token(TOKEN.into())).unwrap();
-        let head = lock_state(&ctx)
-            .observer
+        let head = lock_observer(&ctx)
             .as_ref()
             .map(|o| o.status().head_block_num);
         assert_eq!(head, Some(101));
@@ -8357,8 +8623,7 @@ mod tests {
         cfg.trust_anchor = Some(anchor_100.clone());
         let ctx = build_context(cfg.clone(), AdminAuth::Token(TOKEN.into()))
             .expect("bootstrap_json_path matching pinned trust_anchor must succeed even when RPC serves a newer block");
-        let head = lock_state(&ctx)
-            .observer
+        let head = lock_observer(&ctx)
             .as_ref()
             .map(|o| o.status().head_block_num);
         assert_eq!(head, Some(100));
@@ -8404,8 +8669,7 @@ mod tests {
         rpc_ok_cfg.trust_anchor = Some(anchor_101);
         let ctx_rpc = build_context(rpc_ok_cfg, AdminAuth::Token(TOKEN.into()))
             .expect("missing bootstrap_json_path should fall back to RPC matching trust_anchor");
-        let head_rpc = lock_state(&ctx_rpc)
-            .observer
+        let head_rpc = lock_observer(&ctx_rpc)
             .as_ref()
             .map(|o| o.status().head_block_num);
         assert_eq!(head_rpc, Some(101));
@@ -10246,6 +10510,172 @@ mod tests {
             block_num: Some(100),
         }));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_and_sign_in_flight_guard_never_burns_seen_and_caches_idempotently() {
+        let dir = test_dir("obs-idempotent-inflight");
+        let chain_id = Checksum256([0x77; 32]);
+        let mut devnet = SavannaDevnet::new(chain_id).unwrap();
+        let boot = dir.join("bootstrap.json");
+        fs::write(&boot, &devnet.genesis_bootstrap_json).unwrap();
+
+        let mut cfg = test_config(&dir);
+        cfg.chain_id = chain_id.to_string();
+        cfg.allow_direct_sign = false;
+        cfg.bootstrap_json_path = Some(boot.to_string_lossy().into_owned());
+        let ctx = Arc::new(build_context(cfg, AdminAuth::Token(TOKEN.into())).unwrap());
+        let mut all = committee(0).into_iter();
+        let mine = all.next().unwrap();
+        lock_state(&ctx).keys = Some(mine);
+
+        let payload = crate::observer::SignActionPayload {
+            caller: Name::from_str("alice").unwrap(),
+            domain_id: DOMAIN_FROST_ED25519,
+            path: "sol/0".into(),
+            payload_hash: Checksum256([0x42u8; 32]),
+            callback_contract: Name::from_raw(0),
+            callback_action: Name::from_raw(0),
+        };
+        let b101 = devnet
+            .produce_block(
+                vec![(
+                    SavannaDevnet::build_sign_action(&payload).unwrap(),
+                    Vec::new(),
+                )],
+                false,
+            )
+            .unwrap();
+        let b102 = devnet.produce_block(Vec::new(), true).unwrap();
+        let b103 = devnet.produce_block(Vec::new(), true).unwrap();
+        for b in [&b101, &b102, &b103] {
+            handle_peer_rpc(
+                &ctx,
+                2,
+                PeerRequest::SyncBlock {
+                    raw_signed_block_hex: Some(hex::encode(&b.raw_signed_block)),
+                    block_num: None,
+                },
+            )
+            .unwrap();
+        }
+        let env = devnet.build_sign_proof_envelope(101, 0).unwrap();
+        let dedup_key = (101u32, env.receipt.global_sequence);
+        let req_key = format!("{}:{}", dedup_key.0, dedup_key.1);
+        let body_bytes = serde_json::to_vec(&env).unwrap();
+
+        // 1. Peer 2 & 3 are unreachable -> signing fails, MUST NOT burn `seen_requests` and MUST
+        //    release `in_flight_requests` automatically via RAII guard!
+        let (code_fail, body_fail) = http_observe_and_sign(&ctx, &body_bytes);
+        assert_eq!(code_fail, 400, "{body_fail}");
+        assert!(
+            !lock_observer(&ctx)
+                .as_ref()
+                .unwrap()
+                .is_request_observed(dedup_key.0, dedup_key.1),
+            "failed signing must never burn seen_requests"
+        );
+        assert!(
+            !lock_state(&ctx).in_flight_requests.contains(&dedup_key),
+            "RAII InFlightGuard must release in_flight_requests on failure"
+        );
+
+        // 2. While another ceremony holds `in_flight_requests` for `(block_num, global_seq)`, a
+        //    concurrent `POST /v1/mpc/observe_and_sign` returns `409 Conflict`, and dropping the
+        //    RAII guard frees the slot automatically.
+        {
+            lock_state(&ctx).in_flight_requests.insert(dedup_key);
+            let _guard = InFlightGuard {
+                ctx: Arc::clone(&ctx),
+                key: dedup_key,
+            };
+            let (code_busy, body_busy) = http_observe_and_sign(&ctx, &body_bytes);
+            assert_eq!(code_busy, 409, "expected 409 Conflict, got {body_busy}");
+            assert!(
+                body_busy["error"].as_str().unwrap().contains("in flight"),
+                "{body_busy}"
+            );
+        }
+        assert!(
+            !lock_state(&ctx).in_flight_requests.contains(&dedup_key),
+            "InFlightGuard drop must clear in_flight_requests"
+        );
+
+        // 3. Once a completed `SignedResponse` is cached and marked observed, duplicate
+        //    `POST /v1/mpc/observe_and_sign` returns `200 OK` with that exact cached response
+        //    idempotently (even with no peers reachable!), while a tampered proof is still
+        //    rejected with `400` before touching the cache.
+        let cached_resp = SignedResponse {
+            request_key: req_key.clone(),
+            chain_id: chain_id.to_string(),
+            domain_id: DOMAIN_FROST_ED25519,
+            epoch: 0,
+            signers: vec![1, 2],
+            caller: "alice".into(),
+            path: "sol/0".into(),
+            derived_public_key_hex: "11".repeat(32),
+            derivation_digest_hex: "22".repeat(32),
+            output: ThresholdOutput::FrostEd25519 {
+                signature_hex: "33".repeat(64),
+                signature: crate::frost_ed25519::FrostEd25519Signature {
+                    bytes: [0x33; 64].to_vec(),
+                },
+            },
+        };
+        {
+            let mut st = lock_state(&ctx);
+            lock_observer(&ctx)
+                .as_mut()
+                .unwrap()
+                .mark_request_observed_idempotent(dedup_key.0, dedup_key.1);
+            st.responses.insert(req_key, cached_resp.clone());
+        }
+        let (code_ok, body_ok) = http_observe_and_sign(&ctx, &body_bytes);
+        assert_eq!(
+            code_ok, 200,
+            "idempotent cache hit must return 200: {body_ok}"
+        );
+        let returned: SignedResponse = serde_json::from_value(body_ok).unwrap();
+        assert_eq!(returned, cached_resp);
+
+        let mut tampered = env;
+        tampered.chain_id = Checksum256([0x99; 32]);
+        let (code_bad, _) = http_observe_and_sign(&ctx, &serde_json::to_vec(&tampered).unwrap());
+        assert_eq!(
+            code_bad, 400,
+            "tampered proof must be rejected before returning cached response"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_ping_and_allowlist_do_not_stall_while_observer_lock_is_held() {
+        let dir = test_dir("observer-lock-isolation");
+        let chain_id = Checksum256([0x55; 32]);
+        let devnet = SavannaDevnet::new(chain_id).unwrap();
+        let boot = dir.join("bootstrap.json");
+        fs::write(&boot, &devnet.genesis_bootstrap_json).unwrap();
+        let mut cfg = test_config(&dir);
+        cfg.chain_id = chain_id.to_string();
+        cfg.bootstrap_json_path = Some(boot.to_string_lossy().into_owned());
+        let ctx = Arc::new(build_context(cfg, AdminAuth::Token(TOKEN.into())).unwrap());
+
+        // Hold the observer lock (simulating a slow WAN HTTP SyncBlock fetch) and confirm
+        // `effective_peer_allowlist` and `PeerRequest::Ping` still complete immediately!
+        let _obs_hold = lock_observer(&ctx);
+        let allow = effective_peer_allowlist(&ctx);
+        assert!(allow.contains_key(&1));
+        let pong = handle_peer_rpc(&ctx, 2, PeerRequest::Ping).unwrap();
+        assert!(matches!(
+            pong,
+            PeerResponse::Pong {
+                participant_id: 1,
+                ..
+            }
+        ));
+        drop(_obs_hold);
         let _ = fs::remove_dir_all(&dir);
     }
 }

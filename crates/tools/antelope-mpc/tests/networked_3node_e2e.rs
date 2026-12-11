@@ -540,7 +540,11 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     )
     .unwrap();
     assert_eq!(hex::encode(recovered), signed_canon.derived_public_key_hex);
-    // The request is now burned: replaying it (with or without the flag) is refused.
+    // Duplicate `POST /v1/mpc/observe_and_sign` returns the exact cached `SignedResponse`
+    // idempotently (`200 OK`) without running a second ceremony or consuming any Beaver triples!
+    let (cs_before, bs_before) = http_call(&http_addrs[0], "GET", "/v1/mpc/status", None);
+    assert_eq!(cs_before, 200);
+    let st_before: NetNodeStatus = serde_json::from_str(&bs_before).unwrap();
     let (c, body) = http_call(
         &http_addrs[0],
         "POST",
@@ -548,8 +552,17 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         Some(&canon_req.to_string()),
     );
     assert_eq!(
-        c, 400,
-        "replayed EOSIO-canonical request must be refused: {body}"
+        c, 200,
+        "duplicate EOSIO-canonical request must return cached 200 OK idempotently: {body}"
+    );
+    let replayed_canon: SignedResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(replayed_canon, signed_canon);
+    let (cs_after, bs_after) = http_call(&http_addrs[0], "GET", "/v1/mpc/status", None);
+    assert_eq!(cs_after, 200);
+    let st_after: NetNodeStatus = serde_json::from_str(&bs_after).unwrap();
+    assert_eq!(
+        st_after.beaver_triples_available, st_before.beaver_triples_available,
+        "idempotent cached response must consume zero Beaver triples"
     );
     // Retries may have drawn on the pre-generated pool: top it up for the failover phase below.
     let (ct, bt) = http_call(

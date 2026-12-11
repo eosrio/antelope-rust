@@ -1003,6 +1003,12 @@ impl SavannaMpcObserver {
         Ok((verified, observed))
     }
 
+    /// Returns `true` iff `(block_num, global_sequence)` has already been recorded as observed.
+    #[must_use]
+    pub fn is_request_observed(&self, block_num: u32, global_sequence: u64) -> bool {
+        self.seen_requests.contains(&(block_num, global_sequence))
+    }
+
     /// Marks `(block_num, global_sequence)` as observed for replay protection.
     pub fn mark_request_observed(&mut self, block_num: u32, global_sequence: u64) -> MpcResult<()> {
         if !self.seen_requests.insert((block_num, global_sequence)) {
@@ -1011,6 +1017,18 @@ impl SavannaMpcObserver {
             )));
         }
         Ok(())
+    }
+
+    /// Idempotently records `(block_num, global_sequence)` as observed (no error if already present).
+    pub fn mark_request_observed_idempotent(&mut self, block_num: u32, global_sequence: u64) {
+        self.seen_requests.insert((block_num, global_sequence));
+    }
+
+    /// Removes `(block_num, global_sequence)` from `seen_requests`, returning `true` if it was
+    /// present. Used to roll back a local replay mark when a signing ceremony aborts before
+    /// producing a valid threshold signature.
+    pub fn unmark_request_observed(&mut self, block_num: u32, global_sequence: u64) -> bool {
+        self.seen_requests.remove(&(block_num, global_sequence))
     }
 
     /// Trustlessly verifies a [`SignRequestProofEnvelope`] end-to-end and records it in
@@ -1128,6 +1146,12 @@ impl PqSavannaMpcObserver {
         })
     }
 
+    /// Returns `true` iff `(block_num, global_sequence)` has already been recorded as observed.
+    #[must_use]
+    pub fn is_request_observed(&self, block_num: u32, global_sequence: u64) -> bool {
+        self.seen_requests.contains(&(block_num, global_sequence))
+    }
+
     /// Marks `(block_num, global_sequence)` as observed for replay protection.
     pub fn mark_request_observed(&mut self, block_num: u32, global_sequence: u64) -> MpcResult<()> {
         if !self.seen_requests.insert((block_num, global_sequence)) {
@@ -1136,6 +1160,12 @@ impl PqSavannaMpcObserver {
             )));
         }
         Ok(())
+    }
+
+    /// Removes `(block_num, global_sequence)` from `seen_requests`, returning `true` if it was
+    /// present.
+    pub fn unmark_request_observed(&mut self, block_num: u32, global_sequence: u64) -> bool {
+        self.seen_requests.remove(&(block_num, global_sequence))
     }
 
     /// Trustlessly verifies a PQ-finalized [`SignRequestProofEnvelope`] end-to-end and records it
@@ -1670,5 +1700,27 @@ mod tests {
         .expect_err("slow-drip response must hit the deadline");
         assert!(err.to_string().contains("deadline"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn seen_requests_lifecycle_is_read_only_until_commit_and_supports_rollback() {
+        let (chain_id, json) = devnet_bootstrap();
+        let mut obs = SavannaMpcObserver::from_bootstrap_json(
+            ObserverConfig::default_for_chain(chain_id),
+            &json,
+        )
+        .unwrap();
+        assert!(!obs.is_request_observed(101, 42));
+        obs.mark_request_observed(101, 42).unwrap();
+        assert!(obs.is_request_observed(101, 42));
+        // Duplicate non-idempotent mark fails, while idempotent mark succeeds.
+        assert!(obs.mark_request_observed(101, 42).is_err());
+        obs.mark_request_observed_idempotent(101, 42);
+        assert!(obs.is_request_observed(101, 42));
+        // Rollback frees the slot so retries can proceed cleanly.
+        assert!(obs.unmark_request_observed(101, 42));
+        assert!(!obs.is_request_observed(101, 42));
+        assert!(!obs.unmark_request_observed(101, 42));
+        obs.mark_request_observed(101, 42).unwrap();
     }
 }

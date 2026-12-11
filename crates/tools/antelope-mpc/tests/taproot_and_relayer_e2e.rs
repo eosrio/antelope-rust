@@ -904,6 +904,8 @@ fn reference_relayer_full_lifecycle_idempotency_retry_auth_and_broadcast_e2e() {
         max_retries: 3,
         initial_backoff_ms: 10,
         max_backoff_ms: 50,
+        mpc_http_timeout_secs: antelope_mpc::relayer::DEFAULT_MPC_HTTP_TIMEOUT_SECS,
+        leader_failover_delay_secs: antelope_mpc::relayer::DEFAULT_LEADER_FAILOVER_DELAY_SECS,
         metrics_listen: Some("127.0.0.1:0".into()),
         target_chain: TargetChainBroadcastConfig {
             evm_rpc_url: Some(evm_url),

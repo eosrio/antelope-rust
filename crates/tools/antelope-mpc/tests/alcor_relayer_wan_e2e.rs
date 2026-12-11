@@ -33,10 +33,10 @@ use antelope_mpc::net_node::{
 };
 use antelope_mpc::observer::{ObserverConfig, SavannaMpcObserver, SignActionPayload, TrustAnchor};
 use antelope_mpc::relayer::{
-    MpcRelayer, RelayerConfig, RespondActionPayload, TargetChainBroadcastConfig,
-    format_wire_signature,
+    DEFAULT_LEADER_FAILOVER_DELAY_SECS, DEFAULT_MPC_HTTP_TIMEOUT_SECS, MpcRelayer, RelayerConfig,
+    RespondActionPayload, TargetChainBroadcastConfig, format_wire_signature,
 };
-use antelope_mpc::service::DOMAIN_ECDSA_SECP256K1;
+use antelope_mpc::service::{DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, SignedResponse};
 use antelope_primitives::{
     Action, ActionReceipt, BlockExtension, BlockHeader, BlockSigningAuthority,
     BlockSigningAuthorityV0, BlockSlot, Checksum256, DynamicBitset, Extension, FcDecode,
@@ -958,6 +958,8 @@ fn o1_observer_jump_55k_blocks_enriched_leaf_index_1_mode2_relayer_and_multipair
         max_retries: 2,
         initial_backoff_ms: 10,
         max_backoff_ms: 50,
+        mpc_http_timeout_secs: DEFAULT_MPC_HTTP_TIMEOUT_SECS,
+        leader_failover_delay_secs: DEFAULT_LEADER_FAILOVER_DELAY_SECS,
         metrics_listen: None,
         target_chain: TargetChainBroadcastConfig::default(),
     };
@@ -1188,4 +1190,172 @@ fn observer_o1_jump_rejects_cross_gen_tampered_policy_forged_qc_and_incomplete_f
     let verified = obs.observe_sign_request(&hist_env).unwrap();
     assert_eq!(verified.block_num, 40_000);
     assert_eq!(verified.payload, sign_payload);
+}
+
+#[test]
+fn failed_observe_and_sign_retries_cleanly_and_caches_idempotently_across_nodes() {
+    let dir = std::env::temp_dir().join(format!(
+        "antelope-mpc-polish-retry-e2e-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let chain_id = Checksum256([0x6c; 32]);
+    let mut devnet = antelope_mpc::devnet::SavannaDevnet::new(chain_id).unwrap();
+    let dev_boot = dir.join("dev_bootstrap.json");
+    fs::write(&dev_boot, &devnet.genesis_bootstrap_json).unwrap();
+    let anchor = TrustAnchor::from_bootstrap_json(&devnet.genesis_bootstrap_json).unwrap();
+
+    let payload = SignActionPayload {
+        caller: Name::from_str("alcoruser").unwrap(),
+        domain_id: DOMAIN_FROST_ED25519,
+        path: "sol/retry-0".into(),
+        payload_hash: Checksum256([0x99; 32]),
+        callback_contract: Name::from_raw(0),
+        callback_action: Name::from_raw(0),
+    };
+
+    // Start a 2-of-3 committee on loopback.
+    let secrets: Vec<MeshIdentitySecret> = (0..3)
+        .map(|_| MeshIdentitySecret::generate().unwrap())
+        .collect();
+    let p2p_ports: Vec<u16> = (0..3).map(|_| free_loopback_port()).collect();
+    let http_ports: Vec<u16> = (0..3).map(|_| free_loopback_port()).collect();
+    let peers: Vec<PeerEntry> = (0..3)
+        .map(|i| PeerEntry {
+            participant_id: (i + 1) as u16,
+            addr: format!("127.0.0.1:{}", p2p_ports[i]),
+            public_key: secrets[i].public_key().to_prefixed_hex(),
+        })
+        .collect();
+
+    let make_dev_cfg = |i: usize| NetNodeConfig {
+        participant_id: (i + 1) as u16,
+        threshold: 2,
+        cluster_id: "alcor-polish-retry-v1".into(),
+        chain_id: chain_id.to_string(),
+        mpc_contract: "mpc.signer".into(),
+        block_interval_ms: 500,
+        require_sign_receipt: false,
+        allow_direct_sign: false,
+        p2p_listen: format!("127.0.0.1:{}", p2p_ports[i]),
+        http_listen: format!("127.0.0.1:{}", http_ports[i]),
+        identity_secret: secrets[i].to_prefixed_hex(),
+        vault_path: dir
+            .join(format!("devnode{}.vault.json", i + 1))
+            .to_string_lossy()
+            .into_owned(),
+        vault_passphrase: format!("polish-retry-pass-{}", i + 1),
+        antelope_rpc_url: None,
+        bootstrap_json_path: Some(dev_boot.to_string_lossy().into_owned()),
+        observer_state_path: Some(
+            dir.join(format!("devnode{}.observer.json", i + 1))
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        admin_token: ADMIN_TOKEN.into(),
+        insecure_unauthenticated_admin: false,
+        public_observe_and_sign: true,
+        trust_anchor: Some(anchor.clone()),
+        peer_io_timeout_secs: DEFAULT_PEER_IO_TIMEOUT_SECS,
+        ceremony_io_timeout_secs: DEFAULT_CEREMONY_IO_TIMEOUT_SECS,
+        peers: peers.clone(),
+    };
+
+    let mut node1 = MpcNetNode::start(make_dev_cfg(0)).unwrap();
+    let mut node2 = MpcNetNode::start(make_dev_cfg(1)).unwrap();
+    let mut node3 = MpcNetNode::start(make_dev_cfg(2)).unwrap();
+    let http1 = node1.http_addr().to_string();
+
+    let (cd, bd) = http_call(&http1, "POST", "/v1/mpc/dkg", Some("{}"), Some(ADMIN_TOKEN));
+    assert_eq!(cd, 200, "dkg failed: {bd}");
+
+    let db101 = devnet
+        .produce_block(
+            vec![(
+                antelope_mpc::devnet::SavannaDevnet::build_sign_action(&payload).unwrap(),
+                Vec::new(),
+            )],
+            false,
+        )
+        .unwrap();
+    let db102 = devnet.produce_block(Vec::new(), true).unwrap();
+    let db103 = devnet.produce_block(Vec::new(), true).unwrap();
+    for b in [&db101, &db102, &db103] {
+        let (cs, bs) = http_call(
+            &http1,
+            "POST",
+            "/v1/mpc/sync_block",
+            Some(
+                &serde_json::json!({ "raw_signed_block_hex": hex::encode(&b.raw_signed_block) })
+                    .to_string(),
+            ),
+            Some(ADMIN_TOKEN),
+        );
+        assert_eq!(cs, 200, "sync_block failed: {bs}");
+    }
+    let dev_env = devnet.build_sign_proof_envelope(101, 0).unwrap();
+    let env_json = serde_json::to_string(&dev_env).unwrap();
+
+    // 1. Bring BOTH peer 2 and peer 3 offline so quorum cannot be reached -> signing fails!
+    node2.shutdown();
+    node3.shutdown();
+    let (c_fail, b_fail) = http_call(
+        &http1,
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&env_json),
+        None,
+    );
+    assert_eq!(c_fail, 400, "signing with 1/3 peers must fail: {b_fail}");
+
+    // 2. Restart peer 2 cleanly, sync blocks #101..#103 to peer 2, and retry the EXACT same
+    //    `observe_and_sign` on node 1 -> MUST SUCCEED because the failed attempt released
+    //    `in_flight` and did NOT burn `seen_requests`!
+    let _ = fs::remove_file(dir.join("devnode2.observer.json"));
+    let mut node2 = MpcNetNode::start(make_dev_cfg(1)).unwrap();
+    let http2 = node2.http_addr().to_string();
+    for b in [&db101, &db102, &db103] {
+        let (cs, bs) = http_call(
+            &http2,
+            "POST",
+            "/v1/mpc/sync_block",
+            Some(
+                &serde_json::json!({ "raw_signed_block_hex": hex::encode(&b.raw_signed_block) })
+                    .to_string(),
+            ),
+            Some(ADMIN_TOKEN),
+        );
+        assert_eq!(cs, 200, "sync_block on restarted peer 2 failed: {bs}");
+    }
+    let (c_ok, b_ok) = http_call(
+        &http1,
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&env_json),
+        None,
+    );
+    assert_eq!(c_ok, 200, "retry after peer recovery must succeed: {b_ok}");
+    let signed: SignedResponse = serde_json::from_str(&b_ok).unwrap();
+
+    // 3. Duplicate `POST /v1/mpc/observe_and_sign` after success MUST return `200 OK` with that
+    //    exact cached `SignedResponse` idempotently (even after peer 2 goes offline again)!
+    node2.shutdown();
+    let (c_dup, b_dup) = http_call(
+        &http1,
+        "POST",
+        "/v1/mpc/observe_and_sign",
+        Some(&env_json),
+        None,
+    );
+    assert_eq!(
+        c_dup, 200,
+        "duplicate observe_and_sign must return cached 200 OK: {b_dup}"
+    );
+    let dup: SignedResponse = serde_json::from_str(&b_dup).unwrap();
+    assert_eq!(dup, signed);
+
+    node1.shutdown();
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -41,10 +41,17 @@ pub const PEER_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default peer socket I/O timeout for heavy interactive ceremonies (`dkg`, `triples`, `refresh`,
 /// `reshare`) across high-latency WAN links (`300 seconds`).
 pub const CEREMONY_IO_TIMEOUT: Duration = Duration::from_secs(300);
-/// Bounded TCP connect timeout for standard peer RPC rounds (`2 seconds`).
-pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded TCP connect timeout for standard peer RPC rounds (`15 seconds`, resilient across
+/// intercontinental WAN links).
+pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Fast TCP connect timeout for peer liveness probes and block-sync fan-out (`350 ms`).
 pub const PEER_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
+/// Maximum TCP connect attempts per peer RPC on transient WAN errors (`TimedOut`,
+/// `ConnectionReset`, `WouldBlock`).
+pub const PEER_CONNECT_MAX_ATTEMPTS: usize = 3;
+/// Backoff delays between transient TCP connect retries (`500 ms`, then `1500 ms`).
+const PEER_CONNECT_RETRY_BACKOFFS: [Duration; 2] =
+    [Duration::from_millis(500), Duration::from_millis(1_500)];
 
 const CLIENT_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v1-client-hello";
 const SERVER_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v1-server-hello";
@@ -698,6 +705,48 @@ impl EncryptedPeerStream {
     }
 }
 
+fn is_retryable_connect_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn connect_with_retry_fn<T, F>(
+    max_attempts: usize,
+    backoffs: &[Duration],
+    mut attempt_connect: F,
+) -> Result<T, std::io::Error>
+where
+    F: FnMut(usize) -> Result<T, std::io::Error>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match attempt_connect(attempt) {
+            Ok(val) => return Ok(val),
+            Err(e) => {
+                let retryable = is_retryable_connect_error(&e);
+                last_err = Some(e);
+                if !retryable || attempt + 1 >= attempts {
+                    break;
+                }
+                let backoff = backoffs
+                    .get(attempt)
+                    .copied()
+                    .or_else(|| backoffs.last().copied())
+                    .unwrap_or(Duration::ZERO);
+                if !backoff.is_zero() {
+                    std::thread::sleep(backoff);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("connect failed")))
+}
+
 fn connect_tcp_with_timeouts(
     addr: &str,
     expected_peer_id: u16,
@@ -713,25 +762,30 @@ fn connect_tcp_with_timeouts(
             "peer {expected_peer_id} resolve {addr}: no socket addresses"
         )));
     }
-    let mut last_err = None;
-    let mut stream_opt = None;
-    for sa in sock_addrs {
-        match TcpStream::connect_timeout(&sa, connect_timeout) {
-            Ok(s) => {
-                stream_opt = Some(s);
-                break;
+    let stream = connect_with_retry_fn(
+        PEER_CONNECT_MAX_ATTEMPTS,
+        &PEER_CONNECT_RETRY_BACKOFFS,
+        |_attempt| {
+            let mut last_err = None;
+            let mut retryable_err = None;
+            for &sa in &sock_addrs {
+                match TcpStream::connect_timeout(&sa, connect_timeout) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => {
+                        if is_retryable_connect_error(&e) {
+                            retryable_err = Some(e);
+                        } else {
+                            last_err = Some(e);
+                        }
+                    }
+                }
             }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let stream = stream_opt.ok_or_else(|| {
-        MpcError::Protocol(format!(
-            "peer {expected_peer_id} connect {addr}: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "connect failed".into())
-        ))
-    })?;
+            Err(retryable_err
+                .or(last_err)
+                .unwrap_or_else(|| std::io::Error::other("connect failed")))
+        },
+    )
+    .map_err(|e| MpcError::Protocol(format!("peer {expected_peer_id} connect {addr}: {e}")))?;
     configure_stream(&stream, io_timeout)?;
     Ok(stream)
 }
@@ -988,5 +1042,73 @@ mod tests {
         let reply: String = ch.read_json().unwrap();
         assert_eq!(reply, "ceremony-pong");
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn wan_connect_timeout_and_bounded_retry_on_transient_errors() {
+        assert_eq!(PEER_CONNECT_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(PEER_CONNECT_MAX_ATTEMPTS, 3);
+        assert_eq!(
+            PEER_CONNECT_RETRY_BACKOFFS,
+            [Duration::from_millis(500), Duration::from_millis(1_500)]
+        );
+
+        // 1. Two transient WAN errors (TimedOut, ConnectionReset) followed by success on attempt 3.
+        let mut seen_attempts = Vec::new();
+        let ok_val = connect_with_retry_fn(
+            PEER_CONNECT_MAX_ATTEMPTS,
+            &[Duration::from_millis(5), Duration::from_millis(10)],
+            |attempt| {
+                seen_attempts.push(attempt);
+                match attempt {
+                    0 => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "dropped SYN",
+                    )),
+                    1 => Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "transient RST",
+                    )),
+                    _ => Ok("connected"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_val, "connected");
+        assert_eq!(seen_attempts, vec![0, 1, 2]);
+
+        // 2. WouldBlock retries up to PEER_CONNECT_MAX_ATTEMPTS and then returns the error.
+        let mut exhausted = 0usize;
+        let err = connect_with_retry_fn(
+            PEER_CONNECT_MAX_ATTEMPTS,
+            &[Duration::from_millis(1), Duration::from_millis(1)],
+            |_| {
+                exhausted += 1;
+                Err::<(), _>(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "still pending",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(exhausted, 3);
+
+        // 3. Non-retryable ConnectionRefused fails immediately on attempt 1 with zero retries.
+        let mut refused_calls = 0usize;
+        let refused = connect_with_retry_fn(
+            PEER_CONNECT_MAX_ATTEMPTS,
+            &[Duration::from_millis(500), Duration::from_millis(1_500)],
+            |_| {
+                refused_calls += 1;
+                Err::<(), _>(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(refused_calls, 1);
     }
 }

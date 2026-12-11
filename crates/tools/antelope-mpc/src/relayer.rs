@@ -64,8 +64,17 @@ pub const REQUEST_STATUS_PENDING: u8 = 0;
 const MAX_RELAYER_HTTP_BYTES: usize = 16 * 1024 * 1024;
 /// Default connect timeout per HTTP request.
 const RELAYER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default total wall-clock timeout per HTTP request.
+/// Default total wall-clock timeout per fast Antelope RPC HTTP request (`30 s`).
 const RELAYER_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total wall-clock timeout in seconds for companion MPC node HTTP calls (`300 s`,
+/// matching `ceremony_io_timeout_secs`).
+pub const DEFAULT_MPC_HTTP_TIMEOUT_SECS: u64 = 300;
+/// Default per-rank leader failover delay in seconds for deterministic per-request stagger (`20 s`).
+pub const DEFAULT_LEADER_FAILOVER_DELAY_SECS: u64 = 20;
+/// Cache TTL for active committee responder accounts fetched from `mpc.signer::committee`.
+const COMMITTEE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Short backoff TTL before re-querying `mpc.signer::committee` after an RPC/schema error.
+const COMMITTEE_ERROR_BACKOFF_TTL: Duration = Duration::from_secs(15);
 
 /// Classified error returned by relayer operations so callers and retry loops distinguish
 /// fail-closed authentication errors, permanent contract/input errors, and retryable transient
@@ -183,12 +192,35 @@ pub struct RelayerConfig {
     /// Maximum capped exponential backoff delay in milliseconds (default `5000`).
     #[serde(default = "default_max_backoff_ms")]
     pub max_backoff_ms: u64,
+    /// Total wall-clock HTTP timeout in seconds for companion MPC node calls
+    /// (`/v1/mpc/observe_and_sign`, `/v1/mpc/sign`, `/v1/mpc/sync_block`; default `300`, matching
+    /// `ceremony_io_timeout_secs`). Fast Antelope RPC polls keep a `30 s` timeout.
+    #[serde(default = "default_mpc_http_timeout_secs")]
+    pub mpc_http_timeout_secs: u64,
+    /// Per-rank failover delay in seconds for deterministic per-request leader stagger across
+    /// active `mpc.signer::committee` responders (`0` disables staggering; default `20`).
+    #[serde(default = "default_leader_failover_delay_secs")]
+    pub leader_failover_delay_secs: u64,
     /// Optional loopback listen address (`host:port`) exposing Prometheus `GET /metrics` and `GET /healthz`.
     #[serde(default)]
     pub metrics_listen: Option<String>,
     /// Optional target-chain broadcaster hooks (defaults to Antelope `respond`-only mode).
     #[serde(default)]
     pub target_chain: TargetChainBroadcastConfig,
+}
+
+impl RelayerConfig {
+    /// Effective total HTTP timeout for companion MPC node calls (clamped to `>= 1 s`).
+    #[must_use]
+    pub fn mpc_http_timeout(&self) -> Duration {
+        Duration::from_secs(self.mpc_http_timeout_secs.max(1))
+    }
+
+    /// Per-rank failover delay for deterministic leader stagger (`0` disables stagger).
+    #[must_use]
+    pub const fn leader_failover_delay(&self) -> Duration {
+        Duration::from_secs(self.leader_failover_delay_secs)
+    }
 }
 
 impl fmt::Debug for RelayerConfig {
@@ -209,6 +241,11 @@ impl fmt::Debug for RelayerConfig {
             .field("require_irreversible", &self.require_irreversible)
             .field("use_action_proofs", &self.use_action_proofs)
             .field("eosio_canonical", &self.eosio_canonical)
+            .field("mpc_http_timeout_secs", &self.mpc_http_timeout_secs)
+            .field(
+                "leader_failover_delay_secs",
+                &self.leader_failover_delay_secs,
+            )
             .field("metrics_listen", &self.metrics_listen)
             .finish()
     }
@@ -246,6 +283,86 @@ const fn default_initial_backoff_ms() -> u64 {
 }
 const fn default_max_backoff_ms() -> u64 {
     5_000
+}
+const fn default_mpc_http_timeout_secs() -> u64 {
+    DEFAULT_MPC_HTTP_TIMEOUT_SECS
+}
+const fn default_leader_failover_delay_secs() -> u64 {
+    DEFAULT_LEADER_FAILOVER_DELAY_SECS
+}
+
+/// Computes this responder's deterministic failover rank (`0` = primary leader acting
+/// immediately, `1..n-1` = staggered backups) for `request_id` against `active_responders`.
+///
+/// Active responders are sorted canonically by account name and deduplicated. Falls back
+/// gracefully to rank `0` when `active_responders` is empty or `my_responder` is not listed.
+#[must_use]
+pub fn compute_leader_rank(
+    request_id: u64,
+    my_responder: &str,
+    active_responders: &[String],
+) -> usize {
+    let mut sorted: Vec<&str> = active_responders
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return 0;
+    }
+    let me = my_responder.trim();
+    let Some(my_idx) = sorted.iter().position(|&acct| acct == me) else {
+        return 0;
+    };
+    let n = sorted.len();
+    let leader_idx = (request_id % (n as u64)) as usize;
+    (my_idx + n - leader_idx) % n
+}
+
+fn deserialize_bool_from_bool_or_int<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoolOrIntVisitor;
+    impl de::Visitor<'_> for BoolOrIntVisitor {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a boolean, 0/1 integer, or boolean string")
+        }
+
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<bool, E> {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(E::custom(format!("invalid boolean integer {v}"))),
+            }
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<bool, E> {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(E::custom(format!("invalid boolean integer {v}"))),
+            }
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(E::custom(format!("invalid boolean string '{v}'"))),
+            }
+        }
+    }
+    deserializer.deserialize_any(BoolOrIntVisitor)
 }
 
 /// Normalizes an optional `0x`-prefixed or mixed-case hex string to canonical lowercase hex.
@@ -550,6 +667,8 @@ pub struct RelayerMetrics {
     pub requests_skipped_dedup_total: AtomicU64,
     /// Requests deferred because `created_block > last_irreversible_block_num`.
     pub requests_skipped_unfinalized_total: AtomicU64,
+    /// Requests deferred waiting for a lower-rank primary leader's failover stagger window.
+    pub requests_skipped_leader_stagger_total: AtomicU64,
     /// Successful MPC threshold signatures obtained.
     pub mpc_sign_ok_total: AtomicU64,
     /// Non-auth MPC signing errors.
@@ -587,6 +706,9 @@ impl RelayerMetrics {
              # HELP antelope_mpc_relayer_requests_skipped_unfinalized_total Requests deferred awaiting Savanna LIB finality.\n\
              # TYPE antelope_mpc_relayer_requests_skipped_unfinalized_total counter\n\
              antelope_mpc_relayer_requests_skipped_unfinalized_total {}\n\
+             # HELP antelope_mpc_relayer_requests_skipped_leader_stagger_total Requests deferred awaiting primary leader failover window.\n\
+             # TYPE antelope_mpc_relayer_requests_skipped_leader_stagger_total counter\n\
+             antelope_mpc_relayer_requests_skipped_leader_stagger_total {}\n\
              # HELP antelope_mpc_relayer_mpc_sign_ok_total Successful threshold MPC signatures fetched.\n\
              # TYPE antelope_mpc_relayer_mpc_sign_ok_total counter\n\
              antelope_mpc_relayer_mpc_sign_ok_total {}\n\
@@ -618,6 +740,8 @@ impl RelayerMetrics {
             self.requests_seen_total.load(Ordering::Relaxed),
             self.requests_skipped_dedup_total.load(Ordering::Relaxed),
             self.requests_skipped_unfinalized_total
+                .load(Ordering::Relaxed),
+            self.requests_skipped_leader_stagger_total
                 .load(Ordering::Relaxed),
             self.mpc_sign_ok_total.load(Ordering::Relaxed),
             self.mpc_sign_err_total.load(Ordering::Relaxed),
@@ -808,6 +932,9 @@ pub struct PollCycleReport {
     pub skipped_dedup: usize,
     /// Requests deferred awaiting LIB finality (`created_block > lib`).
     pub skipped_unfinalized: usize,
+    /// Requests deferred awaiting a higher-priority leader's failover stagger window.
+    #[serde(default)]
+    pub skipped_leader_stagger: usize,
     /// Optional target-chain tx IDs returned by the broadcaster hook, keyed by `request_id`.
     pub target_broadcasts: BTreeMap<u64, String>,
     /// Per-request non-auth errors encountered during this poll.
@@ -920,6 +1047,10 @@ pub struct MpcRelayer {
     metrics: Arc<RelayerMetrics>,
     broadcaster: Box<dyn TargetChainBroadcaster>,
     metrics_server: Option<RelayerMetricsServer>,
+    /// Cached canonical list of active `mpc.signer::committee` accounts with `(fetched_at, ttl)`.
+    cached_committee: Option<(Instant, Duration, Vec<String>)>,
+    /// Monotonic timestamp when each finalized pending `request_id` was first observed locally.
+    first_seen_at: BTreeMap<u64, Instant>,
 }
 
 impl Drop for MpcRelayer {
@@ -1017,6 +1148,8 @@ impl MpcRelayer {
             metrics,
             broadcaster,
             metrics_server,
+            cached_committee: None,
+            first_seen_at: BTreeMap::new(),
         })
     }
 
@@ -1066,8 +1199,11 @@ impl MpcRelayer {
         }
 
         let rows = self.fetch_pending_requests()?;
+        let mut active_committee_loaded: Option<Vec<String>> = None;
+        let mut active_pending_ids = BTreeSet::new();
         for req in rows {
             if req.status != REQUEST_STATUS_PENDING {
+                self.first_seen_at.remove(&req.request_id);
                 // Non-pending row already finalized/cancelled on-chain; safe to advance cursor if contiguous.
                 if req.request_id == self.state.cursor_next_request_id {
                     self.state.cursor_next_request_id = req.request_id.saturating_add(1);
@@ -1080,6 +1216,7 @@ impl MpcRelayer {
                 .fetch_add(1, Ordering::Relaxed);
 
             if self.state.submitted_request_ids.contains(&req.request_id) {
+                self.first_seen_at.remove(&req.request_id);
                 report.skipped_dedup += 1;
                 self.metrics
                     .requests_skipped_dedup_total
@@ -1095,6 +1232,37 @@ impl MpcRelayer {
                     .requests_skipped_unfinalized_total
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+
+            // Deterministic per-request leader stagger across active `mpc.signer::committee`
+            // responders so redundant relayers never race on the same `request_id` and burn
+            // Beaver triples simultaneously.
+            active_pending_ids.insert(req.request_id);
+            if self.config.leader_failover_delay_secs > 0 {
+                let active_responders = match &active_committee_loaded {
+                    Some(list) => list,
+                    None => {
+                        let fetched = self.fetch_active_committee();
+                        active_committee_loaded = Some(fetched);
+                        active_committee_loaded.as_ref().expect("just inserted")
+                    }
+                };
+                let rank =
+                    compute_leader_rank(req.request_id, &self.config.responder, active_responders);
+                let seen_at = *self
+                    .first_seen_at
+                    .entry(req.request_id)
+                    .or_insert_with(Instant::now);
+                let delay = Duration::from_secs(
+                    (rank as u64).saturating_mul(self.config.leader_failover_delay_secs),
+                );
+                if rank > 0 && seen_at.elapsed() < delay {
+                    report.skipped_leader_stagger += 1;
+                    self.metrics
+                        .requests_skipped_leader_stagger_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             }
 
             let signed = match self.request_mpc_signature(&info, &req) {
@@ -1177,6 +1345,8 @@ impl MpcRelayer {
 
             // Persist idempotent state immediately after `respond` succeeds so a crash before
             // the optional target-chain broadcast never causes a duplicate Antelope push.
+            self.first_seen_at.remove(&req.request_id);
+            active_pending_ids.remove(&req.request_id);
             self.state.submitted_request_ids.insert(req.request_id);
             self.state.total_relayed = self.state.total_relayed.saturating_add(1);
             self.state.advance_contiguous_cursor();
@@ -1234,6 +1404,11 @@ impl MpcRelayer {
                 }
             }
         }
+
+        // Prune `first_seen_at` for any requests that were settled or cancelled on-chain by
+        // another relayer before our failover window arrived.
+        self.first_seen_at
+            .retain(|req_id, _| active_pending_ids.contains(req_id));
 
         if let Some(path) = &self.state_path {
             self.state.save_atomic(path)?;
@@ -1384,23 +1559,88 @@ impl MpcRelayer {
         Ok(all)
     }
 
+    /// Fetches and caches canonically sorted active responder account names from
+    /// `mpc.signer::committee`. Falls back gracefully to an empty list (`rank = 0`) if the
+    /// query fails or the RPC returns an unexpected table shape.
+    fn fetch_active_committee(&mut self) -> Vec<String> {
+        if let Some((fetched_at, ttl, cached)) = &self.cached_committee
+            && fetched_at.elapsed() < *ttl
+        {
+            return cached.clone();
+        }
+        let fetched = self.query_active_committee_uncached();
+        match fetched {
+            Ok(mut active) => {
+                active.sort_unstable();
+                active.dedup();
+                self.cached_committee = Some((Instant::now(), COMMITTEE_CACHE_TTL, active.clone()));
+                active
+            }
+            Err(_) => {
+                self.cached_committee =
+                    Some((Instant::now(), COMMITTEE_ERROR_BACKOFF_TTL, Vec::new()));
+                Vec::new()
+            }
+        }
+    }
+
+    fn query_active_committee_uncached(&self) -> Result<Vec<String>, RelayerError> {
+        let mut active = Vec::new();
+        let mut lower_bound = String::new();
+        for _page in 0..16 {
+            let mut body_val = serde_json::json!({
+                "code": self.config.mpc_contract,
+                "scope": self.config.mpc_contract,
+                "table": "committee",
+                "json": true,
+                "limit": 100,
+            });
+            if !lower_bound.is_empty() {
+                body_val["lower_bound"] = Value::String(lower_bound.clone());
+            }
+            let raw = http_request_json(
+                "POST",
+                &self.config.antelope_rpc_url,
+                "/v1/chain/get_table_rows",
+                None,
+                Some(&body_val.to_string()),
+            )?;
+            let resp: CommitteeTableRowsResponse = serde_json::from_str(&raw).map_err(|e| {
+                RelayerError::Transient(format!("invalid committee get_table_rows JSON: {e}"))
+            })?;
+            for row in resp.rows {
+                let acct = row.account.trim();
+                if row.active && !acct.is_empty() {
+                    active.push(acct.to_owned());
+                }
+            }
+            if !resp.more || resp.next_key.is_empty() || resp.next_key == lower_bound {
+                break;
+            }
+            lower_bound = resp.next_key;
+        }
+        Ok(active)
+    }
+
     fn request_mpc_signature(
         &self,
         info: &AntelopeChainInfo,
         req: &PendingContractRequest,
     ) -> Result<SignedResponse, RelayerError> {
         let token = (!self.mpc_admin_token.is_empty()).then_some(self.mpc_admin_token.as_str());
+        let mpc_timeout = self.config.mpc_http_timeout();
         if self.config.use_action_proofs {
             // Sync block header / O(1) same-generation jump onto MPC committee so every peer has
             // `req.created_block` finalized before verifying the `SignRequestProofEnvelope`.
             let sync_body = serde_json::json!({ "block_num": req.created_block }).to_string();
             match self.with_retry(|| {
-                http_request_json(
+                http_request_json_with_timeout(
                     "POST",
                     &self.config.mpc_node_url,
                     "/v1/mpc/sync_block",
                     token,
                     Some(&sync_body),
+                    mpc_timeout,
                 )
             }) {
                 Ok(_) => {}
@@ -1435,12 +1675,13 @@ impl MpcRelayer {
             })
             .to_string();
             let resp_raw = self.with_retry(|| {
-                http_request_json(
+                http_request_json_with_timeout(
                     "POST",
                     &self.config.mpc_node_url,
                     "/v1/mpc/observe_and_sign",
                     token,
                     Some(&body),
+                    mpc_timeout,
                 )
             })?;
             serde_json::from_str(&resp_raw).map_err(|e| {
@@ -1456,12 +1697,13 @@ impl MpcRelayer {
             })
             .to_string();
             let resp_raw = self.with_retry(|| {
-                http_request_json(
+                http_request_json_with_timeout(
                     "POST",
                     &self.config.mpc_node_url,
                     "/v1/mpc/sign",
                     token,
                     Some(&body),
+                    mpc_timeout,
                 )
             })?;
             serde_json::from_str(&resp_raw)
@@ -1528,6 +1770,26 @@ struct AntelopeChainInfo {
 struct TableRowsResponse {
     #[serde(default)]
     rows: Vec<PendingContractRequest>,
+    #[serde(default)]
+    more: bool,
+    #[serde(default, deserialize_with = "deserialize_string_or_num_default")]
+    next_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitteeMemberRow {
+    account: String,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_from_bool_or_int"
+    )]
+    active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitteeTableRowsResponse {
+    #[serde(default)]
+    rows: Vec<CommitteeMemberRow>,
     #[serde(default)]
     more: bool,
     #[serde(default, deserialize_with = "deserialize_string_or_num_default")]
@@ -2074,8 +2336,7 @@ pub fn parse_antelope_iso8601_secs(ts: &str) -> Result<u32, RelayerError> {
         .map_err(|_| RelayerError::Permanent(format!("timestamp '{ts}' out of u32 range")))
 }
 
-/// Pure-std HTTP/1.1 JSON client with optional `Authorization: Bearer` header, bounded response
-/// size, chunked transfer-encoding decoding, and strict error classification.
+/// Pure-std HTTP/1.1 JSON client with default `30 s` timeout (used for fast Antelope RPC polls).
 fn http_request_json(
     method: &str,
     base_url: &str,
@@ -2083,7 +2344,28 @@ fn http_request_json(
     bearer_token: Option<&str>,
     body: Option<&str>,
 ) -> Result<String, RelayerError> {
-    let deadline = Instant::now() + RELAYER_HTTP_TIMEOUT;
+    http_request_json_with_timeout(
+        method,
+        base_url,
+        path,
+        bearer_token,
+        body,
+        RELAYER_HTTP_TIMEOUT,
+    )
+}
+
+/// Pure-std HTTP/1.1 JSON client with optional `Authorization: Bearer` header, explicit total
+/// deadline, bounded response size, chunked transfer-encoding decoding, and strict error
+/// classification.
+fn http_request_json_with_timeout(
+    method: &str,
+    base_url: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&str>,
+    total_timeout: Duration,
+) -> Result<String, RelayerError> {
+    let deadline = Instant::now() + total_timeout.max(Duration::from_secs(1));
     let trimmed = base_url.strip_prefix("http://").ok_or_else(|| {
         RelayerError::Permanent(format!(
             "only http:// URLs are supported directly (place a local TLS reverse proxy for HTTPS): '{base_url}'"
@@ -2223,7 +2505,7 @@ fn http_request_json(
             body: resp_body,
         });
     }
-    if code == 408 || code == 429 || code >= 500 || code == 0 {
+    if code == 408 || code == 409 || code == 429 || code >= 500 || code == 0 {
         return Err(RelayerError::Transient(format!(
             "HTTP {code} from {full_path}: {resp_body}"
         )));
@@ -2571,6 +2853,8 @@ mod tests {
                 max_retries: 0,
                 initial_backoff_ms: 1,
                 max_backoff_ms: 1,
+                mpc_http_timeout_secs: DEFAULT_MPC_HTTP_TIMEOUT_SECS,
+                leader_failover_delay_secs: DEFAULT_LEADER_FAILOVER_DELAY_SECS,
                 metrics_listen: None,
                 target_chain: TargetChainBroadcastConfig::default(),
             };
@@ -2816,5 +3100,261 @@ mod tests {
             msg.contains("action") && msg.contains("receipt") && msg.contains("enriched"),
             "expected clear diagnostic for un-enriched node, got: {msg}"
         );
+    }
+
+    #[test]
+    fn deterministic_leader_rank_across_four_responders_and_fallbacks() {
+        // Deliberately unsorted + duplicate input to prove canonical account sorting.
+        let active: Vec<String> = vec![
+            "mpc.eosrio2".into(),
+            "mpc.alcor".into(),
+            "mpc.eosrio1".into(),
+            "mpc.bp1".into(),
+            "mpc.alcor".into(),
+        ];
+        // Canonical order: ["mpc.alcor", "mpc.bp1", "mpc.eosrio1", "mpc.eosrio2"]
+        let canonical = ["mpc.alcor", "mpc.bp1", "mpc.eosrio1", "mpc.eosrio2"];
+        for req_id in 0u64..12 {
+            let leader_idx = (req_id as usize) % 4;
+            for (idx, acct) in canonical.iter().enumerate() {
+                let expected_rank = (idx + 4 - leader_idx) % 4;
+                assert_eq!(
+                    compute_leader_rank(req_id, acct, &active),
+                    expected_rank,
+                    "req_id={req_id} acct={acct}"
+                );
+            }
+        }
+        // Fallback to rank 0 when committee is empty or responder is not listed.
+        assert_eq!(compute_leader_rank(7, "mpc.alcor", &[]), 0);
+        assert_eq!(compute_leader_rank(7, "unknown.acc", &active), 0);
+    }
+
+    #[test]
+    fn relayer_config_defaults_and_overrides_for_mpc_timeout_and_leader_stagger() {
+        let minimal_toml = r#"
+antelope_rpc_url = "http://127.0.0.1:8888"
+mpc_node_url = "http://127.0.0.1:8787"
+responder = "mpc.alcor"
+"#;
+        let cfg: RelayerConfig = toml::from_str(minimal_toml).unwrap();
+        assert_eq!(cfg.mpc_http_timeout_secs, 300);
+        assert_eq!(cfg.mpc_http_timeout(), Duration::from_secs(300));
+        assert_eq!(cfg.leader_failover_delay_secs, 20);
+        assert_eq!(cfg.leader_failover_delay(), Duration::from_secs(20));
+
+        let custom_toml = r#"
+antelope_rpc_url = "http://127.0.0.1:8888"
+mpc_node_url = "http://127.0.0.1:8787"
+responder = "mpc.alcor"
+mpc_http_timeout_secs = 420
+leader_failover_delay_secs = 15
+"#;
+        let custom: RelayerConfig = toml::from_str(custom_toml).unwrap();
+        assert_eq!(custom.mpc_http_timeout_secs, 420);
+        assert_eq!(custom.mpc_http_timeout(), Duration::from_secs(420));
+        assert_eq!(custom.leader_failover_delay_secs, 15);
+
+        // Zero timeout clamps safely to 1 s.
+        let mut clamped = custom;
+        clamped.mpc_http_timeout_secs = 0;
+        assert_eq!(clamped.mpc_http_timeout(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn leader_stagger_defers_backup_relayer_and_skips_mpc_if_settled_on_chain() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct MockState {
+            pending_status: u8,
+            mpc_calls: usize,
+        }
+
+        let state = Arc::new(Mutex::new(MockState {
+            pending_status: REQUEST_STATUS_PENDING,
+            mpc_calls: 0,
+        }));
+        let chain_id = Checksum256([0x66; 32]);
+        let head_id = Checksum256([0x77; 32]);
+
+        // Mock Antelope RPC serving `get_info`, `committee` (4 active members), and `requests`.
+        let ant_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ant_addr = ant_listener.local_addr().unwrap();
+        ant_listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ant = Arc::clone(&stop);
+        let st_ant = Arc::clone(&state);
+        let ant_handle = thread::spawn(move || {
+            while !stop_ant.load(Ordering::Relaxed) {
+                match ant_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 8192];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body_str = req_text
+                            .split_once("\r\n\r\n")
+                            .map(|(_, b)| b)
+                            .unwrap_or("");
+                        let resp_body = match path {
+                            "/v1/chain/get_info" => serde_json::json!({
+                                "chain_id": chain_id.to_string(),
+                                "head_block_num": 500,
+                                "head_block_id": head_id.to_string(),
+                                "last_irreversible_block_num": 495,
+                                "last_irreversible_block_id": head_id.to_string(),
+                                "head_block_time": "2026-12-10T00:00:00.000",
+                            })
+                            .to_string(),
+                            "/v1/chain/get_table_rows" => {
+                                let v: Value =
+                                    serde_json::from_str(body_str).unwrap_or(Value::Null);
+                                if v["table"].as_str() == Some("committee") {
+                                    serde_json::json!({
+                                        "rows": [
+                                            {"account": "mpc.alcor", "active": true},
+                                            {"account": "mpc.bp1", "active": 1},
+                                            {"account": "mpc.eosrio1", "active": true},
+                                            {"account": "mpc.eosrio2", "active": true},
+                                            {"account": "mpc.inactive", "active": false},
+                                        ],
+                                        "more": false,
+                                        "next_key": "",
+                                    })
+                                    .to_string()
+                                } else {
+                                    let status = st_ant.lock().unwrap().pending_status;
+                                    serde_json::json!({
+                                        "rows": [{
+                                            "request_id": 4,
+                                            "caller": "alice",
+                                            "domain_id": 0,
+                                            "path": "evm/0",
+                                            "payload_hash": "aa".repeat(32),
+                                            "status": status,
+                                            "created_block": 490,
+                                        }],
+                                        "more": false,
+                                        "next_key": "",
+                                    })
+                                    .to_string()
+                                }
+                            }
+                            _ => "{}".into(),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Mock MPC listener that simply counts if any sign request reaches it.
+        let mpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mpc_addr = mpc_listener.local_addr().unwrap();
+        mpc_listener.set_nonblocking(true).unwrap();
+        let stop_mpc = Arc::clone(&stop);
+        let st_mpc = Arc::clone(&state);
+        let mpc_handle = thread::spawn(move || {
+            while !stop_mpc.load(Ordering::Relaxed) {
+                match mpc_listener.accept() {
+                    Ok((mut s, _)) => {
+                        st_mpc.lock().unwrap().mpc_calls += 1;
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let body = r#"{"error":"conflict"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // For request_id=4, leader_idx = 4 % 4 = 0 ("mpc.alcor").
+        // Responder "mpc.eosrio1" has canonical index 2 -> rank 2 -> waits 2 * 20s = 40s!
+        let sk = PrivateKey::from_k1_bytes([0x44; 32]).unwrap();
+        let cfg = RelayerConfig {
+            antelope_rpc_url: format!("http://{ant_addr}"),
+            mpc_node_url: format!("http://{mpc_addr}"),
+            mpc_contract: "mpc.signer".into(),
+            chain_id: Some(chain_id.to_string()),
+            responder: "mpc.eosrio1".into(),
+            responder_permission: "active".into(),
+            relayer_key_file: None,
+            relayer_key_env: RELAYER_KEY_ENV.into(),
+            mpc_admin_token_file: None,
+            mpc_admin_token_env: ADMIN_TOKEN_ENV.into(),
+            state_path: None,
+            poll_interval_ms: 100,
+            table_batch_limit: 50,
+            require_irreversible: true,
+            use_action_proofs: false,
+            eosio_canonical: false,
+            tx_expiration_secs: 60,
+            max_retries: 0,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            mpc_http_timeout_secs: DEFAULT_MPC_HTTP_TIMEOUT_SECS,
+            leader_failover_delay_secs: 20,
+            metrics_listen: None,
+            target_chain: TargetChainBroadcastConfig::default(),
+        };
+        let mut relayer = MpcRelayer::new(cfg, sk, "test-token".into()).unwrap();
+
+        // Poll 1: backup relayer MUST defer request #4 and make ZERO MPC calls!
+        let r1 = relayer.poll_once().unwrap();
+        assert_eq!(r1.seen, 1);
+        assert_eq!(r1.skipped_leader_stagger, 1);
+        assert!(r1.relayed_request_ids.is_empty());
+        assert_eq!(state.lock().unwrap().mpc_calls, 0);
+
+        // Primary leader settles request #4 on-chain -> Poll 2 skips MPC completely and clears
+        // `first_seen_at`!
+        state.lock().unwrap().pending_status = 1;
+        let r2 = relayer.poll_once().unwrap();
+        assert_eq!(r2.seen, 0);
+        assert_eq!(r2.skipped_leader_stagger, 0);
+        assert_eq!(state.lock().unwrap().mpc_calls, 0);
+        assert!(relayer.first_seen_at.is_empty());
+
+        // Verify HTTP 409 Conflict is classified as Transient so relayer retries cleanly.
+        let err_409 = http_request_json_with_timeout(
+            "POST",
+            &format!("http://{mpc_addr}"),
+            "/v1/mpc/observe_and_sign",
+            None,
+            Some("{}"),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            err_409.is_transient(),
+            "409 Conflict must be transient: {err_409:?}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = ant_handle.join();
+        let _ = mpc_handle.join();
     }
 }
