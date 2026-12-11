@@ -161,13 +161,13 @@ function follow(single) {
       if (single) pause();
     },
     onStatus(source, state, detail) {
-      states.set(source.url, state);
+      states.set(source, state);
       const values = [...states.values()];
       const connected = values.filter((value) => value === "connected").length;
       el("remote").textContent = connected + " / " + sources.length;
       if (
         state === "unavailable" &&
-        sources.every((s) => states.get(s.url) === "unavailable")
+        sources.every((s) => states.get(s) === "unavailable")
       ) {
         queueMicrotask(() => {
           pause();
@@ -311,6 +311,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden && subscription) {
     subscription.close();
     subscription = undefined;
+    el("remote").textContent = "0 / " + sources.length;
     controls();
   }
   if (!document.hidden && running) void sync();

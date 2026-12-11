@@ -225,3 +225,66 @@ test("closing during reconnect backoff cancels subsequent socket attempts", asyn
   await Bun.sleep(30);
   expect(attempts).toBe(1);
 });
+
+test("normal close after new or duplicate headers continues without failure backoff", async () => {
+  const positions = [],
+    states = [],
+    verified = [];
+  const done = Promise.withResolvers();
+  const source = serve((socket) => {
+    positions.push(socket.data.from);
+    if (positions.length <= 2) {
+      socket.send(frame(101)); // New on first connection, duplicate on second.
+      socket.close(1000);
+    } else {
+      socket.send(frame(102));
+    }
+  });
+  const stream = listen({
+    sources: [source],
+    ...verifier(),
+    retryDelayMs: 10000,
+    onStatus(_source, state) {
+      states.push(state);
+    },
+    onVerified(summary) {
+      verified.push(summary.block_num);
+      if (summary.block_num === 102) {
+        stream.close();
+        done.resolve();
+      }
+    },
+  });
+  await done.promise;
+  expect(positions).toEqual([101, 102, 102]);
+  expect(verified).toEqual([101, 102]);
+  expect(states.filter((s) => s === "retrying")).toHaveLength(0);
+});
+
+test("malformed frames trigger retry backoff even when followed by normal close", async () => {
+  const done = Promise.withResolvers(),
+    states = [];
+  let attempts = 0;
+  const source = serve((socket) => {
+    if (++attempts === 1) {
+      socket.send("{");
+      socket.close(1000);
+    } else {
+      socket.send(frame(101));
+    }
+  });
+  const stream = listen({
+    sources: [source],
+    ...verifier(),
+    onStatus(_source, state) {
+      states.push(state);
+    },
+    onVerified() {
+      stream.close();
+      done.resolve();
+    },
+  });
+  await done.promise;
+  expect(attempts).toBe(2);
+  expect(states.filter((s) => s === "retrying")).toHaveLength(1);
+});

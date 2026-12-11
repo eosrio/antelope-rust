@@ -5351,6 +5351,9 @@ impl NodeRuntime {
             );
         }
 
+        crate::http_api::validate_light_stream_origin(
+            producer_cfg.light_stream_allowed_origin.as_deref(),
+        )?;
         // Bind QUIC and validate the TLS files before starting any node tasks.
         let webtransport = producer_cfg
             .light_webtransport
@@ -6437,6 +6440,7 @@ impl NodeRuntime {
                     endpoint,
                     api_service,
                     producer_cfg.light_stream_allowed_origin.clone(),
+                    config.io_timeout.max(Duration::from_secs(60)),
                     shutdown_tx.subscribe(),
                 )));
             }
@@ -22557,6 +22561,31 @@ mod prr012_prr044_read_path_tests {
         let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
         cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         cfg
+    }
+
+    #[tokio::test]
+    async fn webtransport_only_startup_rejects_invalid_stream_origin_before_loading_tls() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = api_node_config(&tmp);
+        cfg.http_listen = None;
+        let producer = ProducerNodeConfig {
+            light_webtransport: Some(crate::light_webtransport::LightWebTransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                certificate: tmp.path().join("certificate.pem"),
+                private_key: tmp.path().join("key.pem"),
+                public_url: None,
+            }),
+            light_stream_allowed_origin: Some("https://example.org/path".into()),
+            ..ProducerNodeConfig::default()
+        };
+        let error = NodeRuntime::start_with_producer(cfg, producer)
+            .await
+            .err()
+            .expect("origin rejected");
+        assert!(
+            error.to_string().contains("light_stream_allowed_origin"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

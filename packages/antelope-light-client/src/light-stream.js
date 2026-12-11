@@ -3,9 +3,9 @@ const MAX_FRAME = 2 * 1024 * 1024;
 
 class StreamDataError extends Error {}
 
-function validateHeight(value) {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
-    throw new StreamDataError("Invalid block height");
+function validateHeight(value, minimum = 0) {
+  if (!Number.isSafeInteger(value) || value < minimum || value > 0xffffffff) {
+    throw new RangeError("Invalid block height");
   }
   return value;
 }
@@ -24,7 +24,7 @@ function endpoint(value, protocols) {
 }
 
 function websocket(url, signal, onOpen, onFrame) {
-  return new Promise((_, reject) => {
+  return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     function stop() {
       socket.close();
@@ -32,9 +32,10 @@ function websocket(url, signal, onOpen, onFrame) {
     }
     signal.addEventListener("abort", stop, { once: true });
     socket.onopen = onOpen;
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       signal.removeEventListener("abort", stop);
-      reject(new Error("WebSocket closed"));
+      if (event.code === 1000) resolve();
+      else reject(new Error("WebSocket closed with code " + event.code));
     };
     socket.onerror = () => reject(new Error("WebSocket connection failed"));
     socket.onmessage = (event) => {
@@ -76,7 +77,7 @@ async function webtransport(url, signal, onOpen, onFrame) {
         );
         pending = lines.pop();
         if (pending.length > MAX_FRAME)
-          throw new StreamDataError("Oversized stream frame");
+          throw new Error("Oversized stream frame");
         for (const line of lines) {
           if (signal.aborted) break;
           onFrame(line);
@@ -137,7 +138,7 @@ export function followLightStream({
 
   function accept(text, source) {
     if (typeof text !== "string" || !text.length || text.length > MAX_FRAME)
-      throw new StreamDataError("Invalid stream frame");
+      throw new Error("Invalid stream frame");
     const frame = JSON.parse(text);
     if (frame.type === "error")
       throw new StreamDataError(
@@ -147,27 +148,29 @@ export function followLightStream({
       onBootstrap?.(frame.data, source);
       return false;
     }
-    if (frame.type !== "header")
-      throw new StreamDataError("Unknown stream frame type");
+    if (frame.type !== "header") throw new Error("Unknown stream frame type");
     const header = frame.data;
-    const height = validateHeight(header?.block_num);
+    const height = validateHeight(header?.block_num, 1);
     const previous = header.signed_block_header?.previous;
     if (
       typeof previous !== "string" ||
       !/^[0-9a-f]{64}$/i.test(previous) ||
       parseInt(previous.slice(0, 8), 16) + 1 !== height
     ) {
-      throw new StreamDataError(
-        "Stream header height disagrees with signed parent",
-      );
+      throw new Error("Stream header height disagrees with signed parent");
     }
     const head = validateHeight(getHead());
-    if (height <= head) return false; // A different source already delivered this height.
+    if (height <= head) return true; // A different source already delivered this height.
     if (height !== head + 1)
       throw new StreamDataError(
         "Gap before block " + height + "; local head is " + head,
       );
-    const summary = applyHeader(header);
+    let summary;
+    try {
+      summary = applyHeader(header);
+    } catch (error) {
+      throw new StreamDataError(error?.message ?? String(error));
+    }
     if (summary?.block_num !== height)
       throw new StreamDataError("Verifier returned an unexpected block height");
     onVerified?.(summary, source);
@@ -187,6 +190,7 @@ export function followLightStream({
     const controller = new AbortController();
     peer.controller = controller;
     let timeout;
+    let receivedHeader = false;
     function activity() {
       clearTimeout(timeout);
       timeout = setTimeout(
@@ -195,10 +199,9 @@ export function followLightStream({
       );
     }
     function frame(text) {
-      try {
-        if (accept(text, source)) peer.failures = 0;
-      } catch (error) {
-        throw new StreamDataError(error?.message ?? String(error));
+      if (accept(text, source)) {
+        receivedHeader = true;
+        peer.failures = 0;
       }
       activity();
     }
@@ -226,7 +229,10 @@ export function followLightStream({
     }
     if (closed) return;
     const reason = failure?.message ?? "Stream closed";
-    if (failure instanceof StreamDataError) {
+    if (!failure && !useWT && receivedHeader) {
+      // Operators may serve finalized history in bounded windows, then close normally.
+      peer.retryTimer = setTimeout(() => void run(peer, false), 25);
+    } else if (failure instanceof StreamDataError) {
       onStatus?.(source, "unavailable", reason);
     } else if (useWT && peer.ws) {
       onStatus?.(source, "retrying", reason + "; switching to WebSocket");

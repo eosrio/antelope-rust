@@ -3794,7 +3794,7 @@ const WS_OP_CONTINUATION: u8 = 0x0;
 pub(crate) const WS_OP_TEXT: u8 = 0x1;
 const WS_OP_BINARY: u8 = 0x2;
 pub(crate) const WS_OP_CLOSE: u8 = 0x8;
-const WS_OP_PING: u8 = 0x9;
+pub(crate) const WS_OP_PING: u8 = 0x9;
 pub(crate) const WS_OP_PONG: u8 = 0xA;
 
 /// WebSocket fragment size for streamed messages, as Spring's `session.hpp:199-217`.

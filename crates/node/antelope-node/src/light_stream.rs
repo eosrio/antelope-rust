@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::timeout;
@@ -15,14 +15,18 @@ use crate::http_api::{
     ApiError, BlockLookup, ChainApiService, LightBootstrapLookup, block_header_json,
 };
 use crate::ship_server::{
-    WS_OP_CLOSE, WS_OP_PONG, WS_OP_TEXT, WsFrameReader, WsInboundMessage, compute_websocket_accept,
-    write_ws_frame,
+    WS_OP_CLOSE, WS_OP_PING, WS_OP_PONG, WS_OP_TEXT, WsFrameReader, WsInboundMessage,
+    compute_websocket_accept, write_ws_frame,
 };
 
 /// Path shared by both light-client streaming transports.
 pub const PATH: &str = "/v1/chain/light_stream";
 /// Bound replay work per subscription even if a fast archive retains years of history.
 const MAX_REPLAY_BLOCKS: u32 = 1_000_000;
+const MAX_FUTURE_BLOCKS: u32 = 1_000;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_REPLAY_FRAMES: usize = 128;
 const WS_REPLAY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -87,6 +91,11 @@ impl LightStream {
                 return Err(ApiError::BadRequest(
                     "from must be a positive block number".into(),
                 ));
+            }
+            if n > tip.saturating_add(MAX_FUTURE_BLOCKS) {
+                return Err(ApiError::BadRequest(format!(
+                    "resume height {n} exceeds the {MAX_FUTURE_BLOCKS}-block lookahead at finalized tip {tip}"
+                )));
             }
             // Another operator may have advanced this client's verified cursor beyond our LIB.
             // Leave the subscription parked on the watch until our finality catches up.
@@ -234,17 +243,60 @@ impl Upgrade {
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(
-    writer: &Mutex<W>,
-    opcode: u8,
-    data: &[u8],
-    deadline: Duration,
-) -> bool {
-    timeout(deadline, async {
+async fn send<W: AsyncWrite + Unpin>(writer: &Mutex<W>, opcode: u8, data: &[u8]) -> bool {
+    timeout(WS_WRITE_TIMEOUT, async {
         write_ws_frame(&mut *writer.lock().await, opcode, data, None).await
     })
     .await
     .is_ok_and(|r| r.is_ok())
+}
+
+async fn supervise_peer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: WsFrameReader<R>,
+    writer: &Mutex<W>,
+    ping_interval: Duration,
+    idle_timeout: Duration,
+) {
+    let (activity, mut observed) = watch::channel(());
+    let receive = async {
+        while let Ok(message) = reader.read_message().await {
+            match message {
+                WsInboundMessage::Ping(payload) => {
+                    activity.send_replace(());
+                    if !send(writer, WS_OP_PONG, &payload).await {
+                        break;
+                    }
+                }
+                WsInboundMessage::Pong(_) => {
+                    activity.send_replace(());
+                }
+                WsInboundMessage::Close => {
+                    send(writer, WS_OP_CLOSE, &[]).await;
+                    break;
+                }
+                _ => {
+                    send(writer, WS_OP_CLOSE, &1003u16.to_be_bytes()).await;
+                    break;
+                }
+            }
+        }
+    };
+    let heartbeat = async {
+        loop {
+            tokio::time::sleep(ping_interval).await;
+            if !send(writer, WS_OP_PING, &[]).await {
+                break;
+            }
+        }
+    };
+    let inactivity =
+        async { while matches!(timeout(idle_timeout, observed.changed()).await, Ok(Ok(()))) {} };
+    // Keep the read future alive across heartbeat ticks: it may have a partial frame.
+    tokio::select! {
+        _ = receive => {}
+        _ = heartbeat => {}
+        _ = inactivity => {}
+    }
 }
 
 pub(crate) async fn serve_websocket(
@@ -253,7 +305,6 @@ pub(crate) async fn serve_websocket(
     upgrade: Upgrade,
     service: Arc<dyn ChainApiService>,
     mut shutdown: watch::Receiver<bool>,
-    write_timeout: Duration,
 ) {
     if *shutdown.borrow() {
         return;
@@ -262,7 +313,7 @@ pub(crate) async fn serve_websocket(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         upgrade.accept
     );
-    if !timeout(write_timeout, socket.write_all(response.as_bytes()))
+    if !timeout(WS_WRITE_TIMEOUT, socket.write_all(response.as_bytes()))
         .await
         .is_ok_and(|r| r.is_ok())
     {
@@ -270,27 +321,8 @@ pub(crate) async fn serve_websocket(
     }
     let (read, write) = socket.into_split();
     let writer = Mutex::new(write);
-    let mut reader = WsFrameReader::new(std::io::Cursor::new(buffered).chain(read), true, 1024);
-    let control = async {
-        while let Ok(msg) = reader.read_message().await {
-            match msg {
-                WsInboundMessage::Ping(payload) => {
-                    if !send(&writer, WS_OP_PONG, &payload, write_timeout).await {
-                        break;
-                    }
-                }
-                WsInboundMessage::Pong(_) => {}
-                WsInboundMessage::Close => {
-                    send(&writer, WS_OP_CLOSE, &[], write_timeout).await;
-                    break;
-                }
-                _ => {
-                    send(&writer, WS_OP_CLOSE, &1003u16.to_be_bytes(), write_timeout).await;
-                    break;
-                }
-            }
-        }
-    };
+    let reader = WsFrameReader::new(std::io::Cursor::new(buffered).chain(read), true, 1024);
+    let control = supervise_peer(reader, &writer, WS_PING_INTERVAL, WS_IDLE_TIMEOUT);
     let publish = async {
         let result: Result<(), ApiError> = async {
             let mut stream = LightStream::open(service, upgrade.from).await?;
@@ -298,7 +330,7 @@ pub(crate) async fn serve_websocket(
             let mut replay_bytes = 0usize;
             loop {
                 let frame = stream.next_frame().await?.to_string();
-                if !send(&writer, WS_OP_TEXT, frame.as_bytes(), write_timeout).await {
+                if !send(&writer, WS_OP_TEXT, frame.as_bytes()).await {
                     return Ok(());
                 }
                 // Classic browser WebSocket cannot backpressure a fast archival sender while
@@ -308,7 +340,7 @@ pub(crate) async fn serve_websocket(
                     replay_frames += 1;
                     replay_bytes += frame.len();
                     if replay_frames >= WS_REPLAY_FRAMES || replay_bytes >= WS_REPLAY_BYTES {
-                        send(&writer, WS_OP_CLOSE, &1000u16.to_be_bytes(), write_timeout).await;
+                        send(&writer, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
                         return Ok(());
                     }
                 } else {
@@ -320,8 +352,8 @@ pub(crate) async fn serve_websocket(
         .await;
         if let Err(error) = result {
             let frame = error_frame(&error).to_string();
-            if send(&writer, WS_OP_TEXT, frame.as_bytes(), write_timeout).await {
-                send(&writer, WS_OP_CLOSE, &1000u16.to_be_bytes(), write_timeout).await;
+            if send(&writer, WS_OP_TEXT, frame.as_bytes()).await {
+                send(&writer, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
             }
         }
     };
@@ -335,6 +367,40 @@ pub(crate) async fn serve_websocket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn light_stream_heartbeat_keeps_responsive_peer_then_expires_idle_peer() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server);
+        let idle = Duration::from_millis(200);
+        let task = tokio::spawn(async move {
+            supervise_peer(
+                WsFrameReader::new(server_read, true, 1024),
+                &Mutex::new(server_write),
+                Duration::from_millis(20),
+                idle,
+            )
+            .await;
+        });
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut reader = WsFrameReader::new(client_read, false, 1024);
+        let started = tokio::time::Instant::now();
+        timeout(Duration::from_secs(2), async {
+            while started.elapsed() <= idle {
+                let WsInboundMessage::Ping(data) = reader.read_message().await.unwrap() else {
+                    panic!("expected server heartbeat");
+                };
+                write_ws_frame(&mut client_write, WS_OP_PONG, &data, Some([0; 4]))
+                    .await
+                    .unwrap();
+            }
+            assert!(!task.is_finished());
+            // Keep the socket open but stop responding. The server session must release its slot.
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn light_stream_resume_and_origin_policy() {

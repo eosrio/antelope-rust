@@ -171,6 +171,22 @@ pub struct HttpApiConfig {
     pub server_full_version_string: String,
 }
 
+pub(crate) fn validate_light_stream_origin(
+    allowed_origin: Option<&str>,
+) -> Result<(), HttpApiError> {
+    if let Some(origin) = allowed_origin
+        && origin != "*"
+        && !reqwest::Url::parse(origin).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin
+        })
+    {
+        return Err(HttpApiError::InvalidConfig(
+            "light_stream_allowed_origin must be an HTTP(S) origin or *".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl HttpApiConfig {
     /// Builds a default-hardened [`HttpApiConfig`] bound to `listen_addr`.
     #[must_use]
@@ -200,17 +216,7 @@ impl HttpApiConfig {
     }
 
     fn validate(&self) -> Result<(), HttpApiError> {
-        if let Some(origin) = &self.light_stream_allowed_origin
-            && origin != "*"
-            && !reqwest::Url::parse(origin).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.origin().ascii_serialization() == *origin
-            })
-        {
-            return Err(HttpApiError::InvalidConfig(
-                "light_stream_allowed_origin must be an HTTP(S) origin or *".into(),
-            ));
-        }
+        validate_light_stream_origin(self.light_stream_allowed_origin.as_deref())?;
         if self.max_body_bytes == 0 {
             return Err(HttpApiError::InvalidConfig(
                 "max_body_bytes must be > 0".into(),
@@ -1888,6 +1894,7 @@ enum ReadRequestError {
     RequestTimeout,
     HeadersTooLarge,
     PayloadTooLarge { max_bytes: usize },
+    Upgrade(ApiError),
     BadRequest(String),
     Io,
 }
@@ -2303,7 +2310,7 @@ async fn read_http_request(
                     .as_deref()
                     .or(config.cors_origin.as_deref()),
             )
-            .map_err(|e| ReadRequestError::BadRequest(e.to_string()))?,
+            .map_err(ReadRequestError::Upgrade)?,
         )
     } else {
         None
@@ -2458,6 +2465,14 @@ async fn handle_connection(
                         .await;
                 break;
             }
+            Err(ReadRequestError::Upgrade(e)) => {
+                let (status, err) = e.to_spring_rpc_error().to_spring_response("light_stream");
+                let bytes = encode_json_bytes(&err);
+                let _ =
+                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
+                        .await;
+                break;
+            }
             Err(ReadRequestError::BadRequest(msg)) => {
                 let (status, err) = SpringRpcError::InvalidHttpRequest {
                     http_code: 400,
@@ -2495,7 +2510,6 @@ async fn handle_connection(
                 upgrade,
                 Arc::clone(&state.service),
                 shutdown_rx,
-                state.config.request_timeout,
             )
             .await;
             return;
@@ -6468,6 +6482,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn light_stream_bounds_future_cursors_and_reports_origin_denial() {
+        use crate::light_stream::LightStream;
+        let service = Arc::new(MockChainService::new()); // finalized at 99
+        assert!(
+            LightStream::open(service.clone(), Some(1_099))
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            LightStream::open(service.clone(), Some(1_100)).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        let config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let server = HttpApiServer::bind(config, service).await.unwrap();
+        let response = reqwest::Client::new()
+            .get(format!(
+                "http://{}/v1/chain/light_stream",
+                server.local_addr()
+            ))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Origin", "https://another.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        server.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn light_stream_replays_waits_for_finality_and_reports_gaps() {
         use crate::ship_server::WsInboundMessage;
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -6558,6 +6604,7 @@ mod tests {
             ClientConfig::builder()
                 .with_bind_default()
                 .with_server_certificate_hashes([hash])
+                .keep_alive_interval(Some(Duration::from_millis(50)))
                 .build(),
         )
         .unwrap();
@@ -6568,6 +6615,7 @@ mod tests {
             server,
             service.clone(),
             Some(allowed.to_owned()),
+            Duration::from_millis(500),
             stopped,
         ));
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -6589,12 +6637,31 @@ mod tests {
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(first["type"], "header");
             assert_eq!(first["data"]["block_num"], 100);
+            // Even a QUIC connection receiving transport keepalives releases its slot when
+            // the application stream makes no progress. The SDK can resume at the next height.
+            assert!(lines.next_line().await.unwrap().is_none());
             stop.send_replace(true);
             task.await.unwrap();
             let _ = conn.closed().await;
         })
         .await
         .expect("WebTransport handshake, finalized header and shutdown");
+
+        // A fresh receiver can already have observed the shutdown version at subscription time.
+        // No further watch notification is needed to tear down the listener.
+        let already_stopped = stop.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            light_webtransport::serve(
+                light_webtransport::bind(&config).unwrap(),
+                service,
+                None,
+                Duration::from_secs(60),
+                already_stopped,
+            ),
+        )
+        .await
+        .expect("listener exits on pre-existing shutdown");
     }
 
     impl ChainApiService for MockChainService {

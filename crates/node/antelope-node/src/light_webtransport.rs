@@ -66,13 +66,14 @@ pub(crate) async fn serve(
     endpoint: Endpoint<Server>,
     service: Arc<dyn ChainApiService>,
     allowed_origin: Option<String>,
+    progress_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut sessions = JoinSet::new();
-    loop {
+    while !*shutdown.borrow_and_update() {
         tokio::select! {
             biased;
-            _ = shutdown.changed() => break,
+            changed = shutdown.changed() => if changed.is_err() { break },
             Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
             incoming = endpoint.accept() => {
                 if sessions.len() >= MAX_SESSIONS {
@@ -82,7 +83,7 @@ pub(crate) async fn serve(
                 let service = Arc::clone(&service);
                 let allowed_origin = allowed_origin.clone();
                 sessions.spawn(async move {
-                    if let Err(err) = handle_session(incoming, service, allowed_origin.as_deref()).await {
+                    if let Err(err) = handle_session(incoming, service, allowed_origin.as_deref(), progress_timeout).await {
                         tracing::debug!(%err, "WebTransport light stream ended");
                     }
                 });
@@ -97,6 +98,7 @@ async fn handle_session(
     incoming: IncomingSession,
     service: Arc<dyn ChainApiService>,
     allowed_origin: Option<&str>,
+    progress_timeout: Duration,
 ) -> Result<()> {
     let request = timeout(HANDSHAKE_TIMEOUT, incoming).await??;
     if !origin_allowed(request.origin(), request.authority(), allowed_origin) {
@@ -119,14 +121,18 @@ async fn handle_session(
     .await??;
 
     let open = match from {
-        Ok(height) => LightStream::open(service, height).await,
+        Ok(height) => timeout(progress_timeout, LightStream::open(service, height)).await?,
         Err(err) => Err(err),
     };
     match open {
         Ok(mut source) => loop {
             let frame = tokio::select! {
                 _ = connection.closed() => return Ok(()),
-                frame = source.next_frame() => frame,
+                frame = timeout(progress_timeout, source.next_frame()) => match frame {
+                    Ok(result) => result,
+                    // Clean EOF lets the client resume from its last verified height.
+                    Err(_) => break,
+                },
             };
             match frame {
                 Ok(value) => write_frame(&mut output, &value).await?,
