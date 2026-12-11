@@ -33,8 +33,8 @@ use antelope_chain::{
     parse_index_position, symbol_code_to_u64,
 };
 use antelope_crypto::{
-    BlsPublicKey, BlsSignature, SavannaMerkleProof, bls_public_key_to_str, bls_signature_to_str,
-    sha256,
+    BlsPublicKey, BlsSignature, SavannaMerkleProof, alcor_strings, bls_public_key_to_str,
+    bls_signature_to_str, sha256,
 };
 use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
@@ -6480,8 +6480,11 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
             serde_json::from_str::<String>(&json_str)
                 .map_err(|e| ApiError::Internal(format!("unquote public_key JSON failed: {e}")))
         }
-        WirePublicKey::Em(bytes) => Ok(format!("PUB_EM_{}", hex::encode(bytes))),
-        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", hex::encode(bytes))),
+        WirePublicKey::Em(bytes) => Ok(format!(
+            "PUB_EM_{}",
+            alcor_strings::em_public_key_body(bytes)
+        )),
+        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", alcor_strings::ed_body(bytes))),
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
         }
@@ -6505,27 +6508,16 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
 pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
     let key_err = |msg: String| ApiError::Spring(SpringRpcError::PublicKeyTypeException(msg));
     let trimmed = s.trim();
-    if let Some(hex_body) = trimmed.strip_prefix("PUB_EM_")
-        && hex_body.len() == 66
-        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        let raw = hex::decode(hex_body)
+    // Alcor `EM` / `ED` keys in alcor-chain's Spring form (see `antelope_crypto::alcor_strings`).
+    if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
+        let key = alcor_strings::parse_em_public_key_body(body)
             .map_err(|e| key_err(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
-        let arr: [u8; 33] = raw
-            .try_into()
-            .map_err(|_| key_err("PUB_EM key must be 33 bytes".into()))?;
-        return Ok(WirePublicKey::Em(arr));
+        return Ok(WirePublicKey::Em(key));
     }
-    if let Some(hex_body) = trimmed.strip_prefix("PUB_ED_")
-        && hex_body.len() == 64
-        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        let raw = hex::decode(hex_body)
+    if let Some(body) = trimmed.strip_prefix("PUB_ED_") {
+        let key = alcor_strings::parse_ed_body(body, "ED public key")
             .map_err(|e| key_err(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
-        let arr: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| key_err("PUB_ED key must be 32 bytes".into()))?;
-        return Ok(WirePublicKey::Ed(arr));
+        return Ok(WirePublicKey::Ed(key));
     }
 
     let quoted = serde_json::to_string(trimmed)
@@ -6556,8 +6548,11 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
             serde_json::from_str::<String>(&json_str)
                 .map_err(|e| ApiError::Internal(format!("unquote signature JSON failed: {e}")))
         }
-        WireSignature::Em(bytes) => Ok(format!("SIG_EM_{}", hex::encode(bytes))),
-        WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", hex::encode(bytes))),
+        WireSignature::Em(bytes) => Ok(format!(
+            "SIG_EM_{}",
+            alcor_strings::em_signature_body(bytes)
+        )),
+        WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", alcor_strings::ed_body(bytes))),
         WireSignature::MlDsa { sig, .. } => {
             Ok(antelope_crypto::MlDsaSignature::from_bytes(**sig).to_sig_string())
         }

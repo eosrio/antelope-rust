@@ -12,6 +12,7 @@
 //!   (`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_` and
 //!   `BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`).
 
+pub mod alcor_strings;
 pub mod base64url;
 pub mod bls;
 pub mod bls_threshold;

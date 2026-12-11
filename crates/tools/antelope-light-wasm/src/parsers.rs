@@ -525,22 +525,16 @@ pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature, String> {
         }
         return Ok(WireSignature::WebAuthn(wa));
     }
-    if let Some(b58) = s.strip_prefix("SIG_EM_") {
-        let raw = base58_decode(b58).map_err(|e| format!("invalid SIG_EM Base58: {e}"))?;
-        if raw.len() != 69 {
-            return Err(format!("SIG_EM decoded length {} != 69", raw.len()));
-        }
-        let mut sig = [0u8; 65];
-        sig.copy_from_slice(&raw[..65]);
+    // Alcor `EM` / `ED` signatures in alcor-chain's Spring form (`SIG_EM_0x<hex>`,
+    // `SIG_ED_<base58>`).
+    if let Some(body) = s.strip_prefix("SIG_EM_") {
+        let sig = antelope_crypto::alcor_strings::parse_em_signature_body(body)
+            .map_err(|e| format!("invalid SIG_EM: {e}"))?;
         return Ok(WireSignature::Em(sig));
     }
-    if let Some(b58) = s.strip_prefix("SIG_ED_") {
-        let raw = base58_decode(b58).map_err(|e| format!("invalid SIG_ED Base58: {e}"))?;
-        if raw.len() != 100 {
-            return Err(format!("SIG_ED decoded length {} != 100", raw.len()));
-        }
-        let mut sig = [0u8; 96];
-        sig.copy_from_slice(&raw[..96]);
+    if let Some(body) = s.strip_prefix("SIG_ED_") {
+        let sig = antelope_crypto::alcor_strings::parse_ed_body(body, "ED signature")
+            .map_err(|e| format!("invalid SIG_ED: {e}"))?;
         return Ok(WireSignature::Ed(sig));
     }
     Err(format!(

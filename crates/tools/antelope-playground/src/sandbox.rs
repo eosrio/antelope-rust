@@ -2562,23 +2562,16 @@ fn format_scope(scope_raw: u64) -> String {
 /// into [`WirePublicKey`] via `rs_abieos::AbiHandle::builtin_only()`.
 pub(crate) fn parse_wire_public_key(s: &str) -> Result<WirePublicKey> {
     let trimmed = s.trim();
-    if let Some(hex_body) = trimmed.strip_prefix("PUB_EM_")
-        && hex_body.len() == 66
-    {
-        let raw = hex::decode(hex_body).map_err(|e| anyhow!("invalid PUB_EM key: {e}"))?;
-        let arr: [u8; 33] = raw
-            .try_into()
-            .map_err(|_| anyhow!("PUB_EM key must be 33 bytes"))?;
-        return Ok(WirePublicKey::Em(arr));
+    // Alcor `EM` / `ED` keys in alcor-chain's Spring form (see `antelope_crypto::alcor_strings`).
+    if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
+        let key = antelope_crypto::alcor_strings::parse_em_public_key_body(body)
+            .map_err(|e| anyhow!("invalid PUB_EM key: {e}"))?;
+        return Ok(WirePublicKey::Em(key));
     }
-    if let Some(hex_body) = trimmed.strip_prefix("PUB_ED_")
-        && hex_body.len() == 64
-    {
-        let raw = hex::decode(hex_body).map_err(|e| anyhow!("invalid PUB_ED key: {e}"))?;
-        let arr: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| anyhow!("PUB_ED key must be 32 bytes"))?;
-        return Ok(WirePublicKey::Ed(arr));
+    if let Some(body) = trimmed.strip_prefix("PUB_ED_") {
+        let key = antelope_crypto::alcor_strings::parse_ed_body(body, "ED public key")
+            .map_err(|e| anyhow!("invalid PUB_ED key: {e}"))?;
+        return Ok(WirePublicKey::Ed(key));
     }
     let quoted = serde_json::to_string(trimmed)?;
     let mut handle = AbiHandle::builtin_only();
@@ -2604,8 +2597,14 @@ pub(crate) fn format_wire_public_key(key: &WirePublicKey) -> Result<String> {
             serde_json::from_str::<String>(&json_str)
                 .map_err(|e| anyhow!("unquote formatted public key failed: {e}"))
         }
-        WirePublicKey::Em(bytes) => Ok(format!("PUB_EM_{}", hex::encode(bytes))),
-        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", hex::encode(bytes))),
+        WirePublicKey::Em(bytes) => Ok(format!(
+            "PUB_EM_{}",
+            antelope_crypto::alcor_strings::em_public_key_body(bytes)
+        )),
+        WirePublicKey::Ed(bytes) => Ok(format!(
+            "PUB_ED_{}",
+            antelope_crypto::alcor_strings::ed_body(bytes)
+        )),
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
         }

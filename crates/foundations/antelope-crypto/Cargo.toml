@@ -18,6 +18,7 @@ curve25519-dalek = "5.1"
 ed25519-dalek = "3"
 fn-dsa = "0.4"
 k256 = { version = "0.14", features = ["ecdsa", "schnorr"] }
+hex.workspace = true
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
@@ -40,7 +41,6 @@ blst = { version = "0.3.16", features = ["portable"], optional = true }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
-hex.workspace = true
 
 [lints]
 workspace = true
