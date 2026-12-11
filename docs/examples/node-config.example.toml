@@ -94,7 +94,7 @@ peers = [
 # migration_verify_timeout_secs = 30
 # drain_timeout_secs = 15
 # dns_recheck_interval_secs = 300
-# schedule_exit_grace_secs = 600
+# endpoint_refresh_grace_secs = 600
 # key_rotation_secs = 86400
 # envelope_ttl_secs = 86400
 

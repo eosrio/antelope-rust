@@ -52,7 +52,7 @@ pub(crate) trait BpTransport: Send + Sync {
         self.current(id)
     }
     fn received(&self, id: u64, packet: PrivatePacket);
-    fn healthy(&self, id: u64);
+    fn set_healthy(&self, id: u64, healthy: bool);
     fn disconnected(&self, id: u64);
 }
 
@@ -141,7 +141,37 @@ pub(crate) struct Output {
     service: Option<Arc<dyn BpTransport>>,
     id: Arc<AtomicU64>,
     queue: mpsc::Receiver<Arc<PrivatePacket>>,
+    pace: SendPace,
     ready: watch::Receiver<bool>,
+}
+
+// A timed-out handshake can leave a blocking operation running. The permit lives
+// in the worker so cancellation cannot release capacity until the operation exits.
+async fn blocking_auth<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let permit = JOBS.try_acquire().context("BP authentication is busy")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await?
+}
+
+// If the async caller timed out before taking ownership, undo the registration.
+// Tokio drops an unclaimed spawn_blocking result after the worker finishes.
+struct AdmissionTicket {
+    id: u64,
+    service: Arc<dyn BpTransport>,
+    authorization: Option<watch::Receiver<bool>>,
+}
+impl Drop for AdmissionTicket {
+    fn drop(&mut self) {
+        if self.authorization.is_some() {
+            self.service.disconnected(self.id);
+        }
+    }
 }
 
 impl Link {
@@ -152,6 +182,7 @@ impl Link {
         let (ready, ready_rx) = watch::channel(false);
         let out = Output {
             ready: ready_rx,
+            pace: SendPace::new(Instant::now()),
             service: service.clone(),
             id: published_id.clone(),
             queue,
@@ -222,7 +253,8 @@ impl Link {
                 verifier_challenge_nonce: theirs.challenge_nonce,
                 signer_challenge_nonce: ours.challenge_nonce,
             };
-            let proof = service.prove(&sending, now_ms())?;
+            let signer = Arc::clone(&service);
+            let proof = blocking_auth(move || signer.prove(&sending, now_ms())).await?;
             unsafe_fallback = true;
             io.write(payload(1, &proof)?, timeout).await?;
             unsafe_fallback = false;
@@ -246,24 +278,25 @@ impl Link {
                 expected.is_none_or(|p| p == received.producer),
                 "BP producer does not match expected peer"
             );
-            // A cancelled handshake can leave its blocking verification running briefly.
-            // Keep that work inside the same process-wide ceiling until the job actually exits.
-            static VERIFY_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
-            let slot = VERIFY_JOBS
-                .try_acquire()
-                .context("BP verification is busy")?;
             let verifier = Arc::clone(&service);
-            let received = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
+            let outbound = self.outbound.clone();
+            let endpoint = endpoint.map(str::to_owned);
+            let producer = received.producer;
+            let mut ticket = blocking_auth(move || {
                 verifier.verify(&receiving, &received, now_ms())?;
-                Ok::<_, anyhow::Error>(received)
+                let authorization =
+                    verifier.verified(id, &received, outbound, endpoint.as_deref())?;
+                Ok(AdmissionTicket {
+                    id,
+                    service: verifier,
+                    authorization: Some(authorization),
+                })
             })
-            .await??;
-            let auth = service.verified(id, &received, self.outbound.clone(), endpoint)?;
+            .await?;
             self.published_id.store(id, Ordering::Release);
-            self.authorization = Some(auth);
+            self.authorization = ticket.authorization.take();
             self.peer_node_id = Some(peer.node_id);
-            self.producer = Some(received.producer);
+            self.producer = Some(producer);
             ensure!(self.current(), "BP authorization is no longer current");
             self.ready.send_replace(true);
             Ok::<_, anyhow::Error>(())
@@ -300,11 +333,11 @@ impl Link {
         self.peer_node_id
             .is_none_or(|id| id == peer.node_id && supports(peer) && self.current())
     }
-    pub(crate) fn healthy(&self) {
+    pub(crate) fn set_healthy(&self, healthy: bool) {
         if self.current()
             && let Some(s) = &self.service
         {
-            s.healthy(self.published_id.load(Ordering::Acquire));
+            s.set_healthy(self.published_id.load(Ordering::Acquire), healthy);
         }
     }
     pub(crate) async fn revoked(&mut self) {
@@ -358,12 +391,52 @@ impl Drop for Link {
     }
 }
 
+/// Keep a small margin below the receiver's 64-packet burst, then match its refill
+/// rate. A full roster fits in the first burst; continuous refreshes cannot exhaust it.
+struct SendPace {
+    credits: u32,
+    refill: Instant,
+}
+impl SendPace {
+    const BURST: u32 = 60;
+    fn new(now: Instant) -> Self {
+        Self {
+            credits: Self::BURST,
+            refill: now,
+        }
+    }
+    fn delay(&mut self, now: Instant) -> Duration {
+        let periods = now.duration_since(self.refill).as_secs() / 5;
+        if periods > 0 {
+            self.credits = self
+                .credits
+                .saturating_add(periods.min(u64::from(Self::BURST)) as u32)
+                .min(Self::BURST);
+            self.refill += Duration::from_secs(5 * periods);
+        }
+        if self.credits == 0 {
+            (self.refill + Duration::from_secs(5)).saturating_duration_since(now)
+        } else {
+            Duration::ZERO
+        }
+    }
+}
 impl Output {
     pub(crate) async fn next_frame(&mut self) -> Vec<u8> {
         if !*self.ready.borrow() && self.ready.wait_for(|ready| *ready).await.is_err() {
             return std::future::pending().await;
         }
-        while let Some(packet) = self.queue.recv().await {
+        loop {
+            // Wait before taking the packet. The priority writer may cancel this future
+            // whenever a block or vote becomes ready.
+            let delay = self.pace.delay(Instant::now());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            let Some(packet) = self.queue.recv().await else {
+                break;
+            };
             let id = self.id.load(Ordering::Acquire);
             if id == 0
                 || !self
@@ -378,6 +451,7 @@ impl Output {
                 PrivatePacket::Envelope(e) => payload(3, e),
             };
             if let Ok(frame) = frame {
+                self.pace.credits -= 1;
                 return frame;
             }
         }
@@ -590,7 +664,7 @@ mod tests {
         fn received(&self, _: u64, p: PrivatePacket) {
             self.received.lock().unwrap().push(p);
         }
-        fn healthy(&self, _: u64) {}
+        fn set_healthy(&self, _: u64, _: bool) {}
         fn disconnected(&self, _: u64) {
             self.registered.store(0, Ordering::Release);
         }
@@ -720,6 +794,24 @@ mod tests {
             matches!(client.recv_message(T).await.unwrap(),NetMessage::GoAway(go) if go.reason==GoAwayReason::Authentication)
         );
         assert_eq!(server.peer_count(), 0);
+    }
+
+    #[test]
+    fn private_sender_keeps_a_burst_margin_and_matches_the_receivers_refill() {
+        let start = Instant::now();
+        let mut pace = SendPace::new(start);
+        for _ in 0..SendPace::BURST {
+            assert_eq!(pace.delay(start), Duration::ZERO);
+            pace.credits -= 1;
+        }
+        assert_eq!(
+            pace.delay(start + Duration::from_secs(4)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(pace.delay(start + Duration::from_secs(5)), Duration::ZERO);
+        assert_eq!(pace.credits, 1);
+        assert_eq!(pace.delay(start + Duration::from_secs(600)), Duration::ZERO);
+        assert_eq!(pace.credits, SendPace::BURST);
     }
 
     #[test]

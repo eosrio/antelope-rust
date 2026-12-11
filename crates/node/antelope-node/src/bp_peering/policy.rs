@@ -44,7 +44,8 @@ pub struct PeeringConfig {
     pub migration_verify_timeout_secs: u64,
     pub dns_recheck_interval_secs: u64,
     pub drain_timeout_secs: u64,
-    pub schedule_exit_grace_secs: u64,
+    #[serde(alias = "schedule_exit_grace_secs")]
+    pub endpoint_refresh_grace_secs: u64,
     pub key_rotation_secs: u64,
     pub envelope_ttl_secs: u64,
     pub max_dynamic_peers: usize,
@@ -65,7 +66,7 @@ impl Default for PeeringConfig {
             migration_verify_timeout_secs: 30,
             dns_recheck_interval_secs: 300,
             drain_timeout_secs: 15,
-            schedule_exit_grace_secs: 600,
+            endpoint_refresh_grace_secs: 600,
             key_rotation_secs: 86_400,
             envelope_ttl_secs: 86_400,
             max_dynamic_peers: 21,
@@ -138,8 +139,8 @@ impl BpOptions {
             "invalid dns_recheck_interval_secs"
         );
         ensure!(
-            p.drain_timeout_secs <= 300 && p.schedule_exit_grace_secs <= 86_400,
-            "invalid BP drain or exit grace"
+            p.drain_timeout_secs <= 300 && p.endpoint_refresh_grace_secs <= 86_400,
+            "invalid BP drain or endpoint refresh grace"
         );
         ensure!(
             (1..=604_800).contains(&p.envelope_ttl_secs)

@@ -22,6 +22,13 @@ fn invalid(reason: &'static str) -> CodecError {
     CodecError::InvalidValue { reason }
 }
 
+// Signed senders and receivers can differ slightly in wall time. An exclusive
+// expiry still applies exactly as signed; only the not-yet-issued edge has slack.
+fn current_lifetime(issued: u64, expires: u64, now: u64) -> bool {
+    const MAX_FUTURE_ISSUE_MS: u64 = 5_000;
+    issued <= now.saturating_add(MAX_FUTURE_ISSUE_MS) && now < expires
+}
+
 fn lifetime(start: u64, duration: u64) -> Result<u64, CodecError> {
     if !(1..=MAX_LIFETIME_MS).contains(&duration) {
         return Err(invalid("invalid BP record lifetime"));
@@ -391,7 +398,7 @@ impl SignedBpPeeringKey {
         relay_ttl(self.ttl)?;
         ensure!(
             self.chain_id_prefix == chain.0[..8]
-                && (self.issued_at_ms..self.expires_at_ms).contains(&now_ms),
+                && current_lifetime(self.issued_at_ms, self.expires_at_ms, now_ms),
             "BP key outside current chain or time window"
         );
         verify(self.producer, &self.body.digest(chain)?, &self.auth)?;
@@ -706,7 +713,7 @@ impl WireEncryptedBpEnvelope {
         ensure!(
             self.chain_id_prefix == chain.0[..8]
                 && self.membership_epoch == membership_epoch
-                && (self.issued_at_ms..expires).contains(&now_ms),
+                && current_lifetime(self.issued_at_ms, expires, now_ms),
             "BP envelope outside current membership, chain or time window"
         );
         verify(
@@ -894,13 +901,41 @@ mod tests {
         relay.ttl -= 1;
         let verify = |n: Name, d: &Checksum256, a: &BpPeeringAuth| id.check(n, d, a);
         assert_eq!(relay.verify(&CHAIN, NOW, verify).unwrap(), key);
-        assert!(relay.verify(&CHAIN, NOW - 1, verify).is_err());
+        assert!(relay.verify(&CHAIN, NOW - 1, verify).is_ok());
         assert!(relay.verify(&CHAIN, NOW + 3000, verify).is_err());
         let mut other = CHAIN;
         other.0[31] ^= 1;
         assert!(relay.verify(&other, NOW, verify).is_err());
         relay.body.key_epoch += 1;
         assert!(relay.verify(&CHAIN, NOW, verify).is_err());
+    }
+
+    #[test]
+    fn signed_objects_tolerate_five_seconds_future_issue_but_never_extend_expiry() {
+        let id = Identity::new();
+        let target = recipient(PUBLISHER, 1, &LocalPeeringKey::generate().unwrap());
+        let issued = NOW + 5001;
+        let expires = issued + 1000;
+        let signed =
+            SignedBpPeeringKey::sign(&CHAIN, 1, target, issued, expires, |d| id.sign(d)).unwrap();
+        let mut payload = announcement();
+        payload.issued_at_ms = issued;
+        payload.ttl_ms = expires - issued;
+        let env =
+            WireEncryptedBpEnvelope::seal(&CHAIN, 1, &payload, &[target], |d| id.sign(d)).unwrap();
+        for (clock, accepted) in [
+            (NOW, false),
+            (NOW + 1, true),
+            (expires - 1, true),
+            (expires, false),
+        ] {
+            let verify = |n: Name, d: &Checksum256, a: &BpPeeringAuth| id.check(n, d, a);
+            assert_eq!(signed.verify(&CHAIN, clock, verify).is_ok(), accepted);
+            assert_eq!(
+                env.verify(&CHAIN, MEMBERSHIP, clock, verify).is_ok(),
+                accepted
+            );
+        }
     }
 
     #[test]

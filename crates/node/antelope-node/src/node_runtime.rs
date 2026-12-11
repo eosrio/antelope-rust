@@ -9533,15 +9533,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         );
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
-        if let Some(bp) = ctx.telemetry.bp_peering.get() {
-            bp.set_schedule(
-                &init_policy.proposer_schedule,
-                ctx.ctrl
-                    .header_state()
-                    .pending_proposer_policy()
-                    .map(|p| &p.proposer_schedule),
-            );
-        }
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
         let init_head = ctx.ctrl.head();
         ctx.telemetry.record_initial_head(
@@ -9735,7 +9726,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // stack the writer was spawned with (sized before the state held a chain).
     check_writer_execution_stack(&mut ctx);
 
+    publish_canonical_bp_authority(&ctx);
     if ready_tx.send(Ok(startup)).is_err() {
+        if let Some(bp) = ctx.telemetry.bp_peering.get() {
+            bp.suspend_canonical_schedule();
+        }
         return;
     }
 
@@ -10146,6 +10141,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             break;
         }
     }
+    if let Some(bp) = ctx.telemetry.bp_peering.get() {
+        bp.suspend_canonical_schedule();
+    }
     // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
     // at once instead of letting them wait out their deadline during the shutdown flush.
     api_queue.close();
@@ -10491,6 +10489,9 @@ fn latch_ship_writer_failure<B: FinalizedBackend>(
     if ctx.fatal_error.is_none() {
         tracing::error!("chain writer stopping: {msg}");
         ctx.fatal_error = Some(msg.clone());
+        if let Some(bp) = ctx.telemetry.bp_peering.get() {
+            bp.suspend_canonical_schedule();
+        }
     }
     critical_failure.record("antelope-ship-writer", msg);
     true
@@ -10863,6 +10864,37 @@ fn perform_snapshot_export<B: FinalizedBackend>(
         },
         head_time_us,
     ))
+}
+
+// Use only the writer's final controller head, after it agrees with the canonical
+// fork tree. Buffered per-block snapshots (including a reversible candidate)
+// must never authorize a private connection or an endpoint announcement.
+fn publish_canonical_bp_authority<B: FinalizedBackend>(ctx: &WriterContext<B>) {
+    let Some(bp) = ctx.telemetry.bp_peering.get() else {
+        return;
+    };
+    let head = ctx.ctrl.head();
+    if ctx.replaying_startup_fork_db
+        || ctx.fatal_error.is_some()
+        || head.block_id != ctx.fork_tree.canonical_head_id()
+    {
+        bp.suspend_canonical_schedule();
+        return;
+    }
+    let head_ms = ctx
+        .timing
+        .slot_to_timestamp_us(head.slot)
+        .ok()
+        .and_then(|us| u64::try_from(us / 1_000).ok())
+        .unwrap_or(0);
+    let state = ctx.ctrl.header_state();
+    bp.set_canonical_schedule(
+        &state.active_proposer_policy().proposer_schedule,
+        state
+            .pending_proposer_policy()
+            .map(|p| &p.proposer_schedule),
+        head_ms,
+    );
 }
 
 /// Publishes the active proposer schedule to [`TelemetryHub`] strictly when `version` changes
@@ -11282,6 +11314,9 @@ fn mark_writer_fatal<B: FinalizedBackend>(
     );
     if ctx.fatal_error.is_none() {
         ctx.fatal_error = Some(msg.clone());
+        if let Some(bp) = ctx.telemetry.bp_peering.get() {
+            bp.suspend_canonical_schedule();
+        }
         // Publish to the shared slot BEFORE the command's oneshot reply wakes callers so
         // `handle.critical_failure()` and `/healthz` observe the failure with zero race window.
         ctx.critical_failure.record("antelope-chain-writer", msg);
@@ -11459,6 +11494,14 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
 ) -> Result<(BlockApplyOutcome, Vec<WireVoteMessage>)> {
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
+    if let Some(bp) = ctx.telemetry.bp_peering.get() {
+        bp.suspend_if_authority_changed(
+            &header_state.active_proposer_policy().proposer_schedule,
+            header_state
+                .pending_proposer_policy()
+                .map(|p| &p.proposer_schedule),
+        );
+    }
     record_canonical_block_side_effects_inner(
         ctx,
         detailed,
@@ -11539,14 +11582,6 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     // Extract bootstrap & publish active proposer schedule before moving `header_state` into
     // `ctx.fork_tree` (eliminates redundant deep clones on the writer hot path).
     let light_bootstrap = header_state.to_bootstrap();
-    if let Some(bp) = ctx.telemetry.bp_peering.get() {
-        bp.set_schedule(
-            &header_state.active_proposer_policy().proposer_schedule,
-            header_state
-                .pending_proposer_policy()
-                .map(|p| &p.proposer_schedule),
-        );
-    }
     sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
 
     // Prune any scheduled protocol feature activations that were already activated by this block
@@ -12269,6 +12304,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                 "block #{block_num} passed validation but recording it failed: {e:#}"
             )))
         })?;
+        publish_canonical_bp_authority(ctx);
         let block_ts_us = ctx.timing.slot_to_timestamp_us(block_slot).unwrap_or(0);
         let latency_ms = (ctx.clock)().saturating_sub(block_ts_us) / 1_000;
         crate::logging::log_received_block(
@@ -12465,6 +12501,11 @@ fn execute_branch_switch<B: FinalizedBackend>(
     }
     saved_old_branch.reverse();
 
+    let bp_transition = ctx
+        .telemetry
+        .bp_peering
+        .get()
+        .map(|bp| bp.begin_canonical_fork());
     // Pop the old canonical branch from `ctx.ctrl` (now guaranteed reversible & backed up).
     let mut popped_actual = 0usize;
     for _ in 0..pop_count {
@@ -12475,6 +12516,10 @@ fn execute_branch_switch<B: FinalizedBackend>(
                 let start_idx = pop_count.saturating_sub(popped_actual);
                 replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch[start_idx..]);
                 ctx.fork_tree.remove_branch(&block_id);
+                drop(bp_transition);
+                if ctx.ctrl.head().block_id == old_head_id {
+                    publish_canonical_bp_authority(ctx);
+                }
                 return Err(LocalApplyError(
                     "failed popping reversible canonical branch during fork switch".to_owned(),
                 )
@@ -12656,6 +12701,8 @@ fn execute_branch_switch<B: FinalizedBackend>(
             }
             ctx.fork_tree.remove_branch(&prune_id);
         }
+        drop(bp_transition);
+        publish_canonical_bp_authority(ctx);
         return Err(err);
     }
 
@@ -12719,6 +12766,8 @@ fn execute_branch_switch<B: FinalizedBackend>(
         ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
     }
 
+    drop(bp_transition);
+    publish_canonical_bp_authority(ctx);
     Ok(WriterBlockApplyResult {
         outcome: last_outcome.expect("non-empty apply_branch produced outcome"),
         applied_block_id: block_id,
@@ -14062,6 +14111,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         attached_qc_proof,
         true,
     )?;
+    publish_canonical_bp_authority(ctx);
     ctx.deferred_vote_gossip.extend(drained_votes);
 
     // A graceful drain or a coordinated HA handoff that ends with this block pauses the
@@ -15396,6 +15446,7 @@ async fn run_outbound_p2p_session(
         .as_ref()
         .and_then(|service| dynamic_producer.or_else(|| service.peer_label(endpoint)));
     let ping_service = topology_service.clone();
+    let verified_bp_service = bp_service.filter(|_| bp_link.producer().is_some());
     let pending_ping_org = Arc::new(crate::p2p_server::PendingKeepalive::default());
     let pending_ping_writer = Arc::clone(&pending_ping_org);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
@@ -15406,8 +15457,11 @@ async fn run_outbound_p2p_session(
         // keep ours satisfied whatever its own interval is.
         let mut keepalive_tick = tokio::time::interval(keepalive_interval);
         keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate 0ms tick; the first keepalive fires after one interval.
-        keepalive_tick.tick().await;
+        // Confirm authenticated outbound health immediately, including operator-pinned
+        // connections and candidates whose probation expires before the normal heartbeat.
+        if verified_bp_service.is_none() {
+            keepalive_tick.tick().await;
+        }
         let (mut consensus_open, mut sync_open, mut tx_open) = (true, true, true);
         loop {
             // Biased: control replies first, then blocks and votes, then blocks served for the
@@ -15428,8 +15482,9 @@ async fn run_outbound_p2p_session(
                 }
                 _ = keepalive_tick.tick() => {
                     let org = current_unix_us().saturating_mul(1_000);
-                    if pending_ping_writer.begin(org) && let (Some(service), Some(label)) = (&ping_service, topology_label) {
-                        service.keepalive_missed(label);
+                    if pending_ping_writer.begin(org) {
+                        if let Some(service)=&verified_bp_service { service.set_healthy(outbound_peer_id,false); }
+                        if let (Some(service),Some(label))=(&ping_service,topology_label) { service.keepalive_missed(label); }
                     }
                     let ping = NetMessage::Time(TimeMessage { org: 0, rec: 0, xmt: org, dst: 0 });
                     if tx_half.send_message(&ping, timeout).await.is_err() { break; }
@@ -16549,16 +16604,15 @@ async fn run_outbound_p2p_session(
                     // Pong matching our keepalive ping -> record live RTT, do NOT bounce back.
                     if let Some(elapsed_us) = pending_ping_org.finish(&tm) {
                         telemetry.peer_rtt(peer_addr, elapsed_us / 1_000);
-                        if dynamic_producer.is_some()
-                            && peer_advertised_head > 0
-                            && writer
-                                .provider
-                                .head_info()
-                                .head_block_num
-                                .abs_diff(peer_advertised_head)
-                                <= 2
-                        {
-                            bp_link.healthy();
+                        if bp_link.producer().is_some() {
+                            let nearby = peer_advertised_head > 0
+                                && writer
+                                    .provider
+                                    .head_info()
+                                    .head_block_num
+                                    .abs_diff(peer_advertised_head)
+                                    <= 2;
+                            bp_link.set_healthy(nearby);
                         }
 
                         if let (Some(service), Some(label)) = (&topology_service, topology_label) {

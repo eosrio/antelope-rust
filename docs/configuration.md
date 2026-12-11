@@ -100,6 +100,8 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 
 Use private peering to let a producer's sentry authenticate with a disposable key and exchange its TCP endpoints with other eligible sentries. The node reads the active and pending producer authorities from its chain state. It accepts a delegated certificate when the issuer keys meet the weighted threshold of **one** of those authorities. Both sentries also prove possession of their delegated keys on the live connection. The handshake and certificate signatures bind the full chain ID.
 
+Private authentication and endpoint exchange require a completed canonical tip dated within the last 30 seconds. The node allows up to five seconds of forward clock skew. It pauses private peering while replaying stale blocks or switching forks and resumes when it has a fresh canonical tip. Operators can check `authority_fresh` at `/v1/monitor/bp_peering`.
+
 Set `[p2p].bp_auth_mode` to `"off"` (default), `"prefer"`, or `"required"`. The setting applies to the ordinary listener and operator-pinned outbound peers. With `prefer`, a Spring peer can continue ordinary block and vote exchange. A required listener admits only peers that complete mutual authentication. Set `[p2p].bp_listen` to a separate socket address for a dedicated required listener. A dedicated sentry may omit `[p2p].listen`. Static `[p2p].peers` supply the initial route to other sentries and stay under operator control through migrations.
 
 #### Issue the sentry credential
@@ -124,7 +126,7 @@ antelope-node bp-peering sign-cert \
 
 Repeat `--issuer-key-file` for each distinct key needed to satisfy the threshold (up to eight). Each file holds one private key or one provider entry. The signer accepts K1, R1 and Ed25519 authority and sentry keys. The Ed25519 file format is `ed25519-priv:<32-byte seed in hex>` and its public form is `PUB_ED_<32-byte key in hex>`. The CLI writes a new binary certificate, with a default lifetime of 90 days and a maximum of 365 days. Install that certificate beside the matching disposable key on the sentry. Keep the issuer key files on the offline host.
 
-Certificate sequences are positive and increase when credentials change. A floor of 17 invalidates **all** this producer's certificates below 17, including certificates on other sentries. Coordinate their rollout first. Sequence and revocation state survive restart in the node data directory.
+Certificate sequences are positive and increase when credentials change. A floor of 17 invalidates **all** this producer's certificates below 17, including certificates on other sentries. Coordinate their rollout first. Advancing the issuer-signed floor starts a new generation for endpoint announcements and recipient keys. Publishers need a certificate carrying the current floor. Sequence and revocation state survive restart in the node data directory.
 
 #### Publish and migrate endpoints
 
@@ -143,7 +145,7 @@ Under `[p2p.bp_peering]`, enable encrypted announcements and dynamic connections
 | `migration_verify_timeout_secs` | 30 | Allow 1–300 seconds for a candidate to authenticate, answer a matched keepalive and demonstrate chain health. |
 | `drain_timeout_secs` | 15 | Local cap on retiring a healthy primary after a successful handoff (0–300 seconds). The publisher may request a shorter drain. |
 | `dns_recheck_interval_secs` | 300 | Refresh the preferred destination of a healthy connection (1–86,400 seconds). |
-| `schedule_exit_grace_secs` | 600 | Upper limit on retaining managed connection state after membership exit (0–86,400 seconds). Private traffic always requires current authorization. |
+| `endpoint_refresh_grace_secs` | 600 | Maximum time to keep a healthy, authorized primary while waiting for a decryptable endpoint refresh (0–86,400 seconds). The last signed endpoint lease must still be valid. An authenticated withdrawal or schedule exit releases the connection immediately. The previous TOML name `schedule_exit_grace_secs` is accepted. |
 | `key_rotation_secs`, `envelope_ttl_secs` | 86,400 each | Rotation of ephemeral X25519 peering keys and lifetime of announcements (1–604,800 seconds each). Certificate expiration can shorten publication lifetime. |
 
 For rotation on Unix, update the TOML credential paths or advertised endpoints, then send `SIGHUP` to the running node that loaded that file. A new credential must name the same producer, satisfy a current authority and advance its certificate sequence. The node checks the new key and certificate before replacing the running identity. Restart to change listeners, filters or connection policy. A recipient dials the highest-priority eligible endpoint, checks the expected producer and connection health, then drains its previous managed session. An unsuccessful address migration leaves the working primary available. When a signed update requires blocks-and-votes-only on the **same socket address**, the node closes the existing managed session and reconnects with that restriction before resuming traffic.

@@ -17,6 +17,8 @@ use super::policy::{AddressPolicy, PeeringConfig};
 pub(super) struct View {
     pub active: BTreeSet<Name>,
     pub announcements: BTreeMap<Name, BpEndpointAnnouncement>,
+    /// Last locally opened endpoint lease is unexpired and still has a current issuer authority.
+    pub refresh_leases: BTreeSet<Name>,
     /// Outgoing transport has verified exactly this producer and endpoint and passed the health gate.
     pub healthy: BTreeSet<(Name, String)>,
 }
@@ -59,11 +61,11 @@ struct Connections {
     primary: Option<Connection>,
     probe: Option<Probe>,
     retiring: Option<(Connection, Instant)>,
-    exit_since: Option<Instant>,
+    refresh_since: Option<Instant>,
     next_check: Option<Instant>,
     endpoint_index: usize,
     address_index: usize,
-    last_seq: Option<u64>,
+    last_announcement: Option<BpEndpointAnnouncement>,
 }
 
 fn now_ms() -> u64 {
@@ -82,7 +84,6 @@ fn announcement(view: &View, producer: Name, now_ms: u64) -> Option<&BpEndpointA
                 .issued_at_ms
                 .checked_add(ann.ttl_ms)
                 .is_some_and(|expires| expires > now_ms)
-            && ann.endpoints.iter().any(|ep| ep.transport_flags & 1 != 0)
     })
 }
 
@@ -109,19 +110,31 @@ impl Connections {
         now: Instant,
         wall: u64,
     ) -> bool {
+        // The transport closes a required connection as soon as its issuer exits.
+        // Release the slot immediately, including after a local authority withdrawal.
         if !view.active.contains(&producer) {
+            return false;
+        }
+        let Some(ann) = announcement(view, producer, wall) else {
             self.probe = None;
             self.retiring = None;
-            let exit = self.exit_since.get_or_insert(now);
-            return self.primary.is_some()
-                && now.duration_since(*exit) < Duration::from_secs(cfg.schedule_exit_grace_secs);
-        }
-        self.exit_since = None;
-        let Some(ann) = announcement(view, producer, wall) else {
-            return false;
+            let since = self.refresh_since.get_or_insert(now);
+            return now.duration_since(*since)
+                < Duration::from_secs(cfg.endpoint_refresh_grace_secs)
+                && view.refresh_leases.contains(&producer)
+                && self.primary.as_ref().is_some_and(|c| {
+                    !c.task.is_finished()
+                        && !*c.cancel.borrow()
+                        && view.healthy.contains(&(producer, c.addr.to_string()))
+                });
         };
-        if self.last_seq != Some(ann.seq) {
-            self.last_seq = Some(ann.seq);
+        self.refresh_since = None;
+        // A verified, locally decrypted withdrawal is authoritative immediately.
+        if !ann.endpoints.iter().any(|ep| ep.transport_flags & 1 != 0) {
+            return false;
+        }
+        if self.last_announcement.as_ref() != Some(ann) {
+            self.last_announcement = Some(ann.clone());
             self.next_check = None;
             self.endpoint_index = 0;
             self.address_index = 0;
@@ -471,22 +484,46 @@ mod tests {
             "tightening retires the exact managed session"
         );
         view.active.remove(&producer);
-        assert!(s.observe(&view, producer, &cfg, now, 1000));
-        assert!(!s.observe(
-            &view,
-            producer,
-            &cfg,
-            now + Duration::from_secs(cfg.schedule_exit_grace_secs),
-            1000
-        ));
+        assert!(!s.observe(&view, producer, &cfg, now, 1000));
         view.active.insert(producer);
-        assert!(s.observe(&view, producer, &cfg, now, 1000));
-        assert!(s.exit_since.is_none());
         view.announcements
             .get_mut(&producer)
             .unwrap()
             .endpoints
             .clear();
+        assert!(!s.observe(&view, producer, &cfg, now, 1000));
+    }
+    #[tokio::test]
+    async fn recipient_refresh_keeps_only_authorized_healthy_primary_within_lease_and_deadline() {
+        let producer = Name(4);
+        let now = Instant::now();
+        let cfg = PeeringConfig {
+            endpoint_refresh_grace_secs: 2,
+            ..Default::default()
+        };
+        let (old, _) = link(9001);
+        let (unverified, stop) = link(9002);
+        let mut s = Connections {
+            primary: Some(old),
+            probe: Some(Probe {
+                conn: unverified,
+                deadline: now + Duration::from_secs(10),
+                drain: Duration::ZERO,
+            }),
+            ..Default::default()
+        };
+        let mut view = View::default();
+        view.active.insert(producer);
+        view.healthy.insert((producer, "127.0.0.1:9001".into()));
+        view.refresh_leases.insert(producer);
+        assert!(s.observe(&view, producer, &cfg, now, 1000));
+        assert!(*stop.borrow() && s.probe.is_none());
+        assert!(s.observe(&view, producer, &cfg, now + Duration::from_secs(1), 2000));
+        assert!(!s.observe(&view, producer, &cfg, now + Duration::from_secs(2), 3000));
+        view.refresh_leases.clear();
+        assert!(!s.observe(&view, producer, &cfg, now, 1000));
+        view.refresh_leases.insert(producer);
+        view.healthy.clear();
         assert!(!s.observe(&view, producer, &cfg, now, 1000));
     }
 }

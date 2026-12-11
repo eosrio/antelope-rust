@@ -87,7 +87,15 @@ impl Store {
     pub fn advance_floor(&mut self, producer: Name, floor: u64) -> Result<()> {
         if floor > self.floor(producer) {
             let mut n = self.state.clone();
-            n.marks.entry(producer).or_default().floor = floor;
+            // Only a verified issuer certificate advances this generation. Retire both
+            // replay domains in the same journal replacement that records the new floor.
+            n.marks.insert(
+                producer,
+                PeerMark {
+                    floor,
+                    ..Default::default()
+                },
+            );
             self.commit(n)?;
         }
         Ok(())
@@ -117,7 +125,11 @@ impl Store {
         self.commit(n)?;
         Ok(seq)
     }
-    pub fn key(&mut self, name: Name, epoch: u32, key: [u8; 32]) -> Result<()> {
+    pub fn key(&mut self, name: Name, generation: u64, epoch: u32, key: [u8; 32]) -> Result<()> {
+        ensure!(
+            generation == self.floor(name),
+            "stale BP publishing credential generation"
+        );
         if let Some((old, pk)) = self.state.marks.get(&name).and_then(|p| p.key_epoch) {
             ensure!(
                 epoch > old || (epoch == old && key == pk),
@@ -131,7 +143,17 @@ impl Store {
         n.marks.entry(name).or_default().key_epoch = Some((epoch, key));
         self.commit(n)
     }
-    pub fn envelope(&mut self, name: Name, seq: u64, digest: Checksum256) -> Result<()> {
+    pub fn envelope(
+        &mut self,
+        name: Name,
+        generation: u64,
+        seq: u64,
+        digest: Checksum256,
+    ) -> Result<()> {
+        ensure!(
+            generation == self.floor(name),
+            "stale BP publishing credential generation"
+        );
         if let Some((old, hash)) = self.state.marks.get(&name).and_then(|p| p.announcement) {
             ensure!(
                 seq > old || (seq == old && hash == digest),
@@ -160,16 +182,42 @@ mod tests {
         let first = s.new_key(50_000).unwrap();
         let seq = s.next_seq(50_000).unwrap();
         s.advance_floor(bp, 8).unwrap();
-        s.key(bp, 6, [1; 32]).unwrap();
-        s.envelope(bp, 13, chain).unwrap();
+        s.key(bp, 8, 6, [1; 32]).unwrap();
+        s.envelope(bp, 8, 13, chain).unwrap();
         drop(s);
         let mut s = Store::load(dir.path(), chain).unwrap();
         assert_eq!(s.floor(bp), 8);
         assert!(s.new_key(1000).unwrap() > first);
         assert!(s.next_seq(1000).unwrap() > seq);
-        assert!(s.key(bp, 6, [2; 32]).is_err());
-        assert!(s.envelope(bp, 12, chain).is_err());
-        s.envelope(bp, 13, chain).unwrap();
-        assert!(s.envelope(bp, 13, Checksum256([1; 32])).is_err());
+        assert!(s.key(bp, 8, 6, [2; 32]).is_err());
+        assert!(s.envelope(bp, 8, 12, chain).is_err());
+        s.envelope(bp, 8, 13, chain).unwrap();
+        assert!(s.envelope(bp, 8, 13, Checksum256([1; 32])).is_err());
+    }
+    #[test]
+    fn issuer_floor_retires_both_remote_watermarks_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Checksum256([42; 32]);
+        let bp = Name(7);
+        let mut s = Store::load(dir.path(), chain).unwrap();
+        s.key(bp, 0, u32::MAX, [1; 32]).unwrap();
+        s.envelope(bp, 0, u64::MAX, chain).unwrap();
+        assert!(s.key(bp, 1, 1, [2; 32]).is_err());
+        assert!(s.envelope(bp, 1, 1, chain).is_err());
+        s.advance_floor(bp, 8).unwrap();
+        drop(s);
+        let mut s = Store::load(dir.path(), chain).unwrap();
+        s.key(bp, 8, 2, [2; 32]).unwrap();
+        s.envelope(bp, 8, 3, chain).unwrap();
+        s.advance_floor(bp, 8).unwrap();
+        s.advance_floor(bp, 7).unwrap();
+        assert!(s.key(bp, 8, 1, [2; 32]).is_err());
+        assert!(s.envelope(bp, 8, 2, chain).is_err());
+        drop(s);
+        let mut s = Store::load(dir.path(), chain).unwrap();
+        assert!(s.key(bp, 0, u32::MAX, [1; 32]).is_err());
+        assert!(s.envelope(bp, 0, u64::MAX, chain).is_err());
+        s.key(bp, 8, 3, [3; 32]).unwrap();
+        s.envelope(bp, 8, 4, chain).unwrap();
     }
 }
