@@ -2,6 +2,8 @@
 
 > **Try it live in your browser:** [Launch Interactive Savanna WASM Light Client Demo](light-client-demo/index.html) — verifies 16 real Telos Testnet Savanna blocks (21 finalizers, 15/21 BLS12-381 QCs), runs live cryptographic tamper attacks, proves two-step `SavannaActionProof` inclusion and Track P1 Post-Quantum (`ML-DSA-87` + `LMS`) QCs, and connects to any CORS-enabled `antelope-node` or Spring `nodeos` endpoint. Everything after the starting checkpoint is verified client-side; the checkpoint itself must come from a source you trust (see [Trust model](#trust-model)).
 
+[Open the Alcor Testnet light client](light-client-demo/alcor.html) to verify consecutive blocks from the pinned EOS Rio checkpoint against the public Spring RPC. The page shows the sampled network head alongside locally verified finality.
+
 Track P7 compiles `antelope-rust`'s Layer-1 and Layer-4 consensus cryptography (`antelope-primitives`, `antelope-crypto`, and `antelope-finality`) directly to **`wasm32-unknown-unknown`** inside the zero-`unsafe` crate [`crates/tools/antelope-light-wasm`](../crates/tools/antelope-light-wasm/src/lib.rs), paired with a typed TypeScript/ESM SDK (`@eosrio/antelope-light-client`), lock-minimal `antelope-node` light-proof HTTP endpoints, and a standalone interactive browser verifier.
 
 ---
@@ -158,6 +160,12 @@ The zero-dependency browser verifier is published with this documentation portal
 2. **Adversarial Tamper Lab:** Executes live one-click cryptographic attacks inside WASM (*Flip 1 Bit in BLS12-381 QC*, *Swap QC From Another Block*, *Forge Producer ECDSA Sig*, *Wrong Timing Spec 200ms vs 500ms*, *Tamper Action Receipt Digest*, and *Reject Legacy Spring v7 Snapshot*), showing the verbatim WASM error and proving client head/LIB state remains uncorrupted.
 3. **Action Inclusion & Track P1 Post-Quantum (`ML-DSA-87` + `LMS`):** Interactive two-step `SavannaActionProof` verifier over 5 block receipts plus live Track P1 FIPS 204 `ML-DSA-87` (3-of-4 quorum + 4-block stateful LIB progression) and RFC 8554 `LMS` (2-of-3 pure SHA-256 hash-based quorum) verification & tamper tests in WASM.
 4. **Live CORS RPC Mode:** Connects to any CORS-enabled `antelope-node` (auto-bootstrap via `/v1/chain/get_light_bootstrap`, live header sync via `/v1/chain/get_block_header` with `/v1/chain/get_raw_block` fallback, and on-demand `/v1/chain/get_action_proof` verification) or stock Spring `nodeos` (via 2 MiB v8 snapshot prefix upload or pasted bootstrap JSON).
+
+### Alcor Testnet checkpoint
+
+The Alcor page starts every session from finalized block `6813590` (ID `0067f7963182f6667191b927d4988194b6099b8d3cbb4d5fccafaf6a63c3a500`). EOS Rio supplied the full bootstrap envelope. Its SHA-256 digest is `e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04`. The browser checks that digest before importing the checkpoint, then fetches signed blocks from the public Spring RPC and verifies them in order. A fresh tab can be far behind the network as the checkpoint ages.
+
+To refresh the anchor, obtain a new finalized bootstrap envelope from a trusted Alcor operator. Independently compare its chain and block IDs with the public chain, verify the next signed block with the WASM client, then update the fixture, its digest in `alcor.js`, and this record together.
 
 ### Build & Serve Locally
 

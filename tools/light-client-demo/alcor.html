@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Follow the Alcor testnet and verify Savanna blocks locally with the antelope-rust WebAssembly light client."
+    />
+    <title>Alcor Testnet · Savanna light client</title>
+    <link rel="icon" href="./logo.svg" />
+    <link rel="stylesheet" href="./alcor.css" />
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a class="brand" href="../index.html"
+          ><img
+            src="./logo.svg"
+            alt=""
+            width="30"
+            height="30"
+          />antelope-rust</a
+        >
+        <nav>
+          <a href="./index.html">Verifier lab</a
+          ><a href="../light-client.html">Documentation</a>
+        </nav>
+      </div>
+    </header>
+    <main>
+      <div class="intro">
+        <div>
+          <div class="network"><span></span> Alcor Testnet</div>
+          <h1>Savanna light client</h1>
+          <p>
+            Follow the public chain and verify signed blocks in your browser
+            from a pinned checkpoint.
+          </p>
+        </div>
+        <div class="controls">
+          <button id="toggle" disabled>Pause verification</button
+          ><button id="step" disabled>Verify next block</button>
+        </div>
+      </div>
+      <p id="message" role="status">
+        Opening the public RPC and loading the Rust verifier…
+      </p>
+      <section class="metrics" aria-label="Chain and verifier status">
+        <article>
+          <h2>Network head</h2>
+          <strong id="remote">—</strong
+          ><small id="remote-note">Reported by the public RPC</small>
+        </article>
+        <article class="primary">
+          <h2>Local verifier head</h2>
+          <strong id="head">—</strong
+          ><small id="head-note">Waiting for the pinned checkpoint</small>
+        </article>
+        <article>
+          <h2>Local irreversible block</h2>
+          <strong id="lib">—</strong
+          ><small>From the local Savanna finality state</small>
+        </article>
+      </section>
+      <div class="columns">
+        <section class="feed">
+          <div class="certificate">
+            <div>
+              <h2>Latest verified certificate</h2>
+              <p id="cert">Waiting for a quorum certificate.</p>
+            </div>
+            <div class="votes" id="votes" aria-hidden="true"></div>
+            <small id="vote-count"></small>
+          </div>
+          <div class="section-title">
+            <h2>Verified blocks</h2>
+            <span id="count">0 this session</span>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Block</th>
+                <th>Producer</th>
+                <th>Quorum certificate</th>
+                <th>Verify time</th>
+              </tr>
+            </thead>
+            <tbody id="blocks"></tbody>
+          </table>
+          <p id="empty">Waiting for the first verified block.</p>
+        </section>
+        <aside>
+          <h2>Verification details</h2>
+          <dl>
+            <dt>WASM build</dt>
+            <dd id="version">—</dd>
+            <dt>Block interval</dt>
+            <dd>200 ms</dd>
+            <dt>Finalizer policy</dt>
+            <dd id="policy">—</dd>
+            <dt>Certificates checked</dt>
+            <dd id="qcs">—</dd>
+          </dl>
+          <h3>Trusted starting point</h3>
+          <p id="anchor">Loading checkpoint…</p>
+          <code id="anchor-id"></code>
+          <p class="muted">
+            The bundled checkpoint anchors verification. The client checks each
+            subsequent header in order, so its height can trail the network.
+          </p>
+          <a href="./index.html">Explore action proofs in the verifier lab →</a>
+        </aside>
+      </div>
+      <footer>
+        <span
+          >Chain data from
+          <a href="https://api.acc.alcor.exchange/v1/chain/get_info"
+            >Alcor Spring RPC</a
+          ></span
+        ><a href="https://explorer.alcor.exchange/acc">Open Alcor Explorer ↗</a>
+      </footer>
+      <noscript
+        >Enable JavaScript to run the WebAssembly light client.</noscript
+      >
+    </main>
+    <script type="module" src="./alcor.js"></script>
+  </body>
+</html>
