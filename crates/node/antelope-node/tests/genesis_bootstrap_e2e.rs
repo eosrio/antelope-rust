@@ -350,7 +350,23 @@ async fn genesis_runtime_fail_closed_missing_finalizers_and_mutual_exclusions() 
     let spring_only_doc = base_genesis_json(&keys.prod_pub, None);
     let spring_only_path = write_genesis_file(tmp.path(), "spring-only.json", &spring_only_doc);
 
-    // Missing finalizers -> fail closed with actionable error.
+    // Plain genesis selects legacy replay. Its chain ID must match the chain spec.
+    {
+        let mut cfg = make_runtime_cfg(
+            spec.clone(),
+            tmp.path().join("wrong-chain"),
+            ReplayBackendKind::Mem,
+            None,
+        );
+        cfg.genesis_json = Some(spring_only_path.clone());
+        let err = NodeRuntime::start(cfg)
+            .await
+            .err()
+            .expect("plain genesis for another chain must fail");
+        assert!(format!("{err:#}").contains("conflicts with canonical plain Spring genesis"));
+    }
+
+    // Explicit Savanna bootstrap still requires a finalizer.
     {
         let mut cfg = make_runtime_cfg(
             spec.clone(),
@@ -358,7 +374,13 @@ async fn genesis_runtime_fail_closed_missing_finalizers_and_mutual_exclusions() 
             ReplayBackendKind::Mem,
             None,
         );
-        cfg.genesis_json = Some(spring_only_path.clone());
+        let mut missing = spring_only_doc.clone();
+        missing["savanna"] = serde_json::json!({});
+        cfg.genesis_json = Some(write_genesis_file(
+            tmp.path(),
+            "missing-finalizers.json",
+            &missing,
+        ));
         let err = NodeRuntime::start(cfg)
             .await
             .err()

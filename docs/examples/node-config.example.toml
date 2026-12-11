@@ -18,11 +18,12 @@ spec = "specs/alcor-testnet.toml"
 # `--reset-from-snapshot` keeps SHiP history through the snapshot head (use CLI `--delete-state-history` to wipe SHiP).
 # On subsequent restarts with `mdbx` / `redb`, the node resumes automatically from persisted state + `fork_db.dat`.
 snapshot = "snapshots/bootstrap.bin"
-# Or bootstrap a brand-new Savanna chain directly from `genesis.json` instead of `snapshot`
-# (mutually exclusive with `snapshot`, `snapshot_sha256`, and `--reset-from-snapshot`; see
-# `docs/block-production.md` for `antelope-node init-genesis` and the `"savanna"` schema):
+# Or replay an original Spring chain from genesis with no initial finalizer keys.
+# For a brand-new Savanna chain, configure a Savanna section or initial finalizer keys.
+# Genesis is mutually exclusive with `snapshot`, `snapshot_sha256`, and `--reset-from-snapshot`. See
+# `docs/block-production.md` for `antelope-node init-genesis` and the `"savanna"` schema.
 # genesis_json = "genesis.json"
-# genesis_finalizer_keys = ["PUB_BLS_..."]   # Required if `genesis.json` omits `savanna.initial_finalizers`
+# genesis_finalizer_keys = ["PUB_BLS_..."]   # For a brand-new Savanna chain
 # chain_id = "<64-char hex chain ID override>"
 # snapshot_sha256 = "<64-char hex SHA-256 pinning the snapshot>"
 # allow_insecure_http = false
@@ -103,6 +104,8 @@ enable_producer_api = false
 # stride = 1_000_000             # Rotate segments every N blocks (0 disables automatic rotation)
 # max_retained_files = 10        # Optional cap on locally retained rotated segments (omit for unlimited)
 # archive_dir = "/srv/cold-archive/antelope/blocks"   # Optional cross-FS cold archive dir (omit => O(1) unlink)
+# Optional original nodeos archive for plain genesis. Keep it separate from writable block logs.
+# genesis_block_log = "/archives/alcor/blocks"
 # Hybrid-only options (mount an existing Spring `blocks/` directory strictly read-only <= cutoff):
 # spring_dir = "/var/lib/spring/data/blocks"
 # spring_retained_dir = "/var/lib/spring/data/blocks/retained"

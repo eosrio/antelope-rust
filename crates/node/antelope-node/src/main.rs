@@ -1090,6 +1090,10 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "DIR")]
     pub blocks_archive_dir: Option<PathBuf>,
 
+    /// Read-only Spring archive directory or blocks.log for replay from plain genesis.
+    #[arg(long, value_name = "PATH")]
+    pub genesis_block_log: Option<PathBuf>,
+
     /// Existing Spring `blocks/` directory mounted strictly read-only (`--blocks-format hybrid`).
     #[arg(long, value_name = "DIR")]
     pub blocks_spring_dir: Option<PathBuf>,
@@ -1457,6 +1461,7 @@ impl RunNodeArgs {
             blocks_max_retained_files: self.blocks_max_retained_files,
             blocks_archive_dir: self.blocks_archive_dir,
             blocks_spring_dir: self.blocks_spring_dir,
+            genesis_block_log: self.genesis_block_log,
             blocks_spring_retained_dir: self.blocks_spring_retained_dir,
             blocks_hybrid_cutoff_block: self.blocks_hybrid_cutoff_block,
             engine: self.engine.map(Into::into),
@@ -1556,6 +1561,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("blocks_max_retained_files", &self.blocks_max_retained_files)
             .field("blocks_archive_dir", &self.blocks_archive_dir)
             .field("blocks_spring_dir", &self.blocks_spring_dir)
+            .field("genesis_block_log", &self.genesis_block_log)
             .field(
                 "blocks_spring_retained_dir",
                 &self.blocks_spring_retained_dir,
@@ -3409,6 +3415,24 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
+    }
+
+    #[test]
+    fn run_accepts_genesis_block_log_path() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--genesis-block-log",
+            "source/blocks.log",
+        ])
+        .unwrap();
+        let Some(Commands::Run(run)) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            run.genesis_block_log.as_deref(),
+            Some(std::path::Path::new("source/blocks.log"))
+        );
     }
 
     #[test]

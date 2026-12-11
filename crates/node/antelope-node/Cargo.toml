@@ -41,6 +41,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml.workspace = true
@@ -54,7 +55,6 @@ antelope-host.workspace = true
 antelope-wasm-engine.workspace = true
 antelope-wasm-wasmtime.workspace = true
 antelope-light-wasm = { path = "../../tools/antelope-light-wasm" }
-tempfile = "3"
 wtransport = { version = "0.7.2", default-features = false, features = ["ring", "self-signed"] }
 
 [lints]

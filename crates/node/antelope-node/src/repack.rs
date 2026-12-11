@@ -953,50 +953,33 @@ fn validate_common_options(
     Ok(())
 }
 
-/// Canonicalizes `path` if it exists; otherwise canonicalizes its deepest existing ancestor
-/// and cleanly joins the normalized non-existent suffix so `src_dir` vs `dst_dir` checks
-/// behave identically across Windows extended-length paths (`\\?\...`) and Unix symlinks.
-fn normalize_path_for_comparison(path: &Path) -> Result<PathBuf> {
+/// Resolve existing components, including directory symlinks, before interpreting
+/// subsequent `..` components. Writable destinations can have a missing suffix.
+pub(crate) fn normalize_path_for_comparison(path: &Path) -> Result<PathBuf> {
     if path.exists() {
         return Ok(fs::canonicalize(path)?);
     }
 
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-
-    // Collapse lexical `.` and `..` first.
-    let mut lexical = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
+    let abs = std::path::absolute(path)?;
+    let mut resolved = PathBuf::new();
+    for component in abs.components() {
+        match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                let _ = lexical.pop();
+                resolved.pop();
             }
-            other => lexical.push(other.as_os_str()),
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::canonicalize(&resolved) {
+                    Ok(existing) => resolved = existing,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            root_or_prefix => resolved.push(root_or_prefix.as_os_str()),
         }
     }
-
-    // Walk upward until we hit an existing ancestor that `fs::canonicalize` accepts.
-    let mut existing = lexical.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Ok(lexical);
-        };
-        tail.push(name.to_os_string());
-        if !existing.pop() {
-            return Ok(lexical);
-        }
-    }
-
-    let mut canonical = fs::canonicalize(&existing)?;
-    for seg in tail.into_iter().rev() {
-        canonical.push(seg);
-    }
-    Ok(canonical)
+    Ok(resolved)
 }
 
 fn compute_slice_range(

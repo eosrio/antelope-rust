@@ -562,6 +562,8 @@ pub struct BlocksConfigSection {
     pub max_retained_files: Option<u32>,
     /// Optional cold archive directory for evicted rotated block-log segments.
     pub archive_dir: Option<PathBuf>,
+    /// Read-only Spring archive directory or blocks.log for replay from plain genesis.
+    pub genesis_block_log: Option<PathBuf>,
     /// Existing Spring `blocks/` directory mounted strictly read-only (`hybrid` only).
     pub spring_dir: Option<PathBuf>,
     /// Optional Spring `retained_dir` override for read-only Spring segments (`hybrid` only).
@@ -640,8 +642,12 @@ pub struct NodeStorageConfig {
     pub blocks_max_retained_files: Option<u32>,
     /// Optional cold archive directory for evicted block-log segments.
     pub blocks_archive_dir: Option<PathBuf>,
+    /// Refuse plaintext peer sync when replaying from genesis.
+    pub genesis_peer_requires_tls: bool,
     /// Existing Spring `blocks/` directory mounted strictly read-only (`Hybrid` only).
     pub blocks_spring_dir: Option<PathBuf>,
+    /// Optional read-only Spring archive directory or blocks.log for plain genesis replay.
+    pub genesis_block_log: Option<PathBuf>,
     /// Optional Spring `retained_dir` override (`Hybrid` only).
     pub blocks_spring_retained_dir: Option<PathBuf>,
     /// Optional explicit inclusive cutoff block for initial `Hybrid` block-log mount.
@@ -710,6 +716,8 @@ impl Default for NodeStorageConfig {
             blocks_max_retained_files: None,
             blocks_archive_dir: None,
             blocks_spring_dir: None,
+            genesis_block_log: None,
+            genesis_peer_requires_tls: false,
             blocks_spring_retained_dir: None,
             blocks_hybrid_cutoff_block: None,
             ship_format: ShipStorageFormat::Auto,
@@ -738,7 +746,32 @@ impl Default for NodeStorageConfig {
     }
 }
 
+fn select_genesis_archive_source<'a>(
+    genesis_block_log: Option<&'a Path>,
+    spring_dir: Option<&'a Path>,
+) -> Result<Option<&'a Path>> {
+    if let Some(path) = genesis_block_log {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "--genesis-block-log must not be empty"
+        );
+        anyhow::ensure!(
+            spring_dir.is_none(),
+            "select one Spring genesis archive using --genesis-block-log or hybrid [blocks].spring_dir"
+        );
+    }
+    Ok(genesis_block_log.or(spring_dir))
+}
+
 impl NodeStorageConfig {
+    /// Select one read-only source for plain genesis replay, including for caller-built options.
+    pub(crate) fn genesis_archive_source(&self) -> Result<Option<&Path>> {
+        select_genesis_archive_source(
+            self.genesis_block_log.as_deref(),
+            self.blocks_spring_dir.as_deref(),
+        )
+    }
+
     /// Default storage options preserving legacy `NativeV1` empty-directory creation semantics
     /// for callers invoking [`crate::node_runtime::NodeRuntime::start`] directly without explicit
     /// multi-format storage configuration.
@@ -1137,6 +1170,8 @@ pub struct RunCliOverrides {
     pub blocks_max_retained_files: Option<u32>,
     pub blocks_archive_dir: Option<PathBuf>,
     pub blocks_spring_dir: Option<PathBuf>,
+    /// Optional read-only Spring archive directory or blocks.log for plain genesis replay.
+    pub genesis_block_log: Option<PathBuf>,
     pub blocks_spring_retained_dir: Option<PathBuf>,
     pub blocks_hybrid_cutoff_block: Option<u32>,
     pub engine: Option<ConfigEngine>,
@@ -1232,6 +1267,7 @@ impl fmt::Debug for RunCliOverrides {
             .field("blocks_max_retained_files", &self.blocks_max_retained_files)
             .field("blocks_archive_dir", &self.blocks_archive_dir)
             .field("blocks_spring_dir", &self.blocks_spring_dir)
+            .field("genesis_block_log", &self.genesis_block_log)
             .field(
                 "blocks_spring_retained_dir",
                 &self.blocks_spring_retained_dir,
@@ -1343,6 +1379,8 @@ pub struct ResolvedRunOptions {
     pub blocks_max_retained_files: Option<u32>,
     pub blocks_archive_dir: Option<PathBuf>,
     pub blocks_spring_dir: Option<PathBuf>,
+    /// Optional read-only Spring archive directory or blocks.log for plain genesis replay.
+    pub genesis_block_log: Option<PathBuf>,
     pub blocks_spring_retained_dir: Option<PathBuf>,
     pub blocks_hybrid_cutoff_block: Option<u32>,
     pub engine: ConfigEngine,
@@ -1461,6 +1499,8 @@ impl ResolvedRunOptions {
             blocks_max_retained_files: self.blocks_max_retained_files,
             blocks_archive_dir: self.blocks_archive_dir.clone(),
             blocks_spring_dir: self.blocks_spring_dir.clone(),
+            genesis_block_log: self.genesis_block_log.clone(),
+            genesis_peer_requires_tls: self.p2p_pq_tls,
             blocks_spring_retained_dir: self.blocks_spring_retained_dir.clone(),
             blocks_hybrid_cutoff_block: self.blocks_hybrid_cutoff_block,
             ship_format: self.ship_format.into(),
@@ -1523,6 +1563,7 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("blocks_max_retained_files", &self.blocks_max_retained_files)
             .field("blocks_archive_dir", &self.blocks_archive_dir)
             .field("blocks_spring_dir", &self.blocks_spring_dir)
+            .field("genesis_block_log", &self.genesis_block_log)
             .field(
                 "blocks_spring_retained_dir",
                 &self.blocks_spring_retained_dir,
@@ -1645,20 +1686,12 @@ impl fmt::Debug for ResolvedRunOptions {
     }
 }
 
-/// Run resolved and verified a plain Spring genesis, but cannot replay legacy DPoS yet.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "plain Spring legacy genesis parsed and chain_id verified ({chain_id}). Full pre-Savanna legacy DPoS replay from block #1 in antelope-node run requires tasks 2B/2C/2D"
-)]
-pub struct LegacySpringReplayUnavailable {
-    pub chain_id: Checksum256,
-}
-
+/// Returns true for a validated plain legacy genesis and false for a Savanna extension.
 fn check_legacy_spring_genesis_for_run(
     path: &Path,
     spec_path: &Path,
     explicit_chain_id: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
     let json = fs::read_to_string(path)
         .with_context(|| format!("failed reading genesis.json from {}", path.display()))?;
     let document: serde_json::Value =
@@ -1666,7 +1699,7 @@ fn check_legacy_spring_genesis_for_run(
     // Presence of the extension selects Savanna, including an empty object. The existing
     // Savanna resolver validates the section and its finalizers.
     if document.get("savanna").is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let spec = ChainSpec::from_toml_file(spec_path)
         .with_context(|| format!("failed to load chain spec from {}", spec_path.display()))?;
@@ -1675,12 +1708,9 @@ fn check_legacy_spring_genesis_for_run(
             Checksum256::from_str(id).with_context(|| format!("invalid --chain-id hex '{id}'"))
         })
         .transpose()?;
-    let legacy = crate::genesis::resolve_legacy_spring_genesis(&json, &spec, explicit_chain_id)
+    crate::genesis::resolve_legacy_spring_genesis(&json, &spec, explicit_chain_id)
         .with_context(|| format!("failed parsing genesis.json {}", path.display()))?;
-    Err(LegacySpringReplayUnavailable {
-        chain_id: legacy.chain_id,
-    }
-    .into())
+    Ok(true)
 }
 
 /// Merges an optional TOML [`NodeConfigFile`] with explicit CLI overrides (`CLI > config > defaults`).
@@ -1833,6 +1863,8 @@ pub fn resolve_run_options(
         .or(cfg.blocks.max_retained_files);
     let blocks_archive_dir = non_empty_path(cli.blocks_archive_dir.or(cfg.blocks.archive_dir));
     let blocks_spring_dir = non_empty_path(cli.blocks_spring_dir.or(cfg.blocks.spring_dir));
+    let genesis_block_log = cli.genesis_block_log.or(cfg.blocks.genesis_block_log);
+    select_genesis_archive_source(genesis_block_log.as_deref(), blocks_spring_dir.as_deref())?;
     let blocks_spring_retained_dir = non_empty_path(
         cli.blocks_spring_retained_dir
             .or(cfg.blocks.spring_retained_dir),
@@ -2071,11 +2103,16 @@ pub fn resolve_run_options(
     );
 
     let chain_id = cli.chain_id.or(cfg.chain.chain_id);
-    if let Some(path) = &genesis_json
-        && genesis_finalizer_keys.is_empty()
-    {
-        check_legacy_spring_genesis_for_run(path, &spec, chain_id.as_deref())?;
-    }
+    let plain_genesis = match &genesis_json {
+        Some(path) if genesis_finalizer_keys.is_empty() => {
+            check_legacy_spring_genesis_for_run(path, &spec, chain_id.as_deref())?
+        }
+        _ => false,
+    };
+    anyhow::ensure!(
+        genesis_block_log.is_none() || plain_genesis,
+        "--genesis-block-log / [blocks].genesis_block_log requires a plain Spring genesis without Savanna finalizer keys"
+    );
 
     Ok(ResolvedRunOptions {
         spec,
@@ -2105,6 +2142,7 @@ pub fn resolve_run_options(
         blocks_max_retained_files,
         blocks_archive_dir,
         blocks_spring_dir,
+        genesis_block_log,
         blocks_spring_retained_dir,
         blocks_hybrid_cutoff_block,
         engine: cli
@@ -4824,17 +4862,12 @@ trace_history_debug_mode = true
             ..RunCliOverrides::default()
         };
         for explicit in [None, Some(chain_id.to_string())] {
-            let err = resolve_run_options(None, options(explicit)).unwrap_err();
+            let resolved = resolve_run_options(None, options(explicit.clone())).unwrap();
             assert_eq!(
-                err.downcast_ref::<LegacySpringReplayUnavailable>()
-                    .unwrap()
-                    .chain_id,
-                chain_id
+                resolved.genesis_json.as_deref(),
+                Some(genesis_path.as_path())
             );
-            assert!(
-                err.to_string()
-                    .contains("pre-Savanna legacy DPoS replay from block #1")
-            );
+            assert_eq!(resolved.chain_id, explicit);
         }
         let err = resolve_run_options(None, options(Some(wrong.clone()))).unwrap_err();
         assert!(format!("{err:#}").contains("explicit --chain-id"));
@@ -4842,6 +4875,97 @@ trace_history_debug_mode = true
         fs::write(&spec_path, spec_toml.replace(&chain_id.to_string(), &wrong)).unwrap();
         let err = resolve_run_options(None, options(Some(chain_id.to_string()))).unwrap_err();
         assert!(format!("{err:#}").contains("spec.chain_id"));
+    }
+
+    #[test]
+    fn genesis_archive_cli_and_toml_require_plain_genesis_and_one_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let genesis_path = temp.path().join("genesis.json");
+        let spec_path = temp.path().join("chain.toml");
+        let plain = crate::genesis::ALCOR_TESTNET_LEGACY_GENESIS_JSON;
+        fs::write(&genesis_path, plain).unwrap();
+        fs::write(
+            &spec_path,
+            include_str!("../../../../specs/alcor-testnet.toml"),
+        )
+        .unwrap();
+        let cli = || RunCliOverrides {
+            spec: Some(spec_path.clone()),
+            genesis_json: Some(genesis_path.clone()),
+            ..RunCliOverrides::default()
+        };
+        let file = || {
+            toml::from_str::<NodeConfigFile>(
+                "[blocks]\ngenesis_block_log = 'from-toml'\n[p2p]\npq_tls = true",
+            )
+            .unwrap()
+        };
+        let via_toml = resolve_run_options(Some(file()), cli())
+            .unwrap()
+            .storage_config();
+        assert_eq!(
+            via_toml.genesis_block_log.as_deref(),
+            Some(Path::new("from-toml"))
+        );
+        assert!(via_toml.genesis_peer_requires_tls);
+        let mut options = cli();
+        options.genesis_block_log = Some("from-cli/blocks.log".into());
+        options.p2p_pq_tls = Some(false);
+        let via_cli = resolve_run_options(Some(file()), options)
+            .unwrap()
+            .storage_config();
+        assert_eq!(
+            via_cli.genesis_block_log.as_deref(),
+            Some(Path::new("from-cli/blocks.log"))
+        );
+        assert!(!via_cli.genesis_peer_requires_tls);
+        let mut hybrid = cli();
+        hybrid.blocks_spring_dir = Some("hybrid-source".into());
+        hybrid.blocks_format = Some(ConfigStorageFormat::Hybrid);
+        let resolved = resolve_run_options(None, hybrid.clone())
+            .unwrap()
+            .storage_config();
+        assert_eq!(
+            resolved.blocks_spring_dir.as_deref(),
+            Some(Path::new("hybrid-source"))
+        );
+        assert!(
+            resolve_run_options(Some(file()), hybrid)
+                .unwrap_err()
+                .to_string()
+                .contains("select one")
+        );
+        let invalid_runtime = NodeStorageConfig {
+            genesis_block_log: Some("first".into()),
+            blocks_spring_dir: Some("second".into()),
+            ..NodeStorageConfig::default()
+        };
+        assert!(invalid_runtime.genesis_archive_source().is_err());
+        let mut missing = cli();
+        missing.genesis_json = None;
+        assert!(
+            resolve_run_options(Some(file()), missing)
+                .unwrap_err()
+                .to_string()
+                .contains("requires a plain Spring genesis")
+        );
+        let mut savanna_keys = cli();
+        savanna_keys.genesis_finalizer_keys = vec!["key".into()];
+        assert!(
+            resolve_run_options(Some(file()), savanna_keys)
+                .unwrap_err()
+                .to_string()
+                .contains("requires a plain Spring genesis")
+        );
+        let mut extended: serde_json::Value = serde_json::from_str(plain).unwrap();
+        extended["savanna"] = serde_json::json!({});
+        fs::write(&genesis_path, extended.to_string()).unwrap();
+        assert!(
+            resolve_run_options(Some(file()), cli())
+                .unwrap_err()
+                .to_string()
+                .contains("requires a plain Spring genesis")
+        );
     }
 
     #[test]
