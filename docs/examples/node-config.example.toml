@@ -76,6 +76,35 @@ peers = [
 # Isolate specific BP peer IPs or IPv4/IPv6 CIDR ranges from outbound packed_transaction gossip:
 # tx_isolated_peers = ["203.0.113.10", "198.51.100.0/24"]
 
+# Private producer peering is opt-in. These example settings belong to [p2p].
+# Use "prefer" to keep Spring-compatible peers on the ordinary listener and pinned links.
+# bp_auth_mode = "prefer"
+# bp_listen = "0.0.0.0:19876"   # Separate listener always requires mutual BP authentication.
+
+# [p2p.bp_peering]
+# enabled = true
+# sentry_cert_path = "/etc/antelope/examplebp-sentry-17.cert"
+# sentry_peering_key_path = "/etc/antelope/sentry-17.key"
+# bp_mesh_tx_policy = "validated_only"
+# allow_private_cidrs = []       # For a local-only test, ["127.0.0.1/32"].
+# deny_cidrs = []
+# deny_producers = []
+# max_dynamic_peers = 21
+# churn_cooldown_secs = 600
+# migration_verify_timeout_secs = 30
+# drain_timeout_secs = 15
+# dns_recheck_interval_secs = 300
+# schedule_exit_grace_secs = 600
+# key_rotation_secs = 86400
+# envelope_ttl_secs = 86400
+
+# [[p2p.bp_peering.advertise_endpoints]]
+# addr = "sentry.example.net:19876"  # Replace with this sentry's reachable endpoint.
+# role = "sentry"
+# priority = 0
+# region_hint = "eu-fra"
+# bp_auth_required = true
+
 [http]
 listen = "127.0.0.1:8888"
 enable_admin_snapshot_api = false

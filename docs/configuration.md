@@ -96,6 +96,60 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 
 **Linux host TCP tuning:** Under Linux CUBIC, set `net.ipv4.tcp_slow_start_after_idle = 0` — or switch to BBR (`net.core.default_qdisc = fq` and `net.ipv4.tcp_congestion_control = bbr`, which is unaffected by `tcp_slow_start_after_idle`). Otherwise CUBIC shrinks a peer connection's congestion window after idling past RTO, adding slow-start ramp-up delay when a large block arrives after quiet intervals — especially on dedicated block-only (`:blk` or `tx_isolated_peers` / `suppress_tx_gossip`) BP-to-BP links lacking continuous transaction chatter.
 
+### Private producer peering
+
+Use private peering to let a producer's sentry authenticate with a disposable key and exchange its TCP endpoints with other eligible sentries. The node reads the active and pending producer authorities from its chain state. It accepts a delegated certificate when the issuer keys meet the weighted threshold of **one** of those authorities. Both sentries also prove possession of their delegated keys on the live connection. The handshake and certificate signatures bind the full chain ID.
+
+Set `[p2p].bp_auth_mode` to `"off"` (default), `"prefer"`, or `"required"`. The setting applies to the ordinary listener and operator-pinned outbound peers. With `prefer`, a Spring peer can continue ordinary block and vote exchange. A required listener admits only peers that complete mutual authentication. Set `[p2p].bp_listen` to a separate socket address for a dedicated required listener. A dedicated sentry may omit `[p2p].listen`. Static `[p2p].peers` supply the initial route to other sentries and stay under operator control through migrations.
+
+#### Issue the sentry credential
+
+On the sentry, generate its disposable key in a new provider file. Give the offline issuer the printed public key.
+
+```sh
+umask 077
+antelope-node keygen --type k1 --provider-out ./sentry-17.key
+```
+
+On the offline signing host, set `CHAIN_ID` to the intended chain's full 64-character hexadecimal ID and `SENTRY_PUBLIC_KEY` to that public key. This example delegates for the synthetic producer `examplebp` and advances its revocation floor to 17.
+
+```sh
+antelope-node bp-peering sign-cert \
+  --chain-id "$CHAIN_ID" --producer examplebp \
+  --sentry-pubkey "$SENTRY_PUBLIC_KEY" --cert-seq 17 \
+  --revoked-before-seq 17 --valid-days 30 \
+  --issuer-key-file /offline/keys/examplebp-issuer.key \
+  --out ./examplebp-sentry-17.cert
+```
+
+Repeat `--issuer-key-file` for each distinct key needed to satisfy the threshold (up to eight). Each file holds one private key or one provider entry. The signer accepts K1, R1 and Ed25519 authority and sentry keys. The Ed25519 file format is `ed25519-priv:<32-byte seed in hex>` and its public form is `PUB_ED_<32-byte key in hex>`. The CLI writes a new binary certificate, with a default lifetime of 90 days and a maximum of 365 days. Install that certificate beside the matching disposable key on the sentry. Keep the issuer key files on the offline host.
+
+Certificate sequences are positive and increase when credentials change. A floor of 17 invalidates **all** this producer's certificates below 17, including certificates on other sentries. Coordinate their rollout first. Sequence and revocation state survive restart in the node data directory.
+
+#### Publish and migrate endpoints
+
+Under `[p2p.bp_peering]`, enable encrypted announcements and dynamic connections with `enabled = true` and supply the credential paths. Configure up to eight `[[p2p.bp_peering.advertise_endpoints]]` entries. Each needs `addr = "host:port"`, or an IPv4 or bracketed IPv6 socket. Optional fields are `role` (`producer`, `sentry`, `finalizer`, `backup_sentry`), `priority` (0–255, lower first), `region_hint` (up to eight printable non-space ASCII bytes) and `bp_auth_required` (true). The default role is `sentry` and the default priority is 0. The sender encrypts endpoints for eligible producers whose peering encryption keys it has learned. Each producer has one current recipient encryption key and a monotonic announcement sequence. Designate one publishing instance per producer identity when advertising several sentry addresses. Membership comes from the active and pending schedules. Authentication, endpoint exchange and topology reports are independently configured.
+
+| `[p2p.bp_peering]` field | Default | Operator use |
+| --- | --- | --- |
+| `enabled` | `false` | Publish and receive signed, encrypted endpoint announcements and run the outbound reconciler. |
+| `sentry_cert_path`, `sentry_peering_key_path` | unset | Binary certificate and matching local private-key file. Required for BP authentication. |
+| `advertise_endpoints` | empty | Endpoints to publish privately. |
+| `allow_private_cidrs`, `deny_cidrs` | empty | Allow specified LAN ranges or exclude address ranges from dynamic dials. Deny rules take precedence. DNS names are checked after resolution and on each reconnect. |
+| `deny_producers` | empty | Exclude the listed producer account names from BP peering. |
+| `bp_mesh_tx_policy` | `"validated_only"` | Use `"blocks_and_votes_only"` to suppress transaction relay on authenticated BP links. |
+| `max_dynamic_peers` | 21 | Maximum producers with managed connections (1–64). A migration temporarily overlaps two connections for one producer. |
+| `churn_cooldown_secs` | 600 | Minimum time between successful dynamic rotations (1–86,400 seconds). |
+| `migration_verify_timeout_secs` | 30 | Allow 1–300 seconds for a candidate to authenticate, answer a matched keepalive and demonstrate chain health. |
+| `drain_timeout_secs` | 15 | Local cap on retiring a healthy primary after a successful handoff (0–300 seconds). The publisher may request a shorter drain. |
+| `dns_recheck_interval_secs` | 300 | Refresh the preferred destination of a healthy connection (1–86,400 seconds). |
+| `schedule_exit_grace_secs` | 600 | Upper limit on retaining managed connection state after membership exit (0–86,400 seconds). Private traffic always requires current authorization. |
+| `key_rotation_secs`, `envelope_ttl_secs` | 86,400 each | Rotation of ephemeral X25519 peering keys and lifetime of announcements (1–604,800 seconds each). Certificate expiration can shorten publication lifetime. |
+
+For rotation on Unix, update the TOML credential paths or advertised endpoints, then send `SIGHUP` to the running node that loaded that file. A new credential must name the same producer, satisfy a current authority and advance its certificate sequence. The node checks the new key and certificate before replacing the running identity. Restart to change listeners, filters or connection policy. A recipient dials the highest-priority eligible endpoint, checks the expected producer and connection health, then drains its previous managed session. An unsuccessful address migration leaves the working primary available. When a signed update requires blocks-and-votes-only on the **same socket address**, the node closes the existing managed session and reconnects with that restriction before resuming traffic.
+
+Read `GET /v1/monitor/bp_peering` on the monitor listener. It returns `{"enabled":false}` when the service is off. When running, `encrypted_peering` indicates whether endpoint exchange is enabled. The response reports `verified_sessions`, `healthy_outbound`, `dynamic_peers`, `known_recipient_keys`, `accepted_envelopes`, `announcements` and `membership_epoch`. These aggregates let an operator check discovery and migration without exposing endpoint addresses, certificate bytes or keys. For example, a positive `verified_sessions` count with zero `dynamic_peers` can describe a healthy pinned connection while the node waits for an eligible advertisement.
+
 ### `[topology]`
 
 Set `enabled = true` on a full node to receive, verify and relay signed topology reports on existing P2P connections. Both endpoints must advertise `+topo1`. An observer needs no signing keys. Ordinary Spring connections continue to exchange their usual blocks, votes and keepalives.
