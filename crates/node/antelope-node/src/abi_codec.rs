@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use antelope_crypto::sha256;
+use antelope_crypto::{alcor_strings, sha256};
 use antelope_primitives::{Checksum256, Name, TimingSpec};
 use rs_abieos::{
     AbiHandle, Abieos, BlockTimestampConfig, CodecLimits, CodecOptions, KeyFormatConfig,
@@ -321,8 +321,19 @@ impl AbiSchema {
                 }
                 return;
             }
+            // `rs_abieos` prints Alcor `EM` keys as `PUB_EM_0x` + the compressed point;
+            // alcor-chain's Spring prints the uncompressed point without `0x`.
+            "public_key" => {
+                if let Value::String(key) = value
+                    && let Some(body) = key.strip_prefix("PUB_EM_")
+                    && let Ok(compressed) = alcor_strings::parse_em_public_key_body(body)
+                {
+                    *key = format!("PUB_EM_{}", alcor_strings::em_public_key_body(&compressed));
+                }
+                return;
+            }
             // Built-ins that need no post-normalization (`string`, `name`, `asset`,
-            // `public_key`, `signature`, `block_timestamp_type`, small ints, etc.).
+            // `signature`, `block_timestamp_type`, small ints, etc.).
             "bool"
             | "int8"
             | "uint8"
@@ -340,7 +351,6 @@ impl AbiSchema {
             | "block_timestamp_type"
             | "name"
             | "string"
-            | "public_key"
             | "private_key"
             | "signature"
             | "symbol"
