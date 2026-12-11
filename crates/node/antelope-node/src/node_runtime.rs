@@ -15139,7 +15139,7 @@ async fn run_outbound_p2p_session(
             .load(Ordering::Acquire)
             .then_some(peer_hs.fork_db_root_num),
     );
-    topology.negotiate(outbound_peer_id, &peer_hs);
+    topology.negotiate(outbound_peer_id, &peer_hs).await;
     let vote_peer = VotePeer::outbound(peer_addr, outbound_peer_id, vote_control.clone());
     let mut tx_shutdown = shutdown_rx.clone();
 
@@ -15285,7 +15285,7 @@ async fn run_outbound_p2p_session(
                     None => tx_open = false,
                 },
                 frame = topology_out.next_frame() => {
-                    if tx_half.send_raw_frame(&frame, timeout).await.is_err() { break; }
+                    if tx_half.send_raw_frame(&frame.bytes, timeout).await.is_err() { break; }
                 }
             }
         }
@@ -16194,7 +16194,7 @@ async fn run_outbound_p2p_session(
                 }
                 // A re-handshake may switch the connection between transaction-only and blocks
                 // (PRR-048): stop or resume syncing from it and serving its block requests.
-                topology.negotiate(outbound_peer_id, &hs);
+                topology.negotiate(outbound_peer_id, &hs).await;
                 let blocks = !is_transactions_only_address(&hs.p2p_address);
                 sync_server.set_blocks_connection(blocks);
                 sync_server.set_peer_fork_db_root(hs.fork_db_root_num);
@@ -16301,10 +16301,10 @@ async fn run_outbound_p2p_session(
                     }
                 } else {
                     // Pong matching our keepalive ping -> record live RTT, do NOT bounce back.
-                    if let Some((elapsed_us, net_us)) = pending_ping_org.finish(&tm) {
+                    if let Some(elapsed_us) = pending_ping_org.finish(&tm) {
                         telemetry.peer_rtt(peer_addr, elapsed_us / 1_000);
                         if let (Some(service), Some(label)) = (&topology_service, topology_label) {
-                            service.keepalive(label, net_us);
+                            service.keepalive(label, elapsed_us);
                         }
                     }
                 }

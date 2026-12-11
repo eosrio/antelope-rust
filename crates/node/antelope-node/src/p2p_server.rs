@@ -3379,8 +3379,7 @@ struct FrameReader {
     max_frame_bytes: usize,
     hdr: [u8; 4],
     hdr_pos: usize,
-    payload: Vec<u8>,
-    payload_pos: usize,
+    body: crate::p2p::FrameBody,
     /// `true` once the header of the current frame is complete.
     in_body: bool,
     /// Deadline of the current stage (header or body) and the timeout it was derived from.
@@ -3394,8 +3393,7 @@ impl FrameReader {
             max_frame_bytes,
             hdr: [0u8; 4],
             hdr_pos: 0,
-            payload: Vec::new(),
-            payload_pos: 0,
+            body: Default::default(),
             in_body: false,
             deadline: None,
         }
@@ -3403,8 +3401,7 @@ impl FrameReader {
 
     fn reset(&mut self) {
         self.hdr_pos = 0;
-        self.payload = Vec::new();
-        self.payload_pos = 0;
+        self.body = Default::default();
         self.in_body = false;
         self.deadline = None;
     }
@@ -3453,40 +3450,18 @@ impl FrameReader {
                     max: self.max_frame_bytes,
                 });
             }
-            self.payload = vec![0u8; len];
-            self.payload_pos = 0;
             self.in_body = true;
             self.deadline = Some((tokio::time::Instant::now() + body_timeout, body_timeout));
         }
         let (deadline, timeout) = *self
             .deadline
             .get_or_insert_with(|| (tokio::time::Instant::now() + body_timeout, body_timeout));
-        while self.payload_pos < self.payload.len() {
-            let n = match tokio::time::timeout_at(
-                deadline,
-                self.reader.read(&mut self.payload[self.payload_pos..]),
-            )
+        let len = u32::from_le_bytes(self.hdr) as usize;
+        let result = tokio::time::timeout_at(deadline, self.body.read(&mut self.reader, len))
             .await
-            {
-                Ok(Ok(0)) => {
-                    self.reset();
-                    return Err(P2pError::Closed);
-                }
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    self.reset();
-                    return Err(P2pError::Io(e));
-                }
-                Err(_) => {
-                    self.reset();
-                    return Err(P2pError::Timeout(timeout));
-                }
-            };
-            self.payload_pos += n;
-        }
-        let payload = std::mem::take(&mut self.payload);
+            .unwrap_or(Err(P2pError::Timeout(timeout)));
         self.reset();
-        Ok(payload)
+        result
     }
 }
 
@@ -4325,6 +4300,17 @@ async fn handle_peer_connection(
     // shutting down after draining any final `GoAway`), exit immediately without flushing stale
     // low-priority frames. A `time_message` ping goes out every keepalive interval, as Spring
     // does, so the peer's heartbeat check never closes a quiet but healthy connection.
+    // Inbound TCP source ports are ephemeral. An operator may explicitly pin the
+    // kernel-reported source IP of a dedicated producer peer. Handshake claims are ignored.
+    let inbound_rtt = registry.topology_transport().and_then(|service| {
+        let label = service.peer_label(&peer_addr.ip().to_canonical().to_string())?;
+        Some((
+            Arc::clone(service),
+            label,
+            Arc::new(PendingKeepalive::default()),
+        ))
+    });
+    let writer_rtt = inbound_rtt.clone();
     let (mut topology, mut topology_out) = TopologySession::new(
         registry
             .topology_transport()
@@ -4369,13 +4355,20 @@ async fn handle_peer_connection(
                         continue;
                     }
                     let ts = now_ns();
+                    if let Some((service, label, pending)) = &writer_rtt
+                        && pending.begin(ts) {
+                        service.keepalive_missed(*label);
+                    }
                     let ping = NetMessage::Time(TimeMessage { org: 0, rec: 0, xmt: ts, dst: 0 });
                     match encode_net_message_frame(&ping, DEFAULT_MAX_FRAME_BYTES) {
                         Some(frame) => OutFrame::from(frame),
                         None => continue,
                     }
                 }
-                frame = topology_out.next_frame() => OutFrame::from(frame),
+                frame = topology_out.next_frame() => {
+                    if write_frame_timed(&mut writer, &frame.bytes, write_timeout).await.is_err() { break; }
+                    continue;
+                }
             };
 
             // The frame (and its queue charge) is released once written.
@@ -4514,14 +4507,6 @@ async fn handle_peer_connection(
         let receipt_us =
             (tag == Some(7) && registry.topology_transport().is_some()).then(|| now_ns() / 1_000);
 
-        if tag == Some(15) {
-            if !topology.receive(&payload) {
-                registry.record_misbehavior_disconnect();
-                break;
-            }
-            continue;
-        }
-
         // Blocks of the sync range we asked this peer for are not rate limited (Spring has no
         // per-peer message limit, and our own apply rate may exceed it while syncing); each
         // block number of the range is exempt once, in increasing order, so a peer cannot use
@@ -4563,6 +4548,16 @@ async fn handle_peer_connection(
             )
             .await;
             break;
+        }
+
+        // Every report pays the ordinary peer message charge above. Negotiated
+        // sessions additionally apply their independent topology-specific bucket.
+        if tag == Some(15) {
+            if !topology.receive(&payload) {
+                registry.record_misbehavior_disconnect();
+                break;
+            }
+            continue;
         }
 
         // Like Spring `connection::process_next_block_message`, look at the block header alone
@@ -4708,6 +4703,7 @@ async fn handle_peer_connection(
                         // without clobbering dynamic `set_peer_gossip_policy` overrides.
                         registry.tighten_tx_suppression(id);
                     }
+                    topology.negotiate(id, &hs).await;
                     peer_control.set_peer_head(hs.fork_db_head_num);
                     // A re-handshake may switch the connection between transaction-only and
                     // blocks: start or stop syncing from it, serving its block requests and
@@ -4886,9 +4882,7 @@ async fn handle_peer_connection(
                             &config,
                         ));
                     }
-                }
-                if let Some(id) = peer_id {
-                    topology.negotiate(id, &hs);
+                    topology.negotiate(id, &hs).await;
                 }
             }
             NetMessage::GoAway(_) => break,
@@ -4908,6 +4902,10 @@ async fn handle_peer_connection(
                     {
                         break;
                     }
+                } else if let Some((service, label, pending)) = &inbound_rtt
+                    && let Some(elapsed_us) = pending.finish(&tm)
+                {
+                    service.keepalive(*label, elapsed_us);
                 }
             }
             _ if peer_id.is_none() => {

@@ -152,7 +152,8 @@ finality_data_history = true
 # sign_with = "producer_block_key"
 # reporter = "myproducer"
 # [topology.peer_labels]
-# "peer.example:9876" = "otherbp"   # Exact configured outbound address, locally attributed
+# "peer.example:9876" = "otherbp"   # Exact configured outbound endpoint
+# "192.0.2.17" = "otherbp"          # Dedicated source IP of this inbound producer
 # [topology.schedule_optimizer]
 # min_improvement_bps = 1000
 # min_abs_saving_ms = 150

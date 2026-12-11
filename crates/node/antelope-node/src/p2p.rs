@@ -23,7 +23,7 @@ use antelope_primitives::{
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -1407,16 +1407,12 @@ impl P2pClient {
             });
         }
 
-        let mut payload = vec![0u8; len];
-        match tokio::time::timeout(read_timeout, self.stream.read_exact(&mut payload)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(P2pError::Closed);
-            }
-            Ok(Err(e)) => return Err(P2pError::Io(e)),
-            Err(_) => return Err(P2pError::Timeout(read_timeout)),
-        }
-
+        let payload = tokio::time::timeout(
+            read_timeout,
+            FrameBody::default().read(&mut self.stream, len),
+        )
+        .await
+        .map_err(|_| P2pError::Timeout(read_timeout))??;
         Ok(NetMessage::decode_payload(&payload)?)
     }
 
@@ -1432,8 +1428,7 @@ impl P2pClient {
                 max_frame_bytes: self.max_frame_bytes,
                 hdr_buf: [0u8; 4],
                 hdr_pos: 0,
-                payload_buf: Vec::new(),
-                payload_pos: 0,
+                body: FrameBody::default(),
             },
             P2pWriteHalf {
                 writer,
@@ -1580,6 +1575,60 @@ impl P2pClient {
     }
 }
 
+/// Payload reader shared by inbound, outbound and pre-handshake connections.
+/// The caller already checked the global frame ceiling. Larger frames must also pass
+/// the variant-specific ceiling before we allocate space for their payload.
+#[derive(Default)]
+pub(crate) struct FrameBody {
+    tag_prefix: [u8; 5], // maximum FC varuint32 tag length
+    payload: Vec<u8>,
+    pos: usize,
+}
+
+impl FrameBody {
+    /// Retains progress across cancellation, including partial tag prefixes.
+    pub(crate) async fn read(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        len: usize,
+    ) -> Result<Vec<u8>, P2pError> {
+        use crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES;
+        if self.payload.is_empty() {
+            if len > MAX_TOPOLOGY_REPORT_BYTES {
+                loop {
+                    if let Some((tag, _)) =
+                        NetMessage::peek_payload_tag(&self.tag_prefix[..self.pos])
+                    {
+                        if tag == 15 {
+                            return Err(P2pError::FrameTooLarge {
+                                len,
+                                max: MAX_TOPOLOGY_REPORT_BYTES,
+                            });
+                        }
+                        break;
+                    }
+                    let n = reader.read(&mut self.tag_prefix[self.pos..]).await?;
+                    if n == 0 {
+                        return Err(P2pError::Closed);
+                    }
+                    self.pos += n;
+                }
+            }
+            self.payload.resize(len, 0);
+            self.payload[..self.pos].copy_from_slice(&self.tag_prefix[..self.pos]);
+        }
+        while self.pos < len {
+            let n = reader.read(&mut self.payload[self.pos..]).await?;
+            if n == 0 {
+                return Err(P2pError::Closed);
+            }
+            self.pos += n;
+        }
+        self.pos = 0;
+        Ok(std::mem::take(&mut self.payload))
+    }
+}
+
 /// Cancel-safe, timeout-resumable reader half of a split [`P2pClient`].
 ///
 /// Stores partial header/payload progress inside the struct so that a `P2pError::Timeout` or
@@ -1589,8 +1638,7 @@ pub struct P2pReadHalf {
     max_frame_bytes: usize,
     hdr_buf: [u8; 4],
     hdr_pos: usize,
-    payload_buf: Vec<u8>,
-    payload_pos: usize,
+    body: FrameBody,
 }
 
 impl P2pReadHalf {
@@ -1633,37 +1681,17 @@ impl P2pReadHalf {
         let len = u32::from_le_bytes(self.hdr_buf) as usize;
         if len == 0 || len > self.max_frame_bytes {
             self.hdr_pos = 0;
-            self.payload_buf.clear();
-            self.payload_pos = 0;
+            self.body = FrameBody::default();
             return Err(P2pError::FrameTooLarge {
                 len,
                 max: self.max_frame_bytes,
             });
         }
 
-        if self.payload_buf.len() != len {
-            self.payload_buf.resize(len, 0);
-            self.payload_pos = 0;
-        }
-
-        while self.payload_pos < len {
-            let n = match tokio::time::timeout_at(
-                deadline,
-                self.reader.read(&mut self.payload_buf[self.payload_pos..]),
-            )
+        let payload = tokio::time::timeout_at(deadline, self.body.read(&mut self.reader, len))
             .await
-            {
-                Ok(Ok(0)) => return Err(P2pError::Closed),
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(P2pError::Io(e)),
-                Err(_) => return Err(P2pError::Timeout(read_timeout)),
-            };
-            self.payload_pos += n;
-        }
-
-        let payload = std::mem::take(&mut self.payload_buf);
+            .map_err(|_| P2pError::Timeout(read_timeout))??;
         self.hdr_pos = 0;
-        self.payload_pos = 0;
         Ok(payload)
     }
 }
@@ -2117,6 +2145,55 @@ mod tests {
     /// The tag peek reports how many bytes the tag took, so the body is sliced after the tag
     /// as it was encoded (a non-canonical tag is longer than one byte), and a decoded block is
     /// re-packed canonically whatever lengths the wire used.
+    #[tokio::test]
+    async fn frame_body_observes_topology_and_ordinary_size_boundaries() {
+        use crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES as LIMIT;
+        let mut body = FrameBody::default();
+        let mut bytes = vec![0x31; LIMIT];
+        bytes[0] = 15;
+        assert_eq!(
+            body.read(&mut bytes.as_slice(), LIMIT).await.unwrap(),
+            bytes
+        );
+
+        // At the next byte above the limit, receiving just the tag settles the
+        // frame size decision, whether FC encoded it in one or two bytes.
+        for mut tag in [&[15][..], &[0x8f, 0][..]] {
+            assert!(matches!(
+                body.read(&mut tag, LIMIT + 1).await,
+                Err(P2pError::FrameTooLarge { len, max: LIMIT }) if len == LIMIT + 1
+            ));
+            assert_eq!(body.payload.capacity(), 0);
+            body = FrameBody::default();
+        }
+
+        bytes[0] = 7;
+        bytes.push(0x42);
+        assert_eq!(
+            body.read(&mut bytes.as_slice(), LIMIT + 1).await.unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_body_resumes_partial_fc_tag_and_partial_body() {
+        let len = crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES + 1;
+        let (mut write, mut read) = tokio::io::duplex(len);
+        let mut body = FrameBody::default();
+        let mut bytes = vec![0x42; len];
+        bytes[..2].copy_from_slice(&[0x87, 0]); // Spring-compatible encoding of signed_block
+        for part in [&bytes[..1], &bytes[1..12]] {
+            write.write_all(part).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = body.read(&mut read, len) => panic!("partial frame unexpectedly finished"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        write.write_all(&bytes[12..]).await.unwrap();
+        assert_eq!(body.read(&mut read, len).await.unwrap(), bytes);
+    }
+
     #[test]
     fn peek_payload_tag_reports_the_encoded_tag_length_and_blocks_repack_canonically() {
         assert_eq!(NetMessage::peek_payload_tag(&[7, 1, 2]), Some((7, 1)));

@@ -112,6 +112,10 @@ fn direct(m: &&PeerEdgeMetric) -> bool {
         && m.rtt_p95_ms >= m.rtt_p50_ms
 }
 
+fn rtts_agree(a: u16, b: u16) -> bool {
+    a.abs_diff(b) <= 15.max(a.min(b) / 4)
+}
+
 fn penalized(ms: u16) -> u16 {
     ms.saturating_add(15.max(ms / 4)).min(UNKNOWN - 1)
 }
@@ -124,14 +128,30 @@ fn observe(ab: Option<&PeerEdgeMetric>, ba: Option<&PeerEdgeMetric>) -> Option<S
                 left.rtt_p50_ms.min(right.rtt_p50_ms),
                 left.rtt_p50_ms.max(right.rtt_p50_ms),
             );
-            let agrees = hi - lo <= 15.max(lo / 4);
+            let medians_agree = rtts_agree(lo, hi);
+            let p50 = if medians_agree {
+                lo + (hi - lo) / 2
+            } else {
+                hi
+            };
+            let tails_agree = rtts_agree(left.rtt_p95_ms, right.rtt_p95_ms);
+            let loss_pair = known(left.loss_bps).zip(known(right.loss_bps));
+            // Loss is in basis points. Use the relative tolerance without the
+            // millisecond floor: a positive loss needs support from both peers.
+            let losses_agree = loss_pair.is_some_and(|(a, b)| a.abs_diff(b) <= a.min(b) / 4);
+            let agrees = medians_agree && tails_agree && losses_agree;
             Some(Sample {
-                p50: if agrees { lo + (hi - lo) / 2 } else { hi },
-                p95: left.rtt_p95_ms.max(right.rtt_p95_ms),
+                p50,
+                // The lower corroborated tail and loss are supported by both
+                // directions. A lone high value cannot create a worst-hop saving.
+                // Keep upper values visible for disputed links, which cannot vote.
+                p95: if agrees {
+                    p50.max(left.rtt_p95_ms.min(right.rtt_p95_ms))
+                } else {
+                    left.rtt_p95_ms.max(right.rtt_p95_ms)
+                },
                 jitter: known(left.jitter_ms).max(known(right.jitter_ms)),
-                loss: known(left.loss_bps)
-                    .zip(known(right.loss_bps))
-                    .map(|(a, b)| a.max(b)),
+                loss: loss_pair.map(|(a, b)| if agrees { a.min(b) } else { a.max(b) }),
                 status: if agrees {
                     Evidence::Corroborated
                 } else {
@@ -214,7 +234,11 @@ fn record_epoch(
             h.prop_p95.push(v);
         }
         if let Some(sample) = observe(left, right) {
-            if let (Evidence::AsymmetricOutlier, Some(a), Some(b)) = (sample.status, left, right) {
+            // The RFC strike is for a low median claim. Tail/loss disagreement
+            // makes the hop ineligible without assigning blame to either side.
+            if let (Some(a), Some(b)) = (left.filter(direct), right.filter(direct))
+                && !rtts_agree(a.rtt_p50_ms, b.rtt_p50_ms)
+            {
                 let low = if a.rtt_p50_ms < b.rtt_p50_ms {
                     key.0
                 } else {
@@ -1375,6 +1399,60 @@ mod tests {
         let rec = advisor.recommend(&partial, &current, 200, 120).unwrap();
         assert_eq!(rec.status, AdvisorStatus::InsufficientEvidence);
         assert!(rec.savings.is_none());
+    }
+
+    #[test]
+    fn tail_and_loss_require_bilateral_support_even_with_fresh_matching_medians() {
+        let names = schedule(4);
+        let samples = |epoch, tail: (u16, u16), loss: (u16, u16)| {
+            let mut data = reports(&names, epoch, |_, _| Some(80));
+            for r in &mut data {
+                for e in &mut r.edges {
+                    if pair(r.reporter, e.peer_producer) == (Name(1), Name(2)) {
+                        (e.rtt_p95_ms, e.loss_bps) = if r.reporter == Name(1) {
+                            (tail.0, loss.0)
+                        } else {
+                            (tail.1, loss.1)
+                        };
+                    }
+                }
+            }
+            data
+        };
+        let recommend = |graph: &TopologyMap, min_abs_saving_ms| {
+            ScheduleAdvisor::new(AdvisorConfig {
+                hysteresis_epochs: 1,
+                min_abs_saving_ms,
+                ..Default::default()
+            })
+            .recommend(graph, &names, 200, 120)
+            .unwrap()
+        };
+        for (tail, loss) in [((250, 80), (0, 0)), ((80, 80), (0, 2000))] {
+            // Repetition cannot turn a single reporter's claim into reciprocal evidence.
+            let mut data = samples(20, (80, 80), (0, 0));
+            data.extend(samples(21, tail, loss));
+            data.extend(samples(22, tail, loss));
+            let graph = map(&names, 22, &data);
+            assert_eq!(graph.fresh_coverage_bps, 10_000);
+            assert_eq!(
+                edge(&graph, Name(1), Name(2)).status,
+                Evidence::AsymmetricOutlier
+            );
+            assert!(graph.nodes.iter().all(|n| n.asymmetry_strikes == 0));
+            let rec = recommend(&graph, 0);
+            assert_eq!(rec.status, AdvisorStatus::InsufficientEvidence);
+            assert!(rec.candidate_ring.is_none());
+        }
+        // Default gain rules require both sides to support a tail beyond the 100 ms threshold.
+        for (tails, expected) in [
+            ((120, 100), AdvisorStatus::HoldNoGain),
+            ((250, 240), AdvisorStatus::Actionable),
+        ] {
+            let graph = map(&names, 22, &samples(22, tails, (0, 0)));
+            assert_eq!(edge(&graph, Name(1), Name(2)).rtt_p95_ms, tails.1);
+            assert_eq!(recommend(&graph, 150).status, expected);
+        }
     }
 
     #[test]

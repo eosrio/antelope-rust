@@ -92,6 +92,8 @@ impl TopologyConfig {
 
 const SAMPLE_LIMIT: usize = 128;
 const HISTORY_EPOCHS: u64 = 5;
+const MAX_REPORT_ENTRIES: usize = 2048;
+const MAX_EPOCH_UPDATES: u8 = 2;
 
 #[derive(Default)]
 struct Samples {
@@ -381,8 +383,40 @@ impl TopologyTransport for TopologyService {
     }
 }
 
+/// Give every active producer a distinct publication slot. A chain/epoch shuffle
+/// rotates early slots, and spacing them evenly avoids synchronized report bursts.
+/// The first sixth remains available for sampling and the last sixth for delivery.
+fn emission_due(
+    chain: Checksum256,
+    schedule: &ProducerAuthoritySchedule,
+    reporter: Name,
+    now_ms: u64,
+    epoch_ms: u64,
+) -> bool {
+    if schedule.producers.is_empty() || epoch_ms == 0 {
+        return false;
+    }
+    let mut seed = [0u8; 48];
+    seed[..32].copy_from_slice(chain.as_bytes());
+    seed[40..].copy_from_slice(&(now_ms / epoch_ms).to_le_bytes());
+    let mut priority = |name: Name| {
+        seed[32..40].copy_from_slice(&name.as_u64().to_le_bytes());
+        (antelope_crypto::sha256(&seed).0, name)
+    };
+    let own = priority(reporter);
+    let rank = schedule
+        .producers
+        .iter()
+        .filter(|p| priority(p.producer_name) < own)
+        .count() as u64;
+    let slot = epoch_ms / 6 + (epoch_ms * 2 / 3) * rank / schedule.producers.len() as u64;
+    // Ticks run every five seconds. Skip missed slots after downtime.
+    (slot..slot + 10_000).contains(&(now_ms % epoch_ms))
+}
+
 struct Stored {
     seq: u64,
+    updates: u8,
     // Equal signed sequence numbers with different bodies are discarded for this epoch.
     body: Option<TopologyReportBody>,
 }
@@ -391,6 +425,7 @@ struct Stored {
 struct Worker {
     schedule: Option<Arc<ProducerAuthoritySchedule>>,
     reports: BTreeMap<(u64, Name), Stored>,
+    highest_seq: BTreeMap<Name, u64>,
     last_sent: Option<u64>,
     advisor: ScheduleAdvisor,
     closed_view: Option<(u64, Value)>,
@@ -432,6 +467,7 @@ impl Worker {
                 worker.last_sent = None;
                 worker.closed_view = None;
                 worker.reports.clear();
+                worker.highest_seq.clear();
                 next_tick = Instant::now();
             }
             if let Some((ingress, report)) = input {
@@ -452,12 +488,31 @@ impl Worker {
         ingress: Option<u64>,
         mut report: WireSignedTopologyReport,
     ) {
-        let key = (report.body.epoch_id, report.body.reporter);
-        if let Some(old) = self.reports.get(&key)
-            && (old.seq > report.body.seq
-                || (old.seq == report.body.seq
-                    && (old.body.is_none() || old.body.as_ref() == Some(&report.body))))
+        let reporter = report.body.reporter;
+        let key = (report.body.epoch_id, reporter);
+        let seq = report.body.seq;
+        let old = self.reports.get(&key);
+        let same_seq = old.is_some_and(|r| r.seq == seq);
+        if self
+            .highest_seq
+            .get(&reporter)
+            .is_some_and(|&high| seq < high || (seq == high && !same_seq))
         {
+            return;
+        }
+        // An already authenticated body can be discarded cheaply. A different body at
+        // the same sequence must still authenticate before it can invalidate evidence.
+        if same_seq
+            && old.is_some_and(|r| r.body.is_none() || r.body.as_ref() == Some(&report.body))
+        {
+            return;
+        }
+        if !same_seq && old.is_some_and(|r| r.updates >= MAX_EPOCH_UPDATES) {
+            svc.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if old.is_none() && self.reports.len() >= MAX_REPORT_ENTRIES {
+            svc.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if schedule.producers.len() > wire::MAX_TOPOLOGY_EDGES
@@ -469,17 +524,17 @@ impl Worker {
             return;
         }
         svc.accepted.fetch_add(1, Ordering::Relaxed);
-        if let Some(old) = self.reports.get_mut(&key)
-            && old.seq == report.body.seq
-        {
-            // Forward the second authenticated body once so other observers that saw
-            // the first can also exclude this producer's conflicting measurement.
-            old.body = None;
+        self.highest_seq.insert(reporter, seq);
+        if same_seq {
+            // Forward the second authenticated body once so observers can exclude it.
+            self.reports.get_mut(&key).unwrap().body = None;
         } else {
+            let updates = old.map_or(1, |r| r.updates + 1);
             self.reports.insert(
                 key,
                 Stored {
-                    seq: report.body.seq,
+                    seq,
+                    updates,
                     body: Some(report.body.clone()),
                 },
             );
@@ -501,8 +556,8 @@ impl Worker {
         now: u64,
     ) {
         let epoch = now / svc.epoch_ms();
-        self.reports
-            .retain(|(e, _), _| e.saturating_add(HISTORY_EPOCHS + 1) >= epoch);
+        let retained = epoch.saturating_sub(HISTORY_EPOCHS + 1)..=epoch.saturating_add(1);
+        self.reports.retain(|(e, _), _| retained.contains(e));
         if schedule.producers.len() > wire::MAX_TOPOLOGY_EDGES {
             *svc.published.write().unwrap() = Arc::new(
                 json!({"enabled":true,"status":"schedule_too_large","schedule_version":schedule.version}),
@@ -510,9 +565,9 @@ impl Worker {
             return;
         }
         if self.last_sent != Some(epoch)
-            && now % svc.epoch_ms() >= svc.epoch_ms() * 3 / 4
             && let Some(signer) = signer
             && let Some(reporter) = svc.cfg.reporter
+            && emission_due(svc.chain, schedule, reporter, now, svc.epoch_ms())
             && let Some(authority) = schedule
                 .producers
                 .iter()
@@ -707,9 +762,108 @@ mod tests {
             None,
             signed(&key, 8, 5, 13),
         );
-        worker.admit(&svc, &schedule, now, Some(17), signed(&key, 4, 4, 1));
+        worker.admit(&svc, &schedule, now, Some(17), signed(&key, 4, 6, 1));
         assert_eq!(svc.rejected.load(Ordering::Relaxed), 3);
         assert_eq!(worker.reports.len(), 1);
+    }
+
+    #[test]
+    fn signed_sequences_advance_across_epochs_and_allow_two_updates_per_epoch() {
+        let svc = service();
+        let key = PrivateKey::from_k1_bytes([0x22; 32]).unwrap();
+        let schedule = authority(&key);
+        let mut worker = Worker::default();
+        let mut rx = svc.subscribe();
+        for (epoch, seq) in [(8, 10), (8, 11), (8, 12), (9, 9), (9, 11), (9, 13)] {
+            worker.admit(
+                &svc,
+                &schedule,
+                epoch * EPOCH_MS,
+                Some(7),
+                signed(&key, epoch, seq, 1),
+            );
+        }
+        let mut forwarded = Vec::new();
+        while let Ok((_, report)) = rx.try_recv() {
+            forwarded.push(report.body.seq);
+        }
+        assert_eq!(forwarded, [10, 11, 13]);
+        assert_eq!(worker.highest_seq[&Name(1)], 13);
+        assert_eq!(worker.reports[&(8, Name(1))].updates, 2);
+        worker.tick(&svc, &schedule, None, 6 * EPOCH_MS);
+        assert!(worker.reports.is_empty());
+        worker.admit(&svc, &schedule, 6 * EPOCH_MS, None, signed(&key, 6, 12, 1));
+        assert!(worker.reports.is_empty());
+    }
+
+    #[test]
+    fn admission_has_an_absolute_report_table_limit_before_the_next_tick() {
+        let svc = service();
+        let key = PrivateKey::from_k1_bytes([0x22; 32]).unwrap();
+        let schedule = authority(&key);
+        let mut worker = Worker::default();
+        // Simulate retained entries around clock changes without a maintenance tick.
+        for epoch in 0..MAX_REPORT_ENTRIES as u64 {
+            worker.reports.insert(
+                (epoch, Name(2)),
+                Stored {
+                    seq: epoch,
+                    updates: 1,
+                    body: None,
+                },
+            );
+        }
+        worker.admit(&svc, &schedule, EPOCH_MS, None, signed(&key, 1, 1, 1));
+        assert_eq!(worker.reports.len(), MAX_REPORT_ENTRIES);
+        assert!(worker.highest_seq.is_empty());
+        assert_eq!(svc.dropped.load(Ordering::Relaxed), 1);
+        worker.tick(&svc, &schedule, None, EPOCH_MS);
+        worker.admit(&svc, &schedule, EPOCH_MS, None, signed(&key, 1, 1, 1));
+        assert_eq!(worker.highest_seq[&Name(1)], 1);
+    }
+
+    #[test]
+    fn publication_slots_rotate_by_epoch_and_spread_a_42_producer_mesh() {
+        let key = PrivateKey::from_k1_bytes([0x22; 32]).unwrap();
+        let p = authority(&key).producers.remove(0);
+        let mut schedule = ProducerAuthoritySchedule {
+            version: 9,
+            producers: (1..=42)
+                .map(|i| ProducerAuthority {
+                    producer_name: Name(i),
+                    authority: p.authority.clone(),
+                })
+                .collect(),
+        };
+        let slots = |schedule: &ProducerAuthoritySchedule, epoch: u64| {
+            let mut sent = BTreeMap::new();
+            let mut bursts = vec![];
+            for ms in (0..60_000).step_by(5000) {
+                let mut sent_this_tick = 0;
+                for p in &schedule.producers {
+                    if !sent.contains_key(&p.producer_name)
+                        && emission_due(
+                            CHAIN,
+                            schedule,
+                            p.producer_name,
+                            epoch * 60_000 + ms,
+                            60_000,
+                        )
+                    {
+                        sent.insert(p.producer_name, ms);
+                        sent_this_tick += 1;
+                    }
+                }
+                bursts.push(sent_this_tick);
+            }
+            assert_eq!(sent.len(), schedule.producers.len());
+            assert!(bursts.into_iter().max().unwrap() <= 6);
+            sent
+        };
+        let first = slots(&schedule, 10);
+        schedule.producers.reverse();
+        assert_eq!(first, slots(&schedule, 10));
+        assert_ne!(first, slots(&schedule, 11));
     }
 
     #[test]
