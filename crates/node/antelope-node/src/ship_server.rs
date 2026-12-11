@@ -3791,11 +3791,11 @@ impl Drop for ActiveClientGuard {
 // ============================================================================
 
 const WS_OP_CONTINUATION: u8 = 0x0;
-const WS_OP_TEXT: u8 = 0x1;
+pub(crate) const WS_OP_TEXT: u8 = 0x1;
 const WS_OP_BINARY: u8 = 0x2;
-const WS_OP_CLOSE: u8 = 0x8;
-const WS_OP_PING: u8 = 0x9;
-const WS_OP_PONG: u8 = 0xA;
+pub(crate) const WS_OP_CLOSE: u8 = 0x8;
+pub(crate) const WS_OP_PING: u8 = 0x9;
+pub(crate) const WS_OP_PONG: u8 = 0xA;
 
 /// WebSocket fragment size for streamed messages, as Spring's `session.hpp:199-217`.
 const SHIP_STREAM_FRAGMENT_BYTES: usize = 1024 * 1024;
@@ -3838,7 +3838,7 @@ impl ShipStreamedMessage {
 }
 
 #[derive(Debug)]
-enum WsInboundMessage {
+pub(crate) enum WsInboundMessage {
     Text(Vec<u8>),
     Binary(Vec<u8>),
     /// A binary message larger than the reader's spill threshold, kept in a temp file
@@ -3950,7 +3950,7 @@ fn reconcile_sent_reversible(req: &mut ActiveBlocksRequest, archive: &ShipArchiv
     }
 }
 
-async fn write_ws_frame<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_ws_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     opcode: u8,
     payload: &[u8],
@@ -4187,7 +4187,7 @@ async fn write_ws_message_streamed<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-struct WsFrameReader<R> {
+pub(crate) struct WsFrameReader<R> {
     reader: R,
     require_masked: bool,
     max_frame_bytes: usize,
@@ -4203,7 +4203,7 @@ struct WsFrameReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> WsFrameReader<R> {
-    fn new(reader: R, require_masked: bool, max_frame_bytes: usize) -> Self {
+    pub(crate) fn new(reader: R, require_masked: bool, max_frame_bytes: usize) -> Self {
         Self {
             reader,
             require_masked,
@@ -4216,7 +4216,7 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
         }
     }
 
-    async fn read_message(&mut self) -> Result<WsInboundMessage, ShipError> {
+    pub(crate) async fn read_message(&mut self) -> Result<WsInboundMessage, ShipError> {
         self.read_message_spilling(None).await
     }
 

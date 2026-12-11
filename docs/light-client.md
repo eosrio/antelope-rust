@@ -161,6 +161,20 @@ The zero-dependency browser verifier is published with this documentation portal
 3. **Action Inclusion & Track P1 Post-Quantum (`ML-DSA-87` + `LMS`):** Interactive two-step `SavannaActionProof` verifier over 5 block receipts plus live Track P1 FIPS 204 `ML-DSA-87` (3-of-4 quorum + 4-block stateful LIB progression) and RFC 8554 `LMS` (2-of-3 pure SHA-256 hash-based quorum) verification & tamper tests in WASM.
 4. **Live CORS RPC Mode:** Connects to any CORS-enabled `antelope-node` (auto-bootstrap via `/v1/chain/get_light_bootstrap`, live header sync via `/v1/chain/get_block_header` with `/v1/chain/get_raw_block` fallback, and on-demand `/v1/chain/get_action_proof` verification) or stock Spring `nodeos` (via 2 MiB v8 snapshot prefix upload or pasted bootstrap JSON).
 
+### Subscribe to finalized headers
+
+The node exposes `GET /v1/chain/light_stream` as a WebSocket upgrade on its chain HTTP listener. Operators can publish that route over WSS with their existing HTTPS reverse proxy. Enable HTTP/1.1 upgrade forwarding on this path and allow long-lived connections. The optional WebTransport listener uses a separate UDP port with a browser-trusted certificate for its public hostname.
+
+A client with a trusted block at height `H` requests `/v1/chain/light_stream?from=H+1` (substitute the decimal height). The node replays available finalized headers in order and then pushes new ones as finality advances. If the requested height is up to 1,000 blocks ahead of this operator, the subscription waits for it. Larger jumps are rejected. WebSocket clients answer protocol pings automatically. Idle connections expire so their slots can be reused. During a large WebSocket replay the node closes in bounded batches so the browser can apply queued headers and reconnect at its verified cursor. A WebSocket message contains one JSON object. WebTransport uses the same objects as newline-delimited JSON on a server-initiated unidirectional stream.
+
+| Frame type | Payload |
+| --- | --- |
+| `bootstrap` | `data` contains a `get_light_bootstrap` response when the subscriber omitted `from`. Its origin must be trusted independently before importing it. |
+| `header` | `data` contains the compact `get_block_header` response including extensions. Pass it to `applyRpcBlockJson` to check the header and any attached quorum certificate. |
+| `error` | `error` describes a stream failure, such as a requested header the node cannot supply. Resume from the client's last verified height using a source that retains the required history. |
+
+To connect the Alcor demo, open **Connect to an Alcor node** and enter the operator’s WSS stream URL. Add its HTTPS WebTransport URL to prefer HTTP/3 with WebSocket fallback. The resulting page URL is shareable. In stream mode the page uses its bundled EOS Rio checkpoint, opens the subscription directly, and performs no chain RPC polling. Without a configured stream, the existing public Spring RPC demo remains available.
+
 ### Alcor Testnet checkpoint
 
 The Alcor page starts every session from finalized block `6813590` (ID `0067f7963182f6667191b927d4988194b6099b8d3cbb4d5fccafaf6a63c3a500`). EOS Rio supplied the full bootstrap envelope. Its SHA-256 digest is `e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04`. The browser checks that digest before importing the checkpoint, then fetches signed blocks from the public Spring RPC and verifies them in order. A fresh tab can be far behind the network as the checkpoint ages.

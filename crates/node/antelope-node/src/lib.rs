@@ -20,6 +20,8 @@ pub mod genesis;
 pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;
+pub mod light_stream;
+pub mod light_webtransport;
 pub mod logging;
 pub mod manifest;
 pub mod monitor;

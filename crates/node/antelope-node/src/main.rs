@@ -2222,6 +2222,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         http_max_response_time_ms: opts.http_max_response_time_ms,
         http_max_scanned_rows: opts.http_max_scanned_rows,
         http_read_mode: opts.http_read_mode,
+        light_webtransport: opts.light_webtransport,
+        light_stream_allowed_origin: opts.light_stream_allowed_origin,
         http_read_view_concurrency: opts.http_read_view_concurrency,
         read_only_trx: antelope_node::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),

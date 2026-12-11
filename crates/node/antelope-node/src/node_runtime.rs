@@ -893,6 +893,7 @@ pub(crate) struct RuntimeBlockProvider {
     chain_id: Checksum256,
     cache: RwLock<ReversibleBlockCache>,
     light_cache: RwLock<LightProofCache>,
+    finalized_tip: watch::Sender<u32>,
     block_log: RwLock<BlockLog>,
     /// Block number the first append into an EMPTY block log must carry (`0` = not pinned).
     /// Set at startup to the committed state block + 1 (Spring `blog.reset(chain_id, head + 1)`).
@@ -951,6 +952,7 @@ impl RuntimeBlockProvider {
                 by_id: HashMap::new(),
             }),
             light_cache: RwLock::new(light_cache),
+            finalized_tip: watch::channel(initial_head.lib_block_num).0,
             block_log: RwLock::new(block_log),
             block_log_empty_next: AtomicU32::new(0),
             block_log_durable_tip: AtomicU32::new(durable_tip),
@@ -1072,6 +1074,15 @@ impl RuntimeBlockProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.record_block(new_head, bootstrap, proof_record);
+        drop(guard);
+        // Publish only after signed block bytes and the bootstrap cache are both visible.
+        self.finalized_tip.send_if_modified(|height| {
+            if new_head.lib_block_num <= *height {
+                return false;
+            }
+            *height = new_head.lib_block_num;
+            true
+        });
     }
 
     fn get_light_bootstrap(
@@ -3356,6 +3367,10 @@ fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
 }
 
 impl ChainApiService for RuntimeChainApiService {
+    fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
+        Some(self.writer.provider.finalized_tip.subscribe())
+    }
+
     fn timing_spec(&self) -> TimingSpec {
         self.timing
     }
@@ -5336,6 +5351,15 @@ impl NodeRuntime {
             );
         }
 
+        crate::http_api::validate_light_stream_origin(
+            producer_cfg.light_stream_allowed_origin.as_deref(),
+        )?;
+        // Bind QUIC and validate the TLS files before starting any node tasks.
+        let webtransport = producer_cfg
+            .light_webtransport
+            .as_ref()
+            .map(crate::light_webtransport::bind)
+            .transpose()?;
         let resolved_genesis = if let Some(ref genesis_path) = config.genesis_json {
             let resolved = load_and_resolve_genesis(
                 genesis_path,
@@ -6332,9 +6356,17 @@ impl NodeRuntime {
             p2p_local_addr = Some(addr);
         }
 
-        // 3. Bind off-thread HTTP/1.1 Spring Chain API server if requested.
-        let (http_handle, http_local_addr) = if let Some(listen_addr) = config.http_listen {
+        // Both listeners read the same chain API service. Each socket is opt-in.
+        let api_address = config
+            .http_listen
+            .or_else(|| producer_cfg.light_webtransport.as_ref().map(|c| c.listen));
+        let (http_handle, http_local_addr) = if let Some(listen_addr) = api_address {
             let mut http_cfg = HttpApiConfig::new(listen_addr);
+            http_cfg.light_stream_allowed_origin = producer_cfg.light_stream_allowed_origin.clone();
+            http_cfg.light_webtransport_url = producer_cfg
+                .light_webtransport
+                .as_ref()
+                .and_then(|cfg| cfg.public_url.clone());
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
             http_cfg.enable_producer_api = allow_producer_api;
             http_cfg.enable_account_queries = enable_account_queries;
@@ -6393,11 +6425,26 @@ impl NodeRuntime {
                 account_query_index: account_query_index.clone(),
                 read_view,
             });
-            let handle = HttpApiServer::bind(http_cfg, api_service)
-                .await
-                .with_context(|| format!("failed binding HTTP API server on {listen_addr}"))?;
-            let addr = handle.local_addr();
-            (Some(handle), Some(addr))
+            let http = if config.http_listen.is_some() {
+                let handle = HttpApiServer::bind(http_cfg, Arc::clone(&api_service))
+                    .await
+                    .with_context(|| format!("failed binding HTTP API server on {listen_addr}"))?;
+                let addr = handle.local_addr();
+                (Some(handle), Some(addr))
+            } else {
+                (None, None)
+            };
+            if let Some(endpoint) = webtransport {
+                tracing::info!(addr = %endpoint.local_addr()?, "WebTransport light stream started");
+                background_tasks.push(tokio::spawn(crate::light_webtransport::serve(
+                    endpoint,
+                    api_service,
+                    producer_cfg.light_stream_allowed_origin.clone(),
+                    config.io_timeout.max(Duration::from_secs(60)),
+                    shutdown_tx.subscribe(),
+                )));
+            }
+            http
         } else {
             (None, None)
         };
@@ -22514,6 +22561,31 @@ mod prr012_prr044_read_path_tests {
         let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
         cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         cfg
+    }
+
+    #[tokio::test]
+    async fn webtransport_only_startup_rejects_invalid_stream_origin_before_loading_tls() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = api_node_config(&tmp);
+        cfg.http_listen = None;
+        let producer = ProducerNodeConfig {
+            light_webtransport: Some(crate::light_webtransport::LightWebTransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                certificate: tmp.path().join("certificate.pem"),
+                private_key: tmp.path().join("key.pem"),
+                public_url: None,
+            }),
+            light_stream_allowed_origin: Some("https://example.org/path".into()),
+            ..ProducerNodeConfig::default()
+        };
+        let error = NodeRuntime::start_with_producer(cfg, producer)
+            .await
+            .err()
+            .expect("origin rejected");
+        assert!(
+            error.to_string().contains("light_stream_allowed_origin"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

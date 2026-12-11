@@ -148,6 +148,8 @@ def main() -> int:
         env=env,
     )
 
+    shutil.copy2(repo_root / "packages/antelope-light-client/src/light-stream.js", out_dir)
+
     wasm_bg = out_dir / "antelope_light_wasm_bg.wasm"
     if not wasm_bg.is_file():
         print(f"ERROR: wasm-bindgen did not emit {wasm_bg}", file=sys.stderr)
