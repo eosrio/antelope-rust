@@ -5,14 +5,17 @@ import initWasm, {
 
 import { followLightStream } from "./wasm/light-stream.js";
 
+const DEFAULT_NODE = "light.alcor-test.eosrio.io";
+const DEFAULT_SOURCE = { url: `wss://${DEFAULT_NODE}/v1/chain/light_stream` };
 const params = new URLSearchParams(location.search);
-const streamUrl = params.get("stream");
-const sources = ["", "2"]
+const overrides = ["", "2"]
   .map((suffix) => ({
     url: params.get("stream" + suffix),
     webTransportUrl: params.get("webtransport" + suffix) || undefined,
   }))
   .filter((source) => source.url);
+const sources = overrides.length ? overrides : [DEFAULT_SOURCE];
+const rpcMode = params.get("mode") === "rpc";
 let subscription;
 
 const RPC = "https://api.acc.alcor.exchange/v1/chain";
@@ -20,7 +23,7 @@ const EXPLORER = "https://explorer.alcor.exchange/acc/block/";
 const CHAIN_ID =
   "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb";
 const CHECKPOINT_HASH =
-  "e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04";
+  "15415bfefd281eb10744da941d3229634080e97318685c630677de5237edc476";
 const el = (id) => document.getElementById(id);
 const fmt = (n) => n.toLocaleString("en-US");
 let client,
@@ -56,6 +59,35 @@ async function read(url, options = {}) {
     );
   return response;
 }
+async function discoverDefaultTransport() {
+  try {
+    const response = await read(
+      `https://${DEFAULT_NODE}/v1/chain/get_light_stream_info`,
+      {
+        signal: AbortSignal.timeout(2000),
+        cache: "no-store",
+        redirect: "error",
+      },
+    );
+    const { webtransport_url } = await response.json();
+    if (typeof webtransport_url !== "string") return;
+    const url = new URL(webtransport_url);
+    if (
+      url.hostname !== DEFAULT_NODE ||
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.hash ||
+      url.search ||
+      url.pathname !== "/v1/chain/light_stream"
+    )
+      return;
+    DEFAULT_SOURCE.webTransportUrl = url.href;
+    if (!el("wt-url").value) el("wt-url").value = url.href;
+  } catch {
+    // Discovery is optional. The configured WebSocket can serve the same verified stream.
+  }
+}
 async function getInfo(signal) {
   const info = await (
     await read(RPC + "/get_info", { signal, cache: "no-store" })
@@ -71,7 +103,7 @@ async function getInfo(signal) {
 function renderState() {
   status = JSON.parse(client.statusJson());
   el("head").textContent = fmt(status.head_block_num);
-  el("head-note").textContent = streamUrl
+  el("head-note").textContent = !rpcMode
     ? "Verified from the pinned checkpoint"
     : status.blocks_verified
       ? fmt(Math.max(0, remoteHead - status.head_block_num)) +
@@ -129,19 +161,19 @@ function pause() {
   request?.abort();
   subscription?.close();
   subscription = undefined;
-  if (streamUrl) el("remote").textContent = "0 / " + sources.length;
+  if (!rpcMode) el("remote").textContent = "0 / " + sources.length;
   controls();
   message("Paused. The last verified state is retained in this tab.");
 }
 function follow(single) {
   if (subscription) return;
-  if (!streamUrl) return;
   el("remote-label").textContent = "Connected streams";
   el("remote-note").textContent = sources
     .map((source) => new URL(source.url).host)
     .join(" · ");
   el("step").disabled = true;
   const states = new Map();
+  const transports = new Map();
   let elapsed = 0;
   subscription = followLightStream({
     sources,
@@ -154,7 +186,11 @@ function follow(single) {
       elapsed = performance.now() - start;
       return summary;
     },
-    onVerified(summary) {
+    onVerified(summary, source) {
+      const transport = transports.get(source);
+      const url =
+        transport === "WebTransport" ? source.webTransportUrl : source.url;
+      el("last-transport").textContent = transport + " · " + new URL(url).host;
       addBlock(summary, elapsed);
       renderState();
       message("Receiving finalized Alcor headers from the node.");
@@ -162,6 +198,7 @@ function follow(single) {
     },
     onStatus(source, state, detail) {
       states.set(source, state);
+      if (state === "connected") transports.set(source, detail);
       const values = [...states.values()];
       const connected = values.filter((value) => value === "connected").length;
       el("remote").textContent = connected + " / " + sources.length;
@@ -184,7 +221,7 @@ function follow(single) {
   });
 }
 async function sync(single = false) {
-  if (streamUrl) {
+  if (!rpcMode) {
     try {
       follow(single);
     } catch (error) {
@@ -220,6 +257,7 @@ async function sync(single = false) {
       const start = performance.now();
       const verified = JSON.parse(client.applyRpcBlockJson(raw));
       addBlock(verified, performance.now() - start);
+      el("last-transport").textContent = "HTTPS · " + new URL(RPC).host;
       renderState();
     }
     message(
@@ -254,7 +292,10 @@ async function connect() {
   let candidate;
   try {
     const signal = AbortSignal.timeout(15000);
-    await Promise.all([initWasm(), streamUrl ? undefined : getInfo(signal)]);
+    await Promise.all([
+      initWasm(),
+      rpcMode ? getInfo(signal) : defaultDiscovery,
+    ]);
     el("version").textContent = version();
     const raw = await (
       await read("./fixtures/alcor-testnet-bootstrap.json", { signal })
@@ -303,6 +344,7 @@ el("toggle").addEventListener("click", () => {
   if (!client) return void connect();
   if (running) return pause();
   running = true;
+  controls();
   void sync();
 });
 el("step").addEventListener("click", () => void sync(true));
@@ -316,10 +358,16 @@ document.addEventListener("visibilitychange", () => {
   }
   if (!document.hidden && running) void sync();
 });
-el("stream-url").value = streamUrl || "";
-el("wt-url").value = params.get("webtransport") || "";
-el("stream-url-2").value = params.get("stream2") || "";
-el("wt-url-2").value = params.get("webtransport2") || "";
-if (streamUrl) el("source-name").textContent = "antelope-node light stream";
+el("stream-url").value = sources[0]?.url ?? "";
+el("wt-url").value = sources[0]?.webTransportUrl ?? "";
+el("stream-url-2").value = sources[1]?.url ?? "";
+el("wt-url-2").value = sources[1]?.webTransportUrl ?? "";
+if (!rpcMode) {
+  el("source-name").textContent = "antelope-node light stream";
+  el("remote-label").textContent = "Connected streams";
+  el("remote-note").textContent = "Waiting for a connection";
+}
 window.addEventListener("pagehide", pause);
+const defaultDiscovery =
+  !rpcMode && !overrides.length ? discoverDefaultTransport() : undefined;
 void connect();
