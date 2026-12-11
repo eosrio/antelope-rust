@@ -465,12 +465,12 @@ fn boot_and_deploy(min_timeout_blocks: u32) -> DeployedFixture {
         .expect("derive BLS public key")
         .0;
 
-    // Register domains 0 (Secp256k1/Sign), 1 (Ed25519/Sign), 2 (Bls12381/Ckd), 3 (Secp256k1/ForeignTx).
+    // Register Sign, CKD and ForeignTx domains; the Taproot test registers Domain 3 separately.
     for (domain_id, curve, purpose, root_pk) in [
         (0u64, 0u8, 0u8, root_k1_pk.as_slice()),
         (1u64, 1u8, 0u8, root_ed_pk.as_slice()),
         (2u64, 2u8, 1u8, root_bls_pk.as_slice()),
-        (3u64, 0u8, 2u8, root_k1_pk.as_slice()),
+        (4u64, 0u8, 2u8, root_k1_pk.as_slice()),
     ] {
         let rep = sb
             .execute_action(ActionRequest::json(
@@ -1091,6 +1091,235 @@ fn mpc_signer_e2e_lifecycle_mode1_callback_mode2_offchain_and_lockstep() {
         &hex::encode(expected_app_id),
         "CKD domain must use the `app_id` derivation prefix",
     );
+}
+
+#[test]
+fn mpc_signer_taproot_verifies_threshold_signature_and_preserves_callback_ram() {
+    use antelope_mpc::curve::{MpcCurve, Secp256k1};
+    use antelope_mpc::frost_bip340::TaprootTweakMode;
+    use antelope_mpc::relayer::extract_respond_wire_bytes;
+    use antelope_mpc::service::MpcCoordinator;
+
+    let mut fx = boot_and_deploy(3);
+    let chain_id = fx.chain_id_hex.parse().unwrap();
+    let alice = "alice".parse().unwrap();
+    let mut coordinator = MpcCoordinator::bootstrap_dkg(chain_id, 2, 3, 2).unwrap();
+    let root = hex::encode(Secp256k1::point_to_bytes(&coordinator.ecdsa_root_pk()));
+    let add = |sb: &mut PlaygroundSandbox, domain_id, curve, purpose, root_pubkey: &str| {
+        sb.execute_action(ActionRequest::json(
+            "mpc.signer",
+            "adddomain",
+            "dev",
+            json!({
+                "domain_id": domain_id, "curve": curve, "purpose": purpose,
+                "threshold": 2, "root_pubkey": root_pubkey,
+            }),
+        ))
+        .unwrap()
+    };
+    assert_rejected(
+        &add(&mut fx.sb, 5, 0, 3, &root),
+        "wrong domain",
+        "domain_id 3",
+    );
+    assert_rejected(
+        &add(&mut fx.sb, 3, 0, 2, &root),
+        "ForeignTx on reserved domain",
+        "domain_id 3 and Taproot purpose",
+    );
+    assert_rejected(
+        &add(&mut fx.sb, 3, 1, 3, &root),
+        "wrong curve",
+        "incompatible",
+    );
+    let off_curve = format!("02{}", "00".repeat(32));
+    assert_rejected(
+        &add(&mut fx.sb, 3, 0, 3, &off_curve),
+        "off-curve root",
+        "invalid Taproot root",
+    );
+    assert_executed(&add(&mut fx.sb, 3, 0, 3, &root), "register Taproot");
+
+    let path = "bitcoin/testnet/key-path/0";
+    let payload = sha256(b"Taproot key-path digest");
+    let sign = fx.sb.execute_action(ActionRequest::json(
+        "mpc.signer",
+        "sign",
+        "alice",
+        json!({
+            "caller": "alice", "domain_id": 3, "path": path, "payload_hash": payload.to_string(),
+            "callback_contract": "receiver", "callback_action": "onsig",
+        }),
+    ).with_lockstep()).unwrap();
+    assert_executed(&sign, "request Taproot signature");
+    assert!(sign.lockstep_verified);
+    let receipt = return_json(&sign);
+    let request_id = extract_field_i128(receipt, "request_id").unwrap();
+    assert_eq!(extract_field_i128(receipt, "purpose"), Some(3));
+
+    let (_, signed) = coordinator
+        .sign_taproot_bip340(
+            &[1, 2],
+            alice,
+            path,
+            payload.as_bytes(),
+            TaprootTweakMode::KeyPathOnly,
+            None,
+        )
+        .unwrap();
+    assert_hex_eq(
+        &receipt["tweak"],
+        &signed.derivation_digest_hex,
+        "Taproot KDF",
+    );
+    let (pk, sig) = extract_respond_wire_bytes(&signed).unwrap();
+    let (_, untweaked) = coordinator
+        .sign_taproot_bip340(
+            &[1, 2],
+            alice,
+            path,
+            payload.as_bytes(),
+            TaprootTweakMode::Untweaked,
+            None,
+        )
+        .unwrap();
+    let (wrong_pk, wrong_sig) = extract_respond_wire_bytes(&untweaked).unwrap();
+    let (_, wrong_message) = coordinator
+        .sign_taproot_bip340(
+            &[1, 2],
+            alice,
+            path,
+            &[0; 32],
+            TaprootTweakMode::KeyPathOnly,
+            None,
+        )
+        .unwrap();
+    let (_, wrong_message_sig) = extract_respond_wire_bytes(&wrong_message).unwrap();
+    let respond = |pk: &[u8], sig: &[u8]| {
+        ActionRequest::json(
+            "mpc.signer",
+            "respond",
+            "mpcnode1",
+            json!({
+                "responder": "mpcnode1", "request_id": request_id,
+                "derived_pubkey": hex::encode(pk), "signature": hex::encode(sig),
+            }),
+        )
+    };
+
+    let mut sig_with_suffix = sig.clone();
+    sig_with_suffix.push(0);
+    let mut zero_s = sig.clone();
+    zero_s[32..].fill(0);
+    let mut noncanonical_s = sig.clone();
+    noncanonical_s[32..].copy_from_slice(&limbs_to_be32(&SECP256K1_N));
+    let mut noncanonical_r = sig.clone();
+    noncanonical_r[..32].fill(0xff);
+    for (label, key, signature, error) in [
+        (
+            "untweaked key",
+            wrong_pk.as_slice(),
+            wrong_sig.as_slice(),
+            "output key does not match",
+        ),
+        (
+            "wrong digest",
+            pk.as_slice(),
+            wrong_message_sig.as_slice(),
+            "signature does not verify",
+        ),
+        (
+            "trailing byte",
+            pk.as_slice(),
+            sig_with_suffix.as_slice(),
+            "must be 64 bytes",
+        ),
+        (
+            "zero scalar",
+            pk.as_slice(),
+            zero_s.as_slice(),
+            "scalar s is out of range",
+        ),
+        (
+            "scalar n",
+            pk.as_slice(),
+            noncanonical_s.as_slice(),
+            "scalar s is out of range",
+        ),
+        (
+            "x above field",
+            pk.as_slice(),
+            noncanonical_r.as_slice(),
+            "signature does not verify",
+        ),
+    ] {
+        let rejected = fx.sb.execute_action(respond(key, signature)).unwrap();
+        assert_rejected(&rejected, label, error);
+    }
+
+    let response = fx
+        .sb
+        .execute_action(respond(&pk, &sig).with_lockstep())
+        .unwrap();
+    assert_executed(&response, "verified Taproot respond");
+    assert!(response.lockstep_verified);
+    assert_eq!(
+        ram_delta_for(&response, "alice"),
+        0,
+        "caller pre-paid the result"
+    );
+    assert_hex_eq(
+        &return_json(&response)["derived_pubkey"],
+        &hex::encode(&pk),
+        "Taproot receipt key",
+    );
+    assert_hex_eq(
+        &return_json(&response)["signature"],
+        &hex::encode(&sig),
+        "Taproot receipt signature",
+    );
+    let callbacks = fx
+        .sb
+        .query_table("receiver", "receiver", "receipts", 10)
+        .unwrap();
+    assert_eq!(callbacks.rows.len(), 1);
+    let callback = callbacks.rows[0].json.as_ref().unwrap();
+    assert_hex_eq(
+        &callback["derived_pubkey"],
+        &hex::encode(&pk),
+        "Taproot callback key",
+    );
+    assert_hex_eq(
+        &callback["signature"],
+        &hex::encode(&sig),
+        "Taproot callback signature",
+    );
+}
+
+#[test]
+fn mpc_signer_taproot_supports_valid_root_x_at_and_above_group_order() {
+    for x in [SECP256K1_N, {
+        let mut x = SECP256K1_N;
+        x[0] += 2;
+        x
+    }] {
+        // Both x coordinates lift to curve points. `k1_recover` cannot encode r=0 for
+        // the first, and needs its overflow recovery-ID bit for the second.
+        let mut fx = boot_and_deploy(3);
+        let result = fx
+            .sb
+            .execute_action(ActionRequest::json(
+                "mpc.signer",
+                "adddomain",
+                "dev",
+                json!({
+                    "domain_id": 3, "curve": 0, "purpose": 3, "threshold": 2,
+                    "root_pubkey": format!("03{}", hex::encode(limbs_to_be32(&x))),
+                }),
+            ))
+            .unwrap();
+        assert_executed(&result, "register valid high-X Taproot root");
+    }
 }
 
 #[test]
