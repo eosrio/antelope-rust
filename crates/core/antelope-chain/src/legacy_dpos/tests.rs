@@ -102,6 +102,8 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
     let mut history = vec![state.block_id()];
     let mut pending_hash = sha256(&initial.to_fc_bytes().unwrap());
     // slot, signer (index 3 is eosio), confirmed, expected proposed LIB, actual LIB, active version.
+    let executed_v1 = schedule::normalize_legacy(&legacy).unwrap().0;
+    let wtmsig_queue = [ProtocolFeature::WtmsigBlockSignatures.default_digest()];
     let trace = [
         (1, 3, 0, 2, 0, 0),
         (2, 3, 0, 3, 2, 0),
@@ -112,13 +114,32 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
         (49, 1, 2, 6, 4, 1),
         (62, 2, 2, 7, 4, 1),
         (72, 0, 2, 8, 5, 1),
-        (84, 1, 2, 9, 6, 2),
-        (96, 2, 2, 10, 7, 2),
-        (108, 0, 2, 11, 8, 2),
-        (120, 1, 2, 12, 9, 2),
+        (84, 1, 2, 9, 6, 1),
+        (96, 2, 2, 10, 7, 1),
+        (108, 0, 2, 11, 8, 1),
+        (120, 1, 2, 12, 9, 1),
+        (132, 2, 2, 13, 10, 2),
+        (144, 0, 2, 14, 11, 2),
+        (156, 1, 2, 15, 12, 2),
     ];
     for (slot, signer, confirmed, proposal, lib, active_version) in trace {
         let height = state.block_num() + 1;
+        // A setprods in block 2 proposes v1. Block 4 queues WTMSIG, which activates
+        // before block 5 executes the weighted proposal. Its height becomes LIB at block 10.
+        let execution = LegacyExecutionContext {
+            proposed_schedule: match height {
+                3 => Some(LegacyScheduleProposal {
+                    block_num: 2,
+                    schedule: &executed_v1,
+                }),
+                6..=10 => Some(LegacyScheduleProposal {
+                    block_num: 5,
+                    schedule: &weighted,
+                }),
+                _ => None,
+            },
+            preactivated_features: if height == 5 { &wtmsig_queue } else { &[] },
+        };
         let mut header = BlockHeader {
             timestamp: BlockSlot(slot),
             previous: state.block_id(),
@@ -127,6 +148,15 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             producer: names.get(signer).copied().unwrap_or(EOSIO_ACCOUNT),
             ..Default::default()
         };
+        if height == 2 {
+            header.header_extensions.push(
+                HeaderExtension::ProtocolFeatureActivation(ProtocolFeatureActivation {
+                    protocol_features: vec![ProtocolFeature::PreactivateFeature.default_digest()],
+                })
+                .to_extension()
+                .unwrap(),
+            );
+        }
         if height == 3 {
             header.new_producers = Some(legacy.clone());
             pending_hash = sha256(&legacy.to_fc_bytes().unwrap());
@@ -142,7 +172,7 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
                 .unwrap(),
             );
         }
-        if height == 6 {
+        if height == 10 {
             header.header_extensions.push(
                 HeaderExtension::ProducerScheduleChange(ProducerScheduleChangeExtension(
                     weighted.clone(),
@@ -154,20 +184,55 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
         }
         let key = keys.get(signer).copied().unwrap_or(&genesis);
         let mut signers = vec![key];
-        if height == 14 {
+        if height == 17 {
             // This producer's first block under its new 2-of-2 K1/R1 authority.
             let partial = signed_block(header.clone(), &history, pending_hash, &signers);
             assert!(matches!(
-                state.apply_block(&partial, &registry),
+                state.apply_block(&partial, &registry, execution),
                 Err(LegacyDposError::Signing(_))
             ));
             signers.push(&second_key);
         }
         let block = signed_block(header.clone(), &history, pending_hash, &signers);
-        if height == 3 || height == 11 {
+        if height == 3 || height == 10 {
+            let no_proposal = LegacyExecutionContext {
+                proposed_schedule: None,
+                ..execution
+            };
+            assert!(matches!(
+                state.apply_block(&block, &registry, no_proposal),
+                Err(LegacyDposError::Proposal(_))
+            ));
+            let mut missing_header = header.clone();
+            missing_header.new_producers = None;
+            missing_header.header_extensions.clear();
+            let missing = signed_block(missing_header, &history, state.pending_hash, &signers);
+            assert!(matches!(
+                state.apply_block(&missing, &registry, execution),
+                Err(LegacyDposError::Proposal(_))
+            ));
+        }
+        if height == 5 {
+            let unqueued = LegacyExecutionContext {
+                preactivated_features: &[],
+                ..execution
+            };
+            assert!(matches!(
+                state.apply_block(&block, &registry, unqueued),
+                Err(LegacyDposError::Preactivation(_))
+            ));
+            let mut omitted = header.clone();
+            omitted.header_extensions.clear();
+            let skipped = signed_block(omitted, &history, pending_hash, &signers);
+            assert!(matches!(
+                state.apply_block(&skipped, &registry, execution),
+                Err(LegacyDposError::Preactivation(_))
+            ));
+        }
+        if height == 3 || height == 15 {
             let incorrect = signed_block(header.clone(), &history, Checksum256::ZERO, &signers);
             assert!(matches!(
-                state.apply_block(&incorrect, &registry),
+                state.apply_block(&incorrect, &registry, execution),
                 Err(LegacyDposError::Signing(_))
             ));
         }
@@ -176,8 +241,8 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             overlapping.new_producers = Some(legacy.clone());
             let conflicting = signed_block(overlapping, &history, pending_hash, &signers);
             assert!(matches!(
-                state.apply_block(&conflicting, &registry),
-                Err(LegacyDposError::PendingSchedule)
+                state.apply_block(&conflicting, &registry, execution),
+                Err(LegacyDposError::Proposal(_))
             ));
         }
         if height == 5 {
@@ -191,7 +256,7 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             );
             let premature = signed_block(early, &history, pending_hash, &signers);
             assert!(matches!(
-                state.apply_block(&premature, &registry),
+                state.apply_block(&premature, &registry, execution),
                 Err(LegacyDposError::Schedule(_))
             ));
         }
@@ -200,12 +265,12 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             wrong_slot.timestamp = BlockSlot(60); // carol's turn, still signed by bob
             let skipped = signed_block(wrong_slot, &history, pending_hash, &signers);
             assert!(matches!(
-                state.apply_block(&skipped, &registry),
+                state.apply_block(&skipped, &registry, execution),
                 Err(LegacyDposError::Producer { .. })
             ));
         }
         let previous = state;
-        state = previous.apply_block(&block, &registry).unwrap();
+        state = previous.apply_block(&block, &registry, execution).unwrap();
         assert_eq!(state.block_id(), block.block_id().unwrap());
         assert_eq!(state.block_num(), height);
         assert_eq!(
@@ -221,7 +286,7 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             state.pending_schedule().map(|(n, _)| n),
             match height {
                 3 => Some(3),
-                6..=10 => Some(6),
+                10..=14 => Some(10),
                 _ => None,
             }
         );
@@ -232,6 +297,10 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
 #[test]
 fn rejects_unlinked_blocks_stale_slots_and_uncommitted_receipts() {
     use antelope_primitives::{TransactionReceipt, TransactionReceiptTrx};
+    let execution = LegacyExecutionContext {
+        proposed_schedule: None,
+        preactivated_features: &[],
+    };
     let key = PrivateKey::from_k1_bytes([6; 32]).unwrap();
     let registry = FeatureSet::empty();
     let state = LegacyDposState::from_genesis(
@@ -258,13 +327,13 @@ fn rejects_unlinked_blocks_stale_slots_and_uncommitted_receipts() {
     let mut invalid = good.clone();
     invalid.signed_header.header.previous = Checksum256::ZERO;
     assert!(matches!(
-        state.apply_block(&invalid, &registry),
+        state.apply_block(&invalid, &registry, execution),
         Err(LegacyDposError::Previous(_))
     ));
     invalid = good.clone();
     invalid.signed_header.header.timestamp = BlockSlot(90);
     assert!(matches!(
-        state.apply_block(&invalid, &registry),
+        state.apply_block(&invalid, &registry, execution),
         Err(LegacyDposError::Timestamp)
     ));
     invalid = good.clone();
@@ -273,8 +342,14 @@ fn rejects_unlinked_blocks_stale_slots_and_uncommitted_receipts() {
         trx: TransactionReceiptTrx::Id(Checksum256([17; 32])),
     });
     assert!(matches!(
-        state.apply_block(&invalid, &registry),
+        state.apply_block(&invalid, &registry, execution),
         Err(LegacyDposError::TransactionRoot(_))
     ));
-    assert_eq!(state.apply_block(&good, &registry).unwrap().block_num(), 2);
+    assert_eq!(
+        state
+            .apply_block(&good, &registry, execution)
+            .unwrap()
+            .block_num(),
+        2
+    );
 }

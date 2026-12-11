@@ -5,6 +5,8 @@
 //! transition block to the transition validator.
 
 mod confirmations;
+mod preactivation;
+mod proposal;
 mod schedule;
 mod signing;
 
@@ -24,6 +26,8 @@ use crate::{
 };
 pub use confirmations::ConfirmationError;
 use confirmations::LegacyDposConfirmations;
+pub use preactivation::PreactivationError;
+pub use proposal::{LegacyScheduleProposal, ProposalError};
 pub use schedule::ScheduleError;
 pub use signing::LegacySigningError;
 
@@ -45,9 +49,10 @@ pub enum LegacyDposError {
     /// The transaction receipts do not match the signed transaction root.
     #[error(transparent)]
     TransactionRoot(#[from] ChainError),
-    /// A nonempty pending schedule already exists, including one promoted by this block.
-    #[error("cannot announce another schedule before the previous promotion block has passed")]
-    PendingSchedule,
+    #[error(transparent)]
+    Proposal(#[from] ProposalError),
+    #[error(transparent)]
+    Preactivation(#[from] PreactivationError),
     #[error(transparent)]
     Confirmations(#[from] ConfirmationError),
     #[error(transparent)]
@@ -60,6 +65,15 @@ pub enum LegacyDposError {
     Codec(#[from] CodecError),
     #[error(transparent)]
     Timing(#[from] TimeError),
+}
+
+/// Consensus inputs read from the executed parent on the same fork, before starting the child.
+#[derive(Clone, Copy, Debug)]
+pub struct LegacyExecutionContext<'a> {
+    /// Unconsumed proposal and its originating height in the parent's global property object.
+    pub proposed_schedule: Option<LegacyScheduleProposal<'a>>,
+    /// Digests queued by execution in the parent's protocol state object.
+    pub preactivated_features: &'a [Checksum256],
 }
 
 /// Producer schedule, Merkle frontier and DPoS votes authenticated at a legacy fork head.
@@ -162,11 +176,15 @@ impl LegacyDposState {
     /// Verify the legacy header, producer signatures and transaction receipt root.
     /// The feature registry supplies this network's recognition policy. WTMSIG eligibility
     /// comes from this branch's signed ancestry. The caller executes the transactions
-    /// and validates the signed action root against the resulting action receipts.
+    /// and validates the signed action root against the resulting action receipts. Read
+    /// `execution` from the parent before executing any transactions in this block. The
+    /// replay driver consumes a due proposal and preactivations in its child database
+    /// transaction only when the complete block is accepted.
     pub fn apply_block(
         &self,
         block: &SignedBlock,
         registry: &FeatureSet,
+        execution: LegacyExecutionContext<'_>,
     ) -> Result<Self, LegacyDposError> {
         let header = &block.signed_header.header;
         if header.previous != self.id {
@@ -190,9 +208,6 @@ impl LegacyDposState {
             .activated
             .contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
         let parsed = schedule::parse_header(header, self.active.version, wtmsig)?;
-        if parsed.schedule.is_some() && self.pending.is_some() {
-            return Err(LegacyDposError::PendingSchedule);
-        }
         verify_block_transaction_mroot(block)?;
         let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
         let (confirmations, promoted) = self.confirmations.advance(
@@ -201,6 +216,18 @@ impl LegacyDposState {
             header.confirmed,
             self.active.producers.len(),
             self.pending_schedule(),
+        )?;
+        proposal::validate_announcement(
+            execution.proposed_schedule,
+            parsed.schedule.as_ref().map(|(schedule, _)| schedule),
+            confirmations.last_irreversible_block_num(),
+            self.pending.is_some(),
+            wtmsig,
+        )?;
+        preactivation::validate_preactivations(
+            registry,
+            execution.preactivated_features,
+            &parsed.activations,
         )?;
         let mut activated = Arc::clone(&self.activated);
         if !parsed.activations.is_empty() {
