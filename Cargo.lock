@@ -259,6 +259,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wtransport",
+ "x25519-dalek",
  "zeroize",
 ]
 
