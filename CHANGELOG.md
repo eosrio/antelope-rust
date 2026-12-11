@@ -3,6 +3,24 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.11] - 2026-12-11
+
+Browser Light Stream (WebSocket + HTTP/3 QUIC `WebTransport`), Live Alcor Testnet Light-Client Demo, macOS MDBX Startup Fix, and `antelope-mpc` WAN & Relayer Hardening release of **`antelope-rust`**.
+
+### Highlights
+
+- **Native Zero-Polling Browser Light Stream (WebSocket & HTTP/3 QUIC `WebTransport`, #6):**
+  - Adds native finalized-header push streaming over WebSocket (`GET /v1/chain/light_stream`) and HTTP/3 QUIC `WebTransport` (`[light_webtransport]`), plus capability discovery via `/v1/chain/get_light_stream_info`.
+  - Ships a multi-source browser SDK (`@eosrio/antelope-light-client/stream`) with automatic `WebTransport` -> WebSocket fallback and origin-validated streaming.
+- **Live Alcor Testnet Browser Light-Client Demo & Cross-Origin Browser RPC (#4, #5):**
+  - Adds the interactive live Alcor Testnet Savanna light-client demo (`tools/light-client-demo/alcor.html`) verifying live finality headers directly in the browser via WASM.
+  - Hardens cross-origin browser RPC reads with CORS-preflight-free simple-POST requests and sticky HTTP `415 Unsupported Media Type` fallback.
+- **macOS MDBX 64-Bit Mach Memory Sizing Fix (#3):**
+  - Vendors `mdbx-sys` 14.4.0 with the upstream Darwin `host_statistics64` count backport, eliminating `mdbx_get_sysraminfo() rc 45` startup errors on macOS.
+- **`antelope-mpc` WAN & Relayer Hardening:**
+  - Makes `observe_and_sign` idempotent with an RAII `InFlightGuard`, automatic state rollback on failure, and alternate `t`-subset fallback.
+  - Adds deterministic `request_id % N` leader stagger (`20 s`), configurable `mpc_http_timeout_secs = 300`, `15 s` TCP connect timeouts with 3 retries, and an isolated observer mutex with unlocked OT cryptography to avoid blocking concurrent requests over WAN links.
+
 ## [0.1.0-beta.10] - 2026-12-10
 
 Live Alcor Testnet Chain Signatures & Savanna Action-Proof hardening release of **`antelope-rust`**, expanding the node's bounded `LightProofCache` to a 1-hour Alcor window (`18,000` blocks), enriching `/v1/chain/get_action_proof` with zero-extra-roundtrip action/receipt envelopes and filter-based leaf discovery, and shipping WAN-resilient `antelope-mpc` relayer, O(1) same-generation Savanna observer jump proofs, and incremental per-pair OT triple generation.
