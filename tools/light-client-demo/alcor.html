@@ -5,175 +5,240 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Follow the Alcor testnet and verify Savanna blocks locally with the antelope-rust WebAssembly light client."
+      content="Verify Alcor Testnet blocks and Savanna finality in your browser. Follow signed block time, catch-up progress, and the live stream."
     />
-    <title>Alcor Testnet · Savanna light client</title>
+    <title>Alcor light client · antelope-rust</title>
     <link rel="icon" href="./logo.svg" />
     <link rel="stylesheet" href="./alcor.css" />
   </head>
   <body>
-    <header>
-      <div class="bar">
+    <a class="skip" href="#main">Skip to verifier</a>
+    <header class="mast">
+      <div class="shell mast-inner">
         <a class="brand" href="../index.html"
           ><img
             src="./logo.svg"
             alt=""
-            width="30"
-            height="30"
+            width="32"
+            height="32"
           />antelope-rust</a
         >
-        <nav>
+        <nav aria-label="Project">
           <a href="./index.html">Verifier lab</a
-          ><a href="../light-client.html">Documentation</a>
+          ><a href="../light-client.html">Docs</a>
         </nav>
       </div>
     </header>
-    <main>
+    <main id="main" class="shell">
       <div class="intro">
         <div>
-          <div class="network"><span></span> Alcor Testnet</div>
-          <h1>Savanna light client</h1>
+          <h1>Alcor light client</h1>
           <p>
-            Follow the public chain and verify signed blocks in your browser
-            from a pinned checkpoint.
+            Your browser verifies signed blocks and Savanna finality on Alcor
+            Testnet.
           </p>
         </div>
-        <div class="controls">
-          <button id="toggle" disabled>Pause verification</button
-          ><button id="step" disabled>Verify next block</button>
-        </div>
+        <a id="settings-link" class="settings-link" href="#settings"
+          >Connection settings <span aria-hidden="true">↘</span></a
+        >
       </div>
-      <p id="message" role="status">
-        Loading the Rust verifier…
-      </p>
-      <section class="metrics" aria-label="Chain and verifier status">
-        <article>
-          <h2 id="remote-label">Network head</h2>
-          <strong id="remote">—</strong
-          ><small id="remote-note">Reported by the public RPC</small>
-        </article>
-        <article class="primary">
-          <h2>Local verifier head</h2>
-          <strong id="head">—</strong
-          ><small id="head-note">Waiting for the pinned checkpoint</small>
-        </article>
-        <article>
-          <h2>Local irreversible block</h2>
-          <strong id="lib">—</strong
-          ><small>From the local Savanna finality state</small>
-        </article>
-      </section>
-      <div class="columns">
-        <section class="feed">
-          <div class="certificate">
-            <div>
-              <h2>Latest verified certificate</h2>
-              <p id="cert">Waiting for a quorum certificate.</p>
-            </div>
-            <div class="votes" id="votes" aria-hidden="true"></div>
-            <small id="vote-count"></small>
+
+      <section class="monitor" aria-label="Block verification">
+        <div class="monitor-top">
+          <span id="phase" class="phase" data-state="loading"
+            >Starting verifier</span
+          >
+          <div class="controls">
+            <button id="retry" hidden>Retry connection</button>
+            <button id="step" hidden disabled>Verify next block</button>
+            <button id="toggle" disabled>Pause verification</button>
           </div>
-          <div class="section-title">
-            <h2>Verified blocks</h2>
+        </div>
+        <p id="message" role="status">
+          Loading the verifier and its checkpoint…
+        </p>
+        <div class="readings">
+          <div>
+            <h2 id="head-label">Verified block</h2>
+            <strong id="head">—</strong
+            ><small id="head-note">Waiting for a signed block</small>
+          </div>
+          <div>
+            <h2 id="lib-label">Finalized locally</h2>
+            <strong id="lib">—</strong
+            ><small>Irreversible under the verified finalizer policy</small>
+          </div>
+        </div>
+        <div class="timeline">
+          <div class="timeline-top">
+            <h2>Catch-up progress</h2>
+            <span id="remaining">Waiting for a network sample</span>
+          </div>
+          <div class="track">
+            <progress
+              id="progress"
+              max="100"
+              aria-label="Verified progress from the checkpoint to the sampled head"
+            ></progress
+            ><i class="position" aria-hidden="true" hidden></i>
+          </div>
+          <div class="axis">
+            <div>
+              <span id="start-label">Checkpoint</span
+              ><strong id="start-height">—</strong>
+            </div>
+            <div>
+              <span>Sampled network head</span
+              ><strong id="network-height">—</strong>
+            </div>
+          </div>
+          <small id="pace" hidden></small>
+          <div class="sample">
+            <button id="change-start" class="text-button">
+              Start near live
+            </button>
+            <div class="sample-info">
+              <small id="sample-time">Reading Alcor’s network head…</small
+              ><button id="refresh-head" class="text-button">
+                Refresh sample
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="columns">
+        <section class="feed" aria-labelledby="feed-title">
+          <div class="section-heading">
+            <h2 id="feed-title">Verified blocks</h2>
             <span id="count">0 this session</span>
+            <span id="feed-held" hidden>List held for reading</span>
           </div>
           <table>
             <thead>
               <tr>
-                <th>Block</th>
-                <th>Producer</th>
-                <th>Quorum certificate</th>
-                <th>Verify time</th>
+                <th scope="col">Block <span class="time-label">/ UTC</span></th>
+                <th scope="col">Producer</th>
+                <th scope="col">Certificate</th>
+                <th scope="col">Verify time</th>
               </tr>
             </thead>
             <tbody id="blocks"></tbody>
           </table>
-          <p id="empty">Waiting for the first verified block.</p>
+          <p id="empty" class="empty">Waiting for the first verified block.</p>
         </section>
-        <aside>
-          <h2>Verification details</h2>
-          <dl>
-            <dt>Last verified via</dt>
-            <dd id="last-transport">Waiting for a block</dd>
-            <dt>WASM build</dt>
-            <dd id="version">—</dd>
-            <dt>Block interval</dt>
-            <dd>200 ms</dd>
-            <dt>Finalizer policy</dt>
-            <dd id="policy">—</dd>
-            <dt>Certificates checked</dt>
-            <dd id="qcs">—</dd>
-          </dl>
-          <details>
-            <summary>Connect to an Alcor node</summary>
-            <form method="get" class="stream-form">
-              <label
-                >WebSocket stream URL
-                <input
-                  type="url"
-                  id="stream-url"
-                  name="stream"
-                  required
-                  placeholder="wss://…/v1/chain/light_stream"
-                />
-              </label>
-              <label
-                >WebTransport URL (optional)
-                <input
-                  type="url"
-                  id="wt-url"
-                  name="webtransport"
-                  placeholder="https://…/v1/chain/light_stream"
-                />
-              </label>
-              <details>
-                <summary>Add a second operator</summary>
-                <label
-                  >Second WebSocket URL
-                  <input
-                    type="url"
-                    id="stream-url-2"
-                    name="stream2"
-                    placeholder="wss://…/v1/chain/light_stream"
-                  />
-                </label>
-                <label
-                  >Second WebTransport URL (optional)
-                  <input
-                    type="url"
-                    id="wt-url-2"
-                    name="webtransport2"
-                    placeholder="https://…/v1/chain/light_stream"
-                  />
-                </label>
-              </details>
-              <button type="submit">Connect to stream</button>
-              <a href="./alcor.html">Use default stream</a>
-              <a href="./alcor.html?mode=rpc">Use public Spring RPC</a>
-            </form>
-          </details>
-          <h3>Trusted starting point</h3>
-          <p id="anchor">Loading checkpoint…</p>
-          <code id="anchor-id"></code>
-          <p class="muted">
-            The bundled checkpoint anchors verification. The client checks each
-            subsequent header in order, so its height can trail the network.
-          </p>
-          <a href="./index.html">Explore action proofs in the verifier lab →</a>
+        <aside class="side">
+          <section class="certificate" aria-labelledby="cert-title">
+            <h2 id="cert-title">Latest finality certificate</h2>
+            <p id="cert">Waiting for finalizer votes</p>
+            <div class="votes" id="votes" aria-hidden="true"></div>
+            <small id="vote-count"
+              >The verifier checks the signatures behind each
+              certificate.</small
+            >
+          </section>
+          <section class="details" aria-labelledby="connection-title">
+            <h2 id="connection-title">Connection</h2>
+            <dl>
+              <dt>Active sources</dt>
+              <dd id="remote">—</dd>
+              <dt>Last verified via</dt>
+              <dd id="last-transport">—</dd>
+              <dt>Operator</dt>
+              <dd id="remote-note">—</dd>
+              <dt>Certificates checked</dt>
+              <dd id="qcs">—</dd>
+            </dl>
+          </section>
         </aside>
       </div>
+      <details id="settings">
+        <summary>Connection settings</summary>
+        <p>
+          Use the EOS Rio stream, connect your own Alcor node, or read blocks
+          from the public Spring RPC.
+        </p>
+        <form method="get" class="stream-form">
+          <label
+            >WebSocket stream URL<input
+              type="url"
+              name="stream"
+              id="stream-url"
+              placeholder="wss://…"
+              required
+          /></label>
+          <label
+            >WebTransport URL (optional)<input
+              type="url"
+              name="webtransport"
+              id="wt-url"
+              placeholder="https://…"
+          /></label>
+          <details id="second-source">
+            <summary>Add a second operator</summary>
+            <label
+              >Second WebSocket stream URL<input
+                type="url"
+                name="stream2"
+                id="stream-url-2"
+                placeholder="wss://…"
+            /></label>
+            <label
+              >Second WebTransport URL (optional)<input
+                type="url"
+                name="webtransport2"
+                id="wt-url-2"
+                placeholder="https://…"
+            /></label>
+          </details>
+          <div class="settings-actions">
+            <button type="submit" class="solid">Connect to stream</button
+            ><a href="./alcor.html">Use default stream</a
+            ><a href="./alcor.html?mode=rpc">Use public Spring RPC</a>
+          </div>
+        </form>
+      </details>
+      <details id="trust">
+        <summary>Checkpoint and verifier details</summary>
+        <p id="trust-description">
+          Verification starts at the bundled EOS Rio checkpoint. The browser
+          checks each subsequent signed header in order.
+        </p>
+        <dl>
+          <dt>Starting block</dt>
+          <dd id="anchor">—</dd>
+          <dt>Block ID</dt>
+          <dd id="anchor-id">—</dd>
+          <dt>Finalizer policy</dt>
+          <dd id="policy">—</dd>
+          <dt>WASM build</dt>
+          <dd id="version">—</dd>
+        </dl>
+      </details>
       <footer>
-        <span id="source-name"
-          >Chain data from
-          <a href="https://api.acc.alcor.exchange/v1/chain/get_info"
-            >Alcor Spring RPC</a
-          ></span
-        ><a href="https://explorer.alcor.exchange/acc">Open Alcor Explorer ↗</a>
+        <span>Alcor Testnet</span
+        ><a href="https://explorer.alcor.exchange/acc">Open block explorer ↗</a>
       </footer>
-      <noscript
-        >Enable JavaScript to run the WebAssembly light client.</noscript
-      >
+      <noscript>Enable JavaScript to verify blocks in this browser.</noscript>
     </main>
+    <dialog
+      id="start-dialog"
+      aria-labelledby="dialog-title"
+      aria-describedby="dialog-text"
+    >
+      <form method="dialog">
+        <h2 id="dialog-title">Start from a recent EOS Rio snapshot?</h2>
+        <p id="dialog-text">
+          The browser will trust EOS Rio’s snapshot, check its block ID against
+          Alcor’s public RPC, and verify new headers from there. Blocks between
+          the bundled checkpoint and the snapshot are skipped.
+        </p>
+        <div class="settings-actions">
+          <button value="cancel" autofocus>Keep verified replay</button
+          ><button value="snapshot" class="solid">Use EOS Rio snapshot</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="./alcor.js"></script>
   </body>
 </html>
