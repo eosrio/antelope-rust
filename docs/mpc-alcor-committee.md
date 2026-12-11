@@ -535,6 +535,21 @@ Every signature is verified fail-closed by `verify_schnorr_bip340` (`k256::schno
 
 ---
 
+## Mode 2 off-chain signature delivery
+
+Submit `mpc.signer::sign` with an empty `callback_contract`. After the finalized
+request is signed through the proof-gated flow, fetch its `SignedResponse` with
+unauthenticated `GET /v1/mpc/signature/<block_num>:<global_sequence>` on any
+committee node that received the cached response. The key uses the block number
+and the action receipt's global sequence. The orchestrator shares the response
+over authenticated peer connections. Each node keeps a bounded in-memory cache,
+and propagation to unreachable peers is best effort.
+
+With `public_observe_and_sign = true`, a dApp can also submit the finalized
+`SignRequestProofEnvelope` to `POST /v1/mpc/observe_and_sign` without an admin
+token. The node verifies the proof and returns the cached response if available
+or coordinates signing for a new request.
+
 ## 10. Reference Relayer Deployment (`antelope-mpc relayer`)
 
 The built-in reference relayer (`antelope-mpc relayer`) closes the on-chain request/response loop for `mpc.signer`:
@@ -544,6 +559,18 @@ The built-in reference relayer (`antelope-mpc relayer`) closes the on-chain requ
 3. Calls the local MPC node's authenticated `POST /v1/mpc/sign` with `Authorization: Bearer <token>` (or, when `use_action_proofs = true`, syncs the committee's embedded Savanna observer to `created_block` in **O(1)** across same-generation block gaps, fetches the enriched `/v1/chain/get_action_proof` filtered to `mpc.signer::sign` skipping `eosio::onblock`, and calls `POST /v1/mpc/observe_and_sign`). HTTP `401`/`403` auth errors fail closed immediately without mutating cursor state.
 4. Packs exact `fc::raw` bytes for `mpc.signer::respond(responder, request_id, derived_pubkey, signature)`, signs with a dedicated relayer key loaded strictly from file or environment variable, and pushes `/v1/chain/push_transaction` with bounded exponential-backoff retry on transient `5xx`/`429`/network errors.
 5. Defaults safely to **Antelope `respond`-only mode**; optional `[target_chain]` broadcasters can forward signed foreign transactions to EVM (`eth_sendRawTransaction`), Solana (`sendTransaction`), Bitcoin (`sendrawtransaction`), or a custom webhook.
+
+Set `use_action_proofs = true` for Mode 2 so the relayer signs under the
+`<block_num>:<global_sequence>` cache key. Set `offchain_only_domains = [1]` to
+sign Ed25519 requests and skip the on-chain `respond` transaction for the whole
+domain. The list defaults to empty.
+
+If a Mode 2 request reaches `respond` on Legacy Profile `(0,0)` and the
+contract reports that Modern Profile `(0,1)` is required for on-chain
+verification, the relayer automatically completes it off-chain. Both paths
+advance the relayer's persisted cursor, invoke the configured broadcaster hook,
+and increment `antelope_mpc_relayer_requests_offchain_delivered_total`. The
+Antelope request remains pending until handled on-chain.
 
 ### 10.1 Provisioning Dedicated Relayer Credentials
 
@@ -579,6 +606,8 @@ poll_interval_ms = 500
 table_batch_limit = 100
 require_irreversible = true
 use_action_proofs = false
+# Domain IDs to deliver off-chain after signing. Use [1] for off-chain-only Ed25519.
+offchain_only_domains = []
 eosio_canonical = false
 tx_expiration_secs = 60
 

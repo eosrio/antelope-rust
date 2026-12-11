@@ -961,6 +961,7 @@ fn o1_observer_jump_55k_blocks_enriched_leaf_index_1_mode2_relayer_and_multipair
         mpc_http_timeout_secs: DEFAULT_MPC_HTTP_TIMEOUT_SECS,
         leader_failover_delay_secs: DEFAULT_LEADER_FAILOVER_DELAY_SECS,
         metrics_listen: None,
+        offchain_only_domains: Vec::new(),
         target_chain: TargetChainBroadcastConfig::default(),
     };
     let mut relayer = MpcRelayer::new(relayer_cfg, relayer_sk, ADMIN_TOKEN.into()).unwrap();

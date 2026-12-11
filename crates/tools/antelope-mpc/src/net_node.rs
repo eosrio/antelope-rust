@@ -40,8 +40,8 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::ckd_bls::{
-    CkdPartialResponse, CkdPublicBlindingKey, ckd_combine_and_verify, ckd_partial_eval,
-    g1_to_spring_le,
+    CkdEncryptedOutput, CkdPartialResponse, CkdPublicBlindingKey, ckd_combine_and_verify,
+    ckd_partial_eval, g1_to_spring_le,
 };
 use crate::cross_chain::{ed25519_to_solana_address, eth_address_eip55, secp256k1_to_eth_address};
 use crate::curve::{
@@ -702,6 +702,11 @@ struct WireProofGate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum PeerRequest {
     Ping,
+    CacheSignedResponse {
+        response: Box<SignedResponse>,
+        proof_gate: Box<WireProofGate>,
+        ckd_key_hex: Option<(String, String)>,
+    },
     // Light-client sync
     SyncBlock {
         raw_signed_block_hex: Option<String>,
@@ -2123,7 +2128,9 @@ const fn is_ceremony_rpc(req: &PeerRequest) -> bool {
 }
 
 fn peer_rpc_io_timeout(ctx: &NodeContext, req: &PeerRequest) -> Duration {
-    if is_ceremony_rpc(req) {
+    if matches!(req, PeerRequest::CacheSignedResponse { .. }) {
+        ctx.config.peer_io_timeout().min(Duration::from_secs(2))
+    } else if is_ceremony_rpc(req) {
         ctx.config.ceremony_io_timeout()
     } else {
         ctx.config.peer_io_timeout()
@@ -2343,6 +2350,7 @@ fn authorize_peer_rpc(ctx: &NodeContext, sender_id: u16, req: &PeerRequest) -> M
     match req {
         PeerRequest::Ping => Ok(()),
         PeerRequest::SyncBlock { .. }
+        | PeerRequest::CacheSignedResponse { .. }
         | PeerRequest::DkgStart { .. }
         | PeerRequest::DkgDistribute { .. }
         | PeerRequest::DkgEchoConfirm { .. }
@@ -2458,6 +2466,20 @@ fn handle_peer_rpc(
 ) -> MpcResult<PeerResponse> {
     authorize_peer_rpc(ctx, sender_id, &req)?;
     match req {
+        PeerRequest::CacheSignedResponse {
+            response,
+            proof_gate,
+            ckd_key_hex,
+        } => {
+            accept_peer_cached_response(
+                ctx,
+                sender_id,
+                *response,
+                &proof_gate,
+                ckd_key_hex.as_ref(),
+            )?;
+            Ok(PeerResponse::Ack)
+        }
         PeerRequest::Ping => {
             let st = lock_state(ctx);
             let triple_ids_hex = st.triple_order.iter().map(hex::encode).collect();
@@ -6839,22 +6861,278 @@ fn orchestrate_sign(
 
     // Commit `(block_num, global_seq)` into `seen_requests` + `cached_responses` atomically ONLY
     // AFTER threshold signing has succeeded and been cryptographically verified.
-    let mut st = lock_state(ctx);
-    if let Some((bn, gseq)) = proof_dedup_key
-        && let Some(obs) = lock_observer(ctx).as_mut()
     {
-        obs.mark_request_observed_idempotent(bn, gseq);
-    }
-    if !st.responses.contains_key(&req_key) {
-        if st.response_order.len() >= MAX_CACHED_RESPONSES
-            && let Some(evicted) = st.response_order.pop_front()
+        let mut st = lock_state(ctx);
+        if let Some((bn, gseq)) = proof_dedup_key
+            && let Some(obs) = lock_observer(ctx).as_mut()
         {
-            st.responses.remove(&evicted);
+            obs.mark_request_observed_idempotent(bn, gseq);
         }
-        st.response_order.push_back(req_key.clone());
+        cache_signed_response(&mut st, resp.clone());
     }
-    st.responses.insert(req_key, resp.clone());
+
+    if let Some(proof_gate) = proof_gate {
+        let targets: Vec<_> = committee_participants
+            .into_iter()
+            .filter(|&id| id != ctx.config.participant_id)
+            .collect();
+        let ctx = Arc::clone(ctx);
+        let response = resp.clone();
+        let _ = thread::Builder::new()
+            .name("mpc-cache-fanout".into())
+            .spawn(move || {
+                let _ = call_peers_parallel(&ctx, &targets, PEER_PROBE_CONNECT_TIMEOUT, |_| {
+                    PeerRequest::CacheSignedResponse {
+                        response: Box::new(response.clone()),
+                        proof_gate: Box::new(proof_gate.clone()),
+                        ckd_key_hex: ckd_key_hex.clone(),
+                    }
+                });
+            });
+    }
     Ok(resp)
+}
+
+fn cache_signed_response(st: &mut NodeState, response: SignedResponse) {
+    let req_key = response.request_key.clone();
+    if st.responses.contains_key(&req_key) {
+        return;
+    }
+    if st.response_order.len() >= MAX_CACHED_RESPONSES
+        && let Some(evicted) = st.response_order.pop_front()
+    {
+        st.responses.remove(&evicted);
+    }
+    st.response_order.push_back(req_key.clone());
+    st.responses.insert(req_key, response);
+}
+
+fn parse_cache_request_key(key: &str) -> Option<(u32, u64)> {
+    if key.len() > 64 {
+        return None;
+    }
+    let (block, sequence) = key.split_once(':')?;
+    let block: u32 = block.parse().ok()?;
+    let sequence: u64 = sequence.parse().ok()?;
+    (key == format!("{block}:{sequence}")).then_some((block, sequence))
+}
+
+fn accept_peer_cached_response(
+    ctx: &NodeContext,
+    sender_id: u16,
+    response: SignedResponse,
+    gate: &WireProofGate,
+    ckd_key_hex: Option<&(String, String)>,
+) -> MpcResult<()> {
+    let invalid = || MpcError::Protocol("invalid peer cached response".into());
+    let (block, sequence) = parse_cache_request_key(&response.request_key).ok_or_else(invalid)?;
+    if response.chain_id != ctx.chain_id.to_string() || !valid_peer_cached_response(&response) {
+        return Err(invalid());
+    }
+
+    // The proof binds the key to the original caller, path, domain and 32-byte payload hash.
+    // Recheck it against this observer so a valid signature for another request cannot be replayed.
+    let verified = {
+        let observer = lock_observer(ctx);
+        let obs = observer.as_ref().ok_or_else(invalid)?;
+        if !obs.is_request_observed(block, sequence) {
+            return Err(invalid());
+        }
+        obs.verify_sign_request_allow_observed(&gate.envelope)?.0
+    };
+    let payload = verified.payload;
+    if (verified.block_num, verified.global_sequence) != (block, sequence)
+        || payload.caller.to_string() != response.caller
+        || payload.path != response.path
+        || payload.domain_id != response.domain_id
+    {
+        return Err(invalid());
+    }
+
+    let mut st = lock_state(ctx);
+    let keys = st.keys.as_ref().ok_or_else(invalid)?;
+    if !st.committee.participants.contains(&sender_id)
+        || keys.epoch != response.epoch
+        || response.signers.len() != usize::from(keys.threshold)
+        || !response.signers.windows(2).all(|ids| ids[0] < ids[1])
+        || !response
+            .signers
+            .iter()
+            .all(|id| st.committee.participants.contains(id))
+    {
+        return Err(invalid());
+    }
+    verify_peer_cached_output(
+        &ctx.chain_id,
+        keys,
+        &response,
+        payload.caller,
+        payload.payload_hash.as_bytes(),
+        gate.ed25519_message_hex.as_deref(),
+        ckd_key_hex,
+    )?;
+    cache_signed_response(&mut st, response);
+    Ok(())
+}
+
+fn verify_peer_cached_output(
+    chain_id: &Checksum256,
+    keys: &NodeKeyBundle,
+    response: &SignedResponse,
+    caller: Name,
+    payload_hash: &[u8; 32],
+    ed25519_message_hex: Option<&str>,
+    ckd_key_hex: Option<&(String, String)>,
+) -> MpcResult<()> {
+    let invalid =
+        || MpcError::Protocol("peer cached output does not match verified request".into());
+    let path = &response.path;
+    let (digest, public_key) = match &response.output {
+        ThresholdOutput::EcdsaSecp256k1 { signature, .. } => {
+            let tweak = derive_tweak(chain_id, caller, path);
+            let key = derive_secp256k1_child_pk(&keys.ecdsa.group_public_key, &tweak);
+            let key: [u8; 33] = Secp256k1::point_to_bytes(&key)
+                .try_into()
+                .map_err(|_| invalid())?;
+            signature.verify_against(&key, payload_hash)?;
+            (tweak, hex::encode(key))
+        }
+        ThresholdOutput::FrostEd25519 { signature, .. } => {
+            let tweak = derive_tweak(chain_id, caller, path);
+            let key = derive_ed25519_child_pk(&keys.ed25519.group_public_key, &tweak)
+                .compress()
+                .to_bytes();
+            let raw;
+            let message = if let Some(message_hex) = ed25519_message_hex {
+                raw = hex::decode(message_hex).map_err(|_| invalid())?;
+                let digest: [u8; 32] = Sha256::digest(&raw).into();
+                if &digest != payload_hash {
+                    return Err(invalid());
+                }
+                raw.as_slice()
+            } else {
+                payload_hash.as_slice()
+            };
+            signature.verify_against(&key, message)?;
+            (tweak, hex::encode(key))
+        }
+        ThresholdOutput::TaprootBip340 {
+            signature,
+            internal_public_key_hex,
+            taproot_address_mainnet,
+            taproot_address_testnet,
+            ..
+        } => {
+            let tweak = derive_taproot_tweak(chain_id, caller, path);
+            let derived = derive_taproot_key(
+                &keys.ecdsa.group_public_key,
+                &tweak,
+                TaprootTweakMode::KeyPathOnly,
+            )?;
+            if *internal_public_key_hex != hex::encode(derived.internal_xonly)
+                || *taproot_address_mainnet != derived.mainnet_address
+                || *taproot_address_testnet != derived.testnet_address
+            {
+                return Err(invalid());
+            }
+            signature.verify_against(&derived.output_xonly, payload_hash)?;
+            (tweak, hex::encode(derived.output_xonly))
+        }
+        ThresholdOutput::CkdBls12381 { output } => {
+            let (a_g1, a_g2) = ckd_key_hex
+                .filter(|(g1, g2)| g1.len() == 96 && g2.len() == 192)
+                .ok_or_else(invalid)?;
+            let caller_key = parse_ckd_blinding_key(a_g1, a_g2)?;
+            caller_key.verify_request_binding(payload_hash)?;
+            let root = &keys.bls.group_public_key;
+            let app_id = derive_app_id(chain_id, caller, path);
+            let encrypted = CkdEncryptedOutput {
+                big_y: parse_g1_hex(&output.big_y_compressed_hex)?,
+                big_c: parse_g1_hex(&output.big_c_compressed_hex)?,
+            };
+            encrypted.verify_publicly(root, &app_id, &caller_key)?;
+            if encrypted.to_wire() != *output {
+                return Err(invalid());
+            }
+            (
+                app_id,
+                hex::encode(g1_to_spring_le(&ckd_hash_to_g1(root, &app_id))),
+            )
+        }
+    };
+    if response.derived_public_key_hex != public_key
+        || response.derivation_digest_hex != hex::encode(digest)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn valid_peer_cached_response(response: &SignedResponse) -> bool {
+    if response.caller.len() > 16
+        || response.path.len() > 256
+        || response.derived_public_key_hex.len() > 192
+    {
+        return false;
+    }
+    let hex_len = |value: &str, len: usize| {
+        value.len() == len * 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if !hex_len(&response.derivation_digest_hex, 32) {
+        return false;
+    }
+
+    let key_len = match (response.domain_id, &response.output) {
+        (
+            DOMAIN_ECDSA_SECP256K1,
+            ThresholdOutput::EcdsaSecp256k1 {
+                signature,
+                antelope_compact_hex,
+                eth_65_hex,
+            },
+        ) if signature.to_k256().is_ok()
+            && *antelope_compact_hex == hex::encode(signature.to_antelope_compact())
+            && *eth_65_hex == hex::encode(signature.to_eth_65()) =>
+        {
+            33
+        }
+        (
+            DOMAIN_FROST_ED25519,
+            ThresholdOutput::FrostEd25519 {
+                signature,
+                signature_hex,
+            },
+        ) if signature.bytes.len() == 64 && *signature_hex == hex::encode(&signature.bytes) => 32,
+        (DOMAIN_CKD_BLS12381, ThresholdOutput::CkdBls12381 { output })
+            if hex_len(&output.big_y_compressed_hex, 48)
+                && hex_len(&output.big_c_compressed_hex, 48)
+                && hex_len(&output.big_y_spring_le_hex, 96)
+                && hex_len(&output.big_c_spring_le_hex, 96) =>
+        {
+            96
+        }
+        (
+            DOMAIN_TAPROOT_BIP340,
+            ThresholdOutput::TaprootBip340 {
+                signature,
+                signature_hex,
+                internal_public_key_hex,
+                output_public_key_hex,
+                taproot_address_mainnet,
+                taproot_address_testnet,
+            },
+        ) if taproot_address_mainnet.len() <= 128
+            && taproot_address_testnet.len() <= 128
+            && signature.bytes.len() == 64
+            && *signature_hex == hex::encode(&signature.bytes)
+            && hex_len(internal_public_key_hex, 32)
+            && *output_public_key_hex == response.derived_public_key_hex =>
+        {
+            32
+        }
+        _ => return false,
+    };
+    hex_len(&response.derived_public_key_hex, key_len)
 }
 
 // ===============================================================================================
@@ -10511,6 +10789,283 @@ mod tests {
         }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_and_sign_propagates_ed25519_response_to_observing_peer() {
+        let dir = test_dir("obs-peer-cache");
+        let chain_id = Checksum256([0x78; 32]);
+        let mut devnet = SavannaDevnet::new(chain_id).unwrap();
+        let boot = dir.join("bootstrap.json");
+        fs::write(&boot, &devnet.genesis_bootstrap_json).unwrap();
+
+        let mut config = test_config(&dir);
+        config.chain_id = chain_id.to_string();
+        config.bootstrap_json_path = Some(boot.to_string_lossy().into_owned());
+        config.public_observe_and_sign = true;
+        let reservations: Vec<_> = config
+            .peers
+            .iter_mut()
+            .map(|peer| {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                peer.addr = listener.local_addr().unwrap().to_string();
+                listener
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        for (reservation, bundle) in reservations.into_iter().zip(committee(0)) {
+            let id = bundle.participant_id;
+            let mut cfg = config.clone();
+            cfg.participant_id = id;
+            cfg.p2p_listen = reservation.local_addr().unwrap().to_string();
+            cfg.identity_secret = peer_secret(id).to_prefixed_hex();
+            let vault = dir.join(format!("node{id}.vault.json"));
+            cfg.vault_path = vault.to_string_lossy().into_owned();
+            save_encrypted_vault(&vault, &cfg.vault_passphrase, &bundle).unwrap();
+            drop(reservation);
+            nodes.push(MpcNetNode::start(cfg).unwrap());
+        }
+
+        let request = |node: &MpcNetNode, method: &str, path: &str, auth: &str, body: &str| {
+            let mut stream = TcpStream::connect(node.http_addr()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            let status = headers
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            )
+        };
+        let payload = crate::observer::SignActionPayload {
+            caller: Name::from_str("alice").unwrap(),
+            domain_id: DOMAIN_FROST_ED25519,
+            path: "sol/0".into(),
+            payload_hash: Checksum256([0x42; 32]),
+            callback_contract: Name::from_raw(0),
+            callback_action: Name::from_raw(0),
+        };
+        let b101 = devnet
+            .produce_block(
+                vec![(
+                    SavannaDevnet::build_sign_action(&payload).unwrap(),
+                    Vec::new(),
+                )],
+                false,
+            )
+            .unwrap();
+        let b102 = devnet.produce_block(Vec::new(), true).unwrap();
+        let b103 = devnet.produce_block(Vec::new(), true).unwrap();
+        for block in [&b101, &b102, &b103] {
+            let body =
+                serde_json::json!({ "raw_signed_block_hex": hex::encode(&block.raw_signed_block) });
+            let (status, response) = request(
+                &nodes[0],
+                "POST",
+                "/v1/mpc/sync_block",
+                &format!("Authorization: Bearer {TOKEN}\r\n"),
+                &body.to_string(),
+            );
+            assert_eq!(status, 200, "{response}");
+        }
+
+        let envelope = devnet.build_sign_proof_envelope(101, 0).unwrap();
+        let proof = serde_json::to_string(&envelope).unwrap();
+        let signature_path = format!("/v1/mpc/signature/101:{}", envelope.receipt.global_sequence);
+        assert_eq!(request(&nodes[1], "GET", &signature_path, "", "").0, 404);
+        let (status, signed) = request(&nodes[0], "POST", "/v1/mpc/observe_and_sign", "", &proof);
+        assert_eq!(status, 200, "{signed}");
+        assert_eq!(signed["signers"], serde_json::json!([1, 2]));
+
+        // Peer 2 released a share and recorded the request as observed. Fanout runs in
+        // the background, so wait for its cache to become available.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let fetched = request(&nodes[1], "GET", &signature_path, "", "");
+            if fetched.0 == 200 || Instant::now() >= deadline {
+                assert_eq!(fetched, (200, signed.clone()));
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            request(&nodes[1], "POST", "/v1/mpc/observe_and_sign", "", &proof),
+            (200, signed)
+        );
+        assert_eq!(request(&nodes[2], "GET", &signature_path, "", "").0, 404);
+        drop(nodes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_cache_rejects_invalid_responses_and_keeps_first_verified_entry() {
+        let dir = test_dir("peer-cache-admission");
+        let chain_id = Checksum256([0x79; 32]);
+        let mut devnet = SavannaDevnet::new(chain_id).unwrap();
+        let boot = dir.join("bootstrap.json");
+        fs::write(&boot, &devnet.genesis_bootstrap_json).unwrap();
+        let mut config = test_config(&dir);
+        config.chain_id = chain_id.to_string();
+        config.bootstrap_json_path = Some(boot.to_string_lossy().into_owned());
+        let ctx = Arc::new(build_context(config, AdminAuth::Token(TOKEN.into())).unwrap());
+        let bundles = committee(0);
+
+        let caller = Name::from_str("alice").unwrap();
+        let payload = crate::observer::SignActionPayload {
+            caller,
+            domain_id: DOMAIN_FROST_ED25519,
+            path: "sol/0".into(),
+            payload_hash: Checksum256([0x42; 32]),
+            callback_contract: Name::from_raw(0),
+            callback_action: Name::from_raw(0),
+        };
+        let action = SavannaDevnet::build_sign_action(&payload).unwrap();
+        let b101 = devnet
+            .produce_block(vec![(action, Vec::new())], false)
+            .unwrap();
+        let b102 = devnet.produce_block(Vec::new(), true).unwrap();
+        let b103 = devnet.produce_block(Vec::new(), true).unwrap();
+        for block in [b101, b102, b103] {
+            lock_observer(&ctx)
+                .as_mut()
+                .unwrap()
+                .apply_signed_block_bytes(&block.raw_signed_block)
+                .unwrap();
+        }
+        let envelope = devnet.build_sign_proof_envelope(101, 0).unwrap();
+        let sequence = envelope.receipt.global_sequence;
+        let request_key = format!("101:{sequence}");
+        let proof_gate = WireProofGate {
+            envelope,
+            ed25519_message_hex: None,
+        };
+        let tweak = derive_tweak(&chain_id, caller, &payload.path);
+        let shares = bundles
+            .iter()
+            .map(|b| (b.participant_id, b.ed25519.clone()))
+            .collect();
+        let signature = crate::frost_ed25519::sign_frost_ed25519(
+            &shares,
+            &[1, 2],
+            payload.payload_hash.as_bytes(),
+            &tweak,
+        )
+        .unwrap();
+        let key = derive_ed25519_child_pk(&bundles[0].ed25519.group_public_key, &tweak);
+        lock_state(&ctx).keys = bundles.into_iter().next();
+        let valid = SignedResponse {
+            request_key: request_key.clone(),
+            chain_id: chain_id.to_string(),
+            domain_id: payload.domain_id,
+            epoch: 0,
+            signers: vec![1, 2],
+            caller: caller.to_string(),
+            path: payload.path,
+            derived_public_key_hex: Ed25519::point_to_hex(&key),
+            derivation_digest_hex: hex::encode(tweak),
+            output: ThresholdOutput::FrostEd25519 {
+                signature_hex: hex::encode(&signature.bytes),
+                signature,
+            },
+        };
+        let push = |response| {
+            handle_peer_rpc(
+                &ctx,
+                2,
+                PeerRequest::CacheSignedResponse {
+                    response: Box::new(response),
+                    proof_gate: Box::new(proof_gate.clone()),
+                    ckd_key_hex: None,
+                },
+            )
+        };
+        assert!(push(valid.clone()).is_err(), "unobserved request");
+        lock_observer(&ctx)
+            .as_mut()
+            .unwrap()
+            .mark_request_observed(101, sequence)
+            .unwrap();
+
+        let mut forged = valid.clone();
+        let ThresholdOutput::FrostEd25519 {
+            signature,
+            signature_hex,
+        } = &mut forged.output
+        else {
+            unreachable!()
+        };
+        signature.bytes[0] ^= 1;
+        *signature_hex = hex::encode(&signature.bytes);
+        assert!(push(forged).is_err(), "forged signature");
+
+        let mut oversized = valid.clone();
+        oversized.path = "x".repeat(257);
+        assert!(!valid_peer_cached_response(&oversized));
+        assert!(push(oversized).is_err(), "oversized path");
+        let mut wrong_epoch = valid.clone();
+        wrong_epoch.epoch += 1;
+        assert!(push(wrong_epoch).is_err(), "wrong epoch");
+        let mut wrong_chain = valid.clone();
+        wrong_chain.chain_id = Checksum256([0; 32]).to_string();
+        assert!(push(wrong_chain).is_err(), "wrong chain");
+
+        lock_observer(&ctx)
+            .as_mut()
+            .unwrap()
+            .mark_request_observed(102, sequence)
+            .unwrap();
+        let mut replay = valid.clone();
+        replay.request_key = format!("102:{sequence}");
+        assert!(
+            push(replay).is_err(),
+            "signature replay under another observed key"
+        );
+        assert!(lock_state(&ctx).responses.is_empty());
+
+        assert!(matches!(push(valid.clone()).unwrap(), PeerResponse::Ack));
+        let mut duplicate = valid.clone();
+        duplicate.signers = vec![2, 3];
+        assert!(matches!(push(duplicate).unwrap(), PeerResponse::Ack));
+        assert_eq!(lock_state(&ctx).responses.get(&request_key), Some(&valid));
+
+        *lock_observer(&ctx) = None;
+        assert!(push(valid).is_err(), "missing observer");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_cache_request_key_requires_canonical_unsigned_decimals() {
+        assert_eq!(
+            parse_cache_request_key("4294967295:18446744073709551615"),
+            Some((u32::MAX, u64::MAX))
+        );
+        for key in [
+            "1",
+            "1:2:3",
+            "01:2",
+            "1:+2",
+            " 1:2",
+            "1:2 ",
+            "4294967296:2",
+            "1:18446744073709551616",
+        ] {
+            assert_eq!(parse_cache_request_key(key), None, "{key}");
+        }
+        assert_eq!(parse_cache_request_key(&"1".repeat(65)), None);
     }
 
     #[test]

@@ -204,6 +204,9 @@ pub struct RelayerConfig {
     /// Optional loopback listen address (`host:port`) exposing Prometheus `GET /metrics` and `GET /healthz`.
     #[serde(default)]
     pub metrics_listen: Option<String>,
+    /// Domains delivered off-chain after signing, with no Antelope `respond` transaction.
+    #[serde(default)]
+    pub offchain_only_domains: Vec<u64>,
     /// Optional target-chain broadcaster hooks (defaults to Antelope `respond`-only mode).
     #[serde(default)]
     pub target_chain: TargetChainBroadcastConfig,
@@ -247,6 +250,7 @@ impl fmt::Debug for RelayerConfig {
                 &self.leader_failover_delay_secs,
             )
             .field("metrics_listen", &self.metrics_listen)
+            .field("offchain_only_domains", &self.offchain_only_domains)
             .finish()
     }
 }
@@ -597,7 +601,7 @@ impl RespondActionPayload {
 pub struct RelayerState {
     /// Next `request_id` lower bound for `/v1/chain/get_table_rows` polling.
     pub cursor_next_request_id: u64,
-    /// Set of `request_id`s already submitted to `mpc.signer::respond` (prevents duplicate pushes).
+    /// Set of `request_id`s already submitted to `mpc.signer::respond` or delivered off-chain.
     pub submitted_request_ids: BTreeSet<u64>,
     /// Cumulative count of successfully relayed requests persisted across restarts.
     pub total_relayed: u64,
@@ -679,6 +683,8 @@ pub struct RelayerMetrics {
     pub respond_push_ok_total: AtomicU64,
     /// Failed `mpc.signer::respond` pushes.
     pub respond_push_err_total: AtomicU64,
+    /// Signed requests completed through off-chain delivery.
+    pub requests_offchain_delivered_total: AtomicU64,
     /// Successful optional target-chain broadcasts.
     pub target_broadcast_ok_total: AtomicU64,
     /// Failed optional target-chain broadcasts.
@@ -724,6 +730,9 @@ impl RelayerMetrics {
              # HELP antelope_mpc_relayer_respond_push_err_total Failed mpc.signer::respond pushes.\n\
              # TYPE antelope_mpc_relayer_respond_push_err_total counter\n\
              antelope_mpc_relayer_respond_push_err_total {}\n\
+             # HELP antelope_mpc_relayer_requests_offchain_delivered_total Signed requests completed through off-chain delivery.\n\
+             # TYPE antelope_mpc_relayer_requests_offchain_delivered_total counter\n\
+             antelope_mpc_relayer_requests_offchain_delivered_total {}\n\
              # HELP antelope_mpc_relayer_target_broadcast_ok_total Successful optional target-chain broadcasts.\n\
              # TYPE antelope_mpc_relayer_target_broadcast_ok_total counter\n\
              antelope_mpc_relayer_target_broadcast_ok_total {}\n\
@@ -748,6 +757,8 @@ impl RelayerMetrics {
             self.mpc_auth_err_total.load(Ordering::Relaxed),
             self.respond_push_ok_total.load(Ordering::Relaxed),
             self.respond_push_err_total.load(Ordering::Relaxed),
+            self.requests_offchain_delivered_total
+                .load(Ordering::Relaxed),
             self.target_broadcast_ok_total.load(Ordering::Relaxed),
             self.target_broadcast_err_total.load(Ordering::Relaxed),
             self.retries_total.load(Ordering::Relaxed),
@@ -1306,25 +1317,17 @@ impl MpcRelayer {
                 }
             };
 
-            let (derived_pubkey, signature) = match extract_respond_wire_bytes(&signed) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.metrics
-                        .respond_push_err_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    report.errors.insert(req.request_id, e.to_string());
-                    continue;
-                }
+            let configured_offchain = is_mode2_request(&req)
+                && self.config.offchain_only_domains.contains(&req.domain_id);
+            let respond = if configured_offchain {
+                Ok(None)
+            } else {
+                extract_respond_wire_bytes(&signed).and_then(|(derived_pubkey, signature)| {
+                    self.push_respond_tx(&info, &req, derived_pubkey, signature)
+                })
             };
-
-            let tx_id = match self.push_respond_tx(&info, req.request_id, derived_pubkey, signature)
-            {
-                Ok(id) => {
-                    self.metrics
-                        .respond_push_ok_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    id
-                }
+            let tx_id = match respond {
+                Ok(id) => id,
                 Err(e) => {
                     self.metrics
                         .respond_push_err_total
@@ -1343,8 +1346,41 @@ impl MpcRelayer {
                 }
             };
 
-            // Persist idempotent state immediately after `respond` succeeds so a crash before
-            // the optional target-chain broadcast never causes a duplicate Antelope push.
+            // Without proof-backed caching, delivery must succeed before the request advances.
+            let required_broadcast = if tx_id.is_none() && !self.config.use_action_proofs {
+                let delivery = if self.broadcaster.name() == "noop" {
+                    Ok(None)
+                } else {
+                    self.broadcaster.broadcast(&req, &signed)
+                };
+                match delivery {
+                    Ok(Some(tx)) => Some(tx),
+                    outcome => {
+                        let error = match outcome {
+                            Err(e) => {
+                                self.metrics.target_broadcast_err_total.fetch_add(1, Ordering::Relaxed);
+                                e.to_string()
+                            }
+                            _ => "Mode 2 requires action proofs or a broadcaster that delivers the signature".into(),
+                        };
+                        log_json(
+                            "WARN",
+                            "offchain_delivery_incomplete",
+                            serde_json::json!({
+                                "request_id": req.request_id,
+                                "domain_id": req.domain_id,
+                                "broadcaster": self.broadcaster.name(),
+                                "error": &error,
+                            }),
+                        );
+                        report.errors.insert(req.request_id, error);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
             self.first_seen_at.remove(&req.request_id);
             active_pending_ids.remove(&req.request_id);
             self.state.submitted_request_ids.insert(req.request_id);
@@ -1358,18 +1394,41 @@ impl MpcRelayer {
             }
 
             report.relayed_request_ids.push(req.request_id);
-            log_json(
-                "INFO",
-                "respond_pushed",
-                serde_json::json!({
-                    "request_id": req.request_id,
-                    "domain_id": req.domain_id,
-                    "tx_id": tx_id,
-                    "epoch": signed.epoch,
-                }),
-            );
+            if let Some(tx_id) = tx_id {
+                self.metrics
+                    .respond_push_ok_total
+                    .fetch_add(1, Ordering::Relaxed);
+                log_json(
+                    "INFO",
+                    "respond_pushed",
+                    serde_json::json!({
+                        "request_id": req.request_id,
+                        "domain_id": req.domain_id,
+                        "tx_id": tx_id,
+                        "epoch": signed.epoch,
+                    }),
+                );
+            } else {
+                self.metrics
+                    .requests_offchain_delivered_total
+                    .fetch_add(1, Ordering::Relaxed);
+                log_json(
+                    "INFO",
+                    "respond_skipped_offchain_mode2",
+                    serde_json::json!({
+                        "request_id": req.request_id,
+                        "domain_id": req.domain_id,
+                        "epoch": signed.epoch,
+                        "reason": if configured_offchain { "configured_domain" } else { "legacy_profile" },
+                    }),
+                );
+            }
 
-            match self.broadcaster.broadcast(&req, &signed) {
+            let broadcast = required_broadcast.map_or_else(
+                || self.broadcaster.broadcast(&req, &signed),
+                |id| Ok(Some(id)),
+            );
+            match broadcast {
                 Ok(Some(foreign_tx_id)) => {
                     self.metrics
                         .target_broadcast_ok_total
@@ -1714,13 +1773,13 @@ impl MpcRelayer {
     fn push_respond_tx(
         &self,
         info: &AntelopeChainInfo,
-        request_id: u64,
+        req: &PendingContractRequest,
         derived_pubkey: Vec<u8>,
         signature: Vec<u8>,
-    ) -> Result<String, RelayerError> {
+    ) -> Result<Option<String>, RelayerError> {
         let payload = RespondActionPayload {
             responder: self.responder,
-            request_id,
+            request_id: req.request_id,
             derived_pubkey,
             signature,
         };
@@ -1739,21 +1798,63 @@ impl MpcRelayer {
         )
         .map_err(|e| RelayerError::Permanent(format!("build respond tx: {e}")))?;
         let body = body_json.to_string();
-        let resp_raw = self.with_retry(|| {
-            http_request_json(
+        const PATH: &str = "/v1/chain/push_transaction";
+        self.with_retry(|| {
+            let (status, raw) = http_request_json_response(
                 "POST",
                 &self.config.antelope_rpc_url,
-                "/v1/chain/push_transaction",
+                PATH,
                 None,
                 Some(&body),
-            )
-        })?;
-        let resp_val: Value = serde_json::from_str(&resp_raw).unwrap_or(Value::Null);
-        Ok(resp_val
-            .get("transaction_id")
-            .and_then(Value::as_str)
-            .map_or(tx_id, ToOwned::to_owned))
+                RELAYER_HTTP_TIMEOUT,
+            )?;
+            if is_mode2_request(req) && is_legacy_mode2_assertion(status, &raw, self.mpc_contract) {
+                return Ok(None);
+            }
+            let raw = classify_http_response(status, PATH, raw)?;
+            let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            Ok(Some(
+                value
+                    .get("transaction_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| tx_id.clone(), ToOwned::to_owned),
+            ))
+        })
     }
+}
+
+fn is_mode2_request(req: &PendingContractRequest) -> bool {
+    req.callback_contract.is_empty() && req.callback_action.is_empty()
+}
+
+const LEGACY_MODE2_ASSERTION: &str = "on-chain verification for this curve requires Modern Profile (0,1); use Mode 2 off-chain delivery";
+
+fn is_legacy_mode2_assertion(status: u16, body: &str, contract: Name) -> bool {
+    if status != 500 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    let named_assertion = error["name"] == "eosio_assert_message_exception";
+    if error.get("name").is_some() && !named_assertion {
+        return false;
+    }
+    let prefix = "assertion failure with message: ";
+    let wrapped = format!(
+        "WASM trap on {contract} <= {contract}::respond: HostAbort {{ message: \"{prefix}{LEGACY_MODE2_ASSERTION}\" }}"
+    );
+    error["details"].as_array().is_some_and(|details| {
+        details
+            .iter()
+            .filter_map(|detail| detail["message"].as_str())
+            .any(|message| {
+                message.strip_prefix(prefix) == Some(LEGACY_MODE2_ASSERTION)
+                    || (named_assertion
+                        && (message == LEGACY_MODE2_ASSERTION || message == wrapped))
+            })
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2365,6 +2466,19 @@ fn http_request_json_with_timeout(
     body: Option<&str>,
     total_timeout: Duration,
 ) -> Result<String, RelayerError> {
+    let (status, body) =
+        http_request_json_response(method, base_url, path, bearer_token, body, total_timeout)?;
+    classify_http_response(status, path, body)
+}
+
+fn http_request_json_response(
+    method: &str,
+    base_url: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&str>,
+    total_timeout: Duration,
+) -> Result<(u16, String), RelayerError> {
     let deadline = Instant::now() + total_timeout.max(Duration::from_secs(1));
     let trimmed = base_url.strip_prefix("http://").ok_or_else(|| {
         RelayerError::Permanent(format!(
@@ -2496,6 +2610,14 @@ fn http_request_json_with_timeout(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    Ok((code, resp_body))
+}
+
+fn classify_http_response(
+    code: u16,
+    path: &str,
+    resp_body: String,
+) -> Result<String, RelayerError> {
     if (200..300).contains(&code) {
         return Ok(resp_body);
     }
@@ -2507,11 +2629,11 @@ fn http_request_json_with_timeout(
     }
     if code == 408 || code == 409 || code == 429 || code >= 500 || code == 0 {
         return Err(RelayerError::Transient(format!(
-            "HTTP {code} from {full_path}: {resp_body}"
+            "HTTP {code} from {path}: {resp_body}"
         )));
     }
     Err(RelayerError::Permanent(format!(
-        "HTTP {code} from {full_path}: {resp_body}"
+        "HTTP {code} from {path}: {resp_body}"
     )))
 }
 
@@ -2856,6 +2978,7 @@ mod tests {
                 mpc_http_timeout_secs: DEFAULT_MPC_HTTP_TIMEOUT_SECS,
                 leader_failover_delay_secs: DEFAULT_LEADER_FAILOVER_DELAY_SECS,
                 metrics_listen: None,
+                offchain_only_domains: Vec::new(),
                 target_chain: TargetChainBroadcastConfig::default(),
             };
             let relayer = MpcRelayer::new(cfg, sk, "test-token".into()).unwrap();
@@ -3131,6 +3254,300 @@ mod tests {
     }
 
     #[test]
+    fn configured_offchain_domain_signs_and_broadcasts_without_respond() {
+        assert_relayer_delivery(true, "", "", "500 Internal Server Error", true, true, 0);
+    }
+
+    #[test]
+    fn legacy_mode2_assertion_completes_offchain_without_retrying_respond() {
+        assert_relayer_delivery(false, "", "", "500 Internal Server Error", true, true, 1);
+    }
+
+    #[test]
+    fn proxy_errors_cannot_trigger_legacy_mode2_delivery() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            assert_relayer_delivery(false, "", "", status, true, false, 6);
+        }
+    }
+
+    #[test]
+    fn configured_offchain_domain_still_pushes_mode1_respond() {
+        for (contract, action) in [("alice", "callback"), ("alice", ""), ("", "callback")] {
+            assert_relayer_delivery(true, contract, action, "200 OK", true, true, 1);
+        }
+        assert_relayer_delivery(
+            true,
+            "alice",
+            "callback",
+            "500 Internal Server Error",
+            true,
+            false,
+            6,
+        );
+    }
+
+    #[test]
+    fn mode2_without_action_proofs_or_broadcaster_stays_pending() {
+        assert_relayer_delivery(true, "", "", "500 Internal Server Error", false, false, 0);
+        assert_relayer_delivery(false, "", "", "500 Internal Server Error", false, false, 2);
+    }
+
+    #[test]
+    fn legacy_mode2_requires_an_exact_structured_assertion() {
+        let contract = Name::from_str("mpc.signer").unwrap();
+        let assertion = |name, message: &str| {
+            serde_json::json!({
+                "error": {"name": name, "details": [{"message": message}]},
+            })
+            .to_string()
+        };
+        let name = "eosio_assert_message_exception";
+        let wrapped = format!(
+            "WASM trap on {contract} <= {contract}::respond: HostAbort {{ message: \"assertion failure with message: {LEGACY_MODE2_ASSERTION}\" }}"
+        );
+        assert!(is_legacy_mode2_assertion(
+            500,
+            &assertion(name, &wrapped),
+            contract
+        ));
+        assert!(is_legacy_mode2_assertion(
+            500,
+            &assertion(name, LEGACY_MODE2_ASSERTION),
+            contract
+        ));
+        assert!(!is_legacy_mode2_assertion(
+            500,
+            LEGACY_MODE2_ASSERTION,
+            contract
+        ));
+        assert!(!is_legacy_mode2_assertion(
+            500,
+            &assertion(name, &format!("{LEGACY_MODE2_ASSERTION} suffix")),
+            contract
+        ));
+        assert!(!is_legacy_mode2_assertion(
+            500,
+            &assertion("transaction_exception", LEGACY_MODE2_ASSERTION),
+            contract
+        ));
+    }
+
+    fn assert_relayer_delivery(
+        configured_offchain: bool,
+        callback_contract: &str,
+        callback_action: &str,
+        push_status: &'static str,
+        use_broadcaster: bool,
+        completes: bool,
+        expected_pushes: usize,
+    ) {
+        use std::io::{BufRead, BufReader};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingBroadcaster(Arc<Mutex<Vec<(u64, SignedResponse)>>>);
+
+        impl TargetChainBroadcaster for RecordingBroadcaster {
+            fn name(&self) -> &'static str {
+                "recording"
+            }
+
+            fn broadcast(
+                &self,
+                req: &PendingContractRequest,
+                signed: &SignedResponse,
+            ) -> Result<Option<String>, RelayerError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((req.request_id, signed.clone()));
+                Ok(Some("foreign-tx".into()))
+            }
+        }
+
+        let chain_id = Checksum256([0x66; 32]).to_string();
+        let signed = SignedResponse {
+            request_key: "direct:1".into(),
+            chain_id: chain_id.clone(),
+            domain_id: 1,
+            epoch: 1,
+            signers: vec![1, 2],
+            caller: "alice".into(),
+            path: "sol/0".into(),
+            derived_public_key_hex: "11".repeat(32),
+            derivation_digest_hex: "22".repeat(32),
+            output: ThresholdOutput::FrostEd25519 {
+                signature: crate::frost_ed25519::FrostEd25519Signature {
+                    bytes: vec![0x33; 64],
+                },
+                signature_hex: "33".repeat(64),
+            },
+        };
+        let signed_json = serde_json::to_string(&signed).unwrap();
+        let info = serde_json::json!({
+            "chain_id": chain_id,
+            "head_block_num": 500,
+            "head_block_id": Checksum256([0x77; 32]).to_string(),
+            "last_irreversible_block_num": 495,
+            "head_block_time": "2026-12-10T00:00:00.000",
+        })
+        .to_string();
+        let rows = serde_json::json!({
+            "rows": [{
+                "request_id": 1, "caller": "alice", "domain_id": 1, "path": "sol/0",
+                "payload_hash": "aa".repeat(32), "callback_contract": callback_contract,
+                "callback_action": callback_action,
+                "status": REQUEST_STATUS_PENDING, "created_block": 490,
+            }]
+        })
+        .to_string();
+        let assertion = serde_json::json!({"error":{"details":[{"message":
+            format!("assertion failure with message: {LEGACY_MODE2_ASSERTION}")
+        }]}})
+        .to_string();
+        let pushed = serde_json::json!({"transaction_id": "respond-tx"}).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            let mut paths = Vec::new();
+            while !stop_worker.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.strip_prefix("Content-Length: ") {
+                        content_length = length.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                let (status, body) = match path.as_str() {
+                    "/v1/chain/get_info" => ("200 OK", &info),
+                    "/v1/chain/get_table_rows" => ("200 OK", &rows),
+                    "/v1/mpc/sign" => ("200 OK", &signed_json),
+                    "/v1/chain/push_transaction" if push_status == "200 OK" => {
+                        (push_status, &pushed)
+                    }
+                    "/v1/chain/push_transaction" => (push_status, &assertion),
+                    _ => panic!("unexpected request {path}"),
+                };
+                paths.push(path);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            paths
+        });
+
+        let state_path = std::env::temp_dir().join(format!(
+            "antelope-mpc-relayer-offchain-{}-{addr_port}-{configured_offchain}.json",
+            std::process::id(),
+            addr_port = addr.port(),
+        ));
+        let mut cfg: RelayerConfig = toml::from_str(&format!(
+            "antelope_rpc_url = \"http://{addr}\"\nmpc_node_url = \"http://{addr}\"\n\
+             responder = \"relayer.mpc\"\nleader_failover_delay_secs = 0\n\
+             initial_backoff_ms = 1\nmax_retries = 2"
+        ))
+        .unwrap();
+        cfg.state_path = Some(state_path.to_string_lossy().into_owned());
+        if configured_offchain {
+            cfg.offchain_only_domains = vec![1];
+        }
+        let sk = PrivateKey::from_k1_bytes([0x44; 32]).unwrap();
+        let broadcaster = RecordingBroadcaster::default();
+        let deliveries = Arc::clone(&broadcaster.0);
+        let mut relayer = MpcRelayer::new(cfg, sk, "test-token".into()).unwrap();
+        if use_broadcaster {
+            relayer = relayer.with_broadcaster(Box::new(broadcaster));
+        }
+        let first = relayer.poll_once();
+        let second = relayer.poll_once();
+        stop.store(true, Ordering::Relaxed);
+        let paths = worker.join().unwrap();
+
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(second.relayed_request_ids.is_empty());
+        if completes {
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            assert_eq!(first.relayed_request_ids, vec![1]);
+            assert_eq!(
+                first.target_broadcasts.get(&1).map(String::as_str),
+                Some("foreign-tx")
+            );
+            assert_eq!(*deliveries.lock().unwrap(), vec![(1, signed)]);
+        } else {
+            assert!(first.relayed_request_ids.is_empty());
+            assert!(first.target_broadcasts.is_empty());
+            assert!(first.errors.contains_key(&1), "{:?}", first.errors);
+            if !use_broadcaster {
+                assert!(first.errors[&1].contains("requires action proofs or a broadcaster"));
+            }
+            assert!(deliveries.lock().unwrap().is_empty());
+        }
+
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_str() == "/v1/mpc/sign")
+                .count(),
+            if completes { 1 } else { 2 },
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_str() == "/v1/chain/push_transaction")
+                .count(),
+            expected_pushes,
+        );
+        let metrics = relayer.metrics();
+        let expected_offchain = u64::from(completes && push_status != "200 OK");
+        assert_eq!(
+            metrics
+                .requests_offchain_delivered_total
+                .load(Ordering::Relaxed),
+            expected_offchain
+        );
+        assert!(metrics.render_prometheus().contains(&format!(
+            "antelope_mpc_relayer_requests_offchain_delivered_total {expected_offchain}\n"
+        )));
+        let saved = RelayerState::load_or_default(&state_path).unwrap();
+        if completes {
+            assert_eq!(saved.cursor_next_request_id, 2);
+            assert_eq!(saved.submitted_request_ids, BTreeSet::from([1]));
+        } else {
+            assert!(saved.submitted_request_ids.is_empty());
+        }
+        assert_eq!(saved.total_relayed, u64::from(completes));
+        fs::remove_file(state_path).unwrap();
+    }
+
+    #[test]
     fn relayer_config_defaults_and_overrides_for_mpc_timeout_and_leader_stagger() {
         let minimal_toml = r#"
 antelope_rpc_url = "http://127.0.0.1:8888"
@@ -3142,6 +3559,7 @@ responder = "mpc.alcor"
         assert_eq!(cfg.mpc_http_timeout(), Duration::from_secs(300));
         assert_eq!(cfg.leader_failover_delay_secs, 20);
         assert_eq!(cfg.leader_failover_delay(), Duration::from_secs(20));
+        assert!(cfg.offchain_only_domains.is_empty());
 
         let custom_toml = r#"
 antelope_rpc_url = "http://127.0.0.1:8888"
@@ -3149,11 +3567,13 @@ mpc_node_url = "http://127.0.0.1:8787"
 responder = "mpc.alcor"
 mpc_http_timeout_secs = 420
 leader_failover_delay_secs = 15
+offchain_only_domains = [1]
 "#;
         let custom: RelayerConfig = toml::from_str(custom_toml).unwrap();
         assert_eq!(custom.mpc_http_timeout_secs, 420);
         assert_eq!(custom.mpc_http_timeout(), Duration::from_secs(420));
         assert_eq!(custom.leader_failover_delay_secs, 15);
+        assert_eq!(custom.offchain_only_domains, vec![1]);
 
         // Zero timeout clamps safely to 1 s.
         let mut clamped = custom;
@@ -3318,6 +3738,7 @@ leader_failover_delay_secs = 15
             mpc_http_timeout_secs: DEFAULT_MPC_HTTP_TIMEOUT_SECS,
             leader_failover_delay_secs: 20,
             metrics_listen: None,
+            offchain_only_domains: Vec::new(),
             target_chain: TargetChainBroadcastConfig::default(),
         };
         let mut relayer = MpcRelayer::new(cfg, sk, "test-token".into()).unwrap();
