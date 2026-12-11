@@ -865,8 +865,7 @@ fn extract_host_abort_message(s: &str) -> Option<&str> {
     Some(rest.strip_suffix("\" }").unwrap_or(rest))
 }
 
-/// Classifies a `ChainError::ValidationFailed` reason (or `ApiError::TransactionFailed` message)
-/// into its canonical Spring `fc::exception`.
+/// Classifies a `ChainError::ValidationFailed` reason into its canonical Spring `fc::exception`.
 ///
 /// Security ordering: contract-originated `HostAbort` messages are classified first by their
 /// exact host-intrinsic prefix so an adversarial contract calling `eosio_assert(false, "...")`
@@ -1091,9 +1090,12 @@ pub enum ApiError {
     /// ABI parse, lookup, or serialization/deserialization error (`HTTP 500`, `abi_exception`).
     #[error("{0}")]
     AbiError(String),
-    /// Speculative or pushed transaction execution failed (`HTTP 500`).
+    /// A pushed transaction failed while executing (`HTTP 500` whatever the exception).
+    ///
+    /// Spring stores the failure in the trace as a plain `fc::exception` and rethrows that, so
+    /// `http_plugin` answers 500 while keeping the exception's code and name.
     #[error("{0}")]
-    TransactionFailed(String),
+    TransactionFailed(SpringRpcError),
     /// Request or execution deadline expired (`HTTP 408`, `deadline_exception`).
     #[error("{0}")]
     Timeout(String),
@@ -1122,7 +1124,7 @@ impl ApiError {
             Self::UnknownAccount(msg) => SpringRpcError::AccountQueryException(msg.clone()),
             Self::Conflict(msg) => SpringRpcError::TxDuplicate(msg.clone()),
             Self::AbiError(msg) => SpringRpcError::AbiException(msg.clone()),
-            Self::TransactionFailed(msg) => classify_chain_validation_error(msg),
+            Self::TransactionFailed(err) => err.clone(),
             Self::Timeout(msg) => SpringRpcError::DeadlineException(msg.clone()),
             Self::Internal(msg) => SpringRpcError::ChainException(msg.clone()),
         }
@@ -1132,7 +1134,25 @@ impl ApiError {
     /// Spring `http_plugin::handle_exception` (`http_plugin.cpp:546-600`).
     #[must_use]
     pub fn to_spring_response(&self, method: &str) -> (u16, SpringErrorResponse) {
-        self.to_spring_rpc_error().to_spring_response(method)
+        let (status, mut response) = self.to_spring_rpc_error().to_spring_response(method);
+        if !matches!(self, Self::TransactionFailed(_)) {
+            return (status, response);
+        }
+        response.code = 500;
+        response.message = http_reason_phrase(500).to_owned();
+        (500, response)
+    }
+
+    /// Marks an error returned by executing a pushed transaction. Duplicates (`409`) and a full
+    /// queue (`503`) are answered before execution, so they keep their own status.
+    fn into_transaction_failure(self) -> Self {
+        match self {
+            Self::Spring(
+                err @ (SpringRpcError::TxDuplicate(_) | SpringRpcError::ServiceUnavailable(_)),
+            ) => Self::Spring(err),
+            Self::Spring(err) => Self::TransactionFailed(err),
+            other => other,
+        }
     }
 }
 
@@ -4770,7 +4790,9 @@ fn handle_push_transaction(
     let params = parse_json_object(body)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
     let packed = parse_packed_transaction_params(&params, read_only, &mut abi_cache)?;
-    let trace = service.push_transaction(&packed, read_only)?;
+    let trace = service
+        .push_transaction(&packed, read_only)
+        .map_err(ApiError::into_transaction_failure)?;
     let timing = service.timing_spec();
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
     Ok((
@@ -6356,6 +6378,20 @@ mod tests {
 
     use antelope_chain::{Authority, RawTableRow};
     use antelope_primitives::{ActionReceipt, BlockHeader, KeyWeight, TransactionReceiptHeader};
+
+    #[test]
+    fn failed_pushed_transaction_answers_500_like_spring() {
+        let auth = ApiError::from(SpringRpcError::UnsatisfiedAuthorization("missing".into()))
+            .into_transaction_failure();
+        let (status, resp) = auth.to_spring_response("push_transaction");
+        assert_eq!((status, resp.code), (500, 500));
+        assert_eq!(resp.error.name, "unsatisfied_authorization");
+        assert_eq!(resp.error.code, 3_090_003);
+
+        let dup =
+            ApiError::from(SpringRpcError::TxDuplicate("dup".into())).into_transaction_failure();
+        assert_eq!(dup.to_spring_response("push_transaction").0, 409);
+    }
 
     #[test]
     fn deferred_transaction_generation_is_decoded_like_spring() {

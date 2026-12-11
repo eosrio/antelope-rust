@@ -365,7 +365,7 @@ impl ChainApiService for GoldenChainApiService {
             .lock()
             .unwrap()
             .push_transaction_speculative(packed_trx, read_only)
-            .map_err(|e| ApiError::TransactionFailed(e.to_string()))
+            .map_err(ApiError::from)
     }
 
     fn create_snapshot(&self) -> Result<SnapshotCreatedInfo, ApiError> {
