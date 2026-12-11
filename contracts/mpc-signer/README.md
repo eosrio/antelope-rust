@@ -19,7 +19,7 @@ Because Antelope permanently retired deferred transactions and executes actions 
 
 ## Zero-Fork On-Chain Verification (Spring `(0, 0)`)
 
-For `Secp256k1` domains (`curve == 0`), `respond` performs full cryptographic verification on legacy Spring `(0, 0)` using two native `env.k1_recover` calls (`CRYPTO_PRIMITIVES`, per `docs/research/near-mpc-integration.md` §2.1):
+For ECDSA `Secp256k1` domains (`curve == 0`, `purpose == 0` or `2`), `respond` verifies on legacy Spring `(0, 0)` using two native `env.k1_recover` calls (`CRYPTO_PRIMITIVES`, per `docs/research/near-mpc-integration.md` §2.1):
 
 1. **Low-S Canonicality Guard:** Rejects zero or malleable high-S signatures ($s > \lfloor n/2 \rfloor$).
 2. **Additive Key Derivation (`root_pubkey + tweak * G`) via 1st `env.k1_recover`:**
@@ -30,6 +30,12 @@ For `Secp256k1` domains (`curve == 0`), `respond` performs full cryptographic ve
 3. **Signature Recovery via 2nd `env.k1_recover`:**
    - Call `env.k1_recover(signature, payload_hash)` and assert the full 65-byte uncompressed recovered point equals $Q$ in constant time. Using `k1_recover` returns `-1` cleanly on malformed signatures (clean `eosio_assert` rejection, zero WASM traps).
 
+### Domain 3: Bitcoin Taproot
+
+Register with `adddomain(domain_id=3, curve=0, purpose=3, threshold, root_pubkey)`, using the committee's **33-byte compressed secp256k1 root**. Requests bind the 32-byte Bitcoin sighash and use the Taproot-specific derivation prefix below.
+
+`respond` accepts the **32-byte x-only BIP-341 output key** and the **64-byte BIP-340 Schnorr signature**, without a trailing sighash byte. The contract derives the same key-path-only output key as `antelope-mpc`, verifies the signature over the exact request digest, and supports Mode 1 callbacks and Mode 2 delivery. Untweaked and script-tree keys do not match the on-chain derivation.
+
 ## KDF Domain Separation
 
 All tweaks are deterministically bound to the chain's `chain_id`, caller Antelope `name`, and user derivation `path` using NIST FIPS-202 SHA3-256 (`env.sha3(..., keccak = 0)`):
@@ -38,6 +44,8 @@ All tweaks are deterministically bound to the chain's `chain_id`, caller Antelop
   `SHA3-256("antelope-mpc v0.1.0 epsilon derivation:" || hex_lower(chain_id) || ":" || caller || ":" || path)`
 - **`Ckd` (`1`):**
   `SHA3-256("antelope-mpc v0.1.0 app_id derivation:" || hex_lower(chain_id) || ":" || caller || ":" || path)`
+- **`Taproot` (`3`):**
+  `SHA3-256("antelope-mpc v0.1.0 taproot derivation:" || hex_lower(chain_id) || ":" || caller || ":" || path)`
 
 ## `Bls12381Ckd` Request Binding
 
@@ -52,7 +60,7 @@ where `A_g1` is the compressed G1 blinding public key (48 bytes) and `A_g2` the 
 | Table | Primary Key | Fields |
 | --- | --- | --- |
 | `config` | `name("config")` (singleton) | `admin`, `chain_id`, `epoch`, `min_timeout_blocks`, `paused`, `next_request_id` |
-| `domains` | `domain_id` (`u64`) | `domain_id`, `curve` (`0=Secp256k1`, `1=Ed25519`, `2=Bls12381Ckd`), `purpose` (`0=Sign`, `1=Ckd`, `2=ForeignTx`), `threshold`, `root_pubkey`, `epoch` |
+| `domains` | `domain_id` (`u64`) | `domain_id`, `curve` (`0=Secp256k1`, `1=Ed25519`, `2=Bls12381Ckd`), `purpose` (`0=Sign`, `1=Ckd`, `2=ForeignTx`, `3=Taproot`), `threshold`, `root_pubkey`, `epoch` |
 | `committee` | `account` (`name`) | `account`, `enclave_measurement` (`checksum256`), `active`, `joined_epoch` |
 | `requests` | `request_id` (`u64`) | `request_id`, `caller`, `domain_id`, `path`, `payload_hash`, `tweak`, `callback_contract`, `callback_action`, `status` (`0=Pending`, `1=Fulfilled`, `2=Cancelled`), `created_time`, `created_block`, `responder`, `derived_pubkey`, `signature` |
 
@@ -76,7 +84,7 @@ Run the full Savanna E2E test suite (compilation, strict Spring `(0, 0)` validat
 cargo test -p antelope-playground --test mpc_signer_e2e -- --nocapture
 ```
 
-Measured output from `antelope-playground` (`rustc` `--target wasm32-unknown-unknown -C opt-level=z -C lto=fat`):
+Baseline measurements before Taproot support (`rustc` `--target wasm32-unknown-unknown -C opt-level=z -C lto=fat`):
 
 - **Compiled WASM size:** `21,436` bytes (`0` Spring `(0, 0)` validator errors, `0` floats, `0` `memory.grow`, `16` `env.*` imports)
 - **Compiled ABI 1.2 binary size:** `1,856` bytes

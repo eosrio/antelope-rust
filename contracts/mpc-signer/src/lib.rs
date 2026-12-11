@@ -25,6 +25,8 @@
 //!   `env.k1_recover` calls (`CRYPTO_PRIMITIVES`, per `docs/research/near-mpc-integration.md` §2.1):
 //!   1. `derived_pubkey == root_pubkey + tweak * G` (`s = r = x(root)`, `z = -tweak * r mod n`);
 //!   2. `k1_recover(signature, payload_hash) == derived_pubkey` (plus low-S canonicality check).
+//!   Domain 3 instead derives the BIP-341 key-path output key and verifies the 64-byte
+//!   BIP-340 signature against the request's 32-byte payload hash on Spring `(0, 0)`.
 //! - `cancelreq`: caller reclaims RAM for timed-out pending (or already fulfilled) requests.
 //!
 //! The only `unsafe` code is the three-call FFI shim in [`host_ext`] for host intrinsics that
@@ -79,6 +81,8 @@ const CURVE_BLS12381: u8 = 2;
 const PURPOSE_SIGN: u8 = 0;
 const PURPOSE_CKD: u8 = 1;
 const PURPOSE_FOREIGN_TX: u8 = 2;
+const PURPOSE_TAPROOT: u8 = 3;
+const DOMAIN_TAPROOT: u64 = 3;
 
 const STATUS_PENDING: u8 = 0;
 const STATUS_FULFILLED: u8 = 1;
@@ -88,6 +92,8 @@ const MAX_PATH_LEN: usize = 128;
 const MAX_ROOT_PUBKEY_LEN: usize = 192;
 const SECP256K1_PUBKEY_LEN: usize = 33;
 const SECP256K1_SIG_LEN: usize = 65;
+const BIP340_PUBKEY_LEN: usize = 32;
+const BIP340_SIG_LEN: usize = 64;
 
 const ACT_BUF: usize = 512;
 const ROW_BUF: usize = 512;
@@ -96,6 +102,8 @@ const ROW_BUF: usize = 512;
 const EPSILON_PREFIX: &[u8] = b"antelope-mpc v0.1.0 epsilon derivation:";
 /// KDF domain separator for Confidential Key Derivation `app_id` (`Ckd` purpose).
 const APP_ID_PREFIX: &[u8] = b"antelope-mpc v0.1.0 app_id derivation:";
+/// Domain 3 uses a separate derivation namespace even though it shares the secp256k1 root.
+const TAPROOT_PREFIX: &[u8] = b"antelope-mpc v0.1.0 taproot derivation:";
 
 const ZEROS: [u8; 96] = [0u8; 96];
 
@@ -227,17 +235,16 @@ fn hex_lower(input: &[u8; 32], out: &mut [u8; 64]) {
 }
 
 /// Deterministic caller-isolated, `chain_id`-bound KDF tweak:
-/// `SHA3-256(prefix || hex(chain_id) || ":" || caller || ":" || path)` where `prefix` is the
-/// epsilon separator for `Sign`/`ForeignTx` and the `app_id` separator for `Ckd`.
+/// `SHA3-256(prefix || hex(chain_id) || ":" || caller || ":" || path)`.
 fn derive_tweak(purpose: u8, chain_id: &[u8; 32], caller: u64, path: &[u8]) -> [u8; 32] {
     let mut hex = [0u8; 64];
     hex_lower(chain_id, &mut hex);
     let mut nm = [0u8; 13];
     let nlen = name_to_str(caller, &mut nm);
-    let prefix = if purpose == PURPOSE_CKD {
-        APP_ID_PREFIX
-    } else {
-        EPSILON_PREFIX
+    let prefix = match purpose {
+        PURPOSE_CKD => APP_ID_PREFIX,
+        PURPOSE_TAPROOT => TAPROOT_PREFIX,
+        _ => EPSILON_PREFIX,
     };
     let mut pre = [0u8; 256];
     let mut w = Writer::new(&mut pre);
@@ -381,6 +388,72 @@ fn neg_mod_n(a: &U256) -> U256 {
     }
 }
 
+/// Reduces a 256-bit integer modulo `n` (a single subtraction suffices).
+fn reduce_mod_n(a: U256) -> U256 {
+    if u256_geq(&a, &SECP256K1_N) {
+        u256_sub(&a, &SECP256K1_N)
+    } else {
+        a
+    }
+}
+
+const ONE: U256 = [1, 0, 0, 0];
+const SECP256K1_G_X: U256 = [
+    0x59F2_815B_16F8_1798,
+    0x029B_FCDB_2DCE_28D9,
+    0x55A0_6295_CE87_0B07,
+    0x79BE_667E_F9DC_BBAC,
+];
+/// X coordinate of `lift_x(n) + G`; its Y coordinate is odd.
+const SHIFTED_LIFT_N_X: U256 = [
+    0xE56C_CAEE_A977_37F8,
+    0xAE21_6965_FD3C_312D,
+    0x63AD_25B8_B3FC_253D,
+    0x4D73_90E2_F91D_5F6E,
+];
+
+/// Computes `a*P + b*G` using `k1_recover`. For the recovery nonce `P`, use
+/// `r = x(P) mod n`, `s_ecdsa = a*r` and `z = -b*r`. Recovery computes
+/// `r^-1 * (s_ecdsa*P - z*G)`. The recovery ID carries Y parity and whether x exceeded n.
+fn secp256k1_linear_combination(
+    mut x: U256,
+    mut y_odd: u8,
+    mut a: U256,
+    mut b: U256,
+) -> Option<[u8; 65]> {
+    if u256_is_zero(&a) {
+        // ECDSA cannot encode s_ecdsa=0. Express b*G as G + (b-1)*G.
+        x = SECP256K1_G_X;
+        y_odd = 0;
+        a = ONE;
+        b = add_mod_n(&b, &neg_mod_n(&ONE));
+    } else if x == SECP256K1_N {
+        // ECDSA cannot encode r=0. Substitute the shifted even lift and compensate
+        // for the added generator. For the odd lift, negate the point coefficient first.
+        if y_odd != 0 {
+            a = neg_mod_n(&a);
+        }
+        x = SHIFTED_LIFT_N_X;
+        y_odd = 1;
+        b = add_mod_n(&b, &neg_mod_n(&a));
+    }
+    let r = reduce_mod_n(x);
+    if u256_is_zero(&r) {
+        return None;
+    }
+    let mut sig = [0u8; 65];
+    sig[0] = 27 + y_odd + 2 * u8::from(x != r);
+    copy_bytes(&mut sig[1..33], &u256_to_be(&r));
+    let s = if a == ONE { r } else { mul_mod_n(&a, &r) };
+    copy_bytes(&mut sig[33..65], &u256_to_be(&s));
+    let z = if u256_is_zero(&b) {
+        [0; 32]
+    } else {
+        u256_to_be(&neg_mod_n(&mul_mod_n(&b, &r)))
+    };
+    host_ext::k1_recover_uncompressed(&sig, &z)
+}
+
 /// Computes the uncompressed child point `root + tweak * G` with ONE native `k1_recover`:
 /// for a recoverable signature `(v, r, s)` over digest `z`, recovery yields
 /// `Q = r^-1 (s*R - z*G)`. Choosing `R = root` (`r = x(root)`, `v = parity(y(root))`),
@@ -395,18 +468,9 @@ fn secp256k1_child_point(root: &[u8], tweak: &[u8; 32]) -> [u8; 65] {
         !u256_is_zero(&r) && !u256_geq(&r, &SECP256K1_N),
         "secp256k1 root x-coordinate must lie in [1, n)",
     );
-    let mut eps = u256_from_be(tweak);
-    if u256_geq(&eps, &SECP256K1_N) {
-        eps = u256_sub(&eps, &SECP256K1_N);
-    }
-    let z = neg_mod_n(&mul_mod_n(&eps, &r));
-    let mut sig = [0u8; 65];
-    sig[0] = 27 + (root[0] & 1);
-    copy_bytes(&mut sig[1..33], &root[1..33]);
-    copy_bytes(&mut sig[33..65], &root[1..33]);
-    let digest = u256_to_be(&z);
+    let eps = reduce_mod_n(u256_from_be(tweak));
     need(
-        host_ext::k1_recover_uncompressed(&sig, &digest),
+        secp256k1_linear_combination(r, root[0] & 1, ONE, eps),
         "k1_recover failed to derive secp256k1 child key",
     )
 }
@@ -416,6 +480,93 @@ fn compressed_matches(uncompressed: &[u8; 65], compressed: &[u8]) -> bool {
         && uncompressed[0] == 0x04
         && compressed[0] == 0x02 + (uncompressed[64] & 1)
         && bytes_eq(&compressed[1..33], &uncompressed[1..33])
+}
+
+fn taproot_internal_point(root: &[u8], tweak: &[u8; 32]) -> [u8; 65] {
+    check(
+        root.len() == SECP256K1_PUBKEY_LEN && (root[0] == 0x02 || root[0] == 0x03),
+        "secp256k1 root_pubkey must be a 33-byte compressed SEC1 key",
+    );
+    need(
+        secp256k1_linear_combination(
+            u256_from_be(&root[1..]),
+            root[0] & 1,
+            ONE,
+            reduce_mod_n(u256_from_be(tweak)),
+        ),
+        "invalid Taproot root or internal key",
+    )
+}
+
+/// `SHA256(SHA256(tag) || SHA256(tag) || parts...)` for at most 96 bytes of input.
+fn tagged_sha256(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let tag_hash = sha256(tag);
+    let mut buf = [0u8; 160];
+    copy_bytes(&mut buf[..32], &tag_hash);
+    copy_bytes(&mut buf[32..64], &tag_hash);
+    let mut len = 64;
+    for part in parts {
+        let end = len + part.len();
+        copy_bytes(&mut buf[len..end], part);
+        len = end;
+    }
+    sha256(&buf[..len])
+}
+
+fn verify_taproot_response(
+    root: &[u8],
+    tweak: &[u8; 32],
+    message: &[u8; 32],
+    pubkey: &[u8],
+    signature: &[u8],
+) {
+    check(
+        pubkey.len() == BIP340_PUBKEY_LEN,
+        "Taproot key must be 32-byte x-only",
+    );
+    check(
+        signature.len() == BIP340_SIG_LEN,
+        "BIP-340 signature must be 64 bytes",
+    );
+    let s = u256_from_be(&signature[32..]);
+    check(
+        !u256_geq(&s, &SECP256K1_N),
+        "BIP-340 scalar s is out of range",
+    );
+
+    // The request commits to key-path-only derivation (no script tree). Lift the internal
+    // key to even Y before adding the canonical, non-reduced TapTweak scalar.
+    let internal = taproot_internal_point(root, tweak);
+    let internal_x = &internal[1..33];
+    let t = u256_from_be(&tagged_sha256(b"TapTweak", &[internal_x]));
+    check(
+        !u256_geq(&t, &SECP256K1_N),
+        "BIP-341 TapTweak is out of range",
+    );
+    let output = need(
+        secp256k1_linear_combination(u256_from_be(internal_x), 0, ONE, t),
+        "invalid BIP-341 output key",
+    );
+    check(
+        bytes_eq(&output[1..33], pubkey),
+        "Taproot output key does not match request",
+    );
+
+    let rx = &signature[..32];
+    let e = reduce_mod_n(u256_from_be(&tagged_sha256(
+        b"BIP0340/challenge",
+        &[rx, pubkey, message],
+    )));
+    // R = s*G - e*lift_x(Q). A host error (including infinity), odd Y, or mismatched
+    // X rejects the signature. An out-of-field r cannot match the recovered X.
+    let valid = match secp256k1_linear_combination(u256_from_be(pubkey), 0, neg_mod_n(&e), s) {
+        Some(nonce) => nonce[64] & 1 == 0 && bytes_eq(&nonce[1..33], rx),
+        None => false,
+    };
+    check(
+        valid,
+        "BIP-340 signature does not verify against Taproot output key",
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -598,8 +749,10 @@ fn decode_request(row: &[u8]) -> Request<'_> {
 
 /// Result slot sizes `(derived_pubkey, signature)` pre-allocated (and pre-paid by the caller)
 /// at `sign` time so `respond` rewrites the row in place with zero RAM delta.
-fn result_slot_sizes(curve: u8) -> (usize, usize) {
-    if curve == CURVE_SECP256K1 {
+fn result_slot_sizes(domain: &Domain<'_>) -> (usize, usize) {
+    if domain.purpose == PURPOSE_TAPROOT {
+        (BIP340_PUBKEY_LEN, BIP340_SIG_LEN)
+    } else if domain.curve == CURVE_SECP256K1 {
         (SECP256K1_PUBKEY_LEN, SECP256K1_SIG_LEN)
     } else {
         (0, 0)
@@ -660,12 +813,17 @@ fn act_adddomain(self_: u64) {
     let (_, cfg) = load_config(self_);
     require_auth(cfg.admin);
     check(curve <= CURVE_BLS12381, "unknown curve");
-    check(purpose <= PURPOSE_FOREIGN_TX, "unknown purpose");
+    check(purpose <= PURPOSE_TAPROOT, "unknown purpose");
+    check(
+        purpose != PURPOSE_TAPROOT || domain_id == DOMAIN_TAPROOT,
+        "Taproot purpose requires domain_id 3",
+    );
     check(threshold >= 1, "threshold must be >= 1");
     let compatible = match purpose {
         PURPOSE_SIGN => curve == CURVE_SECP256K1 || curve == CURVE_ED25519,
         PURPOSE_CKD => curve == CURVE_BLS12381,
-        _ => curve == CURVE_SECP256K1,
+        PURPOSE_FOREIGN_TX | PURPOSE_TAPROOT => curve == CURVE_SECP256K1,
+        _ => false,
     };
     check(compatible, "curve is incompatible with domain purpose");
     check(
@@ -673,6 +831,13 @@ fn act_adddomain(self_: u64) {
         "root_pubkey too long",
     );
     match curve {
+        CURVE_SECP256K1 if purpose == PURPOSE_TAPROOT => {
+            let same = taproot_internal_point(root_pubkey, &[0; 32]);
+            check(
+                compressed_matches(&same, root_pubkey),
+                "secp256k1 root_pubkey is not a valid curve point",
+            );
+        }
         CURVE_SECP256K1 => {
             // Validates the 33-byte encoding, x < n, and on-curve membership: deriving with a
             // zero tweak through `k1_recover` must reproduce the root key exactly.
@@ -801,7 +966,7 @@ fn act_sign(self_: u64) {
     save_config(self_, cfg_itr, &cfg);
 
     let created_block = host_ext::block_num();
-    let (pk_len, sig_len) = result_slot_sizes(domain.curve);
+    let (pk_len, sig_len) = result_slot_sizes(&domain);
     let q = Request {
         request_id,
         caller,
@@ -896,7 +1061,15 @@ fn act_respond(self_: u64) {
     let mut dbuf = [0u8; ROW_BUF];
     let domain = decode_domain(read_row(&dt, ditr, &mut dbuf));
 
-    if domain.curve == CURVE_SECP256K1 {
+    if domain.purpose == PURPOSE_TAPROOT {
+        verify_taproot_response(
+            domain.root_pubkey,
+            &q.tweak,
+            &q.payload_hash,
+            derived_pubkey,
+            signature,
+        );
+    } else if domain.curve == CURVE_SECP256K1 {
         check(
             derived_pubkey.len() == SECP256K1_PUBKEY_LEN
                 && (derived_pubkey[0] == 0x02 || derived_pubkey[0] == 0x03),
