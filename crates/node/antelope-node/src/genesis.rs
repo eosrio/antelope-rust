@@ -54,12 +54,7 @@ use antelope_state::{
     ChainState, FinalizedBackend, ReversibleLimits, SINGLETON_KEY, SnapshotExportSummary,
     StorageSlot,
 };
-use antelope_wasm_frontend::{
-    FEAT_ACTION_RETURN_VALUE, FEAT_BLOCKCHAIN_PARAMETERS, FEAT_BLS_PRIMITIVES,
-    FEAT_CONFIGURABLE_WASM_LIMITS, FEAT_CRYPTO_PRIMITIVES, FEAT_GET_BLOCK_NUM, FEAT_GET_CODE_HASH,
-    FEAT_GET_SENDER, FEAT_PREACTIVATE, FEAT_SAVANNA, FEAT_WTMSIG_BLOCK_SIGNATURES,
-    WasmConfig as FrontendWasmConfig, whitelisted_intrinsics_for_mask,
-};
+use antelope_wasm_frontend::{WasmConfig as FrontendWasmConfig, whitelisted_intrinsics_for_mask};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -1143,23 +1138,6 @@ fn spring_config_to_chain_config(c: &SpringChainConfigV0) -> ChainConfig {
     }
 }
 
-fn feature_wasm_mask_bit(feature: ProtocolFeature) -> u32 {
-    match feature {
-        ProtocolFeature::PreactivateFeature => FEAT_PREACTIVATE,
-        ProtocolFeature::GetSender => FEAT_GET_SENDER,
-        ProtocolFeature::WtmsigBlockSignatures => FEAT_WTMSIG_BLOCK_SIGNATURES,
-        ProtocolFeature::ActionReturnValue => FEAT_ACTION_RETURN_VALUE,
-        ProtocolFeature::ConfigurableWasmLimits => FEAT_CONFIGURABLE_WASM_LIMITS,
-        ProtocolFeature::BlockchainParameters => FEAT_BLOCKCHAIN_PARAMETERS,
-        ProtocolFeature::GetCodeHash => FEAT_GET_CODE_HASH,
-        ProtocolFeature::GetBlockNum => FEAT_GET_BLOCK_NUM,
-        ProtocolFeature::CryptoPrimitives => FEAT_CRYPTO_PRIMITIVES,
-        ProtocolFeature::BlsPrimitives => FEAT_BLS_PRIMITIVES,
-        ProtocolFeature::Savanna => FEAT_SAVANNA,
-        _ => 0,
-    }
-}
-
 fn resolve_activated_features(
     requested: Option<&GenesisActivatedFeatures>,
     spec: &ChainSpec,
@@ -1256,7 +1234,7 @@ fn resolve_activated_features(
     let mut has_webauthn = false;
     for digest in &digests {
         if let Some(f) = ProtocolFeature::from_default_digest(digest) {
-            wasm_mask |= feature_wasm_mask_bit(f);
+            wasm_mask |= f.wasm_mask_bit();
             if f == ProtocolFeature::WebauthnKey {
                 has_webauthn = true;
             }
@@ -1481,15 +1459,14 @@ fn seed_account<B: FinalizedBackend>(
     Ok(())
 }
 
-/// Populates every required Spring v8 Savanna chainbase table into `state` for genesis block `#1`.
-pub fn seed_genesis_chain_state<B: FinalizedBackend>(
+fn seed_genesis_globals<B: FinalizedBackend>(
     state: &mut ChainState<B>,
-    genesis: &ResolvedGenesis,
+    chain_cfg: ChainConfig,
+    chain_id: Checksum256,
+    genesis_id: Checksum256,
+    block_interval_ms: u64,
+    protocol: ProtocolStateRow,
 ) -> Result<()> {
-    let raw_bs = encode_v8_block_state_bytes(&genesis.header_state, &genesis.valid_state)?;
-    state.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)?;
-
-    let chain_cfg = spring_config_to_chain_config(&genesis.spring_genesis.initial_configuration);
     state.put_global_property(&GlobalPropertyRow {
         proposed_schedule_block_num: None,
         proposed_schedule: StateProducerAuthoritySchedule {
@@ -1497,7 +1474,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
             producers: Vec::new(),
         },
         configuration: chain_cfg,
-        chain_id: *genesis.chain_id.as_bytes(),
+        chain_id: chain_id.0,
         wasm_configuration: frontend_wasm_config_to_state(&FrontendWasmConfig::SPRING_DEFAULT),
     })?;
 
@@ -1505,29 +1482,17 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
         global_action_sequence: 0,
     })?;
 
-    state.put_protocol_state(&ProtocolStateRow {
-        activated_protocol_features: genesis
-            .activated_protocol_features
-            .iter()
-            .map(|d| ActivatedProtocolFeature {
-                feature_digest: *d.as_bytes(),
-                activation_block_num: GENESIS_BLOCK_NUM,
-            })
-            .collect(),
-        preactivated_protocol_features: Vec::new(),
-        whitelisted_intrinsics: genesis.whitelisted_intrinsics.clone(),
-        num_supported_key_types: genesis.num_supported_key_types,
-    })?;
+    state.put_protocol_state(&protocol)?;
 
     state.put_block_summary(
         (GENESIS_BLOCK_NUM & 0xFFFF) as u16,
         &BlockSummaryRow {
-            block_id: *genesis.genesis_block_id().as_bytes(),
+            block_id: genesis_id.0,
         },
     )?;
 
     // Exact Spring elastic resource limits matching `sync_resource_limits_block_parameters`.
-    let interval_ms = genesis.spec.timing.block_interval_ms.max(1);
+    let interval_ms = block_interval_ms.max(1);
     let periods = u32::try_from(60_000u64 / interval_ms).unwrap_or(120).max(1);
     let account_window = u32::try_from((24 * 3_600 * 1_000u64) / interval_ms)
         .unwrap_or(172_800)
@@ -1587,6 +1552,36 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
         virtual_net_limit: chain_cfg.max_block_net_usage,
         virtual_cpu_limit: u64::from(chain_cfg.max_block_cpu_usage),
     })?;
+    Ok(())
+}
+
+/// Populates every required Spring v8 Savanna chainbase table into `state` for genesis block `#1`.
+pub fn seed_genesis_chain_state<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    genesis: &ResolvedGenesis,
+) -> Result<()> {
+    let raw_bs = encode_v8_block_state_bytes(&genesis.header_state, &genesis.valid_state)?;
+    state.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)?;
+    seed_genesis_globals(
+        state,
+        spring_config_to_chain_config(&genesis.spring_genesis.initial_configuration),
+        genesis.chain_id,
+        genesis.genesis_block_id(),
+        genesis.spec.timing.block_interval_ms,
+        ProtocolStateRow {
+            activated_protocol_features: genesis
+                .activated_protocol_features
+                .iter()
+                .map(|d| ActivatedProtocolFeature {
+                    feature_digest: d.0,
+                    activation_block_num: GENESIS_BLOCK_NUM,
+                })
+                .collect(),
+            preactivated_protocol_features: Vec::new(),
+            whitelisted_intrinsics: genesis.whitelisted_intrinsics.clone(),
+            num_supported_key_types: genesis.num_supported_key_types,
+        },
+    )?;
 
     // Seed system account (`eosio`) with `ACCOUNT_FLAG_PRIVILEGED` and `initial_key`,
     // plus Spring's standard `eosio.prods` / `eosio.null` system accounts and any distinct
@@ -1686,6 +1681,75 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
         )?;
     }
 
+    Ok(())
+}
+
+/// Populates the execution tables at Spring block 1, without installing a Savanna block state.
+pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    spec: &ChainSpec,
+    genesis: &LegacySpringGenesisState,
+) -> Result<()> {
+    ensure!(
+        genesis.chain_id == spec.network.chain_id,
+        "legacy genesis chain ID mismatch"
+    );
+    let mut whitelisted_intrinsics: Vec<String> =
+        whitelisted_intrinsics_for_mask(antelope_wasm_frontend::FEAT_GENESIS)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    for intrinsic in &spec.extensions.custom_intrinsics {
+        if !whitelisted_intrinsics.contains(intrinsic) {
+            whitelisted_intrinsics.push(intrinsic.clone());
+        }
+    }
+    seed_genesis_globals(
+        state,
+        spring_config_to_chain_config(&genesis.spring_genesis.initial_configuration),
+        genesis.chain_id,
+        genesis.genesis_block_id,
+        spec.timing.block_interval_ms,
+        ProtocolStateRow {
+            activated_protocol_features: Vec::new(),
+            preactivated_protocol_features: Vec::new(),
+            whitelisted_intrinsics,
+            num_supported_key_types: 2,
+        },
+    )?;
+    let slot = genesis.header.timestamp.as_u32();
+    let updated = spec.timing.slot_to_timestamp_us(genesis.header.timestamp)?;
+    for account in &genesis.accounts {
+        let [owner, active, extra @ ..] = account.permissions.as_slice() else {
+            bail!(
+                "legacy genesis account {} is missing its owner or active permission",
+                account.name
+            );
+        };
+        seed_account(
+            state,
+            account.name,
+            slot,
+            updated,
+            owner.authority.clone(),
+            active.authority.clone(),
+            account.privileged,
+        )?;
+        for perm in extra {
+            put_chain_permission(
+                state,
+                &ChainPermissionRow {
+                    owner: account.name.as_u64(),
+                    name: perm.name.as_u64(),
+                    parent: perm.parent.map_or(0, Name::as_u64),
+                    last_updated: updated,
+                    last_used: 0,
+                    auth: perm.authority.clone(),
+                },
+            )?;
+            state.put_permission_usage(account.name.as_u64(), perm.name.as_u64(), 0)?;
+        }
+    }
     Ok(())
 }
 
@@ -1909,6 +1973,141 @@ mod tests {
             },
             extensions: ForkExtensions::default(),
         }
+    }
+
+    #[test]
+    fn alcor_replays_genesis_through_first_savanna_qc() {
+        use antelope_chain::{
+            exec::{ExecutionTier, LegacyBlockExecutor},
+            legacy_dpos::LegacyReplayState,
+        };
+        use antelope_primitives::{
+            FcDecode, FcEncode, FcReader, QuorumCertificateExtension, SignedBlock, WireBlsSignature,
+        };
+
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None).unwrap();
+        let blocks = [
+            include_bytes!(
+                "../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+            )
+            .as_slice(),
+            // FC-encoded signed blocks from Alcor's public get_block endpoint, preserving the
+            // packed transaction and typed header/block extension bytes.
+            include_bytes!(
+                "../../../core/antelope-chain/tests/fixtures/alcor_transition_blocks_34_to_86.fc"
+            )
+            .as_slice(),
+        ]
+        .concat();
+        let mut reader = FcReader::new(&blocks);
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut state, &spec, &genesis).unwrap();
+        let initial = SignedBlock::fc_decode(&mut reader).unwrap();
+        let mut legacy = LegacyReplayState::from_genesis(
+            spec.clone(),
+            initial.signed_header.header.timestamp,
+            genesis.spring_genesis.initial_key.clone(),
+        )
+        .unwrap();
+        assert_eq!(legacy.block_id(), initial.block_id().unwrap());
+        let mut executor = LegacyBlockExecutor::new(
+            ExecutionTier::Wasmi,
+            &FrontendWasmConfig::SPRING_DEFAULT,
+            None,
+        )
+        .unwrap();
+        for height in 2..=84 {
+            let block = SignedBlock::fc_decode(&mut reader).unwrap();
+            assert_eq!(block.block_num(), height);
+            legacy = legacy
+                .apply_block(&mut state, &mut executor, &block)
+                .unwrap_or_else(|err| panic!("replaying Alcor #{height}: {err}"));
+            state
+                .commit_irreversible_with_sync(legacy.last_irreversible_block_num(), false)
+                .unwrap();
+            let (intrinsic, expected) = match height {
+                14 => ("preactivate_feature", false),
+                15 => ("preactivate_feature", true),
+                72 => ("set_finalizers", false),
+                73 => ("set_finalizers", true),
+                _ => {
+                    assert_eq!(legacy.is_ready_for_savanna(), height == 84);
+                    continue;
+                }
+            };
+            let protocol = state.get_protocol_state().unwrap().unwrap();
+            assert_eq!(
+                protocol
+                    .whitelisted_intrinsics
+                    .iter()
+                    .any(|name| name == intrinsic),
+                expected
+            );
+            if height == 72 {
+                assert!(
+                    protocol
+                        .preactivated_protocol_features
+                        .contains(ProtocolFeature::Savanna.default_digest().as_bytes())
+                );
+            }
+        }
+        assert_eq!(state.committed_lib_block_num(), 83);
+        let mut controller = SavannaChainController::from_legacy_transition(
+            state,
+            legacy.into_savanna().unwrap(),
+            ExecutionTier::Wasmi,
+        )
+        .unwrap();
+        assert_eq!(controller.head().block_num, 84);
+        assert_eq!(
+            controller
+                .header_state()
+                .active_finalizer_policy()
+                .generation,
+            1
+        );
+        for height in 85..=86 {
+            let start = reader.position();
+            let block = SignedBlock::fc_decode(&mut reader).unwrap();
+            if height == 86 {
+                // The QC lives in an unsigned block extension. Replace it with a well-formed
+                // signature from a non-finalizer without changing the header or vote bitset.
+                let mut bad = block.clone();
+                let ext = bad
+                    .block_extensions
+                    .iter_mut()
+                    .find(|ext| ext.kind == QuorumCertificateExtension::EXTENSION_ID)
+                    .unwrap();
+                let mut qc = QuorumCertificateExtension::from_fc_bytes(&ext.data).unwrap();
+                let key = bls_secret_key_from_seed(b"Alcor replay test: not a finalizer").unwrap();
+                let sig = antelope_crypto::bls_sign(&key, b"not the certified block").unwrap();
+                qc.qc.active_policy_sig.sig = WireBlsSignature(sig.0);
+                ext.data = qc.to_fc_bytes().unwrap();
+                assert_eq!(bad.block_id().unwrap(), block.block_id().unwrap());
+                assert!(matches!(
+                    controller.apply_block(&bad.to_fc_bytes().unwrap()),
+                    Err(antelope_chain::ChainError::Finality(
+                        antelope_finality::FinalityError::InvalidQcSignature { block_num: 85 }
+                    ))
+                ));
+                assert_eq!(controller.head().block_num, 85);
+            }
+            let result = controller
+                .apply_block(&blocks[start..reader.position()])
+                .unwrap();
+            assert_eq!(result.block_num, height);
+            assert_eq!(result.block_id, block.block_id().unwrap());
+        }
+        assert_eq!(
+            controller.head().block_id.to_string(),
+            "000000567be185fa3659a7eb779d17b92158a1bc71b7e40b14c227033e0a625c",
+        );
+        let claim = controller.header_state().latest_qc_claim();
+        assert_eq!(claim.block_num, 85);
+        assert!(claim.is_strong);
     }
 
     #[test]

@@ -1,0 +1,416 @@
+//! Execution-backed replay through Spring's IF genesis and critical block.
+
+use std::sync::Arc;
+
+use antelope_finality::{FinalizerPolicy, SavannaBlockHeaderState};
+use antelope_primitives::{
+    BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec, Checksum256,
+    FinalityExtension, FinalityLeafNode, IncrementalMerkleTree, KeyWeight, Name, ProducerAuthority,
+    ProducerAuthoritySchedule, QcClaim, SavannaValidState, SignedBlock, WirePublicKey,
+};
+use antelope_state::{ChainState, FinalizedBackend, types as storage};
+
+use crate::{ChainError, FeatureSet, ProtocolFeature, exec::LegacyBlockExecutor};
+
+use super::{LegacyDposState, LegacyExecutionContext, LegacyScheduleProposal};
+
+/// Verified header and finality-tree state at the last DPoS-authenticated block.
+/// The paired execution state must be on the same head before starting the Savanna controller.
+pub struct VerifiedSavannaHandoff {
+    spec: Arc<ChainSpec>,
+    head: TransitionHead,
+}
+
+struct TransitionHead {
+    header: SavannaBlockHeaderState,
+    valid: SavannaValidState,
+}
+
+impl VerifiedSavannaHandoff {
+    pub(crate) fn into_parts<B: FinalizedBackend>(
+        self,
+        state: &ChainState<B>,
+    ) -> Result<(ChainSpec, SavannaBlockHeaderState, SavannaValidState), ChainError> {
+        let head = &self.head.header;
+        verify_execution_head(state, head.block_num(), head.block_id())?;
+        Ok((
+            Arc::unwrap_or_clone(self.spec),
+            self.head.header,
+            self.head.valid,
+        ))
+    }
+}
+
+/// Replays legacy blocks with the active protocol features of their own branch, including
+/// the transition blocks that still carry DPoS signatures.
+pub struct LegacyReplayState {
+    spec: Arc<ChainSpec>,
+    legacy: LegacyDposState,
+    header: BlockHeader,
+    features: Arc<FeatureSet>,
+    transition: Option<TransitionHead>,
+}
+
+impl LegacyReplayState {
+    /// Start at Spring's synthetic block 1. Seed `ChainState` with the corresponding genesis
+    /// rows and genesis intrinsic whitelist before applying successors.
+    pub fn from_genesis(
+        spec: ChainSpec,
+        timestamp: BlockSlot,
+        initial_key: WirePublicKey,
+    ) -> Result<Self, ChainError> {
+        spec.validate()?;
+        let header = BlockHeader {
+            timestamp,
+            action_mroot: spec.network.chain_id,
+            ..Default::default()
+        };
+        let legacy = LegacyDposState::from_genesis(
+            spec.network.chain_id,
+            timestamp,
+            initial_key,
+            spec.timing,
+        )
+        .map_err(|err| invalid(1, err))?;
+        let mut features = FeatureSet::empty();
+        for name in &spec.extensions.custom_features {
+            features.enable_custom_feature(name.clone());
+        }
+        Ok(Self {
+            spec: Arc::new(spec),
+            legacy,
+            header,
+            features: Arc::new(features),
+            transition: None,
+        })
+    }
+
+    pub fn block_id(&self) -> Checksum256 {
+        self.legacy.block_id()
+    }
+
+    /// DPoS LIB, capped at IF genesis during the handoff. Only Savanna can finalize beyond it.
+    pub fn last_irreversible_block_num(&self) -> u32 {
+        let dpos_lib = self.legacy.last_irreversible_block_num();
+        self.transition.as_ref().map_or(dpos_lib, |head| {
+            dpos_lib.min(head.header.core().last_final_block_num())
+        })
+    }
+
+    pub fn is_ready_for_savanna(&self) -> bool {
+        self.transition.as_ref().is_some_and(|head| {
+            self.legacy.last_irreversible_block_num() >= head.header.core().last_final_block_num()
+        })
+    }
+
+    /// Consume the last transitional head after DPoS made IF genesis irreversible.
+    pub fn into_savanna(self) -> Result<VerifiedSavannaHandoff, ChainError> {
+        match self.transition {
+            Some(head)
+                if self.legacy.last_irreversible_block_num()
+                    >= head.header.core().last_final_block_num() =>
+            {
+                Ok(VerifiedSavannaHandoff {
+                    spec: self.spec,
+                    head,
+                })
+            }
+            _ => Err(invalid(
+                self.legacy.block_num(),
+                "IF genesis is not yet DPoS irreversible",
+            )),
+        }
+    }
+
+    /// Authenticate and execute a legacy block atomically. The returned head and the database
+    /// advance together; on failure the database retains the parent's preactivation queue.
+    /// Callers persist irreversible blocks using [`Self::last_irreversible_block_num`].
+    pub fn apply_block<B: FinalizedBackend>(
+        &self,
+        state: &mut ChainState<B>,
+        executor: &mut LegacyBlockExecutor,
+        block: &SignedBlock,
+    ) -> Result<Self, ChainError> {
+        let height = block.block_num();
+        if self.is_ready_for_savanna() || block.is_proper_svnn_block() {
+            return Err(invalid(
+                height,
+                "proper Savanna requires a completed legacy handoff",
+            ));
+        }
+        verify_execution_head(state, self.legacy.block_num(), self.block_id())?;
+        let header = &block.signed_header.header;
+        let extension = header
+            .extract_finality_extension()
+            .map_err(|err| invalid(height, err))?;
+        let if_genesis = self.transition.is_none() && extension.is_some();
+        let protocol = state
+            .get_protocol_state()?
+            .ok_or_else(|| invalid(height, "missing protocol state"))?;
+        let mut global = state
+            .get_global_property()?
+            .ok_or_else(|| invalid(height, "missing global properties"))?;
+        if global.chain_id != self.spec.network.chain_id.0 {
+            return Err(invalid(
+                height,
+                "legacy execution state is for a different chain",
+            ));
+        }
+        let stored_proposal = global
+            .proposed_schedule_block_num
+            .map(|origin| (origin, decode_schedule(&global.proposed_schedule)));
+        let preactivated = protocol
+            .preactivated_protocol_features
+            .into_iter()
+            .map(Checksum256)
+            .collect::<Vec<_>>();
+        let legacy = self
+            .legacy
+            .authenticate_block(
+                block,
+                &self.features,
+                LegacyExecutionContext {
+                    proposed_schedule: stored_proposal.as_ref().map(|(block_num, schedule)| {
+                        LegacyScheduleProposal {
+                            block_num: *block_num,
+                            schedule,
+                        }
+                    }),
+                    preactivated_features: &preactivated,
+                },
+                super::HeaderMode::Replay { if_genesis },
+            )
+            .map_err(|err| invalid(height, err))?;
+        match (&self.transition, &extension) {
+            (Some(_), None) => return Err(invalid(height, "legacy block after IF genesis")),
+            (None, Some(ext)) => validate_if_genesis(height, &legacy, ext)?,
+            _ => {}
+        }
+
+        let mut session = state.open_block_session()?;
+        // A due proposal occupies the pending slot during start_block, even on
+        // IF genesis where applying set_finalizers later cancels its announcement.
+        let due = stored_proposal.as_ref().filter(|(height, _)| {
+            *height <= legacy.last_irreversible_block_num()
+                && self.legacy.pending_schedule().is_none()
+        });
+        if due.is_some() {
+            global.proposed_schedule_block_num = None;
+            global.proposed_schedule = storage::ProducerAuthoritySchedule::default();
+            session.put_global_property(&global)?;
+        }
+        let proposal_base = due
+            .map(|(_, schedule)| schedule)
+            .filter(|schedule| !schedule.producers.is_empty())
+            .or_else(|| self.legacy.pending_schedule().map(|(_, pending)| pending))
+            .unwrap_or_else(|| legacy.active_schedule());
+        let body = executor.execute(
+            &mut session,
+            &self.spec,
+            &self.features,
+            block,
+            &self.header,
+            legacy.active_schedule(),
+            proposal_base,
+            self.transition.is_some(),
+        )?;
+        if body.legacy_action_mroot != header.action_mroot {
+            return Err(invalid(
+                height,
+                format!(
+                    "legacy action root {} != executed {}",
+                    header.action_mroot, body.legacy_action_mroot
+                ),
+            ));
+        }
+        let transition = match (&self.transition, extension) {
+            (None, Some(ext)) => {
+                let mut policy = body
+                    .proposed_finalizers
+                    .ok_or_else(|| invalid(height, "IF genesis did not execute set_finalizers"))?;
+                policy.generation = 1;
+                let diff = FinalizerPolicy::default()
+                    .create_diff(&policy)
+                    .map_err(|err| invalid(height, err))?;
+                if ext.new_finalizer_policy_diff.as_ref() != Some(&diff) {
+                    return Err(invalid(
+                        height,
+                        "IF genesis policy diff does not match executed set_finalizers",
+                    ));
+                }
+                Some(start_savanna(&legacy, header, body.savanna_action_mroot)?)
+            }
+            (Some(previous), Some(_)) => Some(advance_savanna(
+                previous,
+                &legacy,
+                header,
+                body.savanna_action_mroot,
+            )?),
+            (None, None) if body.proposed_finalizers.is_none() => None,
+            _ => {
+                return Err(invalid(
+                    height,
+                    "unexpected finalizer policy outside IF genesis",
+                ));
+            }
+        };
+        let mut features = Arc::clone(&self.features);
+        if !Arc::ptr_eq(&legacy.activated, &self.legacy.activated) {
+            for &digest in legacy.activated.difference(&self.legacy.activated) {
+                Arc::make_mut(&mut features).activate_digest_at(digest, height);
+            }
+        }
+        session.record_block_summary(height, legacy.block_id().0)?;
+        session.commit_block_without_write_set(height, legacy.block_id())?;
+        Ok(Self {
+            spec: Arc::clone(&self.spec),
+            legacy,
+            header: header.clone(),
+            features,
+            transition,
+        })
+    }
+}
+
+fn verify_execution_head<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    height: u32,
+    id: Checksum256,
+) -> Result<(), ChainError> {
+    let state_head = state
+        .reversible_head_block_num()
+        .unwrap_or(state.committed_lib_block_num());
+    // The block-1 TAPOS row is seeded before the first undo session or LIB commit.
+    if (state_head != height && !(state_head == 0 && height == 1))
+        || state
+            .get_block_summary(height as u16)?
+            .is_none_or(|row| row.block_id != id.0)
+    {
+        return Err(invalid(
+            height,
+            "execution state and authenticated head differ",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_if_genesis(
+    height: u32,
+    legacy: &LegacyDposState,
+    extension: &FinalityExtension,
+) -> Result<(), ChainError> {
+    if !legacy
+        .activated
+        .contains(&ProtocolFeature::Savanna.default_digest())
+    {
+        return Err(invalid(height, "IF genesis before SAVANNA activation"));
+    }
+    if extension.qc_claim
+        != (QcClaim {
+            block_num: height,
+            is_strong_qc: false,
+        })
+        || extension.new_proposer_policy_diff.is_some()
+        || extension
+            .new_finalizer_policy_diff
+            .as_ref()
+            .is_none_or(|diff| diff.generation != 1)
+    {
+        return Err(invalid(height, "invalid IF genesis claim or policy diff"));
+    }
+    Ok(())
+}
+
+fn start_savanna(
+    legacy: &LegacyDposState,
+    header: &BlockHeader,
+    action_mroot: Checksum256,
+) -> Result<TransitionHead, ChainError> {
+    let state = SavannaBlockHeaderState::from_savanna_genesis(
+        header.clone(),
+        (*legacy.activated).clone(),
+        legacy.active_schedule().clone(),
+    )?;
+    let leaf = FinalityLeafNode::new(
+        state.block_num(),
+        header.timestamp,
+        BlockSlot::ZERO,
+        state.strong_digest(),
+        action_mroot,
+    );
+    let mut tree = IncrementalMerkleTree::default();
+    tree.append(
+        leaf.digest()
+            .map_err(|err| invalid(state.block_num(), err))?,
+    );
+    Ok(TransitionHead {
+        header: state,
+        valid: SavannaValidState {
+            validation_mroots: vec![tree.root()],
+            validation_tree: tree,
+        },
+    })
+}
+
+fn advance_savanna(
+    previous: &TransitionHead,
+    legacy: &LegacyDposState,
+    header: &BlockHeader,
+    action_mroot: Checksum256,
+) -> Result<TransitionHead, ChainError> {
+    let state = previous
+        .header
+        .advance_authenticated_transition(header, &legacy.activated)?;
+    let leaf = FinalityLeafNode::new(
+        state.block_num(),
+        header.timestamp,
+        previous.header.timestamp(),
+        state.strong_digest(),
+        action_mroot,
+    );
+    let valid = previous
+        .valid
+        .advance(
+            previous.header.core().last_final_block_num(),
+            state.core().last_final_block_num(),
+            &leaf,
+        )
+        .map_err(|err| invalid(state.block_num(), err))?;
+    Ok(TransitionHead {
+        header: state,
+        valid,
+    })
+}
+
+fn decode_schedule(schedule: &storage::ProducerAuthoritySchedule) -> ProducerAuthoritySchedule {
+    ProducerAuthoritySchedule {
+        version: schedule.version,
+        producers: schedule
+            .producers
+            .iter()
+            .map(|producer| {
+                let storage::BlockSigningAuthority::V0 { threshold, keys } = &producer.authority;
+                ProducerAuthority {
+                    producer_name: Name(producer.producer_name),
+                    authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                        threshold: *threshold,
+                        keys: keys
+                            .iter()
+                            .map(|key| KeyWeight {
+                                key: crate::state_pubkey_to_wire(&key.key),
+                                weight: key.weight,
+                            })
+                            .collect(),
+                    }),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn invalid(block_num: u32, reason: impl std::fmt::Display) -> ChainError {
+    ChainError::ValidationFailed {
+        block_num,
+        reason: reason.to_string(),
+    }
+}

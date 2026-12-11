@@ -194,6 +194,60 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             signers.push(&second_key);
         }
         let block = signed_block(header.clone(), &history, pending_hash, &signers);
+        if height == 14 {
+            // Fork one block before v2 would have promoted. IF genesis drops the
+            // pending producer list, but the old signing digest remains in use.
+            use antelope_primitives::{FinalityExtension, QcClaim};
+
+            let ext = HeaderExtension::Finality(FinalityExtension {
+                qc_claim: QcClaim {
+                    block_num: height,
+                    is_strong_qc: false,
+                },
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            })
+            .to_extension()
+            .unwrap();
+            let mut if_header = header.clone();
+            if_header.header_extensions.push(ext.clone());
+            let if_genesis = signed_block(if_header, &history, pending_hash, &signers);
+            let crossed = state
+                .authenticate_block(
+                    &if_genesis,
+                    &registry,
+                    execution,
+                    HeaderMode::Replay { if_genesis: true },
+                )
+                .unwrap();
+            assert!(crossed.pending_schedule().is_none());
+            let mut if_history = history.clone();
+            if_history.push(crossed.block_id());
+            let next = signed_block(
+                BlockHeader {
+                    timestamp: BlockSlot(132),
+                    previous: crossed.block_id(),
+                    confirmed: 2,
+                    schedule_version: 1,
+                    producer: names[2],
+                    header_extensions: vec![ext],
+                    ..Default::default()
+                },
+                &if_history,
+                pending_hash,
+                &[keys[2]],
+            );
+            let critical = crossed
+                .authenticate_block(
+                    &next,
+                    &registry,
+                    execution,
+                    HeaderMode::Replay { if_genesis: false },
+                )
+                .unwrap();
+            assert_eq!(critical.last_irreversible_block_num(), 10);
+            assert_eq!(critical.active_schedule().version, 1);
+        }
         if height == 3 || height == 10 {
             let no_proposal = LegacyExecutionContext {
                 proposed_schedule: None,

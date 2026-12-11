@@ -1,12 +1,12 @@
 //! Authenticated pre-Savanna DPoS header replay, starting at Spring block 1.
 //!
 //! Each state describes one fork head. Applying a block returns its child without changing
-//! the parent. The caller handles transaction execution and routes the first Savanna
-//! transition block to the transition validator.
+//! the parent. [`LegacyReplayState`] also executes the block and verifies the Savanna handoff.
 
 mod confirmations;
 mod preactivation;
 mod proposal;
+mod replay;
 mod schedule;
 mod signing;
 
@@ -28,6 +28,7 @@ pub use confirmations::ConfirmationError;
 use confirmations::LegacyDposConfirmations;
 pub use preactivation::PreactivationError;
 pub use proposal::{LegacyScheduleProposal, ProposalError};
+pub use replay::{LegacyReplayState, VerifiedSavannaHandoff};
 pub use schedule::ScheduleError;
 pub use signing::LegacySigningError;
 
@@ -74,6 +75,11 @@ pub struct LegacyExecutionContext<'a> {
     pub proposed_schedule: Option<LegacyScheduleProposal<'a>>,
     /// Digests queued by execution in the parent's protocol state object.
     pub preactivated_features: &'a [Checksum256],
+}
+
+enum HeaderMode {
+    LegacyOnly,
+    Replay { if_genesis: bool },
 }
 
 /// Producer schedule, Merkle frontier and DPoS votes authenticated at a legacy fork head.
@@ -186,6 +192,16 @@ impl LegacyDposState {
         registry: &FeatureSet,
         execution: LegacyExecutionContext<'_>,
     ) -> Result<Self, LegacyDposError> {
+        self.authenticate_block(block, registry, execution, HeaderMode::LegacyOnly)
+    }
+
+    fn authenticate_block(
+        &self,
+        block: &SignedBlock,
+        registry: &FeatureSet,
+        execution: LegacyExecutionContext<'_>,
+        mode: HeaderMode,
+    ) -> Result<Self, LegacyDposError> {
         let header = &block.signed_header.header;
         if header.previous != self.id {
             return Err(LegacyDposError::Previous(self.id));
@@ -207,7 +223,12 @@ impl LegacyDposState {
         let wtmsig = self
             .activated
             .contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
-        let parsed = schedule::parse_header(header, self.active.version, wtmsig)?;
+        let parsed = match mode {
+            HeaderMode::LegacyOnly => schedule::parse_header(header, self.active.version, wtmsig)?,
+            HeaderMode::Replay { .. } => {
+                schedule::parse_transition_header(header, self.active.version, wtmsig)?
+            }
+        };
         verify_block_transaction_mroot(block)?;
         let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
         let (confirmations, promoted) = self.confirmations.advance(
@@ -217,8 +238,15 @@ impl LegacyDposState {
             self.active.producers.len(),
             self.pending_schedule(),
         )?;
+        let if_genesis = matches!(mode, HeaderMode::Replay { if_genesis: true });
         proposal::validate_announcement(
-            execution.proposed_schedule,
+            // Spring cancels a due announcement when the first finalizer policy
+            // is executed. The replay driver must still verify that execution.
+            if if_genesis {
+                None
+            } else {
+                execution.proposed_schedule
+            },
             parsed.schedule.as_ref().map(|(schedule, _)| schedule),
             confirmations.last_irreversible_block_num(),
             self.pending.is_some(),
@@ -250,6 +278,11 @@ impl LegacyDposState {
             pending = (!proposal.producers.is_empty()).then(|| Arc::new(proposal));
             pending_hash = hash;
             pending_height = height;
+        } else if if_genesis {
+            // The first executed finalizer policy cancels unpromoted producers
+            // without changing the pending hash used by later DPoS signatures.
+            // The replay driver checks execution before accepting this state.
+            pending = None;
         }
 
         // Before this append the tree contains IDs for heights 1 through parent height - 1.

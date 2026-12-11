@@ -127,14 +127,22 @@ pub(super) fn parse_header(
     active_version: u32,
     wtmsig: bool,
 ) -> Result<ParsedLegacyHeader, ScheduleError> {
+    if header.contains_header_extension(FinalityExtension::EXTENSION_ID) {
+        return Err(ScheduleError::UnsupportedTransition);
+    }
+    parse_transition_header(header, active_version, wtmsig)
+}
+
+pub(super) fn parse_transition_header(
+    header: &BlockHeader,
+    active_version: u32,
+    wtmsig: bool,
+) -> Result<ParsedLegacyHeader, ScheduleError> {
     if header.schedule_version != active_version {
         return Err(ScheduleError::ActiveVersion {
             actual: header.schedule_version,
             expected: active_version,
         });
-    }
-    if header.contains_header_extension(FinalityExtension::EXTENSION_ID) {
-        return Err(ScheduleError::UnsupportedTransition);
     }
     let mut schedule = match &header.new_producers {
         Some(_) if wtmsig => {
@@ -161,7 +169,7 @@ pub(super) fn parse_header(
             HeaderExtension::ProtocolFeatureActivation(features) => {
                 activations = features.protocol_features
             }
-            HeaderExtension::Finality(_) => return Err(ScheduleError::UnsupportedTransition),
+            HeaderExtension::Finality(_) => {}
         }
     }
     if let Some((proposed, _)) = &schedule {
