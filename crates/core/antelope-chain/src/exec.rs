@@ -1169,11 +1169,10 @@ pub struct LegacyBlockExecutor {
 }
 
 /// Execution commitments for legacy and transitional block validation.
-pub struct LegacyBlockExecution {
+pub(crate) struct LegacyBlockExecution {
     pub legacy_action_mroot: Checksum256,
     pub savanna_action_mroot: Checksum256,
     pub proposed_finalizers: Option<FinalizerPolicy>,
-    pub proposed_schedule: Option<Vec<ProducerAuthority>>,
 }
 
 impl LegacyBlockExecutor {
@@ -1190,7 +1189,7 @@ impl LegacyBlockExecutor {
     /// Execute in an open block session without committing it. The caller must pass the
     /// authenticated parent's feature set and the active schedule selected for this block.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute<B: FinalizedBackend>(
+    pub(crate) fn execute<B: FinalizedBackend>(
         &mut self,
         blk: &mut BlockSession<'_, B>,
         spec: &ChainSpec,
@@ -1198,7 +1197,8 @@ impl LegacyBlockExecutor {
         block: &SignedBlock,
         parent: &BlockHeader,
         active_schedule: &ProducerAuthoritySchedule,
-        last_proposed_schedule: &ProducerAuthoritySchedule,
+        proposal_base: &ProducerAuthoritySchedule,
+        transition: bool,
     ) -> Result<LegacyBlockExecution, ChainError> {
         let header = &block.signed_header.header;
         let block_num = block.block_num();
@@ -1228,8 +1228,8 @@ impl LegacyBlockExecutor {
             spec,
             updated_features.as_ref().unwrap_or(features),
             &active_schedule.producers,
-            &last_proposed_schedule.producers,
-            last_proposed_schedule.version.saturating_add(1),
+            &proposal_base.producers,
+            proposal_base.version.wrapping_add(1),
             block_num,
             pending_slot,
             pending_block_time_us,
@@ -1237,7 +1237,7 @@ impl LegacyBlockExecutor {
             DEFAULT_VALIDATION_DEADLINE_US,
             false,
         );
-        exec_env.collect_legacy_action_digests = true;
+        exec_env.legacy_producer_proposals = Some(std::cell::Cell::new(transition));
         let ValidatedBlockBody {
             block_action_receipt_digests,
             block_proposals,
@@ -1263,7 +1263,6 @@ impl LegacyBlockExecutor {
                 true,
             ),
             proposed_finalizers: block_proposals.proposed_finalizers,
-            proposed_schedule: block_proposals.proposed_schedule,
         })
     }
 }
@@ -1313,7 +1312,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     let active_producers = exec_env.active_producers;
     let mut block_action_receipt_digests = ActionReceiptDigests::with_capacity(
         block.transactions.len().saturating_add(1),
-        exec_env.collect_legacy_action_digests,
+        exec_env.legacy_producer_proposals.is_some(),
     );
     let mut total_actions_executed = 0u32;
     let mut block_proposals = TxPolicyProposals::default();
@@ -1347,7 +1346,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
             Ok((trace, digests, proposals, tx_pending_limits)) => {
                 tx_session.squash()?;
                 exec_env.merge_pending_limits(tx_pending_limits);
-                block_proposals.merge_from(proposals);
+                exec_env.merge_validated_proposals(blk, &mut block_proposals, proposals)?;
                 total_actions_executed =
                     total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                 block_action_receipt_digests.extend(digests);
@@ -1396,7 +1395,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     )?;
                 tx_session.squash()?;
                 exec_env.merge_pending_limits(tx_pending_limits);
-                block_proposals.merge_from(proposals);
+                exec_env.merge_validated_proposals(blk, &mut block_proposals, proposals)?;
                 total_actions_executed =
                     total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                 block_action_receipt_digests.extend(digests);
@@ -1516,7 +1515,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         inner.squash()?;
                         sched.squash()?;
                         exec_env.merge_pending_limits(tx_pending_limits);
-                        block_proposals.merge_from(proposals);
+                        exec_env.merge_validated_proposals(blk, &mut block_proposals, proposals)?;
                         total_actions_executed =
                             total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                         block_action_receipt_digests.extend(digests);
@@ -1620,7 +1619,11 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                     onerror_sess.squash()?;
                                     sched.squash()?;
                                     exec_env.merge_pending_limits(tx_pending_limits);
-                                    block_proposals.merge_from(proposals);
+                                    exec_env.merge_validated_proposals(
+                                        blk,
+                                        &mut block_proposals,
+                                        proposals,
+                                    )?;
                                     total_actions_executed = total_actions_executed
                                         .saturating_add(err_trace.action_traces.len() as u32);
                                     block_action_receipt_digests.extend(digests);
@@ -4722,7 +4725,7 @@ struct BlockExecEnv<'a> {
     deadline_us: u64,
     is_speculative_block: bool,
     allow_modern_profile: bool,
-    collect_legacy_action_digests: bool,
+    legacy_producer_proposals: Option<std::cell::Cell<bool>>,
     cached_global_props: std::cell::RefCell<Option<(ChainConfig, WasmConfig)>>,
     cached_rl_config:
         std::cell::RefCell<Option<Option<antelope_state::types::ResourceLimitsConfigRow>>>,
@@ -4825,7 +4828,7 @@ impl<'a> BlockExecEnv<'a> {
             deadline_us,
             is_speculative_block,
             allow_modern_profile,
-            collect_legacy_action_digests: false,
+            legacy_producer_proposals: None,
             cached_global_props: std::cell::RefCell::new(None),
             cached_rl_config: std::cell::RefCell::new(None),
             cached_rl_limits: std::cell::RefCell::new(HashMap::new()),
@@ -4837,6 +4840,29 @@ impl<'a> BlockExecEnv<'a> {
             cached_tapos_len: std::cell::Cell::new(0),
             iter_cache_pool: std::cell::RefCell::new(Vec::with_capacity(4)),
         }
+    }
+
+    fn merge_validated_proposals<B: FinalizedBackend>(
+        &self,
+        state: &mut ChainState<B>,
+        block: &mut TxPolicyProposals,
+        trx: TxPolicyProposals,
+    ) -> Result<(), ChainError> {
+        if let Some(transition) = &self.legacy_producer_proposals
+            && trx.proposed_finalizers.is_some()
+        {
+            // Spring applies this at transaction squash, not when set_finalizers
+            // is first invoked in the transaction.
+            transition.set(true);
+            if let Some(mut global) = state.get_global_property()?
+                && global.proposed_schedule_block_num.take().is_some()
+            {
+                global.proposed_schedule = Default::default();
+                state.put_global_property(&global)?;
+            }
+        }
+        block.merge_from(trx);
+        Ok(())
     }
 
     fn effective_custom_intrinsics(&self) -> Vec<&str> {
@@ -6024,7 +6050,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     let mut action_traces: Vec<Option<ActionTrace>> = vec![None; top_level_count];
     let mut receipt_digests = ActionReceiptDigests::with_capacity(
         top_level_count.max(1),
-        env.collect_legacy_action_digests,
+        env.legacy_producer_proposals.is_some(),
     );
     let mut validate_ram_usage = BTreeSet::new();
     let mut proposals = TxPolicyProposals::default();
@@ -6417,6 +6443,11 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         },
     )
     .with_num_supported_key_types(num_key_types)
+    .with_legacy_producer_proposals(
+        env.legacy_producer_proposals
+            .as_ref()
+            .map(std::cell::Cell::get),
+    )
     .with_ed25519_verify_enabled(
         env.spec
             .extensions
@@ -7182,7 +7213,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             executed_wasm,
         };
         receipt_digests.savanna.push(trace.digest_savanna()?);
-        if env.collect_legacy_action_digests {
+        if env.legacy_producer_proposals.is_some() {
             receipt_digests.legacy.push(trace.digest_legacy()?);
         }
         let slot_index = (cur_ordinal - 1) as usize;

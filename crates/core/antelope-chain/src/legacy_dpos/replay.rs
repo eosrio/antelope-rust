@@ -140,6 +140,10 @@ impl LegacyReplayState {
         }
         verify_execution_head(state, self.legacy.block_num(), self.block_id())?;
         let header = &block.signed_header.header;
+        let extension = header
+            .extract_finality_extension()
+            .map_err(|err| invalid(height, err))?;
+        let if_genesis = self.transition.is_none() && extension.is_some();
         let protocol = state
             .get_protocol_state()?
             .ok_or_else(|| invalid(height, "missing protocol state"))?;
@@ -174,11 +178,8 @@ impl LegacyReplayState {
                     }),
                     preactivated_features: &preactivated,
                 },
-                true,
+                super::HeaderMode::Replay { if_genesis },
             )
-            .map_err(|err| invalid(height, err))?;
-        let extension = header
-            .extract_finality_extension()
             .map_err(|err| invalid(height, err))?;
         match (&self.transition, &extension) {
             (Some(_), None) => return Err(invalid(height, "legacy block after IF genesis")),
@@ -187,24 +188,21 @@ impl LegacyReplayState {
         }
 
         let mut session = state.open_block_session()?;
-        // If the header announced a proposal, authentication already proved that it was due.
-        // Clear the executed parent's proposal before onblock (Spring start_block).
-        let announced = header.new_producers.is_some()
-            || header.contains_header_extension(
-                antelope_primitives::ProducerScheduleChangeExtension::EXTENSION_ID,
-            );
-        if announced {
+        // A due proposal occupies the pending slot during start_block, even on
+        // IF genesis where applying set_finalizers later cancels its announcement.
+        let due = stored_proposal.as_ref().filter(|(height, _)| {
+            *height <= legacy.last_irreversible_block_num()
+                && self.legacy.pending_schedule().is_none()
+        });
+        if due.is_some() {
             global.proposed_schedule_block_num = None;
             global.proposed_schedule = storage::ProducerAuthoritySchedule::default();
             session.put_global_property(&global)?;
         }
-        if legacy.active_schedule().version != self.legacy.active_schedule().version {
-            crate::update_producers_authority(&mut session, &legacy.active_schedule().producers)?;
-        }
-        let last_proposed = stored_proposal
-            .as_ref()
+        let proposal_base = due
             .map(|(_, schedule)| schedule)
-            .or_else(|| legacy.pending_schedule().map(|(_, pending)| pending))
+            .filter(|schedule| !schedule.producers.is_empty())
+            .or_else(|| self.legacy.pending_schedule().map(|(_, pending)| pending))
             .unwrap_or_else(|| legacy.active_schedule());
         let body = executor.execute(
             &mut session,
@@ -213,7 +211,8 @@ impl LegacyReplayState {
             block,
             &self.header,
             legacy.active_schedule(),
-            last_proposed,
+            proposal_base,
+            self.transition.is_some(),
         )?;
         if body.legacy_action_mroot != header.action_mroot {
             return Err(invalid(
@@ -223,16 +222,6 @@ impl LegacyReplayState {
                     header.action_mroot, body.legacy_action_mroot
                 ),
             ));
-        }
-        if let Some(producers) = body.proposed_schedule {
-            // Re-read the row: contract execution can update chain/WASM parameters in it.
-            let mut global = session
-                .get_global_property()?
-                .ok_or_else(|| invalid(height, "missing global properties"))?;
-            global.proposed_schedule_block_num = Some(height);
-            global.proposed_schedule =
-                encode_schedule(height, last_proposed.version.saturating_add(1), producers)?;
-            session.put_global_property(&global)?;
         }
         let transition = match (&self.transition, extension) {
             (None, Some(ext)) => {
@@ -251,9 +240,12 @@ impl LegacyReplayState {
                 }
                 Some(start_savanna(&legacy, header, body.savanna_action_mroot)?)
             }
-            (Some(previous), Some(_)) if body.proposed_finalizers.is_none() => Some(
-                advance_savanna(previous, &legacy, header, body.savanna_action_mroot)?,
-            ),
+            (Some(previous), Some(_)) => Some(advance_savanna(
+                previous,
+                &legacy,
+                header,
+                body.savanna_action_mroot,
+            )?),
             (None, None) if body.proposed_finalizers.is_none() => None,
             _ => {
                 return Err(invalid(
@@ -414,38 +406,6 @@ fn decode_schedule(schedule: &storage::ProducerAuthoritySchedule) -> ProducerAut
             })
             .collect(),
     }
-}
-
-fn encode_schedule(
-    height: u32,
-    version: u32,
-    producers: Vec<ProducerAuthority>,
-) -> Result<storage::ProducerAuthoritySchedule, ChainError> {
-    let producers = producers
-        .into_iter()
-        .map(|producer| {
-            let BlockSigningAuthority::V0(authority) = producer.authority;
-            let keys = authority
-                .keys
-                .iter()
-                .map(|key| {
-                    Ok(storage::KeyWeight {
-                        key: crate::try_wire_pubkey_to_state(&key.key)
-                            .ok_or_else(|| invalid(height, "unsupported legacy producer key"))?,
-                        weight: key.weight,
-                    })
-                })
-                .collect::<Result<_, ChainError>>()?;
-            Ok(storage::ProducerAuthority {
-                producer_name: producer.producer_name.as_u64(),
-                authority: storage::BlockSigningAuthority::V0 {
-                    threshold: authority.threshold,
-                    keys,
-                },
-            })
-        })
-        .collect::<Result<_, ChainError>>()?;
-    Ok(storage::ProducerAuthoritySchedule { version, producers })
 }
 
 fn invalid(block_num: u32, reason: impl std::fmt::Display) -> ChainError {

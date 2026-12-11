@@ -77,6 +77,11 @@ pub struct LegacyExecutionContext<'a> {
     pub preactivated_features: &'a [Checksum256],
 }
 
+enum HeaderMode {
+    LegacyOnly,
+    Replay { if_genesis: bool },
+}
+
 /// Producer schedule, Merkle frontier and DPoS votes authenticated at a legacy fork head.
 #[derive(Clone, Debug)]
 pub struct LegacyDposState {
@@ -187,7 +192,7 @@ impl LegacyDposState {
         registry: &FeatureSet,
         execution: LegacyExecutionContext<'_>,
     ) -> Result<Self, LegacyDposError> {
-        self.authenticate_block(block, registry, execution, false)
+        self.authenticate_block(block, registry, execution, HeaderMode::LegacyOnly)
     }
 
     fn authenticate_block(
@@ -195,7 +200,7 @@ impl LegacyDposState {
         block: &SignedBlock,
         registry: &FeatureSet,
         execution: LegacyExecutionContext<'_>,
-        transitioning: bool,
+        mode: HeaderMode,
     ) -> Result<Self, LegacyDposError> {
         let header = &block.signed_header.header;
         if header.previous != self.id {
@@ -218,10 +223,11 @@ impl LegacyDposState {
         let wtmsig = self
             .activated
             .contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
-        let parsed = if transitioning {
-            schedule::parse_transition_header(header, self.active.version, wtmsig)?
-        } else {
-            schedule::parse_header(header, self.active.version, wtmsig)?
+        let parsed = match mode {
+            HeaderMode::LegacyOnly => schedule::parse_header(header, self.active.version, wtmsig)?,
+            HeaderMode::Replay { .. } => {
+                schedule::parse_transition_header(header, self.active.version, wtmsig)?
+            }
         };
         verify_block_transaction_mroot(block)?;
         let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
@@ -233,7 +239,13 @@ impl LegacyDposState {
             self.pending_schedule(),
         )?;
         proposal::validate_announcement(
-            execution.proposed_schedule,
+            // Spring cancels a due announcement when the first finalizer policy
+            // is executed. The replay driver must still verify that execution.
+            if matches!(mode, HeaderMode::Replay { if_genesis: true }) {
+                None
+            } else {
+                execution.proposed_schedule
+            },
             parsed.schedule.as_ref().map(|(schedule, _)| schedule),
             confirmations.last_irreversible_block_num(),
             self.pending.is_some(),

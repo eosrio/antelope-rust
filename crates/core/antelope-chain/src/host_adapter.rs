@@ -19,7 +19,7 @@ use antelope_state::iterators::{ActionIteratorCaches, EndIteratorTarget, TableIt
 use antelope_state::keys::{Float64Key, Float128Key, Key256};
 use antelope_state::ram::RamDeltaList;
 use antelope_state::state::{ChainState, StackRamDeltas};
-use antelope_state::types::{ResourceLimitsRow, WasmConfig as StateWasmConfig};
+use antelope_state::types::{self as storage, ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
 use crate::authority::{
     AuthCheckConfig, DeferredTxLookupRecord, PermissionLookup, PermissionRecord,
@@ -514,6 +514,8 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     active_producers: &'a [ProducerAuthority],
     last_proposed_producers: &'a [ProducerAuthority],
     next_proposer_version: u32,
+    // Some(true) for legacy transition blocks in which proposals are ignored.
+    legacy_producer_proposals: Option<bool>,
     receiver: Name,
     act: &'a Action,
     sender: Name,
@@ -664,6 +666,11 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    pub(crate) const fn with_legacy_producer_proposals(mut self, transition: Option<bool>) -> Self {
+        self.legacy_producer_proposals = transition;
+        self
+    }
+
     /// Supplies a block-cached `protocol_state.num_supported_key_types` so `recover_key` /
     /// `assert_recover_key` never re-decode `ProtocolStateRow` on every call.
     #[must_use]
@@ -745,6 +752,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             active_producers: params.active_producers,
             last_proposed_producers: params.last_proposed_producers,
             next_proposer_version: params.next_proposer_version,
+            legacy_producer_proposals: None,
             receiver: params.receiver,
             act: params.act,
             sender: params.sender,
@@ -3106,12 +3114,16 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         const MAX_LEGACY_PRODUCERS: usize = 125;
         const MAX_SAVANNA_PROPOSERS: usize = 64 * 1024;
 
-        if producers.is_empty() {
+        if producers.is_empty()
+            && self
+                .features
+                .is_activated(ProtocolFeature::DisallowEmptyProducerSchedule)
+        {
             return Err(HostError::Execution {
                 reason: "producer schedule cannot be empty".into(),
             });
         }
-        let is_savanna = self.features.is_activated(ProtocolFeature::Savanna);
+        let is_savanna = self.legacy_producer_proposals.is_none();
         let max_count = if is_savanna {
             MAX_SAVANNA_PROPOSERS
         } else {
@@ -3189,12 +3201,66 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             self.proposed_schedule = Some(producers);
             return Ok(i64::from(u32::MAX));
         }
-        if producers == self.last_proposed_producers {
+        if self.legacy_producer_proposals == Some(true) || producers == self.last_proposed_producers
+        {
             return Ok(-1);
         }
-        self.proposed_schedule = Some(producers);
+        let mut global = self
+            .state
+            .get_global_property()
+            .map_err(state_err)?
+            .ok_or_else(|| HostError::Execution {
+                reason: "missing global properties".into(),
+            })?;
+        if global
+            .proposed_schedule_block_num
+            .is_some_and(|height| height != self.block_num)
+        {
+            return Ok(-1);
+        }
+        let schedule = encode_legacy_producer_schedule(self.next_proposer_version, producers)?;
+        if global.proposed_schedule_block_num.is_some() && global.proposed_schedule == schedule {
+            return Ok(-1);
+        }
+        global.proposed_schedule_block_num = Some(self.block_num);
+        global.proposed_schedule = schedule;
+        self.state.put_global_property(&global).map_err(state_err)?;
         Ok(i64::from(self.next_proposer_version))
     }
+}
+
+fn encode_legacy_producer_schedule(
+    version: u32,
+    producers: Vec<ProducerAuthority>,
+) -> Result<storage::ProducerAuthoritySchedule, HostError> {
+    let producers = producers
+        .into_iter()
+        .map(|producer| {
+            let BlockSigningAuthority::V0(authority) = producer.authority;
+            let keys = authority
+                .keys
+                .into_iter()
+                .map(|key| {
+                    Ok(storage::KeyWeight {
+                        key: crate::try_wire_pubkey_to_state(&key.key).ok_or_else(|| {
+                            HostError::Execution {
+                                reason: "unsupported legacy producer key".into(),
+                            }
+                        })?,
+                        weight: key.weight,
+                    })
+                })
+                .collect::<Result<_, HostError>>()?;
+            Ok(storage::ProducerAuthority {
+                producer_name: producer.producer_name.as_u64(),
+                authority: storage::BlockSigningAuthority::V0 {
+                    threshold: authority.threshold,
+                    keys,
+                },
+            })
+        })
+        .collect::<Result<_, HostError>>()?;
+    Ok(storage::ProducerAuthoritySchedule { version, producers })
 }
 
 /// Converts `antelope-state`'s `WasmConfig` row into `antelope-wasm-frontend`'s `WasmConfig`.
@@ -3277,6 +3343,76 @@ mod tests {
             is_speculative_block: false,
             already_notified: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn producer_proposals_use_block_kind_and_legacy_proposal_height() {
+        use antelope_state::types::{AccountRow, GlobalPropertyRow};
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        for name in [alice, bob] {
+            state
+                .put_account(&AccountRow {
+                    name: name.as_u64(),
+                    creation_date: 0,
+                    abi: vec![],
+                })
+                .unwrap();
+        }
+        state
+            .put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: Default::default(),
+                chain_id: [0; 32],
+                wasm_configuration: Default::default(),
+            })
+            .unwrap();
+        let features = FeatureSet::all_savanna_active(1);
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let key = antelope_crypto::parse_ecdsa_public_key_str(
+            "EOS7o4Tp2bgYndjcqSU4TYjrv7AoCvMrJJ38QGPCrWiy6SDwaeH54",
+        )
+        .unwrap();
+        let alice_schedule = vec![(alice, key.clone())].to_fc_bytes().unwrap();
+        let bob_schedule = vec![(bob, key)].to_fc_bytes().unwrap();
+        let propose = |state: &mut ChainState<antelope_state::MemBackend>,
+                       height,
+                       transition,
+                       bytes: &[u8]| {
+            let mut params = dummy_params(&features, &act, &trx, alice);
+            params.block_num = height;
+            params.next_proposer_version = 8;
+            ApplyHostBackend::new(state, params)
+                .with_legacy_producer_proposals(transition)
+                .set_proposed_producers(bytes)
+                .unwrap()
+        };
+        assert_eq!(propose(&mut state, 10, Some(false), &alice_schedule), 8);
+        assert_eq!(propose(&mut state, 10, Some(false), &alice_schedule), -1);
+        assert_eq!(propose(&mut state, 10, Some(false), &bob_schedule), 8);
+        assert_eq!(propose(&mut state, 11, Some(false), &alice_schedule), -1);
+        // Even a same-block replacement is ignored once transition has started.
+        assert_eq!(propose(&mut state, 10, Some(true), &alice_schedule), -1);
+        assert_eq!(
+            propose(&mut state, 11, None, &alice_schedule),
+            i64::from(u32::MAX)
+        );
+        let global = state.get_global_property().unwrap().unwrap();
+        assert_eq!(global.proposed_schedule_block_num, Some(10));
+        assert_eq!(global.proposed_schedule.version, 8);
+        assert_eq!(
+            global.proposed_schedule.producers[0].producer_name,
+            bob.as_u64()
+        );
     }
 
     #[test]
