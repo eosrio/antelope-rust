@@ -24,6 +24,22 @@ use crate::base64url;
 use crate::keys::{BLS_PUBLIC_KEY_LEN, BLS_SIGNATURE_LEN, BlsPublicKey, BlsSignature, CryptoError};
 use crate::merkle::savanna_weak_digest;
 
+#[cfg(all(
+    feature = "native-blst",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native;
+#[cfg(all(
+    feature = "native-blst",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use native::{PreparedG2, verify_prepared_points};
+#[cfg(not(all(
+    feature = "native-blst",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+type PreparedG2 = G2Prepared;
+
 /// Exact Spring BLS signing Domain Separation Tag (`AntelopeIO/bls12-381/src/signatures.cpp:11`).
 pub const SPRING_BLS_SIG_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_";
 
@@ -45,25 +61,24 @@ const BLS_SECRET_KEY_LEN: usize = 32;
 /// verifications without recomputing point negation per vote or QC.
 static NEG_G1_GENERATOR: LazyLock<G1Affine> = LazyLock::new(|| -G1Affine::generator());
 
-/// Pre-hashed and Miller-loop-prepared BLS12-381 G2 message point under [`SPRING_BLS_SIG_DST`].
+/// BLS12-381 G2 message point pre-hashed under [`SPRING_BLS_SIG_DST`].
 ///
-/// Enables vote aggregators verifying multiple finalizer votes over the same finality digest
-/// to run `hash_to_g2` and `G2Prepared::from` once per digest rather than per vote, with
-/// bit-for-bit identical semantics to [`bls_verify`].
+/// Vote aggregators reuse this across all finalizers signing the same digest. The pure-Rust
+/// backend also precomputes Miller-loop lines. Both match [`bls_verify`].
 #[derive(Debug, Clone)]
 pub struct PreparedBlsMessage {
-    prepared: Option<G2Prepared>,
+    prepared: Option<PreparedG2>,
 }
 
 impl PreparedBlsMessage {
-    /// Hashes `message` onto G2 using [`SPRING_BLS_SIG_DST`] and prepares Miller-loop lines.
+    /// Hashes `message` onto G2 using [`SPRING_BLS_SIG_DST`] and prepares it for verification.
     #[must_use]
     pub fn new(message: &[u8]) -> Self {
         let hashed = hash_to_g2(message, SPRING_BLS_SIG_DST);
         let prepared = if bool::from(hashed.is_identity()) {
             None
         } else {
-            Some(G2Prepared::from(hashed))
+            Some(PreparedG2::from(hashed))
         };
         Self { prepared }
     }
@@ -592,33 +607,33 @@ pub fn bls_verify_prepared_message_returning_vote(
 ) -> Result<Option<BlsVerifiedG2Vote>, CryptoError> {
     let pk = bls_public_key_from_spring_le(key.as_bytes())?;
     let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
-    if !bool::from(pk.is_torsion_free()) || !bool::from(sig_pt.is_torsion_free()) {
-        return Ok(None);
+    Ok(
+        verify_prepared_points(&pk, &sig_pt, prepared_msg.prepared.as_ref())
+            .then_some(BlsVerifiedG2Vote { point: sig_pt }),
+    )
+}
+
+#[cfg(not(all(
+    feature = "native-blst",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn verify_prepared_points(pk: &G1Affine, sig: &G2Affine, message: Option<&PreparedG2>) -> bool {
+    if !bool::from(pk.is_torsion_free()) || !bool::from(sig.is_torsion_free()) {
+        return false;
     }
-    let neg_g1 = &*NEG_G1_GENERATOR;
-    let sig_is_id = bool::from(sig_pt.is_identity());
-    let pk_pair_present = !bool::from(pk.is_identity()) && prepared_msg.prepared.is_some();
-    let valid = match (sig_is_id, pk_pair_present) {
-        (true, false) => true,
-        (true, true) => {
-            let Some(ref q1) = prepared_msg.prepared else {
-                unreachable!()
-            };
-            multi_miller_loop(&[(&pk, q1)]).final_exponentiation() == Gt::identity()
+    let pk_pair = message.filter(|_| !bool::from(pk.is_identity()));
+    let sig_pair = (!bool::from(sig.is_identity())).then(|| G2Prepared::from(*sig));
+    match (sig_pair.as_ref(), pk_pair) {
+        (None, None) => true,
+        (None, Some(q)) => multi_miller_loop(&[(pk, q)]).final_exponentiation() == Gt::identity(),
+        (Some(s), None) => {
+            multi_miller_loop(&[(&*NEG_G1_GENERATOR, s)]).final_exponentiation() == Gt::identity()
         }
-        (false, false) => {
-            let q0 = G2Prepared::from(sig_pt);
-            multi_miller_loop(&[(neg_g1, &q0)]).final_exponentiation() == Gt::identity()
+        (Some(s), Some(q)) => {
+            multi_miller_loop(&[(&*NEG_G1_GENERATOR, s), (pk, q)]).final_exponentiation()
+                == Gt::identity()
         }
-        (false, true) => {
-            let q0 = G2Prepared::from(sig_pt);
-            let Some(ref q1) = prepared_msg.prepared else {
-                unreachable!()
-            };
-            multi_miller_loop(&[(neg_g1, &q0), (&pk, q1)]).final_exponentiation() == Gt::identity()
-        }
-    };
-    Ok(valid.then_some(BlsVerifiedG2Vote { point: sig_pt }))
+    }
 }
 
 /// Verifies a single BLS12-381 signature against a [`PreparedBlsMessage`] pre-hashed under
@@ -1040,6 +1055,79 @@ mod tests {
         let sk = bls_secret_key_from_seed(&seed).expect("seed");
         let pk = bls_public_key_from_secret(&sk).expect("pk");
         (sk, pk)
+    }
+
+    #[test]
+    fn prepared_verification_matches_spring_for_valid_and_invalid_wire_points() {
+        let digest = crate::sha256(b"Savanna finality digest");
+        let strong = digest.as_bytes();
+        let weak = savanna_weak_digest(&digest);
+        let (sk, pk) = make_keypair(0);
+        let (_, wrong_pk) = make_keypair(1);
+        let strong_sig = bls_sign(&sk, strong).unwrap();
+        let weak_sig = bls_sign(&sk, &weak).unwrap();
+        let zero_pk = BlsPublicKey([0; BLS_PUBLIC_KEY_LEN]);
+        let zero_sig = BlsSignature([0; BLS_SIGNATURE_LEN]);
+        let mut torsion_pk = zero_pk;
+        torsion_pk.0[48] = 2; // On-curve (0, 2), outside the subgroup.
+        let torsion_sig = BlsSignature(
+            hex::decode(BLS_G2_ON_CURVE_NON_SUBGROUP_LE_HEX)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let mut off_curve_pk = pk;
+        off_curve_pk.0[0] ^= 1;
+        let mut off_curve_sig = strong_sig;
+        off_curve_sig.0[0] ^= 1;
+        let mut flagged_pk = zero_pk;
+        flagged_pk.0[47] = 0x40; // IETF infinity is not the Spring wire identity.
+        let mut flagged_sig = zero_sig;
+        flagged_sig.0[95] = 0x40;
+        let mut noncanonical_sig = strong_sig;
+        // p itself, in canonical-width little-endian; top-bit checks alone cannot reject it.
+        let modulus_le = hex::decode(concat!(
+            "abaafffffffffeb9ffff53b1feffab1e",
+            "24f6b0f6a0d23067bf1285f3844b7764",
+            "d7ac4b43b6a71b4b9ae67f39ea11011a",
+        ))
+        .unwrap();
+        noncanonical_sig.0[..48].copy_from_slice(&modulus_le);
+
+        let verify = |key: &BlsPublicKey, message: &[u8], sig: &BlsSignature| {
+            let prepared = PreparedBlsMessage::new(message);
+            let expected = bls_verify(key, message, sig).map_err(|err| err.to_string());
+            assert_eq!(
+                bls_verify_prepared_message(key, &prepared, sig).map_err(|err| err.to_string()),
+                expected,
+            );
+            assert_eq!(
+                bls_verify_prepared_message_returning_vote(key, &prepared, sig)
+                    .map(|vote| vote.map(|vote| vote.to_signature()))
+                    .map_err(|err| err.to_string()),
+                expected.map(|valid| valid.then_some(*sig)),
+            );
+        };
+        for (key, sig) in [
+            (pk, strong_sig),
+            (pk, weak_sig),
+            (wrong_pk, strong_sig),
+            (zero_pk, zero_sig),
+            (pk, zero_sig),
+            (zero_pk, strong_sig),
+            (torsion_pk, strong_sig),
+            (torsion_pk, off_curve_sig), // Wire errors precede subgroup rejection.
+            (pk, torsion_sig),
+            (off_curve_pk, strong_sig),
+            (pk, off_curve_sig),
+            (flagged_pk, zero_sig),
+            (zero_pk, flagged_sig),
+            (pk, noncanonical_sig),
+        ] {
+            verify(&key, strong, &sig);
+        }
+        verify(&pk, &weak, &weak_sig);
+        verify(&pk, &weak, &strong_sig);
     }
 
     #[test]

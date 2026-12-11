@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+native-blst = ["antelope-crypto/native-blst"]
+
 [dependencies]
 antelope-primitives.workspace = true
 antelope-crypto.workspace = true
