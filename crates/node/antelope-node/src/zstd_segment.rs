@@ -556,7 +556,7 @@ impl ZstdSegmentConfig {
     }
 
     #[must_use]
-    fn resolved_retained_dir(&self, base_dir: &Path) -> PathBuf {
+    pub(crate) fn resolved_retained_dir(&self, base_dir: &Path) -> PathBuf {
         match &self.retained_dir {
             None => base_dir.to_path_buf(),
             Some(p) if p.as_os_str().is_empty() => base_dir.to_path_buf(),
@@ -2273,8 +2273,16 @@ impl ZstdSegmentStore {
         dir: impl AsRef<Path>,
         config: ZstdSegmentConfig,
     ) -> Result<Self, ZstdSegmentError> {
+        Self::open_with_writer_lock(dir.as_ref(), config, None)
+    }
+
+    pub(crate) fn open_with_writer_lock(
+        dir: &Path,
+        config: ZstdSegmentConfig,
+        held_lock: Option<File>,
+    ) -> Result<Self, ZstdSegmentError> {
         config.validate()?;
-        let dir = dir.as_ref().to_path_buf();
+        let dir = dir.to_path_buf();
         let retained_dir = config.resolved_retained_dir(&dir);
         let archive_dir = config.resolved_archive_dir(&dir);
         let effective_stride = config.effective_stride();
@@ -2287,10 +2295,10 @@ impl ZstdSegmentStore {
             }
         }
 
-        let writer_lock = if config.read_only {
-            None
-        } else {
-            Some(acquire_dir_lock(&dir)?)
+        let writer_lock = match held_lock {
+            Some(lock) => Some(lock),
+            None if config.read_only => None,
+            None => Some(acquire_dir_lock(&dir)?),
         };
 
         if !config.read_only {
@@ -4508,7 +4516,7 @@ struct RecoveredTipState {
     rewind_target_bn: u32,
 }
 
-fn acquire_dir_lock(dir: &Path) -> Result<File, ZstdSegmentError> {
+pub(crate) fn acquire_dir_lock(dir: &Path) -> Result<File, ZstdSegmentError> {
     let lock_path = dir.join(LOCK_FILENAME);
     let file = OpenOptions::new()
         .read(true)

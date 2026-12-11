@@ -1415,7 +1415,7 @@ fn seed_account<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     name: Name,
     creation_slot: u32,
-    last_updated_us: i64,
+    (last_updated_us, last_used_us): (i64, i64),
     owner_auth: Authority,
     active_auth: Authority,
     privileged: bool,
@@ -1454,7 +1454,7 @@ fn seed_account<B: FinalizedBackend>(
                 name: perm,
                 parent,
                 last_updated: last_updated_us,
-                last_used: last_updated_us,
+                last_used: last_used_us,
                 auth,
             },
         )
@@ -1613,8 +1613,8 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     // plus Spring's standard `eosio.prods` / `eosio.null` system accounts and any distinct
     // `savanna.initial_producers` accounts.
     let creation_slot = genesis.genesis_slot.as_u32();
-    let last_updated_us = genesis.genesis_slot_time_us;
-    seed_reserved_permission(state, genesis.spec.identity.system_account, last_updated_us)?;
+    // The direct Savanna genesis format initializes permission usage at the Unix epoch.
+    let permission_times = (genesis.genesis_slot_time_us, 0);
     let mut seeded = HashSet::new();
 
     let system_account = genesis.spec.identity.system_account;
@@ -1623,7 +1623,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
         state,
         system_account,
         creation_slot,
-        last_updated_us,
+        permission_times,
         sys_auth.clone(),
         sys_auth,
         true,
@@ -1661,7 +1661,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
             state,
             prods_name,
             creation_slot,
-            last_updated_us,
+            permission_times,
             unsatisfiable_authority(),
             prods_active_auth,
             false,
@@ -1678,7 +1678,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
             state,
             null_name,
             creation_slot,
-            last_updated_us,
+            permission_times,
             unsatisfiable_authority(),
             unsatisfiable_authority(),
             false,
@@ -1701,7 +1701,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
             state,
             prod.producer_name,
             creation_slot,
-            last_updated_us,
+            permission_times,
             auth.clone(),
             auth,
             false,
@@ -1764,7 +1764,7 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             state,
             account.name,
             slot,
-            updated,
+            (updated, updated),
             owner.authority.clone(),
             active.authority.clone(),
             account.privileged,
@@ -2502,6 +2502,11 @@ mod tests {
         for fname in ["genesis.bin", "genesis.bin.gz"] {
             let out_path = tmp.path().join(fname);
             let report = write_genesis_v8_snapshot_atomic(&resolved, &out_path).unwrap();
+            // Golden uncompressed v8 bytes from the direct Savanna genesis writer at 455b86d.
+            assert_eq!(
+                report.uncompressed_sha256,
+                "ed06b54b8ec4bfaebfb6d8aa0e7619834a7f560af9c96476f9daf3ef56dcae58"
+            );
             assert_eq!(report.genesis_block_num, 1);
             assert_eq!(report.chain_id, resolved.chain_id.to_string());
             assert_eq!(report.finalizer_count, 1);

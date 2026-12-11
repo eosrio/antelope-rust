@@ -122,6 +122,10 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn handoff_failed(&self) -> bool {
+        matches!(self.phase, Phase::HandoffFailed)
+    }
+
     /// Export the finalized database only. The live controller can continue admitting
     /// descendants without losing its reversible execution or finality history.
     pub(super) fn checkpoint(&self, minimum: u32) -> Result<Option<(u32, Checksum256, Vec<u8>)>> {

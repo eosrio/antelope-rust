@@ -53,27 +53,37 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
-    /// The normal writer must be able to serve every finalized block from the node's
-    /// history before its corresponding database checkpoint can become durable.
+    /// Verify the retained part of an earlier publication, then durably append the
+    /// remaining replayed prefix before importing its database checkpoint.
     pub fn publish_prefix(&self, dir: &Path, cfg: BlockLogConfig) -> Result<()> {
         let mut out = BlockLog::open_with_config(dir, cfg)?;
-        if let Some(first) = out.first_block_num() {
+        let last = out.last_block_num().unwrap_or(0);
+        let mut overlaps = false;
+        for (first, end) in out.retained_ranges().into_iter().flatten() {
             ensure!(
-                first == 1,
-                "existing genesis output history starts at #{first}, expected #1"
+                first > 0 && first <= end,
+                "invalid retained genesis output range #{first} through #{end}"
             );
-        }
-        for height in 1..=self.height {
-            let raw = self.tail.read(height)?;
-            if let Some(stored) = out.get_raw_block_by_num(height)? {
+            for height in first..=end.min(self.height) {
+                let stored = out.get_raw_block_by_num(height)?.with_context(|| {
+                    format!("existing genesis output is missing retained block #{height}")
+                })?;
                 ensure!(
-                    stored == raw,
+                    stored == self.tail.read(height)?,
                     "existing block history disagrees with genesis replay at #{height}"
                 );
-            } else {
-                let block = SignedBlock::from_fc_bytes_exact(&raw, "genesis replay block")?;
-                out.append_raw_with_sync(height, block.block_id()?, &raw, false)?;
+                overlaps = true;
             }
+        }
+        ensure!(
+            last == 0 || overlaps,
+            "existing genesis output does not overlap replay through #{}",
+            self.height
+        );
+        for height in (last..self.height).map(|height| height + 1) {
+            let raw = self.tail.read(height)?;
+            let block = SignedBlock::from_fc_bytes_exact(&raw, "genesis replay block")?;
+            out.append_raw_with_sync(height, block.block_id()?, &raw, false)?;
         }
         out.sync_all()?;
         Ok(())
@@ -162,9 +172,12 @@ async fn replay(
             let raw = peer.next(height, parent).await?;
             match verify(&mut engine, &raw, height, parent) {
                 Ok(id) => (raw, id),
+                Err(err) if engine.handoff_failed() => {
+                    return Err(err).with_context(|| format!("Savanna handoff at block #{height}"));
+                }
                 Err(err) => {
                     tracing::warn!(peer=?peer.current_peer(), height, error=%err, "peer block rejected during genesis replay");
-                    peer.reject_current();
+                    peer.reject_current(&err);
                     continue;
                 }
             }
@@ -207,4 +220,151 @@ fn verify(
     let id = block.block_id()?;
     engine.apply(&block)?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use antelope_primitives::FcReader;
+
+    fn prepared_prefix(height: u32) -> Result<Prepared> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = BlockLog::open(dir.path())?;
+        let bytes = include_bytes!(
+            "../../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+        );
+        let mut reader = FcReader::new(bytes);
+        for height in 1..=17 {
+            let start = reader.position();
+            let block = SignedBlock::fc_decode(&mut reader)?;
+            assert_eq!(block.block_num(), height);
+            journal.append_raw_with_sync(
+                height,
+                block.block_id()?,
+                &bytes[start..reader.position()],
+                false,
+            )?;
+        }
+        Ok(Prepared {
+            height,
+            id: journal.get_block_id_by_num(height)?.unwrap(),
+            snapshot: Vec::new(),
+            tail: ReplayTail {
+                journal,
+                _dir: dir,
+                archive: None,
+            },
+        })
+    }
+
+    #[test]
+    fn interrupted_prefix_publication_reuses_the_retained_native_v2_overlap() -> Result<()> {
+        let mut prepared = prepared_prefix(9)?;
+        let output = tempfile::tempdir()?;
+        let config = BlockLogConfig::native_v2()
+            .with_frame_blocks(2)
+            .with_stride(4)
+            .with_max_retained_files(Some(1));
+        prepared.publish_prefix(output.path(), config.clone())?;
+        {
+            let partial = BlockLog::open_with_config(output.path(), config.clone())?;
+            assert_eq!(partial.first_block_num(), Some(5));
+            assert_eq!(partial.last_block_num(), Some(9));
+        }
+
+        prepared.height = 13;
+        prepared.id = prepared.tail.journal.get_block_id_by_num(13)?.unwrap();
+        prepared.publish_prefix(output.path(), config.clone())?;
+        prepared.publish_prefix(output.path(), config.clone())?;
+        {
+            let recovered = BlockLog::open_with_config(output.path(), config.clone())?;
+            assert_eq!(recovered.first_block_num(), Some(9));
+            assert_eq!(recovered.last_block_num(), Some(13));
+            for height in 9..=13 {
+                assert_eq!(
+                    recovered.get_raw_block_by_num(height)?.unwrap(),
+                    prepared.tail.read(height)?
+                );
+            }
+        }
+        prepared.height = 8;
+        assert!(
+            prepared
+                .publish_prefix(output.path(), config.clone())
+                .is_err()
+        );
+
+        // Same header ID, different signed bytes in the overlap. Reject before writing #10.
+        let mismatch = tempfile::tempdir()?;
+        {
+            let mut partial = BlockLog::open_with_config(mismatch.path(), config.clone())?;
+            for height in 5..=9 {
+                let mut block =
+                    SignedBlock::from_fc_bytes_exact(&prepared.tail.read(height)?, "fixture")?;
+                if height == 8 {
+                    block.signed_header.producer_signature = WireSignature::K1([0; 65]);
+                }
+                partial.append_raw_with_sync(
+                    height,
+                    block.block_id()?,
+                    &block.to_fc_bytes()?,
+                    true,
+                )?;
+            }
+        }
+        prepared.height = 13;
+        let err = prepared
+            .publish_prefix(mismatch.path(), config.clone())
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("disagrees with genesis replay at #8"),
+            "{err:#}"
+        );
+        assert_eq!(
+            BlockLog::open_with_config(mismatch.path(), config)?.last_block_num(),
+            Some(9)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_retry_verifies_the_spring_prefix_and_retained_native_suffix() -> Result<()> {
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
+
+        let spec = antelope_primitives::ChainSpec::from_toml_str(include_str!(
+            "../../../../../specs/alcor-testnet.toml"
+        ))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let spring = tempfile::tempdir()?;
+        archive::write_alcor_fixture_archive(spring.path(), &genesis, 17)?;
+        let cfg = BlockLogConfig::hybrid(spring.path())
+            .with_chain_id(genesis.chain_id)
+            .with_hybrid_cutoff_block(4)
+            .with_frame_blocks(2)
+            .with_stride(4)
+            .with_max_retained_files(Some(1));
+        let output = tempfile::tempdir()?;
+        let mut prepared = prepared_prefix(13)?;
+        prepared.publish_prefix(output.path(), cfg.clone())?;
+        {
+            let before = BlockLog::open_with_config(output.path(), cfg.clone())?;
+            assert_eq!(before.retained_ranges(), [Some((1, 4)), Some((9, 13))]);
+            assert!(before.get_raw_block_by_num(8)?.is_none());
+        }
+        prepared.height = 17;
+        prepared.id = prepared.tail.journal.get_block_id_by_num(17)?.unwrap();
+        prepared.publish_prefix(output.path(), cfg.clone())?;
+        prepared.publish_prefix(output.path(), cfg.clone())?;
+        let after = BlockLog::open_with_config(output.path(), cfg)?;
+        assert_eq!(after.retained_ranges(), [Some((1, 4)), Some((13, 17))]);
+        for height in (1..=4).chain(13..=17) {
+            assert_eq!(
+                after.get_raw_block_by_num(height)?.unwrap(),
+                prepared.tail.read(height)?
+            );
+        }
+        Ok(())
+    }
 }

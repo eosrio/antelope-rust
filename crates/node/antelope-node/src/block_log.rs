@@ -380,6 +380,12 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
     /// Returns the highest readable block number stored, or `None` if empty.
     fn last_block_num(&self) -> Option<u32>;
 
+    /// Inclusive retained spans. A hybrid mount can have a gap between its read-only
+    /// Spring prefix and the oldest block still retained by its writable native tail.
+    fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
+        [self.first_block_num().zip(self.last_block_num()), None]
+    }
+
     /// Returns total readable blocks currently stored.
     fn block_count(&self) -> u64;
 
@@ -1322,7 +1328,10 @@ pub struct NativeV2BlockLog {
 impl NativeV2BlockLog {
     /// Opens or creates an `ANTBLKZ2` columnar Zstd block log in `dir`.
     pub fn open(dir: impl AsRef<Path>, config: &BlockLogConfig) -> Result<Self, BlockLogError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_with_writer_lock(dir.as_ref(), Self::segment_config(config), None)
+    }
+
+    fn segment_config(config: &BlockLogConfig) -> ZstdSegmentConfig {
         let mut zcfg = ZstdSegmentConfig::blocks_default();
         zcfg.retained_dir = config.retained_dir.clone();
         zcfg.archive_dir = config.archive_dir.clone();
@@ -1333,13 +1342,20 @@ impl NativeV2BlockLog {
         zcfg.compression_level = config.compression_level;
         zcfg.read_only = config.read_only;
         zcfg.tail_recovery = config.tail_recovery;
+        zcfg
+    }
 
-        let retained_dir = match &config.retained_dir {
-            None => dir.clone(),
-            Some(p) => resolve_catalog_dir(&dir, p),
-        };
+    fn open_with_writer_lock(
+        dir: &Path,
+        zcfg: ZstdSegmentConfig,
+        held_lock: Option<File>,
+    ) -> Result<Self, BlockLogError> {
+        let dir = dir.to_path_buf();
+        let retained_dir = zcfg.resolved_retained_dir(&dir);
+        let read_only = zcfg.read_only;
 
-        let store = ZstdSegmentStore::open(&dir, zcfg).map_err(map_zstd_error)?;
+        let store = ZstdSegmentStore::open_with_writer_lock(&dir, zcfg, held_lock)
+            .map_err(map_zstd_error)?;
         let initial_stats = store.stats();
         let initial_cache = compute_sealed_bytes_split(
             &retained_dir,
@@ -1352,7 +1368,7 @@ impl NativeV2BlockLog {
         Ok(Self {
             dir,
             retained_dir,
-            read_only: config.read_only,
+            read_only,
             store: RwLock::new(store),
             sealed_bytes_cache: Mutex::new(initial_cache),
         })
@@ -1947,15 +1963,6 @@ impl HybridBlockLog {
             ));
         }
 
-        // Reject silently converting a pre-existing NativeV2 directory into Hybrid.
-        if has_native_v2_files(&dir, config.retained_dir.as_deref())? {
-            return Err(BlockLogError::Corrupt(format!(
-                "directory '{}' already contains standalone NativeV2 files without {}",
-                dir.display(),
-                HYBRID_CUTOFF_FILENAME
-            )));
-        }
-
         let mut scfg = SpringBlockLogConfig::new(&spring_dir);
         if let Some(ref ret) = config.spring_retained_dir
             && !ret.as_os_str().is_empty()
@@ -1997,10 +2004,8 @@ impl HybridBlockLog {
             .or(config.chain_id)
             .unwrap_or(Checksum256::ZERO);
 
-        // Open NativeV2 first so `<dir>/.antelope.lock` is held before persisting `hybrid_cutoff.toml`.
-        let mut native_cfg = config.clone();
-        native_cfg.format = BlockLogFormat::NativeV2;
-        let native = NativeV2BlockLog::open(&dir, &native_cfg)?;
+        let zcfg = NativeV2BlockLog::segment_config(config);
+        zcfg.validate().map_err(map_zstd_error)?;
 
         let persisted_spring_dir = if spring_dir.is_absolute() {
             spring_dir.to_string_lossy().into_owned()
@@ -2029,7 +2034,28 @@ impl HybridBlockLog {
                 .map(|p| p.to_string_lossy().into_owned()),
         };
 
+        // Hold one writer lock across format detection, durable manifest publication
+        // and native WAL creation. A crash at any boundary leaves an identifiable store.
+        fs::create_dir_all(&dir)?;
+        let lock = crate::zstd_segment::acquire_dir_lock(&dir).map_err(map_zstd_error)?;
+        if cutoff_path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "hybrid store was initialized concurrently; reopen it",
+            )
+            .into());
+        }
+        // Reject silently converting a pre-existing NativeV2 directory into Hybrid.
+        if has_native_v2_files(&dir, config.retained_dir.as_deref())? {
+            return Err(BlockLogError::Corrupt(format!(
+                "directory '{}' already contains standalone NativeV2 files without {}",
+                dir.display(),
+                HYBRID_CUTOFF_FILENAME
+            )));
+        }
+
         write_hybrid_manifest_atomic(&dir, cutoff_path, &manifest)?;
+        let native = NativeV2BlockLog::open_with_writer_lock(&dir, zcfg, Some(lock))?;
 
         Ok(Self {
             dir,
@@ -2085,6 +2111,20 @@ impl BlockLogBackend for HybridBlockLog {
 
     fn last_block_num(&self) -> Option<u32> {
         self.native.last_block_num().or(Some(self.cutoff_block))
+    }
+
+    fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
+        let spring = self
+            .spring
+            .first_block_num()
+            .filter(|&first| first <= self.cutoff_block)
+            .map(|first| (first, self.cutoff_block));
+        [
+            spring,
+            self.native
+                .first_block_num()
+                .zip(self.native.last_block_num()),
+        ]
     }
 
     fn block_count(&self) -> u64 {
@@ -2346,6 +2386,11 @@ impl BlockLog {
     #[must_use]
     pub fn last_block_num(&self) -> Option<u32> {
         self.backend.last_block_num()
+    }
+
+    /// Inclusive, independently readable spans advertised by the mounted storage backend.
+    pub(crate) fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
+        self.backend.retained_ranges()
     }
 
     /// Returns the number of blocks currently stored in this log.
@@ -3893,6 +3938,21 @@ mod tests {
             native_chain[0].1, spring_chain[15].1,
             "post-cutoff native #116 must differ from unpinned Spring #116"
         );
+
+        // Fail the first native WAL open after the manifest has reached disk. Auto
+        // must recover the pinned hybrid format on restart, even without mount flags.
+        let interrupted = tmp.path().join("interrupted-hybrid");
+        fs::create_dir_all(interrupted.join("blocks_tip.wal")).unwrap();
+        let cfg = BlockLogConfig::hybrid(&spring_dir)
+            .with_chain_id(chain_id)
+            .with_hybrid_cutoff_block(cutoff_bn);
+        assert!(BlockLog::open_with_config(&interrupted, cfg).is_err());
+        assert!(interrupted.join(HYBRID_CUTOFF_FILENAME).is_file());
+        fs::remove_dir(interrupted.join("blocks_tip.wal")).unwrap();
+        let recovered = BlockLog::open(&interrupted).unwrap();
+        assert_eq!(recovered.format(), BlockLogFormat::Hybrid);
+        assert_eq!(recovered.last_block_num(), Some(cutoff_bn));
+        drop(recovered);
 
         // 1. Mount Hybrid with explicit `hybrid_cutoff_block = 115` (< Spring last 120).
         {

@@ -25,8 +25,7 @@ pub(crate) struct PeerBlocks {
     next_peer: usize,
     session: Option<Session>,
     cursor: Option<(u32, Checksum256)>,
-    failed: Vec<bool>,
-    last_error: Option<String>,
+    failures: Vec<Option<String>>,
 }
 
 struct Session {
@@ -74,7 +73,7 @@ impl PeerBlocks {
             "genesis P2P timeout, frame limit and sync batch size must be positive"
         );
         Ok(Self {
-            failed: vec![false; peers.len()],
+            failures: vec![None; peers.len()],
             peers,
             chain,
             timeout,
@@ -83,7 +82,6 @@ impl PeerBlocks {
             next_peer: 0,
             session: None,
             cursor: None,
-            last_error: None,
         })
     }
 
@@ -93,13 +91,9 @@ impl PeerBlocks {
 
     /// Drop outstanding frames after consensus rejects a candidate. Another peer may supply the
     /// same header ID with a valid signed body or QC: rejection is scoped to this peer and cursor.
-    pub(crate) fn reject_current(&mut self) {
+    pub(crate) fn reject_current(&mut self, reason: &anyhow::Error) {
         if let Some(s) = self.session.take() {
-            self.failed[s.index] = true;
-            self.last_error = Some(format!(
-                "{} supplied a block rejected by consensus",
-                self.peers[s.index]
-            ));
+            self.record_failure(s.index, format!("block rejected by consensus: {reason:#}"));
         }
     }
 
@@ -111,8 +105,7 @@ impl PeerBlocks {
             "genesis P2P request height {height} does not follow parent {parent}"
         );
         if self.cursor != Some((height, parent)) {
-            self.failed.fill(false);
-            self.last_error = None;
+            self.failures.fill(None);
             self.cursor = Some((height, parent));
             // A caller may rewind to another branch. Discard a range belonging to a different height.
             if self
@@ -127,11 +120,19 @@ impl PeerBlocks {
             if self.session.is_none() {
                 let Some(index) = (0..self.peers.len())
                     .map(|offset| (self.next_peer + offset) % self.peers.len())
-                    .find(|&i| !self.failed[i])
+                    .find(|&i| self.failures[i].is_none())
                 else {
+                    let reasons = self
+                        .peers
+                        .iter()
+                        .zip(&self.failures)
+                        .filter_map(|(peer, reason)| {
+                            reason.as_ref().map(|e| format!("{peer}: {e}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
                     bail!(
-                        "no configured P2P peer supplied block {height} after {parent}: {}",
-                        self.last_error.as_deref().unwrap_or("all peers exhausted")
+                        "no configured P2P peer supplied block #{height} after {parent}: {reasons}"
                     );
                 };
                 self.next_peer = (index + 1) % self.peers.len();
@@ -168,8 +169,7 @@ impl PeerBlocks {
 
     fn record_failure(&mut self, index: usize, reason: String) {
         tracing::warn!(peer=%self.peers[index], %reason, "genesis replay peer failed");
-        self.failed[index] = true;
-        self.last_error = Some(format!("{}: {reason}", self.peers[index]));
+        self.failures[index] = Some(reason);
     }
 
     async fn connect(&self, index: usize, height: u32, parent: Checksum256) -> Result<Session> {
@@ -378,7 +378,7 @@ mod tests {
             bad_signature.to_fc_bytes().unwrap()
         );
         assert_eq!(blocks.current_peer(), Some(bad.as_str()));
-        blocks.reject_current();
+        blocks.reject_current(&anyhow::anyhow!("invalid producer signature"));
         assert_eq!(
             blocks.next(2, parent).await.unwrap(),
             first.to_fc_bytes().unwrap()
@@ -391,5 +391,24 @@ mod tests {
         for task in [wrong_chain_task, foreign_task, bad_task, good_task] {
             task.await.unwrap();
         }
+
+        // A later handshake error must not hide why execution rejected the block.
+        let (invalid, invalid_task) = peer(chain, vec![first]).await;
+        let (foreign, foreign_task) = peer(Checksum256::ZERO, vec![]).await;
+        let mut exhausted =
+            PeerBlocks::configured(&[invalid, foreign], chain, Duration::from_secs(3), 8192, 2)
+                .unwrap();
+        exhausted.next(2, parent).await.unwrap();
+        exhausted.reject_current(&anyhow::anyhow!("unsupported protocol feature"));
+        let error = exhausted.next(2, parent).await.unwrap_err().to_string();
+        for expected in [
+            "block #2",
+            "unsupported protocol feature",
+            "chain_id mismatch",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        invalid_task.await.unwrap();
+        foreign_task.await.unwrap();
     }
 }
