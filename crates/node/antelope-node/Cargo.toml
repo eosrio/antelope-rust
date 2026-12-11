@@ -9,6 +9,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+native-blst = ["antelope-finality/native-blst"]
+
 [[bin]]
 name = "antelope-node"
 path = "src/main.rs"

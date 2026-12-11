@@ -43,6 +43,15 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: cargo test --workspace
 
+  native-blst:
+    name: Native Savanna BLS Votes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p antelope-crypto --lib --features native-blst bls::tests
+      - run: cargo test -p antelope-finality --lib --features native-blst qc::tests::aggregating_qc_dual_policy_verifies_signatures_rejects_forgeries_and_aligns_dual_voters
+
   wasm32-softfloat:
     name: SoftFloat wasm32-unknown-unknown
     runs-on: ubuntu-latest
@@ -62,7 +71,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - name: Check core light-client crates for wasm32-unknown-unknown
-        run: cargo check -p antelope-primitives -p antelope-crypto -p antelope-finality -p antelope-light-wasm --target wasm32-unknown-unknown
+        run: cargo check -p antelope-primitives -p antelope-crypto -p antelope-finality -p antelope-light-wasm --target wasm32-unknown-unknown --features antelope-finality/native-blst
       - name: Build antelope-light-wasm wasm-release artifact
         run: cargo build -p antelope-light-wasm --target wasm32-unknown-unknown --profile wasm-release
 

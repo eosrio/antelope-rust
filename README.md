@@ -34,6 +34,9 @@
 cargo build --release -p antelope-node
 ```
 
+On x86-64 and AArch64, add `--features native-blst` for faster Savanna vote verification.
+Default and WebAssembly builds use pure Rust.
+
 ### 2. Configure
 
 Copy [`docs/examples/node-config.example.toml`](./docs/examples/node-config.example.toml) to a gitignored `node.local.toml` and point it at one of the built-in chain specs in [`specs/`](./specs/README.md) (`alcor-testnet.toml`, `telos-testnet.toml`, `telos.toml`, `vaulta.toml`, `jungle4.toml`):
