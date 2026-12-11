@@ -238,10 +238,11 @@ impl LegacyDposState {
             self.active.producers.len(),
             self.pending_schedule(),
         )?;
+        let if_genesis = matches!(mode, HeaderMode::Replay { if_genesis: true });
         proposal::validate_announcement(
             // Spring cancels a due announcement when the first finalizer policy
             // is executed. The replay driver must still verify that execution.
-            if matches!(mode, HeaderMode::Replay { if_genesis: true }) {
+            if if_genesis {
                 None
             } else {
                 execution.proposed_schedule
@@ -277,6 +278,11 @@ impl LegacyDposState {
             pending = (!proposal.producers.is_empty()).then(|| Arc::new(proposal));
             pending_hash = hash;
             pending_height = height;
+        } else if if_genesis {
+            // The first executed finalizer policy cancels unpromoted producers
+            // without changing the pending hash used by later DPoS signatures.
+            // The replay driver checks execution before accepting this state.
+            pending = None;
         }
 
         // Before this append the tree contains IDs for heights 1 through parent height - 1.

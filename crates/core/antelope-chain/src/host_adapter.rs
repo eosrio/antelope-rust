@@ -3114,16 +3114,20 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         const MAX_LEGACY_PRODUCERS: usize = 125;
         const MAX_SAVANNA_PROPOSERS: usize = 64 * 1024;
 
-        if producers.is_empty()
-            && self
+        let is_savanna = self.legacy_producer_proposals.is_none();
+        if producers.is_empty() {
+            if self
                 .features
                 .is_activated(ProtocolFeature::DisallowEmptyProducerSchedule)
-        {
-            return Err(HostError::Execution {
-                reason: "producer schedule cannot be empty".into(),
-            });
+            {
+                return Err(HostError::Execution {
+                    reason: "producer schedule cannot be empty".into(),
+                });
+            }
+            if is_savanna {
+                return Ok(-1);
+            }
         }
-        let is_savanna = self.legacy_producer_proposals.is_none();
         let max_count = if is_savanna {
             MAX_SAVANNA_PROPOSERS
         } else {
@@ -3138,6 +3142,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 ),
             });
         }
+        let num_supported_key_types = self.num_supported_key_types();
         let mut seen = BTreeSet::new();
         for p in &producers {
             if !self.is_account(p.producer_name) {
@@ -3160,6 +3165,15 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                             "producer {} cannot use wallet-only key type '{}' for block signing",
                             p.producer_name,
                             kw.key.key_type_name()
+                        ),
+                    });
+                }
+                if kw.key.key_type_tag() >= num_supported_key_types {
+                    return Err(HostError::Execution {
+                        reason: format!(
+                            "producer {} uses an unactivated key type '{}'",
+                            p.producer_name,
+                            kw.key.key_type_name(),
                         ),
                     });
                 }
@@ -3194,7 +3208,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             }
         }
         // Under Savanna (`controller.cpp:5727-5729`, `transaction_context.cpp:883-895`),
-        // `set_proposed_producers*` always records the schedule and returns `u32::MAX`;
+        // A nonempty `set_proposed_producers*` records the schedule and returns `u32::MAX`;
         // deduplication against the last proposed policy happens later in `assemble_block`
         // (`controller.cpp:491-515, 3469-3479`).
         if is_savanna {
@@ -3413,6 +3427,90 @@ mod tests {
             global.proposed_schedule.producers[0].producer_name,
             bob.as_u64()
         );
+    }
+
+    #[test]
+    fn legacy_producer_proposals_gate_webauthn_keys() {
+        use antelope_primitives::WireWebAuthnPublicKey;
+        use antelope_state::types::{AccountRow, GlobalPropertyRow};
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        state
+            .put_account(&AccountRow {
+                name: alice.as_u64(),
+                creation_date: 0,
+                abi: vec![],
+            })
+            .unwrap();
+        state
+            .put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: Default::default(),
+                chain_id: [0; 32],
+                wasm_configuration: Default::default(),
+            })
+            .unwrap();
+        let features = FeatureSet::empty();
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let WirePublicKey::R1(key_data) = antelope_crypto::PrivateKey::from_r1_bytes([5; 32])
+            .unwrap()
+            .public_key()
+        else {
+            panic!("expected a P-256 key");
+        };
+        let key = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data,
+            user_verification_type: 1,
+            rpid: b"example.org".to_vec(),
+        });
+        let schedule = vec![(alice, key)].to_fc_bytes().unwrap();
+        let propose = |state: &mut ChainState<antelope_state::MemBackend>, key_types| {
+            ApplyHostBackend::new(state, dummy_params(&features, &act, &trx, alice))
+                .with_legacy_producer_proposals(Some(false))
+                .with_num_supported_key_types(key_types)
+                .set_proposed_producers(&schedule)
+        };
+        assert!(matches!(
+            propose(&mut state, 2),
+            Err(HostError::Execution { reason }) if reason.contains("unactivated key type")
+        ));
+        assert!(
+            state
+                .get_global_property()
+                .unwrap()
+                .unwrap()
+                .proposed_schedule_block_num
+                .is_none()
+        );
+        assert_eq!(propose(&mut state, 3).unwrap(), 1);
+    }
+
+    #[test]
+    fn savanna_without_empty_schedule_feature_does_not_propose_empty_schedule() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut features = FeatureSet::empty();
+        features.activate_digest_at(ProtocolFeature::Savanna.default_digest(), 1);
+        let trx = dummy_trx();
+        let eosio = well_known_name("eosio");
+        let act = Action {
+            account: eosio,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let mut host =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, eosio));
+        let empty = Vec::<ProducerAuthority>::new().to_fc_bytes().unwrap();
+        assert_eq!(host.set_proposed_producers_ex(1, &empty).unwrap(), -1);
+        assert!(host.into_outputs().proposed_schedule.is_none());
     }
 
     #[test]
