@@ -1,0 +1,258 @@
+//! Authenticated pre-Savanna DPoS header replay, starting at Spring block 1.
+//!
+//! Each state describes one fork head. Applying a block returns its child without changing
+//! the parent. The caller handles transaction execution and routes the first Savanna
+//! transition block to the transition validator.
+
+mod confirmations;
+mod schedule;
+mod signing;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use antelope_primitives::{
+    BlockHeader, BlockSlot, Checksum256, CodecError, LegacyProducerKey, LegacyProducerSchedule,
+    Name, ProducerAuthority, ProducerAuthoritySchedule, SignedBlock, TimeError, TimingSpec,
+    WirePublicKey,
+};
+use thiserror::Error;
+
+use crate::{
+    ChainError, EOSIO_ACCOUNT, FeatureError, FeatureSet, ProtocolFeature,
+    verify_block_transaction_mroot,
+};
+pub use confirmations::ConfirmationError;
+use confirmations::LegacyDposConfirmations;
+pub use schedule::ScheduleError;
+pub use signing::LegacySigningError;
+
+/// A legacy header failed consensus validation.
+#[derive(Debug, Error)]
+pub enum LegacyDposError {
+    /// The block does not extend the supplied head.
+    #[error("legacy block does not link to parent {0}")]
+    Previous(Checksum256),
+    /// The incoming block is not strictly later than its parent.
+    #[error("legacy block timestamp must increase")]
+    Timestamp,
+    /// No successor is representable.
+    #[error("legacy block number overflow")]
+    HeightOverflow,
+    /// The slot belongs to a different producer.
+    #[error("expected producer {expected}, got {actual}")]
+    Producer { expected: Name, actual: Name },
+    /// The transaction receipts do not match the signed transaction root.
+    #[error(transparent)]
+    TransactionRoot(#[from] ChainError),
+    /// A nonempty pending schedule already exists, including one promoted by this block.
+    #[error("cannot announce another schedule before the previous promotion block has passed")]
+    PendingSchedule,
+    #[error(transparent)]
+    Confirmations(#[from] ConfirmationError),
+    #[error(transparent)]
+    Schedule(#[from] ScheduleError),
+    #[error(transparent)]
+    Signing(#[from] LegacySigningError),
+    #[error(transparent)]
+    Feature(#[from] FeatureError),
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    #[error(transparent)]
+    Timing(#[from] TimeError),
+}
+
+/// Producer schedule, Merkle frontier and DPoS votes authenticated at a legacy fork head.
+#[derive(Clone, Debug)]
+pub struct LegacyDposState {
+    id: Checksum256,
+    timestamp: BlockSlot,
+    timing: TimingSpec,
+    active: Arc<ProducerAuthoritySchedule>,
+    pending: Option<Arc<ProducerAuthoritySchedule>>,
+    pending_height: u32,
+    // Spring retains this digest in subsequent signature preimages after promotion.
+    pending_hash: Checksum256,
+    blockroot_nodes: Vec<Checksum256>,
+    confirmations: LegacyDposConfirmations,
+    activated: Arc<BTreeSet<Checksum256>>,
+}
+
+impl LegacyDposState {
+    /// Construct Spring's unsigned block 1 from the chain ID and the genesis document's
+    /// timestamp and initial eosio block-signing key. The initial schedule is also pending
+    /// at height zero and its hash uses the legacy single-key FC encoding.
+    pub fn from_genesis(
+        chain_id: Checksum256,
+        timestamp: BlockSlot,
+        initial_key: WirePublicKey,
+        timing: TimingSpec,
+    ) -> Result<Self, LegacyDposError> {
+        timing.validate()?;
+        let header = BlockHeader {
+            timestamp,
+            action_mroot: chain_id,
+            ..Default::default()
+        };
+        let (schedule, pending_hash) = schedule::normalize_legacy(&LegacyProducerSchedule {
+            version: 0,
+            producers: vec![LegacyProducerKey {
+                producer_name: EOSIO_ACCOUNT,
+                block_signing_key: initial_key,
+            }],
+        })?;
+        let active = Arc::new(schedule);
+        Ok(Self {
+            id: header.block_id()?,
+            timestamp,
+            timing,
+            pending: Some(Arc::clone(&active)),
+            active,
+            pending_height: 0,
+            pending_hash,
+            blockroot_nodes: Vec::new(),
+            confirmations: LegacyDposConfirmations::default(),
+            activated: Arc::default(),
+        })
+    }
+
+    /// Verified head block ID, or the deterministic genesis ID before any successors.
+    pub fn block_id(&self) -> Checksum256 {
+        self.id
+    }
+
+    /// Height encoded in the head ID.
+    pub fn block_num(&self) -> u32 {
+        BlockHeader::num_from_id(&self.id)
+    }
+
+    /// Last irreversible block from the active producers' implied votes.
+    pub fn last_irreversible_block_num(&self) -> u32 {
+        self.confirmations.last_irreversible_block_num()
+    }
+
+    /// Latest first-stage DPoS proposal.
+    pub fn proposed_irreversible_block_num(&self) -> u32 {
+        self.confirmations.proposed_irreversible_block_num()
+    }
+
+    /// Active producer schedule for selecting the next block signer.
+    pub fn active_schedule(&self) -> &ProducerAuthoritySchedule {
+        &self.active
+    }
+
+    /// Nonempty schedule awaiting promotion and the block at which it was announced.
+    pub fn pending_schedule(&self) -> Option<(u32, &ProducerAuthoritySchedule)> {
+        self.pending.as_deref().map(|s| (self.pending_height, s))
+    }
+
+    /// Feature digests activated on this branch through the head.
+    pub fn activated_protocol_features(&self) -> &BTreeSet<Checksum256> {
+        &self.activated
+    }
+
+    /// The scheduled producer for an absolute slot, including slots after missed blocks.
+    pub fn scheduled_producer(&self, slot: BlockSlot) -> &ProducerAuthority {
+        // Genesis and every promotable schedule are nonempty. Genesis validates the timing.
+        let producers = &self.active.producers;
+        let round = slot.as_u32() / self.timing.blocks_per_round;
+        &producers[round as usize % producers.len()]
+    }
+
+    /// Verify the legacy header, producer signatures and transaction receipt root.
+    /// The feature registry supplies this network's recognition policy. WTMSIG eligibility
+    /// comes from this branch's signed ancestry. The caller executes the transactions
+    /// and validates the signed action root against the resulting action receipts.
+    pub fn apply_block(
+        &self,
+        block: &SignedBlock,
+        registry: &FeatureSet,
+    ) -> Result<Self, LegacyDposError> {
+        let header = &block.signed_header.header;
+        if header.previous != self.id {
+            return Err(LegacyDposError::Previous(self.id));
+        }
+        let height = self
+            .block_num()
+            .checked_add(1)
+            .ok_or(LegacyDposError::HeightOverflow)?;
+        if header.timestamp <= self.timestamp {
+            return Err(LegacyDposError::Timestamp);
+        }
+        let producer = self.scheduled_producer(header.timestamp);
+        if producer.producer_name != header.producer {
+            return Err(LegacyDposError::Producer {
+                expected: producer.producer_name,
+                actual: header.producer,
+            });
+        }
+        let wtmsig = self
+            .activated
+            .contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
+        let parsed = schedule::parse_header(header, self.active.version, wtmsig)?;
+        if parsed.schedule.is_some() && self.pending.is_some() {
+            return Err(LegacyDposError::PendingSchedule);
+        }
+        verify_block_transaction_mroot(block)?;
+        let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
+        let (confirmations, promoted) = self.confirmations.advance(
+            height,
+            header.producer,
+            header.confirmed,
+            self.active.producers.len(),
+            self.pending_schedule(),
+        )?;
+        let mut activated = Arc::clone(&self.activated);
+        if !parsed.activations.is_empty() {
+            registry.validate_header_activations_strict_set(
+                self.timing.slot_to_timestamp_us(header.timestamp)?,
+                &activated,
+                &parsed.activations,
+            )?;
+            Arc::make_mut(&mut activated).extend(parsed.activations);
+        }
+
+        let mut active = Arc::clone(&self.active);
+        let mut pending = self.pending.clone();
+        if promoted && let Some(promoted_schedule) = pending.take() {
+            active = promoted_schedule;
+        }
+        let mut pending_hash = self.pending_hash;
+        let mut pending_height = self.pending_height;
+        if let Some((proposal, hash)) = parsed.schedule {
+            pending = (!proposal.producers.is_empty()).then(|| Arc::new(proposal));
+            pending_hash = hash;
+            pending_height = height;
+        }
+
+        // Before this append the tree contains IDs for heights 1 through parent height - 1.
+        let mut count = u64::from(self.block_num() - 1);
+        let mut blockroot_nodes = self.blockroot_nodes.clone();
+        let root = signing::append_blockroot(&mut count, &mut blockroot_nodes, self.id)?;
+        let digest = header.digest()?;
+        signing::verify_signatures(
+            &signing::signing_digest(&digest, &root, &pending_hash),
+            &producer.authority,
+            &block.signed_header.producer_signature,
+            &additional,
+            wtmsig,
+        )?;
+        let mut id = digest;
+        id.0[..4].copy_from_slice(&height.to_be_bytes());
+        Ok(Self {
+            id,
+            timestamp: header.timestamp,
+            timing: self.timing,
+            active,
+            pending,
+            pending_height,
+            pending_hash,
+            blockroot_nodes,
+            confirmations,
+            activated,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
