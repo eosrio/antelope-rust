@@ -23,7 +23,7 @@ const EXPLORER = "https://explorer.alcor.exchange/acc/block/";
 const CHAIN_ID =
   "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb";
 const CHECKPOINT_HASH =
-  "e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04";
+  "15415bfefd281eb10744da941d3229634080e97318685c630677de5237edc476";
 const el = (id) => document.getElementById(id);
 const fmt = (n) => n.toLocaleString("en-US");
 let client,

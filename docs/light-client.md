@@ -179,7 +179,7 @@ To choose other operators, open **Connect to an Alcor node**, enter each WSS str
 
 ### Alcor Testnet checkpoint
 
-The Alcor page starts every session from finalized block `6813590` (ID `0067f7963182f6667191b927d4988194b6099b8d3cbb4d5fccafaf6a63c3a500`). EOS Rio supplied the full bootstrap envelope. Its SHA-256 digest is `e66a5a670c70a8da89564d98a8fd7fd7a31de4ecadaccecf644f64501247de04`. The browser checks that digest before importing the checkpoint, then verifies consecutive signed headers from the push stream, or signed blocks from Spring RPC when that mode is selected. A fresh tab can be far behind the network as the checkpoint ages.
+The Alcor page starts every session from finalized block `6894854` (ID `006935067c9081228469a0df87d3a581c3a0f9b2312f441928a7a6bcea727f61`, block time `2026-12-11T06:42:02.600Z`). EOS Rio served the full bootstrap envelope from `https://light.alcor-test.eosrio.io/v1/chain/get_light_bootstrap`. The pinned envelope’s SHA-256 digest is `15415bfefd281eb10744da941d3229634080e97318685c630677de5237edc476`. Its block ID matched the independent Alcor Spring RPC at `api.acc.alcor.exchange`, and the shipped browser WASM verified the following signed header. The browser checks that digest before importing the checkpoint, then verifies consecutive signed headers from the push stream, or signed blocks from Spring RPC when that mode is selected. A fresh tab can be far behind the network as the checkpoint ages.
 
 To refresh the anchor, obtain a new finalized bootstrap envelope from a trusted Alcor operator. Independently compare its chain and block IDs with the public chain, verify the next signed block with the WASM client, then update the fixture, its digest in `alcor.js`, and this record together.
 
