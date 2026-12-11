@@ -357,8 +357,7 @@ td a {
   min-height: 44px;
   text-decoration: none;
 }
-.empty,
-#feed-held {
+.empty {
   color: var(--muted);
   padding: 12px 0;
   font-size: 14px;
