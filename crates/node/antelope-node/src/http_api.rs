@@ -116,6 +116,8 @@ const MAX_HEADER_COUNT: usize = 128;
 /// Hard cap on read chunk size while draining socket bytes.
 const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
 
+const LIGHT_STREAM_INFO_PATH: &str = "/v1/chain/get_light_stream_info";
+
 /// Configuration for [`HttpApiServer`].
 #[derive(Debug, Clone)]
 pub struct HttpApiConfig {
@@ -163,6 +165,8 @@ pub struct HttpApiConfig {
     pub light_stream_allowed_origin: Option<String>,
     /// Operator-advertised public HTTP/3 endpoint, if configured.
     pub light_webtransport_url: Option<String>,
+    /// Live lowercase SHA-256 hex digest of the self-signed WebTransport leaf, if enabled.
+    pub light_webtransport_certificate_sha256: Option<watch::Receiver<String>>,
     /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
     pub server_version: String,
     /// Human-readable version emitted in `/v1/chain/get_info` (`server_version_string`).
@@ -209,6 +213,7 @@ impl HttpApiConfig {
             cors_origin: None,
             light_stream_allowed_origin: None,
             light_webtransport_url: None,
+            light_webtransport_certificate_sha256: None,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
             server_full_version_string: format!("antelope-rust-v{ver}"),
@@ -2333,6 +2338,7 @@ async fn write_http_response(
     body: &[u8],
     keep_alive: bool,
     cors_origin: Option<&str>,
+    no_store: bool,
 ) -> bool {
     let reason = http_reason_phrase(status);
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
@@ -2343,6 +2349,9 @@ async fn write_http_response(
          Connection: {conn_hdr}\r\n",
         body.len()
     );
+    if no_store {
+        header.push_str("Cache-Control: no-store\r\n");
+    }
     if let Some(origin) = cors_origin {
         header.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\n\
@@ -2436,9 +2445,15 @@ async fn handle_connection(
                 }
                 .to_spring_response("http_parse");
                 let bytes = encode_json_bytes(&err);
-                let _ =
-                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
-                        .await;
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
                 break;
             }
             Err(ReadRequestError::PayloadTooLarge { max_bytes }) => {
@@ -2448,9 +2463,15 @@ async fn handle_connection(
                 }
                 .to_spring_response("http_parse");
                 let bytes = encode_json_bytes(&err);
-                let _ =
-                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
-                        .await;
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
                 break;
             }
             Err(ReadRequestError::RequestTimeout) => {
@@ -2460,17 +2481,29 @@ async fn handle_connection(
                 ))
                 .to_spring_response("http_parse");
                 let bytes = encode_json_bytes(&err);
-                let _ =
-                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
-                        .await;
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
                 break;
             }
             Err(ReadRequestError::Upgrade(e)) => {
                 let (status, err) = e.to_spring_rpc_error().to_spring_response("light_stream");
                 let bytes = encode_json_bytes(&err);
-                let _ =
-                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
-                        .await;
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
                 break;
             }
             Err(ReadRequestError::BadRequest(msg)) => {
@@ -2480,14 +2513,21 @@ async fn handle_connection(
                 }
                 .to_spring_response("http_parse");
                 let bytes = encode_json_bytes(&err);
-                let _ =
-                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
-                        .await;
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
                 break;
             }
         };
 
-        let cors = if req.path.split('?').next() == Some("/v1/chain/get_light_stream_info") {
+        let discovery = req.path.trim_end_matches('/') == LIGHT_STREAM_INFO_PATH;
+        let cors = if discovery {
             state
                 .config
                 .light_stream_allowed_origin
@@ -2499,8 +2539,15 @@ async fn handle_connection(
         .cloned();
         if let Some(upgrade) = req.light_stream {
             let Ok(_slot) = state.stream_slots.try_acquire() else {
-                let _ =
-                    write_http_response(&mut conn.stream, 503, b"{}", false, cors.as_deref()).await;
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    503,
+                    b"{}",
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
                 break;
             };
             let buffered = conn.buffered().to_vec();
@@ -2517,9 +2564,15 @@ async fn handle_connection(
 
         // Handle CORS OPTIONS preflight directly on the async reactor.
         if req.method.eq_ignore_ascii_case("OPTIONS") {
-            let ok =
-                write_http_response(&mut conn.stream, 204, &[], req.keep_alive, cors.as_deref())
-                    .await;
+            let ok = write_http_response(
+                &mut conn.stream,
+                204,
+                &[],
+                req.keep_alive,
+                cors.as_deref(),
+                false,
+            )
+            .await;
             if !ok || !req.keep_alive {
                 break;
             }
@@ -2534,8 +2587,15 @@ async fn handle_connection(
             ))
             .to_spring_response(&req.path);
             let bytes = encode_json_bytes(&err);
-            let _ =
-                write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref()).await;
+            let _ = write_http_response(
+                &mut conn.stream,
+                status,
+                &bytes,
+                false,
+                cors.as_deref(),
+                false,
+            )
+            .await;
             break;
         }
 
@@ -2557,6 +2617,7 @@ async fn handle_connection(
                         &bytes,
                         false,
                         cors.as_deref(),
+                        false,
                     )
                     .await;
                     break;
@@ -2574,6 +2635,7 @@ async fn handle_connection(
                         &bytes,
                         false,
                         cors.as_deref(),
+                        false,
                     )
                     .await;
                     break;
@@ -2639,8 +2701,15 @@ async fn handle_connection(
             };
 
         let keep = keep_alive && !force_close;
-        let ok =
-            write_http_response(&mut conn.stream, status, &resp_bytes, keep, cors.as_deref()).await;
+        let ok = write_http_response(
+            &mut conn.stream,
+            status,
+            &resp_bytes,
+            keep,
+            cors.as_deref(),
+            discovery,
+        )
+        .await;
         if !ok || !keep {
             break;
         }
@@ -2669,7 +2738,7 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_finalizer_info",
     "/v1/chain/get_info",
     "/v1/chain/get_light_bootstrap",
-    "/v1/chain/get_light_stream_info",
+    LIGHT_STREAM_INFO_PATH,
     "/v1/chain/get_producer_schedule",
     "/v1/chain/get_producers",
     "/v1/chain/get_raw_abi",
@@ -2735,13 +2804,16 @@ fn dispatch_http_request_with_cancel(
             .and_then(|()| handle_get_block_info(service, body)),
         "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header_state(service, body)),
-        "/v1/chain/get_light_stream_info" => Ok((
-            200,
-            json!({
+        LIGHT_STREAM_INFO_PATH => {
+            let mut info = json!({
                 "websocket_path": crate::light_stream::PATH,
                 "webtransport_url": config.light_webtransport_url,
-            }),
-        )),
+            });
+            if let Some(pin) = &config.light_webtransport_certificate_sha256 {
+                info["webtransport_certificate_sha256"] = json!(&*pin.borrow());
+            }
+            Ok((200, info))
+        }
         "/v1/chain/get_light_bootstrap" => handle_get_light_bootstrap(service, body),
         "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_action_proof(service, body)),
@@ -6576,25 +6648,28 @@ mod tests {
         use wtransport::{ClientConfig, Endpoint, Identity, endpoint::ConnectOptions};
 
         let dir = tempfile::tempdir().unwrap();
-        let config = LightWebTransportConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            certificate: dir.path().join("cert.pem"),
-            private_key: dir.path().join("key.pem"),
-            public_url: None,
-        };
+        let certificate = dir.path().join("cert.pem");
+        let private_key = dir.path().join("key.pem");
         let identity = Identity::self_signed(["localhost"]).unwrap();
         identity
             .certificate_chain()
-            .store_pemfile(&config.certificate)
+            .store_pemfile(&certificate)
             .await
             .unwrap();
         identity
             .private_key()
-            .store_secret_pemfile(&config.private_key)
+            .store_secret_pemfile(&private_key)
             .await
             .unwrap();
+        let config = LightWebTransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            certificate: Some(certificate),
+            private_key: Some(private_key),
+            public_url: None,
+        };
         let hash = identity.certificate_chain().as_slice()[0].hash();
         let server = light_webtransport::bind(&config).unwrap();
+        assert!(server.certificate_sha256().is_none());
         let url = format!(
             "https://127.0.0.1:{}{}?from=100",
             server.local_addr().unwrap().port(),
@@ -7340,32 +7415,57 @@ mod tests {
         handle.wait_stopped().await.expect("clean shutdown");
     }
 
-    #[test]
-    fn stream_discovery_advertises_only_configured_public_transport() {
-        let service = MockChainService::new();
-        let mut config = HttpApiConfig::default();
-        for endpoint in [
-            None,
-            Some("https://node.example:4433/v1/chain/light_stream"),
+    #[tokio::test]
+    async fn stream_discovery_advertises_only_configured_public_transport() {
+        const ENDPOINT: &str = "https://node.example:4433/v1/chain/light_stream";
+        const PIN: &str = "e3ff75a855d410afb18228a3d76d5c7a3c56d5b4570e4b82b77d712a79a01e31";
+        const ROTATED_PIN: &str =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let service = Arc::new(MockChainService::new());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for (endpoint, pin) in [
+            (None, None),
+            (Some(ENDPOINT), None),
+            (Some(ENDPOINT), Some(PIN)),
         ] {
+            let active_pin = pin.map(|value| watch::Sender::new(value.to_owned()));
+            let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
             config.light_webtransport_url = endpoint.map(str::to_string);
-            let (status, body) = dispatch_http_request(
-                &config,
-                &service,
-                "GET",
-                "/v1/chain/get_light_stream_info",
-                b"",
-            );
-            assert_eq!(status, 200);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({
+            config.light_webtransport_certificate_sha256 =
+                active_pin.as_ref().map(watch::Sender::subscribe);
+            let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
+            let url = format!("http://{}{LIGHT_STREAM_INFO_PATH}", server.local_addr());
+            let request = || async {
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                response.json::<Value>().await.unwrap()
+            };
+            let expected = |pin: Option<&str>| {
+                let mut info = json!({
                     "websocket_path": crate::light_stream::PATH,
                     "webtransport_url": endpoint,
-                })
-            );
+                });
+                if let Some(pin) = pin {
+                    info["webtransport_certificate_sha256"] = json!(pin);
+                }
+                info
+            };
+            assert_eq!(request().await, expected(pin));
+            if let Some(active_pin) = active_pin {
+                active_pin.send_replace(ROTATED_PIN.to_owned());
+                assert_eq!(request().await, expected(Some(ROTATED_PIN)));
+            }
+            server.wait_stopped().await.unwrap();
         }
-        config.light_stream_allowed_origin = Some("https://eosrio.github.io".into());
+        let mut config = HttpApiConfig {
+            light_stream_allowed_origin: Some("https://eosrio.github.io".into()),
+            ..Default::default()
+        };
         assert!(config.validate().is_ok());
         config.light_stream_allowed_origin = Some("https://eosrio.github.io/path".into());
         assert!(config.validate().is_err());
