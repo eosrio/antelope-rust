@@ -309,14 +309,53 @@ function resolveTrustAnchor(options: BootstrapFromNodeOptions): LightBootstrapTr
   return null;
 }
 
-function resolveFetch(customFetch?: FetchLike): FetchLike {
-  if (customFetch !== undefined) {
-    return customFetch;
+function isCrossOriginRpc(rpcUrl: string): boolean {
+  const location = globalThis.location;
+  if (typeof location?.href !== "string" || location.origin === "null") {
+    return false;
   }
-  if (typeof globalThis.fetch !== "function") {
+  try {
+    return new URL(rpcUrl, location.href).origin !== location.origin;
+  } catch {
+    // A custom fetch may resolve URLs that cannot be resolved against this location.
+    return false;
+  }
+}
+
+function resolveFetch(options: RpcSyncBaseOptions): FetchLike {
+  const fetchFn = options.fetch ?? globalThis.fetch?.bind(globalThis);
+  if (typeof fetchFn !== "function") {
     throw new LightClientError("No global `fetch` available; pass a custom `fetch` implementation.");
   }
-  return globalThis.fetch.bind(globalThis) as FetchLike;
+
+  const headers = new Headers(options.headers);
+  const jsonHeaders = new Headers(headers);
+  if (!jsonHeaders.has("content-type")) {
+    jsonHeaders.set("content-type", "application/json");
+  }
+  // Spring accepts JSON string bodies with the CORS-safelisted text/plain media type.
+  // Only use it for cross-origin browser reads without caller-supplied headers.
+  let useSimplePost = Object.keys(options.headers ?? {}).length === 0 && isCrossOriginRpc(options.rpcUrl);
+
+  return async (url, init) => {
+    if (init?.method !== "POST") {
+      return fetchFn(url, { ...init, headers: new Headers(headers) });
+    }
+    if (useSimplePost) {
+      const response = await fetchFn(url, {
+        ...init,
+        headers: { "content-type": "text/plain;charset=UTF-8" },
+      });
+      if (response.status !== 415) {
+        return response;
+      }
+      // A discarded response stream may already be locked. Its cleanup is best effort.
+      void response.body?.cancel().catch(() => {});
+      // A strict JSON endpoint requires application/json for subsequent POSTs too.
+      useSimplePost = false;
+    }
+    return fetchFn(url, { ...init, headers: new Headers(jsonHeaders) });
+  };
 }
 
 /**
@@ -342,14 +381,12 @@ export class AntelopeRpcLightSync {
   readonly bootstrapTrust: BootstrapTrustMode;
 
   private readonly fetchFn: FetchLike;
-  private readonly extraHeaders: Record<string, string>;
   private preferRawBlock: boolean;
 
   private constructor(
     rpcUrl: string,
     client: SavannaLightClient,
     fetchFn: FetchLike,
-    extraHeaders: Record<string, string>,
     preferRawBlock: boolean,
     bootstrapResponse: LightBootstrapResponse | null,
     bootstrapTrust: BootstrapTrustMode,
@@ -357,7 +394,6 @@ export class AntelopeRpcLightSync {
     this.rpcUrl = rpcUrl;
     this.client = client;
     this.fetchFn = fetchFn;
-    this.extraHeaders = { ...extraHeaders };
     this.preferRawBlock = preferRawBlock;
     this.bootstrapResponse = bootstrapResponse;
     this.bootstrapTrust = bootstrapTrust;
@@ -379,8 +415,7 @@ export class AntelopeRpcLightSync {
     await initLightClientWasm(options.wasmSource);
 
     const rpcUrl = normalizeRpcUrl(options.rpcUrl);
-    const fetchFn = resolveFetch(options.fetch);
-    const headers = options.headers ?? {};
+    const fetchFn = resolveFetch(options);
 
     const body: Record<string, unknown> = {};
     if (anchor !== null) {
@@ -394,10 +429,6 @@ export class AntelopeRpcLightSync {
     const url = `${rpcUrl}/v1/chain/get_light_bootstrap`;
     const resp = await fetchFn(url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...headers,
-      },
       body: JSON.stringify(body),
       signal: options.signal,
     });
@@ -413,7 +444,6 @@ export class AntelopeRpcLightSync {
         rpcUrl,
         client,
         fetchFn,
-        headers,
         options.preferRawBlock ?? false,
         payload,
         "server-trusted",
@@ -447,7 +477,6 @@ export class AntelopeRpcLightSync {
       rpcUrl,
       client,
       fetchFn,
-      headers,
       options.preferRawBlock ?? false,
       payload,
       "pinned-anchor",
@@ -460,7 +489,7 @@ export class AntelopeRpcLightSync {
    */
   static fromSnapshotV8Prefix(options: SnapshotV8PrefixSyncOptions): AntelopeRpcLightSync {
     const rpcUrl = normalizeRpcUrl(options.rpcUrl);
-    const fetchFn = resolveFetch(options.fetch);
+    const fetchFn = resolveFetch(options);
     const client = SavannaLightClient.fromSnapshotV8Prefix(
       options.snapshotPrefixBytes,
       options.timingSpec,
@@ -469,7 +498,6 @@ export class AntelopeRpcLightSync {
       rpcUrl,
       client,
       fetchFn,
-      options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
       "caller-supplied",
@@ -482,7 +510,7 @@ export class AntelopeRpcLightSync {
    */
   static fromSnapshotV8Section(options: SnapshotV8SectionSyncOptions): AntelopeRpcLightSync {
     const rpcUrl = normalizeRpcUrl(options.rpcUrl);
-    const fetchFn = resolveFetch(options.fetch);
+    const fetchFn = resolveFetch(options);
     const client = SavannaLightClient.fromSnapshotV8Section(
       options.sectionBytes,
       options.timingSpec,
@@ -491,7 +519,6 @@ export class AntelopeRpcLightSync {
       rpcUrl,
       client,
       fetchFn,
-      options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
       "caller-supplied",
@@ -504,13 +531,12 @@ export class AntelopeRpcLightSync {
    */
   static fromBootstrapJson(options: BootstrapJsonSyncOptions): AntelopeRpcLightSync {
     const rpcUrl = normalizeRpcUrl(options.rpcUrl);
-    const fetchFn = resolveFetch(options.fetch);
+    const fetchFn = resolveFetch(options);
     const client = SavannaLightClient.fromBootstrapJson(options.bootstrap, options.timingSpec);
     return new AntelopeRpcLightSync(
       rpcUrl,
       client,
       fetchFn,
-      options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
       "caller-supplied",
@@ -520,12 +546,11 @@ export class AntelopeRpcLightSync {
   /** Wraps an already-bootstrapped `SavannaLightClient` with RPC sync helpers. */
   static fromClient(options: ExistingClientSyncOptions): AntelopeRpcLightSync {
     const rpcUrl = normalizeRpcUrl(options.rpcUrl);
-    const fetchFn = resolveFetch(options.fetch);
+    const fetchFn = resolveFetch(options);
     return new AntelopeRpcLightSync(
       rpcUrl,
       options.client,
       fetchFn,
-      options.headers ?? {},
       options.preferRawBlock ?? false,
       null,
       "caller-supplied",
@@ -537,7 +562,6 @@ export class AntelopeRpcLightSync {
     const url = `${this.rpcUrl}/v1/chain/get_info`;
     const resp = await this.fetchFn(url, {
       method: "GET",
-      headers: { ...this.extraHeaders },
       signal,
     });
     if (!resp.ok) {
@@ -558,10 +582,6 @@ export class AntelopeRpcLightSync {
       const hdrUrl = `${this.rpcUrl}/v1/chain/get_block_header`;
       const hdrResp = await this.fetchFn(hdrUrl, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...this.extraHeaders,
-        },
         body: JSON.stringify({
           block_num_or_id: String(blockNum),
           include_extensions: true,
@@ -600,10 +620,6 @@ export class AntelopeRpcLightSync {
     const rawUrl = `${this.rpcUrl}/v1/chain/get_raw_block`;
     const rawResp = await this.fetchFn(rawUrl, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...this.extraHeaders,
-      },
       body: JSON.stringify({ block_num_or_id: String(blockNum) }),
       signal,
     });
@@ -622,10 +638,6 @@ export class AntelopeRpcLightSync {
       const blkUrl = `${this.rpcUrl}/v1/chain/get_block`;
       const blkResp = await this.fetchFn(blkUrl, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...this.extraHeaders,
-        },
         body: JSON.stringify({ block_num_or_id: String(blockNum) }),
         signal,
       });
@@ -720,10 +732,6 @@ export class AntelopeRpcLightSync {
     const url = `${this.rpcUrl}/v1/chain/get_action_proof`;
     const resp = await this.fetchFn(url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...this.extraHeaders,
-      },
       body: JSON.stringify(body),
       signal: options.signal,
     });

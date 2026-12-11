@@ -628,6 +628,67 @@ describe("antelope-light-wasm real WASM runtime", () => {
     }
   });
 
+  test("browser RPC uses simple cross-origin reads and respects strict JSON servers and explicit headers", async () => {
+    const originalLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: new URL("https://dapp.invalid/"),
+    });
+    try {
+      async function observe(
+        rpcUrl: string,
+        strict = false,
+        headers?: Record<string, string>,
+      ): Promise<(string | null)[]> {
+        const mock = makeFastModeMock();
+        const mediaTypes: (string | null)[] = [];
+        const sync = await AntelopeRpcLightSync.bootstrapFromNode({
+          rpcUrl,
+          headers,
+          trustedAnchor: await pinnedAnchor(),
+          fetch: async (input, init) => {
+            const request = new Request(input, init);
+            expect(request.headers.get("authorization")).toBe(headers?.Authorization ?? null);
+            const type = request.headers.get("content-type");
+            mediaTypes.push(type);
+            if (strict && request.method === "POST" && type !== "application/json") {
+              const body = new ReadableStream({
+                cancel() { throw new Error("stream cleanup failed"); },
+              });
+              return new Response(body, { status: 415 });
+            }
+            return mock.fetch(input, init);
+          },
+        });
+        try {
+          await sync.getInfo();
+          await sync.syncNextBlock();
+          return mediaTypes;
+        } finally {
+          sync.free();
+        }
+      }
+
+      const crossOrigin = "https://spring.invalid";
+      const plain = "text/plain;charset=UTF-8";
+      expect(await observe(crossOrigin)).toEqual([plain, null, plain]);
+      expect(await observe(crossOrigin, true)).toEqual([plain, "application/json", null, "application/json"]);
+      expect(await observe("https://dapp.invalid")).toEqual(["application/json", null, "application/json"]);
+      expect(await observe(crossOrigin, false, { "Content-Type": "application/json" }))
+        .toEqual(["application/json", "application/json", "application/json"]);
+      expect(await observe(crossOrigin, false, { Authorization: "Bearer fixture" }))
+        .toEqual(["application/json", null, "application/json"]);
+      Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("about:blank") });
+      expect(await observe(crossOrigin)).toEqual(["application/json", null, "application/json"]);
+    } finally {
+      if (originalLocation) {
+        Object.defineProperty(globalThis, "location", originalLocation);
+      } else {
+        Reflect.deleteProperty(globalThis, "location");
+      }
+    }
+  });
+
   test("AntelopeRpcLightSync falls back cleanly from get_block_header to JSON and binary get_raw_block (stock Spring nodeos mode)", async () => {
     const rpc = p7Vectors.rpc_e2e;
 
