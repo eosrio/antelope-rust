@@ -2208,6 +2208,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     };
 
     let producer_cfg = ProducerNodeConfig {
+        topology: opts.topology,
         producer_names,
         signature_providers: opts.signature_providers,
         signature_provider_file: opts.signature_provider_file,

@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -892,6 +892,7 @@ fn matches_action_proof_filter(detail: &CachedActionDetail, filter: &ActionProof
 /// bootstraps and action proofs from a dedicated bounded [`LightProofCache`], and finalized
 /// historical blocks from the crash-safe [`BlockLog`], never blocking on consensus execution.
 pub(crate) struct RuntimeBlockProvider {
+    topology_arrivals: std::sync::OnceLock<crate::p2p_server::TopologyArrivals>,
     chain_id: Checksum256,
     cache: RwLock<ReversibleBlockCache>,
     light_cache: RwLock<LightProofCache>,
@@ -948,6 +949,7 @@ impl RuntimeBlockProvider {
         let durable_tip = block_log.last_block_num().unwrap_or(0);
         Self {
             chain_id,
+            topology_arrivals: std::sync::OnceLock::new(),
             cache: RwLock::new(ReversibleBlockCache {
                 head: initial_head,
                 by_num: BTreeMap::new(),
@@ -1340,6 +1342,16 @@ impl RuntimeBlockProvider {
 }
 
 impl BlockProvider for RuntimeBlockProvider {
+    fn observe_block_arrival(
+        &self,
+        slot: antelope_primitives::BlockSlot,
+        bytes: &[u8],
+        received_us: i64,
+    ) {
+        if let Some(arrivals) = self.topology_arrivals.get() {
+            arrivals.observe(slot, bytes, received_us);
+        }
+    }
     fn chain_id(&self) -> Checksum256 {
         self.chain_id
     }
@@ -5580,6 +5592,7 @@ impl NodeRuntime {
             }
         }
 
+        let key_store = Arc::new(key_store);
         let mut probe_cfg = config.clone();
         if matches!(resolved_genesis.as_ref(), Some(RunGenesis::Legacy(_)))
             && let Some(path) = persistent_state_path(&config)
@@ -5740,6 +5753,21 @@ impl NodeRuntime {
                 .collect(),
             finalizer_keys_count,
         });
+        producer_cfg.topology.validate()?;
+        if producer_cfg.topology.enabled {
+            let topology = crate::topology::TopologyService::start(
+                producer_cfg.topology.clone(),
+                config.chain_id,
+                config.spec.timing.block_interval_ms,
+                key_store.clone(),
+                Arc::downgrade(&telemetry),
+            )?;
+            peer_registry.set_topology_transport(topology.clone())?;
+            telemetry
+                .topology
+                .set(topology)
+                .map_err(|_| anyhow!("topology initialized twice"))?;
+        }
         let blocks_extra_dirs = resolve_telemetry_extra_dirs(
             storage_cfg.blocks_spring_dir.as_deref(),
             storage_cfg.blocks_spring_retained_dir.as_deref(),
@@ -6302,6 +6330,17 @@ impl NodeRuntime {
                 }
             });
             background_tasks.push(ha_bridge);
+        }
+
+        if let Some(service) = peer_registry.topology_transport() {
+            let _ =
+                startup
+                    .provider
+                    .topology_arrivals
+                    .set(crate::p2p_server::TopologyArrivals::new(
+                        config.spec.timing,
+                        service.clone(),
+                    ));
         }
 
         // 1. Bind pure-Rust RFC 6455 SHiP v1 WebSocket server if requested.
@@ -6961,7 +7000,7 @@ fn run_writer_thread(
     config: NodeRuntimeConfig,
     producer_cfg: ProducerNodeConfig,
     storage_cfg: NodeStorageConfig,
-    key_store: LocalKeyStore,
+    key_store: Arc<LocalKeyStore>,
     opened_state: OpenedChainState,
     bootstrap_source: BootstrapSource,
     genesis_bytes: Option<Vec<u8>>,
@@ -7877,7 +7916,18 @@ struct ShipSideEffectPayload {
     finality_data: Option<BlockFinalityData>,
 }
 
+fn topology_billed_cpu_us(telemetry: &TelemetryHub, block: &SignedBlock) -> Option<u64> {
+    telemetry.topology.get().map(|_| {
+        block
+            .transactions
+            .iter()
+            .map(|r| u64::from(r.header.cpu_usage_us))
+            .sum()
+    })
+}
+
 struct SideEffectDetailed {
+    billed_cpu_us: Option<u64>,
     outcome: BlockApplyOutcome,
     qc_verified: bool,
     finality_leaf: FinalityLeafNode,
@@ -8030,6 +8080,7 @@ impl SideEffectDetailed {
         need_traces: bool,
         need_deltas: bool,
         need_finality: bool,
+        billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
@@ -8077,6 +8128,7 @@ impl SideEffectDetailed {
             pre_validation_tree: detailed.pre_validation_tree,
             action_receipt_digests: detailed.action_receipt_digests,
             action_details,
+            billed_cpu_us,
             profile: detailed.profile,
             included_ids,
             action_samples,
@@ -8091,6 +8143,7 @@ impl SideEffectDetailed {
         need_traces: bool,
         need_deltas: bool,
         need_finality: bool,
+        billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
@@ -8138,6 +8191,7 @@ impl SideEffectDetailed {
             pre_validation_tree: detailed.pre_validation_tree.clone(),
             action_receipt_digests: detailed.action_receipt_digests.clone(),
             action_details,
+            billed_cpu_us,
             profile: detailed.profile,
             included_ids,
             action_samples,
@@ -8159,7 +8213,7 @@ struct WriterContext<B: FinalizedBackend> {
     finalizer_worker: Option<FinalizerWorker>,
     /// Sequence number of the newest vote job queued on [`Self::finalizer_worker`].
     last_local_vote_job: Option<u64>,
-    key_store: LocalKeyStore,
+    key_store: Arc<LocalKeyStore>,
     producer_names: HashSet<Name>,
     runtime_options: ProducerRuntimeOptions,
     paused: bool,
@@ -8610,7 +8664,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     config: NodeRuntimeConfig,
     producer_cfg: ProducerNodeConfig,
     storage_cfg: NodeStorageConfig,
-    key_store: LocalKeyStore,
+    key_store: Arc<LocalKeyStore>,
     bootstrap_source: BootstrapSource,
     genesis_bytes: Option<Vec<u8>>,
     blocks_dir: PathBuf,
@@ -10726,6 +10780,9 @@ fn sync_telemetry_active_schedule<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     policy: &antelope_primitives::ProposerPolicy,
 ) {
+    if let Some(topology) = ctx.telemetry.topology.get() {
+        topology.set_schedule(&policy.proposer_schedule);
+    }
     let version = policy.proposer_schedule.version;
     if ctx.last_telemetry_schedule_version == Some(version) {
         return;
@@ -11362,6 +11419,18 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     let header_timestamp = header_state.timestamp();
     let header_producer = header_state.header().producer;
     let finalizer_policy_gen = header_state.active_finalizer_policy().generation;
+    if !produced_locally
+        && !ctx.replaying_startup_fork_db
+        && let Some(arrivals) = ctx.provider.topology_arrivals.get()
+    {
+        arrivals.accepted(
+            block_id,
+            header_producer,
+            header_timestamp,
+            &raw_signed_block,
+            current_unix_us(),
+        );
+    }
 
     // Spring `on_accepted_block_header` for a proper Savanna block (PRR-043 F1): follow the
     // head's finalizer policies and record the block for the vote-timeout production pause.
@@ -11679,30 +11748,33 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
 
     // 9. Publish lock-minimal execution & profiler telemetry to the read-only monitor hub.
     let spill = ctx.ctrl.state().spillover_stats();
-    ctx.telemetry.record_block(BlockTelemetryInput {
-        block_num,
-        block_id,
-        producer: header_producer.to_string(),
-        slot: detailed.outcome.slot,
-        lib_num,
-        transactions: detailed.outcome.transactions_applied,
-        actions: detailed.outcome.actions_executed,
-        qc_verified: detailed.qc_verified,
-        strong_qc: received_qc.is_some_and(antelope_primitives::Qc::is_strong),
-        finalizer_policy_gen,
-        reversible_depth: detailed.outcome.reversible_depth,
-        raw_bytes: raw_bytes_len,
-        profile: detailed.profile,
-        wasm_cache: ctx.ctrl.wasm_cache_stats(),
-        live_overlay_bytes: spill.live_overlay_bytes,
-        peak_live_overlay_bytes: spill.peak_live_overlay_bytes,
-        spilled_blocks: spill.blocks_spilled_to_wal,
-        fork_db_entries: ctx.fork_db.len(),
-        mempool_len: ctx.mempool.len(),
-        mempool_bytes: ctx.mempool.total_bytes(),
-        produced_locally,
-        action_samples: detailed.action_samples,
-    });
+    ctx.telemetry.record_block_with_billing(
+        BlockTelemetryInput {
+            block_num,
+            block_id,
+            producer: header_producer.to_string(),
+            slot: detailed.outcome.slot,
+            lib_num,
+            transactions: detailed.outcome.transactions_applied,
+            actions: detailed.outcome.actions_executed,
+            qc_verified: detailed.qc_verified,
+            strong_qc: received_qc.is_some_and(antelope_primitives::Qc::is_strong),
+            finalizer_policy_gen,
+            reversible_depth: detailed.outcome.reversible_depth,
+            raw_bytes: raw_bytes_len,
+            profile: detailed.profile,
+            wasm_cache: ctx.ctrl.wasm_cache_stats(),
+            live_overlay_bytes: spill.live_overlay_bytes,
+            peak_live_overlay_bytes: spill.peak_live_overlay_bytes,
+            spilled_blocks: spill.blocks_spilled_to_wal,
+            fork_db_entries: ctx.fork_db.len(),
+            mempool_len: ctx.mempool.len(),
+            mempool_bytes: ctx.mempool.total_bytes(),
+            produced_locally,
+            action_samples: detailed.action_samples,
+        },
+        detailed.billed_cpu_us,
+    );
 
     Ok((detailed.outcome, emitted_votes))
 }
@@ -12073,6 +12145,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             ctx.ship_trace_history,
             ctx.ship_chain_state_history,
             ctx.ship_finality_data_history,
+            topology_billed_cpu_us(&ctx.telemetry, &parsed),
             ctx.monitor_enabled,
         );
         let block_num = parsed.block_num();
@@ -12316,6 +12389,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
     // `finalizers` are NEVER mutated on failure and multi-block switches publish exact
     // per-block state rather than the final tip's state.
     struct AppliedBranchBlock {
+        billed_cpu_us: Option<u64>,
         detailed: DetailedBlockOutcome,
         header_state: SavannaBlockHeaderState,
         valid_state: SavannaValidState,
@@ -12363,6 +12437,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
         ) {
             Ok(detailed) => {
                 applied_entries.push(AppliedBranchBlock {
+                    billed_cpu_us: topology_billed_cpu_us(&ctx.telemetry, &b_parsed),
                     detailed,
                     header_state: ctx.ctrl.header_state().clone(),
                     valid_state: ctx.ctrl.valid_state().clone(),
@@ -12439,6 +12514,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     ctx.ship_trace_history,
                     ctx.ship_chain_state_history,
                     ctx.ship_finality_data_history,
+                    entry.billed_cpu_us,
                     ctx.monitor_enabled,
                 );
                 let entry_num = side_effects.outcome.block_num;
@@ -12510,6 +12586,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
             ctx.ship_trace_history,
             ctx.ship_chain_state_history,
             ctx.ship_finality_data_history,
+            entry.billed_cpu_us,
             ctx.monitor_enabled,
         );
         let (outcome, votes) = record_canonical_block_side_effects(
@@ -13795,11 +13872,11 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
     // (PRR-067): production can outlive the lease that was valid when it started. The core
     // signs before it commits the block, so a refusal leaves the chain state untouched.
-    let gated_signer = HaGatedBlockSigner::new(&ctx.key_store, &ctx.ha_gate);
+    let gated_signer = HaGatedBlockSigner::new(ctx.key_store.as_ref(), &ctx.ha_gate);
     let block_signer: &dyn antelope_crypto::BlockSigner = if ctx.ha_gate.is_managed() {
         &gated_signer
     } else {
-        &ctx.key_store
+        ctx.key_store.as_ref()
     };
     let produced = match ctx.ctrl.produce_block_with_pre_recovered(
         ProduceBlockRequest {
@@ -13871,6 +13948,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         ctx.ship_trace_history,
         ctx.ship_chain_state_history,
         ctx.ship_finality_data_history,
+        topology_billed_cpu_us(&ctx.telemetry, &produced.signed_block),
         ctx.monitor_enabled,
     );
     // The local vote on the block is deferred until after the reply (PRR-069).
@@ -14938,6 +15016,12 @@ async fn run_outbound_p2p_session(
             max_frame_bytes,
         ) => res?,
     };
+    let topology_service = peer_registry.topology_transport().cloned();
+    if topology_service.is_some() {
+        client.enable_topology();
+    }
+    let (mut topology, mut topology_out) =
+        crate::p2p_server::TopologySession::new(topology_service.clone());
     let peer_ip = client.peer_socket_addr().map(|addr| addr.ip());
     let head = writer.provider.head_info();
     let hs_t0 = Instant::now();
@@ -15058,6 +15142,7 @@ async fn run_outbound_p2p_session(
             .load(Ordering::Acquire)
             .then_some(peer_hs.fork_db_root_num),
     );
+    topology.negotiate(outbound_peer_id, &peer_hs).await;
     let vote_peer = VotePeer::outbound(peer_addr, outbound_peer_id, vote_control.clone());
     let mut tx_shutdown = shutdown_rx.clone();
 
@@ -15098,7 +15183,11 @@ async fn run_outbound_p2p_session(
     // any write error/timeout signals `writer_dead_tx` immediately so the session tears down and
     // reconnects rather than staying half-dead. Also drives periodic Spring-compatible `time_message`
     // keepalive pings so peers never drop us with heartbeat EOF during missing-producer gaps.
-    let pending_ping_org = Arc::new(AtomicI64::new(0));
+    let topology_label = topology_service
+        .as_ref()
+        .and_then(|service| service.peer_label(peer_addr));
+    let ping_service = topology_service.clone();
+    let pending_ping_org = Arc::new(crate::p2p_server::PendingKeepalive::default());
     let pending_ping_writer = Arc::clone(&pending_ping_org);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let mut writer_task = tokio::spawn(async move {
@@ -15121,12 +15210,12 @@ async fn run_outbound_p2p_session(
                     }
                 }
                 _ = keepalive_tick.tick() => {
-                    match tx_half.send_time_ping(timeout).await {
-                        Ok(org_ns) => {
-                            pending_ping_writer.store(org_ns, Ordering::Relaxed);
-                        }
-                        Err(_) => break,
+                    let org = current_unix_us().saturating_mul(1_000);
+                    if pending_ping_writer.begin(org) && let (Some(service), Some(label)) = (&ping_service, topology_label) {
+                        service.keepalive_missed(label);
                     }
+                    let ping = NetMessage::Time(TimeMessage { org: 0, rec: 0, xmt: org, dst: 0 });
+                    if tx_half.send_message(&ping, timeout).await.is_err() { break; }
                 }
                 ctrl = ctrl_rx.recv() => match ctrl {
                     Some(OutboundControlMsg::SyncRequest { start, end }) => {
@@ -15198,6 +15287,9 @@ async fn run_outbound_p2p_session(
                     }
                     None => tx_open = false,
                 },
+                frame = topology_out.next_frame() => {
+                    if tx_half.send_raw_frame(&frame.bytes, timeout).await.is_err() { break; }
+                }
             }
         }
         let _ = writer_dead_tx.send(());
@@ -15893,6 +15985,17 @@ async fn run_outbound_p2p_session(
 
         // The body starts after the tag as it was actually encoded (never at a fixed offset).
         let peeked = NetMessage::peek_payload_tag(&raw_payload);
+        let receipt_us =
+            (matches!(peeked, Some((7, _))) && topology_service.is_some()).then(current_unix_us);
+        if matches!(peeked, Some((15, _))) {
+            if !topology.receive(&raw_payload) {
+                peer_registry.record_misbehavior_disconnect();
+                break Err(anyhow!(
+                    "invalid or unnegotiated topology report from {peer_addr}"
+                ));
+            }
+            continue;
+        }
         let tag_len = peeked.map_or(0, |(_, len)| len);
         // PRR-050: reserve the worst-case decoded weight and a decode slot before decoding a
         // block; reading this socket waits meanwhile (backpressure).
@@ -15976,6 +16079,11 @@ async fn run_outbound_p2p_session(
                             ));
                         }
                     };
+                    if let Some(us) = receipt_us {
+                        writer
+                            .provider
+                            .observe_block_arrival(sb.header.header.timestamp, &raw, us);
+                    }
                     let relay = raw.clone();
                     let crate::p2p::SignedBlock {
                         header,
@@ -16089,6 +16197,7 @@ async fn run_outbound_p2p_session(
                 }
                 // A re-handshake may switch the connection between transaction-only and blocks
                 // (PRR-048): stop or resume syncing from it and serving its block requests.
+                topology.negotiate(outbound_peer_id, &hs).await;
                 let blocks = !is_transactions_only_address(&hs.p2p_address);
                 sync_server.set_blocks_connection(blocks);
                 sync_server.set_peer_fork_db_root(hs.fork_db_root_num);
@@ -16195,12 +16304,11 @@ async fn run_outbound_p2p_session(
                     }
                 } else {
                     // Pong matching our keepalive ping -> record live RTT, do NOT bounce back.
-                    let expected_org = pending_ping_org.load(Ordering::Relaxed);
-                    if expected_org > 0 && tm.org == expected_org {
-                        let now_ns = current_unix_us().saturating_mul(1_000);
-                        let rtt_ms = now_ns.saturating_sub(tm.org).max(0) / 1_000_000;
-                        pending_ping_org.store(0, Ordering::Relaxed);
-                        telemetry.peer_rtt(peer_addr, rtt_ms as u64);
+                    if let Some(elapsed_us) = pending_ping_org.finish(&tm) {
+                        telemetry.peer_rtt(peer_addr, elapsed_us / 1_000);
+                        if let (Some(service), Some(label)) = (&topology_service, topology_label) {
+                            service.keepalive(label, elapsed_us);
+                        }
                     }
                 }
             }
@@ -16236,6 +16344,7 @@ async fn run_outbound_p2p_session(
             }
             NetMessage::BlockNack { .. }
             | NetMessage::BlockNotice { .. }
+            | NetMessage::TopologyReport(_)
             | NetMessage::GossipBpPeers { .. }
             | NetMessage::TransactionNotice { .. } => {}
         }

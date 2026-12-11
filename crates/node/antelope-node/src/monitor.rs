@@ -673,6 +673,7 @@ struct TelemetryInner {
 
 /// Lock-minimal shared node telemetry & profiling hub.
 pub struct TelemetryHub {
+    pub(crate) topology: std::sync::OnceLock<Arc<crate::topology::TopologyService>>,
     init: TelemetryInit,
     inner: Mutex<TelemetryInner>,
 }
@@ -721,6 +722,7 @@ impl TelemetryHub {
             wormdb: init.wormdb_endpoint.clone(),
         };
         Arc::new(Self {
+            topology: Default::default(),
             init,
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
@@ -1213,6 +1215,17 @@ impl TelemetryHub {
 
     /// Records one applied or locally produced canonical block (strictly in-memory, zero I/O).
     pub fn record_block(&self, input: BlockTelemetryInput) {
+        self.record_block_with_billing(input, None);
+    }
+
+    pub(crate) fn record_block_with_billing(
+        &self,
+        input: BlockTelemetryInput,
+        billed_cpu_us: Option<u64>,
+    ) {
+        if let Some(topology) = self.topology.get() {
+            topology.record_apply(input.profile.total_us, billed_cpu_us);
+        }
         let timestamp_ms = self
             .init
             .timing
@@ -1673,6 +1686,33 @@ impl TelemetryHub {
             .map(|p| p.peer_head)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Aggregates session measurements locally. A lag of `u16::MAX` means no known peer head.
+    pub(crate) fn topology_peer_counts(&self) -> (u16, u16) {
+        let (registry, local_head, outbound_count, outbound_head) = {
+            let g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut count = 0usize;
+            let mut best = 0u32;
+            for p in g.peers.values().filter(|p| p.state == "connected") {
+                count += 1;
+                best = best.max(p.peer_head);
+            }
+            (g.peer_registry.clone(), g.head_block_num, count, best)
+        };
+        let (count, registry_head) = registry.map_or((outbound_count, 0), |r| r.topology_peers());
+        let best_head = registry_head.max(outbound_head);
+        let lag = if count == 0 || best_head == 0 {
+            u16::MAX
+        } else {
+            best_head
+                .saturating_sub(local_head)
+                .min(u32::from(u16::MAX - 1)) as u16
+        };
+        (u16::try_from(count).unwrap_or(u16::MAX), lag)
     }
 
     /// Marks an outbound peer as disconnected / backing off.
@@ -4159,6 +4199,21 @@ async fn handle_monitor_conn(
             )
             .await?;
         }
+        "/v1/monitor/topology" | "/api/topology" => {
+            let view = telemetry.topology.get().map_or_else(
+                || serde_json::json!({"enabled": false}),
+                |topology| topology.snapshot(),
+            );
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&view)?,
+                head_only,
+                false,
+            )
+            .await?;
+        }
         "/api/snapshot" => {
             let snap = build_snap();
             let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
@@ -4174,7 +4229,10 @@ async fn handle_monitor_conn(
         }
         "/metrics" => {
             let snap = build_snap();
-            let body = render_prometheus_metrics(&snap);
+            let mut body = render_prometheus_metrics(&snap);
+            if let Some(service) = telemetry.topology.get() {
+                service.write_metrics(&mut body);
+            }
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -5404,6 +5462,32 @@ mod tests {
         assert!(prom.contains("antelope_producer_watermark_unrecorded_future_total 1"));
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"producer_watermarks\":[{\"producer\":\"proda\""));
+    }
+
+    #[test]
+    fn topology_peer_lag_tracks_current_connections_and_reserves_unknown() {
+        let hub = TelemetryHub::new(test_init());
+        hub.record_initial_head(
+            100,
+            Checksum256::ZERO,
+            98,
+            BlockSlot::new(100),
+            "eosio".into(),
+            1,
+            2,
+            0,
+            0,
+        );
+        assert_eq!(hub.topology_peer_counts(), (0, u16::MAX));
+        hub.peer_connected("one", 80, 70);
+        assert_eq!(hub.topology_peer_counts(), (1, 0));
+        hub.peer_connected("two", 105, 102);
+        assert_eq!(hub.topology_peer_counts(), (2, 5));
+        hub.peer_connected("three", u32::MAX, 0);
+        assert_eq!(hub.topology_peer_counts(), (3, u16::MAX - 1));
+        hub.peer_disconnected("three", None);
+        hub.peer_disconnected("two", None);
+        assert_eq!(hub.topology_peer_counts(), (1, 0));
     }
 
     #[test]

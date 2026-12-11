@@ -106,6 +106,8 @@ pub struct ForkTreeUsage {
 /// [`crate::node_runtime::NodeRuntime::start_with_producer`].
 #[derive(Clone)]
 pub struct ProducerNodeConfig {
+    /// Optional topology telemetry for existing peer connections.
+    pub topology: crate::config::TopologyConfig,
     /// Local scheduled producer account names this node is authorized to sign blocks for.
     pub producer_names: Vec<Name>,
     /// Spring-compatible `PUB=KEY:...` signature providers (ECDSA K1/R1 block keys and/or
@@ -237,6 +239,7 @@ impl fmt::Debug for ProducerNodeConfig {
 impl Default for ProducerNodeConfig {
     fn default() -> Self {
         Self {
+            topology: Default::default(),
             producer_names: Vec::new(),
             signature_providers: Vec::new(),
             signature_provider_file: None,

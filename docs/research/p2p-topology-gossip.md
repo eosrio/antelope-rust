@@ -341,12 +341,11 @@ Every metric is harvested passively from traffic `antelope-node` already sends a
 - **Monotonic RTT (Immune to NTP Step Jumps):** Alongside sending a keepalive ping (`org = 0, xmt = local_utc_ns`), record `(xmt, Instant::now())` in the peer's connection state. When the matching reply (`reply.org == last_xmt`) arrives, measure:
   ```text
   rtt_us = (Instant::now() - sent_instant).as_micros()
-  server_proc_us = clamp(reply.xmt.saturating_sub(reply.rec) / 1_000, 0, rtt_us)
-  net_rtt_ms = (rtt_us.saturating_sub(server_proc_us) + 500) / 1_000   // integer rounding
+  rtt_ms = (rtt_us + 500) / 1_000   // integer rounding; includes peer processing time
   ```
 - **Integer Jitter (RFC 3550-style EWMA, `1/16` smoothing, zero floats):**
   ```text
-  delta_us = abs_diff(net_rtt_us, prev_rtt_us)
+  delta_us = abs_diff(rtt_us, prev_rtt_us)
   jitter_us = jitter_us + (delta_us - jitter_us) / 16   // exact signed integer shift
   ```
 - **Loss Rate (`loss_bps`):** Over the rolling epoch window, `loss_bps = min(10_000, (unanswered_pings * 10_000) / max(sent_pings, 1))`, supplemented by unexpected mid-epoch TCP disconnects/reconnects.

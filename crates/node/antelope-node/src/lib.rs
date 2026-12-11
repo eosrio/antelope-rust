@@ -46,6 +46,7 @@ pub mod ship_store_spring;
 pub mod ship_traces;
 pub mod snapshot_import_marker;
 pub mod tail_recovery;
+pub mod topology;
 pub mod trx_time_limits;
 mod vote_processor;
 pub mod wormwire;
