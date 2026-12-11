@@ -1,10 +1,3 @@
-import initWasm, {
-  SavannaLightClient,
-  version,
-} from "./wasm/antelope_light_wasm.js";
-
-import { followLightStream } from "./wasm/light-stream.js";
-
 const DEFAULT_NODE = "light.alcor-test.eosrio.io";
 const DEFAULT_SOURCE = { url: `wss://${DEFAULT_NODE}/v1/chain/light_stream` };
 const params = new URLSearchParams(location.search);
@@ -16,59 +9,43 @@ const overrides = ["", "2"]
   .filter((source) => source.url);
 const sources = overrides.length ? overrides : [DEFAULT_SOURCE];
 const rpcMode = params.get("mode") === "rpc";
-let subscription;
 
-const RPC = "https://api.acc.alcor.exchange/v1/chain";
 const EXPLORER = "https://explorer.alcor.exchange/acc/block/";
-const CHAIN_ID =
-  "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb";
-const CHECKPOINT_HASH =
-  "15415bfefd281eb10744da941d3229634080e97318685c630677de5237edc476";
 const el = (id) => document.getElementById(id);
-const fmt = (n) => n.toLocaleString("en-US");
-let client,
-  status,
-  remoteHead,
-  lastInfoAt = 0;
-let running = false,
-  timer,
-  request,
-  starting = false;
+const numbers = new Intl.NumberFormat("en-US");
+const fmt = (value) => numbers.format(value);
+let worker, anchor, remoteHead, status;
+let desiredMode = "run";
+let commandId = 0;
+let pausePending = false;
 
 function message(text, isError = false) {
-  el("message").textContent = text;
+  if (el("message").textContent !== text) el("message").textContent = text;
   el("message").toggleAttribute("data-error", isError);
 }
+
 function controls() {
-  el("toggle").disabled = starting;
-  el("toggle").textContent = running
-    ? "Pause verification"
-    : client
+  el("toggle").disabled = Boolean(worker && !anchor);
+  el("toggle").textContent = !worker
+    ? "Reconnect"
+    : desiredMode === "pause"
       ? "Resume verification"
-      : "Reconnect";
-  el("step").disabled = !client || running || Boolean(request || subscription);
+      : "Pause verification";
+  el("step").disabled = !anchor || desiredMode !== "pause" || pausePending;
 }
-async function read(url, options = {}) {
-  const response = await fetch(url, { credentials: "omit", ...options });
-  if (!response.ok)
-    throw new Error(
-      "HTTP " +
-        response.status +
-        " reading " +
-        new URL(url, location.href).pathname,
-    );
-  return response;
-}
+
 async function discoverDefaultTransport() {
   try {
-    const response = await read(
+    const response = await fetch(
       `https://${DEFAULT_NODE}/v1/chain/get_light_stream_info`,
       {
         signal: AbortSignal.timeout(2000),
         cache: "no-store",
+        credentials: "omit",
         redirect: "error",
       },
     );
+    if (!response.ok) return;
     const { webtransport_url } = await response.json();
     if (typeof webtransport_url !== "string") return;
     const url = new URL(webtransport_url);
@@ -88,27 +65,23 @@ async function discoverDefaultTransport() {
     // Discovery is optional. The configured WebSocket can serve the same verified stream.
   }
 }
-async function getInfo(signal) {
-  const info = await (
-    await read(RPC + "/get_info", { signal, cache: "no-store" })
-  ).json();
-  if (info.chain_id !== CHAIN_ID || !Number.isSafeInteger(info.head_block_num))
-    throw new Error("The RPC did not return a valid Alcor testnet head.");
-  remoteHead = info.head_block_num;
-  lastInfoAt = Date.now();
-  el("remote").textContent = fmt(remoteHead);
-  el("remote-note").textContent =
-    "RPC sample at " + new Date(lastInfoAt).toLocaleTimeString();
-}
-function renderState() {
-  status = JSON.parse(client.statusJson());
+
+function renderState(snapshot) {
+  status = snapshot;
   el("head").textContent = fmt(status.head_block_num);
-  el("head-note").textContent = !rpcMode
-    ? "Verified from the pinned checkpoint"
-    : status.blocks_verified
-      ? fmt(Math.max(0, remoteHead - status.head_block_num)) +
-        " behind sampled head"
-      : "Trusted checkpoint";
+  const verifiedTime =
+    anchor.epoch_ms + status.head_timestamp_slot * status.block_interval_ms;
+  const ageMinutes = Math.floor((Date.now() - verifiedTime) / 60_000);
+  if (rpcMode && remoteHead !== undefined) {
+    el("head-note").textContent =
+      fmt(Math.max(0, remoteHead - status.head_block_num)) +
+      " behind sampled head";
+  } else {
+    el("head-note").textContent =
+      ageMinutes >= 1
+        ? "Replaying history · block time " + fmt(ageMinutes) + " min ago"
+        : "Verified block time " + new Date(verifiedTime).toLocaleTimeString();
+  }
   el("lib").textContent = fmt(status.last_irreversible_block_num);
   el("policy").textContent =
     "Gen " +
@@ -121,242 +94,164 @@ function renderState() {
   );
   el("count").textContent = fmt(status.blocks_verified) + " this session";
 }
-function addBlock(block, elapsed) {
-  const row = document.createElement("tr");
-  const link = document.createElement("a");
-  link.href = EXPLORER + block.block_num;
-  link.textContent = fmt(block.block_num);
-  row.insertCell().append(link);
-  row.insertCell().textContent = block.producer;
-  row.insertCell().textContent = block.qc_verified
-    ? block.qc_is_strong
-      ? "Strong QC"
-      : "Weak QC"
-    : "No QC attached";
-  row.insertCell().textContent = elapsed.toFixed(1) + " ms";
-  const rows = el("blocks");
-  rows.prepend(row);
-  if (rows.rows.length > 12) rows.deleteRow(-1);
-  el("empty").hidden = true;
-  if (block.qc_verified) {
-    const strong = block.qc_strong_signer_indices.length,
-      weak = block.qc_weak_signer_indices.length;
-    el("cert").textContent =
-      (block.qc_is_strong ? "Strong" : "Weak") +
-      " QC for block " +
-      fmt(block.qc_target_block_num);
-    el("vote-count").textContent =
-      strong + " strong votes · " + weak + " weak votes (active policy)";
-    const bars = Array.from({ length: strong + weak }, (_, i) => {
-      const bar = document.createElement("i");
-      if (i >= strong) bar.className = "weak";
-      return bar;
-    });
-    el("votes").replaceChildren(...bars);
+
+function showRows(batch) {
+  if (!batch.length) return;
+  const newRows = document.createDocumentFragment();
+  for (const { block, elapsed } of batch) {
+    const row = document.createElement("tr");
+    const link = document.createElement("a");
+    link.href = EXPLORER + block.block_num;
+    link.textContent = fmt(block.block_num);
+    row.insertCell().append(link);
+    row.insertCell().textContent = block.producer;
+    row.insertCell().textContent = block.qc_verified
+      ? block.qc_is_strong
+        ? "Strong QC"
+        : "Weak QC"
+      : "No QC attached";
+    row.insertCell().textContent = elapsed.toFixed(1) + " ms";
+    newRows.prepend(row);
   }
+  const rows = el("blocks");
+  rows.prepend(newRows);
+  while (rows.rows.length > 12) rows.deleteRow(-1);
+  el("empty").hidden = true;
 }
-function pause() {
-  running = false;
-  clearTimeout(timer);
-  request?.abort();
-  subscription?.close();
-  subscription = undefined;
-  if (!rpcMode) el("remote").textContent = "0 / " + sources.length;
-  controls();
-  message("Paused. The last verified state is retained in this tab.");
-}
-function follow(single) {
-  if (subscription) return;
-  el("remote-label").textContent = "Connected streams";
-  el("remote-note").textContent = sources
-    .map((source) => new URL(source.url).host)
-    .join(" · ");
-  el("step").disabled = true;
-  const states = new Map();
-  const transports = new Map();
-  let elapsed = 0;
-  subscription = followLightStream({
-    sources,
-    getHead: () => status.head_block_num,
-    applyHeader(header) {
-      const start = performance.now();
-      const summary = JSON.parse(
-        client.applyRpcBlockJson(JSON.stringify(header)),
-      );
-      elapsed = performance.now() - start;
-      return summary;
-    },
-    onVerified(summary, source) {
-      const transport = transports.get(source);
-      const url =
-        transport === "WebTransport" ? source.webTransportUrl : source.url;
-      el("last-transport").textContent = transport + " · " + new URL(url).host;
-      addBlock(summary, elapsed);
-      renderState();
-      message("Receiving finalized Alcor headers from the node.");
-      if (single) pause();
-    },
-    onStatus(source, state, detail) {
-      states.set(source, state);
-      if (state === "connected") transports.set(source, detail);
-      const values = [...states.values()];
-      const connected = values.filter((value) => value === "connected").length;
-      el("remote").textContent = connected + " / " + sources.length;
-      if (
-        state === "unavailable" &&
-        sources.every((s) => states.get(s) === "unavailable")
-      ) {
-        queueMicrotask(() => {
-          pause();
-          message("Stream unavailable. " + detail, true);
-        });
-      } else if (state === "connected") {
-        message("Connected by " + detail + ". Waiting for a finalized header.");
-      } else if (connected === 0) {
-        message(
-          "Connecting from verified block " + fmt(status.head_block_num) + "…",
-        );
-      }
-    },
+
+function showCertificate(block) {
+  const strong = block.qc_strong_signer_indices.length;
+  const weak = block.qc_weak_signer_indices.length;
+  el("cert").textContent =
+    (block.qc_is_strong ? "Strong" : "Weak") +
+    " QC for block " +
+    fmt(block.qc_target_block_num);
+  const votes =
+    strong + " strong votes · " + weak + " weak votes (active policy)";
+  if (el("vote-count").textContent === votes) return;
+  el("vote-count").textContent = votes;
+  const bars = Array.from({ length: strong + weak }, (_, i) => {
+    const bar = document.createElement("i");
+    if (i >= strong) bar.className = "weak";
+    return bar;
   });
+  el("votes").replaceChildren(...bars);
 }
-async function sync(single = false) {
-  if (!rpcMode) {
-    try {
-      follow(single);
-    } catch (error) {
-      pause();
-      message(String(error.message ?? error), true);
+
+function sendMode() {
+  if (!anchor) return;
+  const mode = document.hidden ? "pause" : desiredMode;
+  pausePending = mode === "pause";
+  worker.postMessage({ type: "mode", mode, id: ++commandId });
+  controls();
+  if (!rpcMode) el("remote").textContent = "0 / " + sources.length;
+  message(
+    mode === "pause"
+      ? "Pausing verification…"
+      : "Connecting from verified block " + fmt(status.head_block_num) + "…",
+  );
+}
+
+function failed(detail) {
+  worker?.terminate();
+  worker = undefined;
+  anchor = undefined;
+  controls();
+  message("Verification stopped. " + detail, true);
+}
+
+function receive(data) {
+  if (data.type === "fatal") return failed(data.message);
+  if (data.type === "ready") {
+    anchor = data.anchor;
+    el("version").textContent = data.version;
+    el("anchor").textContent =
+      "Block " + fmt(anchor.block_num) + " · EOS Rio checkpoint";
+    el("anchor-id").textContent = anchor.block_id;
+    renderState(data.status);
+    sendMode();
+    return;
+  }
+  // Commands can cross in flight. Every progress message is committed verifier state,
+  // even the final snapshot of a subscription we just asked the worker to pause.
+  if (data.type === "progress") {
+    renderState(data.status);
+    showRows(data.rows);
+    if (data.certificate) showCertificate(data.certificate);
+    if (data.transport) el("last-transport").textContent = data.transport;
+    if (data.id === commandId && desiredMode !== "pause" && !document.hidden) {
+      message("Verifying consecutive finalized Alcor blocks.");
     }
     return;
   }
-  if (request || !client) return;
-  request = new AbortController();
-  const controller = request;
-  const signal = AbortSignal.any([
-    controller.signal,
-    AbortSignal.timeout(15000),
-  ]);
-  controls();
-  try {
-    if (Date.now() - lastInfoAt > 4000) await getInfo(signal);
-    const end = Math.min(remoteHead, status.head_block_num + (single ? 1 : 4));
-    const pending = [];
-    for (let n = status.head_block_num + 1; n <= end; n++) {
-      pending.push(
-        read(RPC + "/get_raw_block", {
-          method: "POST",
-          body: JSON.stringify({ block_num_or_id: n }),
-          signal,
-        }).then((r) => r.text()),
-      );
-    }
-    const blocks = await Promise.all(pending);
-    for (const raw of blocks) {
-      signal.throwIfAborted();
-      const start = performance.now();
-      const verified = JSON.parse(client.applyRpcBlockJson(raw));
-      addBlock(verified, performance.now() - start);
-      el("last-transport").textContent = "HTTPS · " + new URL(RPC).host;
-      renderState();
-    }
-    message(
-      running
-        ? "Following consecutive Alcor blocks from the checkpoint."
-        : "Paused at block " + fmt(status.head_block_num) + ".",
-    );
-  } catch (error) {
-    if (!controller.signal.aborted) {
-      running = false;
+  if (data.id !== commandId) return;
+  if (data.type === "network") {
+    remoteHead = data.head;
+    el("remote").textContent = fmt(remoteHead);
+    el("remote-note").textContent =
+      "RPC sample at " + new Date(data.sampledAt).toLocaleTimeString();
+  } else if (data.type === "connection") {
+    el("remote").textContent = data.connected + " / " + data.total;
+    if (data.state === "connected") {
       message(
-        "Verification stopped at block " +
-          fmt(status.head_block_num) +
-          ". " +
-          String(error.message ?? error),
-        true,
+        "Connected by " + data.detail + ". Waiting for a finalized header.",
+      );
+    } else if (data.connected === 0) {
+      message(
+        "Connecting from verified block " + fmt(status.head_block_num) + "…",
       );
     }
-  } finally {
-    controller.abort();
-    request = null;
+  } else if (data.type === "paused" || data.type === "error") {
+    pausePending = false;
+    if (!document.hidden || desiredMode === "step" || data.type === "error")
+      desiredMode = "pause";
+    if (!rpcMode) el("remote").textContent = "0 / " + sources.length;
     controls();
-    if (running && !document.hidden) {
-      const catchingUp = status.head_block_num < remoteHead;
-      timer = setTimeout(sync, catchingUp ? 250 : 850);
-    }
-  }
-}
-async function connect() {
-  starting = true;
-  controls();
-  let candidate;
-  try {
-    const signal = AbortSignal.timeout(15000);
-    await Promise.all([
-      initWasm(),
-      rpcMode ? getInfo(signal) : defaultDiscovery,
-    ]);
-    el("version").textContent = version();
-    const raw = await (
-      await read("./fixtures/alcor-testnet-bootstrap.json", { signal })
-    ).arrayBuffer();
-    const hash = Array.from(
-      new Uint8Array(await crypto.subtle.digest("SHA-256", raw)),
-      (b) => b.toString(16).padStart(2, "0"),
-    ).join("");
-    if (hash !== CHECKPOINT_HASH)
-      throw new Error("Checkpoint SHA-256 mismatch.");
-    const text = new TextDecoder().decode(raw),
-      pin = JSON.parse(text);
-    if (pin.chain_id !== CHAIN_ID)
-      throw new Error("Checkpoint chain ID mismatch.");
-    candidate = SavannaLightClient.fromBootstrapJson(
-      text,
-      JSON.stringify(pin.timing_spec),
-    );
-    const initial = JSON.parse(candidate.statusJson());
-    if (
-      initial.head_block_num !== pin.block_num ||
-      initial.head_block_id !== pin.block_id
-    )
-      throw new Error("Checkpoint header mismatch.");
-    client = candidate;
-    candidate = null;
-    el("anchor").textContent =
-      "Block " + fmt(pin.block_num) + " · EOS Rio checkpoint";
-    el("anchor-id").textContent = pin.block_id;
-    renderState();
-    running = true;
-    await sync();
-  } catch (error) {
-    candidate?.free();
-    running = false;
     message(
-      "Could not start verification. " + String(error.message ?? error),
-      true,
+      data.type === "error"
+        ? data.message
+        : "Paused at verified block " + fmt(status.head_block_num) + ".",
+      data.type === "error",
     );
-  } finally {
-    starting = false;
-    controls();
   }
 }
-el("toggle").addEventListener("click", () => {
-  if (!client) return void connect();
-  if (running) return pause();
-  running = true;
-  controls();
-  void sync();
-});
-el("step").addEventListener("click", () => void sync(true));
-document.addEventListener("visibilitychange", () => {
-  clearTimeout(timer);
-  if (document.hidden && subscription) {
-    subscription.close();
-    subscription = undefined;
-    el("remote").textContent = "0 / " + sources.length;
+
+async function connect() {
+  desiredMode = "run";
+  message("Loading the Rust verifier…");
+  try {
+    const current = new Worker(new URL("./alcor-worker.js", import.meta.url), {
+      type: "module",
+    });
+    worker = current;
     controls();
+    current.onmessage = ({ data }) => {
+      if (worker === current) receive(data);
+    };
+    current.onerror = (event) => {
+      if (worker === current)
+        failed(event.message || "The verification worker stopped.");
+    };
+    if (!rpcMode && !overrides.length) await discoverDefaultTransport();
+    if (worker === current)
+      current.postMessage({ type: "init", sources, rpcMode });
+  } catch (error) {
+    failed(String(error.message ?? error));
   }
-  if (!document.hidden && running) void sync();
+}
+
+el("toggle").addEventListener("click", () => {
+  if (!worker) return location.reload();
+  desiredMode = desiredMode === "pause" ? "run" : "pause";
+  sendMode();
+});
+el("step").addEventListener("click", () => {
+  desiredMode = "step";
+  sendMode();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && desiredMode === "step") desiredMode = "pause";
+  sendMode();
 });
 el("stream-url").value = sources[0]?.url ?? "";
 el("wt-url").value = sources[0]?.webTransportUrl ?? "";
@@ -365,9 +260,9 @@ el("wt-url-2").value = sources[1]?.webTransportUrl ?? "";
 if (!rpcMode) {
   el("source-name").textContent = "antelope-node light stream";
   el("remote-label").textContent = "Connected streams";
-  el("remote-note").textContent = "Waiting for a connection";
+  el("remote-note").textContent = sources
+    .map((source) => new URL(source.url).host)
+    .join(" · ");
 }
-window.addEventListener("pagehide", pause);
-const defaultDiscovery =
-  !rpcMode && !overrides.length ? discoverDefaultTransport() : undefined;
+
 void connect();
