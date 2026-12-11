@@ -344,6 +344,7 @@ el("toggle").addEventListener("click", () => {
   if (!client) return void connect();
   if (running) return pause();
   running = true;
+  controls();
   void sync();
 });
 el("step").addEventListener("click", () => void sync(true));
