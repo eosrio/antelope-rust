@@ -204,7 +204,7 @@ role = "witness"
 `antelope-node` supports bootstrapping a brand-new Savanna chain directly at block `#1` via two zero-drift workflows built on the exact same deterministic Spring v8 state seeder:
 
 - **`antelope-node init-genesis`**: offline generator that validates `genesis.json`, emits an atomic Spring v8 Savanna snapshot (`.bin` or `.bin.gz`), and prints `chain_id`, `genesis_block_id`, `initial_key`, finalizer policy summary, and the on-disk `snapshot_sha256` (ready to pin in `[chain].snapshot_sha256`).
-- **`antelope-node run --genesis-json <PATH>`** (or `[chain].genesis_json`): boots an empty `data_dir` directly into Savanna block `#1`, propagates packed `SpringGenesisState` bytes to the block log, and resumes persisted `mdbx` / `redb` state on subsequent restarts without ever wiping it.
+- **`antelope-node run --genesis-json <PATH>`** with a `"savanna"` section or explicit finalizer keys boots an empty `data_dir` directly into Savanna block `#1`, propagates packed `SpringGenesisState` bytes to the block log, and resumes persisted `mdbx` / `redb` state on subsequent restarts without ever wiping it.
 
 ### `genesis.json` Schema (Spring-Compatible + Optional `"savanna"` Extension)
 
@@ -288,7 +288,7 @@ Recommended for multi-node testnets so every validator pins the exact same snaps
 
 ### Option B: Boot Directly from `genesis.json` (`run --genesis-json`)
 
-Ideal for single-node devnets and rapid local testnets. `--genesis-json` is strictly mutually exclusive with `--snapshot`, `--snapshot-sha256`, and `--reset-from-snapshot`, derives `chain_id` automatically from `genesis.json` (failing closed if an explicit `--chain-id` disagrees), and resumes cleanly from MDBX/Redb on restart:
+For single-node devnets and local testnets, select Savanna genesis with a `"savanna"` section or explicit finalizer keys. For existing chains, see [Replaying an original Spring genesis](storage.md#replaying-an-original-spring-genesis). `--genesis-json` is strictly mutually exclusive with `--snapshot`, `--snapshot-sha256`, and `--reset-from-snapshot`, derives `chain_id` automatically from `genesis.json` (failing closed if an explicit `--chain-id` disagrees), and resumes cleanly from MDBX/Redb on restart:
 
 ```bash
 # Works with either a Savanna-extended genesis.json or a plain Spring genesis.json + --finalizer-key

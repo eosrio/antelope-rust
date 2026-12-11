@@ -115,6 +115,7 @@ All configuration sections enforce `#[serde(deny_unknown_fields)]`. See [`docs/e
 | `stride` | Integer | `1000000` | Rotate active block log every `N` blocks (`0` disables automatic rotation). |
 | `max_retained_files` | Integer | Unlimited | Maximum rotated stride segments retained locally before archival or `O(1)` deletion. |
 | `archive_dir` | Path | None | Optional cold archive directory for evicted segments (cross-FS safe); omitted = `O(1)` `unlink()`. |
+| `genesis_block_log` | Path | None | Original read-only Spring block directory or `blocks.log` for plain legacy genesis replay. |
 | `spring_dir` | Path | None | **Hybrid only:** existing Spring `blocks/` directory mounted strictly read-only. |
 | `spring_retained_dir` | Path | None | Optional override for Spring rotated block segments directory (default: `spring_dir`). |
 | `hybrid_cutoff_block` | Integer | Auto | **Hybrid only:** explicit cutoff block number (must satisfy `cutoff_block <= committed_lib`). |
@@ -287,3 +288,20 @@ Alongside multi-TB storage, `antelope-node` and the execution crates eliminate u
 ## Monitoring Storage Health
 
 When `[monitor].listen` is enabled (see [`docs/apis-and-monitoring.md`](./apis-and-monitoring.md)), the embedded Monitor WebUI (`Storage` tab), `/api/snapshot`, and Prometheus `/metrics` (`antelope_storage_bytes`, `antelope_reversible_overlay_bytes`, `antelope_wasm_cache_modules`) automatically aggregate multi-segment byte totals across active logs, rotated stride segments (`.zblk`, `.zseg`, `.zidx`, `.log`, `.index`), and `*_tip.wal`.
+
+### Replaying an original Spring genesis
+
+For an established chain, use its original three-field `genesis.json` and matching chain spec. An empty data directory starts at the synthetic Spring block 1. The node verifies and executes the subsequent signed blocks through the historical change from DPoS to Savanna. It hands state to the regular writer once a proper Savanna block has finalized. Further archived blocks are replayed through that writer. An archive ending before this checkpoint cannot bootstrap the validating node by itself.
+
+```sh
+antelope-node run --spec specs/alcor-testnet.toml \
+  --genesis-json /archives/alcor/genesis.json \
+  --genesis-block-log /archives/alcor/blocks \
+  --data-dir /var/lib/antelope-alcor
+```
+
+`--genesis-block-log` also accepts the path to the archive's `blocks.log`. Spring v1, v2 and v3 logs are supported. The archive must cover the requested heights continuously from block 1 and contain the matching packed genesis. Keep the node's writable block storage separate. For a hybrid mount use `[blocks].spring_dir` with its optional `spring_retained_dir` as the source and omit `genesis_block_log`. A configured Spring TCP peer with the required history can supply the blocks for network bootstrap. An encrypted-only peer policy requires an archive for this step.
+
+On restart, keep the same chain spec, genesis and persistent MDBX or Redb data directory. The node resumes from the verified checkpoint and checks the link before applying later blocks. The archive tip measures available history. Finality is determined by replaying the chain's consensus evidence.
+
+The Alcor regression replays signed blocks 1–100 and compares the resulting state at blocks 85 and 98 with snapshots produced by Alcor's Spring release. To reproduce the reference, replay a Spring block log ending at the desired height with the original genesis and no peers, then call `/v1/producer/create_snapshot`. Compare the resulting file with the Rust export using `antelope-snapshot-diff --lhs spring.bin --rhs rust.bin --require-all-25 --strict-code-meta`. The comparison covers every snapshot section and normalizes chainbase row order. [Alcor Spring v1.2.2-alcor-testnet.5](https://github.com/alcorexchange/alcor-chain/releases/tag/v1.2.2-alcor-testnet.5).

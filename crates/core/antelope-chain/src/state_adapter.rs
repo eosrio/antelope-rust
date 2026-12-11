@@ -1534,6 +1534,7 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
                     ps.whitelisted_intrinsics.push(intrinsic.to_owned());
                 }
             }
+            ps.whitelisted_intrinsics.sort_unstable();
         }
         state.put_protocol_state(&ps)?;
     }
@@ -1602,6 +1603,7 @@ fn add_whitelisted_intrinsic_preserving_defaults(whitelisted: &mut Vec<String>, 
     }
     if !whitelisted.iter().any(|existing| existing == intrinsic) {
         whitelisted.push(intrinsic.to_owned());
+        whitelisted.sort_unstable();
     }
 }
 

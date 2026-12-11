@@ -85,7 +85,9 @@ use crate::deep_api::{
 use crate::finalizer_worker::{
     FinalizerJob, FinalizerJobMode, FinalizerWorker, FinalizerWorkerProbe,
 };
-use crate::genesis::{ResolvedGenesis, build_genesis_v8_snapshot_bytes, load_and_resolve_genesis};
+use crate::genesis::{
+    ResolvedGenesis, build_genesis_v8_snapshot_bytes, parse_and_resolve_genesis_str,
+};
 use crate::ha_mesh::{
     HaBlockIngest, HaChainHealth, HaGatedBlockSigner, HaGatedLocalBlsSigner, HaHandoffRequest,
     HaHandoffResponse, HaIngestFuture, HaMeshHandle, HaMeshService, HaMeshStatus, HaRoleEvent,
@@ -5126,10 +5128,20 @@ enum ResumeDecision {
     BootstrapFromSnapshot { legacy_upgrade: bool },
 }
 
+enum RunGenesis {
+    Savanna(Box<ResolvedGenesis>),
+    Legacy(Box<crate::genesis::LegacySpringGenesisState>),
+}
+
+enum GenesisBootstrap {
+    Savanna(Box<ResolvedGenesis>),
+    Legacy(Vec<u8>),
+}
+
 enum BootstrapSource {
     Resumed,
     Snapshot(PathBuf),
-    Genesis(Box<ResolvedGenesis>),
+    Genesis(GenesisBootstrap),
 }
 
 fn inspect_persisted_state<B: FinalizedBackend>(
@@ -5324,7 +5336,7 @@ impl NodeRuntime {
     pub async fn start_with_producer_and_storage(
         mut config: NodeRuntimeConfig,
         mut producer_cfg: ProducerNodeConfig,
-        storage_cfg: NodeStorageConfig,
+        mut storage_cfg: NodeStorageConfig,
     ) -> Result<NodeRuntimeHandle> {
         config
             .spec
@@ -5361,12 +5373,28 @@ impl NodeRuntime {
             .map(crate::light_webtransport::bind)
             .transpose()?;
         let resolved_genesis = if let Some(ref genesis_path) = config.genesis_json {
-            let resolved = load_and_resolve_genesis(
-                genesis_path,
-                &config.spec,
-                &config.genesis_finalizer_keys,
-            )?;
-            let derived_cid = resolved.chain_id;
+            let json = fs::read_to_string(genesis_path)
+                .with_context(|| format!("reading genesis {}", genesis_path.display()))?;
+            let doc: serde_json::Value =
+                serde_json::from_str(&json).context("invalid genesis.json schema")?;
+            let (resolved, derived_cid) =
+                if config.genesis_finalizer_keys.is_empty() && doc.get("savanna").is_none() {
+                    let g = crate::genesis::resolve_legacy_spring_genesis(
+                        &json,
+                        &config.spec,
+                        config.allow_chain_id_override.then_some(config.chain_id),
+                    )?;
+                    let id = g.chain_id;
+                    (RunGenesis::Legacy(Box::new(g)), id)
+                } else {
+                    let g = parse_and_resolve_genesis_str(
+                        &json,
+                        &config.spec,
+                        &config.genesis_finalizer_keys,
+                    )?;
+                    let id = g.chain_id;
+                    (RunGenesis::Savanna(Box::new(g)), id)
+                };
             if config.allow_chain_id_override {
                 if config.chain_id != derived_cid {
                     bail!(
@@ -5404,7 +5432,11 @@ impl NodeRuntime {
         };
         let genesis_bytes_for_block_log = resolved_genesis
             .as_ref()
-            .map(|g| g.spring_genesis_bytes.clone());
+            .map(|g| match g {
+                RunGenesis::Savanna(g) => Ok(g.spring_genesis_bytes.clone()),
+                RunGenesis::Legacy(g) => g.spring_genesis.to_fc_bytes(),
+            })
+            .transpose()?;
 
         anyhow::ensure!(
             config.chain_id != Checksum256::ZERO,
@@ -5548,7 +5580,18 @@ impl NodeRuntime {
             }
         }
 
-        let probe_cfg = config.clone();
+        let mut probe_cfg = config.clone();
+        if matches!(resolved_genesis.as_ref(), Some(RunGenesis::Legacy(_)))
+            && let Some(path) = persistent_state_path(&config)
+            && crate::snapshot_import_marker::legacy_genesis_import_interrupted(
+                &path,
+                config.chain_id,
+            )?
+        {
+            // This exact chain's previously verified genesis import was interrupted.
+            // Regenerate its checkpoint before replacing the partial state.
+            probe_cfg.reset_from_snapshot = true;
+        }
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let (opened_state, resume_decision, reversible_wal_guard) =
             tokio::task::spawn_blocking(move || open_and_probe_state(&probe_cfg, &wal_settings))
@@ -5557,6 +5600,32 @@ impl NodeRuntime {
         let shared_backend = opened_state.shared_backend();
         let writer_stack_bytes = opened_state.writer_stack_bytes();
 
+        let mut replay_archive = match &resolved_genesis {
+            Some(RunGenesis::Legacy(genesis)) => {
+                if let Some(source) = storage_cfg.genesis_archive_source()? {
+                    let cold_dir = crate::segment_catalog::resolve_optional_dir(
+                        &blocks_dir,
+                        storage_cfg.blocks_archive_dir.as_deref(),
+                    );
+                    for output in std::iter::once(blocks_dir.as_path()).chain(cold_dir.as_deref()) {
+                        crate::genesis_replay::archive::ensure_archive_separate(
+                            source,
+                            storage_cfg.blocks_spring_retained_dir.as_deref(),
+                            output,
+                        )?;
+                    }
+                }
+                crate::genesis_replay::open_archive(&storage_cfg, genesis)?
+            }
+            _ => {
+                ensure!(
+                    storage_cfg.genesis_block_log.is_none(),
+                    "a genesis block log requires a plain Spring genesis"
+                );
+                None
+            }
+        };
+        let mut replay_tail = None;
         let (bootstrap_source, _tmp_snap_guard) = match resume_decision {
             ResumeDecision::Resumed => (BootstrapSource::Resumed, None),
             ResumeDecision::BootstrapFromSnapshot { legacy_upgrade } => {
@@ -5567,7 +5636,43 @@ impl NodeRuntime {
                             config.data_dir.display()
                         );
                     }
-                    (BootstrapSource::Genesis(Box::new(genesis)), None)
+                    let image = match genesis {
+                        RunGenesis::Savanna(g) => GenesisBootstrap::Savanna(g),
+                        RunGenesis::Legacy(g) => {
+                            let prepared = crate::genesis_replay::prepare(
+                                &config,
+                                &storage_cfg,
+                                *g,
+                                replay_archive.take(),
+                            )
+                            .await?;
+                            // Mount only verified history that is already irreversible. The writer
+                            // validates all remaining archive blocks before publishing their state.
+                            if storage_cfg.blocks_format == BlockLogFormat::Hybrid
+                                && storage_cfg.blocks_hybrid_cutoff_block.is_none()
+                            {
+                                let last = prepared
+                                    .tail
+                                    .archive
+                                    .as_ref()
+                                    .context("hybrid genesis replay requires a Spring archive")?
+                                    .last_block_num();
+                                storage_cfg.blocks_hybrid_cutoff_block =
+                                    Some(last.min(prepared.height));
+                            }
+                            let log_cfg = runtime_block_log_config(
+                                &blocks_dir,
+                                &storage_cfg,
+                                config.chain_id,
+                                genesis_bytes_for_block_log.clone(),
+                            )?;
+                            prepared.publish_prefix(&blocks_dir, log_cfg)?;
+                            tracing::info!(height=prepared.height, id=%prepared.id, "published verified genesis history");
+                            replay_tail = Some(prepared.tail);
+                            GenesisBootstrap::Legacy(prepared.snapshot)
+                        }
+                    };
+                    (BootstrapSource::Genesis(image), None)
                 } else {
                     if legacy_upgrade {
                         tracing::info!(
@@ -5857,6 +5962,69 @@ impl NodeRuntime {
             published_chain_info: Arc::clone(&startup.published_chain_info),
             api_queue,
         };
+
+        if replay_tail.is_some() || replay_archive.is_some() {
+            let catch_up = async {
+                let last = replay_tail
+                    .as_ref()
+                    .map(|t| t.last())
+                    .or_else(|| replay_archive.as_ref().map(|a| a.last_block_num()))
+                    .unwrap_or(0);
+                let head = &startup.initial_head;
+                let read = |n| match &replay_tail {
+                    Some(t) => t.read(n),
+                    None => replay_archive
+                        .as_ref()
+                        .context("missing replay archive")?
+                        .read_raw(n),
+                };
+                let overlap = head.block_num.min(last);
+                let expected_id = if overlap == head.block_num {
+                    Some(head.block_id)
+                } else {
+                    writer_client.provider.block_id_for_num(overlap)
+                };
+                if let Some(expected_id) = expected_id {
+                    ensure!(
+                        SignedBlock::from_fc_bytes_exact(&read(overlap)?, "archive block")?
+                            .block_id()?
+                            == expected_id,
+                        "archive disagrees with the node's verified history at #{overlap}"
+                    );
+                }
+                let mut parent = head.block_id;
+                for height in (head.block_num..last).map(|n| n + 1) {
+                    let raw = read(height)?;
+                    let block = SignedBlock::from_fc_bytes_exact(&raw, "genesis replay tail")?;
+                    ensure!(
+                        block.block_num() == height
+                            && block.signed_header.header.previous == parent,
+                        "archive tail does not extend the verified head at #{height}"
+                    );
+                    let id = block.block_id()?;
+                    writer_client
+                        .apply_raw_block_with_parsed(raw, Some(block))
+                        .await
+                        .with_context(|| format!("applying genesis replay tail at #{height}"))?;
+                    ensure!(
+                        writer_client.provider.head_info().head_block_id == id,
+                        "archive block #{height} did not become the canonical head"
+                    );
+                    parent = id;
+                    if height.is_multiple_of(1000) {
+                        tracing::info!(height, last, "replaying Spring archive");
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(e) = catch_up {
+                let _ = writer_client.send_cmd_async(WriterCommand::Shutdown).await;
+                return Err(e);
+            }
+        }
+        drop(replay_tail);
+        drop(replay_archive);
 
         // PRR-068 Stage B: the threshold cosigning path reads the raw block a leader votes on
         // and lets a validating cosigner apply a block it lacks through the normal validation
@@ -8230,6 +8398,41 @@ fn record_received_block_for_vote_pause<B: FinalizedBackend>(
 /// sync, and `FileSafetyStore` (`safety.dat`) voting durability (`SB-04`) is NEVER batched.
 const RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS: u32 = 25;
 
+fn runtime_block_log_config(
+    blocks_dir: &Path,
+    storage_cfg: &NodeStorageConfig,
+    chain_id: Checksum256,
+    genesis_bytes: Option<Vec<u8>>,
+) -> Result<BlockLogConfig> {
+    let blocks_effective_format = if storage_cfg.legacy_v1_empty_default
+        && storage_cfg.blocks_format == BlockLogFormat::Auto
+    {
+        match detect_block_log_format(blocks_dir, None).with_context(|| {
+            format!(
+                "failed detecting BlockLog format at {}",
+                blocks_dir.display()
+            )
+        })? {
+            Some(_) => BlockLogFormat::Auto,
+            None => BlockLogFormat::NativeV1,
+        }
+    } else {
+        storage_cfg.blocks_format
+    };
+    Ok(BlockLogConfig {
+        format: blocks_effective_format,
+        stride: storage_cfg.blocks_stride,
+        max_retained_files: storage_cfg.blocks_max_retained_files.map(|n| n as usize),
+        archive_dir: storage_cfg.blocks_archive_dir.clone(),
+        chain_id: Some(chain_id),
+        genesis_bytes,
+        spring_dir: storage_cfg.blocks_spring_dir.clone(),
+        spring_retained_dir: storage_cfg.blocks_spring_retained_dir.clone(),
+        hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
+        ..BlockLogConfig::default()
+    })
+}
+
 fn read_blocks_hybrid_cutoff(blocks_dir: &Path) -> Result<Option<u32>> {
     let path = blocks_dir.join(BLOCKS_HYBRID_CUTOFF_FILENAME);
     if !path.is_file() {
@@ -8498,12 +8701,23 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             BootstrapSource::Genesis(resolved_genesis) => {
                 boot_is_genesis = true;
-                let (v8_bytes, _export_summary) =
-                    build_genesis_v8_snapshot_bytes(&resolved_genesis)
-                        .context("failed building Savanna genesis v8 state")?;
+                let from_legacy = matches!(resolved_genesis, GenesisBootstrap::Legacy(_));
+                let v8_bytes = match resolved_genesis {
+                    GenesisBootstrap::Savanna(g) => {
+                        build_genesis_v8_snapshot_bytes(&g)
+                            .context("failed building Savanna genesis v8 state")?
+                            .0
+                    }
+                    GenesisBootstrap::Legacy(bytes) => bytes,
+                };
                 let import_marker = persistent_state_path(&config)
                     .map(|state_path| {
-                        SnapshotImportMarker::begin(&state_path).with_context(|| {
+                        (if from_legacy {
+                            SnapshotImportMarker::begin_legacy_genesis(&state_path, config.chain_id)
+                        } else {
+                            SnapshotImportMarker::begin(&state_path)
+                        })
+                        .with_context(|| {
                             format!(
                                 "failed creating genesis import marker for state at {}",
                                 state_path.display()
@@ -8622,33 +8836,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         }
 
         let initial_committed_lib = ctrl.state().committed_lib_block_num();
-        let blocks_effective_format = if storage_cfg.legacy_v1_empty_default
-            && storage_cfg.blocks_format == BlockLogFormat::Auto
-        {
-            match detect_block_log_format(&blocks_dir, None).with_context(|| {
-                format!(
-                    "failed detecting BlockLog format at {}",
-                    blocks_dir.display()
-                )
-            })? {
-                Some(_) => BlockLogFormat::Auto,
-                None => BlockLogFormat::NativeV1,
-            }
-        } else {
-            storage_cfg.blocks_format
-        };
-        let block_log_cfg = BlockLogConfig {
-            format: blocks_effective_format,
-            stride: storage_cfg.blocks_stride,
-            max_retained_files: storage_cfg.blocks_max_retained_files.map(|n| n as usize),
-            archive_dir: storage_cfg.blocks_archive_dir.clone(),
-            chain_id: Some(config.chain_id),
-            genesis_bytes,
-            spring_dir: storage_cfg.blocks_spring_dir.clone(),
-            spring_retained_dir: storage_cfg.blocks_spring_retained_dir.clone(),
-            hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
-            ..BlockLogConfig::default()
-        };
+        let block_log_cfg =
+            runtime_block_log_config(&blocks_dir, &storage_cfg, config.chain_id, genesis_bytes)?;
         verify_initial_hybrid_blocks_cutoff_le_lib(
             &blocks_dir,
             &block_log_cfg,
@@ -18314,6 +18503,79 @@ mod prr052_prr078_runtime_tests {
                 panic!("block #{bn} rejected while LIB is frozen: {e}");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_genesis_runs_offline_then_resumes_verified_state() -> Result<()> {
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
+        use crate::genesis_replay::archive::write_alcor_fixture_archive;
+        let root = TempDir::new()?;
+        let spec = ChainSpec::from_toml_file(workspace_root().join("specs/alcor-testnet.toml"))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let path = root.path().join("genesis.json");
+        fs::write(&path, ALCOR_TESTNET_LEGACY_GENESIS_JSON)?;
+        let archive = root.path().join("archive");
+        fs::create_dir(&archive)?;
+        write_alcor_fixture_archive(&archive, &genesis, 100)?;
+        for hybrid in [false, true] {
+            let data = root.path().join(if hybrid { "hybrid" } else { "native" });
+            let mut cfg = test_config(data.clone(), ReplayBackendKind::Redb);
+            cfg.chain_id = genesis.chain_id;
+            cfg.spec = spec.clone();
+            cfg.snapshot = None;
+            cfg.genesis_json = Some(path.clone());
+            let storage = if hybrid {
+                NodeStorageConfig {
+                    blocks_format: BlockLogFormat::Hybrid,
+                    blocks_spring_dir: Some(archive.clone()),
+                    ..Default::default()
+                }
+            } else {
+                NodeStorageConfig {
+                    genesis_block_log: Some(archive.join("blocks.log")),
+                    ..Default::default()
+                }
+            };
+            // First model an interruption before any proper block is final, then retry
+            // the same empty store with a complete archive.
+            if !hybrid {
+                let short = root.path().join("short-archive");
+                fs::create_dir(&short)?;
+                write_alcor_fixture_archive(&short, &genesis, 84)?;
+                let incomplete = NodeStorageConfig {
+                    genesis_block_log: Some(short),
+                    ..Default::default()
+                };
+                let failed = NodeRuntime::start_with_storage_options(cfg.clone(), incomplete).await;
+                assert!(failed.is_err());
+            }
+            for attempt in 0..3 {
+                if attempt == 1 {
+                    // A process died after starting the verified checkpoint import.
+                    let state_path = persistent_state_path(&cfg).unwrap();
+                    let _interrupted =
+                        SnapshotImportMarker::begin_legacy_genesis(&state_path, genesis.chain_id)?;
+                }
+                let restarting = attempt == 2;
+                let handle =
+                    NodeRuntime::start_with_storage_options(cfg.clone(), storage.clone()).await?;
+                let head = handle.head_state().await?;
+                assert_eq!(head.block_num, 100);
+                assert_eq!(
+                    head.block_id.to_string(),
+                    "0000006411e07aa7636610826cf7e1e5cf0e4d03caa1155fabcb2825de7e91e5"
+                );
+                assert!(head.last_irreversible_block_num >= 85);
+                assert_eq!(
+                    matches!(handle.boot_mode(), BootMode::Resumed { .. }),
+                    restarting
+                );
+                handle.shutdown();
+                handle.wait_stopped().await?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
