@@ -529,8 +529,9 @@ fn verify_taproot_response(
         "BIP-340 signature must be 64 bytes",
     );
     let s = u256_from_be(&signature[32..]);
+    // Match the MPC coordinator, which never emits a zero aggregate scalar.
     check(
-        !u256_geq(&s, &SECP256K1_N),
+        !u256_is_zero(&s) && !u256_geq(&s, &SECP256K1_N),
         "BIP-340 scalar s is out of range",
     );
 
@@ -815,8 +816,8 @@ fn act_adddomain(self_: u64) {
     check(curve <= CURVE_BLS12381, "unknown curve");
     check(purpose <= PURPOSE_TAPROOT, "unknown purpose");
     check(
-        purpose != PURPOSE_TAPROOT || domain_id == DOMAIN_TAPROOT,
-        "Taproot purpose requires domain_id 3",
+        (purpose == PURPOSE_TAPROOT) == (domain_id == DOMAIN_TAPROOT),
+        "domain_id 3 and Taproot purpose must be used together",
     );
     check(threshold >= 1, "threshold must be >= 1");
     let compatible = match purpose {

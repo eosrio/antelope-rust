@@ -1105,27 +1105,40 @@ fn mpc_signer_taproot_verifies_threshold_signature_and_preserves_callback_ram() 
     let alice = "alice".parse().unwrap();
     let mut coordinator = MpcCoordinator::bootstrap_dkg(chain_id, 2, 3, 2).unwrap();
     let root = hex::encode(Secp256k1::point_to_bytes(&coordinator.ecdsa_root_pk()));
-    let add = |sb: &mut PlaygroundSandbox, domain_id, curve, root_pubkey: &str| {
+    let add = |sb: &mut PlaygroundSandbox, domain_id, curve, purpose, root_pubkey: &str| {
         sb.execute_action(ActionRequest::json(
             "mpc.signer",
             "adddomain",
             "dev",
             json!({
-                "domain_id": domain_id, "curve": curve, "purpose": 3,
+                "domain_id": domain_id, "curve": curve, "purpose": purpose,
                 "threshold": 2, "root_pubkey": root_pubkey,
             }),
         ))
         .unwrap()
     };
-    assert_rejected(&add(&mut fx.sb, 5, 0, &root), "wrong domain", "domain_id 3");
-    assert_rejected(&add(&mut fx.sb, 3, 1, &root), "wrong curve", "incompatible");
+    assert_rejected(
+        &add(&mut fx.sb, 5, 0, 3, &root),
+        "wrong domain",
+        "domain_id 3",
+    );
+    assert_rejected(
+        &add(&mut fx.sb, 3, 0, 2, &root),
+        "ForeignTx on reserved domain",
+        "domain_id 3 and Taproot purpose",
+    );
+    assert_rejected(
+        &add(&mut fx.sb, 3, 1, 3, &root),
+        "wrong curve",
+        "incompatible",
+    );
     let off_curve = format!("02{}", "00".repeat(32));
     assert_rejected(
-        &add(&mut fx.sb, 3, 0, &off_curve),
+        &add(&mut fx.sb, 3, 0, 3, &off_curve),
         "off-curve root",
         "invalid Taproot root",
     );
-    assert_executed(&add(&mut fx.sb, 3, 0, &root), "register Taproot");
+    assert_executed(&add(&mut fx.sb, 3, 0, 3, &root), "register Taproot");
 
     let path = "bitcoin/testnet/key-path/0";
     let payload = sha256(b"Taproot key-path digest");
@@ -1196,6 +1209,8 @@ fn mpc_signer_taproot_verifies_threshold_signature_and_preserves_callback_ram() 
 
     let mut sig_with_suffix = sig.clone();
     sig_with_suffix.push(0);
+    let mut zero_s = sig.clone();
+    zero_s[32..].fill(0);
     let mut noncanonical_s = sig.clone();
     noncanonical_s[32..].copy_from_slice(&limbs_to_be32(&SECP256K1_N));
     let mut noncanonical_r = sig.clone();
@@ -1218,6 +1233,12 @@ fn mpc_signer_taproot_verifies_threshold_signature_and_preserves_callback_ram() 
             pk.as_slice(),
             sig_with_suffix.as_slice(),
             "must be 64 bytes",
+        ),
+        (
+            "zero scalar",
+            pk.as_slice(),
+            zero_s.as_slice(),
+            "scalar s is out of range",
         ),
         (
             "scalar n",

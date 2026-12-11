@@ -32,9 +32,9 @@ For ECDSA `Secp256k1` domains (`curve == 0`, `purpose == 0` or `2`), `respond` v
 
 ### Domain 3: Bitcoin Taproot
 
-Register with `adddomain(domain_id=3, curve=0, purpose=3, threshold, root_pubkey)`, using the committee's **33-byte compressed secp256k1 root**. Requests bind the 32-byte Bitcoin sighash and use the Taproot-specific derivation prefix below.
+Domain 3 is reserved for Taproot. Register with `adddomain(domain_id=3, curve=0, purpose=3, threshold, root_pubkey)`, using the committee's **33-byte compressed secp256k1 root**. Requests bind the 32-byte Bitcoin sighash and use the Taproot-specific derivation prefix below.
 
-`respond` accepts the **32-byte x-only BIP-341 output key** and the **64-byte BIP-340 Schnorr signature**, without a trailing sighash byte. The contract derives the same key-path-only output key as `antelope-mpc`, verifies the signature over the exact request digest, and supports Mode 1 callbacks and Mode 2 delivery. Untweaked and script-tree keys do not match the on-chain derivation.
+`respond` accepts the **32-byte x-only BIP-341 output key** and the **64-byte BIP-340 Schnorr signature**, without a trailing sighash byte. Like the MPC coordinator, the contract requires a nonzero signature scalar `s < n`. It verifies the exact request digest and supports Mode 1 callbacks and Mode 2 delivery. Untweaked and script-tree keys do not match the on-chain derivation.
 
 ## KDF Domain Separation
 
