@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Alcor single-step regression</title>
+<pre id="result">Running…</pre>
+<script type="module">
+  // Serve the repository root and open /tools/tests/alcor-single-step.html.
+  // Load the actual controls and event handlers. Hold worker acknowledgements until requested.
+  const result = document.getElementById("result");
+  try {
+    const html = await (await fetch("../light-client-demo/alcor.html")).text();
+    const page = new DOMParser().parseFromString(html, "text/html");
+    page.querySelector("script").remove();
+    document.body.append(...page.body.children);
+    const button = id => document.getElementById(id);
+    const modes = [];
+    let worker;
+    window.Worker = class {
+      constructor() { worker = this; }
+      postMessage(message) { if (message.type === "mode") modes.push(message); }
+    };
+    window.fetch = async () => new Response(null, { status: 503 });
+    await import("../light-client-demo/alcor.js");
+    const receive = data => worker.onmessage({ data });
+    receive({
+      type: "ready", anchor: { block_num: 100, block_id: "pin", epoch_ms: 0 },
+      status: { head_block_num: 100, head_timestamp_slot: 1, block_interval_ms: 200,
+        last_irreversible_block_num: 98, blocks_verified: 0, strong_qcs_verified: 0,
+        weak_qcs_verified: 0, active_finalizer_policy: { generation: 1, finalizers: [] } },
+    });
+    function network(online) {
+      Object.defineProperty(navigator, "onLine", { configurable: true, value: online });
+      window.dispatchEvent(new Event(online ? "online" : "offline"));
+    }
+    function check(expected) {
+      const actual = modes.splice(0).map(({ mode }) => mode).join(", ");
+      if (actual !== expected) throw new Error("Expected [" + expected + "], received [" + actual + "]");
+    }
+
+    network(false);
+    network(true);
+    receive({ type: "connection", state: "retrying", connected: 0, total: 1, id: modes.at(-1).id });
+    if (button("retry").hidden) throw new Error("Continuous Retry is hidden");
+    button("retry").click();
+    check("run, pause, run, run");
+
+    button("toggle").click();
+    receive({ type: "paused", id: modes.at(-1).id });
+    button("step").click();
+    const stepId = modes.at(-1).id;
+    check("pause, step");
+    // A queued click or network change can precede the step acknowledgement.
+    button("retry").click();
+    check("");
+    if (!button("retry").hidden) throw new Error("Retry is visible mid-step");
+    network(false);
+    network(true);
+    if (!modes.length || modes.some(({ mode }) => mode !== "pause"))
+      throw new Error("Interrupted step issued: " + modes.map(({ mode }) => mode).join(", "));
+    receive({ type: "paused", id: stepId });
+    receive({ type: "paused", id: modes.at(-1).id });
+    modes.length = 0;
+    if (button("step").hidden) throw new Error("Single-step control did not return");
+    button("step").click();
+    check("step");
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+  }
+</script>

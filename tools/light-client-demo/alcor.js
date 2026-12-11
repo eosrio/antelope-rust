@@ -152,7 +152,7 @@ function renderPhase() {
   el("step").disabled = el("step").hidden || isOffline();
   el("retry").hidden = !(
     anchor &&
-    desired !== "pause" &&
+    desired === "run" &&
     (state === "retry" || state === "waiting") &&
     !isOffline()
   );
@@ -580,8 +580,7 @@ el("step").addEventListener("click", () => {
   sendMode();
 });
 el("retry").addEventListener("click", () => {
-  desired = "run";
-  sendMode();
+  if (desired === "run") sendMode();
 });
 el("refresh-head").addEventListener("click", refreshSample);
 el("change-start").addEventListener("click", () => {
@@ -624,18 +623,20 @@ for (const type of ["pointerup", "pointercancel"]) {
     }
   });
 }
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden && desired === "step") desired = "pause";
-  if (session !== "error") sendMode();
-});
-window.addEventListener("offline", () => {
+function syncAvailability() {
+  if (desired === "step") {
+    // A header may already be verified while its acknowledgement is in flight.
+    if (!document.hidden && !isOffline()) return;
+    desired = "pause";
+  }
   if (session !== "error") sendMode();
   renderPhase();
-});
+}
+document.addEventListener("visibilitychange", syncAvailability);
+window.addEventListener("offline", syncAvailability);
 window.addEventListener("online", () => {
   if (!sample) void refreshSample();
-  if (session !== "error") sendMode();
-  renderPhase();
+  syncAvailability();
 });
 setInterval(() => {
   if (!document.hidden) renderPhase();
