@@ -3,6 +3,26 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.12] - 2026-12-11
+
+Full Block `#1` Plain Spring `genesis.json` -> Savanna Replay, Opt-In `native-blst` BLS12-381 Verification, P2P Topology Gossip Phase 1, Domain 3 Taproot MPC Verification, WebTransport Hot Cert Rotation, and Live Alcor Browser Light-Client Demo Polish release of **`antelope-rust`**.
+
+### Highlights
+
+- **Full Block `#1` Plain Spring `genesis.json` -> Savanna Replay (#11, #14, #15):**
+  - Bootstraps and replays legacy Spring chains from block `#1` using a plain Spring `genesis.json` through legacy DPoS two-stage LIB (`proposed -> pending`), protocol feature preactivations (`PREACTIVATE_FEATURE`, `WTMSIG_BLOCK_SIGNATURES`, `SAVANNA`), and the live `SAVANNA` BLS finality handoff with 25/25 Spring v8 snapshot section parity and live Alcor P2P sync.
+- **Opt-In `native-blst` BLS12-381 Vote Verification (#12):**
+  - Adds opt-in `--features native-blst` assembly-accelerated BLS12-381 verification in `antelope-finality` (~25% faster vote verification on x86_64) while keeping `wasm32-unknown-unknown` 100% pure Rust with zero `blst` dependencies.
+- **P2P Topology Gossip & Schedule Advisor Phase 1 (#17):**
+  - Adds opt-in `+topo1` signed bilateral P2P latency/propagation telemetry on the existing P2P socket, deterministic integer TSP/2-opt schedule recommendations, and read-only `GET /v1/monitor/topology` with zero impact on Spring peers.
+- **Domain 3 BIP-340 Schnorr & BIP-341 Taproot MPC Verification (#13) & Mode 2 Signature Replication:**
+  - Adds on-chain Domain 3 BIP-340 Schnorr + BIP-341 key-path Taproot verification in `contracts/mpc-signer` with zero ABI change, plus committee-wide P2P `SignedResponse` cache replication and `offchain_only_domains` / Mode 2 relayer fallback in `antelope-mpc`.
+- **WebTransport Short-Lived Certificate Rotation (#16) & Live Alcor Browser Demo (#7, #8, #9, #10):**
+  - Adds 14-day self-signed ECDSA P-256 WebTransport hot certificate rotation (7-day swap without dropping sessions) and SHA-256 leaf pinning via `/v1/chain/get_light_stream_info`.
+  - Moves Alcor browser demo verification into a Web Worker (smooth UI responsiveness), adds live sync timeline + explicit near-live start, and fixes single-step reconnect intent.
+- **Shadow Per-Table Moving-Head Breakdown:**
+  - Adds `moving_head_skips_by_table` (`code::table` map) to `antelope-node shadow` JSON reports and summary logs alongside the existing `moving_head_skips` total.
+
 ## [0.1.0-beta.11] - 2026-12-11
 
 Browser Light Stream (WebSocket + HTTP/3 QUIC `WebTransport`), Live Alcor Testnet Light-Client Demo, macOS MDBX Startup Fix, and `antelope-mpc` WAN & Relayer Hardening release of **`antelope-rust`**.
