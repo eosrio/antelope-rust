@@ -34,9 +34,6 @@ pub struct LightWebTransportConfig {
     pub certificate: Option<PathBuf>,
     /// Private key for the leaf certificate in PEM format.
     pub private_key: Option<PathBuf>,
-    /// Generate and rotate a short-lived, in-memory certificate instead of loading PEM files.
-    #[serde(default)]
-    pub self_signed: bool,
     /// Optional HTTPS URL advertised to browsers by the discovery endpoint.
     pub public_url: Option<String>,
 }
@@ -52,7 +49,7 @@ enum IdentityMode<'a> {
 }
 
 impl LightWebTransportConfig {
-    fn identity_mode(&self, discovery_enabled: bool) -> Result<IdentityMode<'_>> {
+    fn identity_mode(&self) -> Result<IdentityMode<'_>> {
         let url = self
             .public_url
             .as_deref()
@@ -72,25 +69,21 @@ impl LightWebTransportConfig {
             );
         }
 
-        match (
-            self.self_signed,
-            self.certificate.as_deref(),
-            self.private_key.as_deref(),
-        ) {
-            (false, Some(certificate), Some(private_key)) => Ok(IdentityMode::Pem {
+        match (self.certificate.as_deref(), self.private_key.as_deref()) {
+            (Some(certificate), Some(private_key)) => Ok(IdentityMode::Pem {
                 certificate,
                 private_key,
             }),
-            (false, _, _) => bail!("light_webtransport requires both certificate and private_key"),
-            (true, None, None) => {
-                let host = url
-                    .as_ref()
-                    .and_then(reqwest::Url::host_str)
-                    .context("light_webtransport.self_signed requires public_url")?;
-                ensure!(
-                    discovery_enabled,
-                    "light_webtransport.self_signed requires an HTTP discovery listener ([http].listen or --http-listen)"
-                );
+            (None, None) => {
+                let Some(host) = url.as_ref().and_then(reqwest::Url::host_str) else {
+                    let ip = self.listen.ip();
+                    let host = if ip.is_unspecified() {
+                        "localhost".into()
+                    } else {
+                        ip.to_string()
+                    };
+                    return Ok(IdentityMode::SelfSigned { host });
+                };
                 // URL hosts retain IPv6 brackets; the SAN generator needs a bare IP address.
                 let host = host
                     .strip_prefix('[')
@@ -104,11 +97,7 @@ impl LightWebTransportConfig {
                     host: host.trim_end_matches('.').to_owned(),
                 })
             }
-            (true, _, _) => {
-                bail!(
-                    "light_webtransport.self_signed cannot be combined with certificate or private_key"
-                )
-            }
+            _ => bail!("light_webtransport requires both certificate and private_key or neither"),
         }
     }
 }
@@ -178,8 +167,8 @@ impl CertificateRotation {
     }
 }
 
-pub(crate) fn bind(config: &LightWebTransportConfig, discovery_enabled: bool) -> Result<Listener> {
-    let (server, rotation) = match config.identity_mode(discovery_enabled)? {
+pub(crate) fn bind(config: &LightWebTransportConfig) -> Result<Listener> {
+    let (server, rotation) = match config.identity_mode()? {
         IdentityMode::Pem {
             certificate,
             private_key,
@@ -345,44 +334,14 @@ mod tests {
     }
 
     #[test]
-    fn webtransport_rejects_invalid_identity_and_discovery_config() {
-        let endpoint = "public_url = 'https://node.example:4433/v1/chain/light_stream'";
-        for pem in ["", "certificate = 'cert.pem'", "private_key = 'key.pem'"] {
-            let err = bind(&config(pem), false)
-                .err()
-                .expect("incomplete PEM pair");
+    fn webtransport_rejects_incomplete_pem_pairs_and_invalid_public_urls() {
+        for pem in ["certificate = 'cert.pem'", "private_key = 'key.pem'"] {
+            let err = bind(&config(pem)).err().expect("incomplete PEM pair");
             assert!(
                 err.to_string()
                     .contains("requires both certificate and private_key"),
                 "{pem}: {err}"
             );
-        }
-        for pem in [
-            "certificate = 'cert.pem'",
-            "private_key = 'key.pem'",
-            "certificate = 'cert.pem'\nprivate_key = 'key.pem'",
-        ] {
-            let settings = format!("self_signed = true\n{endpoint}\n{pem}");
-            let err = bind(&config(&settings), true)
-                .err()
-                .expect("mutually exclusive modes");
-            assert!(
-                err.to_string().contains("cannot be combined"),
-                "{settings}: {err}"
-            );
-        }
-        for (settings, discovery_enabled, expected) in [
-            ("self_signed = true".into(), true, "requires public_url"),
-            (
-                format!("self_signed = true\n{endpoint}"),
-                false,
-                "requires an HTTP discovery listener",
-            ),
-        ] {
-            let err = bind(&config(&settings), discovery_enabled)
-                .err()
-                .expect("missing discovery configuration");
-            assert!(err.to_string().contains(expected), "{settings}: {err}");
         }
         for url in [
             "http://node.example/v1/chain/light_stream",
@@ -392,10 +351,8 @@ mod tests {
             "https://node.example/v1/chain/get_light_stream_info",
             "https://*.example/v1/chain/light_stream",
         ] {
-            let settings = format!("self_signed = true\npublic_url = '{url}'");
-            let err = bind(&config(&settings), true)
-                .err()
-                .expect("invalid public_url");
+            let settings = format!("public_url = '{url}'");
+            let err = bind(&config(&settings)).err().expect("invalid public_url");
             assert!(err.to_string().contains("public_url"), "{url}: {err}");
         }
     }
@@ -415,22 +372,40 @@ mod tests {
         Ok(endpoint.accept().await.await?.accept().await?)
     }
 
-    fn assert_leaf(conn: &Connection, pin: &str) {
+    fn assert_leaf(conn: &Connection, pin: &str, san: &str) {
         let chain = conn.peer_identity().expect("server leaf certificate");
         let leaf = &chain.as_slice()[0];
         assert_eq!(pin, hex::encode(digest(&SHA256, leaf.der()).as_ref()));
-        // The SAN comes from the advertised URL, not the socket's loopback bind address.
+        // The certificate's SAN matches the advertised host or the concrete listen address.
         let der = CertificateDer::from(leaf.der());
         let parsed = rustls::server::ParsedCertificate::try_from(&der).unwrap();
-        rustls::client::verify_server_name(&parsed, &ServerName::try_from("::1").unwrap()).unwrap();
+        rustls::client::verify_server_name(&parsed, &ServerName::try_from(san).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_only_webtransport_generates_a_pinnable_identity() {
+        let listener = bind(&config("")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pin = listener.certificate_sha256().unwrap().borrow().clone();
+        let client = client(&pin);
+        let url = format!("https://{addr}{PATH}");
+        let (conn, _server_conn) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                async { Ok(client.connect(&url).await?) },
+                accept(&listener.endpoint)
+            )
+        })
+        .await
+        .expect("listen-only QUIC handshake")
+        .unwrap();
+        assert_leaf(&conn, &pin, "127.0.0.1");
     }
 
     #[tokio::test]
     async fn self_signed_webtransport_rotates_leaf_without_dropping_existing_session() {
-        let listener = bind(
-            &config("self_signed = true\npublic_url = 'https://[::1]:4433/v1/chain/light_stream'"),
-            true,
-        )
+        let listener = bind(&config(
+            "public_url = 'https://[::1]:4433/v1/chain/light_stream'",
+        ))
         .unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("https://{addr}{PATH}");
@@ -444,7 +419,7 @@ mod tests {
                 accept(&listener.endpoint),
             )
             .unwrap();
-            assert_leaf(&old_conn, &old_pin);
+            assert_leaf(&old_conn, &old_pin, "::1");
 
             let mut rotation = listener.rotation.unwrap();
             // Run the real rotation loop, but make its first renewal due now rather than in a week.
@@ -463,7 +438,7 @@ mod tests {
                 accept(&listener.endpoint),
             )
             .unwrap();
-            assert_leaf(&new_conn, &new_pin);
+            assert_leaf(&new_conn, &new_pin, "::1");
 
             // Traffic on the original authenticated session still works after the new handshake.
             let message = b"still connected";

@@ -2805,18 +2805,14 @@ fn dispatch_http_request_with_cancel(
         "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header_state(service, body)),
         LIGHT_STREAM_INFO_PATH => {
-            let certificate_sha256 = config
-                .light_webtransport_certificate_sha256
-                .as_ref()
-                .map(watch::Receiver::borrow);
-            Ok((
-                200,
-                json!({
-                    "websocket_path": crate::light_stream::PATH,
-                    "webtransport_url": config.light_webtransport_url,
-                    "webtransport_certificate_sha256": certificate_sha256.as_deref(),
-                }),
-            ))
+            let mut info = json!({
+                "websocket_path": crate::light_stream::PATH,
+                "webtransport_url": config.light_webtransport_url,
+            });
+            if let Some(pin) = &config.light_webtransport_certificate_sha256 {
+                info["webtransport_certificate_sha256"] = json!(&*pin.borrow());
+            }
+            Ok((200, info))
         }
         "/v1/chain/get_light_bootstrap" => handle_get_light_bootstrap(service, body),
         "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
@@ -6669,11 +6665,10 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             certificate: Some(certificate),
             private_key: Some(private_key),
-            self_signed: false,
             public_url: None,
         };
         let hash = identity.certificate_chain().as_slice()[0].hash();
-        let server = light_webtransport::bind(&config, false).unwrap();
+        let server = light_webtransport::bind(&config).unwrap();
         assert!(server.certificate_sha256().is_none());
         let url = format!(
             "https://127.0.0.1:{}{}?from=100",
@@ -6733,7 +6728,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             light_webtransport::serve(
-                light_webtransport::bind(&config, false).unwrap(),
+                light_webtransport::bind(&config).unwrap(),
                 service,
                 None,
                 Duration::from_secs(60),
@@ -7450,12 +7445,15 @@ mod tests {
                 assert_eq!(response.headers()["cache-control"], "no-store");
                 response.json::<Value>().await.unwrap()
             };
-            let expected = |pin| {
-                json!({
+            let expected = |pin: Option<&str>| {
+                let mut info = json!({
                     "websocket_path": crate::light_stream::PATH,
                     "webtransport_url": endpoint,
-                    "webtransport_certificate_sha256": pin,
-                })
+                });
+                if let Some(pin) = pin {
+                    info["webtransport_certificate_sha256"] = json!(pin);
+                }
+                info
             };
             assert_eq!(request().await, expected(pin));
             if let Some(active_pin) = active_pin {

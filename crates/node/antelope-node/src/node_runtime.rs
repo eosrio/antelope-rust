@@ -5370,7 +5370,7 @@ impl NodeRuntime {
         let webtransport = producer_cfg
             .light_webtransport
             .as_ref()
-            .map(|cfg| crate::light_webtransport::bind(cfg, config.http_listen.is_some()))
+            .map(crate::light_webtransport::bind)
             .transpose()?;
         let resolved_genesis = if let Some(ref genesis_path) = config.genesis_json {
             let json = fs::read_to_string(genesis_path)
@@ -22838,7 +22838,6 @@ mod prr012_prr044_read_path_tests {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 certificate: Some(tmp.path().join("certificate.pem")),
                 private_key: Some(tmp.path().join("key.pem")),
-                self_signed: false,
                 public_url: None,
             }),
             light_stream_allowed_origin: Some("https://example.org/path".into()),
@@ -22851,32 +22850,6 @@ mod prr012_prr044_read_path_tests {
         assert!(
             error.to_string().contains("light_stream_allowed_origin"),
             "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn self_signed_webtransport_requires_http_discovery_at_startup() {
-        let tmp = TempDir::new().unwrap();
-        let mut cfg = api_node_config(&tmp);
-        cfg.http_listen = None;
-        let producer = ProducerNodeConfig {
-            light_webtransport: Some(crate::light_webtransport::LightWebTransportConfig {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                certificate: None,
-                private_key: None,
-                self_signed: true,
-                public_url: Some("https://127.0.0.1:4433/v1/chain/light_stream".into()),
-            }),
-            ..ProducerNodeConfig::default()
-        };
-        let err = NodeRuntime::start_with_producer(cfg, producer)
-            .await
-            .err()
-            .expect("self-signed listener rejected without discovery");
-        assert!(
-            err.to_string()
-                .contains("requires an HTTP discovery listener"),
-            "{err}"
         );
     }
 

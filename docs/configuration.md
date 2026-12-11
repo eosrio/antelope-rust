@@ -128,7 +128,7 @@ private_key = "/etc/antelope/tls/privkey.pem"
 public_url = "https://node.example.org:4433/v1/chain/light_stream"
 ```
 
-Alternatively, opt in to a short-lived self-signed WebTransport identity. Omit **both** PEM paths and configure `public_url` and an HTTP API listener (`[http].listen` or `--http-listen`):
+Omitting **both** PEM paths selects automatic self-signed WebTransport. Setting only one path is an error. To let browsers discover the certificate pin, set `public_url` and enable the HTTP API (`[http].listen` or `--http-listen`):
 
 ```toml
 [http]
@@ -136,13 +136,12 @@ listen = "127.0.0.1:8888"
 
 [light_webtransport]
 listen = "0.0.0.0:4433"
-self_signed = true
 public_url = "https://node.example.org:4433/v1/chain/light_stream"
 ```
 
-The certificate uses the `public_url` hostname or IP address and is valid for at most 14 days. Its private key stays in memory. The node installs a replacement every seven days without rebinding the UDP port or interrupting established sessions; restarting the node also creates a new identity. Clients should fetch fresh discovery before connecting rather than saving a pin.
+The certificate uses the `public_url` hostname or IP address. Without a public URL, it uses the listen IP (or `localhost` for a wildcard bind) and no URL is advertised. The certificate is valid for at most 14 days and its private key stays in memory. The node installs a replacement every seven days without rebinding the UDP port or interrupting established sessions; restarting the node also creates a new identity. Clients should fetch fresh discovery before connecting rather than saving a pin.
 
-`GET /v1/chain/get_light_stream_info` returns `websocket_path`, `webtransport_url` (or `null`), and `webtransport_certificate_sha256` (the active leaf certificate's 64-character lowercase SHA-256 digest, or `null` outside self-signed mode). In self-signed mode, serve discovery directly over **CA-trusted HTTPS** via the public reverse proxy, separately from the self-signed UDP listener. Do not redirect or cache discovery responses. Clients must only trust a digest from that HTTPS endpoint after confirming the advertised WebTransport URL exactly matches the endpoint they intend to connect to.
+`GET /v1/chain/get_light_stream_info` returns `websocket_path` and `webtransport_url` (or `null`). Only self-signed mode also returns `webtransport_certificate_sha256`, the active leaf certificate's 64-character lowercase SHA-256 digest. In self-signed mode, serve discovery directly over **CA-trusted HTTPS** via the public reverse proxy, separately from the self-signed UDP listener. Do not redirect or cache discovery responses. Clients must only trust a digest from that HTTPS endpoint after confirming the advertised WebTransport URL exactly matches the endpoint they intend to connect to.
 
 Serve enough finalized block history to replay from your users' pinned checkpoint. See the [browser subscription and wire format](light-client.md#subscribe-to-finalized-headers).
 
