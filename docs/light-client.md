@@ -175,7 +175,7 @@ A client with a trusted block at height `H` requests `/v1/chain/light_stream?fro
 
 The Alcor demo uses EOS Rio’s push stream. On startup it reads `/v1/chain/get_light_stream_info` at `light.alcor-test.eosrio.io` and tries the advertised WebTransport endpoint. It uses WebSocket on the same host if discovery or WebTransport is unavailable. **Connection settings** also accepts custom operators or the public Spring RPC. A browser worker verifies signed headers in order. Pause, Resume, and Verify next block retain that worker’s verified position.
 
-The timeline starts at the selected checkpoint. Its marker tracks the locally verified height and its endpoint is a timestamped sample of the Alcor network head. **Refresh sample** updates the reference. Reaching a sample does not establish that the stream is live. The Live indicator uses the time in the signed header and recent stream activity. While catching up, the page shows the remaining blocks and estimates time to the sampled height from measured verification speed. Signed block times are displayed in UTC.
+The timeline starts at the selected checkpoint. Its marker tracks the locally verified height and its endpoint is a timestamped sample of the Alcor network head. During historical streaming replay the reference refreshes at most once a minute. **Refresh sample** updates it on demand. The Live indicator uses the time in the signed header and recent stream activity. While catching up, the page shows the remaining blocks and estimates time to the sampled height from measured verification speed. Signed block times are displayed in UTC.
 
 ### Alcor Testnet starting points
 

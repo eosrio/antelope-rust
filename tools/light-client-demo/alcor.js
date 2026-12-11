@@ -32,6 +32,7 @@ let rateWindowAt = 0,
 let lastHeaderAt = 0,
   commandAt = 0,
   signedAt = 0;
+let lastSampleAttempt = 0;
 let sampling = false,
   sampleFailed = false;
 let latestRows = [],
@@ -228,6 +229,7 @@ function renderTimeline() {
 async function refreshSample() {
   if (sampling || isOffline()) return;
   sampling = true;
+  lastSampleAttempt = Date.now();
   el("refresh-head").disabled = true;
   try {
     sample = await sampleAlcorHead();
@@ -273,6 +275,7 @@ function renderRows() {
   const held =
     rows.contains(document.activeElement) || holdingPointer || hoveringRows;
   el("feed-held").hidden = !held;
+  el("count").hidden = held;
   if (held || !rowsChanged) return;
   rowsChanged = false;
   const fragment = document.createDocumentFragment();
@@ -434,6 +437,13 @@ function receive(data) {
         rateWindowHeight = status.head_block_num;
       }
       if (rpcMode) write("remote", "1 RPC");
+      // Keep the reference useful during long replays. Headers still arrive by stream.
+      if (
+        !rpcMode &&
+        Date.now() - signedAt > LIVE_AGE_MS &&
+        Date.now() - lastSampleAttempt >= 60_000
+      )
+        void refreshSample();
     }
     renderPhase();
     return;

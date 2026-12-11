@@ -112,6 +112,7 @@
           <div class="section-heading">
             <h2 id="feed-title">Verified blocks</h2>
             <span id="count">0 this session</span>
+            <span id="feed-held" hidden>List held for reading</span>
           </div>
           <table>
             <thead>
@@ -125,10 +126,6 @@
             <tbody id="blocks"></tbody>
           </table>
           <p id="empty" class="empty">Waiting for the first verified block.</p>
-          <p id="feed-held" class="muted" hidden>
-            List held while you inspect a block. Verification continues when
-            running.
-          </p>
         </section>
         <aside class="side">
           <section class="certificate" aria-labelledby="cert-title">
