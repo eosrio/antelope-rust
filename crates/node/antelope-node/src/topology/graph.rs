@@ -140,13 +140,17 @@ fn observe(ab: Option<&PeerEdgeMetric>, ba: Option<&PeerEdgeMetric>) -> Option<S
             // millisecond floor: a positive loss needs support from both peers.
             let losses_agree = loss_pair.is_some_and(|(a, b)| a.abs_diff(b) <= a.min(b) / 4);
             let agrees = medians_agree && tails_agree && losses_agree;
+            let lower_tail = left.rtt_p95_ms.min(right.rtt_p95_ms);
             Some(Sample {
-                p50,
+                // A midpoint can exceed one endpoint's entire measured tail. Lower
+                // the midpoint in that case to preserve p50 <= p95 without inventing
+                // a tail above the value both peers measured.
+                p50: if agrees { p50.min(lower_tail) } else { p50 },
                 // The lower corroborated tail and loss are supported by both
                 // directions. A lone high value cannot create a worst-hop saving.
                 // Keep upper values visible for disputed links, which cannot vote.
                 p95: if agrees {
-                    p50.max(left.rtt_p95_ms.min(right.rtt_p95_ms))
+                    lower_tail
                 } else {
                     left.rtt_p95_ms.max(right.rtt_p95_ms)
                 },
@@ -1399,6 +1403,16 @@ mod tests {
         let rec = advisor.recommend(&partial, &current, 200, 120).unwrap();
         assert_eq!(rec.status, AdvisorStatus::InsufficientEvidence);
         assert!(rec.savings.is_none());
+    }
+
+    #[test]
+    fn reciprocal_tail_caps_both_percentiles_when_the_midpoint_exceeds_it() {
+        let n = schedule(2);
+        let data = reports(&n, 21, |a, _| Some(if a == Name(1) { 98 } else { 114 }));
+        let m = map(&n, 21, &data);
+        let e = &m.edges[0];
+        assert_eq!(e.status, Evidence::Corroborated);
+        assert_eq!((e.rtt_p50_ms, e.rtt_p95_ms), (98, 98));
     }
 
     #[test]

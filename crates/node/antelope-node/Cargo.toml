@@ -49,6 +49,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wtransport = { version = "0.7.2", default-features = false, features = ["ring", "self-signed"] }
 zeroize = "1"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
 
 [dev-dependencies]
 antelope-host.workspace = true

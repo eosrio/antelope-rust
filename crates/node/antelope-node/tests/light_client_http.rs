@@ -1214,7 +1214,16 @@ async fn live_http_endpoints_and_wasm_light_client_finalized_action_proof_e2e() 
 async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() {
     let tmp = TempDir::new().expect("temp dir");
     let spec = make_spec(0x72);
-    let genesis_slot = BlockSlot::new(3_000);
+    // Give the competing branches different signed-head freshness. A stale QC-certified
+    // branch still wins consensus, but cannot authorize private peering until it catches up.
+    let wall_slot = || {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        spec.timing.timestamp_ms_to_slot(now_ms).unwrap()
+    };
+    let genesis_slot = BlockSlot::new(wall_slot().as_u32() - 180);
 
     let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(11)).unwrap();
     let eosio_sk = PrivateKey::from_k1_bytes(deterministic_scalar(12)).unwrap();
@@ -1269,8 +1278,9 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
     let mut ctrl_a = (genesis.controller_builder)();
     let mut branch_a_raws = Vec::new();
     let mut branch_a_ids = Vec::new();
+    let first_a_slot = wall_slot().as_u32() - 2;
     for (i, acct) in ["forka1", "forka2", "forka3"].iter().enumerate() {
-        let slot = BlockSlot::new(genesis_slot.as_u32() + 1 + i as u32);
+        let slot = BlockSlot::new(first_a_slot + i as u32);
         let tx = mk_newaccount_tx(
             &spec,
             genesis.genesis_id,
@@ -1378,13 +1388,73 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
     let b2_id = out_b2.detailed.outcome.block_id;
 
     // Boot observer NodeRuntime with HTTP API and apply Branch A (#101a, #102a, #103a).
-    let cfg = base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("fork-node"));
-    let handle = NodeRuntime::start(cfg).await.expect("start observer node");
+    let mut cfg = base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("fork-node"));
+    cfg.monitor_listen = Some(loopback_ephemeral());
+    let mut producer_cfg = ProducerNodeConfig::default();
+    let issuer_file = tmp.path().join("issuer.key");
+    let sentry_file = tmp.path().join("sentry.key");
+    let cert_file = tmp.path().join("sentry.cert");
+    let sentry = PrivateKey::from_k1_bytes(deterministic_scalar(14)).unwrap();
+    std::fs::write(&issuer_file, prod_sk.to_pvt_string()).unwrap();
+    std::fs::write(&sentry_file, sentry.to_pvt_string()).unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_antelope-node"))
+        .args([
+            "bp-peering",
+            "sign-cert",
+            "--producer",
+            "proda",
+            "--chain-id",
+            &spec.network.chain_id.to_string(),
+            "--sentry-pubkey",
+            &antelope_crypto::format_public_key(&sentry.public_key()).unwrap(),
+            "--cert-seq",
+            "1",
+            "--issuer-key-file",
+        ])
+        .arg(issuer_file)
+        .arg("--out")
+        .arg(&cert_file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    producer_cfg.bp.mode = antelope_node::bp_peering::transport::Mode::Prefer;
+    producer_cfg.bp.peering.sentry_cert_path = Some(cert_file);
+    producer_cfg.bp.peering.sentry_peering_key_path = Some(sentry_file);
+    let handle = NodeRuntime::start_with_producer(cfg, producer_cfg)
+        .await
+        .expect("start observer node");
+    let bp_url = format!(
+        "http://{}/v1/monitor/bp_peering",
+        handle.monitor_local_addr().unwrap()
+    );
     let base_url = format!("http://{}", handle.http_local_addr().expect("http addr"));
     let http = Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .expect("http client");
+
+    let bp_membership = || async {
+        let status = http
+            .get(&bp_url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        (
+            status["membership_epoch"].as_u64().unwrap(),
+            status["authority_fresh"].as_bool().unwrap(),
+        )
+    };
+    let (epoch, fresh) = bp_membership().await;
+    assert_ne!(
+        epoch, 0,
+        "stale snapshot must retain its completed schedule for block sync"
+    );
+    assert!(!fresh, "stale snapshot authorized private peering");
 
     for raw in &branch_a_raws {
         handle
@@ -1394,6 +1464,11 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
     }
     assert_eq!(handle.head_state().await.unwrap().block_num, 103);
 
+    assert_eq!(
+        bp_membership().await,
+        (epoch, true),
+        "fresh branch A failed to authorize private peering"
+    );
     // Verify Branch A is currently served over HTTP.
     let pre_bs: LightBootstrapResponse = http
         .post(format!("{base_url}/v1/chain/get_light_bootstrap"))
@@ -1411,6 +1486,12 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
         .apply_raw_block(out_b1.raw_signed_block)
         .await
         .expect("apply #101b");
+    assert_eq!(handle.head_state().await.unwrap().block_id, branch_a_ids[2]);
+    assert_eq!(
+        bp_membership().await,
+        (epoch, true),
+        "noncanonical B1 revoked peering"
+    );
     handle
         .apply_raw_block(out_b2.raw_signed_block)
         .await
@@ -1418,6 +1499,11 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
     let switched_head = handle.head_state().await.unwrap();
     assert_eq!(switched_head.block_num, 102);
     assert_eq!(switched_head.block_id, b2_id);
+    assert_eq!(
+        bp_membership().await,
+        (epoch, false),
+        "stale winning tip retained branch A authority"
+    );
 
     // Stale higher height (#103a) and all abandoned branch-A block IDs must be evicted from BOTH
     // `get_light_bootstrap` and `get_action_proof`!
@@ -1495,6 +1581,36 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
     assert_eq!(verified_b1.block_id, b1_id.to_string());
     assert_eq!(verified_b1.certified_by_block_num, 102);
 
+    let recovered = ctrl_b
+        .produce_block(
+            ProduceBlockRequest {
+                slot: wall_slot(),
+                expected_producer: Some(n("proda")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &ks,
+            None,
+        )
+        .expect("produce fresh #103b");
+    handle
+        .apply_raw_block(recovered.raw_signed_block)
+        .await
+        .expect("apply fresh #103b");
+    assert_eq!(
+        handle.head_state().await.unwrap().block_id,
+        recovered.detailed.outcome.block_id
+    );
+    assert_eq!(
+        bp_membership().await,
+        (epoch, true),
+        "fresh canonical extension did not restore peering"
+    );
     handle.wait_stopped().await.expect("clean shutdown");
 }
 
@@ -2093,4 +2209,230 @@ async fn o1_same_generation_gap_jump_and_configurable_light_proof_cache_over_htt
     assert_eq!(verified.certified_by_block_num, 111);
 
     handle.wait_stopped().await.expect("clean shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_pinned_peer_recovers_stale_head_before_private_publication() {
+    use antelope_node::bp_peering::{PeeringConfig, transport::Mode};
+    use antelope_node::node_runtime::NodeRuntimeHandle;
+    let tmp = TempDir::new().unwrap();
+    let spec = make_spec(0x79);
+    let slot_now = || {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        spec.timing.timestamp_ms_to_slot(ms).unwrap().as_u32()
+    };
+    let names = [n("proda"), n("prodb")];
+    let issuers = [
+        PrivateKey::from_k1_bytes(deterministic_scalar(11)).unwrap(),
+        PrivateKey::from_k1_bytes(deterministic_scalar(22)).unwrap(),
+    ];
+    let producers = names
+        .iter()
+        .zip(&issuers)
+        .map(|(&name, key)| ProducerAuthority {
+            producer_name: name,
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: key.public_key(),
+                    weight: 1,
+                }],
+            }),
+        })
+        .collect();
+    let fin = deterministic_bls("required-pin-finalizer");
+    let policy = FinalizerPolicy {
+        generation: 1,
+        threshold: 1,
+        finalizers: vec![FinalizerAuthority {
+            description: "fixture".into(),
+            weight: 1,
+            public_key: fin.public_key(),
+        }],
+    };
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec.clone(),
+        BlockSlot::new(slot_now() - 240),
+        producers,
+        policy,
+        vec![
+            (EOSIO_ACCOUNT, issuers[0].public_key(), true),
+            (names[0], issuers[0].public_key(), false),
+            (names[1], issuers[1].public_key(), false),
+        ],
+    );
+    let identity = |i: usize| {
+        let path = |suffix: &str| tmp.path().join(format!("{}-{suffix}", names[i]));
+        let issuer = path("issuer");
+        let key = path("sentry");
+        let cert = path("cert");
+        let local = PrivateKey::from_k1_bytes(deterministic_scalar(41 + i as u8)).unwrap();
+        std::fs::write(&key, local.to_pvt_string()).unwrap();
+        std::fs::write(&issuer, issuers[i].to_pvt_string()).unwrap();
+        let command = std::process::Command::new(env!("CARGO_BIN_EXE_antelope-node"))
+            .args([
+                "bp-peering",
+                "sign-cert",
+                "--producer",
+                &names[i].to_string(),
+                "--chain-id",
+                &spec.network.chain_id.to_string(),
+                "--sentry-pubkey",
+                &antelope_crypto::format_public_key(&local.public_key()).unwrap(),
+                "--cert-seq",
+                "1",
+                "--issuer-key-file",
+            ])
+            .arg(issuer)
+            .arg("--out")
+            .arg(&cert)
+            .output()
+            .unwrap();
+        assert!(
+            command.status.success(),
+            "{}",
+            String::from_utf8_lossy(&command.stderr)
+        );
+        // Publish a loopback address but leave dynamic loopback dials disabled. The pinned
+        // required connection is therefore the only possible path to the signed blocks.
+        let mut peering: PeeringConfig =
+            toml::from_str("enabled=true\n[[advertise_endpoints]]\naddr='127.0.0.1:9876'").unwrap();
+        peering.sentry_cert_path = Some(cert);
+        peering.sentry_peering_key_path = Some(key);
+        let mut p = ProducerNodeConfig::default();
+        p.bp.mode = Mode::Required;
+        p.bp.peering = peering;
+        p
+    };
+    let mut receiver_cfg =
+        base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("receiver"));
+    receiver_cfg.backend = ReplayBackendKind::Redb;
+    receiver_cfg.monitor_listen = Some(loopback_ephemeral());
+    receiver_cfg.p2p_keepalive_interval = Duration::from_millis(250);
+    let receiver_identity = identity(1);
+    let old = NodeRuntime::start_with_producer(receiver_cfg.clone(), receiver_identity.clone())
+        .await
+        .unwrap();
+    assert_eq!(old.head_state().await.unwrap().block_id, genesis.genesis_id);
+    old.wait_stopped().await.unwrap();
+
+    let mut source_cfg =
+        base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("source"));
+    source_cfg.p2p_listen = Some(loopback_ephemeral());
+    source_cfg.monitor_listen = Some(loopback_ephemeral());
+    source_cfg.p2p_keepalive_interval = Duration::from_millis(250);
+    let source = NodeRuntime::start_with_producer(source_cfg, identity(0))
+        .await
+        .unwrap();
+    receiver_cfg.snapshot = None;
+    receiver_cfg.p2p_peers = vec![source.p2p_local_addr().unwrap().to_string()];
+    let receiver = NodeRuntime::start_with_producer(receiver_cfg, receiver_identity)
+        .await
+        .unwrap();
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let monitor = |handle: &NodeRuntimeHandle| {
+        http.get(format!(
+            "http://{}/v1/monitor/bp_peering",
+            handle.monitor_local_addr().unwrap()
+        ))
+    };
+    let mut oracle = (genesis.controller_builder)();
+    let mut keys = LocalKeyStore::new();
+    for key in &issuers {
+        keys.add_signature_provider(&format_ecdsa_provider(key))
+            .unwrap();
+    }
+    let mut signed = |slot| {
+        oracle
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot::new(slot),
+                    expected_producer: None,
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![],
+                    additional_protocol_feature_activations: vec![],
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &keys,
+                None,
+            )
+            .unwrap()
+    };
+
+    // Let the receiver authenticate and verify #101 from its required pin while both
+    // authorities remain stale. It must not publish or admit private endpoint data.
+    for (advance, slot) in [slot_now() - 120, slot_now()].into_iter().enumerate() {
+        let block = signed(slot);
+        let expected = block.detailed.outcome.block_id;
+        source
+            .apply_raw_block(block.raw_signed_block)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let head = receiver.head_state().await.unwrap();
+                if head.block_num == 101 + advance as u32 {
+                    assert_eq!(head.block_id, expected);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("required-only peer must sync the exact signed block");
+        if advance == 0 {
+            for handle in [&source, &receiver] {
+                let v: Value = monitor(handle)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(v["authority_fresh"], false, "{v}");
+                assert_eq!(v["block_sync_only_sessions"], 1, "{v}");
+                assert_eq!(v["accepted_envelopes"], 0, "{v}");
+                assert_eq!(v["known_recipient_keys"], 0, "{v}");
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let v: Value = monitor(&receiver)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if v["authority_fresh"] == true
+                && v["block_sync_only_sessions"] == 0
+                && v["accepted_envelopes"].as_u64().unwrap() > 0
+                && v["announcements"].as_u64().unwrap() > 0
+                && v["healthy_outbound"].as_u64().unwrap() > 0
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("fresh signed tip restores mutually authenticated private publication");
+    receiver.wait_stopped().await.unwrap();
+    source.wait_stopped().await.unwrap();
 }

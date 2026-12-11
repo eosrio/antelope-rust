@@ -251,6 +251,12 @@ pub struct NodeConfigSection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct P2pConfigSection {
+    /// Mutual BP authentication on the ordinary P2P listener and operator-pinned peers.
+    pub bp_auth_mode: crate::bp_peering::transport::Mode,
+    /// Additional listener requiring mutual producer authentication.
+    pub bp_listen: Option<SocketAddr>,
+    /// Delegated credentials, publication and dynamic connection policy.
+    pub bp_peering: crate::bp_peering::PeeringConfig,
     /// Optional local TCP address for inbound Antelope P2P server (e.g. `"0.0.0.0:9876"`).
     pub listen: Option<SocketAddr>,
     /// Outbound Antelope P2P peers (`"HOST:PORT"`) to sync and follow.
@@ -1365,6 +1371,7 @@ impl fmt::Debug for RunCliOverrides {
 /// Fully resolved, validated run options after applying `CLI > TOML config > defaults`.
 #[derive(Clone)]
 pub struct ResolvedRunOptions {
+    pub bp: crate::bp_peering::BpOptions,
     pub topology: TopologyConfig,
     pub spec: PathBuf,
     pub chain_id: Option<String>,
@@ -2120,7 +2127,14 @@ pub fn resolve_run_options(
     );
 
     cfg.topology.validate()?;
+    let bp = crate::bp_peering::BpOptions {
+        mode: cfg.p2p.bp_auth_mode,
+        listen: cfg.p2p.bp_listen,
+        peering: cfg.p2p.bp_peering,
+    };
+    bp.validate(cfg.p2p.listen)?;
     Ok(ResolvedRunOptions {
+        bp,
         topology: cfg.topology,
         spec,
         chain_id,
