@@ -34,6 +34,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch};
 use tokio::task::JoinHandle;
 
+#[path = "p2p_topology.rs"]
+mod topology_transport;
+pub(crate) use topology_transport::{
+    PendingKeepalive, TopologyArrivals, TopologySession, TopologyTransport,
+};
+
 use crate::p2p::{
     DEFAULT_MAX_FRAME_BYTES, GoAwayMessage, GoAwayReason, HandshakeMessage, IdListMode,
     LIGHT_CLIENT_NETWORK_VERSION, NetMessage, NoticeMessage, P2pError, PROTO_VERSION_BASE,
@@ -459,6 +465,14 @@ pub struct ChainHeadInfo {
 /// Read-only block & chain-head provider wired into [`P2pServer`] (backed by `BlockLog` +
 /// reversible fork store in `node_runtime`, or [`InMemoryBlockProvider`] in tests).
 pub trait BlockProvider: Send + Sync + 'static {
+    /// Registers the wire time of a block for opt-in passive latency measurement.
+    fn observe_block_arrival(
+        &self,
+        _slot: antelope_primitives::BlockSlot,
+        _bytes: &[u8],
+        _received_us: i64,
+    ) {
+    }
     /// Returns the 32-byte chain identifier served by this node.
     fn chain_id(&self) -> Checksum256;
 
@@ -1947,6 +1961,7 @@ impl Drop for OutboundPeerGuard {
 /// connections and outbound P2P client sessions to resolve duplicate connections (PRR-048), and
 /// holding every handshaked connection's priority-separated gossip queues (PRR-049).
 pub struct PeerRegistry {
+    topology: std::sync::OnceLock<Arc<dyn TopologyTransport>>,
     next_id: AtomicU64,
     active_count: AtomicUsize,
     duplicate_rejections: AtomicU64,
@@ -2018,10 +2033,24 @@ impl Default for PeerRegistry {
 }
 
 impl PeerRegistry {
+    pub(crate) fn set_topology_transport(
+        &self,
+        service: Arc<dyn TopologyTransport>,
+    ) -> anyhow::Result<()> {
+        self.topology
+            .set(service)
+            .map_err(|_| anyhow::anyhow!("topology transport already installed"))
+    }
+
+    pub(crate) fn topology_transport(&self) -> Option<&Arc<dyn TopologyTransport>> {
+        self.topology.get()
+    }
+
     /// Creates an empty shared [`PeerRegistry`].
     #[must_use]
     pub fn new() -> Self {
         Self {
+            topology: std::sync::OnceLock::new(),
             next_id: AtomicU64::new(1),
             active_count: AtomicUsize::new(0),
             duplicate_rejections: AtomicU64::new(0),
@@ -2323,6 +2352,19 @@ impl PeerRegistry {
     #[must_use]
     pub fn active_node_count(&self) -> usize {
         self.read_state().holders.len()
+    }
+
+    /// Aggregate handshaked connections and freshest head advertised over them.
+    pub(crate) fn topology_peers(&self) -> (usize, u32) {
+        let state = self.read_state();
+        let best = state
+            .peers
+            .values()
+            .filter_map(|p| p.control.as_ref())
+            .map(|control| control.inner.peer_head.load(Ordering::Acquire))
+            .max()
+            .unwrap_or(0);
+        (state.peers.len(), best)
     }
 
     /// Returns the number of active handshaked inbound server peers.
@@ -2960,13 +3002,18 @@ impl P2pServer {
     /// [`PeerRegistry`] (enabling unified duplicate-`node_id` deduplication across inbound and
     /// outbound P2P sessions).
     pub async fn bind_with_registry(
-        config: P2pServerConfig,
+        mut config: P2pServerConfig,
         provider: Arc<dyn BlockProvider>,
         registry: Arc<PeerRegistry>,
     ) -> Result<(P2pServerHandle, mpsc::Receiver<InboundP2pEvent>), P2pError> {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
         registry.set_local_node_id(config.node_id);
+        if registry.topology_transport().is_some()
+            && topology_transport::normal_session(&config.p2p_address)
+        {
+            config.agent.push_str(" (+topo1)");
+        }
         let max_frame_bytes = config.max_frame_bytes;
 
         let peer_slots = Arc::new(Semaphore::new(config.max_peers.max(1)));
@@ -4278,6 +4325,12 @@ async fn handle_peer_connection(
     // shutting down after draining any final `GoAway`), exit immediately without flushing stale
     // low-priority frames. A `time_message` ping goes out every keepalive interval, as Spring
     // does, so the peer's heartbeat check never closes a quiet but healthy connection.
+    let (mut topology, mut topology_out) = TopologySession::new(
+        registry
+            .topology_transport()
+            .filter(|_| topology_transport::normal_session(&config.p2p_address))
+            .cloned(),
+    );
     let writer_task = tokio::spawn(async move {
         let mut tx_open = true;
         let mut sync_open = true;
@@ -4322,6 +4375,7 @@ async fn handle_peer_connection(
                         None => continue,
                     }
                 }
+                frame = topology_out.next_frame() => OutFrame::from(frame),
             };
 
             // The frame (and its queue charge) is released once written.
@@ -4457,6 +4511,16 @@ async fn handle_peer_connection(
         // The body starts after the tag as it was actually encoded (a non-canonical tag is
         // longer than one byte), never at a fixed offset.
         let tag_len = peeked.map_or(0, |(_, len)| len);
+        let receipt_us =
+            (tag == Some(7) && registry.topology_transport().is_some()).then(|| now_ns() / 1_000);
+
+        if tag == Some(15) {
+            if !topology.receive(&payload) {
+                registry.record_misbehavior_disconnect();
+                break;
+            }
+            continue;
+        }
 
         // Blocks of the sync range we asked this peer for are not rate limited (Spring has no
         // per-peer message limit, and our own apply rate may exceed it while syncing); each
@@ -4823,6 +4887,9 @@ async fn handle_peer_connection(
                         ));
                     }
                 }
+                if let Some(id) = peer_id {
+                    topology.negotiate(id, &hs);
+                }
             }
             NetMessage::GoAway(_) => break,
             NetMessage::Time(tm) => {
@@ -4893,6 +4960,13 @@ async fn handle_peer_connection(
                     // Not re-encodable: closed like an unpack failure, without a go_away.
                     Err(_) => break,
                 };
+                if let Some(us) = receipt_us {
+                    provider.observe_block_arrival(
+                        block.header.header.timestamp,
+                        &raw_signed_block,
+                        us,
+                    );
+                }
                 drop(payload);
                 let event = InboundP2pEvent::SignedBlock {
                     peer_addr,
@@ -4973,7 +5047,8 @@ async fn handle_peer_connection(
                     break;
                 }
             }
-            NetMessage::ChainSize(_)
+            NetMessage::TopologyReport(_)
+            | NetMessage::ChainSize(_)
             | NetMessage::BlockNack { .. }
             | NetMessage::BlockNotice { .. }
             | NetMessage::GossipBpPeers { .. }

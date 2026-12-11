@@ -7,6 +7,8 @@
 //! Zero `unsafe` code. Secret `signature_providers` entries are redacted in all `Debug` output
 //! and TOML parse errors omit raw source lines so secrets are never echoed to logs.
 
+pub use crate::topology::{AdvisorConfig, ReportSigner, TopologyConfig};
+
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -1091,6 +1093,8 @@ pub struct NodeConfigFile {
     pub node: NodeConfigSection,
     /// Multi-format block-log storage (`NativeV1`, `NativeV2`, `Spring`, `Hybrid`) configuration.
     pub blocks: BlocksConfigSection,
+    /// Optional signed telemetry and read-only producer schedule recommendations.
+    pub topology: TopologyConfig,
     /// Inbound/outbound Antelope P2P networking configuration.
     pub p2p: P2pConfigSection,
     /// Off-thread HTTP/1.1 Chain API configuration.
@@ -1361,6 +1365,7 @@ impl fmt::Debug for RunCliOverrides {
 /// Fully resolved, validated run options after applying `CLI > TOML config > defaults`.
 #[derive(Clone)]
 pub struct ResolvedRunOptions {
+    pub topology: TopologyConfig,
     pub spec: PathBuf,
     pub chain_id: Option<String>,
     pub snapshot: Option<String>,
@@ -2114,7 +2119,9 @@ pub fn resolve_run_options(
         "--genesis-block-log / [blocks].genesis_block_log requires a plain Spring genesis without Savanna finalizer keys"
     );
 
+    cfg.topology.validate()?;
     Ok(ResolvedRunOptions {
+        topology: cfg.topology,
         spec,
         chain_id,
         snapshot,

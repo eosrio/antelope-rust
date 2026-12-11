@@ -143,6 +143,22 @@ finality_data_history = true
 # spring_retained_dir = "/var/lib/spring/data/state-history/retained"
 # hybrid_cutoff_block = 420_000_000
 
+# [topology]
+# enabled = true                 # Receive and relay verified reports on negotiated +topo1 links
+# epoch_duration_secs = 120      # 60..300; agree on the duration across participating nodes
+# gossip_ttl = 6                 # 1..8
+# sign_with = "none"             # Observers need no signing keys
+# Optional on a producer host with its existing signature providers:
+# sign_with = "producer_block_key"
+# reporter = "myproducer"
+# [topology.peer_labels]
+# "peer.example:9876" = "otherbp"   # Exact configured outbound address, locally attributed
+# [topology.schedule_optimizer]
+# min_improvement_bps = 1000
+# min_abs_saving_ms = 150
+# hysteresis_epochs = 6
+# schedule_cooldown_secs = 3600
+
 [monitor]
 # Isolated read-only operator WebUI (`/`), live SSE stream (`/api/stream`),
 # JSON snapshot (`/api/snapshot`), health probe (`/healthz`), and Prometheus exposition (`/metrics`).

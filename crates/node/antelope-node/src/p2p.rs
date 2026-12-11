@@ -1036,6 +1036,8 @@ pub enum NetMessage {
     },
     /// Variant `14` (Post-Quantum Savanna finalizer vote, strictly gated on `PQ_SAVANNA_FINALITY`).
     PqVote(Box<WirePqVoteMessage>),
+    /// Negotiated native topology telemetry (variant 15).
+    TopologyReport(Box<crate::topology::wire::WireSignedTopologyReport>),
 }
 
 impl NetMessage {
@@ -1088,6 +1090,10 @@ impl NetMessage {
                 w.write_varuint32(14);
                 m.fc_encode(&mut w)?;
             }
+            Self::TopologyReport(report) => {
+                w.write_varuint32(15);
+                report.fc_encode(&mut w)?;
+            }
             Self::SignedBlock(_)
             | Self::PackedTransaction { .. }
             | Self::Vote(_)
@@ -1098,6 +1104,38 @@ impl NetMessage {
             }
         }
         Ok(w.into_bytes())
+    }
+
+    pub(crate) fn encode_topology_frame(
+        report: &crate::topology::wire::WireSignedTopologyReport,
+    ) -> Result<Vec<u8>, CodecError> {
+        let mut body = FcWriter::new();
+        body.write_varuint32(15);
+        report.fc_encode(&mut body)?;
+        let payload = body.into_bytes();
+        if payload.len() > crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES {
+            return Err(CodecError::InvalidValue {
+                reason: "oversized topology report",
+            });
+        }
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    }
+
+    /// Called after a full-node session has negotiated +topo1 and passed admission.
+    /// The generic decoder and initial handshake never accept this extension.
+    pub(crate) fn decode_negotiated_topology(payload: &[u8]) -> Result<Self, CodecError> {
+        if payload.first() != Some(&15)
+            || payload.len() > crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES
+        {
+            return Err(CodecError::InvalidValue {
+                reason: "invalid topology envelope",
+            });
+        }
+        let report = crate::topology::wire::WireSignedTopologyReport::from_fc_bytes(&payload[1..])?;
+        Ok(Self::TopologyReport(Box::new(report)))
     }
 
     /// Reads only the `net_message` variant tag of a frame payload, exactly as
@@ -1194,6 +1232,7 @@ pub struct P2pClient {
     max_frame_bytes: usize,
     handshake_generation: i16,
     blocks_only: bool,
+    topology_enabled: bool,
 }
 
 impl P2pClient {
@@ -1282,7 +1321,12 @@ impl P2pClient {
             max_frame_bytes,
             handshake_generation: 0,
             blocks_only,
+            topology_enabled: false,
         })
+    }
+
+    pub(crate) fn enable_topology(&mut self) {
+        self.topology_enabled = !self.blocks_only;
     }
 
     /// Returns the connected peer address string.
@@ -1397,6 +1441,7 @@ impl P2pClient {
                 handshake_generation: self.handshake_generation,
                 max_frame_bytes: self.max_frame_bytes,
                 blocks_only: self.blocks_only,
+                topology_enabled: self.topology_enabled,
             },
         )
     }
@@ -1412,7 +1457,7 @@ impl P2pClient {
         timeout: Duration,
     ) -> Result<(), P2pError> {
         self.handshake_generation = self.handshake_generation.saturating_add(1);
-        let msg = if self.blocks_only {
+        let mut msg = if self.blocks_only {
             HandshakeMessage::new_light_client(
                 chain_id,
                 self.node_id,
@@ -1433,6 +1478,9 @@ impl P2pClient {
                 self.handshake_generation,
             )
         };
+        if self.topology_enabled {
+            msg.agent.push_str(" (+topo1)");
+        }
         self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
             .await
     }
@@ -1627,6 +1675,7 @@ pub struct P2pWriteHalf {
     handshake_generation: i16,
     max_frame_bytes: usize,
     blocks_only: bool,
+    topology_enabled: bool,
 }
 
 impl P2pWriteHalf {
@@ -1642,7 +1691,7 @@ impl P2pWriteHalf {
         timeout: Duration,
     ) -> Result<(), P2pError> {
         self.handshake_generation = self.handshake_generation.saturating_add(1);
-        let msg = if self.blocks_only {
+        let mut msg = if self.blocks_only {
             HandshakeMessage::new_light_client(
                 chain_id,
                 self.node_id,
@@ -1663,6 +1712,9 @@ impl P2pWriteHalf {
                 self.handshake_generation,
             )
         };
+        if self.topology_enabled {
+            msg.agent.push_str(" (+topo1)");
+        }
         self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
             .await
     }
@@ -2012,6 +2064,7 @@ mod tests {
                 max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
                 handshake_generation: 0,
                 blocks_only: true,
+                topology_enabled: false,
             };
             let msg = peer_client
                 .recv_message(Duration::from_secs(2))

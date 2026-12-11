@@ -96,6 +96,43 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 
 **Linux host TCP tuning:** Under Linux CUBIC, set `net.ipv4.tcp_slow_start_after_idle = 0` — or switch to BBR (`net.core.default_qdisc = fq` and `net.ipv4.tcp_congestion_control = bbr`, which is unaffected by `tcp_slow_start_after_idle`). Otherwise CUBIC shrinks a peer connection's congestion window after idling past RTO, adding slow-start ramp-up delay when a large block arrives after quiet intervals — especially on dedicated block-only (`:blk` or `tx_isolated_peers` / `suppress_tx_gossip`) BP-to-BP links lacking continuous transaction chatter.
 
+### `[topology]`
+
+Set `enabled = true` on a full node to receive, verify and relay signed topology reports on existing P2P connections. Both endpoints must advertise `+topo1`. An observer needs no signing keys. Ordinary Spring connections continue to exchange their usual blocks, votes and keepalives.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | Bool | `false` | Advertise and negotiate topology gossip. |
+| `epoch_duration_secs` | Integer | `120` | Reporting epoch in seconds, from `60` to `300`. Use the same duration across participating nodes so their UTC epoch numbers agree. |
+| `gossip_ttl` | Integer | `6` | Starting hop limit for local reports, from `1` to `8`. A receiving peer can record a report at TTL 1. Further relay requires a higher TTL. |
+| `sign_with` | String | `"none"` | Use `"none"` for an observer. Use `"producer_block_key"` to publish reports from a node already configured with the producer’s signing keys. |
+| `reporter` | Producer name | Unset | Required for `"producer_block_key"`. The name must appear in the current active schedule and the configured signer must satisfy its weighted authority. |
+| `peer_labels` | Table | `{}` | Up to 256 mappings from exact configured outbound peer addresses to producer names. Add labels only for identities known to the operator. Only producer names and measurements appear in reports. |
+
+For example, an observer can opt in with just `[topology]` and `enabled = true`. On a producer host, add `sign_with = "producer_block_key"` and `reporter = "myproducer"` to that section. The node uses the existing producer signature providers. It verifies incoming K1, R1 and ED signatures against the reporter’s active authority, including the threshold for multiple keys. To attribute direct RTT samples, add entries such as `"peer.example:9876" = "otherbp"` under `[topology.peer_labels]`. Labels are local to each observer.
+
+Query the read-only monitor listener with `curl -s http://127.0.0.1:9090/v1/monitor/topology`. A disabled service returns `{"enabled":false}`. On startup, `awaiting_schedule` means the node is waiting for an active producer schedule. Once reports arrive, the graph summarizes the five most recent closed epochs. The graph incorporates a report after its epoch and a further one-epoch grace period have elapsed. Check producer coverage and corroboration before interpreting RTTs or a schedule recommendation. The advisor presents a candidate ordering for operator review. Changes to the on-chain schedule still use the chain’s governance process.
+
+`latest_reports` updates with each reporter’s most recent signed measurements during the grace period. Use `graph.nodes` and `graph.edges` for the closed-epoch summary. Direct-link loss is the fraction of sampled keepalives that timed out, expressed in basis points (100 means 1%). A propagation-only observation has no direct RTT or loss measurement. An unavailable self metric in a raw report uses the maximum value of its integer width. The graph exposes missing measurements as `null`. The monitor’s `/metrics` endpoint exposes the closed epoch, reporter coverage, and counts of verified, rejected and queue-dropped reports. Vote latency, finalizer participation and per-producer missed slots appear as unavailable until a collector can attribute them.
+
+#### `[topology.schedule_optimizer]`
+
+The read-only advisor compares the current producer order with candidate cyclic orders for 4–42 active producers. Its integer cost combines median RTT, p95 tail latency, measured loss and a penalty for hops above half a block interval. The final hop back to the starting producer counts in both rings.
+
+| Key | Default | Effect |
+| --- | ---: | --- |
+| `enabled` | `true` | Compute recommendations while the topology service is enabled. |
+| `min_improvement_bps` | `1000` | Minimum reduction in total handoff cost in basis points. The default requires a 10% reduction. Valid range is 0–10,000. |
+| `min_abs_saving_ms` | `150` | Minimum reduction in summed median RTT around the full ring, alongside the cost reduction. |
+| `hysteresis_epochs` | `6` | Consecutive evaluated epochs in which the same candidate must qualify. Minimum is 1. |
+| `schedule_cooldown_secs` | `3600` | Minimum elapsed time after an observed schedule change or an actionable recommendation before another can become actionable. |
+
+A candidate also qualifies when it cuts the worst p95 by at least 25 ms, that hop previously exceeded half a block interval, and total RTT does not increase. Both gain rules require corroborated direct RTT and loss on every hop in both rings. At least 75% of producers must have fresh reciprocal observations, and each added or removed hop must have fresh bilateral observations in the evaluated epoch. Other shared hops can use evidence from the five-epoch window. A triangle anomaly or insufficient evidence withholds the candidate.
+
+The monitor reports the candidate, its per-hop evidence, signed savings, consecutive qualifying epochs and remaining cooldown. `hold_hysteresis` and `hold_cooldown` identify the gate still pending. With the default cadence, six qualifying epochs span 12 minutes. Restarting the observer clears its local streak and cooldown history. Comparing recommendations across observers requires the same input evidence, active schedule, thresholds and observation history.
+
+The deterministic three-region simulation assigns every within-region RTT 6 ms and every cross-region RTT 110 ms. Grouping same-region handoffs reduces the synthetic cycle from 2,310 to 438 ms with 21 producers and from 4,620 to 564 ms with 42. These numbers describe summed fixture RTTs. Actual block propagation and missed slots require separate measurement on the network.
+
 ### `[http]`
 
 | Key | Type | Default | Description |
