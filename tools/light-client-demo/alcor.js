@@ -2,6 +2,7 @@ import { sampleAlcorHead, timelineProgress } from "./alcor-timeline.js";
 
 const DEFAULT_NODE = "light.alcor-test.eosrio.io";
 const DEFAULT_SOURCE = { url: `wss://${DEFAULT_NODE}/v1/chain/light_stream` };
+const DEFAULT_DISCOVERY_URL = `https://${DEFAULT_NODE}/v1/chain/get_light_stream_info`;
 const params = new URLSearchParams(location.search);
 const overrides = ["", "2"]
   .map((suffix) => ({
@@ -335,15 +336,12 @@ function showCertificate(block) {
 
 async function discoverDefaultTransport() {
   try {
-    const response = await fetch(
-      `https://${DEFAULT_NODE}/v1/chain/get_light_stream_info`,
-      {
-        signal: AbortSignal.timeout(2000),
-        cache: "no-store",
-        credentials: "omit",
-        redirect: "error",
-      },
-    );
+    const response = await fetch(DEFAULT_DISCOVERY_URL, {
+      signal: AbortSignal.timeout(2000),
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+    });
     if (!response.ok) return;
     const { webtransport_url } = await response.json();
     if (typeof webtransport_url !== "string") return;
@@ -359,6 +357,7 @@ async function discoverDefaultTransport() {
     )
       return;
     DEFAULT_SOURCE.webTransportUrl = url.href;
+    DEFAULT_SOURCE.webTransportDiscoveryUrl = DEFAULT_DISCOVERY_URL;
     if (!el("wt-url").value) el("wt-url").value = url.href;
   } catch {
     // Discovery is optional. The configured WebSocket can serve the same verified stream.

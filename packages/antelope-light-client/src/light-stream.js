@@ -50,8 +50,10 @@ function websocket(url, signal, onOpen, onFrame) {
   });
 }
 
-async function webtransport(url, signal, onOpen, onFrame) {
-  const session = new WebTransport(url);
+async function webtransport(url, signal, onOpen, onFrame, options) {
+  const session = options
+    ? new WebTransport(url, options)
+    : new WebTransport(url);
   let interrupt;
   const interrupted = new Promise((_, reject) => {
     interrupt = reject;
@@ -62,6 +64,7 @@ async function webtransport(url, signal, onOpen, onFrame) {
   let remoteClosed = false;
   let awaitingInput = false;
   let closeTimer;
+  let stopped = false;
   function endIdleRead() {
     if (remoteClosed && awaitingInput) {
       // A queued read can settle this turn. A closed transport cannot supply new input.
@@ -88,7 +91,7 @@ async function webtransport(url, signal, onOpen, onFrame) {
   }
   async function receive() {
     await readAvailable(session.ready);
-    if (signal.aborted) return;
+    if (stopped || signal.aborted) return;
     onOpen();
     const streams = session.incomingUnidirectionalStreams.getReader();
     let stream;
@@ -97,6 +100,7 @@ async function webtransport(url, signal, onOpen, onFrame) {
     } finally {
       streams.releaseLock();
     }
+    if (stopped || signal.aborted) return;
     if (!stream) throw new Error("WebTransport closed before sending headers");
     const reader = stream.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -105,7 +109,8 @@ async function webtransport(url, signal, onOpen, onFrame) {
     try {
       while (!signal.aborted) {
         const { value, done } = await readAvailable(reader.read());
-        if (done || signal.aborted) break;
+        if (stopped || signal.aborted) return;
+        if (done) break;
         const text = pending + decoder.decode(value, { stream: true });
         const lastNewline = text.lastIndexOf("\n");
         pending = text.slice(lastNewline + 1);
@@ -120,7 +125,7 @@ async function webtransport(url, signal, onOpen, onFrame) {
             await new Promise((resolve) => setTimeout(resolve, 0));
             yieldAt = performance.now() + REPLAY_SLICE_MS;
           }
-          if (signal.aborted) return;
+          if (stopped || signal.aborted) return;
           if (start > lastNewline) break;
           const end = text.indexOf("\n", start);
           onFrame(text.slice(start, end));
@@ -135,10 +140,73 @@ async function webtransport(url, signal, onOpen, onFrame) {
   try {
     await Promise.race([receive(), interrupted]);
   } finally {
+    stopped = true;
     awaitingInput = false;
     clearTimeout(closeTimer);
     signal.removeEventListener("abort", abort);
     session.close();
+  }
+}
+
+async function discoverCertificate(discoveryUrl, wt, signal) {
+  if (typeof discoveryUrl !== "string") return;
+  try {
+    const discovery = endpoint(discoveryUrl, ["https:"]);
+    if (discovery.hostname !== wt.hostname) return;
+    const response = await fetch(discovery.href, {
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      signal,
+    });
+    if (signal.aborted || !response.ok) return;
+    const {
+      webtransport_url: advertisedUrl,
+      webtransport_certificate_sha256: digest,
+    } = await response.json();
+    if (
+      typeof digest !== "string" ||
+      digest.length !== 64 ||
+      /[^0-9a-f]/.test(digest) ||
+      typeof advertisedUrl !== "string" ||
+      // Compare the full endpoint before adding the subscription's from cursor.
+      endpoint(advertisedUrl, ["https:"]).href !== wt.href
+    ) {
+      return;
+    }
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = parseInt(digest.slice(2 * i, 2 * i + 2), 16);
+    }
+    return bytes.buffer;
+  } catch {
+    // Unavailable or invalid discovery does not authorize a pinned connection.
+  }
+}
+
+async function connectWebTransport(peer, url, signal, onOpen, onFrame) {
+  let opened = false;
+  try {
+    await webtransport(
+      url,
+      signal,
+      () => {
+        opened = true;
+        onOpen();
+      },
+      onFrame,
+    );
+  } catch (error) {
+    if (opened || signal.aborted || !globalThis.WebTransport) throw error;
+    const value = await discoverCertificate(
+      peer.source.webTransportDiscoveryUrl,
+      peer.wt,
+      signal,
+    );
+    if (!value || signal.aborted) throw error;
+    await webtransport(url, signal, onOpen, onFrame, {
+      serverCertificateHashes: [{ algorithm: "sha-256", value }],
+    });
   }
 }
 
@@ -251,16 +319,14 @@ export function followLightStream({
       onStatus?.(source, "connecting", transport);
       if (closed) return;
       activity();
-      const listen = useWT ? webtransport : websocket;
-      await listen(
-        url.href,
-        controller.signal,
-        () => {
-          if (!closed && !controller.signal.aborted)
-            onStatus?.(source, "connected", transport);
-        },
-        frame,
-      );
+      const signal = controller.signal;
+      function onOpen() {
+        if (!closed && !signal.aborted)
+          onStatus?.(source, "connected", transport);
+      }
+      if (useWT)
+        await connectWebTransport(peer, url.href, signal, onOpen, frame);
+      else await websocket(url.href, signal, onOpen, frame);
     } catch (error) {
       failure = controller.signal.reason ?? error;
     } finally {
