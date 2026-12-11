@@ -6298,6 +6298,7 @@ mod tests {
         token_abi_bin: Vec<u8>,
         sample_block: SignedBlock,
         finalized: watch::Sender<u32>,
+        available_blocks: std::ops::RangeInclusive<u32>,
         sample_key: WirePublicKey,
         delay_get_info: Option<Duration>,
         /// Served by `get_account_details` instead of the default composition (PRR-064).
@@ -6399,6 +6400,7 @@ mod tests {
                 token_abi_bin,
                 sample_block: block,
                 finalized: watch::channel(99).0,
+                available_blocks: 100..=100,
                 sample_key,
                 delay_get_info: None,
                 account_details: None,
@@ -6409,21 +6411,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn light_stream_replays_waits_for_finality_and_reports_gaps() {
-        use crate::ship_server::{WsFrameReader, WsInboundMessage};
-        use tokio::io::{AsyncBufReadExt, BufReader};
+    fn upgrade_request(addr: SocketAddr, from: u32) -> String {
+        format!(
+            "GET /v1/chain/light_stream?from={from} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+    }
 
-        let service = Arc::new(MockChainService::new());
-        let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
-        config.max_concurrent_requests = 1;
-        let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
-        let addr = server.local_addr();
-        let request = format!(
-            "GET /v1/chain/light_stream?from=100 HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        );
+    async fn open_light_socket(
+        addr: SocketAddr,
+        from: u32,
+    ) -> crate::ship_server::WsFrameReader<tokio::io::BufReader<TcpStream>> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let mut peer = TcpStream::connect(addr).await.unwrap();
-        peer.write_all(request.as_bytes()).await.unwrap();
+        peer.write_all(upgrade_request(addr, from).as_bytes())
+            .await
+            .unwrap();
         let mut client = BufReader::new(peer);
         let mut headers = String::new();
         while !headers.ends_with("\r\n\r\n") {
@@ -6431,11 +6433,58 @@ mod tests {
         }
         assert!(headers.starts_with("HTTP/1.1 101"));
         assert!(headers.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
-        let mut reader = WsFrameReader::new(client, false, 1024 * 1024);
+        crate::ship_server::WsFrameReader::new(client, false, 1024 * 1024)
+    }
 
+    #[tokio::test]
+    async fn light_stream_bounds_websocket_replay_and_keeps_live_sessions_open() {
+        use crate::ship_server::WsInboundMessage;
+
+        let mut service = MockChainService::new();
+        service.available_blocks = 1..=280;
+        service.finalized.send_replace(140);
+        let service = Arc::new(service);
+        let config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
+        let mut reader = open_light_socket(server.local_addr(), 1).await;
+        for n in 1..=280 {
+            if n == 129 {
+                assert!(matches!(
+                    reader.read_message().await.unwrap(),
+                    WsInboundMessage::Close
+                ));
+                reader = open_light_socket(server.local_addr(), n).await;
+            }
+            if n > 140 {
+                service.finalized.send_replace(n);
+            }
+            let WsInboundMessage::Text(bytes) = reader.read_message().await.unwrap() else {
+                panic!("expected header {n}");
+            };
+            let frame: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(frame["data"]["block_num"], n);
+        }
+        server.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn light_stream_replays_waits_for_finality_and_reports_gaps() {
+        use crate::ship_server::WsInboundMessage;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let service = Arc::new(MockChainService::new());
+        service.finalized.send_replace(95); // A faster peer already brought the client to 99.
+        let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        config.max_concurrent_requests = 1;
+        let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
+        let addr = server.local_addr();
+        let mut reader = open_light_socket(addr, 100).await;
         // One idle subscriber has consumed its stream slot; ordinary RPC is still usable.
         let mut second = TcpStream::connect(addr).await.unwrap();
-        second.write_all(request.as_bytes()).await.unwrap();
+        second
+            .write_all(upgrade_request(addr, 100).as_bytes())
+            .await
+            .unwrap();
         let mut status = String::new();
         BufReader::new(second).read_line(&mut status).await.unwrap();
         assert!(status.starts_with("HTTP/1.1 503"));
@@ -6594,7 +6643,13 @@ mod tests {
         fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
             let id = self.sample_block.block_id().unwrap();
             match lookup {
-                BlockLookup::Num(100) => Ok(self.sample_block.clone()),
+                BlockLookup::Num(n) if self.available_blocks.contains(&n) => {
+                    let mut block = self.sample_block.clone();
+                    let mut previous = *block.signed_header.header.previous.as_bytes();
+                    previous[..4].copy_from_slice(&(n - 1).to_be_bytes());
+                    block.signed_header.header.previous = Checksum256::from_bytes(previous);
+                    Ok(block)
+                }
                 BlockLookup::Id(q) if q == id => Ok(self.sample_block.clone()),
                 other => Err(ApiError::UnknownBlock(format!("{other:?}"))),
             }

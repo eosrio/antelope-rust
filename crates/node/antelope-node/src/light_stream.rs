@@ -23,6 +23,8 @@ use crate::ship_server::{
 pub const PATH: &str = "/v1/chain/light_stream";
 /// Bound replay work per subscription even if a fast archive retains years of history.
 const MAX_REPLAY_BLOCKS: u32 = 1_000_000;
+const WS_REPLAY_FRAMES: usize = 128;
+const WS_REPLAY_BYTES: usize = 2 * 1024 * 1024;
 
 // Bound archive reads across transports. A worker retains its permit if its client disconnects.
 static ARCHIVE_READS: Semaphore = Semaphore::const_new(8);
@@ -81,11 +83,13 @@ impl LightStream {
             .ok_or_else(|| ApiError::BadRequest("finalized light stream is unavailable".into()))?;
         let tip = *finalized.borrow();
         let (next, bootstrap) = if let Some(n) = from {
-            if n == 0 || u64::from(n) > u64::from(tip) + 1 {
-                return Err(ApiError::BadRequest(format!(
-                    "invalid resume height {n} at finalized tip {tip}"
-                )));
+            if n == 0 {
+                return Err(ApiError::BadRequest(
+                    "from must be a positive block number".into(),
+                ));
             }
+            // Another operator may have advanced this client's verified cursor beyond our LIB.
+            // Leave the subscription parked on the watch until our finality catches up.
             (u64::from(n), None)
         } else {
             let source = Arc::clone(&service);
@@ -290,10 +294,26 @@ pub(crate) async fn serve_websocket(
     let publish = async {
         let result: Result<(), ApiError> = async {
             let mut stream = LightStream::open(service, upgrade.from).await?;
+            let mut replay_frames = 0;
+            let mut replay_bytes = 0usize;
             loop {
                 let frame = stream.next_frame().await?.to_string();
                 if !send(&writer, WS_OP_TEXT, frame.as_bytes(), write_timeout).await {
                     return Ok(());
+                }
+                // Classic browser WebSocket cannot backpressure a fast archival sender while
+                // the verifier is busy. A clean WS close follows all preceding messages in
+                // order, so the client can drain them before reconnecting from its verified head.
+                if stream.next <= u64::from(*stream.finalized.borrow()) {
+                    replay_frames += 1;
+                    replay_bytes += frame.len();
+                    if replay_frames >= WS_REPLAY_FRAMES || replay_bytes >= WS_REPLAY_BYTES {
+                        send(&writer, WS_OP_CLOSE, &1000u16.to_be_bytes(), write_timeout).await;
+                        return Ok(());
+                    }
+                } else {
+                    replay_frames = 0;
+                    replay_bytes = 0;
                 }
             }
         }

@@ -165,7 +165,7 @@ The zero-dependency browser verifier is published with this documentation portal
 
 The node exposes `GET /v1/chain/light_stream` as a WebSocket upgrade on its chain HTTP listener. Operators can publish that route over WSS with their existing HTTPS reverse proxy. Enable HTTP/1.1 upgrade forwarding on this path and allow long-lived connections. The optional WebTransport listener uses a separate UDP port with a browser-trusted certificate for its public hostname.
 
-A client with a trusted block at height `H` requests `/v1/chain/light_stream?from=H+1` (substitute the decimal height). The node replays available finalized headers in order and then pushes new ones as finality advances. A WebSocket message contains one JSON object. WebTransport uses the same objects as newline-delimited JSON on a server-initiated unidirectional stream.
+A client with a trusted block at height `H` requests `/v1/chain/light_stream?from=H+1` (substitute the decimal height). The node replays available finalized headers in order and then pushes new ones as finality advances. If the requested height is ahead of this operator, the subscription waits for it. During a large WebSocket replay the node closes in bounded batches so the browser can apply queued headers and reconnect at its verified cursor. A WebSocket message contains one JSON object. WebTransport uses the same objects as newline-delimited JSON on a server-initiated unidirectional stream.
 
 | Frame type | Payload |
 | --- | --- |
