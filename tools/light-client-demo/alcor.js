@@ -220,6 +220,17 @@ async function connect() {
   desiredMode = "run";
   message("Loading the Rust verifier…");
   try {
+    if (!rpcMode) {
+      el("remote-note").textContent = sources
+        .map((source) => {
+          const url = new URL(source.url);
+          if (!["ws:", "wss:"].includes(url.protocol)) {
+            throw new Error("Use a ws:// or wss:// stream URL.");
+          }
+          return url.host;
+        })
+        .join(" · ");
+    }
     const current = new Worker(new URL("./alcor-worker.js", import.meta.url), {
       type: "module",
     });
@@ -260,9 +271,6 @@ el("wt-url-2").value = sources[1]?.webTransportUrl ?? "";
 if (!rpcMode) {
   el("source-name").textContent = "antelope-node light stream";
   el("remote-label").textContent = "Connected streams";
-  el("remote-note").textContent = sources
-    .map((source) => new URL(source.url).host)
-    .join(" · ");
 }
 
 void connect();

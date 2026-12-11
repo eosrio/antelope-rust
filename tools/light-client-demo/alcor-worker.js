@@ -183,11 +183,11 @@ function stream(session) {
 }
 
 async function poll(session) {
-  const signal = AbortSignal.any([
-    session.controller.signal,
-    AbortSignal.timeout(15000),
-  ]);
   try {
+    const signal = AbortSignal.any([
+      session.controller.signal,
+      AbortSignal.timeout(15000),
+    ]);
     if (
       Date.now() - sampledAt > 4000 ||
       (session.mode === "step" && head >= remoteHead)
