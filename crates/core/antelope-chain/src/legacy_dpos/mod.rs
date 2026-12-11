@@ -1,12 +1,12 @@
 //! Authenticated pre-Savanna DPoS header replay, starting at Spring block 1.
 //!
 //! Each state describes one fork head. Applying a block returns its child without changing
-//! the parent. The caller handles transaction execution and routes the first Savanna
-//! transition block to the transition validator.
+//! the parent. [`LegacyReplayState`] also executes the block and verifies the Savanna handoff.
 
 mod confirmations;
 mod preactivation;
 mod proposal;
+mod replay;
 mod schedule;
 mod signing;
 
@@ -28,6 +28,7 @@ pub use confirmations::ConfirmationError;
 use confirmations::LegacyDposConfirmations;
 pub use preactivation::PreactivationError;
 pub use proposal::{LegacyScheduleProposal, ProposalError};
+pub use replay::{LegacyReplayState, VerifiedSavannaHandoff};
 pub use schedule::ScheduleError;
 pub use signing::LegacySigningError;
 
@@ -186,6 +187,16 @@ impl LegacyDposState {
         registry: &FeatureSet,
         execution: LegacyExecutionContext<'_>,
     ) -> Result<Self, LegacyDposError> {
+        self.authenticate_block(block, registry, execution, false)
+    }
+
+    fn authenticate_block(
+        &self,
+        block: &SignedBlock,
+        registry: &FeatureSet,
+        execution: LegacyExecutionContext<'_>,
+        transitioning: bool,
+    ) -> Result<Self, LegacyDposError> {
         let header = &block.signed_header.header;
         if header.previous != self.id {
             return Err(LegacyDposError::Previous(self.id));
@@ -207,7 +218,11 @@ impl LegacyDposState {
         let wtmsig = self
             .activated
             .contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
-        let parsed = schedule::parse_header(header, self.active.version, wtmsig)?;
+        let parsed = if transitioning {
+            schedule::parse_transition_header(header, self.active.version, wtmsig)?
+        } else {
+            schedule::parse_header(header, self.active.version, wtmsig)?
+        };
         verify_block_transaction_mroot(block)?;
         let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
         let (confirmations, promoted) = self.confirmations.advance(

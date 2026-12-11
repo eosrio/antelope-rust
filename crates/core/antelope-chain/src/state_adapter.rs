@@ -6,12 +6,13 @@ use antelope_primitives::{
     ProducerAuthority, Transaction, WirePublicKey, WireWebAuthnPublicKey,
 };
 use antelope_state::backend::FinalizedBackend;
-use antelope_state::keys::{encode_permission_key, encode_u64_key};
+use antelope_state::keys::{decode_u64_key, encode_permission_key, encode_u64_key};
 use antelope_state::ram::{
     BILLABLE_SIZE_KEY_WEIGHT, BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LEVEL_WEIGHT,
-    BILLABLE_SIZE_WAIT_WEIGHT, OVERHEAD_PER_ACCOUNT_RAM_BYTES,
+    BILLABLE_SIZE_WAIT_WEIGHT, OVERHEAD_PER_ACCOUNT_RAM_BYTES, generated_trx_billable_size,
 };
 use antelope_state::state::ChainState;
+use antelope_state::store::StateError;
 use antelope_state::tables::StorageSlot;
 use antelope_state::types::{
     ActivatedProtocolFeature, Authority as StateAuthority, ChainConfig, ElasticLimitParameters,
@@ -1486,10 +1487,13 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
     }
 
     if !activations.is_empty() {
+        use crate::features::ProtocolFeature;
+
         ps.preactivated_protocol_features.clear();
         let alcor_mldsa_digest = crate::features::alcor_mldsa_verify_feature_digest();
         let alcor_mldsa_enabled =
             features.has_custom_feature(crate::features::ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
+        let mut wasm_mask = 0;
         for digest in activations {
             ps.activated_protocol_features
                 .push(ActivatedProtocolFeature {
@@ -1502,10 +1506,87 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
                     "mldsa_verify",
                 );
             }
+            if let Some(feature) = ProtocolFeature::from_default_digest(digest) {
+                wasm_mask |= feature.wasm_mask_bit();
+                match feature {
+                    ProtocolFeature::WebauthnKey => {
+                        ps.num_supported_key_types = ps.num_supported_key_types.max(3);
+                    }
+                    ProtocolFeature::ReplaceDeferred => {
+                        apply_deferred_ram_corrections(state, block_num)?
+                    }
+                    ProtocolFeature::DisableDeferredTrxsStage2 => {
+                        remove_all_deferred_transactions(state, block_num)?
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // An empty list is the existing snapshot fallback; legacy genesis supplies
+        // the explicit genesis whitelist. Add newly enabled imports without removing old ones.
+        if wasm_mask != 0 && !ps.whitelisted_intrinsics.is_empty() {
+            for intrinsic in antelope_wasm_frontend::whitelisted_intrinsics_for_mask(wasm_mask) {
+                if !ps
+                    .whitelisted_intrinsics
+                    .iter()
+                    .any(|name| name == intrinsic)
+                {
+                    ps.whitelisted_intrinsics.push(intrinsic.to_owned());
+                }
+            }
         }
         state.put_protocol_state(&ps)?;
     }
 
+    Ok(())
+}
+
+fn apply_deferred_ram_corrections<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut accounts = Vec::new();
+    state.for_each_merged_in_slot(StorageSlot::AccountRamCorrection, |key, _| {
+        let name = decode_u64_key(key)
+            .ok_or_else(|| StateError::InvalidOperation("invalid RAM correction key".into()))?;
+        accounts.push(name);
+        Ok(())
+    })?;
+    for name in accounts {
+        let row = state
+            .get_account_ram_correction(name)?
+            .expect("visited live correction");
+        let usage = state
+            .get_resource_usage(name)?
+            .map_or(0, |row| row.ram_usage);
+        let refund = row.ram_correction.min(usage);
+        add_pending_ram_usage(state, Name::from_raw(name), -(refund as i64), block_num)?;
+        state.delete_slot(StorageSlot::AccountRamCorrection, &encode_u64_key(name))?;
+    }
+    Ok(())
+}
+
+fn remove_all_deferred_transactions<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut ids: Vec<[u8; 32]> = Vec::new();
+    state.for_each_merged_in_slot(StorageSlot::GeneratedTransaction, |key, _| {
+        let id = key.try_into().map_err(|_| {
+            StateError::InvalidOperation("invalid generated transaction key".into())
+        })?;
+        ids.push(id);
+        Ok(())
+    })?;
+    for id in ids {
+        let row = state
+            .get_generated_transaction(&id)?
+            .expect("visited live transaction");
+        let payer = Name::from_raw(row.payer);
+        let refund = generated_trx_billable_size(row.packed_trx.len());
+        add_pending_ram_usage(state, payer, -(refund as i64), block_num)?;
+        state.delete_generated_transaction(&id)?;
+    }
     Ok(())
 }
 
@@ -1760,6 +1841,113 @@ mod tests {
 
     use super::*;
     use crate::authority::{AuthCheckConfig, check_actions_authorization};
+
+    #[test]
+    fn activating_deferred_features_refunds_legacy_ram() {
+        use antelope_state::types::{
+            AccountRamCorrectionRow, GeneratedTransactionRow, ProtocolStateRow,
+        };
+
+        use crate::features::{FeatureSet, ProtocolFeature};
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let empty_usage = UsageAccumulator {
+            last_ordinal: 0,
+            value_ex: 0,
+            consumed: 0,
+        };
+        for (payer, ram_usage) in [(alice, 90), (bob, 0)] {
+            state
+                .put_resource_usage(&ResourceUsageRow {
+                    owner: payer.as_u64(),
+                    net_usage: empty_usage,
+                    cpu_usage: empty_usage,
+                    ram_usage,
+                })
+                .unwrap();
+        }
+        state
+            .put_account_ram_correction(&AccountRamCorrectionRow {
+                name: alice.as_u64(),
+                ram_correction: 110,
+            })
+            .unwrap();
+        let deferred = GeneratedTransactionRow {
+            trx_id: [4; 32],
+            sender: alice.as_u64(),
+            sender_id: 7,
+            payer: bob.as_u64(),
+            delay_until: 10,
+            expiration: 20,
+            published: 0,
+            packed_trx: vec![0; 10],
+        };
+        let refund = generated_trx_billable_size(deferred.packed_trx.len());
+        add_pending_ram_usage(&mut state, bob, refund as i64 + 50, 1).unwrap();
+        state.put_generated_transaction(&deferred).unwrap();
+        let replace = ProtocolFeature::ReplaceDeferred.default_digest();
+        state
+            .put_protocol_state(&ProtocolStateRow {
+                activated_protocol_features: vec![],
+                preactivated_protocol_features: vec![replace.0],
+                whitelisted_intrinsics: vec![],
+                num_supported_key_types: 2,
+            })
+            .unwrap();
+        let mut features = FeatureSet::empty();
+        apply_protocol_feature_activations_checked(&mut state, &features, &[replace], 2).unwrap();
+        assert_eq!(
+            state
+                .get_resource_usage(alice.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            0
+        );
+        assert!(
+            state
+                .get_account_ram_correction(alice.as_u64())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .get_resource_usage(bob.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            refund + 50
+        );
+
+        features.activate_digest_at(replace, 2);
+        let mut ps = state.get_protocol_state().unwrap().unwrap();
+        let disable = ProtocolFeature::DisableDeferredTrxsStage2.default_digest();
+        ps.preactivated_protocol_features.push(disable.0);
+        state.put_protocol_state(&ps).unwrap();
+        apply_protocol_feature_activations_checked(&mut state, &features, &[disable], 3).unwrap();
+        assert_eq!(
+            state
+                .get_resource_usage(bob.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            50
+        );
+        assert!(
+            state
+                .get_generated_transaction(&deferred.trx_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .get_generated_transaction_by_sender_id(deferred.sender, deferred.sender_id)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn state_permission_lookup_and_producers_authority_update() {

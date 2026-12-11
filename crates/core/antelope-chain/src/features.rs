@@ -320,6 +320,31 @@ impl ProtocolFeature {
         }
     }
 
+    /// Spring WASM imports added when this builtin activates (zero if none).
+    #[must_use]
+    pub const fn wasm_mask_bit(self) -> u32 {
+        use antelope_wasm_frontend::{
+            FEAT_ACTION_RETURN_VALUE, FEAT_BLOCKCHAIN_PARAMETERS, FEAT_BLS_PRIMITIVES,
+            FEAT_CONFIGURABLE_WASM_LIMITS, FEAT_CRYPTO_PRIMITIVES, FEAT_GET_BLOCK_NUM,
+            FEAT_GET_CODE_HASH, FEAT_GET_SENDER, FEAT_PREACTIVATE, FEAT_SAVANNA,
+            FEAT_WTMSIG_BLOCK_SIGNATURES,
+        };
+        match self {
+            Self::PreactivateFeature => FEAT_PREACTIVATE,
+            Self::GetSender => FEAT_GET_SENDER,
+            Self::WtmsigBlockSignatures => FEAT_WTMSIG_BLOCK_SIGNATURES,
+            Self::ActionReturnValue => FEAT_ACTION_RETURN_VALUE,
+            Self::ConfigurableWasmLimits => FEAT_CONFIGURABLE_WASM_LIMITS,
+            Self::BlockchainParameters => FEAT_BLOCKCHAIN_PARAMETERS,
+            Self::GetCodeHash => FEAT_GET_CODE_HASH,
+            Self::GetBlockNum => FEAT_GET_BLOCK_NUM,
+            Self::CryptoPrimitives => FEAT_CRYPTO_PRIMITIVES,
+            Self::BlsPrimitives => FEAT_BLS_PRIMITIVES,
+            Self::Savanna => FEAT_SAVANNA,
+            _ => 0,
+        }
+    }
+
     /// Returns the exact 32-byte Spring `description_digest` from
     /// `libraries/chain/protocol_feature_manager.cpp:17-366`.
     #[must_use]

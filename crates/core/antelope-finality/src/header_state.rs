@@ -406,6 +406,107 @@ impl SavannaBlockHeaderState {
         Self::from_bootstrap(bootstrap)
     }
 
+    /// Advances IF-genesis or transitional state with a legacy-format transitional header.
+    ///
+    /// The caller must first authenticate the header and legacy producer signatures, transaction
+    /// receipt root, feature activations, and executed action receipts using legacy chain state.
+    /// `activated_protocol_features` is that branch's authenticated set through this block.
+    /// This does not verify Savanna signatures or treat the legacy action root as a finality root.
+    pub fn advance_authenticated_transition(
+        &self,
+        header: &BlockHeader,
+        activated_protocol_features: &BTreeSet<Checksum256>,
+    ) -> Result<Self, FinalityError> {
+        if self.header.is_proper_svnn_block() || header.is_proper_svnn_block() {
+            return Err(FinalityError::InvalidTransition {
+                reason: "authenticated transition cannot follow or accept a Proper Savanna block",
+            });
+        }
+        let block_num = header.block_num();
+        if header.previous != self.block_id || self.block_num().checked_add(1) != Some(block_num) {
+            return Err(FinalityError::InvalidLinkage {
+                expected_previous: self.block_id,
+                actual_previous: header.previous,
+            });
+        }
+        if header.timestamp <= self.timestamp() {
+            return Err(FinalityError::InvalidTimestamp {
+                prev_slot: self.timestamp(),
+                block_slot: header.timestamp,
+            });
+        }
+
+        // The legacy verifier has already checked ordering, uniqueness, and other extensions.
+        let extension = header.extract_finality_extension()?.ok_or_else(|| {
+            FinalityError::InvalidExtension {
+                block_num,
+                reason: "transitional block missing FinalityExtension".into(),
+            }
+        })?;
+        if extension.new_finalizer_policy_diff.is_some()
+            || extension.new_proposer_policy_diff.is_some()
+        {
+            return Err(FinalityError::InvalidExtension {
+                block_num,
+                reason: "transitional block after IF genesis cannot contain policy diffs".into(),
+            });
+        }
+        let claim = QcClaim::from(extension.qc_claim);
+        if claim.is_strong
+            || claim != self.latest_qc_claim()
+            || !self.core.is_genesis_block_num(claim.block_num)
+            || claim != self.extract_prev_qc_claim()?
+        {
+            return Err(FinalityError::InvalidQcClaim {
+                block_num,
+                reason: "transitional block must repeat the parent block's weak IF-genesis claim"
+                    .into(),
+            });
+        }
+        if self.latest_proposed_proposer_policy.is_some()
+            || self.latest_pending_proposer_policy.is_some()
+            || !self.proposed_finalizer_policies.is_empty()
+            || self.pending_finalizer_policy.is_some()
+            || self.latest_qc_claim_block_active_finalizer_policy.is_some()
+        {
+            return Err(FinalityError::InvalidTransition {
+                reason: "authenticated transition requires unchanged IF-genesis policies",
+            });
+        }
+
+        // Spring's finish_next advances the core with the parent's cached digest. There are
+        // no policies to promote before the first Proper Savanna block.
+        let core = self.core.next(self.make_block_ref(), claim)?;
+        let mut next = Self {
+            block_id: header.block_id()?,
+            header: header.clone(),
+            activated_protocol_features: if activated_protocol_features
+                == self.activated_protocol_features()
+            {
+                Arc::clone(&self.activated_protocol_features)
+            } else {
+                Arc::new(activated_protocol_features.clone())
+            },
+            core,
+            active_finalizer_policy: Arc::clone(&self.active_finalizer_policy),
+            active_proposer_policy: Arc::clone(&self.active_proposer_policy),
+            latest_proposed_proposer_policy: None,
+            latest_pending_proposer_policy: None,
+            proposed_finalizer_policies: Vec::new(),
+            pending_finalizer_policy: None,
+            latest_qc_claim_block_active_finalizer_policy: None,
+            finalizer_policy_generation: self.finalizer_policy_generation,
+            last_pending_finalizer_policy_digest: self.last_pending_finalizer_policy_digest,
+            last_pending_finalizer_policy_start_timestamp: self
+                .last_pending_finalizer_policy_start_timestamp,
+            strong_digest: Checksum256::ZERO,
+            weak_digest: [0; 36],
+        };
+        next.strong_digest = next.compute_finality_digest()?;
+        next.weak_digest = savanna_weak_digest(&next.strong_digest);
+        Ok(next)
+    }
+
     /// Returns the canonical block ID of this state's block.
     #[must_use]
     pub const fn block_id(&self) -> Checksum256 {
