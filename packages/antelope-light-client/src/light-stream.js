@@ -1,5 +1,6 @@
 // Browser ESM. This module carries headers to a caller-owned, checkpointed verifier.
 const MAX_FRAME = 2 * 1024 * 1024;
+const REPLAY_SLICE_MS = 16;
 
 class StreamDataError extends Error {}
 
@@ -51,16 +52,48 @@ function websocket(url, signal, onOpen, onFrame) {
 
 async function webtransport(url, signal, onOpen, onFrame) {
   const session = new WebTransport(url);
-  const close = () => session.close();
-  signal.addEventListener("abort", close, { once: true });
+  let interrupt;
+  const interrupted = new Promise((_, reject) => {
+    interrupt = reject;
+  });
+  const abort = () => interrupt(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+
+  let remoteClosed = false;
+  let awaitingInput = false;
+  let closeTimer;
+  function endIdleRead() {
+    if (remoteClosed && awaitingInput) {
+      // A queued read can settle this turn. A closed transport cannot supply new input.
+      closeTimer = setTimeout(
+        () => interrupt(new Error("WebTransport closed")),
+        0,
+      );
+    }
+  }
+  session.closed.then(() => {
+    remoteClosed = true;
+    endIdleRead();
+  }, interrupt);
+
+  async function readAvailable(operation) {
+    awaitingInput = true;
+    endIdleRead();
+    try {
+      return await operation;
+    } finally {
+      awaitingInput = false;
+      clearTimeout(closeTimer);
+    }
+  }
   async function receive() {
-    await session.ready;
+    await readAvailable(session.ready);
     if (signal.aborted) return;
     onOpen();
     const streams = session.incomingUnidirectionalStreams.getReader();
     let stream;
     try {
-      stream = (await streams.read()).value;
+      stream = (await readAvailable(streams.read())).value;
     } finally {
       streams.releaseLock();
     }
@@ -68,19 +101,30 @@ async function webtransport(url, signal, onOpen, onFrame) {
     const reader = stream.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let pending = "";
+    let yieldAt = performance.now() + REPLAY_SLICE_MS;
     try {
       while (!signal.aborted) {
-        const { value, done } = await reader.read();
+        const { value, done } = await readAvailable(reader.read());
         if (done || signal.aborted) break;
-        const lines = (pending + decoder.decode(value, { stream: true })).split(
-          "\n",
-        );
-        pending = lines.pop();
+        const text = pending + decoder.decode(value, { stream: true });
+        const lastNewline = text.lastIndexOf("\n");
+        pending = text.slice(lastNewline + 1);
         if (pending.length > MAX_FRAME)
           throw new Error("Oversized stream frame");
-        for (const line of lines) {
-          if (signal.aborted) break;
-          onFrame(line);
+
+        let start = 0;
+        for (;;) {
+          // A buffered read resolves as a microtask. Yield to a task so a worker
+          // can receive Pause even across a continuous run of buffered chunks.
+          if (performance.now() >= yieldAt) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            yieldAt = performance.now() + REPLAY_SLICE_MS;
+          }
+          if (signal.aborted) return;
+          if (start > lastNewline) break;
+          const end = text.indexOf("\n", start);
+          onFrame(text.slice(start, end));
+          start = end + 1;
         }
       }
       throw new Error("WebTransport header stream closed");
@@ -89,15 +133,12 @@ async function webtransport(url, signal, onOpen, onFrame) {
     }
   }
   try {
-    await Promise.race([
-      receive(),
-      session.closed.then(() => {
-        throw new Error("WebTransport closed");
-      }),
-    ]);
+    await Promise.race([receive(), interrupted]);
   } finally {
-    signal.removeEventListener("abort", close);
-    close();
+    awaitingInput = false;
+    clearTimeout(closeTimer);
+    signal.removeEventListener("abort", abort);
+    session.close();
   }
 }
 

@@ -288,3 +288,154 @@ test("malformed frames trigger retry backoff even when followed by normal close"
   expect(attempts).toBe(2);
   expect(states.filter((s) => s === "retrying")).toHaveLength(1);
 });
+
+test.each([1, 128])(
+  "a timer can close a WebTransport replay with %i headers per buffered chunk",
+  async (chunkSize) => {
+    const frames = Array.from(
+      { length: 128 },
+      (_, i) =>
+        JSON.stringify({
+          type: "header",
+          data: {
+            block_num: i + 1,
+            signed_block_header: {
+              previous: i.toString(16).padStart(8, "0") + "0".repeat(56),
+            },
+          },
+        }) + "\n",
+    );
+    const chunks = [];
+    const encoder = new TextEncoder();
+    for (let i = 0; i < frames.length; i += chunkSize) {
+      chunks.push(encoder.encode(frames.slice(i, i + chunkSize).join("")));
+    }
+    replaceWebTransport(
+      class {
+        ready = Promise.resolve();
+        closed = new Promise(() => {});
+        incomingUnidirectionalStreams = ReadableStream.from([
+          ReadableStream.from(chunks),
+        ]);
+        close() {}
+      },
+    );
+    let head = 0;
+    const paused = Promise.withResolvers();
+    const stream = listen({
+      sources: [
+        {
+          transport: "webtransport",
+          url: "https://example.invalid/v1/chain/light_stream",
+        },
+      ],
+      getHead: () => head,
+      applyHeader(header) {
+        head = header.block_num;
+        if (head === 1) {
+          setTimeout(() => {
+            stream.close();
+            paused.resolve(head);
+          }, 0);
+          // One expensive but synchronous verification while Pause is waiting.
+          Bun.sleepSync(24);
+        }
+        return { block_num: head };
+      },
+    });
+    const stoppedAt = await paused.promise;
+    expect(stoppedAt).toBeGreaterThan(0);
+    expect(stoppedAt).toBeLessThan(frames.length);
+    await Bun.sleep(10);
+    expect(head).toBe(stoppedAt);
+  },
+);
+
+test("clean WebTransport close drains buffered headers before WebSocket resumes", async () => {
+  const ended = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const fallback = [];
+  const seen = [];
+  // One chunk is being decoded when the session closes. Another is already readable.
+  const chunks = [[101, 102], [103]].map((group) =>
+    new TextEncoder().encode(group.map((n) => frame(n) + "\n").join("")),
+  );
+  replaceWebTransport(
+    class {
+      ready = Promise.resolve();
+      closed = ended.promise;
+      incomingUnidirectionalStreams = ReadableStream.from([
+        ReadableStream.from(chunks),
+      ]);
+      close() {}
+    },
+  );
+  const source = serve((socket) => {
+    fallback.push(socket.data.from);
+    for (let n = socket.data.from; n <= 104; n++) socket.send(frame(n));
+  });
+  const local = verifier();
+  const stream = listen({
+    sources: [
+      {
+        ...source,
+        webTransportUrl: "https://example.invalid/v1/chain/light_stream",
+      },
+    ],
+    ...local,
+    onVerified(summary) {
+      seen.push(summary.block_num);
+      if (summary.block_num === 101) {
+        ended.resolve({});
+        Bun.sleepSync(24); // The scheduled replay yield occurs before header 102.
+      }
+      if (summary.block_num === 104) {
+        stream.close();
+        finished.resolve();
+      }
+    },
+  });
+  await finished.promise;
+  expect(seen).toEqual([101, 102, 103, 104]);
+  expect(fallback).toEqual([104]);
+});
+
+test.each(["handshake", "incoming stream", "first header", "local timeout"])(
+  "an idle WebTransport %s releases the connection for WebSocket fallback",
+  async (stage) => {
+    const never = new Promise(() => {});
+    replaceWebTransport(
+      class {
+        ready = stage === "handshake" ? never : Promise.resolve();
+        closed = stage === "local timeout" ? never : Bun.sleep(5);
+        incomingUnidirectionalStreams =
+          stage === "incoming stream"
+            ? new ReadableStream()
+            : ReadableStream.from([new ReadableStream()]);
+        close() {}
+      },
+    );
+    const fallback = [];
+    const source = serve((socket) => {
+      fallback.push(socket.data.from);
+      socket.send(frame(101));
+    });
+    const finished = Promise.withResolvers();
+    const stream = listen({
+      sources: [
+        {
+          ...source,
+          webTransportUrl: "https://example.invalid/v1/chain/light_stream",
+        },
+      ],
+      ...verifier(),
+      idleTimeoutMs: stage === "local timeout" ? 50 : 60000,
+      onVerified() {
+        stream.close();
+        finished.resolve();
+      },
+    });
+    await finished.promise;
+    expect(fallback).toEqual([101]);
+  },
+);
