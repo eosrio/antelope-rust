@@ -3803,17 +3803,15 @@ fn handle_get_raw_abi(
     };
 
     let raw = service.get_raw_code_and_abi(account)?;
-    let abi_hash = if raw.abi.is_empty() {
-        Checksum256::ZERO
-    } else {
-        sha256(&raw.abi)
-    };
+    // Spring hashes the ABI bytes even when there are none and sends them (as `""`) unless
+    // the caller already holds that hash.
+    let abi_hash = sha256(&raw.abi);
 
     let mut out = Map::new();
     out.insert("account_name".into(), json!(raw.account_name.to_string()));
     out.insert("code_hash".into(), json!(raw.code_hash.to_string()));
     out.insert("abi_hash".into(), json!(abi_hash.to_string()));
-    if expected_hash != Some(abi_hash) && !raw.abi.is_empty() {
+    if expected_hash != Some(abi_hash) {
         out.insert("abi".into(), json!(BASE64_STANDARD.encode(&raw.abi)));
     }
     Ok((200, Value::Object(out)))
@@ -4315,11 +4313,9 @@ fn handle_get_activated_protocol_features(
         .activated_protocol_features
         .iter()
         .map(|f| {
-            let deps: Vec<Value> = f
-                .dependencies
-                .iter()
-                .map(|d| Value::String(d.to_string()))
-                .collect();
+            // Spring keeps dependencies in a `flat_set`, so they print in ascending order.
+            let mut deps: Vec<String> = f.dependencies.iter().map(ToString::to_string).collect();
+            deps.sort_unstable();
             let specs: Vec<Value> = f
                 .specification
                 .iter()

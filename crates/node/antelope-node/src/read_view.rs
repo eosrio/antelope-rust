@@ -832,7 +832,9 @@ pub fn query_table_by_scope<B: FinalizedBackend>(
             .map_err(state_err)?
     };
 
-    let mut scanned: u64 = 0;
+    // Spring (`chain_plugin.cpp`, `get_table_by_scope`) counts `limit` over every index entry
+    // it walks, including entries of other tables that the `table` filter skips.
+    let mut walked: usize = 0;
     while let Some((key, val)) = cursor {
         let in_bounds = if req.reverse {
             key.as_slice() >= start_key.as_slice()
@@ -844,20 +846,20 @@ pub fn query_table_by_scope<B: FinalizedBackend>(
         }
 
         let row = decode_table_id_bytes(&val)?;
-        // Enforce the deadline periodically even across non-matching `table` rows so a
-        // filter matching zero rows cannot cause an unbounded scan over millions of scopes.
-        if (scanned & 0x3f) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+        if walked >= limit {
             more = row.scope.to_string();
             break;
         }
-        scanned += 1;
+        // Enforce the deadline periodically even across non-matching `table` rows so a
+        // filter matching zero rows cannot cause an unbounded scan over millions of scopes.
+        if (walked & 0x3f) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            more = row.scope.to_string();
+            break;
+        }
+        walked += 1;
 
         let matches_table = req.table.is_none_or(|t| row.table == t);
         if matches_table {
-            if rows.len() >= limit {
-                more = row.scope.to_string();
-                break;
-            }
             if !rows.is_empty() && deadline.is_some_and(|d| Instant::now() >= d) {
                 more = row.scope.to_string();
                 break;
