@@ -89,8 +89,9 @@ use crate::state_adapter::{
     add_transaction_resource_usage, apply_protocol_feature_activations_checked,
     compute_account_cpu_limit_with_row, process_account_limit_updates,
     process_block_resource_usage, record_input_transaction, sync_resource_limits_block_parameters,
-    update_producers_authority, validate_and_bill_transaction_resources_cached,
-    validate_referenced_accounts, validate_transaction_expiration, validate_transaction_tapos,
+    update_account_usage, update_producers_authority,
+    validate_and_bill_transaction_resources_cached, validate_referenced_accounts,
+    validate_transaction_expiration, validate_transaction_tapos,
     verify_account_ram_usage_with_pending,
 };
 use crate::trx::{
@@ -6056,6 +6057,21 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     let mut proposals = TxPolicyProposals::default();
     let mut tx_pending_limits: BTreeMap<u64, antelope_state::types::ResourceLimitsRow> =
         BTreeMap::new();
+
+    // Spring `transaction_context::init` (`transaction_context.cpp:171-185`) decays the billed
+    // accounts' usage before any action runs; SHiP row order depends on this write.
+    if !read_only && let Some(rl_cfg) = env.rl_config(state)? {
+        let only_bill_first = env
+            .features
+            .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer);
+        update_account_usage(
+            state,
+            &rl_cfg,
+            &collect_billed_accounts(trx, only_bill_first),
+            env.pending_slot.as_u32(),
+            env.block_num,
+        )?;
+    }
 
     // 1. Execute pre-scheduled context-free actions first (ordinals `1..=cfa_len`).
     for (idx, act) in trx.context_free_actions.iter().enumerate() {
