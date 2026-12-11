@@ -321,6 +321,15 @@ impl AbiSchema {
                 }
                 return;
             }
+            // `rs_abieos` prints `time_point_sec` with `.000`; Spring prints whole seconds.
+            "time_point_sec" => {
+                if let Value::String(t) = value
+                    && let Some(whole) = t.strip_suffix(".000")
+                {
+                    *t = whole.to_owned();
+                }
+                return;
+            }
             // `rs_abieos` prints Alcor `EM` keys as `PUB_EM_0x` + the compressed point;
             // alcor-chain's Spring prints the uncompressed point without `0x`.
             "public_key" => {
@@ -346,7 +355,6 @@ impl AbiSchema {
             | "varuint32"
             | "varint32"
             | "time_point"
-            | "time_point_sec"
             | "block_timestamp"
             | "block_timestamp_type"
             | "name"
@@ -955,6 +963,59 @@ mod tests {
         assert_eq!(
             eos_val["choice"],
             serde_json::json!(["block_timestamp_type", "2004-11-06T05:07:15.500"])
+        );
+    }
+
+    /// `time_point_sec` and Alcor `EM` / `ED` keys print the way alcor-chain's Spring prints
+    /// them (values from Alcor Testnet: `tvpqauth1111::exec`, accounts `loademaaaaag` /
+    /// `loadedaaaaad`).
+    #[test]
+    fn time_point_sec_and_alcor_keys_match_spring() {
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "types": [],
+                "structs": [
+                    { "name": "row", "base": "", "fields": [
+                        { "name": "expiration", "type": "time_point_sec" },
+                        { "name": "em", "type": "public_key" },
+                        { "name": "ed", "type": "public_key" }
+                    ]}
+                ],
+                "actions": [],
+                "tables": [],
+                "ricardian_clauses": [],
+                "error_messages": [],
+                "abi_extensions": [],
+                "variants": []
+            }"#,
+        );
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&1_796_833_969_u32.to_le_bytes()); // 2026-12-09T16:32:49
+        bin.push(3); // EM
+        bin.extend_from_slice(
+            &hex::decode("02fc1c4b9cb3cb694770ab124ad378d61ece3c56d0e1945fb4d226950bedbc3d57")
+                .unwrap(),
+        );
+        bin.push(4); // ED
+        bin.extend_from_slice(
+            &hex::decode("093b617623949355f5399796e308add75c032c71fb448560d140801c471fbec3")
+                .unwrap(),
+        );
+
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("keys"), || Some(abi)).unwrap().unwrap();
+        let val = bin_to_json_value(entry, "row", &bin, &cancel).unwrap();
+
+        assert_eq!(val["expiration"], "2026-12-09T16:32:49");
+        assert_eq!(
+            val["em"],
+            "PUB_EM_04fc1c4b9cb3cb694770ab124ad378d61ece3c56d0e1945fb4d226950bedbc3d57c2aa5c3f14a6a2b8d1b8d9ab80b3fc6f11f65785281d3a3868568c2c5105f084"
+        );
+        assert_eq!(
+            val["ed"],
+            "PUB_ED_d3BnJPPEyCfyBakQ2tUYbZuxEAaut2mt2VBD3AHCtMx"
         );
     }
 

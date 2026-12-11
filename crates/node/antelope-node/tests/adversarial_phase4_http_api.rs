@@ -547,8 +547,10 @@ async fn http_api_spring_endpoints_real_golden_block_state_and_abieos_roundtrip(
     let raw_blk_v: Value = raw_blk_resp.json().await.unwrap();
     assert_eq!(raw_blk_v["block_num"], GOLDEN_BLOCK_129_NUM);
     assert_eq!(raw_blk_v["id"], blk129["id"]);
+    // Spring prints the receipt's `trx` variant as `[1, packed_transaction]`.
+    assert_eq!(raw_blk_v["transactions"][0]["trx"][0], 1);
     assert!(
-        raw_blk_v["transactions"][0]["trx"]["packed_trx"]
+        raw_blk_v["transactions"][0]["trx"][1]["packed_trx"]
             .as_str()
             .is_some_and(|s| !s.is_empty()),
         "Spring get_raw_block must return unexploded packed_trx hex: {raw_blk_v}"

@@ -5324,6 +5324,9 @@ fn format_transaction_receipt(
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Value, ApiError> {
     let trx_val = match &receipt.trx {
+        // `get_raw_block` prints `signed_block` through `fc::variant`, which writes the
+        // receipt's `std::variant<transaction_id_type, packed_transaction>` as `[index, value]`.
+        TransactionReceiptTrx::Id(id) if raw => json!([0, id.to_string()]),
         TransactionReceiptTrx::Id(id) => Value::String(id.to_string()),
         TransactionReceiptTrx::Packed(pt) => {
             let mut sigs = Vec::with_capacity(pt.signatures.len());
@@ -5331,12 +5334,12 @@ fn format_transaction_receipt(
                 sigs.push(Value::String(format_wire_signature(s)?));
             }
             if raw {
-                json!({
+                json!([1, {
                     "signatures": sigs,
                     "compression": format_compression(pt.compression),
                     "packed_context_free_data": hex::encode(&pt.packed_context_free_data),
                     "packed_trx": hex::encode(&pt.packed_trx),
-                })
+                }])
             } else {
                 let id_str = pt
                     .id()
@@ -5393,7 +5396,7 @@ fn format_transaction_json(trx: &Transaction, abi_cache: &mut AbiCache<'_>) -> V
         .iter()
         .map(|a| format_action_json(a, abi_cache))
         .collect();
-    json!({
+    let mut out = json!({
         "expiration": format_time_point_sec(trx.header.expiration),
         "ref_block_num": trx.header.ref_block_num,
         "ref_block_prefix": trx.header.ref_block_prefix,
@@ -5402,8 +5405,26 @@ fn format_transaction_json(trx: &Transaction, abi_cache: &mut AbiCache<'_>) -> V
         "delay_sec": trx.header.delay_sec.0,
         "context_free_actions": cf_actions,
         "actions": actions,
-        "transaction_extensions": format_extensions_json(&trx.transaction_extensions),
-    })
+    });
+    if let Some(generation) = deferred_transaction_generation_json(&trx.transaction_extensions) {
+        out["deferred_transaction_generation"] = generation;
+    }
+    out
+}
+
+/// Spring's `abi_serializer` prints a transaction without its raw `transaction_extensions`;
+/// only `deferred_transaction_generation_context` (extension 0) is decoded and printed
+/// (`abi_serializer.hpp`, `add(..., const transaction&, ...)`).
+fn deferred_transaction_generation_json(exts: &[Extension]) -> Option<Value> {
+    let data = &exts.iter().find(|e| e.kind == 0)?.data;
+    let (trx_id, rest) = data.split_first_chunk::<32>()?;
+    let (sender_id, rest) = rest.split_first_chunk::<16>()?;
+    let (sender, _) = rest.split_first_chunk::<8>()?;
+    Some(json!({
+        "sender_trx_id": Checksum256::from(*trx_id).to_string(),
+        "sender_id": u128::from_le_bytes(*sender_id).to_string(),
+        "sender": Name::from_raw(u64::from_le_bytes(*sender)).to_string(),
+    }))
 }
 
 fn format_action_json(act: &Action, abi_cache: &mut AbiCache<'_>) -> Value {
@@ -6339,6 +6360,23 @@ mod tests {
 
     use antelope_chain::{Authority, RawTableRow};
     use antelope_primitives::{ActionReceipt, BlockHeader, KeyWeight, TransactionReceiptHeader};
+
+    #[test]
+    fn deferred_transaction_generation_is_decoded_like_spring() {
+        let mut data = vec![0xab; 32];
+        data.extend_from_slice(&7_u128.to_le_bytes());
+        data.extend_from_slice(&Name::from_str("alice").unwrap().as_u64().to_le_bytes());
+        let exts = vec![Extension { kind: 0, data }];
+        assert_eq!(
+            deferred_transaction_generation_json(&exts).unwrap(),
+            json!({
+                "sender_trx_id": "ab".repeat(32),
+                "sender_id": "7",
+                "sender": "alice",
+            })
+        );
+        assert_eq!(deferred_transaction_generation_json(&[]), None);
+    }
 
     const EOSIO_TOKEN_ABI_JSON: &str = r#"{
         "version": "eosio::abi/1.1",
