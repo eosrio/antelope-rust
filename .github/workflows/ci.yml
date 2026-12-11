@@ -49,8 +49,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p antelope-crypto --features native-blst bls::tests
-      - run: cargo test -p antelope-finality --features native-blst real_bls12_381_crypto_dst_run_verifies_every_qc_end_to_end
+      - run: cargo test -p antelope-crypto --lib --features native-blst bls::tests
+      - run: cargo test -p antelope-finality --lib --features native-blst qc::tests::aggregating_qc_dual_policy_verifies_signatures_rejects_forgeries_and_aligns_dual_voters
 
   wasm32-softfloat:
     name: SoftFloat wasm32-unknown-unknown
