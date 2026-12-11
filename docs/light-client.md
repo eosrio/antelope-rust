@@ -173,7 +173,7 @@ A client with a trusted block at height `H` requests `/v1/chain/light_stream?fro
 | `header` | `data` contains the compact `get_block_header` response including extensions. Pass it to `applyRpcBlockJson` to check the header and any attached quorum certificate. |
 | `error` | `error` describes a stream failure, such as a requested header the node cannot supply. Resume from the client's last verified height using a source that retains the required history. |
 
-The Alcor demo defaults to `wss://light.alcor-test.eosrio.io/v1/chain/light_stream`. Once per page load it requests `/v1/chain/get_light_stream_info` from that host over HTTPS. If the node advertises an HTTPS WebTransport endpoint on that hostname, the browser tries HTTP/3 first. If discovery fails, takes longer than two seconds, or the browser cannot connect over WebTransport, it uses WebSocket. The verifier consumes pushed headers continuously and displays the transport that delivered the most recently verified block.
+The Alcor demo defaults to `wss://light.alcor-test.eosrio.io/v1/chain/light_stream`. Once per page load it requests `/v1/chain/get_light_stream_info` from that host over HTTPS. If the node advertises an HTTPS WebTransport endpoint on that hostname, the browser tries HTTP/3 first. If discovery fails, takes longer than two seconds, or the browser cannot connect over WebTransport, it uses WebSocket. A dedicated browser worker verifies each header. During replay, the page shows the age of the latest verified block and the transport that delivered it. Pausing keeps the verifier at its current block so you can resume or verify one more block.
 
 To choose other operators, open **Connect to an Alcor node**, enter each WSS stream URL and optionally its HTTPS WebTransport URL. Custom endpoints skip discovery. To use the polling transport, choose **Use public Spring RPC** or append `?mode=rpc` to the demo URL. All modes verify from the same pinned checkpoint.
 
@@ -181,7 +181,7 @@ To choose other operators, open **Connect to an Alcor node**, enter each WSS str
 
 The Alcor page starts every session from finalized block `6894854` (ID `006935067c9081228469a0df87d3a581c3a0f9b2312f441928a7a6bcea727f61`, block time `2026-12-11T06:42:02.600Z`). EOS Rio served the full bootstrap envelope from `https://light.alcor-test.eosrio.io/v1/chain/get_light_bootstrap`. The pinned envelope’s SHA-256 digest is `15415bfefd281eb10744da941d3229634080e97318685c630677de5237edc476`. Its block ID matched the independent Alcor Spring RPC at `api.acc.alcor.exchange`, and the shipped browser WASM verified the following signed header. The browser checks that digest before importing the checkpoint, then verifies consecutive signed headers from the push stream, or signed blocks from Spring RPC when that mode is selected. A fresh tab can be far behind the network as the checkpoint ages.
 
-To refresh the anchor, obtain a new finalized bootstrap envelope from a trusted Alcor operator. Independently compare its chain and block IDs with the public chain, verify the next signed block with the WASM client, then update the fixture, its digest in `alcor.js`, and this record together.
+To refresh the anchor, obtain a new finalized bootstrap envelope from a trusted Alcor operator. Independently compare its chain and block IDs with the public chain, verify the next signed block with the WASM client, then update the fixture, its digest in `alcor-worker.js`, and this record together.
 
 ### Build & Serve Locally
 

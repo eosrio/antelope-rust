@@ -288,3 +288,65 @@ test("malformed frames trigger retry backoff even when followed by normal close"
   expect(attempts).toBe(2);
   expect(states.filter((s) => s === "retrying")).toHaveLength(1);
 });
+
+test.each([1, 128])(
+  "a timer can close a WebTransport replay with %i headers per buffered chunk",
+  async (chunkSize) => {
+    const frames = Array.from(
+      { length: 128 },
+      (_, i) =>
+        JSON.stringify({
+          type: "header",
+          data: {
+            block_num: i + 1,
+            signed_block_header: {
+              previous: i.toString(16).padStart(8, "0") + "0".repeat(56),
+            },
+          },
+        }) + "\n",
+    );
+    const chunks = [];
+    const encoder = new TextEncoder();
+    for (let i = 0; i < frames.length; i += chunkSize) {
+      chunks.push(encoder.encode(frames.slice(i, i + chunkSize).join("")));
+    }
+    replaceWebTransport(
+      class {
+        ready = Promise.resolve();
+        closed = new Promise(() => {});
+        incomingUnidirectionalStreams = ReadableStream.from([
+          ReadableStream.from(chunks),
+        ]);
+        close() {}
+      },
+    );
+    let head = 0;
+    const paused = Promise.withResolvers();
+    const stream = listen({
+      sources: [
+        {
+          transport: "webtransport",
+          url: "https://example.invalid/v1/chain/light_stream",
+        },
+      ],
+      getHead: () => head,
+      applyHeader(header) {
+        head = header.block_num;
+        if (head === 1) {
+          setTimeout(() => {
+            stream.close();
+            paused.resolve(head);
+          }, 0);
+          // One expensive but synchronous verification while Pause is waiting.
+          Bun.sleepSync(24);
+        }
+        return { block_num: head };
+      },
+    });
+    const stoppedAt = await paused.promise;
+    expect(stoppedAt).toBeGreaterThan(0);
+    expect(stoppedAt).toBeLessThan(frames.length);
+    await Bun.sleep(10);
+    expect(head).toBe(stoppedAt);
+  },
+);

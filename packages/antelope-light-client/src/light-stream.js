@@ -1,5 +1,6 @@
 // Browser ESM. This module carries headers to a caller-owned, checkpointed verifier.
 const MAX_FRAME = 2 * 1024 * 1024;
+const REPLAY_SLICE_MS = 16;
 
 class StreamDataError extends Error {}
 
@@ -68,19 +69,30 @@ async function webtransport(url, signal, onOpen, onFrame) {
     const reader = stream.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let pending = "";
+    let yieldAt = performance.now() + REPLAY_SLICE_MS;
     try {
       while (!signal.aborted) {
         const { value, done } = await reader.read();
         if (done || signal.aborted) break;
-        const lines = (pending + decoder.decode(value, { stream: true })).split(
-          "\n",
-        );
-        pending = lines.pop();
+        const text = pending + decoder.decode(value, { stream: true });
+        const lastNewline = text.lastIndexOf("\n");
+        pending = text.slice(lastNewline + 1);
         if (pending.length > MAX_FRAME)
           throw new Error("Oversized stream frame");
-        for (const line of lines) {
-          if (signal.aborted) break;
-          onFrame(line);
+
+        let start = 0;
+        for (;;) {
+          // A buffered read resolves as a microtask. Yield to a task so a worker
+          // can receive Pause even across a continuous run of buffered chunks.
+          if (performance.now() >= yieldAt) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            yieldAt = performance.now() + REPLAY_SLICE_MS;
+          }
+          if (signal.aborted) return;
+          if (start > lastNewline) break;
+          const end = text.indexOf("\n", start);
+          onFrame(text.slice(start, end));
+          start = end + 1;
         }
       }
       throw new Error("WebTransport header stream closed");
