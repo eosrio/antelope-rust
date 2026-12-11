@@ -237,6 +237,9 @@ pub struct ShadowReport {
     /// volatile fields while `reference_head_block_num != local_head_block_num`.
     #[serde(default)]
     pub moving_head_skips: u64,
+    /// Moving-head skips grouped by `code::table`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub moving_head_skips_by_table: BTreeMap<String, u64>,
     /// Bounded diagnostic sample of recent reference-API probe failures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probe_error_samples: Vec<ShadowProbeError>,
@@ -1403,6 +1406,7 @@ struct ShadowMetrics {
     probe_errors: u64,
     skipped_checks: u64,
     moving_head_skips: u64,
+    moving_head_skips_by_table: BTreeMap<String, u64>,
     consecutive_probe_errors: u64,
     probe_error_samples: Vec<ShadowProbeError>,
     last_checked_block: u32,
@@ -1429,6 +1433,7 @@ impl ShadowMetrics {
             probe_errors: 0,
             skipped_checks: 0,
             moving_head_skips: 0,
+            moving_head_skips_by_table: BTreeMap::new(),
             consecutive_probe_errors: 0,
             probe_error_samples: Vec::new(),
             last_checked_block: 0,
@@ -1439,6 +1444,14 @@ impl ShadowMetrics {
             last_report_flush: now,
             has_flushed_report: false,
         }
+    }
+
+    fn record_moving_head_skip(&mut self, code: &str, table: &str) {
+        self.moving_head_skips += 1;
+        *self
+            .moving_head_skips_by_table
+            .entry(format!("{code}::{table}"))
+            .or_default() += 1;
     }
 
     fn record_probe_ok(&mut self) {
@@ -1523,6 +1536,7 @@ impl ShadowMetrics {
             probe_errors: self.probe_errors,
             skipped_checks: self.skipped_checks,
             moving_head_skips: self.moving_head_skips,
+            moving_head_skips_by_table: self.moving_head_skips_by_table.clone(),
             probe_error_samples: self.probe_error_samples.clone(),
             exit_reason,
             divergences: self.divergences.clone(),
@@ -1597,8 +1611,19 @@ fn spawn_shutdown_signal_listener() -> (watch::Sender<bool>, watch::Receiver<boo
 }
 
 fn print_shadow_summary(report: &ShadowReport) {
+    let moving_head_breakdown = if report.moving_head_skips_by_table.is_empty() {
+        String::new()
+    } else {
+        let counts = report
+            .moving_head_skips_by_table
+            .iter()
+            .map(|(table, count)| format!("{table}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" ({counts})")
+    };
     println!(
-        "antelope-node shadow SUMMARY: network={} backend={} engine={} blocks={} txs={} actions={} qcs={} head={} lib={} ref_head={} at_tip={} checks=(blk={},acct={},bal={},tbl={}) moving_head_skips={} probe_errors={} skipped_checks={} divergences={} exit_reason={} elapsed={:.2}s rate={:.1} blk/s",
+        "antelope-node shadow SUMMARY: network={} backend={} engine={} blocks={} txs={} actions={} qcs={} head={} lib={} ref_head={} at_tip={} checks=(blk={},acct={},bal={},tbl={}) moving_head_skips={}{moving_head_breakdown} probe_errors={} skipped_checks={} divergences={} exit_reason={} elapsed={:.2}s rate={:.1} blk/s",
         report.network,
         report.backend,
         report.engine,
@@ -2190,7 +2215,7 @@ async fn run_checkpoint_checks<B: FinalizedBackend>(
                 match outcome {
                     TableCheckOutcome::Matched => {}
                     TableCheckOutcome::MovingHeadVolatileOnly { .. } => {
-                        metrics.moving_head_skips += 1;
+                        metrics.record_moving_head_skip(&tbl.code, &tbl.table);
                     }
                     TableCheckOutcome::Diverged(mismatch) => {
                         metrics.divergences.push(mismatch);
@@ -3837,6 +3862,10 @@ mod tests {
     fn atomic_shadow_report_write_and_roundtrip_preserves_hardening_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("shadow_report.json");
+        let mut metrics = ShadowMetrics::new(155);
+        metrics.record_moving_head_skip("eosio", "producers");
+        metrics.record_moving_head_skip("eosio", "global");
+        metrics.record_moving_head_skip("eosio", "producers");
         let report = ShadowReport {
             network: "alcor-testnet".to_owned(),
             chain_id: Checksum256::from_bytes([0x11; 32]).to_string(),
@@ -3860,7 +3889,8 @@ mod tests {
             table_rows_checks: 10,
             probe_errors: 2,
             skipped_checks: 1,
-            moving_head_skips: 6,
+            moving_head_skips: metrics.moving_head_skips,
+            moving_head_skips_by_table: metrics.moving_head_skips_by_table,
             probe_error_samples: vec![ShadowProbeError {
                 block_num: 120,
                 check_kind: "get_account".to_owned(),
@@ -3884,9 +3914,23 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.probe_errors, 2);
         assert_eq!(parsed.skipped_checks, 1);
-        assert_eq!(parsed.moving_head_skips, 6);
+        assert_eq!(parsed.moving_head_skips, 3);
+        assert_eq!(
+            parsed.moving_head_skips_by_table,
+            BTreeMap::from([
+                ("eosio::global".to_owned(), 1),
+                ("eosio::producers".to_owned(), 2),
+            ])
+        );
         assert_eq!(parsed.probe_error_samples.len(), 1);
         assert_eq!(parsed.exit_reason.as_deref(), Some("completed"));
+
+        updated.moving_head_skips_by_table.clear();
+        let legacy_json = serde_json::to_value(&updated).unwrap();
+        assert!(legacy_json.get("moving_head_skips_by_table").is_none());
+        let legacy_report: ShadowReport = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_report.moving_head_skips, 3);
+        assert!(legacy_report.moving_head_skips_by_table.is_empty());
     }
 
     #[tokio::test]
