@@ -45,8 +45,8 @@ use serde::Deserialize;
 
 use crate::http_api::{
     ActivatedProtocolFeatureInfo, ActivatedProtocolFeaturesRequest,
-    ActivatedProtocolFeaturesResult, ApiError, FinalizerInfoResult, ProducerScheduleInfo,
-    SpringRpcError, TableByScopeRequest, TableByScopeResult, TableByScopeRow,
+    ActivatedProtocolFeaturesResult, ApiError, ConsensusParameters, FinalizerInfoResult,
+    ProducerScheduleInfo, SpringRpcError, TableByScopeRequest, TableByScopeResult, TableByScopeRow,
 };
 
 /// Default `[http] read_view_concurrency`.
@@ -983,6 +983,35 @@ pub fn query_finalizer_info_from_state<B: FinalizedBackend>(
     let boot = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)
         .map_err(|e| ApiError::Internal(format!("decode finalized block_state failed: {e}")))?;
     Ok(query_finalizer_info_from_bootstrap(&boot))
+}
+
+/// Reads [`ConsensusParameters`] from `global_property_object`, with the activation of
+/// `ACTION_RETURN_VALUE` and `CONFIGURABLE_WASM_LIMITS2` deciding which parts Spring shows.
+pub fn query_consensus_parameters<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<ConsensusParameters, ApiError> {
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
+    let gp = state
+        .get_global_property()
+        .map_err(state_err)?
+        .ok_or_else(|| ApiError::Internal("global_property_object is not initialized".into()))?;
+    let activated: Vec<Checksum256> = state
+        .get_protocol_state()
+        .map_err(state_err)?
+        .map(|ps| {
+            ps.activated_protocol_features
+                .iter()
+                .map(|row| Checksum256::from_bytes(row.feature_digest))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_active = |feature: ProtocolFeature| activated.contains(&feature.default_digest());
+    Ok(ConsensusParameters {
+        chain_config: gp.configuration,
+        action_return_value_active: is_active(ProtocolFeature::ActionReturnValue),
+        wasm_config: is_active(ProtocolFeature::ConfigurableWasmLimits)
+            .then_some(gp.wasm_configuration),
+    })
 }
 
 /// Queries activated protocol features from `protocol_state_object` with Spring v1.2.2
