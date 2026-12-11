@@ -9,6 +9,7 @@ on:
       - "README.md"
       - "tools/build-docs.py"
       - "tools/light-client-demo/**"
+      - "packages/antelope-light-client/src/light-stream.js"
       - "crates/tools/antelope-light-wasm/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -63,6 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f _site/light-client-demo/index.html
+          test -f _site/light-client-demo/wasm/light-stream.js
           test -f _site/light-client-demo/wasm/antelope_light_wasm.js
           test -f _site/light-client-demo/wasm/antelope_light_wasm_bg.wasm
           test -f _site/light-client-demo/fixtures/telos_savanna_v8.json

@@ -100,6 +100,7 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `listen` | SocketAddr | None | CLI `--http-listen`. Optional local TCP address for the off-thread HTTP/1.1 Chain API server (e.g. `"127.0.0.1:8888"`). |
+| `light_stream_allowed_origin` | String | None | Additional browser origin allowed to subscribe and read light stream discovery, for example `"https://eosrio.github.io"`. Use the origin without a path or trailing slash. Same-origin browser clients work by default. |
 | `enable_admin_snapshot_api` | Bool | `false` | CLI `--enable-admin-snapshot-api[=true\|false]`. Enable `POST /v1/producer/create_snapshot` over HTTP. Returns `403` when disabled. |
 | `enable_producer_api` | Bool | `false` | CLI `--enable-producer-api[=true\|false]`. Enable `/v1/producer/*` and `/v1/ha/*` control endpoints over HTTP. Returns `403` when disabled. |
 | `enable_account_queries` | Bool | `false` | CLI `--enable-account-queries[=true\|false]` (`=` required for explicit value). Enable `POST /v1/chain/get_accounts_by_authorizers` backed by an off-writer finalized (LIB) authorizer index (Spring `enable-account-queries`). Returns `404` and is omitted from `get_supported_apis` when `false`; returns `503` while seeding or rebuilding. |
@@ -111,6 +112,20 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 | `read_mode` | String | `"head"` | CLI `--http-read-mode <head\|irreversible>`. Source for HTTP chain reads: `"head"` runs on the chain writer's API query lane; `"irreversible"` serves chain reads off-writer from pinned finalized (committed LIB) MVCC snapshots (requires `mdbx` or `redb`; rejected with `mem`). Does not change block validation, P2P, production, or transaction submission behavior. |
 | `read_view_concurrency` | Integer (`u32`) | `8` | TOML-only (`1..=31`). Maximum concurrent HTTP reads holding a pinned finalized MVCC snapshot in `read_mode = "irreversible"` (caps pinned MDBX reader slots so page reuse is not starved). |
 | `light_proof_cache_blocks` | Integer (`usize`) | `18000` | CLI `--light-proof-cache-blocks <BLOCKS>` (`1..=100000`). Recent canonical blocks retained in the off-writer in-memory `LightProofCache` powering `/v1/chain/get_light_bootstrap` and `/v1/chain/get_action_proof` (~1 hour at 200 ms Alcor / ~2.5 hours at 500 ms chains; shares invariant policies via `Arc` for ~25 MiB on idle blocks). |
+
+### Browser light stream
+
+Expose `/v1/chain/light_stream` with WebSocket upgrades on the node's public HTTPS reverse proxy. For EOS Rio's GitHub Pages demo, set `light_stream_allowed_origin = "https://eosrio.github.io"` under `[http]`. A second, optional listener accepts WebTransport over HTTP/3. Replace the example hostname and paths with your public address and PEM files.
+
+```toml
+[light_webtransport]
+listen = "0.0.0.0:4433"
+certificate = "/etc/antelope/tls/fullchain.pem"
+private_key = "/etc/antelope/tls/privkey.pem"
+public_url = "https://node.example.org:4433/v1/chain/light_stream"
+```
+
+Route UDP traffic to this listener. Use a certificate trusted by the intended browsers and restart the node after replacing its PEM files. `GET /v1/chain/get_light_stream_info` returns the WebSocket path and the configured public WebTransport URL (or `null`). Serve enough finalized block history to replay from your users' pinned checkpoint. See the [browser subscription and wire format](light-client.md#subscribe-to-finalized-headers).
 
 ### `[ship]`
 

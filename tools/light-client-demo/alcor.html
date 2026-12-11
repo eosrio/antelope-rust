@@ -48,7 +48,7 @@
       </p>
       <section class="metrics" aria-label="Chain and verifier status">
         <article>
-          <h2>Network head</h2>
+          <h2 id="remote-label">Network head</h2>
           <strong id="remote">—</strong
           ><small id="remote-note">Reported by the public RPC</small>
         </article>
@@ -102,6 +102,53 @@
             <dt>Certificates checked</dt>
             <dd id="qcs">—</dd>
           </dl>
+          <details>
+            <summary>Connect to an Alcor node</summary>
+            <form method="get" class="stream-form">
+              <label
+                >WebSocket stream URL
+                <input
+                  type="url"
+                  id="stream-url"
+                  name="stream"
+                  required
+                  placeholder="wss://…/v1/chain/light_stream"
+                />
+              </label>
+              <label
+                >WebTransport URL (optional)
+                <input
+                  type="url"
+                  id="wt-url"
+                  name="webtransport"
+                  placeholder="https://…/v1/chain/light_stream"
+                />
+              </label>
+              <details>
+                <summary>Add a second operator</summary>
+                <label
+                  >Second WebSocket URL
+                  <input
+                    type="url"
+                    id="stream-url-2"
+                    name="stream2"
+                    placeholder="wss://…/v1/chain/light_stream"
+                  />
+                </label>
+                <label
+                  >Second WebTransport URL (optional)
+                  <input
+                    type="url"
+                    id="wt-url-2"
+                    name="webtransport2"
+                    placeholder="https://…/v1/chain/light_stream"
+                  />
+                </label>
+              </details>
+              <button type="submit">Connect to stream</button>
+              <a href="./alcor.html">Use public Spring RPC</a>
+            </form>
+          </details>
           <h3>Trusted starting point</h3>
           <p id="anchor">Loading checkpoint…</p>
           <code id="anchor-id"></code>
@@ -113,7 +160,7 @@
         </aside>
       </div>
       <footer>
-        <span
+        <span id="source-name"
           >Chain data from
           <a href="https://api.acc.alcor.exchange/v1/chain/get_info"
             >Alcor Spring RPC</a

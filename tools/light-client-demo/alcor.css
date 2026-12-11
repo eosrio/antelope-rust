@@ -351,3 +351,23 @@ footer {
   display: block;
   margin-top: 5px;
 }
+
+.stream-form,
+.stream-form label {
+  display: grid;
+  gap: 0.4rem;
+}
+.stream-form {
+  gap: 0.8rem;
+  margin: 1rem 0;
+}
+.stream-form input {
+  width: 100%;
+  padding: 0.55rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+summary {
+  cursor: pointer;
+}

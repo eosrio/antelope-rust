@@ -3,6 +3,18 @@ import initWasm, {
   version,
 } from "./wasm/antelope_light_wasm.js";
 
+import { followLightStream } from "./wasm/light-stream.js";
+
+const params = new URLSearchParams(location.search);
+const streamUrl = params.get("stream");
+const sources = ["", "2"]
+  .map((suffix) => ({
+    url: params.get("stream" + suffix),
+    webTransportUrl: params.get("webtransport" + suffix) || undefined,
+  }))
+  .filter((source) => source.url);
+let subscription;
+
 const RPC = "https://api.acc.alcor.exchange/v1/chain";
 const EXPLORER = "https://explorer.alcor.exchange/acc/block/";
 const CHAIN_ID =
@@ -31,7 +43,7 @@ function controls() {
     : client
       ? "Resume verification"
       : "Reconnect";
-  el("step").disabled = !client || running || Boolean(request);
+  el("step").disabled = !client || running || Boolean(request || subscription);
 }
 async function read(url, options = {}) {
   const response = await fetch(url, { credentials: "omit", ...options });
@@ -59,10 +71,12 @@ async function getInfo(signal) {
 function renderState() {
   status = JSON.parse(client.statusJson());
   el("head").textContent = fmt(status.head_block_num);
-  el("head-note").textContent = status.blocks_verified
-    ? fmt(Math.max(0, remoteHead - status.head_block_num)) +
-      " behind sampled head"
-    : "Trusted checkpoint";
+  el("head-note").textContent = streamUrl
+    ? "Verified from the pinned checkpoint"
+    : status.blocks_verified
+      ? fmt(Math.max(0, remoteHead - status.head_block_num)) +
+        " behind sampled head"
+      : "Trusted checkpoint";
   el("lib").textContent = fmt(status.last_irreversible_block_num);
   el("policy").textContent =
     "Gen " +
@@ -113,10 +127,72 @@ function pause() {
   running = false;
   clearTimeout(timer);
   request?.abort();
+  subscription?.close();
+  subscription = undefined;
+  if (streamUrl) el("remote").textContent = "0 / " + sources.length;
   controls();
   message("Paused. The last verified state is retained in this tab.");
 }
+function follow(single) {
+  if (subscription) return;
+  if (!streamUrl) return;
+  el("remote-label").textContent = "Connected streams";
+  el("remote-note").textContent = sources
+    .map((source) => new URL(source.url).host)
+    .join(" · ");
+  el("step").disabled = true;
+  const states = new Map();
+  let elapsed = 0;
+  subscription = followLightStream({
+    sources,
+    getHead: () => status.head_block_num,
+    applyHeader(header) {
+      const start = performance.now();
+      const summary = JSON.parse(
+        client.applyRpcBlockJson(JSON.stringify(header)),
+      );
+      elapsed = performance.now() - start;
+      return summary;
+    },
+    onVerified(summary) {
+      addBlock(summary, elapsed);
+      renderState();
+      message("Receiving finalized Alcor headers from the node.");
+      if (single) pause();
+    },
+    onStatus(source, state, detail) {
+      states.set(source.url, state);
+      const values = [...states.values()];
+      const connected = values.filter((value) => value === "connected").length;
+      el("remote").textContent = connected + " / " + sources.length;
+      if (
+        state === "unavailable" &&
+        sources.every((s) => states.get(s.url) === "unavailable")
+      ) {
+        queueMicrotask(() => {
+          pause();
+          message("Stream unavailable. " + detail, true);
+        });
+      } else if (state === "connected") {
+        message("Connected by " + detail + ". Waiting for a finalized header.");
+      } else if (connected === 0) {
+        message(
+          "Connecting from verified block " + fmt(status.head_block_num) + "…",
+        );
+      }
+    },
+  });
+}
 async function sync(single = false) {
+  if (streamUrl) {
+    try {
+      follow(single);
+    } catch (error) {
+      pause();
+      message(String(error.message ?? error), true);
+    }
+    return;
+  }
   if (request || !client) return;
   request = new AbortController();
   const controller = request;
@@ -178,7 +254,7 @@ async function connect() {
   let candidate;
   try {
     const signal = AbortSignal.timeout(15000);
-    await Promise.all([initWasm(), getInfo(signal)]);
+    await Promise.all([initWasm(), streamUrl ? undefined : getInfo(signal)]);
     el("version").textContent = version();
     const raw = await (
       await read("./fixtures/alcor-testnet-bootstrap.json", { signal })
@@ -232,7 +308,17 @@ el("toggle").addEventListener("click", () => {
 el("step").addEventListener("click", () => void sync(true));
 document.addEventListener("visibilitychange", () => {
   clearTimeout(timer);
+  if (document.hidden && subscription) {
+    subscription.close();
+    subscription = undefined;
+    controls();
+  }
   if (!document.hidden && running) void sync();
 });
+el("stream-url").value = streamUrl || "";
+el("wt-url").value = params.get("webtransport") || "";
+el("stream-url-2").value = params.get("stream2") || "";
+el("wt-url-2").value = params.get("webtransport2") || "";
+if (streamUrl) el("source-name").textContent = "antelope-node light stream";
 window.addEventListener("pagehide", pause);
 void connect();

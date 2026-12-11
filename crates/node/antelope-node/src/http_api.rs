@@ -159,6 +159,10 @@ pub struct HttpApiConfig {
     pub max_response_time: Option<Duration>,
     /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
     pub cors_origin: Option<String>,
+    /// Additional browser origin allowed for light stream connections and discovery.
+    pub light_stream_allowed_origin: Option<String>,
+    /// Operator-advertised public HTTP/3 endpoint, if configured.
+    pub light_webtransport_url: Option<String>,
     /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
     pub server_version: String,
     /// Human-readable version emitted in `/v1/chain/get_info` (`server_version_string`).
@@ -187,6 +191,8 @@ impl HttpApiConfig {
             abi_serializer_max_time_ms: Some(DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
             max_response_time: http_max_response_time(DEFAULT_HTTP_MAX_RESPONSE_TIME_MS),
             cors_origin: None,
+            light_stream_allowed_origin: None,
+            light_webtransport_url: None,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
             server_full_version_string: format!("antelope-rust-v{ver}"),
@@ -194,6 +200,17 @@ impl HttpApiConfig {
     }
 
     fn validate(&self) -> Result<(), HttpApiError> {
+        if let Some(origin) = &self.light_stream_allowed_origin
+            && origin != "*"
+            && !reqwest::Url::parse(origin).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == *origin
+            })
+        {
+            return Err(HttpApiError::InvalidConfig(
+                "light_stream_allowed_origin must be an HTTP(S) origin or *".into(),
+            ));
+        }
         if self.max_body_bytes == 0 {
             return Err(HttpApiError::InvalidConfig(
                 "max_body_bytes must be > 0".into(),
@@ -1414,6 +1431,11 @@ pub struct ActivatedProtocolFeaturesResult {
 /// returns strictly typed Rust structs or raw binary bytes — **zero `rs_abieos` ABI decoding
 /// or `serde_json` formatting occurs inside the state writer**.
 pub trait ChainApiService: Send + Sync + 'static {
+    /// Current finalized height and notifications after subsequent finalized headers are readable.
+    fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
+        None
+    }
+
     /// Returns the chain's [`TimingSpec`] for converting [`BlockSlot`] to ISO-8601 timestamps.
     fn timing_spec(&self) -> TimingSpec;
 
@@ -1726,6 +1748,7 @@ impl HttpApiServer {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests));
         let state = Arc::new(ServerState {
+            stream_slots: Semaphore::new(config.max_concurrent_requests.min(32)),
             config,
             service,
             semaphore,
@@ -1785,6 +1808,7 @@ impl Drop for HttpApiHandle {
 }
 
 struct ServerState {
+    stream_slots: Semaphore,
     config: HttpApiConfig,
     service: Arc<dyn ChainApiService>,
     semaphore: Arc<Semaphore>,
@@ -1839,6 +1863,11 @@ async fn run_accept_loop(
             }
         }
     }
+    // Keep wait_stopped from returning while streaming connections still retain the service.
+    let slots = state.config.max_concurrent_requests.min(32) as u32;
+    if let Ok(_all) = state.stream_slots.acquire_many(slots).await {
+        state.stream_slots.close();
+    }
 }
 
 // ============================================================================
@@ -1846,6 +1875,7 @@ async fn run_accept_loop(
 // ============================================================================
 
 struct HttpRequest {
+    light_stream: Option<crate::light_stream::Upgrade>,
     method: String,
     path: String,
     body: Vec<u8>,
@@ -2255,11 +2285,34 @@ async fn read_http_request(
         connection_keep_alive
     };
 
-    let path = target.split('?').next().unwrap_or(target).to_owned();
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(p, q)| (p, Some(q)));
+    let light_stream = if path == crate::light_stream::PATH && method != "OPTIONS" {
+        if method != "GET" || !is_http_11 || !body.is_empty() {
+            return Err(ReadRequestError::BadRequest(
+                "expected WebSocket HTTP/1.1 GET".into(),
+            ));
+        }
+        Some(
+            crate::light_stream::Upgrade::parse(
+                header_str,
+                query,
+                config
+                    .light_stream_allowed_origin
+                    .as_deref()
+                    .or(config.cors_origin.as_deref()),
+            )
+            .map_err(|e| ReadRequestError::BadRequest(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     Ok((
         HttpRequest {
+            light_stream,
             method: method.to_owned(),
-            path,
+            path: path.to_owned(),
             body,
             keep_alive,
         },
@@ -2419,6 +2472,35 @@ async fn handle_connection(
             }
         };
 
+        let cors = if req.path.split('?').next() == Some("/v1/chain/get_light_stream_info") {
+            state
+                .config
+                .light_stream_allowed_origin
+                .as_ref()
+                .or(cors.as_ref())
+        } else {
+            cors.as_ref()
+        }
+        .cloned();
+        if let Some(upgrade) = req.light_stream {
+            let Ok(_slot) = state.stream_slots.try_acquire() else {
+                let _ =
+                    write_http_response(&mut conn.stream, 503, b"{}", false, cors.as_deref()).await;
+                break;
+            };
+            let buffered = conn.buffered().to_vec();
+            crate::light_stream::serve_websocket(
+                conn.stream,
+                buffered,
+                upgrade,
+                Arc::clone(&state.service),
+                shutdown_rx,
+                state.config.request_timeout,
+            )
+            .await;
+            return;
+        }
+
         // Handle CORS OPTIONS preflight directly on the async reactor.
         if req.method.eq_ignore_ascii_case("OPTIONS") {
             let ok =
@@ -2573,6 +2655,7 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_finalizer_info",
     "/v1/chain/get_info",
     "/v1/chain/get_light_bootstrap",
+    "/v1/chain/get_light_stream_info",
     "/v1/chain/get_producer_schedule",
     "/v1/chain/get_producers",
     "/v1/chain/get_raw_abi",
@@ -2638,6 +2721,13 @@ fn dispatch_http_request_with_cancel(
             .and_then(|()| handle_get_block_info(service, body)),
         "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header_state(service, body)),
+        "/v1/chain/get_light_stream_info" => Ok((
+            200,
+            json!({
+                "websocket_path": crate::light_stream::PATH,
+                "webtransport_url": config.light_webtransport_url,
+            }),
+        )),
         "/v1/chain/get_light_bootstrap" => handle_get_light_bootstrap(service, body),
         "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_action_proof(service, body)),
@@ -3184,6 +3274,14 @@ fn handle_get_block_header(
         .get("include_extensions")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    Ok((200, block_header_json(service, lookup, include_extensions)?))
+}
+
+pub(crate) fn block_header_json(
+    service: &dyn ChainApiService,
+    lookup: BlockLookup,
+    include_extensions: bool,
+) -> Result<Value, ApiError> {
     let block = service.get_signed_block(lookup)?;
     let timing = service.timing_spec();
     let id = block
@@ -3204,7 +3302,7 @@ fn handle_get_block_header(
             format_extensions_json(&block.block_extensions),
         );
     }
-    Ok((200, Value::Object(out)))
+    Ok(Value::Object(out))
 }
 
 fn handle_get_light_bootstrap(
@@ -6199,6 +6297,7 @@ mod tests {
         timing: TimingSpec,
         token_abi_bin: Vec<u8>,
         sample_block: SignedBlock,
+        finalized: watch::Sender<u32>,
         sample_key: WirePublicKey,
         delay_get_info: Option<Duration>,
         /// Served by `get_account_details` instead of the default composition (PRR-064).
@@ -6299,6 +6398,7 @@ mod tests {
                 timing,
                 token_abi_bin,
                 sample_block: block,
+                finalized: watch::channel(99).0,
                 sample_key,
                 delay_get_info: None,
                 account_details: None,
@@ -6309,7 +6409,150 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn light_stream_replays_waits_for_finality_and_reports_gaps() {
+        use crate::ship_server::{WsFrameReader, WsInboundMessage};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let service = Arc::new(MockChainService::new());
+        let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        config.max_concurrent_requests = 1;
+        let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
+        let addr = server.local_addr();
+        let request = format!(
+            "GET /v1/chain/light_stream?from=100 HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(request.as_bytes()).await.unwrap();
+        let mut client = BufReader::new(peer);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(client.read_line(&mut headers).await.unwrap(), 0);
+        }
+        assert!(headers.starts_with("HTTP/1.1 101"));
+        assert!(headers.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        let mut reader = WsFrameReader::new(client, false, 1024 * 1024);
+
+        // One idle subscriber has consumed its stream slot; ordinary RPC is still usable.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second.write_all(request.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        BufReader::new(second).read_line(&mut status).await.unwrap();
+        assert!(status.starts_with("HTTP/1.1 503"));
+        let expected = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/chain/get_block_header"))
+            .json(&json!({"block_num_or_id":100,"include_extensions":true}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+
+        service.finalized.send_replace(100);
+        let WsInboundMessage::Text(bytes) =
+            tokio::time::timeout(Duration::from_secs(2), reader.read_message())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("missing finalized header");
+        };
+        let frame: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame, json!({"type":"header", "data":expected}));
+
+        service.finalized.send_replace(101);
+        let WsInboundMessage::Text(bytes) = reader.read_message().await.unwrap() else {
+            panic!("missing terminal gap");
+        };
+        let frame: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame["type"], "error");
+        assert!(matches!(
+            reader.read_message().await.unwrap(),
+            WsInboundMessage::Close
+        ));
+        server.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn light_webtransport_pushes_finalized_header_over_quic() {
+        use crate::light_webtransport::{self, LightWebTransportConfig};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use wtransport::{ClientConfig, Endpoint, Identity, endpoint::ConnectOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = LightWebTransportConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            certificate: dir.path().join("cert.pem"),
+            private_key: dir.path().join("key.pem"),
+            public_url: None,
+        };
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        identity
+            .certificate_chain()
+            .store_pemfile(&config.certificate)
+            .await
+            .unwrap();
+        identity
+            .private_key()
+            .store_secret_pemfile(&config.private_key)
+            .await
+            .unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server = light_webtransport::bind(&config).unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}{}?from=100",
+            server.local_addr().unwrap().port(),
+            crate::light_stream::PATH
+        );
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_default()
+                .with_server_certificate_hashes([hash])
+                .build(),
+        )
+        .unwrap();
+        let service = Arc::new(MockChainService::new());
+        let (stop, stopped) = watch::channel(false);
+        let allowed = "https://example.org";
+        let task = tokio::spawn(light_webtransport::serve(
+            server,
+            service.clone(),
+            Some(allowed.to_owned()),
+            stopped,
+        ));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let connect = |origin| {
+                ConnectOptions::builder(&url)
+                    .add_header("origin", origin)
+                    .build()
+            };
+            assert!(
+                client
+                    .connect(connect("https://other.example"))
+                    .await
+                    .is_err()
+            );
+            let conn = client.connect(connect(allowed)).await.unwrap();
+            service.finalized.send_replace(100);
+            let mut lines = BufReader::new(conn.accept_uni().await.unwrap()).lines();
+            let first: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(first["type"], "header");
+            assert_eq!(first["data"]["block_num"], 100);
+            stop.send_replace(true);
+            task.await.unwrap();
+            let _ = conn.closed().await;
+        })
+        .await
+        .expect("WebTransport handshake, finalized header and shutdown");
+    }
+
     impl ChainApiService for MockChainService {
+        fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
+            Some(self.finalized.subscribe())
+        }
+
         fn timing_spec(&self) -> TimingSpec {
             self.timing
         }
@@ -6973,6 +7216,37 @@ mod tests {
         assert!(!svc.snapshot_called.load(Ordering::SeqCst));
 
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[test]
+    fn stream_discovery_advertises_only_configured_public_transport() {
+        let service = MockChainService::new();
+        let mut config = HttpApiConfig::default();
+        for endpoint in [
+            None,
+            Some("https://node.example:4433/v1/chain/light_stream"),
+        ] {
+            config.light_webtransport_url = endpoint.map(str::to_string);
+            let (status, body) = dispatch_http_request(
+                &config,
+                &service,
+                "GET",
+                "/v1/chain/get_light_stream_info",
+                b"",
+            );
+            assert_eq!(status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({
+                    "websocket_path": crate::light_stream::PATH,
+                    "webtransport_url": endpoint,
+                })
+            );
+        }
+        config.light_stream_allowed_origin = Some("https://eosrio.github.io".into());
+        assert!(config.validate().is_ok());
+        config.light_stream_allowed_origin = Some("https://eosrio.github.io/path".into());
+        assert!(config.validate().is_err());
     }
 
     fn supported_apis(cfg: &HttpApiConfig) -> Vec<String> {

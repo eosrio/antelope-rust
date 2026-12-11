@@ -278,6 +278,9 @@ pub struct P2pConfigSection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConfigSection {
+    /// Additional browser origin allowed for light stream connections and discovery.
+    pub light_stream_allowed_origin: Option<String>,
+
     /// Optional local TCP address for off-thread HTTP/1.1 Chain API server (e.g. `"127.0.0.1:8888"`).
     pub listen: Option<SocketAddr>,
     /// Explicitly enable `POST /v1/producer/create_snapshot` over HTTP (disabled by default).
@@ -1058,6 +1061,8 @@ pub struct NodeConfigFile {
     pub p2p: P2pConfigSection,
     /// Off-thread HTTP/1.1 Chain API configuration.
     pub http: HttpConfigSection,
+    /// Optional HTTPS/3 listener that pushes Savanna headers to browser WebTransport clients.
+    pub light_webtransport: Option<crate::light_webtransport::LightWebTransportConfig>,
     /// SHiP v1 WebSocket server configuration.
     pub ship: ShipConfigSection,
     /// Isolated read-only monitoring & profiling WebUI / SSE / Prometheus configuration.
@@ -1417,6 +1422,10 @@ pub struct ResolvedRunOptions {
     pub http_read_mode: crate::read_view::HttpReadMode,
     /// `[http] read_view_concurrency`.
     pub http_read_view_concurrency: u32,
+    /// Optional HTTPS/3 listener that pushes Savanna headers to browser WebTransport clients.
+    pub light_webtransport: Option<crate::light_webtransport::LightWebTransportConfig>,
+    /// Additional browser origin allowed for light stream connections and discovery.
+    pub light_stream_allowed_origin: Option<String>,
     /// `[http] light_proof_cache_blocks` (`1..=100000`, default `18000`).
     pub light_proof_cache_blocks: usize,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
@@ -2163,6 +2172,8 @@ pub fn resolve_run_options(
         http_max_scanned_rows,
         http_read_mode,
         http_read_view_concurrency,
+        light_webtransport: cfg.light_webtransport,
+        light_stream_allowed_origin: cfg.http.light_stream_allowed_origin,
         light_proof_cache_blocks,
         log_format: {
             cli.log_format

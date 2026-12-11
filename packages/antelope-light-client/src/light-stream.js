@@ -1,0 +1,265 @@
+// Browser ESM. This module carries headers to a caller-owned, checkpointed verifier.
+const MAX_FRAME = 2 * 1024 * 1024;
+
+class StreamDataError extends Error {}
+
+function validateHeight(value) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new StreamDataError("Invalid block height");
+  }
+  return value;
+}
+
+function endpoint(value, protocols) {
+  const url = new URL(value);
+  if (
+    !protocols.includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.hash
+  ) {
+    throw new TypeError("Invalid light-stream endpoint: " + url.origin);
+  }
+  return url;
+}
+
+function websocket(url, signal, onOpen, onFrame) {
+  return new Promise((_, reject) => {
+    const socket = new WebSocket(url);
+    function stop() {
+      socket.close();
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    socket.onopen = onOpen;
+    socket.onclose = () => {
+      signal.removeEventListener("abort", stop);
+      reject(new Error("WebSocket closed"));
+    };
+    socket.onerror = () => reject(new Error("WebSocket connection failed"));
+    socket.onmessage = (event) => {
+      if (signal.aborted) return;
+      try {
+        onFrame(event.data);
+      } catch (error) {
+        reject(error);
+      }
+    };
+  });
+}
+
+async function webtransport(url, signal, onOpen, onFrame) {
+  const session = new WebTransport(url);
+  const close = () => session.close();
+  signal.addEventListener("abort", close, { once: true });
+  async function receive() {
+    await session.ready;
+    if (signal.aborted) return;
+    onOpen();
+    const streams = session.incomingUnidirectionalStreams.getReader();
+    let stream;
+    try {
+      stream = (await streams.read()).value;
+    } finally {
+      streams.releaseLock();
+    }
+    if (!stream) throw new Error("WebTransport closed before sending headers");
+    const reader = stream.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let pending = "";
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done || signal.aborted) break;
+        const lines = (pending + decoder.decode(value, { stream: true })).split(
+          "\n",
+        );
+        pending = lines.pop();
+        if (pending.length > MAX_FRAME)
+          throw new StreamDataError("Oversized stream frame");
+        for (const line of lines) {
+          if (signal.aborted) break;
+          onFrame(line);
+        }
+      }
+      throw new Error("WebTransport header stream closed");
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  try {
+    await Promise.race([
+      receive(),
+      session.closed.then(() => {
+        throw new Error("WebTransport closed");
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener("abort", close);
+    close();
+  }
+}
+
+/**
+ * Follow independent operators from the local verifier's cursor. All callbacks are synchronous.
+ * Wire format: {type:"header",data:<get_block_header with extensions>}, optional
+ * {type:"bootstrap",data:<get_light_bootstrap>}, or {type:"error",error:<message>}.
+ */
+export function followLightStream({
+  sources,
+  getHead,
+  applyHeader,
+  onVerified,
+  onBootstrap,
+  onStatus,
+  retryDelayMs = 1000,
+  idleTimeoutMs = 30000,
+}) {
+  if (!Array.isArray(sources) || !sources.length)
+    throw new TypeError("At least one light-stream source is required");
+  if (typeof getHead !== "function" || typeof applyHeader !== "function")
+    throw new TypeError("A checkpointed verifier is required");
+  validateHeight(getHead());
+  if (
+    !(retryDelayMs > 0 && Number.isFinite(retryDelayMs)) ||
+    !(idleTimeoutMs > 0 && Number.isFinite(idleTimeoutMs))
+  ) {
+    throw new TypeError("Light-stream timeouts must be positive");
+  }
+  const peers = sources.map((source) => {
+    const wtOnly = source.transport === "webtransport";
+    const ws = wtOnly ? undefined : endpoint(source.url, ["ws:", "wss:"]);
+    const wtUrl = wtOnly ? source.url : source.webTransportUrl;
+    const wt = wtUrl ? endpoint(wtUrl, ["https:"]) : undefined;
+    return { source, ws, wt, controller: null, retryTimer: null, failures: 0 };
+  });
+  let closed = false;
+
+  function accept(text, source) {
+    if (typeof text !== "string" || !text.length || text.length > MAX_FRAME)
+      throw new StreamDataError("Invalid stream frame");
+    const frame = JSON.parse(text);
+    if (frame.type === "error")
+      throw new StreamDataError(
+        String(frame.error ?? "Operator reported a stream error"),
+      );
+    if (frame.type === "bootstrap") {
+      onBootstrap?.(frame.data, source);
+      return false;
+    }
+    if (frame.type !== "header")
+      throw new StreamDataError("Unknown stream frame type");
+    const header = frame.data;
+    const height = validateHeight(header?.block_num);
+    const previous = header.signed_block_header?.previous;
+    if (
+      typeof previous !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(previous) ||
+      parseInt(previous.slice(0, 8), 16) + 1 !== height
+    ) {
+      throw new StreamDataError(
+        "Stream header height disagrees with signed parent",
+      );
+    }
+    const head = validateHeight(getHead());
+    if (height <= head) return false; // A different source already delivered this height.
+    if (height !== head + 1)
+      throw new StreamDataError(
+        "Gap before block " + height + "; local head is " + head,
+      );
+    const summary = applyHeader(header);
+    if (summary?.block_num !== height)
+      throw new StreamDataError("Verifier returned an unexpected block height");
+    onVerified?.(summary, source);
+    if (getHead() !== height)
+      throw new StreamDataError(
+        "Verifier did not advance to the supplied block",
+      );
+    return true;
+  }
+
+  async function run(peer, useWT) {
+    if (closed) return;
+    const { source } = peer;
+    const transport = useWT ? "WebTransport" : "WebSocket";
+    const url = new URL(useWT ? peer.wt : peer.ws);
+    url.searchParams.set("from", String(validateHeight(getHead()) + 1));
+    const controller = new AbortController();
+    peer.controller = controller;
+    let timeout;
+    function activity() {
+      clearTimeout(timeout);
+      timeout = setTimeout(
+        () => controller.abort(new Error(transport + " timed out")),
+        idleTimeoutMs,
+      );
+    }
+    function frame(text) {
+      try {
+        if (accept(text, source)) peer.failures = 0;
+      } catch (error) {
+        throw new StreamDataError(error?.message ?? String(error));
+      }
+      activity();
+    }
+    let failure;
+    try {
+      onStatus?.(source, "connecting", transport);
+      if (closed) return;
+      activity();
+      const listen = useWT ? webtransport : websocket;
+      await listen(
+        url.href,
+        controller.signal,
+        () => {
+          if (!closed && !controller.signal.aborted)
+            onStatus?.(source, "connected", transport);
+        },
+        frame,
+      );
+    } catch (error) {
+      failure = controller.signal.reason ?? error;
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+      peer.controller = null;
+    }
+    if (closed) return;
+    const reason = failure?.message ?? "Stream closed";
+    if (failure instanceof StreamDataError) {
+      onStatus?.(source, "unavailable", reason);
+    } else if (useWT && peer.ws) {
+      onStatus?.(source, "retrying", reason + "; switching to WebSocket");
+      void run(peer, false);
+    } else if (
+      (useWT && !globalThis.WebTransport) ||
+      (!useWT && !globalThis.WebSocket)
+    ) {
+      onStatus?.(
+        source,
+        "unavailable",
+        transport + " is unavailable in this browser",
+      );
+    } else {
+      const delay = Math.min(
+        30000,
+        retryDelayMs * 2 ** Math.min(peer.failures++, 8),
+      );
+      onStatus?.(source, "retrying", reason);
+      if (!closed)
+        peer.retryTimer = setTimeout(() => void run(peer, useWT), delay);
+    }
+  }
+  queueMicrotask(() => {
+    for (const peer of peers) void run(peer, Boolean(peer.wt));
+  });
+  return {
+    close() {
+      closed = true;
+      for (const peer of peers) {
+        clearTimeout(peer.retryTimer);
+        peer.controller?.abort(new Error("Subscription closed"));
+      }
+    },
+  };
+}

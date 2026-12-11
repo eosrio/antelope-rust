@@ -43,7 +43,11 @@
       "types": "./dist/node/antelope_light_wasm.d.ts",
       "default": "./dist/node/antelope_light_wasm.js"
     },
-    "./wasm/antelope_light_wasm_bg.wasm": "./dist/web/antelope_light_wasm_bg.wasm"
+    "./wasm/antelope_light_wasm_bg.wasm": "./dist/web/antelope_light_wasm_bg.wasm",
+    "./stream": {
+      "types": "./src/light-stream.d.ts",
+      "default": "./src/light-stream.js"
+    }
   },
   "files": [
     "dist",
@@ -59,6 +63,6 @@
     "build:ts": "tsc -p tsconfig.build.json",
     "build": "node ./scripts/build-wasm.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "bun test ./tests/light-client.test.ts"
+    "test": "bun test ./tests"
   }
 }

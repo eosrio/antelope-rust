@@ -178,6 +178,11 @@ pub struct ProducerNodeConfig {
     /// Reads that may hold a pinned finalized snapshot at once in `irreversible` read mode
     /// (`[http] read_view_concurrency`, default `8`, `1..=31`).
     pub http_read_view_concurrency: u32,
+    /// Optional HTTPS/3 listener that pushes Savanna headers to browser WebTransport clients.
+    pub light_webtransport: Option<crate::light_webtransport::LightWebTransportConfig>,
+    /// Additional browser origin allowed for light stream connections and discovery.
+    pub light_stream_allowed_origin: Option<String>,
+
     /// Read-only transaction options (Spring `read-only-threads` and window options, PRR-012).
     /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
     pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
@@ -214,6 +219,7 @@ impl fmt::Debug for ProducerNodeConfig {
             )
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
+            .field("light_webtransport", &self.light_webtransport)
             .field("http_read_mode", &self.http_read_mode)
             .field(
                 "http_read_view_concurrency",
@@ -252,6 +258,8 @@ impl Default for ProducerNodeConfig {
             abi_serializer_max_time_ms: crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS,
             http_max_response_time_ms: crate::http_api::DEFAULT_HTTP_MAX_RESPONSE_TIME_MS,
             http_max_scanned_rows: crate::http_api::DEFAULT_HTTP_MAX_SCANNED_ROWS,
+            light_webtransport: None,
+            light_stream_allowed_origin: None,
             http_read_mode: crate::read_view::HttpReadMode::Head,
             http_read_view_concurrency: crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),

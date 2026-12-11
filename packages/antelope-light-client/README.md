@@ -131,3 +131,23 @@ pqClient.free();
 ## License
 
 MIT
+
+### Follow signed headers over a push connection
+
+Import the standalone browser module from `@eosrio/antelope-light-client/stream`. Supply a client initialized from a trusted checkpoint and an operator's full endpoint URL.
+
+```ts
+import { followLightStream } from "@eosrio/antelope-light-client/stream";
+
+const stream = followLightStream({
+  sources: [{ url: "wss://operator.example/v1/chain/light_stream" }],
+  getHead: () => client.status().head_block_num,
+  applyHeader: (header) => client.applyRpcBlockJson(header),
+  onVerified: (summary) => console.log(summary.block_num, summary.block_id),
+});
+// Call stream.close() when leaving the view.
+```
+
+Each operator streams consecutive headers starting at the local head plus one. List multiple operators to receive redundant streams. The verifier handles each new height once. A disconnect resumes at the last verified height with bounded backoff. A rejected header, gap or terminal server error marks that source `unavailable`; other sources continue. Use `onStatus(source, state, detail)` for connection status. When a source is behind the serving node’s retained history, an operator with the necessary historical blocks can serve the missing segment from the existing checkpoint.
+
+A source may also specify `webTransportUrl` (an HTTPS URL). The client tries WebTransport first and falls back to the same operator’s WebSocket after connection failure. For WebTransport only, set `transport: "webtransport"` and supply the HTTPS endpoint as `url`. WebSocket uses one UTF-8 JSON text message per frame. WebTransport uses newline-delimited UTF-8 JSON over one server-initiated unidirectional stream. Header frames carry `{type:"header",data:…}` with the full `get_block_header` response including extensions. Optional `{type:"bootstrap",data:…}` frames are advisory and only delivered to `onBootstrap`. A terminal error uses `{type:"error",error:"…"}`.
