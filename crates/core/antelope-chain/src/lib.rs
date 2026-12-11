@@ -10,6 +10,7 @@ pub mod deep_hooks;
 pub mod exec;
 pub mod features;
 pub mod host_adapter;
+pub mod legacy_dpos;
 pub mod native;
 pub mod prerecover;
 pub mod query;

@@ -210,6 +210,8 @@ spring_paths = [
     "libraries/chain/eosio_contract.cpp",
     "libraries/chain/fork_database.cpp",
     "libraries/chain/block_header_state.cpp",
+    "libraries/chain/block_header_state_legacy.cpp",
+    "libraries/chain/include/eosio/chain/incremental_merkle_legacy.hpp",
     "libraries/chain/block_state.cpp",
     "libraries/chain/protocol_feature_manager.cpp",
     "libraries/chain/chain_config.cpp",
