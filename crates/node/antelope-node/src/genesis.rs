@@ -1,5 +1,7 @@
-//! Deterministic Savanna genesis bootstrap (`antelope-node init-genesis` and
-//! `antelope-node run --genesis-json`).
+//! Deterministic Spring legacy and Savanna genesis state.
+//!
+//! The Savanna bootstrap serves `antelope-node init-genesis` and
+//! `antelope-node run --genesis-json`.
 //!
 //! Single shared implementation used by both entrypoints so there is **zero drift** between:
 //! 1. `antelope-node init-genesis --spec ... --genesis-json ... --out genesis.bin` followed by
@@ -37,8 +39,9 @@ use antelope_finality::{
 use antelope_primitives::{
     BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec, Checksum256,
     FcEncode, FcWriter, FinalityExtension, FinalityLeafNode, HeaderExtension,
-    IncrementalMerkleTree, KeyWeight, Name, PermissionLevel, ProducerAuthority,
-    ProducerAuthoritySchedule, QcClaim, SavannaValidState, WirePublicKey,
+    IncrementalMerkleTree, KeyWeight, LegacyProducerKey, LegacyProducerSchedule, Name,
+    PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule, QcClaim, SavannaValidState,
+    WirePublicKey,
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
@@ -591,6 +594,196 @@ fn validate_block_signing_key(key: &WirePublicKey, label: &str) -> Result<()> {
         key.key_type_name()
     );
     Ok(())
+}
+
+/// Inputs needed to initialize the Spring legacy chain at its synthetic block #1.
+#[derive(Debug, Clone)]
+pub struct LegacySpringGenesisState {
+    pub spring_genesis: SpringGenesisState,
+    pub chain_id: Checksum256,
+    pub genesis_block_id: Checksum256,
+    pub header: BlockHeader,
+    /// Spring initializes both the active and pending schedules to this version-0 schedule.
+    pub initial_schedule: ProducerAuthoritySchedule,
+    /// The pending schedule is hashed in the pre-WTMSIG wire format.
+    pub pending_schedule_hash: Checksum256,
+    pub activated_protocol_features: BTreeSet<Checksum256>,
+    pub accounts: [LegacySpringGenesisAccount; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct LegacySpringGenesisAccount {
+    pub name: Name,
+    pub privileged: bool,
+    /// Permissions in parent-before-child order.
+    pub permissions: Vec<LegacySpringGenesisPermission>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LegacySpringGenesisPermission {
+    pub name: Name,
+    pub parent: Option<Name>,
+    pub authority: Authority,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacySpringGenesisJson {
+    initial_timestamp: String,
+    initial_key: String,
+    initial_configuration: GenesisConfigurationJson,
+}
+
+/// Parses the three-field Spring genesis document and builds the legacy replay starting state.
+/// An explicit chain ID and the spec's chain ID must both agree with the canonical hash.
+pub fn resolve_legacy_spring_genesis(
+    json: &str,
+    spec: &ChainSpec,
+    explicit_chain_id: Option<Checksum256>,
+) -> Result<LegacySpringGenesisState> {
+    spec.validate().context("invalid chain specification")?;
+    let document: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(json).context("plain Spring genesis.json must be an object")?;
+    if let Some(configuration) = document.get("initial_configuration") {
+        ensure!(
+            configuration.is_object(),
+            "initial_configuration in plain Spring genesis.json must be an object"
+        );
+    }
+    // Deserialize the original document to retain duplicate-field checks.
+    let parsed: LegacySpringGenesisJson =
+        serde_json::from_str(json).context("invalid plain Spring genesis.json schema")?;
+    let initial_timestamp_us = parse_iso8601_to_us(&parsed.initial_timestamp)?;
+    let initial_key = parse_genesis_public_key(&parsed.initial_key, spec, "initial_key")?;
+    validate_block_signing_key(&initial_key, "initial_key")?;
+    let initial_configuration = parsed.initial_configuration.into();
+    validate_chain_config_v1(
+        &spring_config_to_chain_config(&initial_configuration),
+        GENESIS_BLOCK_NUM,
+    )
+    .map_err(|e| anyhow!("invalid initial_configuration in genesis.json: {e}"))?;
+
+    let spring_genesis = SpringGenesisState {
+        initial_timestamp_us,
+        initial_key,
+        initial_configuration,
+    };
+    let chain_id = spring_genesis.compute_chain_id()?;
+    if let Some(expected) = explicit_chain_id {
+        ensure!(
+            expected == chain_id,
+            "explicit --chain-id / [chain].chain_id {expected} conflicts with canonical plain Spring genesis chain_id {chain_id}"
+        );
+    }
+    ensure!(
+        spec.network.chain_id == chain_id,
+        "spec.chain_id {} conflicts with canonical plain Spring genesis chain_id {chain_id}",
+        spec.network.chain_id
+    );
+
+    let timestamp = spec
+        .timing
+        .timestamp_ms_to_slot(initial_timestamp_us.div_euclid(1_000))
+        .context("initial_timestamp is outside the chain spec's block-slot range")?;
+    build_legacy_spring_genesis_state(spring_genesis, chain_id, timestamp)
+}
+
+fn build_legacy_spring_genesis_state(
+    spring_genesis: SpringGenesisState,
+    chain_id: Checksum256,
+    timestamp: BlockSlot,
+) -> Result<LegacySpringGenesisState> {
+    // Spring's synthetic block #1 overrides only the timestamp and action root.
+    let header = BlockHeader {
+        timestamp,
+        action_mroot: chain_id,
+        ..BlockHeader::default()
+    };
+    let genesis_block_id = header.block_id()?;
+
+    let system = well_known_name("eosio");
+    let key = &spring_genesis.initial_key;
+    let initial_schedule = ProducerAuthoritySchedule {
+        version: 0,
+        producers: vec![ProducerAuthority {
+            producer_name: system,
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: key.clone(),
+                    weight: 1,
+                }],
+            }),
+        }],
+    };
+    let legacy_schedule = LegacyProducerSchedule {
+        version: 0,
+        producers: vec![LegacyProducerKey {
+            producer_name: system,
+            block_signing_key: key.clone(),
+        }],
+    };
+    let pending_schedule_hash =
+        Checksum256::from_bytes(Sha256::digest(legacy_schedule.to_fc_bytes()?).into());
+
+    let owner = well_known_name("owner");
+    let active = well_known_name("active");
+    let majority = well_known_name("prod.major");
+    let minority = well_known_name("prod.minor");
+    let permission = |name, parent, authority| LegacySpringGenesisPermission {
+        name,
+        parent,
+        authority,
+    };
+    let system_authority = single_key_authority(key.clone());
+    let producers_authority = Authority {
+        accounts: vec![PermissionLevelWeight {
+            permission: PermissionLevel {
+                actor: system,
+                permission: active,
+            },
+            weight: 1,
+        }],
+        ..unsatisfiable_authority()
+    };
+
+    Ok(LegacySpringGenesisState {
+        spring_genesis,
+        chain_id,
+        genesis_block_id,
+        header,
+        initial_schedule,
+        pending_schedule_hash,
+        activated_protocol_features: BTreeSet::new(),
+        accounts: [
+            LegacySpringGenesisAccount {
+                name: system,
+                privileged: true,
+                permissions: vec![
+                    permission(owner, None, system_authority.clone()),
+                    permission(active, Some(owner), system_authority),
+                ],
+            },
+            LegacySpringGenesisAccount {
+                name: well_known_name("eosio.null"),
+                privileged: false,
+                permissions: vec![
+                    permission(owner, None, unsatisfiable_authority()),
+                    permission(active, Some(owner), unsatisfiable_authority()),
+                ],
+            },
+            LegacySpringGenesisAccount {
+                name: well_known_name("eosio.prods"),
+                privileged: false,
+                permissions: vec![
+                    permission(owner, None, unsatisfiable_authority()),
+                    permission(active, Some(owner), producers_authority.clone()),
+                    permission(majority, Some(active), producers_authority.clone()),
+                    permission(minority, Some(majority), producers_authority),
+                ],
+            },
+        ],
+    })
 }
 
 /// Reads a `genesis.json` file from disk, parses it, and resolves all Savanna genesis fields
@@ -1670,6 +1863,24 @@ pub fn write_genesis_v8_snapshot_atomic(
     })
 }
 
+// Alcor Spring fork fixture, testnet/genesis.json.
+#[cfg(test)]
+pub(crate) const ALCOR_TESTNET_LEGACY_GENESIS_JSON: &str = r#"{
+  "initial_timestamp": "2026-11-23T22:23:51.000",
+  "initial_key": "EOS7o4Tp2bgYndjcqSU4TYjrv7AoCvMrJJ38QGPCrWiy6SDwaeH54",
+  "initial_configuration": {
+    "max_block_net_usage": 1048576, "target_block_net_usage_pct": 1000,
+    "max_transaction_net_usage": 524288, "base_per_transaction_net_usage": 12,
+    "net_usage_leeway": 500, "context_free_discount_net_usage_num": 20,
+    "context_free_discount_net_usage_den": 100,
+    "max_block_cpu_usage": 140000, "target_block_cpu_usage_pct": 1000,
+    "max_transaction_cpu_usage": 105000, "min_transaction_cpu_usage": 100,
+    "max_transaction_lifetime": 3600, "deferred_trx_expiration_window": 600,
+    "max_transaction_delay": 3888000, "max_inline_action_size": 524288,
+    "max_inline_action_depth": 4, "max_authority_depth": 6
+  }
+}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,6 +1908,138 @@ mod tests {
                 default_key_prefix: "EOS".to_owned(),
             },
             extensions: ForkExtensions::default(),
+        }
+    }
+
+    #[test]
+    fn alcor_testnet_legacy_genesis_matches_spring() {
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
+        let state = resolve_legacy_spring_genesis(
+            ALCOR_TESTNET_LEGACY_GENESIS_JSON,
+            &spec,
+            Some(spec.network.chain_id),
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.chain_id.to_string(),
+            "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb"
+        );
+        assert_eq!(
+            state.genesis_block_id.to_string(),
+            "00000001bc199f3ff4b5441ff3580bc50a1cbb4dc6db6677bbab237bbad8aa24"
+        );
+        assert_eq!(
+            state.pending_schedule_hash.to_string(),
+            "4e08796a5e3f81e9900cf4a9f55987a6a299a0fefddad840144a69091349e13f"
+        );
+        assert_eq!(
+            state.header,
+            BlockHeader {
+                timestamp: BlockSlot::new(298_915_155),
+                action_mroot: state.chain_id,
+                ..BlockHeader::default()
+            }
+        );
+        assert_eq!(state.header.block_num(), GENESIS_BLOCK_NUM);
+        assert!(state.activated_protocol_features.is_empty());
+        assert_eq!(state.initial_schedule.version, 0);
+        assert_eq!(state.initial_schedule.producers.len(), 1);
+        let [system, null, prods] = state.accounts;
+        assert_eq!(system.name, well_known_name("eosio"));
+        assert_eq!(null.name, well_known_name("eosio.null"));
+        assert_eq!(prods.name, well_known_name("eosio.prods"));
+        assert!(system.privileged);
+        assert!(!null.privileged && !prods.privileged);
+        let producer = &state.initial_schedule.producers[0];
+        let BlockSigningAuthority::V0(authority) = &producer.authority;
+        assert_eq!(producer.producer_name, system.name);
+        assert_eq!(authority.threshold, 1);
+        assert_eq!(authority.keys[0].key, state.spring_genesis.initial_key);
+        assert_eq!(authority.keys[0].weight, 1);
+        for permission in &system.permissions {
+            assert_eq!(permission.authority.threshold, 1);
+            assert_eq!(permission.authority.keys, authority.keys);
+        }
+        for permission in null.permissions.iter().chain(&prods.permissions[..1]) {
+            assert_eq!(permission.authority.threshold, 1);
+            assert!(permission.authority.keys.is_empty());
+            assert!(permission.authority.accounts.is_empty());
+            assert!(permission.authority.waits.is_empty());
+        }
+        let names = ["owner", "active", "prod.major", "prod.minor"];
+        for (index, permission) in prods.permissions.iter().enumerate() {
+            assert_eq!(permission.name, well_known_name(names[index]));
+            assert_eq!(
+                permission.parent,
+                index
+                    .checked_sub(1)
+                    .map(|parent| well_known_name(names[parent]))
+            );
+        }
+        assert_eq!(prods.permissions.len(), names.len());
+        for permission in &prods.permissions[1..] {
+            assert_eq!(permission.authority.threshold, 1);
+            assert_eq!(permission.authority.accounts.len(), 1);
+            assert_eq!(
+                permission.authority.accounts[0].permission.actor,
+                system.name
+            );
+            assert_eq!(
+                permission.authority.accounts[0].permission.permission,
+                well_known_name("active")
+            );
+            assert_eq!(permission.authority.accounts[0].weight, 1);
+        }
+    }
+
+    #[test]
+    fn legacy_genesis_rejects_chain_id_mismatches() {
+        let mut spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
+        let wrong = Checksum256::from_bytes([0xaa; 32]);
+        let err =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, Some(wrong))
+                .unwrap_err();
+        assert!(err.to_string().contains("explicit --chain-id"));
+        let correct = spec.network.chain_id;
+        spec.network.chain_id = wrong;
+        let err =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, Some(correct))
+                .unwrap_err();
+        assert!(err.to_string().contains("spec.chain_id"));
+        assert!(err.to_string().contains(&correct.to_string()));
+    }
+
+    #[test]
+    fn legacy_genesis_rejects_malformed_standard_fields() {
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
+        let source: serde_json::Value =
+            serde_json::from_str(ALCOR_TESTNET_LEGACY_GENESIS_JSON).unwrap();
+        for field in ["initial_timestamp", "initial_key", "initial_configuration"] {
+            let mut doc = source.clone();
+            doc.as_object_mut().unwrap().remove(field);
+            let err = resolve_legacy_spring_genesis(&doc.to_string(), &spec, None).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("missing field `{field}`")));
+        }
+        for (field, value) in [
+            (
+                "initial_timestamp",
+                serde_json::json!("2026-02-30T00:00:00"),
+            ),
+            ("initial_key", serde_json::json!("EOSinvalid")),
+            ("initial_configuration", serde_json::json!([])),
+            (
+                "initial_configuration",
+                serde_json::json!({"max_authority_depth": 0}),
+            ),
+        ] {
+            let mut doc = source.clone();
+            doc[field] = value;
+            let err = resolve_legacy_spring_genesis(&doc.to_string(), &spec, None).unwrap_err();
+            assert!(format!("{err:#}").contains(field), "{err:#}");
         }
     }
 

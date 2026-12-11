@@ -16,7 +16,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use antelope_chain::ExecutionTier;
-use antelope_primitives::Name;
+use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_state::{ChainbaseTable, StorageSlot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, de};
@@ -167,9 +167,10 @@ pub struct ChainConfigSection {
     pub chain_id: Option<String>,
     /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL.
     pub snapshot: Option<String>,
-    /// Optional Spring-compatible `genesis.json` path (with optional `"savanna"` extension) for
-    /// bootstrapping an empty `data_dir` directly into Savanna block `#1`. Mutually exclusive
-    /// with `snapshot` and `--reset-from-snapshot`.
+    /// Spring-compatible `genesis.json` path. A `"savanna"` section or configured finalizer
+    /// keys boots an empty `data_dir` into Savanna block `#1`. Plain Spring genesis is verified
+    /// before reporting that legacy replay is unavailable. Mutually exclusive with `snapshot`
+    /// and `--reset-from-snapshot`.
     pub genesis_json: Option<PathBuf>,
     /// Optional initial BLS12-381 finalizer public keys (`PUB_BLS_...`) used with `genesis_json`
     /// when `genesis.json` omits `savanna.initial_finalizers` (or to override them).
@@ -1644,6 +1645,44 @@ impl fmt::Debug for ResolvedRunOptions {
     }
 }
 
+/// Run resolved and verified a plain Spring genesis, but cannot replay legacy DPoS yet.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "plain Spring legacy genesis parsed and chain_id verified ({chain_id}). Full pre-Savanna legacy DPoS replay from block #1 in antelope-node run requires tasks 2B/2C/2D"
+)]
+pub struct LegacySpringReplayUnavailable {
+    pub chain_id: Checksum256,
+}
+
+fn check_legacy_spring_genesis_for_run(
+    path: &Path,
+    spec_path: &Path,
+    explicit_chain_id: Option<&str>,
+) -> Result<()> {
+    let json = fs::read_to_string(path)
+        .with_context(|| format!("failed reading genesis.json from {}", path.display()))?;
+    let document: serde_json::Value =
+        serde_json::from_str(&json).context("invalid genesis.json schema")?;
+    // Presence of the extension selects Savanna, including an empty object. The existing
+    // Savanna resolver validates the section and its finalizers.
+    if document.get("savanna").is_some() {
+        return Ok(());
+    }
+    let spec = ChainSpec::from_toml_file(spec_path)
+        .with_context(|| format!("failed to load chain spec from {}", spec_path.display()))?;
+    let explicit_chain_id = explicit_chain_id
+        .map(|id| {
+            Checksum256::from_str(id).with_context(|| format!("invalid --chain-id hex '{id}'"))
+        })
+        .transpose()?;
+    let legacy = crate::genesis::resolve_legacy_spring_genesis(&json, &spec, explicit_chain_id)
+        .with_context(|| format!("failed parsing genesis.json {}", path.display()))?;
+    Err(LegacySpringReplayUnavailable {
+        chain_id: legacy.chain_id,
+    }
+    .into())
+}
+
 /// Merges an optional TOML [`NodeConfigFile`] with explicit CLI overrides (`CLI > config > defaults`).
 pub fn resolve_run_options(
     file: Option<NodeConfigFile>,
@@ -2031,9 +2070,16 @@ pub fn resolve_run_options(
         "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 1..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
     );
 
+    let chain_id = cli.chain_id.or(cfg.chain.chain_id);
+    if let Some(path) = &genesis_json
+        && genesis_finalizer_keys.is_empty()
+    {
+        check_legacy_spring_genesis_for_run(path, &spec, chain_id.as_deref())?;
+    }
+
     Ok(ResolvedRunOptions {
         spec,
-        chain_id: cli.chain_id.or(cfg.chain.chain_id),
+        chain_id,
         snapshot,
         genesis_json,
         genesis_finalizer_keys,
@@ -4751,6 +4797,101 @@ trace_history_debug_mode = true
         assert_eq!(from_cli.status_interval_secs, 0);
         assert_eq!(from_cli.log_produced_blocks, ProducedBlockLogMode::Round);
         assert_eq!(from_cli.log_config().format, LogFormat::Json);
+    }
+
+    #[test]
+    fn plain_spring_genesis_run_reports_verified_chain_id_and_rejects_mismatches() {
+        let temp = tempfile::tempdir().unwrap();
+        let genesis_path = temp.path().join("genesis.json");
+        let spec_path = temp.path().join("chain.toml");
+        let spec_toml = include_str!("../../../../specs/alcor-testnet.toml");
+        fs::write(&spec_path, spec_toml).unwrap();
+        fs::write(
+            &genesis_path,
+            crate::genesis::ALCOR_TESTNET_LEGACY_GENESIS_JSON,
+        )
+        .unwrap();
+
+        let chain_id = ChainSpec::from_toml_str(spec_toml)
+            .unwrap()
+            .network
+            .chain_id;
+        let wrong = Checksum256::from_bytes([0xaa; 32]).to_string();
+        let options = |chain_id| RunCliOverrides {
+            spec: Some(spec_path.clone()),
+            genesis_json: Some(genesis_path.clone()),
+            chain_id,
+            ..RunCliOverrides::default()
+        };
+        for explicit in [None, Some(chain_id.to_string())] {
+            let err = resolve_run_options(None, options(explicit)).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<LegacySpringReplayUnavailable>()
+                    .unwrap()
+                    .chain_id,
+                chain_id
+            );
+            assert!(
+                err.to_string()
+                    .contains("pre-Savanna legacy DPoS replay from block #1")
+            );
+        }
+        let err = resolve_run_options(None, options(Some(wrong.clone()))).unwrap_err();
+        assert!(format!("{err:#}").contains("explicit --chain-id"));
+
+        fs::write(&spec_path, spec_toml.replace(&chain_id.to_string(), &wrong)).unwrap();
+        let err = resolve_run_options(None, options(Some(chain_id.to_string()))).unwrap_err();
+        assert!(format!("{err:#}").contains("spec.chain_id"));
+    }
+
+    #[test]
+    fn savanna_genesis_run_dispatch_preserves_section_and_finalizer_keys() {
+        use antelope_crypto::{
+            bls_public_key_from_secret, bls_public_key_to_str, bls_secret_key_from_seed,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let genesis_path = temp.path().join("genesis.json");
+        let spec_toml = include_str!("../../../../specs/alcor-testnet.toml");
+        let spec = ChainSpec::from_toml_str(spec_toml).unwrap();
+        let spec_path = temp.path().join("chain.toml");
+        fs::write(&spec_path, spec_toml).unwrap();
+        let plain = crate::genesis::ALCOR_TESTNET_LEGACY_GENESIS_JSON;
+        let mut doc: serde_json::Value = serde_json::from_str(plain).unwrap();
+        let key = bls_public_key_to_str(
+            &bls_public_key_from_secret(&bls_secret_key_from_seed(&[21; 32]).unwrap()).unwrap(),
+        );
+        let options = |genesis_finalizer_keys| RunCliOverrides {
+            spec: Some(spec_path.clone()),
+            genesis_json: Some(genesis_path.clone()),
+            genesis_finalizer_keys,
+            ..RunCliOverrides::default()
+        };
+        let resolve_savanna = |keys| {
+            let resolved = resolve_run_options(None, options(keys)).unwrap();
+            crate::genesis::load_and_resolve_genesis(
+                resolved.genesis_json.unwrap(),
+                &spec,
+                &resolved.genesis_finalizer_keys,
+            )
+        };
+
+        fs::write(&genesis_path, plain).unwrap();
+        let from_key = resolve_savanna(vec![key.clone()]).unwrap();
+        doc["savanna"] = serde_json::json!({"initial_finalizers": [{"public_key": key}]});
+        fs::write(&genesis_path, doc.to_string()).unwrap();
+        let from_section = resolve_savanna(Vec::new()).unwrap();
+        assert_eq!(from_section.chain_id, spec.network.chain_id);
+        assert_eq!(from_section.genesis_block_id(), from_key.genesis_block_id());
+        assert_eq!(
+            from_section.active_finalizer_policy,
+            from_key.active_finalizer_policy
+        );
+
+        doc["savanna"]["initial_finalizers"] = serde_json::json!([]);
+        fs::write(&genesis_path, doc.to_string()).unwrap();
+        let err = resolve_savanna(Vec::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("Savanna genesis requires at least one BLS12-381"));
     }
 
     #[test]
