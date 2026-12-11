@@ -1386,6 +1386,31 @@ fn unsatisfiable_authority() -> Authority {
     }
 }
 
+// Spring reserves permission ID zero, which is emitted first in every v8 snapshot.
+// The default object references usage ID zero, initially the system owner permission.
+fn seed_reserved_permission<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    system_account: Name,
+    genesis_time_us: i64,
+) -> Result<()> {
+    state.set_snapshot_first_permission(
+        system_account.as_u64(),
+        well_known_name("owner").as_u64(),
+    )?;
+    put_chain_permission(
+        state,
+        &ChainPermissionRow {
+            parent: 0,
+            owner: 0,
+            name: 0,
+            last_updated: 0,
+            last_used: genesis_time_us,
+            auth: Authority::default(),
+        },
+    )?;
+    Ok(())
+}
+
 fn seed_account<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     name: Name,
@@ -1429,12 +1454,11 @@ fn seed_account<B: FinalizedBackend>(
                 name: perm,
                 parent,
                 last_updated: last_updated_us,
-                last_used: 0,
+                last_used: last_updated_us,
                 auth,
             },
         )
         .map_err(|e| anyhow!("failed writing genesis permission for {name}: {e}"))?;
-        state.put_permission_usage(name.as_u64(), perm, 0)?;
     }
     state.put_resource_limits(&ResourceLimitsRow {
         owner: name.as_u64(),
@@ -1461,7 +1485,8 @@ fn seed_account<B: FinalizedBackend>(
 
 fn seed_genesis_globals<B: FinalizedBackend>(
     state: &mut ChainState<B>,
-    chain_cfg: ChainConfig,
+    chain_cfg: &SpringChainConfigV0,
+    initial_resources: &SpringChainConfigV0,
     chain_id: Checksum256,
     genesis_id: Checksum256,
     block_interval_ms: u64,
@@ -1473,7 +1498,7 @@ fn seed_genesis_globals<B: FinalizedBackend>(
             version: 0,
             producers: Vec::new(),
         },
-        configuration: chain_cfg,
+        configuration: spring_config_to_chain_config(chain_cfg),
         chain_id: chain_id.0,
         wasm_configuration: frontend_wasm_config_to_state(&FrontendWasmConfig::SPRING_DEFAULT),
     })?;
@@ -1508,10 +1533,10 @@ fn seed_genesis_globals<B: FinalizedBackend>(
     let rl_cfg = ResourceLimitsConfigRow {
         cpu_limit_parameters: ElasticLimitParameters {
             target: eos_percent(
-                u64::from(chain_cfg.max_block_cpu_usage),
-                chain_cfg.target_block_cpu_usage_pct,
+                u64::from(initial_resources.max_block_cpu_usage),
+                initial_resources.target_block_cpu_usage_pct,
             ),
-            max: u64::from(chain_cfg.max_block_cpu_usage),
+            max: u64::from(initial_resources.max_block_cpu_usage),
             periods,
             max_multiplier: 1_000,
             contract_rate,
@@ -1519,10 +1544,10 @@ fn seed_genesis_globals<B: FinalizedBackend>(
         },
         net_limit_parameters: ElasticLimitParameters {
             target: eos_percent(
-                chain_cfg.max_block_net_usage,
-                chain_cfg.target_block_net_usage_pct,
+                initial_resources.max_block_net_usage,
+                initial_resources.target_block_net_usage_pct,
             ),
-            max: chain_cfg.max_block_net_usage,
+            max: initial_resources.max_block_net_usage,
             periods,
             max_multiplier: 1_000,
             contract_rate,
@@ -1549,8 +1574,8 @@ fn seed_genesis_globals<B: FinalizedBackend>(
         total_net_weight: 0,
         total_cpu_weight: 0,
         total_ram_bytes: 0,
-        virtual_net_limit: chain_cfg.max_block_net_usage,
-        virtual_cpu_limit: u64::from(chain_cfg.max_block_cpu_usage),
+        virtual_net_limit: rl_cfg.net_limit_parameters.max,
+        virtual_cpu_limit: rl_cfg.cpu_limit_parameters.max,
     })?;
     Ok(())
 }
@@ -1564,7 +1589,8 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     state.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)?;
     seed_genesis_globals(
         state,
-        spring_config_to_chain_config(&genesis.spring_genesis.initial_configuration),
+        &genesis.spring_genesis.initial_configuration,
+        &genesis.spring_genesis.initial_configuration,
         genesis.chain_id,
         genesis.genesis_block_id(),
         genesis.spec.timing.block_interval_ms,
@@ -1588,6 +1614,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     // `savanna.initial_producers` accounts.
     let creation_slot = genesis.genesis_slot.as_u32();
     let last_updated_us = genesis.genesis_slot_time_us;
+    seed_reserved_permission(state, genesis.spec.identity.system_account, last_updated_us)?;
     let mut seeded = HashSet::new();
 
     let system_account = genesis.spec.identity.system_account;
@@ -1704,9 +1731,15 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             whitelisted_intrinsics.push(intrinsic.clone());
         }
     }
+    // Spring snapshots encode the intrinsic whitelist as std::set<std::string>.
+    whitelisted_intrinsics.sort_unstable();
     seed_genesis_globals(
         state,
-        spring_config_to_chain_config(&genesis.spring_genesis.initial_configuration),
+        &genesis.spring_genesis.initial_configuration,
+        // Spring resource_limits_manager::initialize_database starts slow-start
+        // from the resource_limits_config_object defaults. assemble_block first
+        // installs the genesis JSON's limits when finishing block #2.
+        &SpringChainConfigV0::default(),
         genesis.chain_id,
         genesis.genesis_block_id,
         spec.timing.block_interval_ms,
@@ -1719,6 +1752,7 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
     )?;
     let slot = genesis.header.timestamp.as_u32();
     let updated = spec.timing.slot_to_timestamp_us(genesis.header.timestamp)?;
+    seed_reserved_permission(state, well_known_name("eosio"), updated)?;
     for account in &genesis.accounts {
         let [owner, active, extra @ ..] = account.permissions.as_slice() else {
             bail!(
@@ -1735,6 +1769,23 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             active.authority.clone(),
             account.privileged,
         )?;
+        // Spring create_native_account charges the two authorities and the account
+        // overhead. The historical eosio ABI itself is installed free of RAM charges.
+        antelope_chain::add_pending_ram_usage(
+            state,
+            account.name,
+            antelope_chain::chain_newaccount_ram_delta(&owner.authority, &active.authority),
+            GENESIS_BLOCK_NUM,
+        )?;
+        if account.name == antelope_chain::EOSIO_ACCOUNT {
+            // libraries/chain/eosio_contract_abi_bin.cpp, the fixed genesis ABI
+            // retained by Spring for consensus with EOSIO 1.7 and 1.8.
+            state.put_account(&AccountRow {
+                name: account.name.as_u64(),
+                creation_date: slot,
+                abi: include_bytes!("genesis_data/spring_eosio_abi.bin").to_vec(),
+            })?;
+        }
         for perm in extra {
             put_chain_permission(
                 state,
@@ -1743,11 +1794,10 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
                     name: perm.name.as_u64(),
                     parent: perm.parent.map_or(0, Name::as_u64),
                     last_updated: updated,
-                    last_used: 0,
+                    last_used: updated,
                     auth: perm.authority.clone(),
                 },
             )?;
-            state.put_permission_usage(account.name.as_u64(), perm.name.as_u64(), 0)?;
         }
     }
     Ok(())
@@ -2005,6 +2055,12 @@ mod tests {
         let mut reader = FcReader::new(&blocks);
         let mut state = ChainState::new_in_memory(ReversibleLimits::default());
         seed_legacy_genesis_chain_state(&mut state, &spec, &genesis).unwrap();
+        let global = state.get_global_property().unwrap().unwrap();
+        let resource_cfg = state.get_resource_limits_config().unwrap().unwrap();
+        let limits = state.get_resource_limits_state().unwrap().unwrap();
+        assert_eq!(global.configuration.max_block_cpu_usage, 140_000);
+        assert_eq!(resource_cfg.cpu_limit_parameters.max, 200_000);
+        assert_eq!(limits.virtual_cpu_limit, 200_000);
         let initial = SignedBlock::fc_decode(&mut reader).unwrap();
         let mut legacy = LegacyReplayState::from_genesis(
             spec.clone(),
@@ -2100,6 +2156,16 @@ mod tests {
                 .unwrap();
             assert_eq!(result.block_num, height);
             assert_eq!(result.block_id, block.block_id().unwrap());
+            if height == 85 {
+                // Independently replayed by Spring v1.2.2-alcor-testnet.5.
+                let limits = controller
+                    .state()
+                    .get_resource_limits_state()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(limits.virtual_cpu_limit, 217_493);
+                assert_eq!(limits.virtual_net_limit, 1_140_464);
+            }
         }
         assert_eq!(
             controller.head().block_id.to_string(),

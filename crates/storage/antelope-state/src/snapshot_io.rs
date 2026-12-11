@@ -76,6 +76,8 @@ const SEC_INDEX128: &str = "eosio::chain::index128_object";
 const SEC_INDEX256: &str = "eosio::chain::index256_object";
 const SEC_INDEX_DOUBLE: &str = "eosio::chain::index_double_object";
 const SEC_INDEX_LONG_DOUBLE: &str = "eosio::chain::index_long_double_object";
+// Spring permission ID 0 refers to the usage object created for the first real permission.
+const META_FIRST_PERMISSION: &[u8] = b"spring_first_permission:v1";
 const SEC_PERMISSION: &str = "eosio::chain::permission_object";
 const SEC_PERMISSION_LINK: &str = "eosio::chain::permission_link_object";
 const SEC_RESOURCE_LIMITS: &str = "eosio::chain::resource_limits::resource_limits_object";
@@ -151,6 +153,20 @@ pub struct SnapshotExportSummary {
 }
 
 impl<B: FinalizedBackend> ChainState<B> {
+    /// Record the first real permission in chainbase insertion order. Spring aliases its
+    /// usage object from reserved permission ID zero when loading snapshots.
+    pub fn set_snapshot_first_permission(
+        &mut self,
+        owner: u64,
+        name: u64,
+    ) -> Result<(), StateError> {
+        self.put_slot(
+            StorageSlot::SnapshotMeta,
+            META_FIRST_PERMISSION.to_vec(),
+            encode_permission_key(owner, name).to_vec(),
+        )
+    }
+
     /// Loads a Spring v8 portable snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
     /// this [`ChainState`], replacing all existing state cleanly.
     ///
@@ -947,9 +963,19 @@ impl<B: FinalizedBackend> ChainState<B> {
                     total_rows_loaded += count_rows;
                 }
                 SEC_PERMISSION => {
-                    for _ in 0..sec_rows {
+                    let mut has_reserved = false;
+                    for index in 0..sec_rows {
                         let (owner, name, last_used, raw_bytes) = sec.read_permission_row_raw()?;
                         let key = encode_permission_key(owner, name);
+                        if index == 0 {
+                            has_reserved = owner == 0 && name == 0;
+                        } else if index == 1 && has_reserved {
+                            batch.push(StorageWriteOp::Put {
+                                slot: StorageSlot::SnapshotMeta,
+                                key: META_FIRST_PERMISSION.to_vec(),
+                                value: key.to_vec(),
+                            });
+                        }
                         batch.push(StorageWriteOp::Put {
                             slot: StorageSlot::Permission,
                             key: key.to_vec(),
@@ -1378,6 +1404,61 @@ impl<B: FinalizedBackend> ChainState<B> {
     where
         F: FnMut(&[u8]) -> Result<(), StateError>,
     {
+        let first_key = self
+            .get_slot(StorageSlot::SnapshotMeta, META_FIRST_PERMISSION)?
+            .unwrap_or_else(|| {
+                // Databases imported before this metadata was recorded used Spring's system owner.
+                encode_permission_key(
+                    antelope_primitives::Name::encode_unchecked("eosio"),
+                    antelope_primitives::Name::encode_unchecked("owner"),
+                )
+                .to_vec()
+            });
+        // Spring assigns IDs in input order. Write zero and its aliased usage owner first,
+        // then traverse the complete permission trees so their children remain topological.
+        let first_identity = if let (Some(mut reserved), Some(mut first)) = (
+            self.get_slot(StorageSlot::Permission, &[0; 16])?,
+            self.get_slot(StorageSlot::Permission, &first_key)?,
+        ) {
+            if first_key == [0; 16]
+                || reserved.len() < 40
+                || first.len() < 40
+                || first[..8] != [0; 8]
+            {
+                return Err(StateError::Snapshot(
+                    "invalid reserved or first permission".into(),
+                ));
+            }
+            let identity: [u8; 16] = first[8..24].try_into().expect("16 bytes");
+            let owner = u64::from_le_bytes(identity[..8].try_into().expect("8 bytes"));
+            let name = u64::from_le_bytes(identity[8..].try_into().expect("8 bytes"));
+            if encode_permission_key(owner, name).as_slice() != first_key {
+                return Err(StateError::Snapshot(
+                    "first permission key/payload mismatch".into(),
+                ));
+            }
+            if let Some(usage) = self.get_slot(StorageSlot::PermissionUsage, &first_key)? {
+                if usage.len() != 8 {
+                    return Err(StateError::Snapshot(
+                        "invalid first permission usage".into(),
+                    ));
+                }
+                first[32..40].copy_from_slice(&usage);
+            }
+            reserved[32..40].copy_from_slice(&first[32..40]);
+            emit(&reserved)?;
+            emit(&first)?;
+            Some(identity)
+        } else {
+            None
+        };
+        let mut emit_remaining = |row: &[u8]| {
+            if first_identity.is_some_and(|key| row[8..24] == key || row[8..24] == [0; 16]) {
+                Ok(())
+            } else {
+                emit(row)
+            }
+        };
         let mut scratch = PermissionTopoScratch::default();
         let mut cur_owner: Option<u64> = None;
         let mut rows = 0u64;
@@ -1405,7 +1486,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
 
             if cur_owner != Some(owner) {
-                rows += scratch.flush_owner(&mut emit)?;
+                rows += scratch.flush_owner(&mut emit_remaining)?;
                 cur_owner = Some(owner);
             }
 
@@ -1429,7 +1510,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             Ok(())
         })?;
 
-        rows += scratch.flush_owner(&mut emit)?;
+        rows += scratch.flush_owner(&mut emit_remaining)?;
         Ok(rows)
     }
 
@@ -3080,6 +3161,75 @@ mod tests {
         InspectedSnapshot {
             sections,
             permissions,
+        }
+    }
+
+    #[test]
+    fn snapshot_retains_reserved_permissions_usage_owner_on_reload() {
+        let mut state = minimal_state_with_singletons();
+        let (system, other, owner, active, custom) =
+            (n("system"), n("aaa"), n("owner"), n("active"), n("nested"));
+        for (account, name, parent) in [
+            (0, 0, 0),
+            (other, owner, 0),
+            (system, owner, 0),
+            (system, active, owner),
+            (system, custom, active),
+        ] {
+            let auth = if account == 0 {
+                Authority {
+                    threshold: 0,
+                    keys: vec![],
+                    accounts: vec![],
+                    waits: vec![],
+                }
+            } else {
+                sample_authority(3)
+            };
+            state
+                .put_permission(&PermissionRow {
+                    parent,
+                    owner: account,
+                    name,
+                    last_updated: 0,
+                    last_used: 7,
+                    auth,
+                })
+                .unwrap();
+        }
+        state.set_snapshot_first_permission(system, owner).unwrap();
+        for (pass, usage) in [111_i64, 222].into_iter().enumerate() {
+            state.put_permission_usage(system, owner, usage).unwrap();
+            let mut records = Vec::new();
+            let count = state
+                .for_each_permission_topo(|raw| {
+                    let owner = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    let name = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+                    let last_used = i64::from_le_bytes(raw[32..40].try_into().unwrap());
+                    records.push((owner, name, last_used));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, 5);
+            assert_eq!(
+                records,
+                [
+                    (0, 0, usage),
+                    (system, owner, usage),
+                    (other, owner, 7),
+                    (system, active, 7),
+                    (system, custom, 7)
+                ]
+            );
+            if pass == 0 {
+                let mut snapshot = Vec::new();
+                state.export_to_v8_snapshot_writer(&mut snapshot).unwrap();
+                let mut reloaded = ChainState::new_in_memory(ReversibleLimits::default());
+                reloaded
+                    .load_from_v8_snapshot(SnapshotInput::Bytes(&snapshot))
+                    .unwrap();
+                state = reloaded;
+            }
         }
     }
 
