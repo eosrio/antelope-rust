@@ -5753,6 +5753,26 @@ impl NodeRuntime {
                 .collect(),
             finalizer_keys_count,
         });
+        producer_cfg.bp.validate(config.p2p_listen)?;
+        let bp = if producer_cfg.bp.mode != crate::bp_peering::transport::Mode::Off
+            || producer_cfg.bp.listen.is_some()
+        {
+            let service = crate::bp_peering::Service::start(
+                producer_cfg.bp.clone(),
+                config.chain_id,
+                &config.data_dir,
+                &config.p2p_peers,
+                Arc::downgrade(&peer_registry),
+            )?;
+            peer_registry.set_bp_transport(service.clone())?;
+            telemetry
+                .bp_peering
+                .set(service.clone())
+                .map_err(|_| anyhow!("BP peering initialized twice"))?;
+            Some(service)
+        } else {
+            None
+        };
         producer_cfg.topology.validate()?;
         if producer_cfg.topology.enabled {
             let topology = crate::topology::TopologyService::start(
@@ -6366,19 +6386,34 @@ impl NodeRuntime {
 
         // 2. Bind inbound Antelope binary P2P server if requested.
         let mut p2p_local_addr: Option<SocketAddr> = None;
-        if let Some(listen_addr) = config.p2p_listen {
+        let listeners = config
+            .p2p_listen
+            .into_iter()
+            .map(|addr| (addr, false, producer_cfg.bp.mode))
+            .chain(
+                producer_cfg
+                    .bp
+                    .listen
+                    .map(|addr| (addr, true, crate::bp_peering::transport::Mode::Required)),
+            );
+        for (listen_addr, dedicated, mode) in listeners {
             let mut p2p_cfg = P2pServerConfig::for_chain(listen_addr, config.chain_id);
             p2p_cfg.node_id = local_p2p_node_id;
             let short_id = &hex::encode(local_p2p_node_id.as_bytes())[..7];
-            p2p_cfg.p2p_address = format!("{listen_addr} - {short_id}");
+            p2p_cfg.bp_auth_mode = mode;
+            p2p_cfg.p2p_address = if dedicated {
+                format!("bp-sentry - {short_id}")
+            } else {
+                format!("{listen_addr} - {short_id}")
+            };
             p2p_cfg.max_frame_bytes = config.max_frame_bytes;
             p2p_cfg.io_timeout = config.io_timeout;
             p2p_cfg.max_sync_batch_blocks = config.sync_batch_size.max(1);
             p2p_cfg.keepalive_interval = p2p_keepalive_interval;
             p2p_cfg.idle_timeout = idle_timeout_for_keepalive(p2p_keepalive_interval);
             p2p_cfg.suppress_tx_gossip = config.p2p_suppress_tx_gossip;
-            p2p_cfg.tx_isolated_peers = p2p_isolated_ips;
-            p2p_cfg.tx_isolated_cidrs = p2p_isolated_cidrs;
+            p2p_cfg.tx_isolated_peers = p2p_isolated_ips.clone();
+            p2p_cfg.tx_isolated_cidrs = p2p_isolated_cidrs.clone();
             // PRR-048: inbound peers that are ahead of us are sync sources too.
             p2p_cfg.sync_from_inbound_peers = true;
             let provider_dyn: Arc<dyn BlockProvider> =
@@ -6388,7 +6423,16 @@ impl NodeRuntime {
                     .await
                     .with_context(|| format!("failed binding P2P server on {listen_addr}"))?;
             let addr = handle.local_addr();
-            {
+            if dedicated {
+                let mut stop = shutdown_rx.clone();
+                background_tasks.push(tokio::spawn(async move {
+                    if !*stop.borrow() {
+                        let _ = stop.changed().await;
+                    }
+                    handle.shutdown();
+                    handle.wait_stopped().await;
+                }));
+            } else {
                 let mut guard = p2p_slot
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6560,7 +6604,9 @@ impl NodeRuntime {
                 let _ = inbound_apply_task.await;
             });
             background_tasks.push(pump_task);
-            p2p_local_addr = Some(addr);
+            if !dedicated {
+                p2p_local_addr = Some(addr);
+            }
         }
 
         // Both listeners read the same chain API service. Each socket is opt-in.
@@ -6727,44 +6773,80 @@ impl NodeRuntime {
 
         // 4. Spawn bidirectional outbound P2P sync + gossip tasks for each configured peer.
         let outbound_connected_peers = Arc::new(AtomicUsize::new(0));
-        for peer_addr in &config.p2p_peers {
-            let peer = peer_addr.clone();
-            let sync_writer = writer_client.clone();
+        {
+            let chain = config.chain_id;
+            let timeout = config.io_timeout;
+            let max_frame = config.max_frame_bytes;
+            let batch = config.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
+            let suppress_tx = config.p2p_suppress_tx_gossip;
+            let writer = writer_client.clone();
             let sync_gossip = gossip.clone();
-            let sync_chain_id = config.chain_id;
-            let sync_timeout = config.io_timeout;
-            let sync_max_frame = config.max_frame_bytes;
-            let sync_batch = config.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
-            let sync_keepalive = p2p_keepalive_interval;
-            let sync_peers_counter = Arc::clone(&outbound_connected_peers);
-            let sync_peer_registry = Arc::clone(&peer_registry);
-            let sync_suppress_tx = config.p2p_suppress_tx_gossip;
-            let sync_isolated_cidrs = Arc::clone(&p2p_isolated_all_cidrs);
-            let sync_telemetry = Arc::clone(&telemetry);
-            let sync_votes = vote_processor.clone();
-            let sync_shutdown = shutdown_rx.clone();
-            let task = tokio::spawn(async move {
-                run_outbound_p2p_peer(
+            let peers = outbound_connected_peers.clone();
+            let registry = peer_registry.clone();
+            let cidrs = p2p_isolated_all_cidrs.clone();
+            let hub = telemetry.clone();
+            let votes = vote_processor.clone();
+            let spawn = move |peer: String,
+                              expected: Option<Name>,
+                              endpoint_blocks_only: bool,
+                              stop: watch::Receiver<bool>| {
+                tokio::spawn(run_outbound_p2p_peer(
                     peer,
-                    sync_chain_id,
+                    expected,
+                    chain,
                     local_p2p_node_id,
-                    sync_timeout,
-                    sync_max_frame,
-                    sync_batch,
-                    sync_keepalive,
-                    sync_writer,
-                    sync_gossip,
-                    sync_peers_counter,
-                    sync_peer_registry,
-                    sync_suppress_tx,
-                    sync_isolated_cidrs,
-                    sync_telemetry,
-                    sync_votes,
-                    sync_shutdown,
-                )
-                .await;
-            });
-            background_tasks.push(task);
+                    timeout,
+                    max_frame,
+                    batch,
+                    p2p_keepalive_interval,
+                    writer.clone(),
+                    sync_gossip.clone(),
+                    peers.clone(),
+                    registry.clone(),
+                    suppress_tx || endpoint_blocks_only,
+                    cidrs.clone(),
+                    hub.clone(),
+                    votes.clone(),
+                    stop,
+                ))
+            };
+            for peer in &config.p2p_peers {
+                background_tasks.push(spawn(peer.clone(), None, false, shutdown_rx.clone()));
+            }
+            if let Some(service) = bp {
+                #[cfg(unix)]
+                if let Some(path) = producer_cfg.bp_config_path.clone() {
+                    let mut hup =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+                    let reload_service = service.clone();
+                    let mut stop = shutdown_rx.clone();
+                    background_tasks.push(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                signal = hup.recv() => {
+                                    if signal.is_none() { break; }
+                                    let path = path.clone();
+                                    let service = reload_service.clone();
+                                    let loaded = tokio::task::spawn_blocking(move || {
+                                        let cfg = crate::config::NodeConfigFile::from_toml_file(&path)?;
+                                        service.reload(&cfg.p2p.bp_peering)
+                                    }).await;
+                                    if !matches!(loaded, Ok(Ok(()))) {
+                                        tracing::warn!("BP credential or endpoint reload rejected");
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
+                background_tasks.push(tokio::spawn(crate::bp_peering::reconcile(
+                    service,
+                    config.p2p_peers.clone(),
+                    shutdown_rx.clone(),
+                    spawn,
+                )));
+            }
         }
 
         // 5. Spawn scheduled wall-clock Savanna block production loop when producers configured.
@@ -9451,6 +9533,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         );
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
+        if let Some(bp) = ctx.telemetry.bp_peering.get() {
+            bp.set_schedule(
+                &init_policy.proposer_schedule,
+                ctx.ctrl
+                    .header_state()
+                    .pending_proposer_policy()
+                    .map(|p| &p.proposer_schedule),
+            );
+        }
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
         let init_head = ctx.ctrl.head();
         ctx.telemetry.record_initial_head(
@@ -11448,6 +11539,14 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     // Extract bootstrap & publish active proposer schedule before moving `header_state` into
     // `ctx.fork_tree` (eliminates redundant deep clones on the writer hot path).
     let light_bootstrap = header_state.to_bootstrap();
+    if let Some(bp) = ctx.telemetry.bp_peering.get() {
+        bp.set_schedule(
+            &header_state.active_proposer_policy().proposer_schedule,
+            header_state
+                .pending_proposer_policy()
+                .map(|p| &p.proposer_schedule),
+        );
+    }
     sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
 
     // Prune any scheduled protocol feature activations that were already activated by this block
@@ -14350,6 +14449,7 @@ impl Drop for ConnectedPeerGuard {
 #[allow(clippy::too_many_arguments)]
 async fn run_outbound_p2p_peer(
     peer_addr: String,
+    expected: Option<Name>,
     chain_id: Checksum256,
     local_node_id: Checksum256,
     timeout: Duration,
@@ -14366,6 +14466,15 @@ async fn run_outbound_p2p_peer(
     votes: VoteProcessor,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+    let peer_label = expected
+        .map(|producer| {
+            format!(
+                "bp:{producer}:{}",
+                NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
+            )
+        })
+        .unwrap_or_else(|| peer_addr.clone());
     let node_jitter =
         Duration::from_millis(u64::from(local_node_id.as_bytes()[0]).saturating_mul(7));
     let mut backoff = OutboundReconnectBackoff::new(node_jitter);
@@ -14373,10 +14482,12 @@ async fn run_outbound_p2p_peer(
         if *shutdown_rx.borrow() {
             break;
         }
-        telemetry.peer_connecting(&peer_addr);
+        telemetry.peer_connecting(&peer_label);
         let mut handshake_completed = false;
         let res = run_outbound_p2p_session(
             &peer_addr,
+            expected,
+            &peer_label,
             chain_id,
             local_node_id,
             timeout,
@@ -14395,6 +14506,15 @@ async fn run_outbound_p2p_peer(
             &mut shutdown_rx,
         )
         .await;
+        if expected.is_some() {
+            // The reconciler re-resolves and rechecks the signed candidate before each dial.
+            telemetry.peer_disconnected(
+                &peer_label,
+                res.err().map(|_| "BP connection ended".to_owned()),
+            );
+            telemetry.forget_peer(&peer_label);
+            return;
+        }
         if *shutdown_rx.borrow() {
             break;
         }
@@ -14984,6 +15104,8 @@ mod sync_cursor_tests {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_outbound_p2p_session(
+    endpoint: &str,
+    dynamic_producer: Option<Name>,
     peer_addr: &str,
     chain_id: Checksum256,
     local_node_id: Checksum256,
@@ -15002,6 +15124,23 @@ async fn run_outbound_p2p_session(
     handshake_completed: &mut bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
+    use crate::bp_peering::transport::{self as bp, Link as BpLink, Mode as BpMode};
+    let bp_service = peer_registry.bp_transport().cloned();
+    let (mode, expected) = match dynamic_producer {
+        Some(producer) => (BpMode::Required, Some(producer)),
+        None => bp_service
+            .as_ref()
+            .map_or((BpMode::Off, None), |s| s.outbound_policy(endpoint)),
+    };
+    let mode = if expected.is_some() {
+        BpMode::Required
+    } else {
+        mode
+    };
+    anyhow::ensure!(
+        mode == BpMode::Off || bp_service.is_some(),
+        "BP service unavailable"
+    );
     let mut client = tokio::select! {
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
@@ -15010,12 +15149,26 @@ async fn run_outbound_p2p_session(
             return Ok(());
         }
         res = P2pClient::connect_full_node_with_node_id(
-            peer_addr,
+            endpoint,
             local_node_id,
             timeout,
             max_frame_bytes,
         ) => res?,
     };
+    if mode != BpMode::Off {
+        client.enable_bp_auth();
+    }
+    if mode == BpMode::Required {
+        client
+            .set_frame_limit(max_frame_bytes.min(crate::bp_peering::transport::MAX_BP_FRAME_BYTES));
+    }
+    let auth_deadline = (mode == BpMode::Required).then(|| {
+        tokio::time::Instant::now()
+            + bp_service
+                .as_ref()
+                .expect("configured BP service")
+                .timeout()
+    });
     let topology_service = peer_registry.topology_transport().cloned();
     if topology_service.is_some() {
         client.enable_topology();
@@ -15026,6 +15179,7 @@ async fn run_outbound_p2p_session(
     let head = writer.provider.head_info();
     let hs_t0 = Instant::now();
     let peer_hs = tokio::select! {
+        _ = bp::wait_for_deadline(auth_deadline) => bail!("BP handshake deadline expired"),
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
                 return Ok(());
@@ -15058,16 +15212,6 @@ async fn run_outbound_p2p_session(
             peer_hs.fork_db_head_num
         );
     }
-    let mut outbound_node_guard = match peer_registry.try_register_outbound(peer_hs.node_id) {
-        Some(guard) => guard,
-        None => {
-            let _ = client.send_go_away(GoAwayReason::Duplicate, timeout).await;
-            bail!(
-                "peer {peer_addr} duplicate node_id {} already connected",
-                peer_hs.node_id
-            );
-        }
-    };
     // Spring never syncs from a transaction-only (`:trx`) connection and ignores its
     // `sync_request_message`s (`is_blocks_connection`). Re-evaluated on every re-handshake.
     let blocks_connection = Arc::new(AtomicBool::new(!is_transactions_only_address(
@@ -15076,6 +15220,82 @@ async fn run_outbound_p2p_session(
     let suppress_outbound_tx = suppress_tx_gossip
         || peer_hs.p2p_address.contains(":blk")
         || peer_ip.is_some_and(|ip| isolated_cidrs.iter().any(|cidr| cidr.contains(ip)));
+    let peer_head_initial = peer_hs.fork_db_head_num;
+    let mut inflight_end: u32 = 0;
+    // Head and time of the last handshake this session sent in answer to a re-handshake (Spring
+    // `populate_handshake` throttle, see `rehandshake_reply`), starting with the initial one.
+    let mut last_handshake_sent = Some((head.head_block_id, Instant::now()));
+
+    let peer_sock_addr = client
+        .peer_socket_addr()
+        .filter(|_| dynamic_producer.is_none())
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    // The authenticated session resumes the configured block ceiling after its prelude.
+    client.set_frame_limit(max_frame_bytes);
+    let (mut rx_half, mut tx_half) = client.into_split();
+    if mode == BpMode::Required {
+        rx_half
+            .set_frame_limit(max_frame_bytes.min(crate::bp_peering::transport::MAX_BP_FRAME_BYTES));
+    }
+    let outbound_peer_id = peer_registry.allocate_session_id();
+    let (mut bp_link, mut bp_output) =
+        BpLink::new(bp_service.clone().filter(|_| mode != BpMode::Off));
+    let mut io = (&mut rx_half, &mut tx_half);
+    let auth = bp_link.authenticate(
+        &mut io,
+        mode,
+        chain_id,
+        local_node_id,
+        &peer_hs,
+        outbound_peer_id,
+        expected,
+        Some(endpoint),
+    );
+    let auth_result = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(()),
+        _ = bp::wait_for_deadline(auth_deadline) => Err(anyhow!("BP authentication deadline expired")),
+        result = auth => result,
+    };
+    let mut prefetched = match auth_result {
+        Ok(frame) => frame,
+        Err(error) => {
+            let _ = tx_half
+                .send_message(
+                    &NetMessage::GoAway(crate::p2p::GoAwayMessage {
+                        reason: GoAwayReason::Authentication,
+                        node_id: local_node_id,
+                    }),
+                    timeout.min(Duration::from_millis(100)),
+                )
+                .await;
+            return Err(error);
+        }
+    };
+    rx_half.set_frame_limit(max_frame_bytes);
+    let mesh_suppresses_tx =
+        bp_link.blocks_only() || (dynamic_producer.is_some() && suppress_tx_gossip);
+    let suppress_outbound_tx = suppress_outbound_tx || mesh_suppresses_tx;
+    // Never displace an established same-node connection based on an unverified candidate.
+    let Some(mut outbound_node_guard) = peer_registry.claim_outbound_session(
+        outbound_peer_id,
+        peer_hs.node_id,
+        bp_link.producer(),
+        dynamic_producer.is_some(),
+    ) else {
+        let _ = tx_half
+            .send_message(
+                &NetMessage::GoAway(crate::p2p::GoAwayMessage {
+                    reason: GoAwayReason::Duplicate,
+                    node_id: local_node_id,
+                }),
+                timeout,
+            )
+            .await;
+        bail!(
+            "peer {peer_addr} duplicate node_id {} already connected",
+            peer_hs.node_id
+        );
+    };
     let _peer_guard = ConnectedPeerGuard::acquire(connected_peers);
     *handshake_completed = true;
     telemetry.peer_connected(
@@ -15085,16 +15305,6 @@ async fn run_outbound_p2p_session(
     );
     telemetry.peer_rtt(peer_addr, hs_t0.elapsed().as_millis() as u64);
 
-    let peer_head_initial = peer_hs.fork_db_head_num;
-    let mut inflight_end: u32 = 0;
-    // Head and time of the last handshake this session sent in answer to a re-handshake (Spring
-    // `populate_handshake` throttle, see `rehandshake_reply`), starting with the initial one.
-    let mut last_handshake_sent = Some((head.head_block_id, Instant::now()));
-
-    let peer_sock_addr = client
-        .peer_socket_addr()
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let (mut rx_half, mut tx_half) = client.into_split();
     let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel::<OutboundControlMsg>(64);
     // PRR-046: the vote pool closes this session on an invalid vote, an unknown finalizer key
     // or too many queued votes (Spring `on_voted` -> `close(false)`, no `go_away_message`).
@@ -15104,7 +15314,6 @@ async fn run_outbound_p2p_session(
     // PRR-049: per-peer bounded priority queues in the shared registry, as for inbound peers:
     // blocks and votes are never dropped in favour of transactions, and a full consensus queue
     // disconnects the session (it reconnects and resyncs) instead of silently skipping frames.
-    let outbound_peer_id = outbound_node_guard.token();
     // Byte-weighted, as for inbound peers.
     let (consensus_tx, mut consensus_rx) = PeerQueue::channel(
         DEFAULT_PEER_CONSENSUS_QUEUE,
@@ -15185,11 +15394,12 @@ async fn run_outbound_p2p_session(
     // keepalive pings so peers never drop us with heartbeat EOF during missing-producer gaps.
     let topology_label = topology_service
         .as_ref()
-        .and_then(|service| service.peer_label(peer_addr));
+        .and_then(|service| dynamic_producer.or_else(|| service.peer_label(endpoint)));
     let ping_service = topology_service.clone();
     let pending_ping_org = Arc::new(crate::p2p_server::PendingKeepalive::default());
     let pending_ping_writer = Arc::clone(&pending_ping_org);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
+    let (auth_closed, mut writer_auth_closed) = watch::channel(false);
     let mut writer_task = tokio::spawn(async move {
         // Spring `p2p-keepalive-interval-ms`: a `time_message` ping every keepalive interval keeps
         // the peer's heartbeat check (twice its own interval) satisfied, and the peer's replies
@@ -15204,7 +15414,14 @@ async fn run_outbound_p2p_session(
             // peer's sync requests, then transactions (PRR-049).
             tokio::select! {
                 biased;
-                changed = tx_shutdown.changed() => {
+                _ = writer_auth_closed.changed() => {
+                    let _=tx_half.send_message(
+                        &NetMessage::GoAway(GoAwayMessage {reason:GoAwayReason::Authentication,node_id:local_node_id}),
+                        Duration::from_millis(250),
+                    ).await;
+                    break;
+                }
+                changed = tx_shutdown.changed(), if dynamic_producer.is_none() => {
                     if changed.is_err() || *tx_shutdown.borrow() {
                         break;
                     }
@@ -15287,6 +15504,9 @@ async fn run_outbound_p2p_session(
                     }
                     None => tx_open = false,
                 },
+                frame = bp_output.next_frame() => {
+                    if tx_half.send_raw_frame(&frame, timeout).await.is_err() { break; }
+                }
                 frame = topology_out.next_frame() => {
                     if tx_half.send_raw_frame(&frame.bytes, timeout).await.is_err() { break; }
                 }
@@ -15903,88 +16123,106 @@ async fn run_outbound_p2p_session(
             drop(charge);
         }
     });
+    let mut peer_advertised_head = peer_hs.fork_db_head_num;
     let read_res: Result<()> = loop {
-        let raw_payload = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break Ok(());
+        let raw_payload = if let Some(raw) = prefetched.take() {
+            raw
+        } else {
+            tokio::select! {
+                _ = bp_link.revoked() => {
+                    auth_closed.send_replace(true);
+                    break Err(anyhow!("BP authorization ended"));
                 }
-                continue;
-            }
-            _ = &mut writer_dead_rx => {
-                // A misbehavior disconnect makes the writer exit right after it sends the
-                // `go_away`; report the apply task's typed error if it is (about to be) there,
-                // so the reconnect loop sees `OutboundPeerMisbehavior` (PRR-051).
-                match tokio::time::timeout(Duration::from_millis(100), &mut apply_err_rx).await {
-                    Ok(Ok(err)) => break Err(err),
-                    _ => break Err(anyhow!("outbound peer {peer_addr} writer task exited")),
-                }
-            }
-            apply_err = &mut apply_err_rx => {
-                match apply_err {
-                    Ok(err) => break Err(err),
-                    Err(_) => break Err(anyhow!("outbound peer {peer_addr} apply task exited")),
-                }
-            }
-            changed = vote_close_rx.changed() => {
-                let reason = if changed.is_ok() { *vote_close_rx.borrow_and_update() } else { None };
-                if let Some(reason) = reason {
-                    if vote_control.close_cause() == PeerCloseCause::SyncUnavailable {
-                        // PRR-049: the sync serving task already sent `go_away(benign_other)`
-                        // after the blocks it could serve (Spring `enqueue_sync_block`).
-                        break Err(anyhow!(
-                            "outbound peer {peer_addr} requested blocks we do not have; closed after go_away(benign_other)"
-                        ));
-                    }
-                    if vote_control.close_cause() == PeerCloseCause::InvalidRequest {
-                        // Spring `handle_message(request_message)` closes without a go_away.
-                        peer_registry.record_misbehavior_disconnect();
-                        break Err(anyhow!(
-                            "outbound peer {peer_addr} sent an invalid request_message; closing"
-                        ));
-                    }
-                    if vote_control.close_cause() == PeerCloseCause::ConsensusLag {
-                        // PRR-049: counted and logged by the broadcaster. Reconnecting resyncs
-                        // the peer from our head instead of leaving it with a silent gap.
-                        break Err(anyhow!(
-                            "outbound peer {peer_addr} fell behind on blocks and votes; reconnecting to resync"
-                        ));
-                    }
-                    // The vote pool already logged why; Spring sends no go_away here.
-                    peer_registry.record_misbehavior_disconnect();
-                    break Err(OutboundPeerVoteMisbehavior {
-                        peer: peer_addr.to_owned(),
-                        reason,
-                    }
-                    .into());
-                }
-                continue;
-            }
-            m = rx_half.recv_frame_payload(read_timeout) => match m {
-                Ok(payload) => {
-                    last_msg_at = Instant::now();
-                    payload
-                }
-                Err(P2pError::Timeout(_)) => {
-                    if last_msg_at.elapsed() >= idle_timeout {
-                        peer_registry.record_idle_timeout();
-                        tracing::info!(
-                            "P2P    outbound peer {peer_addr} sent nothing for {} ms; reconnecting (heartbeat timeout)",
-                            idle_timeout.as_millis()
-                        );
-                        break Err(anyhow!("outbound peer {peer_addr} heartbeat timeout"));
-                    }
-                    if apply_tx.send(OutboundApplyItem::TimeoutTick).await.is_err() {
-                        break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break Ok(());
                     }
                     continue;
                 }
-                Err(e) => break Err(e.into()),
+                _ = &mut writer_dead_rx => {
+                    // A misbehavior disconnect makes the writer exit right after it sends the
+                    // `go_away`; report the apply task's typed error if it is (about to be) there,
+                    // so the reconnect loop sees `OutboundPeerMisbehavior` (PRR-051).
+                    match tokio::time::timeout(Duration::from_millis(100), &mut apply_err_rx).await {
+                        Ok(Ok(err)) => break Err(err),
+                        _ => break Err(anyhow!("outbound peer {peer_addr} writer task exited")),
+                    }
+                }
+                apply_err = &mut apply_err_rx => {
+                    match apply_err {
+                        Ok(err) => break Err(err),
+                        Err(_) => break Err(anyhow!("outbound peer {peer_addr} apply task exited")),
+                    }
+                }
+                changed = vote_close_rx.changed() => {
+                    let reason = if changed.is_ok() { *vote_close_rx.borrow_and_update() } else { None };
+                    if let Some(reason) = reason {
+                        if vote_control.close_cause() == PeerCloseCause::SyncUnavailable {
+                            // PRR-049: the sync serving task already sent `go_away(benign_other)`
+                            // after the blocks it could serve (Spring `enqueue_sync_block`).
+                            break Err(anyhow!(
+                                "outbound peer {peer_addr} requested blocks we do not have; closed after go_away(benign_other)"
+                            ));
+                        }
+                        if vote_control.close_cause() == PeerCloseCause::InvalidRequest {
+                            // Spring `handle_message(request_message)` closes without a go_away.
+                            peer_registry.record_misbehavior_disconnect();
+                            break Err(anyhow!(
+                                "outbound peer {peer_addr} sent an invalid request_message; closing"
+                            ));
+                        }
+                        if vote_control.close_cause() == PeerCloseCause::ConsensusLag {
+                            // PRR-049: counted and logged by the broadcaster. Reconnecting resyncs
+                            // the peer from our head instead of leaving it with a silent gap.
+                            break Err(anyhow!(
+                                "outbound peer {peer_addr} fell behind on blocks and votes; reconnecting to resync"
+                            ));
+                        }
+                        // The vote pool already logged why; Spring sends no go_away here.
+                        peer_registry.record_misbehavior_disconnect();
+                        break Err(OutboundPeerVoteMisbehavior {
+                            peer: peer_addr.to_owned(),
+                            reason,
+                        }
+                        .into());
+                    }
+                    continue;
+                }
+                m = rx_half.recv_frame_payload(read_timeout) => match m {
+                    Ok(payload) => {
+                        last_msg_at = Instant::now();
+                        payload
+                    }
+                    Err(P2pError::Timeout(_)) => {
+                        if last_msg_at.elapsed() >= idle_timeout {
+                            peer_registry.record_idle_timeout();
+                            tracing::info!(
+                                "P2P    outbound peer {peer_addr} sent nothing for {} ms; reconnecting (heartbeat timeout)",
+                                idle_timeout.as_millis()
+                            );
+                            break Err(anyhow!("outbound peer {peer_addr} heartbeat timeout"));
+                        }
+                        if apply_tx.send(OutboundApplyItem::TimeoutTick).await.is_err() {
+                            break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
+                        }
+                        continue;
+                    }
+                    Err(e) => break Err(e.into()),
+                }
             }
         };
 
         // The body starts after the tag as it was actually encoded (never at a fixed offset).
         let peeked = NetMessage::peek_payload_tag(&raw_payload);
+        if mesh_suppresses_tx && matches!(peeked, Some((8, _))) {
+            continue;
+        }
+        if matches!(peeked, Some((16, _))) {
+            if let Err(error) = bp_link.receive(&raw_payload) {
+                break Err(error);
+            }
+            continue;
+        }
         let receipt_us =
             (matches!(peeked, Some((7, _))) && topology_service.is_some()).then(current_unix_us);
         if matches!(peeked, Some((15, _))) {
@@ -16186,6 +16424,11 @@ async fn run_outbound_p2p_session(
                     }
                     .into());
                 }
+                if !bp_link.rehandshake(&hs) {
+                    auth_closed.send_replace(true);
+                    break Err(anyhow!("BP session identity changed"));
+                }
+                peer_advertised_head = hs.fork_db_head_num;
                 if !outbound_node_guard.rebind(hs.node_id) {
                     break Err(anyhow!(
                         "peer {peer_addr} re-handshake duplicate node_id {}",
@@ -16306,6 +16549,18 @@ async fn run_outbound_p2p_session(
                     // Pong matching our keepalive ping -> record live RTT, do NOT bounce back.
                     if let Some(elapsed_us) = pending_ping_org.finish(&tm) {
                         telemetry.peer_rtt(peer_addr, elapsed_us / 1_000);
+                        if dynamic_producer.is_some()
+                            && peer_advertised_head > 0
+                            && writer
+                                .provider
+                                .head_info()
+                                .head_block_num
+                                .abs_diff(peer_advertised_head)
+                                <= 2
+                        {
+                            bp_link.healthy();
+                        }
+
                         if let (Some(service), Some(label)) = (&topology_service, topology_label) {
                             service.keepalive(label, elapsed_us);
                         }
@@ -16313,6 +16568,7 @@ async fn run_outbound_p2p_session(
                 }
             }
             NetMessage::ChainSize(cs) => {
+                peer_advertised_head = cs.head_num;
                 let _ = apply_tx
                     .send(OutboundApplyItem::PeerHeadUpdated {
                         peer_head: cs.last_irreversible_block_num,
@@ -16350,22 +16606,46 @@ async fn run_outbound_p2p_session(
         }
     };
 
+    let graceful_departure = dynamic_producer.is_some() && read_res.is_ok();
+    if graceful_departure {
+        // The reconciler normally detached broadcasts and drained the consensus queue
+        // already. This also handles local shutdown before a migration has begun.
+        if let Some(queue) = peer_registry.begin_bp_drain(outbound_peer_id) {
+            let _ = tokio::time::timeout(Duration::from_millis(500), queue.drained()).await;
+        }
+    }
     drop(sync_server);
     drop(session_trx_tx);
     session_trx_task.abort();
     drop(apply_tx);
-    if *shutdown_rx.borrow() {
+    if *shutdown_rx.borrow() || dynamic_producer.is_some() || *auth_closed.borrow() {
         apply_task.abort();
     }
     let _ = apply_task.await;
+    let mut writer_finished = false;
+    if *auth_closed.borrow() {
+        writer_finished = tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
+            .await
+            .is_ok();
+    }
+    if graceful_departure {
+        writer_finished = tokio::time::timeout(Duration::from_secs(1), async {
+            let _ = ctrl_tx
+                .send(OutboundControlMsg::GoAway(GoAwayReason::BenignOther))
+                .await;
+            let _ = (&mut writer_task).await;
+        })
+        .await
+        .is_ok();
+    }
     drop(ctrl_tx);
     // A misbehavior disconnect queued a `go_away_message`; give the writer a moment to send it
     // (it exits right after) before tearing the connection down.
-    let mut writer_finished = false;
-    if read_res
-        .as_ref()
-        .err()
-        .is_some_and(|e| e.downcast_ref::<OutboundPeerMisbehavior>().is_some())
+    if !writer_finished
+        && read_res
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.downcast_ref::<OutboundPeerMisbehavior>().is_some())
     {
         writer_finished =
             tokio::time::timeout(timeout.min(Duration::from_secs(1)), &mut writer_task)

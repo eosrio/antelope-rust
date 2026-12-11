@@ -730,6 +730,12 @@ impl SavannaBlockHeaderState {
         }
     }
 
+    /// Returns a scheduled, pending proposer policy before its activation.
+    #[must_use]
+    pub fn pending_proposer_policy(&self) -> Option<&ProposerPolicy> {
+        self.latest_pending_proposer_policy.as_deref()
+    }
+
     /// Returns the last proposed proposer policy, falling back to pending, then active
     /// (`block_header_state.cpp:206-215`).
     #[must_use]

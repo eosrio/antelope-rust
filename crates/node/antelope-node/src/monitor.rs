@@ -673,6 +673,7 @@ struct TelemetryInner {
 
 /// Lock-minimal shared node telemetry & profiling hub.
 pub struct TelemetryHub {
+    pub(crate) bp_peering: std::sync::OnceLock<Arc<crate::bp_peering::Service>>,
     pub(crate) topology: std::sync::OnceLock<Arc<crate::topology::TopologyService>>,
     init: TelemetryInit,
     inner: Mutex<TelemetryInner>,
@@ -722,6 +723,7 @@ impl TelemetryHub {
             wormdb: init.wormdb_endpoint.clone(),
         };
         Arc::new(Self {
+            bp_peering: Default::default(),
             topology: Default::default(),
             init,
             inner: Mutex::new(TelemetryInner {
@@ -1588,6 +1590,15 @@ impl TelemetryHub {
             p.state = "connecting";
             p.connected_at = None;
         }
+    }
+
+    /// Retires the transient monitor entry for one completed private dial attempt.
+    pub(crate) fn forget_peer(&self, label: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peers
+            .remove(label);
     }
 
     /// Marks an outbound peer as handshaked and connected.
@@ -4194,6 +4205,21 @@ async fn handle_monitor_conn(
                 "200 OK",
                 "text/html; charset=utf-8",
                 MONITOR_UI_HTML.as_bytes(),
+                head_only,
+                false,
+            )
+            .await?;
+        }
+        "/v1/monitor/bp_peering" => {
+            let view = telemetry
+                .bp_peering
+                .get()
+                .map_or_else(|| serde_json::json!({"enabled":false}), |bp| bp.snapshot());
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&view)?,
                 head_only,
                 false,
             )

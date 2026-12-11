@@ -89,6 +89,9 @@ pub enum Commands {
     Shadow(ShadowArgs),
     /// Generate CSPRNG Antelope classical (`k1`/`r1`/`bls`) or post-quantum (`mldsa`/`mldsa65`/`fndsa512`/`fndsa1024`/`lms`) keys + PoP.
     Keygen(KeygenArgs),
+    /// Provision a delegated BP peering credential offline.
+    #[command(subcommand)]
+    BpPeering(antelope_node::bp_peering::cert_cli::BpPeeringCommand),
     /// Build a deterministic Spring v8 Savanna genesis snapshot (`#1`) from a Spring-compatible `genesis.json`.
     InitGenesis(InitGenesisArgs),
     /// Sign or verify Spring v8 snapshots and release artifacts with FIPS 204 ML-DSA-87 manifests.
@@ -2208,6 +2211,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     };
 
     let producer_cfg = ProducerNodeConfig {
+        bp: opts.bp,
+        bp_config_path: config_path.clone(),
         topology: opts.topology,
         producer_names,
         signature_providers: opts.signature_providers,
@@ -2839,6 +2844,7 @@ async fn run_cli() -> Result<()> {
             init_logging();
             run_shadow_cmd(args).await
         }
+        Some(Commands::BpPeering(cmd)) => cmd.run(),
         Some(Commands::Keygen(args)) => {
             init_logging();
             run_keygen_cmd(args)

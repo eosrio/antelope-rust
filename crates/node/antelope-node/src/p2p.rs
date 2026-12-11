@@ -1040,6 +1040,15 @@ pub enum NetMessage {
     TopologyReport(Box<crate::topology::wire::WireSignedTopologyReport>),
 }
 
+pub(crate) fn advertise_extensions(agent: &mut String, topology: bool, bp: bool) {
+    agent.push_str(match (topology, bp) {
+        (true, true) => " (+topo1,bpauth1)",
+        (true, false) => " (+topo1)",
+        (false, true) => " (+bpauth1)",
+        (false, false) => "",
+    });
+}
+
 impl NetMessage {
     /// Encodes `self` into an `fc::raw` payload (without the 4-byte TCP length prefix).
     pub fn encode_payload(&self) -> Result<Vec<u8>, CodecError> {
@@ -1233,6 +1242,7 @@ pub struct P2pClient {
     handshake_generation: i16,
     blocks_only: bool,
     topology_enabled: bool,
+    bp_enabled: bool,
 }
 
 impl P2pClient {
@@ -1322,7 +1332,15 @@ impl P2pClient {
             handshake_generation: 0,
             blocks_only,
             topology_enabled: false,
+            bp_enabled: false,
         })
+    }
+
+    pub(crate) fn set_frame_limit(&mut self, max: usize) {
+        self.max_frame_bytes = max;
+    }
+    pub(crate) fn enable_bp_auth(&mut self) {
+        self.bp_enabled = !self.blocks_only;
     }
 
     pub(crate) fn enable_topology(&mut self) {
@@ -1437,6 +1455,7 @@ impl P2pClient {
                 max_frame_bytes: self.max_frame_bytes,
                 blocks_only: self.blocks_only,
                 topology_enabled: self.topology_enabled,
+                bp_enabled: self.bp_enabled,
             },
         )
     }
@@ -1473,9 +1492,7 @@ impl P2pClient {
                 self.handshake_generation,
             )
         };
-        if self.topology_enabled {
-            msg.agent.push_str(" (+topo1)");
-        }
+        advertise_extensions(&mut msg.agent, self.topology_enabled, self.bp_enabled);
         self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
             .await
     }
@@ -1599,11 +1616,13 @@ impl FrameBody {
                     if let Some((tag, _)) =
                         NetMessage::peek_payload_tag(&self.tag_prefix[..self.pos])
                     {
-                        if tag == 15 {
-                            return Err(P2pError::FrameTooLarge {
-                                len,
-                                max: MAX_TOPOLOGY_REPORT_BYTES,
-                            });
+                        let max = match tag {
+                            15 => MAX_TOPOLOGY_REPORT_BYTES,
+                            16 => crate::bp_peering::transport::MAX_BP_FRAME_BYTES,
+                            _ => usize::MAX,
+                        };
+                        if len > max {
+                            return Err(P2pError::FrameTooLarge { len, max });
                         }
                         break;
                     }
@@ -1642,6 +1661,10 @@ pub struct P2pReadHalf {
 }
 
 impl P2pReadHalf {
+    pub(crate) fn set_frame_limit(&mut self, max: usize) {
+        self.max_frame_bytes = max;
+    }
+
     /// Receives the next length-prefixed P2P frame, returning both the decoded [`NetMessage`] and
     /// its raw unframed payload bytes (`[varuint32 tag][body]`).
     pub async fn recv_message_with_raw(
@@ -1704,6 +1727,7 @@ pub struct P2pWriteHalf {
     max_frame_bytes: usize,
     blocks_only: bool,
     topology_enabled: bool,
+    bp_enabled: bool,
 }
 
 impl P2pWriteHalf {
@@ -1740,9 +1764,7 @@ impl P2pWriteHalf {
                 self.handshake_generation,
             )
         };
-        if self.topology_enabled {
-            msg.agent.push_str(" (+topo1)");
-        }
+        advertise_extensions(&mut msg.agent, self.topology_enabled, self.bp_enabled);
         self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
             .await
     }
@@ -2093,6 +2115,7 @@ mod tests {
                 handshake_generation: 0,
                 blocks_only: true,
                 topology_enabled: false,
+                bp_enabled: false,
             };
             let msg = peer_client
                 .recv_message(Duration::from_secs(2))

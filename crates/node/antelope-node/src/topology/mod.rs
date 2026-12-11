@@ -455,19 +455,7 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|s| !Arc::ptr_eq(s, &schedule))
             {
-                if worker.schedule.is_some() {
-                    let closed = (now / svc.epoch_ms()).saturating_sub(2);
-                    worker
-                        .advisor
-                        .invalidate_schedule(closed, svc.cfg.epoch_duration_secs);
-                } else {
-                    worker.advisor = ScheduleAdvisor::new(svc.cfg.schedule_optimizer.clone());
-                }
-                worker.schedule = Some(schedule.clone());
-                worker.last_sent = None;
-                worker.closed_view = None;
-                worker.reports.clear();
-                worker.highest_seq.clear();
+                worker.replace_schedule(&svc, schedule.clone(), now);
                 next_tick = Instant::now();
             }
             if let Some((ingress, report)) = input {
@@ -478,6 +466,31 @@ impl Worker {
                 next_tick = Instant::now() + Duration::from_secs(5);
             }
         }
+    }
+
+    fn replace_schedule(
+        &mut self,
+        svc: &TopologyService,
+        schedule: Arc<ProducerAuthoritySchedule>,
+        now: u64,
+    ) {
+        if let Some(old) = &self.schedule {
+            let closed = (now / svc.epoch_ms()).saturating_sub(2);
+            self.advisor
+                .invalidate_schedule(closed, svc.cfg.epoch_duration_secs);
+            // Sequence numbers belong to the signer's authority across schedule
+            // revisions. Reset only for reporters that left or changed authority.
+            self.highest_seq.retain(|reporter, _| {
+                let previous = old.producers.iter().find(|p| p.producer_name == *reporter);
+                previous.is_some_and(|p| schedule.producers.contains(p))
+            });
+        } else {
+            self.advisor = ScheduleAdvisor::new(svc.cfg.schedule_optimizer.clone());
+        }
+        self.schedule = Some(schedule);
+        self.last_sent = None;
+        self.closed_view = None;
+        self.reports.clear();
     }
 
     fn admit(
@@ -765,6 +778,45 @@ mod tests {
         worker.admit(&svc, &schedule, now, Some(17), signed(&key, 4, 6, 1));
         assert_eq!(svc.rejected.load(Ordering::Relaxed), 3);
         assert_eq!(worker.reports.len(), 1);
+    }
+
+    #[test]
+    fn unrelated_authority_rotation_preserves_reporter_sequence_floor() {
+        let svc = service();
+        let k1 = PrivateKey::from_k1_bytes([0x11; 32]).unwrap();
+        let k2 = PrivateKey::from_k1_bytes([0x22; 32]).unwrap();
+        let mut first = authority(&k1);
+        let mut second = authority(&k2).producers.remove(0);
+        second.producer_name = Name(2);
+        first.producers.push(second);
+        let mut worker = Worker::default();
+        let now = 8 * EPOCH_MS;
+        worker.replace_schedule(&svc, Arc::new(first.clone()), now);
+        let prior = signed(&k1, 8, 15, 1);
+        worker.admit(&svc, &first, now, None, prior.clone());
+        let mut other = signed(&k2, 8, 101, 1);
+        other.body.reporter = Name(2);
+        other.auth = TopologySignerAuth::ProducerBlockKey {
+            signatures: vec![
+                k2.sign_digest(&other.body.signing_digest(&CHAIN).unwrap())
+                    .unwrap(),
+            ],
+        };
+        worker.admit(&svc, &first, now, None, other);
+        assert_eq!(worker.highest_seq.len(), 2);
+
+        let mut updated = first;
+        updated.producers[1].authority = updated.producers[0].authority.clone();
+        worker.replace_schedule(&svc, Arc::new(updated.clone()), now);
+        assert!(worker.reports.is_empty());
+        assert_eq!(worker.highest_seq, BTreeMap::from([(Name(1), 15)]));
+        worker.admit(&svc, &updated, now, None, prior);
+        assert!(worker.reports.is_empty());
+        worker.admit(&svc, &updated, now, None, signed(&k1, 8, 16, 2));
+        assert_eq!(worker.highest_seq[&Name(1)], 16);
+        updated.producers.remove(0);
+        worker.replace_schedule(&svc, Arc::new(updated), now);
+        assert!(worker.highest_seq.is_empty());
     }
 
     #[test]

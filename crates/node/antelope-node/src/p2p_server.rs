@@ -40,6 +40,7 @@ pub(crate) use topology_transport::{
     PendingKeepalive, TopologyArrivals, TopologySession, TopologyTransport,
 };
 
+use crate::bp_peering::transport::{self as bp, BpTransport, Mode as BpMode};
 use crate::p2p::{
     DEFAULT_MAX_FRAME_BYTES, GoAwayMessage, GoAwayReason, HandshakeMessage, IdListMode,
     LIGHT_CLIENT_NETWORK_VERSION, NetMessage, NoticeMessage, P2pError, PROTO_VERSION_BASE,
@@ -608,6 +609,8 @@ impl BlockProvider for InMemoryBlockProvider {
 /// Configuration for [`P2pServer`].
 #[derive(Debug, Clone)]
 pub struct P2pServerConfig {
+    /// Mutual peering authentication policy on this listener.
+    pub bp_auth_mode: BpMode,
     /// Local TCP socket address to bind (`127.0.0.1:0` for ephemeral test port).
     pub listen_addr: SocketAddr,
     /// Expected 32-byte Antelope chain ID.
@@ -683,6 +686,7 @@ impl P2pServerConfig {
         let node_id = generate_ephemeral_node_id(chain_id, &listen_addr.to_string());
         let short_id = &hex::encode(node_id.as_bytes())[..7];
         Self {
+            bp_auth_mode: BpMode::Off,
             listen_addr,
             chain_id,
             node_id,
@@ -1737,6 +1741,7 @@ struct PeerEntry {
 
 /// One connection's claim on a remote `node_id` (PRR-048).
 struct NodeClaim {
+    authenticated_producer: Option<antelope_primitives::Name>,
     node_id: Checksum256,
     /// `true` for an outbound session to a configured peer address.
     outbound: bool,
@@ -1811,6 +1816,7 @@ impl PeerRegistryState {
         self.claims.insert(
             id,
             NodeClaim {
+                authenticated_producer: None,
                 node_id,
                 outbound,
                 control,
@@ -1900,6 +1906,7 @@ impl OutboundPeerGuard {
 
     /// Registry id of the session: gossip broadcasts exclude it to avoid echoing a peer's own
     /// frames back to it.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn token(&self) -> u64 {
         self.token
@@ -1961,6 +1968,7 @@ impl Drop for OutboundPeerGuard {
 /// connections and outbound P2P client sessions to resolve duplicate connections (PRR-048), and
 /// holding every handshaked connection's priority-separated gossip queues (PRR-049).
 pub struct PeerRegistry {
+    bp_transport: std::sync::OnceLock<Arc<dyn BpTransport>>,
     topology: std::sync::OnceLock<Arc<dyn TopologyTransport>>,
     next_id: AtomicU64,
     active_count: AtomicUsize,
@@ -2033,6 +2041,15 @@ impl Default for PeerRegistry {
 }
 
 impl PeerRegistry {
+    pub(crate) fn set_bp_transport(&self, service: Arc<dyn BpTransport>) -> anyhow::Result<()> {
+        self.bp_transport
+            .set(service)
+            .map_err(|_| anyhow::anyhow!("BP transport already set"))
+    }
+    pub(crate) fn bp_transport(&self) -> Option<&Arc<dyn BpTransport>> {
+        self.bp_transport.get()
+    }
+
     pub(crate) fn set_topology_transport(
         &self,
         service: Arc<dyn TopologyTransport>,
@@ -2051,6 +2068,7 @@ impl PeerRegistry {
     pub fn new() -> Self {
         Self {
             topology: std::sync::OnceLock::new(),
+            bp_transport: std::sync::OnceLock::new(),
             next_id: AtomicU64::new(1),
             active_count: AtomicUsize::new(0),
             duplicate_rejections: AtomicU64::new(0),
@@ -2161,8 +2179,49 @@ impl PeerRegistry {
         local_node_id: Option<Checksum256>,
         control: Option<InboundPeerControl>,
     ) -> bool {
+        self.claim_node_with_bp(id, node_id, outbound, local_node_id, control, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn claim_node_with_bp(
+        &self,
+        id: u64,
+        node_id: Checksum256,
+        outbound: bool,
+        local_node_id: Option<Checksum256>,
+        control: Option<InboundPeerControl>,
+        producer: Option<antelope_primitives::Name>,
+        allow_overlap: bool,
+    ) -> bool {
         let mut state = self.write_state();
-        let Some(evict) = state.check_claim(id, node_id, outbound, local_node_id) else {
+        // Endpoint migration may briefly open two sockets to the same sentry. Only a pair
+        // proved by the same producer, in the same direction, receives this exception.
+        if state
+            .holders
+            .get(&node_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|holder| state.claims.get(holder))
+            .any(|claim| {
+                claim.authenticated_producer.is_some() && claim.authenticated_producer != producer
+            })
+        {
+            self.duplicate_rejections.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let ordinary = state.check_claim(id, node_id, outbound, local_node_id);
+        let overlap = allow_overlap
+            && producer.is_some()
+            && state.holders.get(&node_id).is_some_and(|holders| {
+                let mut same = holders
+                    .iter()
+                    .filter_map(|id| state.claims.get(id))
+                    .filter(|c| c.outbound == outbound);
+                same.next()
+                    .is_some_and(|first| first.authenticated_producer == producer)
+                    && same.next().is_none()
+            });
+        let Some(evict) = ordinary.or_else(|| overlap.then(Vec::new)) else {
             self.duplicate_rejections.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -2186,6 +2245,9 @@ impl PeerRegistry {
             None => control,
         };
         state.add_claim(id, node_id, outbound, control);
+        if let Some(claim) = state.claims.get_mut(&id) {
+            claim.authenticated_producer = producer;
+        }
         if let Some(entry) = state.peers.get_mut(&id) {
             entry.node_id = node_id;
         }
@@ -2313,8 +2375,41 @@ impl PeerRegistry {
         self: &Arc<Self>,
         node_id: Checksum256,
     ) -> Option<OutboundPeerGuard> {
-        let token = self.register_outbound_node_id(node_id)?;
-        Some(OutboundPeerGuard {
+        self.claim_outbound_session(self.allocate_session_id(), node_id, None, false)
+    }
+
+    /// Stops new broadcasts to an authenticated outgoing session. Its existing writer
+    /// retains its queue and continues servicing already accepted frames until shutdown.
+    pub(crate) fn begin_bp_drain(&self, id: u64) -> Option<PeerQueue> {
+        let mut state = self.write_state();
+        let claim = state.claims.get(&id)?;
+        if !claim.outbound || claim.authenticated_producer.is_none() {
+            return None;
+        }
+        state.peers.remove(&id).map(|entry| entry.consensus_tx)
+    }
+
+    pub(crate) fn allocate_session_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn claim_outbound_session(
+        self: &Arc<Self>,
+        token: u64,
+        node_id: Checksum256,
+        producer: Option<antelope_primitives::Name>,
+        allow_overlap: bool,
+    ) -> Option<OutboundPeerGuard> {
+        self.claim_node_with_bp(
+            token,
+            node_id,
+            true,
+            self.local_node_id(),
+            None,
+            producer,
+            allow_overlap,
+        )
+        .then(|| OutboundPeerGuard {
             registry: Arc::clone(self),
             token,
             node_id,
@@ -3006,14 +3101,35 @@ impl P2pServer {
         provider: Arc<dyn BlockProvider>,
         registry: Arc<PeerRegistry>,
     ) -> Result<(P2pServerHandle, mpsc::Receiver<InboundP2pEvent>), P2pError> {
+        // Both ends must advertise the extension on a normal full-node session.
+        if !topology_transport::normal_session(&config.p2p_address) {
+            if config.bp_auth_mode == BpMode::Required {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "BP authentication requires a full-node P2P address",
+                )
+                .into());
+            }
+            config.bp_auth_mode = BpMode::Off;
+        }
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
         registry.set_local_node_id(config.node_id);
-        if registry.topology_transport().is_some()
-            && topology_transport::normal_session(&config.p2p_address)
-        {
-            config.agent.push_str(" (+topo1)");
+        if config.bp_auth_mode != BpMode::Off && registry.bp_transport().is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "BP listener requires authentication service",
+            )
+            .into());
         }
+        if topology_transport::normal_session(&config.p2p_address) {
+            crate::p2p::advertise_extensions(
+                &mut config.agent,
+                registry.topology_transport().is_some(),
+                config.bp_auth_mode != BpMode::Off,
+            );
+        }
+        let preauth = Arc::new(bp::PreauthBudget::default());
         let max_frame_bytes = config.max_frame_bytes;
 
         let peer_slots = Arc::new(Semaphore::new(config.max_peers.max(1)));
@@ -3041,10 +3157,19 @@ impl P2pServer {
                         let Ok((stream, peer_addr)) = accepted else {
                             continue;
                         };
-                        let Ok(permit) = Arc::clone(&peer_slots).try_acquire_owned() else {
-                            // Peer cap reached: drop gracefully without crashing listener.
-                            drop(stream);
-                            continue;
+                        // A pending private proof never consumes an established peer's slot.
+                        let established_slots = Arc::clone(&peer_slots);
+                        let preauth = Arc::clone(&preauth);
+                        let (preauth_slot, permit) = if config.bp_auth_mode == BpMode::Required {
+                            let Some(slot) = preauth.admit(peer_addr.ip().to_canonical()) else {
+                                continue;
+                            };
+                            (Some(slot), None)
+                        } else {
+                            let Ok(slot) = Arc::clone(&established_slots).try_acquire_owned() else {
+                                continue;
+                            };
+                            (None, Some(slot))
                         };
                         let cfg = Arc::clone(&config);
                         let prov = Arc::clone(&provider);
@@ -3053,7 +3178,6 @@ impl P2pServer {
                         let peer_budget = Arc::clone(&budget);
                         let peer_shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
                             handle_peer_connection(
                                 stream,
                                 peer_addr,
@@ -3062,6 +3186,10 @@ impl P2pServer {
                                 reg,
                                 ev_tx,
                                 peer_budget,
+                                preauth,
+                                preauth_slot,
+                                established_slots,
+                                permit,
                                 peer_shutdown,
                             )
                             .await;
@@ -4245,6 +4373,21 @@ fn spawn_inbound_sync_driver(
     ))
 }
 
+struct InboundPrelude<'a> {
+    reader: &'a mut FrameReader,
+    tx: &'a PeerQueue,
+}
+impl bp::PreludeIo for InboundPrelude<'_> {
+    async fn read(&mut self, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+        Ok(self.reader.next_frame(timeout, timeout).await?)
+    }
+    async fn write(&mut self, frame: Vec<u8>, _timeout: Duration) -> anyhow::Result<()> {
+        self.tx
+            .send(frame)
+            .await
+            .map_err(|_| anyhow::anyhow!("BP peer disconnected"))
+    }
+}
 #[allow(clippy::too_many_arguments)]
 async fn handle_peer_connection(
     stream: TcpStream,
@@ -4254,6 +4397,10 @@ async fn handle_peer_connection(
     registry: Arc<PeerRegistry>,
     event_tx: mpsc::Sender<InboundP2pEvent>,
     budget: Arc<InboundBudget>,
+    preauth: Arc<bp::PreauthBudget>,
+    mut preauth_slot: Option<bp::Permit>,
+    established_slots: Arc<Semaphore>,
+    mut established_slot: Option<OwnedSemaphorePermit>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let _ = stream.set_nodelay(true);
@@ -4267,7 +4414,12 @@ async fn handle_peer_connection(
     let tx_share = budget.new_tx_share();
     let (reader, mut writer) = stream.into_split();
     // Cancel-safe: the read loop below races frame reads against other events.
-    let mut reader = FrameReader::new(reader, config.max_frame_bytes);
+    let initial_ceiling = if config.bp_auth_mode == BpMode::Required {
+        config.max_frame_bytes.min(bp::MAX_BP_FRAME_BYTES)
+    } else {
+        config.max_frame_bytes
+    };
+    let mut reader = FrameReader::new(reader, initial_ceiling);
     // PRR-049: byte-weighted priority queues.
     let (consensus_tx, mut consensus_rx) = PeerQueue::channel(
         config.consensus_outbound_queue,
@@ -4317,7 +4469,18 @@ async fn handle_peer_connection(
             .filter(|_| topology_transport::normal_session(&config.p2p_address))
             .cloned(),
     );
-    let writer_task = tokio::spawn(async move {
+    let bp_service = registry
+        .bp_transport()
+        .filter(|_| config.bp_auth_mode != BpMode::Off)
+        .cloned();
+    let (mut bp_link, mut bp_output) = bp::Link::new(bp_service.clone());
+    let bp_deadline = bp_service
+        .as_ref()
+        .map(|s| tokio::time::Instant::now() + s.timeout());
+    let mut prefetched = None;
+    let (auth_closed, mut writer_auth_closed) = watch::channel(false);
+    let local_node_id = config.node_id;
+    let mut writer_task = tokio::spawn(async move {
         let mut tx_open = true;
         let mut sync_open = true;
         let mut keepalive = tokio::time::interval(keepalive_interval);
@@ -4326,6 +4489,15 @@ async fn handle_peer_connection(
         loop {
             let frame = tokio::select! {
                 biased;
+                _ = writer_auth_closed.changed() => {
+                    if let Some(frame) = encode_net_message_frame(
+                        &NetMessage::GoAway(GoAwayMessage{reason:GoAwayReason::Authentication,node_id:local_node_id}),
+                        DEFAULT_MAX_FRAME_BYTES,
+                    ) {
+                        let _ = write_frame_timed(&mut writer, &frame, Duration::from_millis(250)).await;
+                    }
+                    break;
+                }
                 maybe_consensus = consensus_rx.recv() => {
                     match maybe_consensus {
                         Some(frame) => frame,
@@ -4365,6 +4537,10 @@ async fn handle_peer_connection(
                         None => continue,
                     }
                 }
+                frame = bp_output.next_frame() => {
+                    if write_frame_timed(&mut writer, &frame, write_timeout).await.is_err() { break; }
+                    continue;
+                }
                 frame = topology_out.next_frame() => {
                     if write_frame_timed(&mut writer, &frame.bytes, write_timeout).await.is_err() { break; }
                     continue;
@@ -4403,96 +4579,102 @@ async fn handle_peer_connection(
             config.idle_timeout
         };
 
-        let payload = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+        let payload = if let Some(raw) = prefetched.take() {
+            raw
+        } else {
+            tokio::select! {
+                _ = bp_link.revoked() => { auth_closed.send_replace(true); break; }
+                _ = bp::wait_for_deadline(bp_deadline), if preauth_slot.is_some() => break,
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = consensus_tx.closed() => {
+                    // Writer task exited due to write timeout or broken pipe; tear down and
+                    // release the peer's `node_id` and connection slot immediately.
                     break;
                 }
-                continue;
-            }
-            _ = consensus_tx.closed() => {
-                // Writer task exited due to write timeout or broken pipe; tear down and
-                // release the peer's `node_id` and connection slot immediately.
-                break;
-            }
-            changed = close_rx.changed() => {
-                // The runtime rejected this peer's blocks (PRR-047): an invalid block, or too
-                // many unusable ones in a row; or its votes (PRR-046): an invalid signature, an
-                // unknown finalizer key, or too many queued votes. Spring (`rejected_block` /
-                // `on_voted` -> `close()`) closes the socket without a `go_away_message`, so
-                // the remote redials after its connector period; `go_away(unlinkable|validation)`
-                // would stop a Spring peer from ever redialing. The runtime already logged the
-                // reason.
-                let reason = if changed.is_ok() { *close_rx.borrow_and_update() } else { None };
-                if let Some(reason) = reason {
-                    match peer_control.close_cause() {
-                        PeerCloseCause::DuplicateEvicted => {
-                            // PRR-048: a configured outbound session to this `node_id` took
-                            // over (already counted and logged by the registry). Spring
-                            // redials after `go_away(duplicate)` and is told again if needed.
-                            send_go_away_best_effort(
-                                &consensus_tx,
-                                GoAwayReason::Duplicate,
-                                config.node_id,
-                                config.max_frame_bytes,
-                                config.io_timeout,
-                            )
-                            .await;
+                changed = close_rx.changed() => {
+                    // The runtime rejected this peer's blocks (PRR-047): an invalid block, or too
+                    // many unusable ones in a row; or its votes (PRR-046): an invalid signature, an
+                    // unknown finalizer key, or too many queued votes. Spring (`rejected_block` /
+                    // `on_voted` -> `close()`) closes the socket without a `go_away_message`, so
+                    // the remote redials after its connector period; `go_away(unlinkable|validation)`
+                    // would stop a Spring peer from ever redialing. The runtime already logged the
+                    // reason.
+                    let reason = if changed.is_ok() { *close_rx.borrow_and_update() } else { None };
+                    if let Some(reason) = reason {
+                        match peer_control.close_cause() {
+                            PeerCloseCause::DuplicateEvicted => {
+                                // PRR-048: a configured outbound session to this `node_id` took
+                                // over (already counted and logged by the registry). Spring
+                                // redials after `go_away(duplicate)` and is told again if needed.
+                                send_go_away_best_effort(
+                                    &consensus_tx,
+                                    GoAwayReason::Duplicate,
+                                    config.node_id,
+                                    config.max_frame_bytes,
+                                    config.io_timeout,
+                                )
+                                .await;
+                            }
+                            // PRR-049: already counted and logged by the broadcaster.
+                            PeerCloseCause::ConsensusLag => {}
+                            // PRR-049: the sync serving task already sent `go_away(benign_other)`
+                            // after the blocks it could serve, and logged why.
+                            PeerCloseCause::SyncUnavailable => {}
+                            // The sync driver already counted and logged the stall and queued the
+                            // range cancel (Spring `sync_timeout` -> `close(true)`, no go_away).
+                            PeerCloseCause::SyncTimeout => {}
+                            PeerCloseCause::Misbehavior | PeerCloseCause::InvalidRequest => {
+                                registry.record_misbehavior_disconnect();
+                                tracing::debug!(
+                                    "P2P    closing inbound connection {peer_addr} without go_away ({reason:?})"
+                                );
+                            }
                         }
-                        // PRR-049: already counted and logged by the broadcaster.
-                        PeerCloseCause::ConsensusLag => {}
-                        // PRR-049: the sync serving task already sent `go_away(benign_other)`
-                        // after the blocks it could serve, and logged why.
-                        PeerCloseCause::SyncUnavailable => {}
-                        // The sync driver already counted and logged the stall and queued the
-                        // range cancel (Spring `sync_timeout` -> `close(true)`, no go_away).
-                        PeerCloseCause::SyncTimeout => {}
-                        PeerCloseCause::Misbehavior | PeerCloseCause::InvalidRequest => {
-                            registry.record_misbehavior_disconnect();
-                            tracing::debug!(
-                                "P2P    closing inbound connection {peer_addr} without go_away ({reason:?})"
+                        break;
+                    }
+                    continue;
+                }
+                () = peer_control.inner.handshake_notify.notified(), if peer_id.is_some() => {
+                    // PRR-047: the runtime rejected one of the peer's blocks without closing the
+                    // connection; tell the peer our head and LIB again (Spring `rejected_block`).
+                    handshake_gen = handshake_gen.saturating_add(1);
+                    let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
+                    last_handshake_sent = Some((reply.fork_db_head_id, Instant::now()));
+                    if let Some(frame) = encode_net_message_frame(
+                        &NetMessage::Handshake(Box::new(reply)),
+                        config.max_frame_bytes,
+                    ) && consensus_tx.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                res = reader.next_frame(header_timeout, config.io_timeout) => {
+                    match res {
+                        Ok(p) => p,
+                        Err(P2pError::FrameTooLarge { .. }) => {
+                            // Spring ("incoming message length unexpected") closes without a
+                            // `go_away_message`; `go_away(fatal_other)` would stop a Spring peer
+                            // from ever redialing us.
+                            break;
+                        }
+                        Err(P2pError::Timeout(_)) if peer_id.is_some() => {
+                            // Spring `check_heartbeat` closes an incoming connection without a
+                            // `go_away_message` once nothing arrived for the heartbeat timeout.
+                            registry.record_idle_timeout();
+                            tracing::info!(
+                                "P2P    inbound peer {peer_addr} sent nothing for {}s after its handshake; closing (heartbeat timeout)",
+                                config.idle_timeout.as_secs()
                             );
+                            break;
                         }
+                        Err(_) => break,
                     }
-                    break;
-                }
-                continue;
-            }
-            () = peer_control.inner.handshake_notify.notified(), if peer_id.is_some() => {
-                // PRR-047: the runtime rejected one of the peer's blocks without closing the
-                // connection; tell the peer our head and LIB again (Spring `rejected_block`).
-                handshake_gen = handshake_gen.saturating_add(1);
-                let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
-                last_handshake_sent = Some((reply.fork_db_head_id, Instant::now()));
-                if let Some(frame) = encode_net_message_frame(
-                    &NetMessage::Handshake(Box::new(reply)),
-                    config.max_frame_bytes,
-                ) && consensus_tx.send(frame).await.is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-            res = reader.next_frame(header_timeout, config.io_timeout) => {
-                match res {
-                    Ok(p) => p,
-                    Err(P2pError::FrameTooLarge { .. }) => {
-                        // Spring ("incoming message length unexpected") closes without a
-                        // `go_away_message`; `go_away(fatal_other)` would stop a Spring peer
-                        // from ever redialing us.
-                        break;
-                    }
-                    Err(P2pError::Timeout(_)) if peer_id.is_some() => {
-                        // Spring `check_heartbeat` closes an incoming connection without a
-                        // `go_away_message` once nothing arrived for the heartbeat timeout.
-                        registry.record_idle_timeout();
-                        tracing::info!(
-                            "P2P    inbound peer {peer_addr} sent nothing for {}s after its handshake; closing (heartbeat timeout)",
-                            config.idle_timeout.as_secs()
-                        );
-                        break;
-                    }
-                    Err(_) => break,
                 }
             }
         };
@@ -4552,6 +4734,16 @@ async fn handle_peer_connection(
 
         // Every report pays the ordinary peer message charge above. Negotiated
         // sessions additionally apply their independent topology-specific bucket.
+        if tag == Some(8) && bp_link.blocks_only() {
+            continue;
+        }
+        if tag == Some(16) {
+            if bp_link.receive(&payload).is_err() {
+                registry.record_misbehavior_disconnect();
+                break;
+            }
+            continue;
+        }
         if tag == Some(15) {
             if !topology.receive(&payload) {
                 registry.record_misbehavior_disconnect();
@@ -4679,6 +4871,10 @@ async fn handle_peer_connection(
                 }
 
                 if let Some(id) = peer_id {
+                    if !bp_link.rehandshake(&hs) {
+                        auth_closed.send_replace(true);
+                        break;
+                    }
                     if peer_node_id != Some(hs.node_id) {
                         let new_policy = config.resolve_peer_gossip_policy(
                             peer_addr,
@@ -4784,11 +4980,17 @@ async fn handle_peer_connection(
                         break;
                     }
                 } else {
-                    // Atomically reserve `hs.node_id` BEFORE replying with our `Handshake` so
-                    // duplicate peers strictly receive `GoAway(Duplicate)` with zero TOCTOU race.
-                    let Some(id) =
+                    // A capability-advertising candidate must prove its identity before
+                    // requesting migration overlap. Ordinary Spring keeps its duplicate check
+                    // before the first handshake reply.
+                    let defer_claim = config.bp_auth_mode != BpMode::Off && bp::supports(&hs);
+                    let id = if defer_claim {
+                        registry.allocate_session_id()
+                    } else if let Some(id) =
                         registry.reserve_inbound_node(hs.node_id, config.node_id, &peer_control)
-                    else {
+                    {
+                        id
+                    } else {
                         send_go_away_best_effort(
                             &consensus_tx,
                             GoAwayReason::Duplicate,
@@ -4816,8 +5018,87 @@ async fn handle_peer_connection(
                         break;
                     }
 
-                    let policy =
+                    if config.bp_auth_mode != BpMode::Off {
+                        if bp::supports(&hs) && preauth_slot.is_none() {
+                            preauth_slot = preauth.admit(peer_addr.ip().to_canonical());
+                            if preauth_slot.is_none() {
+                                break;
+                            }
+                        }
+                        let mut io = InboundPrelude {
+                            reader: &mut reader,
+                            tx: &consensus_tx,
+                        };
+                        let auth = bp_link.authenticate(
+                            &mut io,
+                            config.bp_auth_mode,
+                            config.chain_id,
+                            config.node_id,
+                            &hs,
+                            id,
+                            None,
+                            None,
+                        );
+                        let result = if config.bp_auth_mode == BpMode::Required {
+                            tokio::time::timeout_at(
+                                bp_deadline.expect("configured BP service"),
+                                auth,
+                            )
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .and_then(|r| r)
+                        } else {
+                            auth.await
+                        };
+                        drop(preauth_slot.take());
+                        match result {
+                            Ok(ordinary) => prefetched = ordinary,
+                            Err(_) => {
+                                send_go_away_best_effort(
+                                    &consensus_tx,
+                                    GoAwayReason::Authentication,
+                                    config.node_id,
+                                    config.max_frame_bytes,
+                                    config.io_timeout,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                    if defer_claim
+                        && !registry.claim_node_with_bp(
+                            id,
+                            hs.node_id,
+                            false,
+                            Some(config.node_id),
+                            Some(peer_control.clone()),
+                            bp_link.producer(),
+                            true,
+                        )
+                    {
+                        send_go_away_best_effort(
+                            &consensus_tx,
+                            GoAwayReason::Duplicate,
+                            config.node_id,
+                            config.max_frame_bytes,
+                            config.io_timeout,
+                        )
+                        .await;
+                        break;
+                    }
+                    if established_slot.is_none() {
+                        let Ok(slot) = Arc::clone(&established_slots).try_acquire_owned() else {
+                            break;
+                        };
+                        established_slot = Some(slot);
+                    }
+                    reader.max_frame_bytes = config.max_frame_bytes;
+                    // Optional prelude interruption keeps partial bytes in FrameReader.
+                    reader.deadline = None;
+                    let mut policy =
                         config.resolve_peer_gossip_policy(peer_addr, hs.node_id, &hs.p2p_address);
+                    policy.suppress_tx_gossip |= bp_link.blocks_only();
                     // Spring never syncs from a transaction-only (`:trx`) connection, ignores
                     // its `sync_request_message`s and sends it no blocks or votes
                     // (`is_blocks_connection`).
@@ -5058,6 +5339,7 @@ async fn handle_peer_connection(
         driver.abort();
     }
     drop(sync_server);
+    drop(bp_link);
     if let Some(id) = peer_id {
         registry.unregister(id);
     }
@@ -5076,7 +5358,17 @@ async fn handle_peer_connection(
         // causes that end with a `go_away_message` let the writer flush.
         writer_task.abort();
     }
-    let _ = writer_task.await;
+    if *auth_closed.borrow() {
+        if tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
+    } else {
+        let _ = writer_task.await;
+    }
 }
 
 #[cfg(test)]

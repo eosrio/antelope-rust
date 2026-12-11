@@ -106,6 +106,8 @@ pub struct ForkTreeUsage {
 /// [`crate::node_runtime::NodeRuntime::start_with_producer`].
 #[derive(Clone)]
 pub struct ProducerNodeConfig {
+    pub bp: crate::bp_peering::BpOptions,
+    pub bp_config_path: Option<std::path::PathBuf>,
     /// Optional topology telemetry for existing peer connections.
     pub topology: crate::config::TopologyConfig,
     /// Local scheduled producer account names this node is authorized to sign blocks for.
@@ -239,6 +241,8 @@ impl fmt::Debug for ProducerNodeConfig {
 impl Default for ProducerNodeConfig {
     fn default() -> Self {
         Self {
+            bp: Default::default(),
+            bp_config_path: None,
             topology: Default::default(),
             producer_names: Vec::new(),
             signature_providers: Vec::new(),

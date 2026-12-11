@@ -12,6 +12,7 @@ mod block_gate;
 pub mod block_log;
 pub mod block_log_spring;
 pub mod bootstrap;
+pub mod bp_peering;
 pub mod config;
 pub mod deep_api;
 pub mod exec_stack;
