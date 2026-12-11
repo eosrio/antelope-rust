@@ -38,24 +38,45 @@ pub(crate) trait BpTransport: Send + Sync {
     fn outbound_policy(&self, configured_endpoint: &str) -> (Mode, Option<Name>);
     fn timeout(&self) -> Duration;
     fn blocks_only(&self) -> bool;
-    fn prove(&self, transcript: &AuthTranscript, now_ms: u64) -> Result<AuthProof>;
-    fn verify(&self, transcript: &AuthTranscript, proof: &AuthProof, now_ms: u64) -> Result<()>;
+    fn prove(
+        &self,
+        transcript: &AuthTranscript,
+        now_ms: u64,
+        allow_stale: bool,
+    ) -> Result<AuthProof>;
+    fn verify(
+        &self,
+        transcript: &AuthTranscript,
+        proof: &AuthProof,
+        now_ms: u64,
+        allow_stale: bool,
+    ) -> Result<()>;
     fn verified(
         &self,
         id: u64,
         proof: &AuthProof,
         out: mpsc::Sender<Arc<PrivatePacket>>,
         outbound_endpoint: Option<&str>,
+        allow_stale: bool,
     ) -> Result<watch::Receiver<bool>>;
     fn current(&self, id: u64) -> bool;
+    fn private_current(&self, id: u64) -> bool;
+    /// Permits retention of the existing socket only, during the canonical fork switch.
+    fn temporarily_suspended(&self, _id: u64) -> bool {
+        false
+    }
     fn permit_packet(&self, id: u64, _packet: &PrivatePacket) -> bool {
-        self.current(id)
+        self.private_current(id)
     }
     fn received(&self, id: u64, packet: PrivatePacket);
     fn set_healthy(&self, id: u64, healthy: bool);
     fn disconnected(&self, id: u64);
 }
 
+fn retained_session(service: &dyn BpTransport, id: u64) -> bool {
+    // The writer can finish the fork between the current-authority and hold reads.
+    service.current(id) || service.temporarily_suspended(id) || service.current(id)
+}
 pub(crate) fn supports(hs: &HandshakeMessage) -> bool {
     !hs.p2p_address.contains(":blk")
         && !hs.p2p_address.contains(":trx")
@@ -229,6 +250,7 @@ impl Link {
             .clone()
             .context("missing BP authentication service")?;
         let timeout = service.timeout();
+        let allow_stale = mode == Mode::Required && expected.is_none();
         let mut ordinary = None;
         let mut unsafe_fallback = false;
         let exchange = async {
@@ -254,7 +276,8 @@ impl Link {
                 signer_challenge_nonce: ours.challenge_nonce,
             };
             let signer = Arc::clone(&service);
-            let proof = blocking_auth(move || signer.prove(&sending, now_ms())).await?;
+            let proof =
+                blocking_auth(move || signer.prove(&sending, now_ms(), allow_stale)).await?;
             unsafe_fallback = true;
             io.write(payload(1, &proof)?, timeout).await?;
             unsafe_fallback = false;
@@ -283,9 +306,9 @@ impl Link {
             let endpoint = endpoint.map(str::to_owned);
             let producer = received.producer;
             let mut ticket = blocking_auth(move || {
-                verifier.verify(&receiving, &received, now_ms())?;
+                verifier.verify(&receiving, &received, now_ms(), allow_stale)?;
                 let authorization =
-                    verifier.verified(id, &received, outbound, endpoint.as_deref())?;
+                    verifier.verified(id, &received, outbound, endpoint.as_deref(), allow_stale)?;
                 Ok(AdmissionTicket {
                     id,
                     service: verifier,
@@ -297,7 +320,10 @@ impl Link {
             self.authorization = ticket.authorization.take();
             self.peer_node_id = Some(peer.node_id);
             self.producer = Some(producer);
-            ensure!(self.current(), "BP authorization is no longer current");
+            ensure!(
+                self.current() && (allow_stale || service.private_current(id)),
+                "BP authorization is no longer current"
+            );
             self.ready.send_replace(true);
             Ok::<_, anyhow::Error>(())
         };
@@ -313,16 +339,25 @@ impl Link {
         }
     }
 
-    fn current(&self) -> bool {
+    fn authorized_session(&self) -> Option<(&dyn BpTransport, u64)> {
         let id = self.published_id.load(Ordering::Acquire);
-        self.authorization
-            .as_ref()
-            .is_some_and(|r| r.has_changed().is_ok() && *r.borrow())
-            && self
-                .service
-                .as_ref()
-                .is_some_and(|s| id != 0 && s.current(id))
+        let rx = self.authorization.as_ref()?;
+        (id != 0 && rx.has_changed().is_ok() && *rx.borrow())
+            .then_some((self.service.as_deref()?, id))
     }
+
+    fn current(&self) -> bool {
+        self.authorized_session()
+            .is_some_and(|(s, id)| s.current(id))
+    }
+    pub(crate) fn suppress_during_sync(&self, tag: Option<u32>) -> bool {
+        self.peer_node_id.is_some()
+            && needs_fresh_authority(tag)
+            && !self
+                .authorized_session()
+                .is_some_and(|(s, id)| s.private_current(id))
+    }
+
     pub(crate) fn producer(&self) -> Option<Name> {
         self.producer
     }
@@ -330,14 +365,17 @@ impl Link {
         self.peer_node_id.is_some() && self.service.as_ref().is_some_and(|s| s.blocks_only())
     }
     pub(crate) fn rehandshake(&self, peer: &HandshakeMessage) -> bool {
-        self.peer_node_id
-            .is_none_or(|id| id == peer.node_id && supports(peer) && self.current())
+        self.peer_node_id.is_none_or(|node| {
+            node == peer.node_id
+                && supports(peer)
+                && self
+                    .authorized_session()
+                    .is_some_and(|(s, id)| retained_session(s, id))
+        })
     }
     pub(crate) fn set_healthy(&self, healthy: bool) {
-        if self.current()
-            && let Some(s) = &self.service
-        {
-            s.set_healthy(self.published_id.load(Ordering::Acquire), healthy);
+        if let Some((s, id)) = self.authorized_session() {
+            s.set_healthy(id, healthy);
         }
     }
     pub(crate) async fn revoked(&mut self) {
@@ -352,13 +390,24 @@ impl Link {
     }
     pub(crate) fn receive(&mut self, raw: &[u8]) -> Result<()> {
         ensure!(
-            self.current(),
-            "private frame on unauthenticated BP session"
+            raw.len() > 2
+                && raw.len() <= MAX_BP_FRAME_BYTES
+                && raw[0] == 16
+                && matches!(raw[1], 2 | 3),
+            "invalid private data frame"
         );
-        ensure!(
-            raw.len() <= MAX_BP_FRAME_BYTES && raw.first() == Some(&16),
-            "invalid BP frame"
-        );
+        let (service, id) = self
+            .authorized_session()
+            .context("private frame on unauthenticated BP session")?;
+        if !service.private_current(id) {
+            // A stably authenticated block-sync link may cross a bounded fork transition
+            // or a stale canonical head. Discard in-flight private data before FC decoding.
+            ensure!(
+                retained_session(service, id),
+                "BP session is no longer authorized"
+            );
+            return Ok(());
+        }
         let refill = self.refill.elapsed().as_secs() / 5;
         if refill > 0 {
             self.tokens = self.tokens.saturating_add(refill.min(64) as u32).min(64);
@@ -421,7 +470,27 @@ impl SendPace {
         }
     }
 }
+// Packed transactions, votes, peer gossip, transaction notices, PQ votes and topology
+// reports are outside the block-sync protocol. The private extension has its own gate.
+fn needs_fresh_authority(tag: Option<u32>) -> bool {
+    matches!(tag, Some(8 | 9 | 12..=15))
+}
+
 impl Output {
+    pub(crate) fn allows_ordinary_frame(&self, frame: &[u8]) -> bool {
+        if !*self.ready.borrow() {
+            return true;
+        }
+        let tag = frame
+            .get(4..)
+            .and_then(crate::p2p::NetMessage::peek_payload_tag)
+            .map(|(tag, _)| tag);
+        !needs_fresh_authority(tag)
+            || self
+                .service
+                .as_deref()
+                .is_some_and(|s| s.private_current(self.id.load(Ordering::Acquire)))
+    }
     pub(crate) async fn next_frame(&mut self) -> Vec<u8> {
         if !*self.ready.borrow() && self.ready.wait_for(|ready| *ready).await.is_err() {
             return std::future::pending().await;
@@ -565,9 +634,16 @@ mod tests {
         enabled: watch::Sender<bool>,
         received: Mutex<Vec<PrivatePacket>>,
         registered: AtomicU64,
+        held: std::sync::atomic::AtomicBool,
+        stale: std::sync::atomic::AtomicBool,
+        allow_stale: std::sync::atomic::AtomicBool,
     }
 
     impl Fixture {
+        fn admits(&self, allow_stale: bool) -> bool {
+            !self.held.load(Ordering::Acquire)
+                && (allow_stale || !self.stale.load(Ordering::Acquire))
+        }
         fn new(name: u8) -> Arc<Self> {
             let issuer = PrivateKey::from_k1_bytes([9; 32]).unwrap();
             let key = PrivateKey::from_r1_bytes([name; 32]).unwrap();
@@ -612,6 +688,9 @@ mod tests {
                 enabled: watch::channel(true).0,
                 received: Mutex::new(Vec::new()),
                 registered: AtomicU64::new(0),
+                held: false.into(),
+                stale: false.into(),
+                allow_stale: false.into(),
             })
         }
         fn key_packet(&self) -> SignedBpPeeringKey {
@@ -641,10 +720,18 @@ mod tests {
         fn blocks_only(&self) -> bool {
             true
         }
-        fn prove(&self, t: &AuthTranscript, now: u64) -> Result<AuthProof> {
+        fn prove(&self, t: &AuthTranscript, now: u64, allow_stale: bool) -> Result<AuthProof> {
+            ensure!(self.admits(allow_stale), "authority suspended");
             self.identity.prove(t, 4, [9; 32], now)
         }
-        fn verify(&self, t: &AuthTranscript, proof: &AuthProof, now: u64) -> Result<()> {
+        fn verify(
+            &self,
+            t: &AuthTranscript,
+            proof: &AuthProof,
+            now: u64,
+            allow_stale: bool,
+        ) -> Result<()> {
+            ensure!(self.admits(allow_stale), "authority suspended");
             proof.verify(t, &self.schedule, now, 0)
         }
         fn verified(
@@ -653,13 +740,26 @@ mod tests {
             _: &AuthProof,
             tx: mpsc::Sender<Arc<PrivatePacket>>,
             _: Option<&str>,
+            allow_stale: bool,
         ) -> Result<watch::Receiver<bool>> {
+            ensure!(self.admits(allow_stale), "authority suspended");
             self.registered.store(id, Ordering::Release);
+            self.allow_stale.store(allow_stale, Ordering::Release);
             tx.try_send(Arc::new(PrivatePacket::Key(self.key_packet())))?;
             Ok(self.enabled.subscribe())
         }
         fn current(&self, id: u64) -> bool {
-            self.registered.load(Ordering::Acquire) == id && *self.enabled.borrow()
+            self.registered.load(Ordering::Acquire) == id
+                && *self.enabled.borrow()
+                && self.admits(self.allow_stale.load(Ordering::Acquire))
+        }
+        fn private_current(&self, id: u64) -> bool {
+            self.current(id) && !self.stale.load(Ordering::Acquire)
+        }
+        fn temporarily_suspended(&self, id: u64) -> bool {
+            self.held.load(Ordering::Acquire)
+                && self.registered.load(Ordering::Acquire) == id
+                && *self.enabled.borrow()
         }
         fn received(&self, _: u64, p: PrivatePacket) {
             self.received.lock().unwrap().push(p);
@@ -745,6 +845,122 @@ mod tests {
         assert_eq!(server.peer_count(), 0);
     }
 
+    #[tokio::test]
+    async fn required_link_syncs_while_stale_and_survives_a_bounded_fork_hold() {
+        let remote = Fixture::new(1);
+        let local = Fixture::new(2);
+        local.stale.store(true, Ordering::Release);
+        let server = server(Mode::Required, remote).await;
+        let node = Checksum256([3; 32]);
+        let mut client = client(server.local_addr(), node).await;
+        client.enable_bp_auth();
+        let hs = client
+            .handshake(
+                CHAIN,
+                0,
+                Checksum256::default(),
+                0,
+                Checksum256::default(),
+                T,
+            )
+            .await
+            .unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let (mut link, mut out) = Link::new(Some(local.clone()));
+        link.authenticate(
+            &mut (&mut reader, &mut writer),
+            Mode::Required,
+            CHAIN,
+            node,
+            &hs,
+            99,
+            None,
+            Some("pinned"),
+        )
+        .await
+        .unwrap();
+        let key = reader.recv_frame_payload(T).await.unwrap();
+        assert!(link.current());
+        assert!(link.rehandshake(&hs));
+        assert!(link.receive(&key).is_ok());
+        for tag in [8, 9, 12, 13, 14, 15] {
+            assert!(link.suppress_during_sync(Some(tag)));
+            assert!(!out.allows_ordinary_frame(&[1, 0, 0, 0, tag as u8]));
+        }
+        assert!(!link.suppress_during_sync(Some(7)));
+        assert!(out.allows_ordinary_frame(&[1, 0, 0, 0, 7]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), out.next_frame())
+                .await
+                .is_err()
+        );
+        local.held.store(true, Ordering::Release);
+        assert!(!link.current());
+        assert!(link.rehandshake(&hs));
+        let mut changed = hs.clone();
+        changed.node_id = node;
+        assert!(!link.rehandshake(&changed));
+        changed = hs.clone();
+        changed.agent = "ordinary".into();
+        assert!(!link.rehandshake(&changed));
+        assert!(link.receive(&key).is_ok());
+        assert!(link.receive(&[16, 0, 1]).is_err());
+        let (mut unattached, _) = Link::new(Some(local.clone()));
+        assert!(unattached.receive(&key).is_err());
+        assert!(local.received.lock().unwrap().is_empty());
+
+        local.stale.store(false, Ordering::Release);
+        local.held.store(false, Ordering::Release);
+        assert!(link.rehandshake(&hs));
+        assert!(out.allows_ordinary_frame(&[1, 0, 0, 0, 8]));
+        link.receive(&key).unwrap();
+        assert_eq!(local.received.lock().unwrap().len(), 1);
+
+        local.held.store(true, Ordering::Release);
+        local.enabled.send_replace(false);
+        assert!(!link.rehandshake(&hs));
+        assert!(link.receive(&key).is_err());
+    }
+
+    #[tokio::test]
+    async fn autopeering_candidate_cannot_authenticate_against_stale_authority() {
+        let remote = Fixture::new(1);
+        let local = Fixture::new(2);
+        local.stale.store(true, Ordering::Release);
+        let server = server(Mode::Required, remote).await;
+        let node = Checksum256([4; 32]);
+        let mut client = client(server.local_addr(), node).await;
+        client.enable_bp_auth();
+        let hs = client
+            .handshake(
+                CHAIN,
+                0,
+                Checksum256::default(),
+                0,
+                Checksum256::default(),
+                T,
+            )
+            .await
+            .unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let (mut link, _) = Link::new(Some(local.clone()));
+        assert!(
+            link.authenticate(
+                &mut (&mut reader, &mut writer),
+                Mode::Required,
+                CHAIN,
+                node,
+                &hs,
+                99,
+                Some(Name(1)),
+                Some("managed")
+            )
+            .await
+            .is_err()
+        );
+        assert!(link.producer().is_none());
+        assert_eq!(local.registered.load(Ordering::Acquire), 0);
+    }
     #[tokio::test]
     async fn ordinary_spring_peer_requires_no_extension_on_prefer_listener() {
         let server = server(Mode::Prefer, Fixture::new(1)).await;

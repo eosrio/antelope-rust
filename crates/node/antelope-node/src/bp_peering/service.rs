@@ -20,8 +20,8 @@ use std::{
     ops::{Deref, DerefMut},
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -38,10 +38,15 @@ fn now_ms() -> u64 {
 // while the writer is idle, so a stalled node loses authority without another block.
 const MAX_CANONICAL_HEAD_AGE_MS: u64 = 30_000;
 const MAX_FUTURE_HEAD_MS: u64 = 5_000;
+const MAX_FORK_HOLD: Duration = Duration::from_secs(2);
+const COMPLETED: u8 = 1;
+const FORKING: u8 = 2;
 
 #[derive(Default)]
 struct Membership {
     canonical_head_ms: AtomicU64,
+    status: AtomicU8,
+    hold_until: OnceLock<Instant>,
     active: ProducerAuthoritySchedule,
     pending: Option<ProducerAuthoritySchedule>,
     epoch: u64,
@@ -49,7 +54,37 @@ struct Membership {
 impl Membership {
     fn fresh_at(&self, now: u64) -> bool {
         let head = self.canonical_head_ms.load(Ordering::Acquire);
-        Self::head_is_fresh(head, now)
+        self.recoverable() && Self::head_is_fresh(head, now)
+    }
+    fn recoverable(&self) -> bool {
+        self.status.load(Ordering::Acquire) == COMPLETED
+    }
+    fn held_at(&self, time: Instant, now: u64) -> bool {
+        self.status.load(Ordering::Acquire) == FORKING
+            && self.hold_until.get().is_some_and(|end| time < *end)
+            && Self::head_is_fresh(self.canonical_head_ms.load(Ordering::Acquire), now)
+    }
+    fn start_fork(&self, time: Instant, now: u64) {
+        if self.fresh_at(now) {
+            let end = self
+                .canonical_head_ms
+                .load(Ordering::Acquire)
+                .saturating_add(MAX_CANONICAL_HEAD_AGE_MS);
+            let remaining = Duration::from_millis(end.saturating_sub(now)).min(MAX_FORK_HOLD);
+            let _ = self.hold_until.set(time + remaining);
+        }
+        self.status.store(FORKING, Ordering::Release);
+    }
+    fn holds_credential(
+        &self,
+        cert: &SentryPeeringCert,
+        authority: &BlockSigningAuthority,
+        floors: &BTreeMap<Name, u64>,
+        now: u64,
+    ) -> bool {
+        cert_current(cert, floors, now)
+            && self.matches(cert.producer, authority)
+            && self.held_at(Instant::now(), now)
     }
     fn head_is_fresh(head: u64, now: u64) -> bool {
         head != 0
@@ -68,27 +103,41 @@ impl Membership {
             .flat_map(|s| s.producers.iter().map(|p| p.producer_name))
             .collect()
     }
-    fn supports(&self, n: Name, authority: &BlockSigningAuthority) -> bool {
-        self.fresh_at(now_ms())
-            && self.schedules().any(|s| {
-                s.producers
-                    .iter()
-                    .any(|p| p.producer_name == n && &p.authority == authority)
-            })
+    fn matches(&self, name: Name, authority: &BlockSigningAuthority) -> bool {
+        self.schedules().any(|s| {
+            s.producers
+                .iter()
+                .any(|p| p.producer_name == name && &p.authority == authority)
+        })
+    }
+    fn supports_for_sync(&self, name: Name, authority: &BlockSigningAuthority) -> bool {
+        self.recoverable() && self.matches(name, authority)
     }
     fn verify(
         &self,
         name: Name,
-        mut check: impl FnMut(&ProducerAuthoritySchedule) -> Result<()>,
+        check: impl FnMut(&ProducerAuthoritySchedule) -> Result<()>,
     ) -> Result<BlockSigningAuthority> {
-        ensure!(
-            self.fresh_at(now_ms()),
-            "fresh canonical BP authority unavailable"
-        );
-        for s in self.schedules() {
-            if let Some(p) = s.producers.iter().find(|p| p.producer_name == name)
-                && check(s).is_ok()
-                && self.fresh_at(now_ms())
+        self.verify_while(name, check, |m| m.fresh_at(now_ms()))
+    }
+    fn verify_for_sync(
+        &self,
+        name: Name,
+        check: impl FnMut(&ProducerAuthoritySchedule) -> Result<()>,
+    ) -> Result<BlockSigningAuthority> {
+        self.verify_while(name, check, Self::recoverable)
+    }
+    fn verify_while(
+        &self,
+        name: Name,
+        mut check: impl FnMut(&ProducerAuthoritySchedule) -> Result<()>,
+        permitted: impl Fn(&Self) -> bool,
+    ) -> Result<BlockSigningAuthority> {
+        ensure!(permitted(self), "canonical BP authority unavailable");
+        for schedule in self.schedules() {
+            if let Some(p) = schedule.producers.iter().find(|p| p.producer_name == name)
+                && check(schedule).is_ok()
+                && permitted(self)
             {
                 return Ok(p.authority.clone());
             }
@@ -101,16 +150,70 @@ struct Credential {
     cert: SentryPeeringCert,
     authority: BlockSigningAuthority,
 }
+fn cert_current(cert: &SentryPeeringCert, floors: &BTreeMap<Name, u64>, now: u64) -> bool {
+    cert.not_before_ms <= now.saturating_add(30_000)
+        && now <= cert.not_after_ms
+        && cert.cert_seq >= floors.get(&cert.producer).copied().unwrap_or(0)
+}
+
+fn verify_authority(
+    m: &Membership,
+    producer: Name,
+    allow_stale: bool,
+    check: impl FnMut(&ProducerAuthoritySchedule) -> Result<()>,
+) -> Result<BlockSigningAuthority> {
+    if allow_stale {
+        m.verify_for_sync(producer, check)
+    } else {
+        m.verify(producer, check)
+    }
+}
 impl Credential {
+    fn sync_valid(&self, m: &Membership, floors: &BTreeMap<Name, u64>, now: u64) -> bool {
+        cert_current(&self.cert, floors, now)
+            && m.supports_for_sync(self.cert.producer, &self.authority)
+    }
     fn valid(&self, m: &Membership, floors: &BTreeMap<Name, u64>, now: u64) -> bool {
-        self.cert.not_before_ms <= now.saturating_add(30_000)
-            && now <= self.cert.not_after_ms
-            && self.cert.cert_seq >= floors.get(&self.cert.producer).copied().unwrap_or(0)
-            && m.supports(self.cert.producer, &self.authority)
+        m.fresh_at(now) && self.sync_valid(m, floors, now)
+    }
+}
+/// Replay requests coalesce behind the current scan; repeated peer key rotations
+/// cannot reset a slow writer before it has covered its original roster.
+#[derive(Default)]
+struct CacheReplay {
+    through: Option<u64>,
+    earliest: Option<Instant>,
+}
+impl CacheReplay {
+    fn request(&mut self, serial: u64) {
+        self.through.get_or_insert(serial);
+    }
+    fn start_if_ready(&mut self, cursor: &mut u64, dispatch: &Dispatch, now: Instant) {
+        use std::ops::Bound::{Excluded, Included};
+        let Some(through) = self.through else { return };
+        if self.earliest.is_some_and(|when| now < when) {
+            return;
+        }
+        if *cursor < through
+            && dispatch
+                .ordered
+                .range((Excluded(*cursor), Included(through)))
+                .next()
+                .is_some()
+        {
+            return;
+        }
+        *cursor = 0;
+        self.through = None;
+        self.earliest = Some(now + Duration::from_secs(30));
     }
 }
 struct Session {
+    allow_stale: bool,
+    fresh_proof: bool,
     dispatch_cursor: u64,
+    replay: CacheReplay,
+    observed_key: (u64, u32, [u8; 32]),
     credential: Credential,
     out: async_queue::Sender<Arc<PrivatePacket>>,
     valid: watch::Sender<bool>,
@@ -118,6 +221,25 @@ struct Session {
     activity: Arc<SessionActivity>,
 }
 impl Session {
+    fn observe_recipient_key(&mut self, key: RecipientKey, cert: &SentryPeeringCert, serial: u64) {
+        // A relay may know the key before its issuer sends it to us. The trigger is
+        // the first direct observation of a new signed generation on this socket.
+        if cert != &self.credential.cert
+            || key.producer != cert.producer
+            || (cert.revoked_before_seq, key.key_epoch)
+                <= (self.observed_key.0, self.observed_key.1)
+        {
+            return;
+        }
+        if key.peering_x25519_pk != self.observed_key.2 {
+            self.replay.request(serial);
+        }
+        self.observed_key = (
+            cert.revoked_before_seq,
+            key.key_epoch,
+            key.peering_x25519_pk,
+        );
+    }
     fn revoke(&self) {
         self.activity.disconnect();
         self.valid.send_replace(false);
@@ -231,6 +353,8 @@ impl SessionActivity {
     }
 }
 struct AdmittedSession {
+    allow_stale: bool,
+    fresh_proof: bool,
     credential: Credential,
     endpoint: Option<String>,
     activity: Arc<SessionActivity>,
@@ -269,6 +393,8 @@ impl Admission {
                     (
                         id,
                         AdmittedSession {
+                            allow_stale: p.allow_stale,
+                            fresh_proof: p.fresh_proof,
                             credential: p.credential.clone(),
                             endpoint: p.endpoint.clone(),
                             activity: p.activity.clone(),
@@ -299,27 +425,29 @@ impl Admission {
             accepted: s.accepted,
         }
     }
-    fn local_valid(&self, m: &Membership, now: u64) -> bool {
-        m.fresh_at(now)
-            && self.identity.not_before_ms <= now.saturating_add(30_000)
-            && now <= self.identity.not_after_ms
-            && self.identity.cert_seq
-                >= self
-                    .floors
-                    .get(&self.identity.producer)
-                    .copied()
-                    .unwrap_or(0)
+    fn local_sync_valid(&self, m: &Membership, now: u64) -> bool {
+        cert_current(&self.identity, &self.floors, now)
             && self
                 .local_authority
                 .as_ref()
-                .is_some_and(|a| m.supports(self.identity.producer, a))
+                .is_some_and(|a| m.supports_for_sync(self.identity.producer, a))
+    }
+    fn local_valid(&self, m: &Membership, now: u64) -> bool {
+        m.fresh_at(now) && self.local_sync_valid(m, now)
     }
     fn current(&self, id: u64, m: &Membership, now: u64) -> bool {
+        self.local_sync_valid(m, now)
+            && self.sessions.get(&id).is_some_and(|p| {
+                (p.allow_stale || m.fresh_at(now))
+                    && p.activity.connected()
+                    && p.credential.sync_valid(m, &self.floors, now)
+            })
+    }
+    fn private_current(&self, id: u64, m: &Membership, now: u64) -> bool {
         self.local_valid(m, now)
-            && self
-                .sessions
-                .get(&id)
-                .is_some_and(|p| p.activity.connected() && p.credential.valid(m, &self.floors, now))
+            && self.sessions.get(&id).is_some_and(|p| {
+                p.fresh_proof && p.activity.connected() && p.credential.valid(m, &self.floors, now)
+            })
     }
 }
 /// Mutations run on the publication thread or the bounded blocking pool. Publish at
@@ -346,10 +474,35 @@ impl Drop for Mutation<'_> {
     }
 }
 /// The single chain writer holds this while popping/replaying a candidate.
-pub(crate) struct ForkTransition(Arc<Service>);
+pub(crate) struct ForkTransition {
+    service: Arc<Service>,
+    released: bool,
+}
+impl ForkTransition {
+    pub(crate) fn finish(mut self, publish: impl FnOnce()) {
+        self.released = true;
+        if self.service.fork_depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The old view remains visibly suspended until publish installs the final result.
+            publish();
+        }
+    }
+}
 impl Drop for ForkTransition {
     fn drop(&mut self) {
-        self.0.fork_transition.store(false, Ordering::Release);
+        if !self.released {
+            self.service.fork_depth.fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.service.fork_depth.load(Ordering::Acquire) == 0 {
+            // An interrupted or unconfirmed branch must not leave a retained socket lease.
+            self.service.membership.send_if_modified(|m| {
+                if m.status.load(Ordering::Acquire) != FORKING {
+                    return false;
+                }
+                m.status.store(0, Ordering::Release);
+                *m = Arc::default();
+                true
+            });
+        }
     }
 }
 
@@ -362,7 +515,7 @@ pub(crate) struct Service {
     state: Mutex<State>,
     admission: watch::Sender<Arc<Admission>>,
     membership: watch::Sender<Arc<Membership>>,
-    fork_transition: AtomicBool,
+    fork_depth: AtomicUsize,
     input: mpsc::SyncSender<(u64, PrivatePacket)>,
 }
 impl std::fmt::Debug for Service {
@@ -414,7 +567,7 @@ impl Service {
             admission: watch::channel(Arc::new(Admission::capture(&state))).0,
             state: Mutex::new(state),
             membership: watch::channel(Arc::new(Membership::default())).0,
-            fork_transition: false.into(),
+            fork_depth: 0.into(),
             input,
         });
         let weak = Arc::downgrade(&svc);
@@ -431,20 +584,36 @@ impl Service {
     }
     fn local_valid(s: &State, m: &Membership, now: u64) -> bool {
         let c = s.identity.cert();
-        c.not_before_ms <= now.saturating_add(30_000)
-            && now <= c.not_after_ms
-            && c.cert_seq >= s.floors.get(&c.producer).copied().unwrap_or(0)
+        m.fresh_at(now)
+            && cert_current(c, &s.floors, now)
             && s.local_authority
                 .as_ref()
-                .is_some_and(|a| m.supports(c.producer, a))
+                .is_some_and(|a| m.supports_for_sync(c.producer, a))
     }
-    fn verify_local(&self, s: &mut State, m: &Membership, now: u64) -> Result<()> {
-        if !Self::local_valid(s, m, now) {
-            let cert = s.identity.cert();
+    fn verify_local(
+        &self,
+        s: &mut State,
+        m: &Membership,
+        now: u64,
+        allow_stale: bool,
+    ) -> Result<()> {
+        ensure!(
+            allow_stale || m.fresh_at(now),
+            "fresh canonical BP authority unavailable"
+        );
+        let cert = s.identity.cert();
+        ensure!(
+            cert_current(cert, &s.floors, now),
+            "local BP credential revoked or expired"
+        );
+        if s.local_authority
+            .as_ref()
+            .is_none_or(|a| !m.supports_for_sync(cert.producer, a))
+        {
             let floor = s.floors.get(&cert.producer).copied().unwrap_or(0);
-            let authority = m.verify(cert.producer, |p| cert.verify(&self.chain, p, now, floor))?;
-            ensure!(now <= cert.not_after_ms, "local BP credential expired");
-            s.local_authority = Some(authority);
+            s.local_authority = Some(verify_authority(m, cert.producer, allow_stale, |p| {
+                cert.verify(&self.chain, p, now, floor)
+            })?);
         }
         Ok(())
     }
@@ -513,9 +682,14 @@ impl Service {
         Ok(())
     }
     pub(crate) fn begin_canonical_fork(self: &Arc<Self>) -> ForkTransition {
-        self.fork_transition.store(true, Ordering::Release);
-        self.suspend_canonical_schedule();
-        ForkTransition(self.clone())
+        if self.fork_depth.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.membership
+                .send_modify(|m| m.start_fork(Instant::now(), now_ms()));
+        }
+        ForkTransition {
+            service: self.clone(),
+            released: false,
+        }
     }
     /// A committed extension may carry a new authority. Revoke its predecessor
     /// before disk bookkeeping; only publish its replacement after recording succeeds.
@@ -526,8 +700,7 @@ impl Service {
     ) {
         let changed = {
             let m = self.membership.borrow();
-            m.canonical_head_ms.load(Ordering::Acquire) != 0
-                && (&m.active != active || m.pending.as_ref() != pending)
+            m.recoverable() && (&m.active != active || m.pending.as_ref() != pending)
         };
         if changed {
             self.suspend_canonical_schedule();
@@ -536,7 +709,7 @@ impl Service {
     /// Revoke even readers that already hold the previous immutable schedule.
     pub(crate) fn suspend_canonical_schedule(&self) {
         self.membership.send_if_modified(|old| {
-            if old.canonical_head_ms.swap(0, Ordering::AcqRel) == 0 {
+            if old.status.swap(0, Ordering::AcqRel) == 0 {
                 return false;
             }
             *old = Arc::new(Membership::default());
@@ -549,19 +722,22 @@ impl Service {
         pending: Option<&ProducerAuthoritySchedule>,
         head_time_ms: u64,
     ) {
-        if self.fork_transition.load(Ordering::Acquire) {
+        if self.fork_depth.load(Ordering::Acquire) > 0 {
             return;
         }
-        if !Membership::head_is_fresh(head_time_ms, now_ms()) {
-            self.suspend_canonical_schedule();
-            return;
-        }
+        // A proved but old tip can bootstrap signed-block sync. An implausibly
+        // future timestamp cannot become fresh merely because wall time advances.
+        let head_time_ms = if head_time_ms > now_ms().saturating_add(MAX_FUTURE_HEAD_MS) {
+            0
+        } else {
+            head_time_ms
+        };
         self.membership.send_if_modified(|old| {
-            if &old.active == active && old.pending.as_ref() == pending && old.fresh_at(now_ms()) {
+            if &old.active == active && old.pending.as_ref() == pending && old.recoverable() {
                 old.set_head(head_time_ms);
                 return false;
             }
-            old.set_head(0);
+            old.status.store(0, Ordering::Release);
             let encoded = active.to_fc_bytes().and_then(|mut bytes| {
                 if let Some(schedule) = pending {
                     bytes.extend(schedule.to_fc_bytes()?);
@@ -577,6 +753,8 @@ impl Service {
                 | u64::from(u32::from_le_bytes(h.0[..4].try_into().unwrap()));
             *old = Arc::new(Membership {
                 canonical_head_ms: head_time_ms.into(),
+                status: COMPLETED.into(),
+                hold_until: OnceLock::new(),
                 active: active.clone(),
                 pending: pending.cloned(),
                 epoch,
@@ -669,9 +847,14 @@ impl Service {
         });
         let mut batch = BTreeMap::new();
         for (&id, peer) in sessions.iter_mut() {
-            if !peer.activity.connected() || !peer.credential.valid(&m, floors, now) {
+            if !peer.fresh_proof
+                || !peer.activity.connected()
+                || !peer.credential.valid(&m, floors, now)
+            {
                 continue;
             }
+            peer.replay
+                .start_if_ready(&mut peer.dispatch_cursor, dispatch, Instant::now());
             use std::ops::Bound::{Excluded, Unbounded};
             for (&serial, &(record, origin)) in dispatch
                 .ordered
@@ -736,9 +919,9 @@ impl Service {
         ensure!(
             self.cfg.peering.enabled
                 && Self::local_valid(&s, &m, now)
-                && s.sessions.get(&id).is_some_and(
-                    |p| p.activity.connected() && p.credential.valid(&m, &s.floors, now)
-                ),
+                && s.sessions.get(&id).is_some_and(|p| p.fresh_proof
+                    && p.activity.connected()
+                    && p.credential.valid(&m, &s.floors, now)),
             "BP session expired"
         );
         let (publisher, cert) = match &packet {
@@ -759,10 +942,19 @@ impl Service {
         };
         match packet {
             PrivatePacket::Key(k) => {
-                if s.keys
-                    .get(&k.producer)
-                    .is_some_and(|e| e.packet.body == k.body && e.packet.auth == k.auth)
+                if let Some(cached) = s.keys.get(&k.producer)
+                    && cached.packet.body == k.body
+                    && cached.packet.auth == k.auth
                 {
+                    if cached.packet.expires_at_ms > now
+                        && cached.credential.valid(&m, &s.floors, now)
+                    {
+                        let key = cached.key;
+                        let serial = s.dispatch.serial;
+                        if let Some(peer) = s.sessions.get_mut(&id) {
+                            peer.observe_recipient_key(key, k.auth.cert(), serial);
+                        }
+                    }
                     return Ok(());
                 }
                 let key = k.verify(&self.chain, now, authorize)?;
@@ -786,6 +978,10 @@ impl Service {
                             || (key == old.key && k.issued_at_ms > old.packet.issued_at_ms),
                         "stale signed peering key"
                     );
+                }
+                let serial = s.dispatch.serial;
+                if let Some(peer) = s.sessions.get_mut(&id) {
+                    peer.observe_recipient_key(key, cert, serial);
                 }
                 s.keys.insert(
                     key.producer,
@@ -884,7 +1080,49 @@ impl Service {
         let now = now_ms();
         let m = self.membership.borrow().clone();
         let mut s = self.mutate();
-        if self.verify_local(&mut s, &m, now).is_err() {
+        // Preserve only previously admitted credentials through a bounded handover.
+        // Never run publication, renewal, or endpoint work on the retained view.
+        if m.held_at(Instant::now(), now)
+            && s.local_authority
+                .as_ref()
+                .is_some_and(|a| m.holds_credential(s.identity.cert(), a, &s.floors, now))
+        {
+            let State {
+                sessions, floors, ..
+            } = &mut *s;
+            let current = self.membership.borrow();
+            if !Arc::ptr_eq(&current, &m) {
+                return Ok(());
+            }
+            sessions.retain(|_, peer| {
+                let keep = peer.activity.connected()
+                    && m.holds_credential(
+                        &peer.credential.cert,
+                        &peer.credential.authority,
+                        floors,
+                        now,
+                    );
+                if keep {
+                    peer.dispatch_cursor = 0;
+                } else {
+                    peer.revoke();
+                }
+                keep
+            });
+            return Ok(());
+        }
+        if self.verify_local(&mut s, &m, now, true).is_err() {
+            // Verification can straddle a completed switch. Revoke only against
+            // the exact current view, under its short writer-publication fence.
+            let current = self.membership.borrow();
+            if !Arc::ptr_eq(&current, &m)
+                || (m.held_at(Instant::now(), now)
+                    && s.local_authority
+                        .as_ref()
+                        .is_some_and(|a| m.holds_credential(s.identity.cert(), a, &s.floors, now)))
+            {
+                return Ok(());
+            }
             for (_, session) in std::mem::take(&mut s.sessions) {
                 session.revoke();
             }
@@ -897,6 +1135,53 @@ impl Service {
             s.dirty = true;
             return Ok(());
         }
+        if !m.fresh_at(now) {
+            // Only explicitly configured recovery links can outlive a stale local tip.
+            // No stale certificate can publish, supply an endpoint or raise a journal floor.
+            let current = self.membership.borrow();
+            if !Arc::ptr_eq(&current, &m) || m.held_at(Instant::now(), now) {
+                return Ok(());
+            }
+            let floors = s.floors.clone();
+            s.sessions.retain(|_, p| {
+                let keep = p.allow_stale
+                    && p.activity.connected()
+                    && p.credential.sync_valid(&m, &floors, now);
+                if keep {
+                    p.fresh_proof = false;
+                    p.dispatch_cursor = 0;
+                } else {
+                    p.revoke();
+                }
+                keep
+            });
+            s.rotate_at = 0;
+            s.dirty = true;
+            return Ok(());
+        }
+        // Recheck the exact authority that authenticated each recovery session before allowing
+        // endpoint traffic. Record higher issuer-signed floors only on the fresh canonical chain.
+        let recovered: Vec<_> = s
+            .sessions
+            .iter()
+            .filter(|(_, p)| {
+                !p.fresh_proof && p.activity.connected() && p.credential.valid(&m, &s.floors, now)
+            })
+            .map(|(&id, p)| (id, p.credential.cert.clone()))
+            .collect();
+        for (id, cert) in recovered {
+            if cert.cert_seq < s.floors.get(&cert.producer).copied().unwrap_or(0) {
+                continue;
+            }
+            ensure!(
+                m.fresh_at(now_ms()),
+                "canonical BP authority changed during catch-up"
+            );
+            self.note_floor(&mut s, &cert)?;
+            if let Some(p) = s.sessions.get_mut(&id) {
+                p.fresh_proof = true;
+            }
+        }
         if s.membership != Some(m.epoch) {
             if s.membership.is_some() {
                 s.rotate_at = 0;
@@ -907,13 +1192,19 @@ impl Service {
             s.local_envelope = None;
         }
         let floors = s.floors.clone();
-        s.sessions.retain(|_, p| {
-            let keep = p.activity.connected() && p.credential.valid(&m, &floors, now);
-            if !keep {
-                p.revoke();
+        {
+            let current = self.membership.borrow();
+            if !Arc::ptr_eq(&current, &m) || !m.fresh_at(now_ms()) {
+                return Ok(());
             }
-            keep
-        });
+            s.sessions.retain(|_, p| {
+                let keep = p.activity.connected() && p.credential.valid(&m, &floors, now);
+                if !keep {
+                    p.revoke();
+                }
+                keep
+            });
+        }
         let local_cert = s.identity.cert().clone();
         self.note_floor(&mut s, &local_cert)?;
         if !self.cfg.peering.enabled {
@@ -999,11 +1290,26 @@ impl Service {
         s.dirty = false;
         Ok(())
     }
-    pub(super) fn reconcile_view(&self) -> View {
+    pub(super) fn fork_hold(&self) -> bool {
+        self.membership.borrow().held_at(Instant::now(), now_ms())
+    }
+    pub(super) fn reconcile_view_if_ready(&self) -> Option<View> {
         let m = self.membership.borrow().clone();
+        if m.held_at(Instant::now(), now_ms()) {
+            return None;
+        }
+        let view = self.reconcile_for_membership(&m);
+        (Arc::ptr_eq(&m, &self.membership.borrow()) && !m.held_at(Instant::now(), now_ms()))
+            .then_some(view)
+    }
+    #[cfg(test)]
+    fn reconcile_view(&self) -> View {
+        self.reconcile_view_if_ready().unwrap_or_default()
+    }
+    fn reconcile_for_membership(&self, m: &Membership) -> View {
         let s = self.admission.borrow().clone();
         let now = now_ms();
-        if !s.local_valid(&m, now) {
+        if !s.local_valid(m, now) {
             return View::default();
         }
         let mut active = m.names();
@@ -1014,7 +1320,7 @@ impl Service {
             .iter()
             .filter(|(_, p)| {
                 p.membership_epoch == m.epoch
-                    && p.credential.valid(&m, &s.floors, now)
+                    && p.credential.valid(m, &s.floors, now)
                     && p.expires_at > now
             })
             .filter_map(|(&n, p)| Some((n, p.opened.clone()?)))
@@ -1022,14 +1328,14 @@ impl Service {
         let healthy = s
             .sessions
             .values()
-            .filter(|p| p.activity.healthy() && p.credential.valid(&m, &s.floors, now))
+            .filter(|p| p.activity.healthy() && p.credential.valid(m, &s.floors, now))
             .filter_map(|p| Some((p.credential.cert.producer, p.endpoint.clone()?)))
             .collect();
         View {
             refresh_leases: s
                 .endpoint_leases
                 .iter()
-                .filter(|(_, lease)| lease.valid(&m, &s.floors, now))
+                .filter(|(_, lease)| lease.valid(m, &s.floors, now))
                 .map(|(&name, _)| name)
                 .collect(),
             active,
@@ -1041,12 +1347,13 @@ impl Service {
         let m = self.membership.borrow().clone();
         let s = self.admission.borrow().clone();
         let now = now_ms();
-        let sessions = s.sessions.values().filter(|p| {
-            s.local_valid(&m, now)
-                && p.activity.connected()
-                && p.credential.valid(&m, &s.floors, now)
-        });
-        serde_json::json!({"enabled":true,"verified_sessions":sessions.clone().count(),
+        let sessions = s.sessions.iter().filter(|(id, _)| s.current(**id, &m, now));
+        let sync_only = sessions
+            .clone()
+            .filter(|(id, _)| !s.private_current(**id, &m, now))
+            .count();
+        let sessions = sessions.map(|(_, session)| session);
+        serde_json::json!({"enabled":true,"verified_sessions":sessions.clone().count(),"block_sync_only_sessions":sync_only,
             "dynamic_peers":sessions.clone().filter(|p|p.activity.healthy() && p.endpoint.as_ref().is_some_and(|e|!self.pinned.contains(e))).count(),
             "healthy_outbound":sessions.filter(|p|p.activity.healthy() && p.endpoint.is_some()).count(),
             "accepted_envelopes":s.accepted,"announcements":s.publications.values().filter(|p|p.opened.is_some()).count(),
@@ -1063,19 +1370,19 @@ impl BpTransport for Service {
     fn timeout(&self) -> Duration {
         Duration::from_secs(2)
     }
-    fn prove(&self, t: &AuthTranscript, now: u64) -> Result<AuthProof> {
+    fn prove(&self, t: &AuthTranscript, now: u64, allow_stale: bool) -> Result<AuthProof> {
         ensure!(t.chain_id == self.chain, "wrong BP authentication chain");
         let m = self.membership.borrow().clone();
         let mut s = self.mutate();
-        self.verify_local(&mut s, &m, now)?;
+        self.verify_local(&mut s, &m, now, allow_stale)?;
         let proof = s.identity.prove(t, s.key_epoch, s.key.public_key(), now)?;
         ensure!(
-            m.fresh_at(now_ms()),
+            (allow_stale && m.recoverable()) || m.fresh_at(now_ms()),
             "canonical BP authority changed while signing"
         );
         Ok(proof)
     }
-    fn verify(&self, t: &AuthTranscript, p: &AuthProof, now: u64) -> Result<()> {
+    fn verify(&self, t: &AuthTranscript, p: &AuthProof, now: u64, allow_stale: bool) -> Result<()> {
         ensure!(
             t.chain_id == self.chain && !self.denied(p.producer),
             "ineligible BP peer"
@@ -1087,14 +1394,19 @@ impl BpTransport for Service {
             "self peering credential"
         );
         let floor = s.floors.get(&p.producer).copied().unwrap_or(0);
-        m.verify(p.producer, |sched| p.verify(t, sched, now, floor))?;
+        verify_authority(&m, p.producer, allow_stale, |sched| {
+            p.verify(t, sched, now, floor)
+        })?;
         RecipientKey {
             producer: p.producer,
             key_epoch: p.key_epoch,
             peering_x25519_pk: p.peering_x25519_pk,
         }
         .validate_public_key()?;
-        self.note_floor(&mut s, p.auth.cert())
+        if m.fresh_at(now_ms()) {
+            self.note_floor(&mut s, p.auth.cert())?;
+        }
+        Ok(())
     }
     fn verified(
         &self,
@@ -1102,24 +1414,48 @@ impl BpTransport for Service {
         proof: &AuthProof,
         out: async_queue::Sender<Arc<PrivatePacket>>,
         endpoint: Option<&str>,
+        allow_stale: bool,
     ) -> Result<watch::Receiver<bool>> {
         let m = self.membership.borrow().clone();
         let now = now_ms();
         let mut s = self.mutate();
-        self.verify_local(&mut s, &m, now)?;
+        self.verify_local(&mut s, &m, now, allow_stale)?;
         let cert = proof.auth.cert();
         let floor = s.floors.get(&proof.producer).copied().unwrap_or(0);
-        let authority = m.verify(proof.producer, |p| cert.verify(&self.chain, p, now, floor))?;
+        let authority = verify_authority(&m, proof.producer, allow_stale, |p| {
+            cert.verify(&self.chain, p, now, floor)
+        })?;
         s.sessions.retain(|_, p| p.activity.connected());
         ensure!(
             s.sessions.len() < 256 && !s.sessions.contains_key(&id),
             "duplicate BP session or session capacity reached"
         );
+        let fresh_proof = m.fresh_at(now_ms());
+        ensure!(
+            fresh_proof || (allow_stale && m.recoverable()),
+            "BP authentication view changed"
+        );
+        if fresh_proof {
+            self.note_floor(&mut s, cert)?;
+        }
+        if !fresh_proof && self.cfg.peering.enabled {
+            // The peer may send its roster before this socket can accept it. Advertise a
+            // new key on catch-up even if no stale worker tick occurred after admitting it.
+            s.rotate_at = 0;
+        }
         let (valid, rx) = watch::channel(true);
         s.sessions.insert(
             id,
             Session {
+                allow_stale,
+                fresh_proof,
                 dispatch_cursor: 0,
+                replay: CacheReplay::default(),
+                observed_key: (
+                    cert.revoked_before_seq,
+                    proof.key_epoch,
+                    proof.peering_x25519_pk,
+                ),
                 credential: Credential {
                     cert: cert.clone(),
                     authority,
@@ -1138,11 +1474,35 @@ impl BpTransport for Service {
         let now = now_ms();
         s.current(id, &m, now)
     }
+    fn private_current(&self, id: u64) -> bool {
+        let m = self.membership.borrow().clone();
+        self.admission.borrow().private_current(id, &m, now_ms())
+    }
+    fn temporarily_suspended(&self, id: u64) -> bool {
+        let m = self.membership.borrow().clone();
+        let now = now_ms();
+        if !m.held_at(Instant::now(), now) {
+            return false;
+        }
+        let s = self.admission.borrow();
+        s.local_authority
+            .as_ref()
+            .is_some_and(|a| m.holds_credential(&s.identity, a, &s.floors, now))
+            && s.sessions.get(&id).is_some_and(|p| {
+                p.activity.connected()
+                    && m.holds_credential(
+                        &p.credential.cert,
+                        &p.credential.authority,
+                        &s.floors,
+                        now,
+                    )
+            })
+    }
     fn permit_packet(&self, id: u64, packet: &PrivatePacket) -> bool {
         let m = self.membership.borrow().clone();
         let s = self.admission.borrow().clone();
         let now = now_ms();
-        if !self.cfg.peering.enabled || !s.current(id, &m, now) {
+        if !self.cfg.peering.enabled || !s.private_current(id, &m, now) {
             return false;
         }
         let cert = match packet {
@@ -1181,13 +1541,22 @@ impl BpTransport for Service {
         }
     }
     fn received(&self, id: u64, p: PrivatePacket) {
-        if self.cfg.peering.enabled {
+        if self.cfg.peering.enabled && self.private_current(id) {
             let _ = self.input.try_send((id, p));
         }
     }
     fn set_healthy(&self, id: u64, healthy: bool) {
-        if let Some(p) = self.admission.borrow().sessions.get(&id) {
-            p.activity.set_healthy(healthy);
+        let m = self.membership.borrow();
+        let now = now_ms();
+        // Hold attach/pong/miss health decisions on a single completed authority view.
+        // A bounded switch itself is not evidence of a missed or recovered peer.
+        if m.held_at(Instant::now(), now) {
+            return;
+        }
+        let admission = self.admission.borrow();
+        if let Some(p) = admission.sessions.get(&id) {
+            p.activity
+                .set_healthy(healthy && admission.private_current(id, &m, now));
         }
     }
     fn disconnected(&self, id: u64) {
@@ -1303,10 +1672,10 @@ mod tests {
                 now_ms(),
             )
             .unwrap();
-        svc.verify(&t, &proof, now_ms()).unwrap();
+        svc.verify(&t, &proof, now_ms(), false).unwrap();
         let (out, _packets) = async_queue::channel(16);
         let _valid = svc
-            .verified(10, &proof, out, Some("sentry.example.test:9876"))
+            .verified(10, &proof, out, Some("sentry.example.test:9876"), false)
             .unwrap();
         svc.tick().unwrap();
         let packet = PrivatePacket::Key(svc.state.lock().unwrap().local_key.clone().unwrap());
@@ -1369,9 +1738,9 @@ mod tests {
                 now_ms(),
             )
             .unwrap();
-        svc.verify(&t, &proof, now_ms()).unwrap();
+        svc.verify(&t, &proof, now_ms(), false).unwrap();
         let (out, _packets) = async_queue::channel(16);
-        let _valid = svc.verified(10, &proof, out, None).unwrap();
+        let _valid = svc.verified(10, &proof, out, None, false).unwrap();
         svc.tick().unwrap();
         let ours = {
             let s = svc.state.lock().unwrap();
@@ -1410,6 +1779,30 @@ mod tests {
     }
 
     #[test]
+    fn cache_replay_coalesces_rotations_without_interrupting_a_slow_scan() {
+        let mut dispatch = Dispatch::default();
+        for n in 1..=21 {
+            dispatch.publish(CachedRecord::Key(Name(n)), None);
+        }
+        let now = Instant::now();
+        let mut cursor = 16;
+        let mut replay = CacheReplay::default();
+        replay.request(21);
+        dispatch.publish(CachedRecord::Envelope(Name(1)), None);
+        replay.request(22);
+        replay.start_if_ready(&mut cursor, &dispatch, now);
+        assert_eq!(cursor, 16);
+        cursor = 21;
+        replay.start_if_ready(&mut cursor, &dispatch, now);
+        assert_eq!(cursor, 0);
+        cursor = 22;
+        replay.request(22);
+        replay.start_if_ready(&mut cursor, &dispatch, now + Duration::from_secs(29));
+        assert_eq!(cursor, 22);
+        replay.start_if_ready(&mut cursor, &dispatch, now + Duration::from_secs(30));
+        assert_eq!(cursor, 0);
+    }
+    #[test]
     fn late_joiner_receives_a_full_roster_despite_a_slow_writer() {
         // The 21 publishers' 42 records exceed the real wire queue of 16 frames.
         let dir = tempfile::tempdir().unwrap();
@@ -1446,12 +1839,12 @@ mod tests {
                     now,
                 )
                 .unwrap();
-            svc.verify(&t, &proof, now).unwrap();
+            svc.verify(&t, &proof, now, false).unwrap();
             let (out, rx) = async_queue::channel(16);
-            svc.verified(id, &proof, out, None).unwrap();
-            rx
+            svc.verified(id, &proof, out, None, false).unwrap();
+            (rx, sentry)
         };
-        let mut source = attach(roster[0], 10);
+        let (mut source, _) = attach(roster[0], 10);
         let envelope = |signer: &SentryIdentity, seq| {
             let announcement = BpEndpointAnnouncement {
                 version: 1,
@@ -1482,7 +1875,7 @@ mod tests {
             svc.process(10, PrivatePacket::Envelope(envelope(&sentry, 1)))
                 .unwrap();
         }
-        let mut destination = attach(joiner, 20);
+        let (mut destination, joiner_identity) = attach(joiner, 20);
         svc.flush_pending();
         assert_eq!(destination.len(), 16);
         let hot = *roster.last().unwrap();
@@ -1520,6 +1913,102 @@ mod tests {
                 PrivatePacket::Envelope(e) => assert_eq!(e.publisher, Name(1)),
             }
         }
+
+        // The relay's copy alone must not request a replay. The first direct sighting of the
+        // recovering peer's rotated key reoffers the entire cache through the same bounded queue.
+        let key = RecipientKey {
+            producer: joiner,
+            key_epoch: 2,
+            peering_x25519_pk: LocalPeeringKey::generate().unwrap().public_key(),
+        };
+        let signed = SignedBpPeeringKey::sign(&CHAIN, 3, key, now, now + 60_000, |d| {
+            joiner_identity.sign(d)
+        })
+        .unwrap();
+        svc.process(10, PrivatePacket::Key(signed.clone())).unwrap();
+        svc.flush_pending();
+        assert!(destination.try_recv().is_err());
+        svc.process(20, PrivatePacket::Key(signed.clone())).unwrap();
+        svc.flush_pending();
+        let mut replayed_keys = BTreeSet::new();
+        let mut replayed_envelopes = BTreeSet::new();
+        while let Ok(packet) = destination.try_recv() {
+            match &*packet {
+                PrivatePacket::Key(k) if k.producer != Name(1) => {
+                    assert_eq!(k.ttl, 2);
+                    assert!(replayed_keys.insert(k.producer));
+                }
+                PrivatePacket::Envelope(e) if e.publisher != Name(1) => {
+                    assert_eq!(e.ttl, 2);
+                    assert!(replayed_envelopes.insert(e.publisher));
+                }
+                _ => {}
+            }
+            svc.flush_pending();
+        }
+        assert_eq!(replayed_keys, keys);
+        assert_eq!(replayed_envelopes, keys);
+        svc.process(20, PrivatePacket::Key(signed)).unwrap();
+        let refresh = SignedBpPeeringKey::sign(&CHAIN, 3, key, now + 1, now + 60_001, |d| {
+            joiner_identity.sign(d)
+        })
+        .unwrap();
+        svc.process(20, PrivatePacket::Key(refresh)).unwrap();
+        assert!(
+            svc.state.lock().unwrap().sessions[&20]
+                .replay
+                .through
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stale_seed_floors_take_effect_only_after_its_exact_issuer_is_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, remote, retired) = (issuer(0x11), issuer(0x24), issuer(0x35));
+        let (_, cert, key) = identity(dir.path(), Name(1), &local, 1, 0);
+        let (retired_sentry, _, _) = identity(dir.path(), Name(2), &retired, 40, 40);
+        let (current_sentry, _, _) = identity(dir.path(), Name(3), &remote, 4, 4);
+        let svc =
+            Service::start(opts(cert, key, true), CHAIN, dir.path(), &[], Weak::new()).unwrap();
+        let mut schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![
+                authority(Name(1), &local),
+                authority(Name(2), &retired),
+                authority(Name(3), &remote),
+            ],
+        };
+        let now = now_ms();
+        svc.set_canonical_schedule(&schedule, None, now - MAX_CANONICAL_HEAD_AGE_MS - 1000);
+        let t = transcript();
+        assert!(svc.prove(&t, now, false).is_err());
+        svc.prove(&t, now, true).unwrap();
+        let key = LocalPeeringKey::generate().unwrap();
+        let mut links = Vec::new();
+        for (id, peer) in [(10, &retired_sentry), (11, &current_sentry)] {
+            let proof = peer.prove(&t, 1, key.public_key(), now).unwrap();
+            assert!(svc.verify(&t, &proof, now, false).is_err());
+            svc.verify(&t, &proof, now, true).unwrap();
+            let (out, _packets) = async_queue::channel(16);
+            links.push(svc.verified(id, &proof, out, None, true).unwrap());
+            assert!(svc.current(id));
+            assert!(!svc.private_current(id));
+            assert_eq!(svc.store.lock().unwrap().floor(proof.producer), 0);
+        }
+        svc.tick().unwrap();
+        assert_eq!(svc.snapshot()["block_sync_only_sessions"], 2);
+        schedule.producers[1] = authority(Name(2), &remote);
+        schedule.version += 1;
+        svc.set_canonical_schedule(&schedule, None, now_ms());
+        svc.tick().unwrap();
+        assert!(!svc.current(10));
+        assert!(!*links[0].borrow());
+        assert_eq!(svc.store.lock().unwrap().floor(Name(2)), 0);
+        assert!(svc.private_current(11));
+        assert!(*links[1].borrow());
+        assert_eq!(svc.store.lock().unwrap().floor(Name(3)), 4);
+        assert_eq!(svc.snapshot()["block_sync_only_sessions"], 0);
     }
 
     #[test]
@@ -1544,19 +2033,19 @@ mod tests {
         let ephemeral = LocalPeeringKey::generate().unwrap();
         let now = now_ms();
         let proof = sentry.prove(&t, 1, ephemeral.public_key(), now).unwrap();
-        svc.verify(&t, &proof, now).unwrap();
+        svc.verify(&t, &proof, now, false).unwrap();
         let (out, mut packets) = async_queue::channel(8);
-        let connected = svc.verified(10, &proof, out, None).unwrap();
+        let connected = svc.verified(10, &proof, out, None, false).unwrap();
         assert!(svc.current(10));
         svc.tick().unwrap();
         assert!(packets.try_recv().is_err());
         assert_eq!(svc.snapshot()["encrypted_peering"], false);
         let (new, _, _) = identity(dir.path(), Name(2), &remote, 6, 6);
         let replacement = new.prove(&t, 2, ephemeral.public_key(), now).unwrap();
-        svc.verify(&t, &replacement, now).unwrap();
+        svc.verify(&t, &replacement, now, false).unwrap();
         assert!(!*connected.borrow());
         assert!(!svc.current(10));
-        assert!(svc.verify(&t, &proof, now).is_err());
+        assert!(svc.verify(&t, &proof, now, false).is_err());
         assert_eq!(svc.store.lock().unwrap().floor(Name(2)), 6);
     }
 
@@ -1578,14 +2067,14 @@ mod tests {
         };
         let now = now_ms();
         let t = transcript();
-        assert!(svc.prove(&t, now).is_err());
+        assert!(svc.prove(&t, now, false).is_err());
         svc.set_canonical_schedule(&active, None, now - MAX_CANONICAL_HEAD_AGE_MS - 1);
-        assert!(svc.prove(&t, now).is_err());
+        assert!(svc.prove(&t, now, false).is_err());
         let far_future = now + MAX_FUTURE_HEAD_MS + 10_000;
         svc.set_canonical_schedule(&active, None, far_future);
         assert!(!svc.membership.borrow().fresh_at(far_future));
         svc.set_canonical_schedule(&active, None, now);
-        assert!(svc.prove(&t, now).is_ok());
+        assert!(svc.prove(&t, now, false).is_ok());
         let old = svc.membership.borrow().clone();
         assert!(old.fresh_at(now + MAX_CANONICAL_HEAD_AGE_MS));
         assert!(!old.fresh_at(now + MAX_CANONICAL_HEAD_AGE_MS + 1));
@@ -1593,17 +2082,72 @@ mod tests {
         let transition = svc.begin_canonical_fork();
         assert!(!old.fresh_at(now));
         svc.set_canonical_schedule(&active, None, now);
-        assert!(svc.prove(&t, now).is_err());
+        assert!(svc.prove(&t, now, false).is_err());
         drop(transition);
-        assert!(svc.prove(&t, now).is_err());
+        assert!(svc.prove(&t, now, false).is_err());
         svc.set_canonical_schedule(&replacement, None, now);
-        assert!(svc.prove(&t, now).is_err());
+        assert!(svc.prove(&t, now, false).is_err());
         // An independently restored canonical branch can authorize the same producer
         // again without reviving readers from before the transition.
         svc.suspend_if_authority_changed(&active, None);
         svc.set_canonical_schedule(&active, None, now_ms());
-        assert!(svc.prove(&t, now).is_ok());
+        assert!(svc.prove(&t, now, false).is_ok());
         assert!(!old.fresh_at(now));
+    }
+
+    #[test]
+    fn bounded_nested_fork_holds_authenticated_sockets_across_tick_without_private_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = issuer(0x11);
+        let remote = issuer(0x24);
+        let (_, cert, key) = identity(dir.path(), Name(1), &local, 1, 0);
+        let (sentry, _, _) = identity(dir.path(), Name(2), &remote, 1, 0);
+        let svc =
+            Service::start(opts(cert, key, true), CHAIN, dir.path(), &[], Weak::new()).unwrap();
+        let mut active = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![authority(Name(1), &local), authority(Name(2), &remote)],
+        };
+        let now = now_ms();
+        svc.set_canonical_schedule(&active, None, now);
+        let t = transcript();
+        let ephemeral = LocalPeeringKey::generate().unwrap();
+        let proof = sentry.prove(&t, 1, ephemeral.public_key(), now).unwrap();
+        svc.verify(&t, &proof, now, false).unwrap();
+        let (out, _packets) = async_queue::channel(8);
+        let alive = svc.verified(10, &proof, out, None, false).unwrap();
+        svc.tick().unwrap();
+        let packet = PrivatePacket::Key(svc.state.lock().unwrap().local_key.clone().unwrap());
+        assert!(svc.permit_packet(10, &packet));
+        let old = svc.membership.borrow().clone();
+        let transition = svc.begin_canonical_fork();
+        let nested = svc.begin_canonical_fork();
+        let end = *old.hold_until.get().unwrap();
+        assert!(!old.held_at(end, now));
+        assert!(!old.held_at(
+            end - Duration::from_millis(1),
+            now + MAX_CANONICAL_HEAD_AGE_MS + 1
+        ));
+        assert!(svc.temporarily_suspended(10));
+        assert!(!svc.temporarily_suspended(11));
+        assert!(svc.reconcile_view_if_ready().is_none());
+        assert!(svc.prove(&t, now, true).is_err());
+        assert!(!svc.permit_packet(10, &packet));
+        svc.tick().unwrap();
+        assert!(*alive.borrow());
+        nested.finish(|| panic!("nested replay published an intermediate schedule"));
+        assert!(svc.temporarily_suspended(10));
+        transition.finish(|| svc.set_canonical_schedule(&active, None, now_ms()));
+        assert!(!svc.temporarily_suspended(10));
+        assert!(svc.current(10));
+        assert!(svc.permit_packet(10, &packet));
+        let transition = svc.begin_canonical_fork();
+        active.producers.pop();
+        transition.finish(|| svc.set_canonical_schedule(&active, None, now_ms()));
+        assert!(!svc.current(10));
+        assert!(!svc.temporarily_suspended(10));
+        svc.tick().unwrap();
+        assert!(!*alive.borrow());
     }
 
     #[test]
@@ -1624,9 +2168,9 @@ mod tests {
         let now = now_ms();
         let pk = LocalPeeringKey::generate().unwrap().public_key();
         let proof = sentry.prove(&t, 1, pk, now).unwrap();
-        svc.verify(&t, &proof, now).unwrap();
+        svc.verify(&t, &proof, now, false).unwrap();
         let (out, _rx) = async_queue::channel(8);
-        let connected = svc.verified(10, &proof, out, None).unwrap();
+        let connected = svc.verified(10, &proof, out, None, false).unwrap();
         svc.tick().unwrap();
         let k = svc.state.lock().unwrap().local_key.clone().unwrap();
         assert!(svc.permit_packet(10, &PrivatePacket::Key(k.clone())));
@@ -1666,9 +2210,9 @@ mod tests {
         let proof = courier
             .prove(&transcript(), 1, ephemeral.public_key(), now)
             .unwrap();
-        svc.verify(&transcript(), &proof, now).unwrap();
+        svc.verify(&transcript(), &proof, now, false).unwrap();
         let (out, _rx) = async_queue::channel(16);
-        let _live = svc.verified(41, &proof, out, None).unwrap();
+        let _live = svc.verified(41, &proof, out, None, false).unwrap();
         let local_recipient = || {
             let s = svc.state.lock().unwrap();
             RecipientKey {

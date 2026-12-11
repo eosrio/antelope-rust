@@ -4542,11 +4542,15 @@ async fn handle_peer_connection(
                     continue;
                 }
                 frame = topology_out.next_frame() => {
+                    if !bp_output.allows_ordinary_frame(&frame.bytes) {continue;}
                     if write_frame_timed(&mut writer, &frame.bytes, write_timeout).await.is_err() { break; }
                     continue;
                 }
             };
 
+            if !bp_output.allows_ordinary_frame(frame.as_bytes()) {
+                continue;
+            }
             // The frame (and its queue charge) is released once written.
             if write_frame_timed(&mut writer, frame.as_bytes(), write_timeout)
                 .await
@@ -4734,7 +4738,7 @@ async fn handle_peer_connection(
 
         // Every report pays the ordinary peer message charge above. Negotiated
         // sessions additionally apply their independent topology-specific bucket.
-        if tag == Some(8) && bp_link.blocks_only() {
+        if (tag == Some(8) && bp_link.blocks_only()) || bp_link.suppress_during_sync(tag) {
             continue;
         }
         if tag == Some(16) {

@@ -12516,9 +12516,12 @@ fn execute_branch_switch<B: FinalizedBackend>(
                 let start_idx = pop_count.saturating_sub(popped_actual);
                 replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch[start_idx..]);
                 ctx.fork_tree.remove_branch(&block_id);
-                drop(bp_transition);
-                if ctx.ctrl.head().block_id == old_head_id {
-                    publish_canonical_bp_authority(ctx);
+                if let Some(guard) = bp_transition {
+                    guard.finish(|| {
+                        if ctx.ctrl.head().block_id == old_head_id {
+                            publish_canonical_bp_authority(ctx);
+                        }
+                    });
                 }
                 return Err(LocalApplyError(
                     "failed popping reversible canonical branch during fork switch".to_owned(),
@@ -12701,8 +12704,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
             }
             ctx.fork_tree.remove_branch(&prune_id);
         }
-        drop(bp_transition);
-        publish_canonical_bp_authority(ctx);
+        if let Some(guard) = bp_transition {
+            guard.finish(|| publish_canonical_bp_authority(ctx));
+        }
         return Err(err);
     }
 
@@ -12766,8 +12770,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
         ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
     }
 
-    drop(bp_transition);
-    publish_canonical_bp_authority(ctx);
+    if let Some(guard) = bp_transition {
+        guard.finish(|| publish_canonical_bp_authority(ctx));
+    }
     Ok(WriterBlockApplyResult {
         outcome: last_outcome.expect("non-empty apply_branch produced outcome"),
         applied_block_id: block_id,
@@ -15537,6 +15542,7 @@ async fn run_outbound_p2p_session(
                 },
                 frame = consensus_rx.recv(), if consensus_open => match frame {
                     Some(frame) => {
+                        if !bp_output.allows_ordinary_frame(frame.as_bytes()) {continue;}
                         if tx_half.send_raw_frame(frame.as_bytes(), timeout).await.is_err() {
                             break;
                         }
@@ -15553,6 +15559,7 @@ async fn run_outbound_p2p_session(
                 },
                 frame = txq_rx.recv(), if tx_open => match frame {
                     Some(frame) => {
+                        if !bp_output.allows_ordinary_frame(frame.as_bytes()) {continue;}
                         if tx_half.send_raw_frame(frame.as_bytes(), timeout).await.is_err() {
                             break;
                         }
@@ -15563,6 +15570,7 @@ async fn run_outbound_p2p_session(
                     if tx_half.send_raw_frame(&frame, timeout).await.is_err() { break; }
                 }
                 frame = topology_out.next_frame() => {
+                    if !bp_output.allows_ordinary_frame(&frame.bytes) {continue;}
                     if tx_half.send_raw_frame(&frame.bytes, timeout).await.is_err() { break; }
                 }
             }
@@ -16269,7 +16277,9 @@ async fn run_outbound_p2p_session(
 
         // The body starts after the tag as it was actually encoded (never at a fixed offset).
         let peeked = NetMessage::peek_payload_tag(&raw_payload);
-        if mesh_suppresses_tx && matches!(peeked, Some((8, _))) {
+        if (mesh_suppresses_tx && matches!(peeked, Some((8, _))))
+            || bp_link.suppress_during_sync(peeked.map(|(tag, _)| tag))
+        {
             continue;
         }
         if matches!(peeked, Some((16, _))) {

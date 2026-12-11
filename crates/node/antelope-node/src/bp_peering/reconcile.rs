@@ -231,7 +231,7 @@ pub(crate) async fn reconcile(
     let mut next_rotation = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while !*shutdown.borrow() {
+    'ticks: while !*shutdown.borrow() {
         tokio::select! {
             biased;
             changed = shutdown.changed() => {if changed.is_err() || *shutdown.borrow() {break;} continue;}
@@ -239,8 +239,14 @@ pub(crate) async fn reconcile(
         }
         let now = Instant::now();
         let wall = now_ms();
-        let view = service.reconcile_view();
+        let Some(view) = service.reconcile_view_if_ready() else {
+            // A short writer-owned hold protects existing primaries until the fork is settled.
+            continue;
+        };
         sessions.retain(|name, state| {
+            if service.fork_hold() {
+                return true;
+            }
             let migrating = state.primary.is_some() && state.probe.is_some();
             let retain = !policy.denied_producers.contains(name)
                 && state.observe(&view, *name, cfg, now, wall);
@@ -260,6 +266,9 @@ pub(crate) async fn reconcile(
         let split = ordered.partition_point(|name| *name <= last_selected);
         ordered.rotate_left(split);
         for producer in ordered {
+            if service.fork_hold() {
+                continue 'ticks;
+            }
             if policy.denied_producers.contains(&producer) {
                 continue;
             }
@@ -310,6 +319,17 @@ pub(crate) async fn reconcile(
                 _ = shutdown.changed() => return,
                 resolved = policy.resolve(endpoint) => resolved,
             };
+            // DNS can outlive the old canonical head. Recheck before changing a primary,
+            // advancing the endpoint cursor, or handing a concrete address to a dial task.
+            let Some(fresh) = service.reconcile_view_if_ready() else {
+                continue 'ticks;
+            };
+            if *shutdown.borrow()
+                || !fresh.active.contains(&producer)
+                || announcement(&fresh, producer, now_ms()) != Some(ann)
+            {
+                continue 'ticks;
+            }
             state.next_check = Some(now + Duration::from_secs(1));
             let Ok(addrs) = resolved else {
                 state.endpoint_index = (state.endpoint_index + 1) % eligible.len();
@@ -351,15 +371,8 @@ pub(crate) async fn reconcile(
             {
                 break;
             }
-            // DNS may have yielded. Recheck membership, signature cache/sequence, TTL, and shutdown
-            // immediately before handing the transport the concrete (never DNS) socket address.
-            let fresh = service.reconcile_view();
-            if *shutdown.borrow()
-                || !fresh.active.contains(&producer)
-                || !announcement(&fresh, producer, now_ms())
-                    .is_some_and(|current| current.seq == ann.seq && current == ann)
-            {
-                break;
+            if service.fork_hold() {
+                continue 'ticks;
             }
             let (cancel, rx) = watch::channel(false);
             let task = spawn(
