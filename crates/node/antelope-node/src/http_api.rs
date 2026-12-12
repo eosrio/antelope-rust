@@ -448,6 +448,8 @@ pub enum SpringRpcError {
     TxDuplicate(String),
     /// `3040011` (`tx_not_found`, HTTP `500`) — requested transaction could not be found.
     TxNotFound(String),
+    /// `3040012` (`too_many_tx_at_once`, HTTP `500`) — `push_transactions` batch is over 1000.
+    TooManyTxAtOnce(String),
     /// `3050000` (`action_validate_exception`, HTTP `500`) — general action/contract execution validation error.
     ActionValidateException(String),
     /// `3050001` (`account_name_exists_exception`, HTTP `500`) — account name already exists.
@@ -525,6 +527,7 @@ impl SpringRpcError {
             Self::InvalidRefBlockException(_) => 3_040_007,
             Self::TxDuplicate(_) => 3_040_008,
             Self::TxNotFound(_) => 3_040_011,
+            Self::TooManyTxAtOnce(_) => 3_040_012,
             Self::ActionValidateException(_) => 3_050_000,
             Self::AccountNameExistsException(_) => 3_050_001,
             Self::EosioAssertMessageException(_) => 3_050_003,
@@ -572,6 +575,7 @@ impl SpringRpcError {
             Self::InvalidRefBlockException(_) => "invalid_ref_block_exception",
             Self::TxDuplicate(_) => "tx_duplicate",
             Self::TxNotFound(_) => "tx_not_found",
+            Self::TooManyTxAtOnce(_) => "too_many_tx_at_once",
             Self::ActionValidateException(_) => "action_validate_exception",
             Self::AccountNameExistsException(_) => "account_name_exists_exception",
             Self::EosioAssertMessageException(_) => "eosio_assert_message_exception",
@@ -621,6 +625,7 @@ impl SpringRpcError {
             Self::InvalidRefBlockException(_) => "Invalid Reference Block",
             Self::TxDuplicate(_) => "Duplicate transaction",
             Self::TxNotFound(_) => "The transaction can not be found",
+            Self::TooManyTxAtOnce(_) => "Pushing too many transactions at once",
             Self::ActionValidateException(_) => "Action validate exception",
             Self::AccountNameExistsException(_) => "Account name already exists",
             Self::EosioAssertMessageException(_) => "eosio_assert_message assertion failure",
@@ -683,6 +688,7 @@ impl SpringRpcError {
             | Self::TxExpTooFarException(_)
             | Self::InvalidRefBlockException(_)
             | Self::TxNotFound(_)
+            | Self::TooManyTxAtOnce(_)
             | Self::ActionValidateException(_)
             | Self::AccountNameExistsException(_)
             | Self::EosioAssertMessageException(_)
@@ -733,6 +739,7 @@ impl SpringRpcError {
             | Self::InvalidRefBlockException(m)
             | Self::TxDuplicate(m)
             | Self::TxNotFound(m)
+            | Self::TooManyTxAtOnce(m)
             | Self::ActionValidateException(m)
             | Self::AccountNameExistsException(m)
             | Self::EosioAssertMessageException(m)
@@ -1436,6 +1443,19 @@ pub struct ActivatedProtocolFeaturesResult {
     pub more: Option<u32>,
 }
 
+/// Consensus limits from `global_property_object` for `POST /v1/chain/get_consensus_parameters`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsensusParameters {
+    /// `global_property_object::configuration`.
+    pub chain_config: antelope_state::types::ChainConfig,
+    /// Spring renders `chain_config_v1` (with `max_action_return_value_size`) once
+    /// `ACTION_RETURN_VALUE` is active, and `chain_config_v0` before.
+    pub action_return_value_active: bool,
+    /// `global_property_object::wasm_configuration`, present once `CONFIGURABLE_WASM_LIMITS2`
+    /// is active.
+    pub wasm_config: Option<antelope_state::types::WasmConfig>,
+}
+
 /// Decoupled, `Send + Sync` chain query and transaction service powering [`HttpApiServer`].
 ///
 /// Chain queries execute inside `tokio::task::spawn_blocking` off the HTTP async reactor and
@@ -1646,6 +1666,14 @@ pub trait ChainApiService: Send + Sync + 'static {
     ) -> Result<TransactionTrace, ApiError> {
         Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
             "compute_transaction is not supported by this service".into(),
+        )))
+    }
+
+    /// Reads the chain and WASM consensus limits for `POST /v1/chain/get_consensus_parameters`.
+    /// The default reports the endpoint as unsupported.
+    fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
+        Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "get_consensus_parameters is not supported by this service".into(),
         )))
     }
 
@@ -2739,7 +2767,9 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_block_header",
     "/v1/chain/get_block_header_state",
     "/v1/chain/get_block_info",
+    "/v1/chain/get_code",
     "/v1/chain/get_code_hash",
+    "/v1/chain/get_consensus_parameters",
     "/v1/chain/get_currency_balance",
     "/v1/chain/get_currency_stats",
     "/v1/chain/get_finalizer_info",
@@ -2754,9 +2784,12 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_required_keys",
     "/v1/chain/get_table_by_scope",
     "/v1/chain/get_table_rows",
+    "/v1/chain/get_transaction_id",
     "/v1/chain/push_transaction",
+    "/v1/chain/push_transactions",
     "/v1/chain/send_read_only_transaction",
     "/v1/chain/send_transaction",
+    "/v1/chain/send_transaction2",
     "/v1/node/get_supported_apis",
 ];
 
@@ -2842,8 +2875,14 @@ fn dispatch_http_request_with_cancel(
         }
         "/v1/chain/get_raw_abi" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_raw_abi(service, body)),
+        "/v1/chain/get_code" => {
+            require_post(is_post, method, method_tag).and_then(|()| handle_get_code(service, body))
+        }
         "/v1/chain/get_code_hash" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_code_hash(service, body)),
+        "/v1/chain/get_consensus_parameters" => handle_get_consensus_parameters(service),
+        "/v1/chain/get_transaction_id" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_transaction_id(config, service, body, cancel)),
         "/v1/chain/get_raw_code_and_abi" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_raw_code_and_abi(service, body)),
         "/v1/chain/abi_json_to_bin" => require_post(is_post, method, method_tag)
@@ -2868,6 +2907,10 @@ fn dispatch_http_request_with_cancel(
             require_post(is_post, method, method_tag)
                 .and_then(|()| handle_push_transaction(config, service, body, false, 202, cancel))
         }
+        "/v1/chain/push_transactions" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_push_transactions(config, service, body, cancel)),
+        "/v1/chain/send_transaction2" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_send_transaction2(config, service, body, cancel)),
         // Spring registers it unconditionally and runs it as a `dry_run` transaction
         // (`chain_plugin.cpp:2602`, PRR-012).
         "/v1/chain/compute_transaction" => {
@@ -3783,16 +3826,24 @@ fn handle_get_abi(service: &dyn ChainApiService, body: &[u8]) -> Result<(u16, Va
     let mut out = Map::new();
     out.insert("account_name".into(), json!(account.to_string()));
     if !abi_bytes.is_empty() {
-        let abieos = Abieos::new();
-        let abi_json_str = abieos
-            .abi_bin_to_json(&abi_bytes)
-            .map_err(|e| ApiError::AbiError(format!("failed decoding ABI for '{account}': {e}")))?;
-        let abi_val: Value = serde_json::from_str(&abi_json_str).map_err(|e| {
-            ApiError::AbiError(format!("decoded ABI JSON for '{account}' invalid: {e}"))
-        })?;
-        out.insert("abi".into(), abi_val);
+        out.insert("abi".into(), abi_def_json(account, &abi_bytes)?);
     }
     Ok((200, Value::Object(out)))
+}
+
+/// Decodes a binary `abi_def` the way Spring renders it in `get_abi` / `get_code`: `abieos`
+/// leaves out the empty `abi_extensions` array, which Spring always includes.
+fn abi_def_json(account: Name, abi_bytes: &[u8]) -> Result<Value, ApiError> {
+    let abi_json_str = Abieos::new()
+        .abi_bin_to_json(abi_bytes)
+        .map_err(|e| ApiError::AbiError(format!("failed decoding ABI for '{account}': {e}")))?;
+    let mut abi: Value = serde_json::from_str(&abi_json_str).map_err(|e| {
+        ApiError::AbiError(format!("decoded ABI JSON for '{account}' invalid: {e}"))
+    })?;
+    if let Some(obj) = abi.as_object_mut() {
+        obj.entry("abi_extensions").or_insert_with(|| json!([]));
+    }
+    Ok(abi)
 }
 
 fn handle_get_raw_abi(
@@ -3863,6 +3914,70 @@ fn handle_get_raw_code_and_abi(
             "abi": BASE64_STANDARD.encode(&raw.abi),
         }),
     ))
+}
+
+/// `/v1/chain/get_code` (Spring `read_only::get_code`). Spring puts the WASM bytes in a JSON
+/// string and drops every byte that does not form valid UTF-8 (969 of the 17,367 bytes of
+/// `eosio.token` on Alcor Testnet), so its `wasm` cannot be decoded back. Here every byte maps
+/// to the code point of the same value: ASCII bytes match Spring and the code round-trips.
+/// `get_raw_code_and_abi` remains the byte-exact way to fetch code.
+fn handle_get_code(service: &dyn ChainApiService, body: &[u8]) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let account = parse_required_name(&params, "account_name")?;
+    let code_as_wasm = match params.get("code_as_wasm") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'code_as_wasm' must be a boolean".into(),
+            ));
+        }
+    };
+    let raw = service.get_raw_code_and_abi(account)?;
+    if !code_as_wasm {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "Returning WAST from get_code is no longer supported".into(),
+        )));
+    }
+    let code_hash = if raw.wasm.is_empty() {
+        Checksum256::ZERO
+    } else {
+        raw.code_hash
+    };
+    let mut out = Map::new();
+    out.insert("account_name".into(), json!(raw.account_name.to_string()));
+    out.insert("wast".into(), json!(""));
+    out.insert(
+        "wasm".into(),
+        json!(raw.wasm.iter().map(|&b| char::from(b)).collect::<String>()),
+    );
+    out.insert("code_hash".into(), json!(code_hash.to_string()));
+    if !raw.abi.is_empty() {
+        out.insert("abi".into(), abi_def_json(account, &raw.abi)?);
+    }
+    Ok((200, Value::Object(out)))
+}
+
+/// `/v1/chain/get_consensus_parameters` (Spring `read_only::get_consensus_parameters`).
+fn handle_get_consensus_parameters(
+    service: &dyn ChainApiService,
+) -> Result<(u16, Value), ApiError> {
+    let params = service.get_consensus_parameters()?;
+    let mut chain_config = serde_json::to_value(params.chain_config)
+        .map_err(|e| ApiError::Internal(format!("failed encoding chain_config: {e}")))?;
+    if !params.action_return_value_active
+        && let Some(obj) = chain_config.as_object_mut()
+    {
+        obj.remove("max_action_return_value_size");
+    }
+    let mut out = Map::new();
+    out.insert("chain_config".into(), chain_config);
+    if let Some(wasm_config) = params.wasm_config {
+        let wasm_config = serde_json::to_value(wasm_config)
+            .map_err(|e| ApiError::Internal(format!("failed encoding wasm_config: {e}")))?;
+        out.insert("wasm_config".into(), wasm_config);
+    }
+    Ok((200, Value::Object(out)))
 }
 
 fn handle_abi_json_to_bin(
@@ -4785,18 +4900,140 @@ fn handle_push_transaction(
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
+    let result = push_transaction_result(config, service, &params, read_only, cancel)?;
+    Ok((success_status, result))
+}
+
+fn ensure_submission_active(cancel: &AtomicBool) -> Result<(), ApiError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ApiError::Timeout(
+            "Transaction submission cancelled: the request exceeded its deadline".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Executes one transaction given in any `push_transaction` body form and answers
+/// `{transaction_id, processed}`.
+fn push_transaction_result(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    params: &Map<String, Value>,
+    read_only: bool,
+    cancel: &AtomicBool,
+) -> Result<Value, ApiError> {
+    ensure_submission_active(cancel)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let packed = parse_packed_transaction_params(&params, read_only, &mut abi_cache)?;
+    let packed = parse_packed_transaction_params(params, read_only, &mut abi_cache)?;
+    // Packed or hex-only input bypasses the ABI codec's cancellation checks.
+    ensure_submission_active(cancel)?;
     let trace = service.push_transaction(&packed, read_only)?;
     let timing = service.timing_spec();
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
-    Ok((
-        success_status,
-        json!({
-            "transaction_id": trace.id.to_string(),
-            "processed": processed,
-        }),
-    ))
+    Ok(json!({
+        "transaction_id": trace.id.to_string(),
+        "processed": processed,
+    }))
+}
+
+/// Spring `read_write::push_transactions` caps a batch at 1000 transactions.
+const MAX_PUSH_TRANSACTIONS: usize = 1000;
+
+/// `/v1/chain/push_transactions` (Spring `read_write::push_transactions`): pushes each
+/// transaction in order. A failed one does not stop the batch; its slot answers a zero
+/// `transaction_id` and `processed: {error}`, as in Spring. An empty batch answers `[]`, where
+/// Spring fails with `vector::_M_range_check`.
+fn handle_push_transactions(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    body: &[u8],
+    cancel: &AtomicBool,
+) -> Result<(u16, Value), ApiError> {
+    ensure_submission_active(cancel)?;
+    require_params_body(body)?;
+    let items: Vec<Value> = serde_json::from_slice(body).map_err(|e| {
+        ApiError::BadRequest(format!("push_transactions expects a JSON array: {e}"))
+    })?;
+    if items.len() > MAX_PUSH_TRANSACTIONS {
+        return Err(ApiError::Spring(SpringRpcError::TooManyTxAtOnce(
+            "Attempt to push too many transactions at once".into(),
+        )));
+    }
+    let mut results = Vec::with_capacity(items.len());
+    for item in &items {
+        let result = item
+            .as_object()
+            .ok_or_else(|| {
+                ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
+                    "each push_transactions entry must be a JSON object".into(),
+                ))
+            })
+            .and_then(|params| push_transaction_result(config, service, params, false, cancel));
+        // Cancellation belongs to the entire request. Ordinary per-transaction errors
+        // still occupy their respective slots, including execution timeouts.
+        ensure_submission_active(cancel)?;
+        results.push(result.unwrap_or_else(|e| {
+            json!({
+                "transaction_id": Checksum256::ZERO.to_string(),
+                "processed": { "error": e.to_string() },
+            })
+        }));
+    }
+    Ok((202, Value::Array(results)))
+}
+
+/// `/v1/chain/send_transaction2` (Spring `read_write::send_transaction2`):
+/// `{return_failure_trace, retry_trx, retry_trx_num_blocks, transaction}`. This node keeps no
+/// transaction retry queue, so `retry_trx = true` fails as on a Spring node with
+/// `transaction-retry-max-storage-size-gb = 0`. As with `compute_transaction`, a failed
+/// transaction answers the error rather than a failure trace.
+fn handle_send_transaction2(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    body: &[u8],
+    cancel: &AtomicBool,
+) -> Result<(u16, Value), ApiError> {
+    require_params_body(body)?;
+    let params = parse_json_object(body)?;
+    for flag in ["return_failure_trace", "retry_trx"] {
+        if !matches!(params.get(flag), None | Some(Value::Null | Value::Bool(_))) {
+            return Err(ApiError::BadRequest(format!("'{flag}' must be a boolean")));
+        }
+    }
+    if params.get("retry_trx").and_then(Value::as_bool) == Some(true) {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
+                .into(),
+        )));
+    }
+    let transaction = params
+        .get("transaction")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
+                "missing object field 'transaction'".into(),
+            ))
+        })?;
+    let result = push_transaction_result(config, service, transaction, false, cancel)?;
+    Ok((202, result))
+}
+
+/// `/v1/chain/get_transaction_id` (Spring `read_only::get_transaction_id`): the body is a
+/// transaction, and the answer its id as a JSON string. Action `data` may be hex or, unlike
+/// Spring, JSON decoded with the contract ABI.
+fn handle_get_transaction_id(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    body: &[u8],
+    cancel: &AtomicBool,
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let mut abi_cache = AbiCache::new(service, config, cancel);
+    let trx = parse_transaction_json(&Value::Object(params), &mut abi_cache)?;
+    let id = trx
+        .id()
+        .map_err(|e| ApiError::Internal(format!("compute transaction id failed: {e}")))?;
+    Ok((200, json!(id.to_string())))
 }
 
 /// `/v1/chain/compute_transaction` (Spring `read_only::compute_transaction`): the same
@@ -5959,6 +6196,25 @@ fn parse_signatures_field(
     }
 }
 
+/// Only an omitted header field defaults to zero. Coercing a malformed value to zero
+/// would silently change both the signed bytes and the transaction ID.
+fn transaction_header_uint<T: TryFrom<u64>>(
+    obj: &Map<String, Value>,
+    field: &str,
+) -> Result<T, ApiError> {
+    let value = match obj.get(field) {
+        None => Some(0),
+        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        Some(v) => v.as_u64(),
+    };
+    value.and_then(|v| T::try_from(v).ok()).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "'{field}' must be an unsigned decimal integer in range for {}",
+            std::any::type_name::<T>()
+        ))
+    })
+}
+
 fn parse_transaction_json(
     val: &Value,
     abi_cache: &mut AbiCache<'_>,
@@ -5979,47 +6235,21 @@ fn parse_transaction_json(
             ));
         }
     };
-    let ref_block_num = obj
-        .get("ref_block_num")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let ref_block_num = u16::try_from(ref_block_num)
-        .map_err(|_| ApiError::BadRequest("'ref_block_num' overflows u16".into()))?;
-    let ref_block_prefix = obj
-        .get("ref_block_prefix")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let ref_block_prefix = u32::try_from(ref_block_prefix)
-        .map_err(|_| ApiError::BadRequest("'ref_block_prefix' overflows u32".into()))?;
-    let max_net_usage_words = obj
-        .get("max_net_usage_words")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let max_net_usage_words = u32::try_from(max_net_usage_words)
-        .map_err(|_| ApiError::BadRequest("'max_net_usage_words' overflows u32".into()))?;
-    let max_cpu_usage_ms = obj
-        .get("max_cpu_usage_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let max_cpu_usage_ms = u8::try_from(max_cpu_usage_ms)
-        .map_err(|_| ApiError::BadRequest("'max_cpu_usage_ms' overflows u8".into()))?;
-    let delay_sec = obj.get("delay_sec").and_then(Value::as_u64).unwrap_or(0);
-    let delay_sec = u32::try_from(delay_sec)
-        .map_err(|_| ApiError::BadRequest("'delay_sec' overflows u32".into()))?;
+    let header = TransactionHeader {
+        expiration,
+        ref_block_num: transaction_header_uint(obj, "ref_block_num")?,
+        ref_block_prefix: transaction_header_uint(obj, "ref_block_prefix")?,
+        max_net_usage_words: VarUint32(transaction_header_uint(obj, "max_net_usage_words")?),
+        max_cpu_usage_ms: transaction_header_uint(obj, "max_cpu_usage_ms")?,
+        delay_sec: VarUint32(transaction_header_uint(obj, "delay_sec")?),
+    };
 
     let context_free_actions = parse_actions_array(obj.get("context_free_actions"), abi_cache)?;
     let actions = parse_actions_array(obj.get("actions"), abi_cache)?;
     let transaction_extensions = parse_extensions_opt(obj.get("transaction_extensions"))?;
 
     Ok(Transaction {
-        header: TransactionHeader {
-            expiration,
-            ref_block_num,
-            ref_block_prefix,
-            max_net_usage_words: VarUint32(max_net_usage_words),
-            max_cpu_usage_ms,
-            delay_sec: VarUint32(delay_sec),
-        },
+        header,
         context_free_actions,
         actions,
         transaction_extensions,
@@ -6969,6 +7199,21 @@ mod tests {
             })
         }
 
+        fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
+            Ok(ConsensusParameters {
+                chain_config: antelope_state::types::ChainConfig {
+                    max_block_net_usage: 1_048_576,
+                    max_action_return_value_size: 256,
+                    ..Default::default()
+                },
+                action_return_value_active: false,
+                wasm_config: Some(antelope_state::types::WasmConfig {
+                    max_pages: 528,
+                    ..Default::default()
+                }),
+            })
+        }
+
         fn get_table_rows_raw(
             &self,
             req: &TableRowsRequest,
@@ -7708,6 +7953,250 @@ mod tests {
             BASE_SUPPORTED_APIS.windows(2).all(|w| w[0] < w[1]),
             "BASE_SUPPORTED_APIS must stay strictly sorted"
         );
+    }
+
+    fn post_json(svc: &MockChainService, route: &str, body: &Value) -> (u16, Value) {
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let body = serde_json::to_vec(body).unwrap();
+        let (status, bytes) = dispatch_http_request(&cfg, svc, "POST", route, &body);
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{route}: {e}: {}", String::from_utf8_lossy(&bytes)));
+        (status, value)
+    }
+
+    fn sample_transfer_trx() -> Value {
+        json!({
+            "expiration": "2026-01-01T00:00:00",
+            "ref_block_num": 1,
+            "ref_block_prefix": 2,
+            "actions": [{
+                "account": "eosio.token",
+                "name": "transfer",
+                "authorization": [{ "actor": "alice", "permission": "active" }],
+                "data": { "from": "alice", "to": "bob", "quantity": "1.0000 TLOS", "memo": "" }
+            }]
+        })
+    }
+
+    #[test]
+    fn new_spring_routes_are_advertised() {
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let apis = supported_apis(&cfg);
+        for route in [
+            "/v1/chain/get_code",
+            "/v1/chain/get_consensus_parameters",
+            "/v1/chain/get_transaction_id",
+            "/v1/chain/push_transactions",
+            "/v1/chain/send_transaction2",
+        ] {
+            assert!(
+                apis.iter().any(|api| api == route),
+                "{route} not advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn get_abi_includes_abi_extensions_like_spring() {
+        let svc = MockChainService::new();
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/get_abi",
+            &json!({"account_name": "eosio.token"}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["abi"]["abi_extensions"], json!([]));
+    }
+
+    #[test]
+    fn get_code_returns_code_hash_wasm_and_abi() {
+        let svc = MockChainService::new();
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/get_code",
+            &json!({"account_name": "eosio.token"}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["account_name"], "eosio.token");
+        assert_eq!(body["wast"], "");
+        assert_eq!(body["wasm"], "\0asm\u{1}\0\0\0");
+        assert_eq!(
+            body["code_hash"],
+            Checksum256::from_bytes([0xab; 32]).to_string()
+        );
+        assert_eq!(body["abi"]["abi_extensions"], json!([]));
+        assert!(body["abi"]["actions"].is_array());
+
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/get_code",
+            &json!({"account_name": "eosio.token", "code_as_wasm": false}),
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"]["name"], "unsupported_feature");
+    }
+
+    #[test]
+    fn get_consensus_parameters_follows_activated_features() {
+        let svc = MockChainService::new();
+        let (status, body) = post_json(&svc, "/v1/chain/get_consensus_parameters", &json!({}));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["chain_config"]["max_block_net_usage"], 1_048_576);
+        // `ACTION_RETURN_VALUE` is inactive in the mock: Spring renders `chain_config_v0`.
+        assert!(
+            body["chain_config"]
+                .get("max_action_return_value_size")
+                .is_none()
+        );
+        assert_eq!(body["wasm_config"]["max_pages"], 528);
+    }
+
+    #[test]
+    fn get_transaction_id_matches_packed_transaction_id() {
+        let svc = MockChainService::new();
+        let trx = sample_transfer_trx();
+        let (status, body) = post_json(&svc, "/v1/chain/get_transaction_id", &trx);
+        assert_eq!(status, 200, "{body}");
+
+        let (_, pushed) = post_json(
+            &svc,
+            "/v1/chain/push_transaction",
+            &json!({"signatures": [], "transaction": trx}),
+        );
+        assert_eq!(body, pushed["transaction_id"]);
+    }
+
+    #[test]
+    fn get_transaction_id_preserves_decimal_header_strings() {
+        let svc = MockChainService::new();
+        let expected = Transaction {
+            header: TransactionHeader {
+                ref_block_num: 123,
+                ref_block_prefix: u32::MAX,
+                max_net_usage_words: VarUint32(500),
+                max_cpu_usage_ms: u8::MAX,
+                delay_sec: VarUint32(15),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut trx = json!({
+            "ref_block_num": 123, "ref_block_prefix": u32::MAX, "max_net_usage_words": 500,
+            "max_cpu_usage_ms": u8::MAX, "delay_sec": 15,
+        });
+        let route = "/v1/chain/get_transaction_id";
+        let id = json!(expected.id().unwrap().to_string());
+        assert_eq!(post_json(&svc, route, &trx), (200, id.clone()));
+        for value in trx.as_object_mut().unwrap().values_mut() {
+            *value = Value::String(value.to_string());
+        }
+        assert_eq!(post_json(&svc, route, &trx), (200, id));
+    }
+
+    #[test]
+    fn get_transaction_id_rejects_invalid_header_integers() {
+        let svc = MockChainService::new();
+        for (field, invalid) in [
+            (
+                "ref_block_num",
+                json!([
+                    "",
+                    "abc",
+                    "-1",
+                    "1.5",
+                    1.5,
+                    -1,
+                    null,
+                    false,
+                    [],
+                    {},
+                    "65536",
+                    65536
+                ]),
+            ),
+            ("ref_block_prefix", json!(["4294967296"])),
+            ("max_net_usage_words", json!([-1])),
+            ("max_cpu_usage_ms", json!(["256"])),
+            ("delay_sec", json!(["18446744073709551616"])),
+        ] {
+            for value in invalid.as_array().unwrap() {
+                let (status, body) = post_json(
+                    &svc,
+                    "/v1/chain/get_transaction_id",
+                    &json!({(field): value}),
+                );
+                assert_eq!(status, 400, "{field} = {value}: {body}");
+                assert!(
+                    body["error"]["details"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(field)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push_transactions_reports_each_result_in_order() {
+        let svc = MockChainService::new();
+        let good = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        let bad = json!({"signatures": []});
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/push_transactions",
+            &json!([good, bad, good]),
+        );
+        assert_eq!(status, 202, "{body}");
+        let results = body.as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0], results[2]);
+        assert!(results[0]["processed"]["action_traces"].is_array());
+        assert_eq!(results[1]["transaction_id"], Checksum256::ZERO.to_string());
+        assert!(
+            results[1]["processed"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("packed_trx")
+        );
+
+        let (status, body) = post_json(&svc, "/v1/chain/push_transactions", &json!([]));
+        assert_eq!((status, body), (202, json!([])));
+
+        let too_many = Value::Array(vec![good; MAX_PUSH_TRANSACTIONS + 1]);
+        let (status, body) = post_json(&svc, "/v1/chain/push_transactions", &too_many);
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"]["code"], 3_040_012);
+        assert_eq!(body["error"]["name"], "too_many_tx_at_once");
+    }
+
+    #[test]
+    fn send_transaction2_pushes_and_rejects_retry() {
+        let svc = MockChainService::new();
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/send_transaction2",
+            &json!({"return_failure_trace": true, "retry_trx": false, "transaction": trx}),
+        );
+        assert_eq!(status, 202, "{body}");
+        assert!(body["transaction_id"].is_string());
+        assert!(!svc.last_push_read_only.load(Ordering::SeqCst));
+
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/send_transaction2",
+            &json!({"retry_trx": true, "transaction": trx}),
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"]["name"], "unsupported_feature");
+
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/send_transaction2",
+            &json!({"retry_trx": false}),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["name"], "packed_transaction_type_exception");
     }
 
     #[test]
@@ -8654,6 +9143,7 @@ mod prr012_prr045_request_context_tests {
         time_limits: Mutex<Vec<Option<Duration>>>,
         compute_calls: AtomicUsize,
         push_calls: AtomicUsize,
+        cancel_on_push: Option<Arc<AtomicBool>>,
         /// `get_table_rows` waits for its request's cancel flag and records whether it saw it.
         wait_for_cancel: bool,
         saw_cancel: Mutex<Option<bool>>,
@@ -8772,6 +9262,9 @@ mod prr012_prr045_request_context_tests {
             _read_only: bool,
         ) -> Result<TransactionTrace, ApiError> {
             self.push_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(cancel) = &self.cancel_on_push {
+                cancel.store(true, Ordering::Relaxed);
+            }
             Ok(trace())
         }
         fn compute_transaction(
@@ -8901,6 +9394,53 @@ mod prr012_prr045_request_context_tests {
         let remaining = svc.saw_context.lock().unwrap().expect("context deadline");
         assert!(remaining <= Duration::from_millis(150), "{remaining:?}");
         handle.wait_stopped().await.unwrap();
+    }
+
+    #[test]
+    fn cancelled_submissions_never_reach_the_service() {
+        let svc = RecordingService::default();
+        let cfg = HttpApiConfig::default();
+        let trx = json!({"packed_trx": hex::encode(Transaction::default().to_fc_bytes().unwrap())});
+        for (route, body) in [
+            ("/v1/chain/send_transaction2", json!({"transaction": trx})),
+            ("/v1/chain/push_transactions", json!([trx, trx])),
+            ("/v1/chain/push_transactions", json!([])),
+            ("/v1/chain/push_transaction", json!({"actions": []})),
+            ("/v1/chain/send_transaction", trx),
+        ] {
+            let (status, bytes) = dispatch_http_request_with_cancel(
+                &cfg,
+                &svc,
+                "POST",
+                route,
+                &serde_json::to_vec(&body).unwrap(),
+                &AtomicBool::new(true),
+            );
+            assert_eq!(svc.push_calls.load(Ordering::Relaxed), 0, "{route}");
+            assert_eq!(status, 408, "{route}: {}", String::from_utf8_lossy(&bytes));
+            let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.name, "deadline_exception");
+            assert_eq!(err.error.code, 3_080_006);
+        }
+    }
+
+    #[test]
+    fn cancelled_batch_stops_after_the_in_flight_transaction() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let svc = RecordingService {
+            cancel_on_push: Some(Arc::clone(&cancel)),
+            ..Default::default()
+        };
+        let (status, bytes) = dispatch_http_request_with_cancel(
+            &HttpApiConfig::default(),
+            &svc,
+            "POST",
+            "/v1/chain/push_transactions",
+            br#"[{"actions":[]},{"actions":[]}]"#,
+            &cancel,
+        );
+        assert_eq!(svc.push_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(status, 408, "{}", String::from_utf8_lossy(&bytes));
     }
 
     /// Spring registers `compute_transaction` unconditionally (`chain_api_plugin.cpp:156`) and

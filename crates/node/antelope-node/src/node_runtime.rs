@@ -101,9 +101,9 @@ use crate::ha_mesh::{
 use crate::http_api::{
     ActionProofAction, ActionProofFilter, ActionProofResponse, ActionProofSelector,
     ActivatedProtocolFeaturesRequest, ActivatedProtocolFeaturesResult, ApiError, BlockLookup,
-    ChainApiService, FinalizerInfoResult, HttpApiConfig, HttpApiHandle, HttpApiServer,
-    LightBootstrapLookup, LightBootstrapResponse, ProducerScheduleInfo, SnapshotCreatedInfo,
-    SpringRpcError, TableByScopeRequest, TableByScopeResult,
+    ChainApiService, ConsensusParameters, FinalizerInfoResult, HttpApiConfig, HttpApiHandle,
+    HttpApiServer, LightBootstrapLookup, LightBootstrapResponse, ProducerScheduleInfo,
+    SnapshotCreatedInfo, SpringRpcError, TableByScopeRequest, TableByScopeResult,
 };
 use crate::monitor::{
     ActionSample, BlockLogBoundsFn, BlockTelemetryInput, ForkTreeView, MonitorConfig,
@@ -136,9 +136,10 @@ use crate::producer::{
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
-    query_activated_protocol_features, query_finalizer_info_from_bootstrap,
-    query_finalizer_info_from_state, query_producer_schedule_from_bootstrap,
-    query_producer_schedule_from_state, query_table_by_scope,
+    query_activated_protocol_features, query_consensus_parameters,
+    query_finalizer_info_from_bootstrap, query_finalizer_info_from_state,
+    query_producer_schedule_from_bootstrap, query_producer_schedule_from_state,
+    query_table_by_scope,
 };
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
@@ -1784,6 +1785,9 @@ enum WriterApiJob {
     GetFinalizerInfo {
         reply: ApiReply<Result<FinalizerInfoResult, ApiError>>,
     },
+    GetConsensusParameters {
+        reply: ApiReply<Result<ConsensusParameters, ApiError>>,
+    },
     GetActivatedProtocolFeatures {
         req: ActivatedProtocolFeaturesRequest,
         reply: ApiReply<Result<ActivatedProtocolFeaturesResult, ApiError>>,
@@ -1840,6 +1844,7 @@ impl ApiJob for WriterApiJob {
             | Self::GetTableByScope { .. }
             | Self::GetProducerSchedule { .. }
             | Self::GetFinalizerInfo { .. }
+            | Self::GetConsensusParameters { .. }
             | Self::GetActivatedProtocolFeatures { .. }
             | Self::GetCurrencyBalance { .. }
             | Self::GetCurrencyStats { .. }
@@ -1859,6 +1864,7 @@ impl ApiJob for WriterApiJob {
             Self::GetTableByScope { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetProducerSchedule { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetFinalizerInfo { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetConsensusParameters { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetActivatedProtocolFeatures { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetCurrencyBalance { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetCurrencyStats { reply, .. } => drop(reply.send(Err(reason))),
@@ -3617,6 +3623,13 @@ impl ChainApiService for RuntimeChainApiService {
             });
         }
         self.call_api(|reply| WriterApiJob::GetFinalizerInfo { reply })?
+    }
+
+    fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, _| query_consensus_parameters(scope.state));
+        }
+        self.call_api(|reply| WriterApiJob::GetConsensusParameters { reply })?
     }
 
     fn get_activated_protocol_features(
@@ -10941,6 +10954,9 @@ fn run_api_job<B: FinalizedBackend>(
         WriterApiJob::GetFinalizerInfo { reply } => {
             let boot = ctx.ctrl.header_state().to_bootstrap();
             let _ = reply.send(Ok(Ok(query_finalizer_info_from_bootstrap(&boot))));
+        }
+        WriterApiJob::GetConsensusParameters { reply } => {
+            let _ = reply.send(Ok(query_consensus_parameters(ctx.ctrl.state())));
         }
         WriterApiJob::GetActivatedProtocolFeatures { req, reply } => {
             let _ = reply.send(Ok(query_activated_protocol_features(
