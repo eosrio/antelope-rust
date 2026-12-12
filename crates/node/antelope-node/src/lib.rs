@@ -30,6 +30,7 @@ pub mod manifest;
 pub mod monitor;
 pub mod node_runtime;
 pub mod p2p;
+pub mod p2p_admission;
 pub mod p2p_server;
 pub mod pq_tls;
 pub mod producer;
