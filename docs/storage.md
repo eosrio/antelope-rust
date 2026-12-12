@@ -8,12 +8,12 @@
 
 Both `[blocks].format` and `[ship].format` accept `"auto"` (default), `"native-v2"`, `"spring"`, `"hybrid"`, or `"native-v1"`.
 
-| Mode | Blocks Layout | SHiP Layout | Typical Compression | Best For |
+| Mode | Blocks Layout | SHiP Layout | Storage behavior | Best For |
 | --- | --- | --- | --- | --- |
-| **`native-v2`** | `ANTBLKZ2` 64-block columnar Zstd stride `.zblk`/`.zidx` + `blocks_tip.wal` | `ANTSHPZ2` 64-block columnar Zstd stride `.zseg`/`.zidx` + `ship_tip.wal` | **~11–12×** blocks and **~21–30×** SHiP vs. uncompressed (**~4–6×** vs. single-block zlib) | New full nodes, archival/SHiP nodes, minimum NVMe footprint and fast selective queries |
-| **`spring`** | Drop-in `AntelopeIO/spring` `blocks.log` (`v1`/`v2`/`v3` + pruned RO, `v3` RW) & 8B `.index` | 3 independent catalogs (`trace_history`, `chain_state_history`, `finality_data_history`), RFC 1950 zlib `0..=9` | `1×` blocks; **~5–8×** SHiP at `zlib_level = 1` vs. Spring L0 (100% `nodeos`-readable) | Instant two-way interoperability and zero-copy rollback with Spring `nodeos` |
-| **`hybrid`** | Strictly RO Spring `<= cutoff_block` + RW `native-v2` `> cutoff_block` (`hybrid_cutoff.toml`) | Strictly RO Spring `state-history/` `<= cutoff_block` + RW `native-v2` `> cutoff_block` | Existing Spring history untouched; **~11–30×** smaller new growth | Zero-downtime, zero-copy migration from multi-TB Spring archives with instant rollback to cutoff |
-| **`native-v1`** | Monolithic `blocks.log` (`ANTBLKLG`) + 44B `blocks.index` (CRC-32, zero-RAM `id` lookup) | Monolithic `ship_history.log` (`ANTSHIPL`) + 80B `ship_history.index` (per-block zlib + atomic compaction) | **~3–5×** SHiP (single-block zlib) | Small rolling retention windows and seamless reopening of pre-v2 `antelope-rust` data directories |
+| **`native-v2`** | `ANTBLKZ2` 64-block columnar Zstd stride `.zblk`/`.zidx` + `blocks_tip.wal` | `ANTSHPZ2` 64-block columnar Zstd stride `.zseg`/`.zidx` + `ship_tip.wal` | Zstd across a chunk of blocks. See the repack samples below. | New full nodes, archival/SHiP nodes, minimum NVMe footprint and fast selective queries |
+| **`spring`** | Drop-in `AntelopeIO/spring` `blocks.log` (`v1`/`v2`/`v3` + pruned RO, `v3` RW) & 8B `.index` | 3 independent catalogs (`trace_history`, `chain_state_history`, `finality_data_history`), RFC 1950 zlib `0..=9` | Uncompressed block log and configurable zlib compression for SHiP | Instant two-way interoperability and zero-copy rollback with Spring `nodeos` |
+| **`hybrid`** | Strictly RO Spring `<= cutoff_block` + RW `native-v2` `> cutoff_block` (`hybrid_cutoff.toml`) | Strictly RO Spring `state-history/` `<= cutoff_block` + RW `native-v2` `> cutoff_block` | Existing Spring history stays in place. New writes use native-v2. | Zero-downtime, zero-copy migration from multi-TB Spring archives with instant rollback to cutoff |
+| **`native-v1`** | Monolithic `blocks.log` (`ANTBLKLG`) + 44B `blocks.index` (CRC-32, no per-block ID map) | Monolithic `ship_history.log` (`ANTSHIPL`) + 80B `ship_history.index` (per-block zlib + atomic compaction) | Independent zlib streams per block for SHiP | Small rolling retention windows and seamless reopening of pre-v2 `antelope-rust` data directories |
 
 ### Startup Format Detection (`format = "auto"`)
 
@@ -43,10 +43,27 @@ flowchart LR
 - **Hot reversible tail (`blocks_tip.wal` / `ship_tip.wal`, magic `ANTTIPW2`):** Reversible blocks (`> LIB`) and up to `frame_blocks - 1` (`63`) finalized blocks awaiting the next chunk boundary live in a small, CRC-32-protected sequential WAL. Savanna fork rewinds (`truncate_from`) touch only this tiny tail — never rewriting compressed history.
 - **Immutable columnar Zstd chunks (`ANTBLKZ2` / `ANTSHPZ2`):** Every `64` irreversible blocks seal into one self-contained chunk (`CHNK` 32B header + up to 5 independent standard RFC 8878 Zstd frames `[meta_zstd][raw_zstd][trace_zstd][delta_zstd][finality_zstd]` + 8B CRC-32/length trailer).
 - **Selective-stream decompression:** Grouping 64 consecutive `traces`, `deltas`, and `finality_data` payloads into separate Zstd frames exploits cross-block structural repetition **and** lets SHiP consumers skip unread streams completely. When a WebSocket client requests `fetch_traces = true` and `fetch_deltas = false`, `ShipServer` constructs an exact `ShipStreamMask` and calls `get_block_filtered`, seeking directly to and inflating **only** `meta_zstd` and `trace_zstd` (zero delta, finality, or raw-block frames decompressed).
-- **Tiny `.zidx` chunk index:** Only `16` bytes per 64-block chunk (`~100 MB` total at 400M blocks vs. `~12.8 GB` for Spring 8B/block `.index` and `~32 GB` for `native-v1` 80B/block SHiP `.index`). A bounded stream-aware decoded-chunk LRU cache (`8` chunks / `32 MiB`) ensures sequential SHiP streaming decompresses each Zstd frame once per 64 blocks.
-- **Measured lossless shrinkage (`repack` verification suite):**
-  - **Blocks:** `11.56×` vs. Spring `blocks.log` (`198,272 B -> 17,152 B -> 198,272 B` across 160 blocks) and `12.39×` vs. `native-v1` (`183,416 B -> 14,804 B -> 183,416 B` across 140 blocks).
-  - **SHiP:** `30.29×` vs. Spring L0 stored-block zlib (`830,400 B -> 27,417 B` across 192 blocks), and `3.45×` (with `raw_block`) to `3.60×` (without `raw_block`) vs. `native-v1` per-block zlib — reaching **~11–12×** block and **~21–30×** SHiP compression over uncompressed archives (typically **~4–6×** smaller than single-block zlib on production chains).
+- **Chunk index and cache.** A `.zidx` entry uses 16 bytes per chunk. A bounded, stream-aware cache holds decoded chunks for sequential reads (defaults of 8 chunks and 32 MiB).
+
+#### Index sizing
+
+For 400 million blocks, one [Spring block index](https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/crates/node/antelope-node/src/block_log_spring.rs#L71-L72) uses 400,000,000 × 8 bytes = **3.2 GB**. With [64 blocks per chunk](https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/crates/node/antelope-node/src/zstd_segment.rs#L132-L142), the native-v2 block index uses 6,250,000 × 16 bytes = **100 MB**. This **32×** ratio compares index entries only and assumes full chunks and decimal units. Partial chunks, other indexes, headers and block payloads are separate.
+
+The legacy native-v1 SHiP index stores 80 bytes per record. At 400 million records those entries occupy 32 GB.
+
+#### Lossless repack samples
+
+The [repack tests](https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/crates/node/antelope-node/src/repack.rs) use small, repetitive synthetic inputs. Each ratio divides the source directory size by the native-v2 directory size, including index files.
+
+| Input | Count | Source | Native-v2 | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Spring block log | 160 blocks | 198,272 B | 17,152 B | 11.56× |
+| Native-v1 block log | 140 blocks | 183,416 B | 14,804 B | 12.39× |
+| Spring SHiP, zlib level 0, no raw blocks | 192 records | 830,400 B | 27,417 B | 30.29× |
+| Native-v1 SHiP, retain raw blocks in native-v2 | 130 records | 68,804 B | 19,955 B | 3.45× |
+| Native-v1 SHiP, omit raw blocks in native-v2 | 130 records | 68,804 B | 19,131 B | 3.60× |
+
+Zlib level 0 stores data without compression. The tests check restored block bytes or SHiP traces, deltas and finality data after converting back. For capacity planning, measure a representative sample with the same streams and compression settings as the intended archive.
 
 ### 2. `spring` — Drop-In `AntelopeIO/spring` Compatibility
 
