@@ -665,7 +665,9 @@ impl Shared {
             received,
             charge,
         } = job;
-        if peer.control.is_closing() {
+        // Once the writer bridge has exited no verification result can be
+        // used. Release each queued charge without doing BLS work at shutdown.
+        if self.out_tx.is_closed() || peer.control.is_closing() {
             self.release(peer.id());
             return;
         }
@@ -779,13 +781,15 @@ impl Shared {
 
 struct ProcessorInner {
     shared: Arc<Shared>,
-    job_tx: std_mpsc::Sender<Job>,
+    // None wakes one worker for graceful shutdown, even if a peer still
+    // holds a processor clone. Losing all senders also terminates the pool.
+    job_tx: std_mpsc::Sender<Option<Job>>,
 }
 
 impl ProcessorInner {
     fn enqueue(&self, job: Job) -> bool {
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
-        if self.job_tx.send(job).is_err() {
+        if self.job_tx.send(Some(job)).is_err() {
             self.shared.queued.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
@@ -817,6 +821,38 @@ impl ProcessorInner {
     }
 }
 
+/// Owned by the runtime, separate from the processor clones held by peers.
+/// Keeping only a weak reference preserves automatic shutdown on startup
+/// errors and when there is no peer service.
+pub(crate) struct VoteWorkers {
+    processor: Weak<ProcessorInner>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl VoteWorkers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.threads.is_empty()
+    }
+
+    /// Call from the blocking pool once peer intake has stopped. Join every
+    /// worker even if one panicked, returning the first panic to the runtime.
+    pub(crate) fn join(self) -> std::thread::Result<()> {
+        if let Some(processor) = self.processor.upgrade() {
+            for _ in &self.threads {
+                let _ = processor.job_tx.send(None);
+            }
+        }
+        let mut result = Ok(());
+        for thread in self.threads {
+            let joined = thread.join();
+            if result.is_ok() {
+                result = joined;
+            }
+        }
+        result
+    }
+}
+
 /// Verifies peer Savanna votes on its own bounded thread pool (PRR-046); see the module docs.
 #[derive(Clone)]
 pub(crate) struct VoteProcessor {
@@ -834,16 +870,16 @@ impl std::fmt::Debug for VoteProcessor {
 
 impl VoteProcessor {
     /// Starts `cfg.threads` verification threads. Verified votes and rejections are sent to the
-    /// returned receiver; the threads stop when the last [`VoteProcessor`] clone is dropped.
+    /// returned receiver. Keep the worker handles for deterministic runtime shutdown.
     pub(crate) fn start(
         cfg: VoteProcessorConfig,
         targets: Arc<VoteTargetRegistry>,
         chain: ChainView,
         stats: Arc<PeerRegistry>,
         relay: VoteRelay,
-    ) -> (Self, tokio_mpsc::UnboundedReceiver<VoteEvent>) {
+    ) -> (Self, tokio_mpsc::UnboundedReceiver<VoteEvent>, VoteWorkers) {
         let (out_tx, out_rx) = tokio_mpsc::unbounded_channel();
-        let (job_tx, job_rx) = std_mpsc::channel::<Job>();
+        let (job_tx, job_rx) = std_mpsc::channel::<Option<Job>>();
         let shared = Arc::new(Shared {
             cfg,
             targets: Arc::clone(&targets),
@@ -860,6 +896,7 @@ impl VoteProcessor {
         let job_rx = Arc::new(Mutex::new(job_rx));
         // `cfg.threads == 0` starts no thread: `submit` drops every vote (Spring `vote-threads
         // = 0`).
+        let mut threads = Vec::new();
         for i in 0..cfg.threads {
             let shared = Arc::clone(&shared);
             let job_rx = Arc::clone(&job_rx);
@@ -868,14 +905,15 @@ impl VoteProcessor {
                 .spawn(move || {
                     loop {
                         let job = { lock(&job_rx).recv() };
-                        match job {
-                            Ok(job) => shared.process(job),
-                            Err(_) => break,
-                        }
+                        let Ok(Some(job)) = job else { break };
+                        shared.process(job);
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::error!("failed to start Savanna vote verification thread {i}: {e}");
+            match spawned {
+                Ok(thread) => threads.push(thread),
+                Err(e) => {
+                    tracing::error!("failed to start Savanna vote verification thread {i}: {e}")
+                }
             }
         }
         let inner = Arc::new(ProcessorInner { shared, job_tx });
@@ -885,7 +923,11 @@ impl VoteProcessor {
                 inner.on_target(id);
             }
         }));
-        (Self { inner }, out_rx)
+        let workers = VoteWorkers {
+            processor: Arc::downgrade(&inner),
+            threads,
+        };
+        (Self { inner }, out_rx, workers)
     }
 
     /// Accepts one peer vote without blocking: drops it if it is at or below LIB or too far
@@ -902,6 +944,9 @@ impl VoteProcessor {
             // Spring `net_plugin` with `p2p_accept_votes == false`: "dropping vote".
             shared.stats.record_vote_dropped_disabled();
             return VoteSubmit::Disabled;
+        }
+        if shared.out_tx.is_closed() {
+            return VoteSubmit::Stopped;
         }
         if peer.control.is_closing() {
             return VoteSubmit::PeerClosing;
@@ -1050,7 +1095,7 @@ mod tests {
     ) -> (VoteProcessor, tokio_mpsc::UnboundedReceiver<VoteEvent>) {
         let (lib, head) = (Arc::clone(&f.lib), Arc::clone(&f.head));
         let relayed = Arc::clone(&f.relayed);
-        VoteProcessor::start(
+        let (processor, events, _workers) = VoteProcessor::start(
             cfg,
             Arc::clone(&f.targets),
             Arc::new(move || (lib.load(Ordering::Relaxed), head.load(Ordering::Relaxed))),
@@ -1058,7 +1103,125 @@ mod tests {
             Arc::new(move |v: &VoteMessage, p: &VotePeer| {
                 lock(&relayed).push((v.block_id, p.exclude_inbound()));
             }),
-        )
+        );
+        (processor, events)
+    }
+
+    #[test]
+    fn shutdown_joins_workers_and_closes_intake_with_a_remaining_peer() {
+        let f = fixture();
+        let (vp, _events, workers) = VoteProcessor::start(
+            VoteProcessorConfig {
+                threads: 3,
+                ..Default::default()
+            },
+            Arc::clone(&f.targets),
+            Arc::new(|| (100, 110)),
+            Arc::clone(&f.stats),
+            Arc::new(|_, _| {}),
+        );
+        assert_eq!(workers.threads.len(), 3);
+        let (p, _close) = peer(9100);
+        let id = block_id(105, 1);
+        let peer_processor = vp.clone();
+        drop(vp);
+        workers.join().unwrap();
+        assert_eq!(
+            peer_processor.submit(&p, vote(&f, id, 0, true), None),
+            VoteSubmit::Stopped
+        );
+        assert_eq!(peer_processor.queued(), 0);
+        assert_eq!(peer_processor.outstanding(&p), 0);
+    }
+
+    #[test]
+    fn shutdown_skips_verification_of_the_backlog_after_the_bridge_exits() {
+        let f = fixture();
+        let (entered, started) = std_mpsc::channel();
+        let (resume, release) = std_mpsc::channel();
+        let release = Mutex::new(release);
+        let (vp, events, workers) = VoteProcessor::start(
+            VoteProcessorConfig {
+                threads: 1,
+                ..Default::default()
+            },
+            Arc::clone(&f.targets),
+            Arc::new(|| (100, 110)),
+            Arc::clone(&f.stats),
+            Arc::new(move |_, _| {
+                entered.send(()).unwrap();
+                lock(&release)
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }),
+        );
+        let (p, _close) = peer(9101);
+        let id = block_id(105, 1);
+        publish(&f, id);
+        assert_eq!(
+            vp.submit(&p, vote(&f, id, 0, true), None),
+            VoteSubmit::Queued
+        );
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The first worker is parked in the relay. A second, distinct vote
+        // must be released without verification after the bridge goes away.
+        assert_eq!(
+            vp.submit(&p, vote(&f, id, 1, true), None),
+            VoteSubmit::Queued
+        );
+        drop(events);
+        assert_eq!(
+            vp.submit(&p, vote(&f, id, 2, true), None),
+            VoteSubmit::Stopped
+        );
+        resume.send(()).unwrap();
+        drop(resume);
+        workers.join().unwrap();
+        assert_eq!(vp.verified(), 1);
+        assert_eq!(vp.queued(), 0);
+        assert_eq!(vp.outstanding(&p), 0);
+    }
+
+    #[test]
+    fn shutdown_releases_worker_owned_resources_before_returning() {
+        let f = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("blocks");
+        let log = crate::block_log::BlockLog::open(&path).unwrap();
+        let (entered, started) = std_mpsc::channel();
+        let (resume, release) = std_mpsc::channel();
+        let release = Mutex::new(release);
+        let (vp, _events, workers) = VoteProcessor::start(
+            VoteProcessorConfig {
+                threads: 3,
+                ..Default::default()
+            },
+            Arc::clone(&f.targets),
+            Arc::new(|| (100, 110)),
+            Arc::clone(&f.stats),
+            Arc::new(move |_, _| {
+                let _keep_log_alive = &log;
+                entered.send(()).unwrap();
+                lock(&release)
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }),
+        );
+        let (p, _close) = peer(9102);
+        let id = block_id(105, 1);
+        publish(&f, id);
+        assert_eq!(
+            vp.submit(&p, vote(&f, id, 0, true), None),
+            VoteSubmit::Queued
+        );
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Closing the last sender is insufficient. A worker still executing a
+        // relay callback owns the only remaining reference to the block log.
+        drop(vp);
+        assert!(crate::block_log::BlockLog::open(&path).is_err());
+        resume.send(()).unwrap();
+        workers.join().unwrap();
+        let _reopened = crate::block_log::BlockLog::open(&path).unwrap();
     }
 
     fn block_id(num: u32, salt: u8) -> Checksum256 {

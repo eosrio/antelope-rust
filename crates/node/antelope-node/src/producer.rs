@@ -4925,7 +4925,7 @@ pub(crate) mod tests {
         tree.attach_vote_targets(Arc::clone(&registry));
         assert!(registry.get(&gen_hs.block_id()).is_some(), "root published");
         let stats = Arc::new(PeerRegistry::new());
-        let (vp, mut rx) = VoteProcessor::start(
+        let (vp, mut rx, _workers) = VoteProcessor::start(
             VoteProcessorConfig::default(),
             Arc::clone(&registry),
             Arc::new(|| (100, 101)),
