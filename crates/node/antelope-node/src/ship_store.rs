@@ -3494,8 +3494,8 @@ impl ShipHistoryBackend for NativeV2ShipStore {
 
     fn sync_all(&self) -> Result<(), ShipStoreError> {
         let lock = self.inner_lock()?;
-        let mut guard = lock
-            .write()
+        let guard = lock
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.sync_all()?;
         Ok(())

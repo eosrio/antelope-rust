@@ -1,0 +1,182 @@
+use super::{
+    BlockLog, BlockLogConfig, BlockProvider, ChainHeadInfo, Checksum256, RuntimeBlockProvider,
+};
+use crate::block_log::{BEFORE_BLOCK_READ, tests::make_valid_chain};
+use std::sync::mpsc;
+
+type Block = (u32, Checksum256, Vec<u8>);
+
+fn provider(log: BlockLog) -> RuntimeBlockProvider {
+    RuntimeBlockProvider::new_with_light_cache_capacity(
+        Checksum256::ZERO,
+        log,
+        ChainHeadInfo::default(),
+        None,
+        1,
+    )
+}
+
+fn append(provider: &RuntimeBlockProvider, blocks: &[Block]) {
+    for (num, id, raw) in blocks {
+        provider
+            .append_finalized_to_log_with_sync(*num, *id, raw, false)
+            .unwrap();
+    }
+}
+
+fn check_block(provider: &RuntimeBlockProvider, (num, id, raw): &Block) {
+    assert_eq!(
+        provider.get_raw_block_by_num(*num).as_deref(),
+        Some(raw.as_slice())
+    );
+    assert_eq!(
+        provider.get_raw_block_by_id(id).as_deref(),
+        Some(raw.as_slice())
+    );
+    assert_eq!(provider.block_id_for_num(*num), Some(*id));
+    let mut other = *id;
+    other.0[31] ^= 1;
+    assert_eq!(provider.get_raw_block_by_id(&other), None);
+}
+
+// Stop a real cache miss after resolving the file generation, before even the first
+// index read. A try_write failure is deterministic and can't hang the test on regression.
+fn append_during_read(provider: &RuntimeBlockProvider, block: &Block, by_id: bool, next: &[Block]) {
+    std::thread::scope(|scope| {
+        let (paused, ready) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let read = scope.spawn(move || {
+            BEFORE_BLOCK_READ.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    paused.send(()).unwrap();
+                    let _ = go.recv();
+                })))
+            });
+            if by_id {
+                provider.get_raw_block_by_id(&block.1)
+            } else {
+                provider.get_raw_block_by_num(block.0)
+            }
+        });
+        ready.recv().unwrap();
+        assert!(
+            provider.cache.try_write().is_ok(),
+            "reversible cache locked during cold read"
+        );
+        assert!(
+            provider.block_log.try_write().is_ok(),
+            "append locked during cold read"
+        );
+        append(provider, next);
+        resume.send(()).unwrap();
+        assert_eq!(read.join().unwrap().as_deref(), Some(block.2.as_slice()));
+    });
+}
+
+#[test]
+fn cold_reads_allow_append_wal_replacement_rotation_and_eviction() {
+    let blocks = make_valid_chain(101, 9, 11);
+    for config in [
+        BlockLogConfig::native_v1(),
+        BlockLogConfig::native_v2().with_frame_blocks(2),
+        BlockLogConfig::spring().with_chain_id(Checksum256([3; 32])),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let segmented = config.format != super::BlockLogFormat::NativeV1;
+        let config = config.with_stride(4).with_max_retained_files(Some(1));
+        let provider = provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+        assert_eq!(provider.block_log_bounds(), (0, 0));
+        assert_eq!(provider.get_raw_block_by_num(101), None);
+        append(&provider, &blocks[..1]);
+        // V2 tip WAL replaced by a new generation. Spring's published last record
+        // must use its old end, not an offset appended while the reader was paused.
+        append_during_read(&provider, &blocks[0], false, &blocks[1..2]);
+        // Active chunk/segment becomes sealed, then the active filenames are reused.
+        append_during_read(&provider, &blocks[1], true, &blocks[2..5]);
+        assert_eq!(provider.block_log_bounds(), (101, 105));
+        check_block(&provider, &blocks[0]);
+        check_block(&provider, &blocks[4]);
+        // The first sealed pair is now unlinked while the lookup is still in flight.
+        append_during_read(&provider, &blocks[3], false, &blocks[5..]);
+        let first = if segmented { 105 } else { 101 };
+        assert_eq!(provider.block_log_bounds(), (first, 109));
+        assert_eq!(provider.earliest_available_block_num(), first);
+        assert_eq!(provider.get_raw_block_by_num(first - 1), None);
+        assert_eq!(provider.get_raw_block_by_num(110), None);
+        assert_eq!(provider.get_raw_block_by_id(&Checksum256::ZERO), None);
+        if segmented {
+            assert_eq!(provider.get_raw_block_by_id(&blocks[3].1), None);
+            assert_eq!(provider.block_id_for_num(104), None);
+        }
+        check_block(&provider, &blocks[4]);
+        check_block(&provider, &blocks[8]);
+    }
+}
+
+#[test]
+fn hybrid_pins_read_only_spring_offsets_and_honors_native_retention_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let spring = dir.path().join("spring");
+    let chain_id = Checksum256([9; 32]);
+    let blocks = make_valid_chain(101, 7, 42);
+    {
+        let mut log =
+            BlockLog::open_with_config(&spring, BlockLogConfig::spring().with_chain_id(chain_id))
+                .unwrap();
+        for (num, id, raw) in &blocks[..4] {
+            log.append_raw_with_sync(*num, *id, raw, false).unwrap();
+        }
+    }
+    std::fs::remove_file(spring.join("blocks.index")).unwrap();
+    let config = BlockLogConfig::hybrid(&spring)
+        .with_chain_id(chain_id)
+        .with_hybrid_cutoff_block(102)
+        .with_frame_blocks(2)
+        .with_retain_blocks(Some(2));
+    let provider = provider(BlockLog::open_with_config(dir.path().join("hybrid"), config).unwrap());
+    assert_eq!(provider.get_raw_block_by_num(103), None);
+    append_during_read(&provider, &blocks[1], true, &blocks[2..4]);
+    append_during_read(&provider, &blocks[2], false, &blocks[4..]);
+    assert_eq!(provider.block_log_bounds(), (101, 107));
+    check_block(&provider, &blocks[0]);
+    check_block(&provider, &blocks[1]);
+    for (num, id, _) in &blocks[2..5] {
+        assert_eq!(provider.get_raw_block_by_num(*num), None);
+        assert_eq!(provider.get_raw_block_by_id(id), None);
+        assert_eq!(provider.block_id_for_num(*num), None);
+    }
+    check_block(&provider, &blocks[5]);
+    check_block(&provider, &blocks[6]);
+}
+
+#[test]
+fn cold_reads_reject_corrupt_record_trailers() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let blocks = make_valid_chain(101, 1, 19);
+    for (config, file) in [
+        (BlockLogConfig::native_v1(), "blocks.log"),
+        (BlockLogConfig::native_v2(), "blocks_tip.wal"),
+        (
+            BlockLogConfig::spring().with_chain_id(Checksum256([3; 32])),
+            "blocks.log",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+        append(&provider, &blocks);
+        check_block(&provider, &blocks[0]);
+        let mut log = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(file))
+            .unwrap();
+        let mut byte = [0];
+        log.seek(SeekFrom::End(-1)).unwrap();
+        log.read_exact(&mut byte).unwrap();
+        log.seek(SeekFrom::End(-1)).unwrap();
+        log.write_all(&[byte[0] ^ 1]).unwrap();
+        assert_eq!(provider.get_raw_block_by_num(101), None);
+        assert_eq!(provider.get_raw_block_by_id(&blocks[0].1), None);
+    }
+}

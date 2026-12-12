@@ -88,6 +88,8 @@ use ruzstd::decoding::StreamingDecoder;
 use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 use thiserror::Error;
 
+use crate::block_log::pin_active_file;
+use crate::segment_catalog::read_exact_at;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::tail_recovery::{
     TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
@@ -2217,6 +2219,125 @@ pub fn verify_sealed_segment(
 // ZstdSegmentStore
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct ChunkReader {
+    kind: SegmentKind,
+    frame_blocks: u32,
+    max_decompressed_stream_bytes: usize,
+    chunk_cache: Mutex<ChunkLruCache>,
+    metrics: AtomicReadMetrics,
+}
+
+/// Pins the file generation, never the store or its catalog. Block logs only append:
+/// a WAL flush replaces the file, and rotation never rewrites committed chunks.
+pub(crate) struct PinnedZstdBlock(PinnedSource);
+
+enum PinnedSource {
+    Tip {
+        file: File,
+        block_num: u32,
+        id: Checksum256,
+        offset: u64,
+        len: u32,
+    },
+    Chunk {
+        reader: Arc<ChunkReader>,
+        data: File,
+        index: File,
+        key: ChunkCacheKey,
+        slot: usize,
+    },
+}
+
+impl PinnedZstdBlock {
+    pub(crate) fn read(
+        self,
+        expected: Option<Checksum256>,
+    ) -> Result<Option<Vec<u8>>, ZstdSegmentError> {
+        match self.0 {
+            PinnedSource::Tip {
+                file,
+                block_num,
+                id,
+                offset,
+                len,
+            } => {
+                if expected.is_some_and(|wanted| wanted != id) {
+                    return Ok(None);
+                }
+                let record = read_wal_record(&file, offset, len, block_num)?;
+                if record.block_id != id {
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "tip.wal ID mismatch at block {block_num}"
+                    )));
+                }
+                Ok(record.raw_block)
+            }
+            PinnedSource::Chunk {
+                reader,
+                data,
+                index,
+                key,
+                slot,
+            } => {
+                let mut entry = reader.load_metadata(key, || {
+                    Ok((
+                        SegmentFileRef::Borrowed(&data),
+                        SegmentFileRef::Borrowed(&index),
+                    ))
+                })?;
+                // Reject a different fork using metadata alone, even with the cache disabled.
+                let raw = if let Some(id) = expected
+                    && entry.extract_block_id(slot)? != id
+                {
+                    None
+                } else {
+                    reader.load_streams(&mut entry, StreamMask::RAW_BLOCK, || {
+                        Ok(SegmentFileRef::Borrowed(&data))
+                    })?;
+                    entry.extract_raw_block(slot)?
+                };
+                reader.put_cached_chunk(entry);
+                Ok(raw)
+            }
+        }
+    }
+
+    pub(crate) fn id(self) -> Result<Checksum256, ZstdSegmentError> {
+        match self.0 {
+            PinnedSource::Tip { id, .. } => Ok(id),
+            PinnedSource::Chunk {
+                reader,
+                data,
+                index,
+                key,
+                slot,
+            } => {
+                let entry = reader.load_metadata(key, || {
+                    Ok((
+                        SegmentFileRef::Borrowed(&data),
+                        SegmentFileRef::Borrowed(&index),
+                    ))
+                })?;
+                let id = entry.extract_block_id(slot)?;
+                reader.put_cached_chunk(entry);
+                Ok(id)
+            }
+        }
+    }
+}
+
+fn read_wal_record(
+    file: &File,
+    offset: u64,
+    len: u32,
+    block_num: u32,
+) -> Result<StoredRecord, ZstdSegmentError> {
+    let mut raw = vec![0u8; len as usize];
+    read_exact_at(file, offset, &mut raw)?;
+    decode_and_verify_tip_record(&raw, block_num)
+}
+
 /// Multi-segment columnar Zstd storage engine supporting both `ANTBLKZ2` block logs and
 /// `ANTSHPZ2` multi-stream SHiP archives with crash-safe `tip.wal`, `O(1)` sealed-segment
 /// validation, fork-safe `truncate_from`, bounded LRU caches, and strict bomb defense.
@@ -2256,10 +2377,7 @@ pub struct ZstdSegmentStore {
     quarantined_tip_wal: Option<PathBuf>,
 
     fd_cache: Mutex<SegmentFdCache>,
-    chunk_cache: Mutex<ChunkLruCache>,
-    #[cfg(not(unix))]
-    io_lock: Mutex<()>,
-    metrics: AtomicReadMetrics,
+    reader: Arc<ChunkReader>,
 }
 
 impl ZstdSegmentStore {
@@ -2376,13 +2494,16 @@ impl ZstdSegmentStore {
             rebuilt_index_count,
             quarantined_tip_wal: None,
             fd_cache: Mutex::new(SegmentFdCache::new(config.max_open_segments)),
-            chunk_cache: Mutex::new(ChunkLruCache::new(
-                config.chunk_cache_entries,
-                config.chunk_cache_bytes,
-            )),
-            #[cfg(not(unix))]
-            io_lock: Mutex::new(()),
-            metrics: AtomicReadMetrics::default(),
+            reader: Arc::new(ChunkReader {
+                kind: config.kind,
+                frame_blocks: config.frame_blocks,
+                max_decompressed_stream_bytes: config.max_decompressed_stream_bytes,
+                chunk_cache: Mutex::new(ChunkLruCache::new(
+                    config.chunk_cache_entries,
+                    config.chunk_cache_bytes,
+                )),
+                metrics: AtomicReadMetrics::default(),
+            }),
             config,
         };
 
@@ -2640,12 +2761,12 @@ impl ZstdSegmentStore {
     /// Returns a snapshot of read-path LRU cache & per-stream decompression counters.
     #[must_use]
     pub fn read_metrics(&self) -> ZstdReadMetrics {
-        self.metrics.snapshot()
+        self.reader.metrics.snapshot()
     }
 
     /// Resets read-path cache & decompression counters to zero.
     pub fn reset_read_metrics(&self) {
-        self.metrics.reset();
+        self.reader.metrics.reset();
     }
 
     // -----------------------------------------------------------------------
@@ -2877,7 +2998,7 @@ impl ZstdSegmentStore {
     }
 
     /// Durably syncs all active files (`active.zseg`, `active.zidx`, and `tip.wal`).
-    pub fn sync_all(&mut self) -> Result<(), ZstdSegmentError> {
+    pub fn sync_all(&self) -> Result<(), ZstdSegmentError> {
         if self.config.read_only {
             return Ok(());
         }
@@ -2897,6 +3018,56 @@ impl ZstdSegmentStore {
     // Read API (all `&self`, bounded LRU caches, selective stream decode)
     // -----------------------------------------------------------------------
 
+    pub(crate) fn pin_block(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<PinnedZstdBlock>, ZstdSegmentError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        let source = if let Some(entry) = self.find_tip_entry(block_num) {
+            let wal = self
+                .tip_wal_file
+                .as_ref()
+                .ok_or_else(|| ZstdSegmentError::Corrupt("tip.wal handle is not open".into()))?;
+            PinnedSource::Tip {
+                file: pin_active_file(wal, || &self.tip_wal_path)?,
+                block_num,
+                id: entry.block_id,
+                offset: entry.file_offset,
+                len: entry.record_len,
+            }
+        } else {
+            let Some((loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
+                return Ok(None);
+            };
+            let (data, index) = match loc {
+                SegmentLocation::Active(_) => {
+                    let (data, index) = self.open_segment_files(loc)?;
+                    (
+                        pin_active_file(&data, || &self.active_data_path)?,
+                        pin_active_file(&index, || &self.active_zidx_path)?,
+                    )
+                }
+                SegmentLocation::Sealed { index, .. } => {
+                    let seg = &self.sealed_segments[index];
+                    (File::open(&seg.data_path)?, File::open(&seg.zidx_path)?)
+                }
+            };
+            PinnedSource::Chunk {
+                reader: Arc::clone(&self.reader),
+                data,
+                index,
+                key: ChunkCacheKey {
+                    segment_first_bn: loc.first_bn(),
+                    chunk_idx,
+                },
+                slot,
+            }
+        };
+        Ok(Some(PinnedZstdBlock(source)))
+    }
+
     /// Returns the stored 32-byte `block_id` for `block_num` in `O(1)` without decompressing
     /// any payload streams (decodes only `meta_zstd` on chunk cache miss).
     pub fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ZstdSegmentError> {
@@ -2909,10 +3080,9 @@ impl ZstdSegmentStore {
         let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
             return Ok(None);
         };
-        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
+        let entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
         let id = entry.extract_block_id(slot)?;
-        entry.recompute_bytes();
-        self.put_cached_chunk(entry);
+        self.reader.put_cached_chunk(entry);
         Ok(Some(id))
     }
 
@@ -2933,10 +3103,9 @@ impl ZstdSegmentStore {
         let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
             return Ok(None);
         };
-        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
+        let entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
         let prev = entry.extract_prev_block_id(slot)?;
-        entry.recompute_bytes();
-        self.put_cached_chunk(entry);
+        self.reader.put_cached_chunk(entry);
         Ok(prev)
     }
 
@@ -2958,10 +3127,9 @@ impl ZstdSegmentStore {
         let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
             return Ok(None);
         };
-        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::RAW_BLOCK)?;
+        let entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::RAW_BLOCK)?;
         let raw = entry.extract_raw_block(slot)?;
-        entry.recompute_bytes();
-        self.put_cached_chunk(entry);
+        self.reader.put_cached_chunk(entry);
         Ok(raw)
     }
 
@@ -3036,10 +3204,9 @@ impl ZstdSegmentStore {
         let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
             return Ok(None);
         };
-        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, mask)?;
+        let entry = self.load_chunk_with_streams(seg_loc, chunk_idx, mask)?;
         let (record, _lib) = entry.extract_ship_record(block_num, slot, mask)?;
-        entry.recompute_bytes();
-        self.put_cached_chunk(entry);
+        self.reader.put_cached_chunk(entry);
         Ok(Some(record))
     }
 
@@ -3053,9 +3220,9 @@ impl ZstdSegmentStore {
             return Ok(false);
         };
         let (data_file, zidx_file) = self.open_segment_files(seg_loc)?;
-        let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+        let zidx = self.reader.read_zidx_entry(&zidx_file, chunk_idx)?;
         let mut raw_chunk = vec![0u8; zidx.chunk_total_bytes as usize];
-        self.read_exact_at_file(&data_file, zidx.chunk_offset, &mut raw_chunk)?;
+        read_exact_at(&data_file, zidx.chunk_offset, &mut raw_chunk)?;
         verify_chunk_bytes(&raw_chunk, self.config.frame_blocks, zidx)?;
         Ok(true)
     }
@@ -3734,9 +3901,7 @@ impl ZstdSegmentStore {
             .tip_wal_file
             .as_ref()
             .ok_or_else(|| ZstdSegmentError::Corrupt("tip.wal handle is not open".into()))?;
-        let mut raw = vec![0u8; entry.record_len as usize];
-        self.read_exact_at_file(file, entry.file_offset, &mut raw)?;
-        decode_and_verify_tip_record(&raw, entry.block_num)
+        read_wal_record(file, entry.file_offset, entry.record_len, entry.block_num)
     }
 
     fn read_all_tip_records(&self) -> Result<Vec<StoredRecord>, ZstdSegmentError> {
@@ -3799,7 +3964,22 @@ impl ZstdSegmentStore {
             segment_first_bn: loc.first_bn(),
             chunk_idx,
         };
+        let mut entry = self
+            .reader
+            .load_metadata(key, || self.open_segment_files(loc))?;
+        self.reader.load_streams(&mut entry, requested_mask, || {
+            self.open_segment_files(loc).map(|(data, _)| data)
+        })?;
+        Ok(entry)
+    }
+}
 
+impl ChunkReader {
+    fn load_metadata<'a>(
+        &self,
+        key: ChunkCacheKey,
+        open: impl FnOnce() -> Result<(SegmentFileRef<'a>, SegmentFileRef<'a>), ZstdSegmentError>,
+    ) -> Result<DecodedChunkEntry, ZstdSegmentError> {
         let cached = {
             let mut cache = self
                 .chunk_cache
@@ -3808,23 +3988,28 @@ impl ZstdSegmentStore {
             cache.take(key)
         };
 
-        let mut entry = if let Some(entry) = cached {
+        if let Some(entry) = cached {
             self.metrics
                 .chunk_cache_hits
                 .fetch_add(1, Ordering::Relaxed);
-            if entry.has_streams(requested_mask) {
-                return Ok(entry);
-            }
-            entry
+            Ok(entry)
         } else {
             self.metrics
                 .chunk_cache_misses
                 .fetch_add(1, Ordering::Relaxed);
-            let (data_file, zidx_file) = self.open_segment_files(loc)?;
-            let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+            let (data_file, zidx_file) = open()?;
+            let zidx = self.read_zidx_entry(&zidx_file, key.chunk_idx)?;
             let mut hdr_buf = [0u8; ZSEG_CHUNK_HEADER_BYTES];
-            self.read_exact_at_file(&data_file, zidx.chunk_offset, &mut hdr_buf)?;
-            let header = ChunkHeader::decode(&hdr_buf, self.config.frame_blocks)?;
+            read_exact_at(&data_file, zidx.chunk_offset, &mut hdr_buf)?;
+            let header = ChunkHeader::decode(&hdr_buf, self.frame_blocks)?;
+            if u64::from(header.first_bn)
+                != u64::from(key.segment_first_bn) + key.chunk_idx * u64::from(self.frame_blocks)
+            {
+                return Err(ZstdSegmentError::Corrupt(format!(
+                    "unexpected chunk start block {}",
+                    header.first_bn
+                )));
+            }
             if header.total_bytes()? != zidx.chunk_total_bytes
                 || header.block_count != zidx.block_count
                 || header.stream_mask != zidx.stream_mask
@@ -3836,29 +4021,28 @@ impl ZstdSegmentStore {
             }
 
             let mut meta_comp = vec![0u8; header.meta_comp_len as usize];
-            self.read_exact_at_file(
+            read_exact_at(
                 &data_file,
                 header.meta_offset(zidx.chunk_offset),
                 &mut meta_comp,
             )?;
-            let expected_meta_len =
-                expected_meta_uncompressed_len(self.config.kind, header.block_count);
+            let expected_meta_len = expected_meta_uncompressed_len(self.kind, header.block_count);
             let meta_plain = zstd_decompress_frame_bounded(
                 &meta_comp,
-                self.config.max_decompressed_stream_bytes,
+                self.max_decompressed_stream_bytes,
                 Some(expected_meta_len),
             )?;
             self.metrics
                 .meta_frames_decompressed
                 .fetch_add(1, Ordering::Relaxed);
             let meta = DecodedChunkMeta::decode(
-                self.config.kind,
+                self.kind,
                 &meta_plain,
                 header.block_count,
                 header.stream_mask,
             )?;
 
-            DecodedChunkEntry {
+            Ok(DecodedChunkEntry {
                 key,
                 chunk_offset: zidx.chunk_offset,
                 header,
@@ -3868,18 +4052,25 @@ impl ZstdSegmentStore {
                 delta_stream: None,
                 finality_stream: None,
                 approx_bytes: 0,
-            }
-        };
+            })
+        }
+    }
 
+    fn load_streams<'a>(
+        &self,
+        entry: &mut DecodedChunkEntry,
+        requested_mask: StreamMask,
+        open: impl FnOnce() -> Result<SegmentFileRef<'a>, ZstdSegmentError>,
+    ) -> Result<(), ZstdSegmentError> {
         // Selectively read & decompress ONLY the newly requested stream frames!
         let needed = requested_mask.intersection(entry.header.stream_mask);
         if needed.bits() != 0 && !entry.has_streams(needed) {
-            let (data_file, _zidx_file) = self.open_segment_files(loc)?;
-            let max_bytes = self.config.max_decompressed_stream_bytes;
+            let data_file = open()?;
+            let max_bytes = self.max_decompressed_stream_bytes;
 
             if needed.contains(StreamMask::RAW_BLOCK) && entry.raw_stream.is_none() {
                 let mut comp = vec![0u8; entry.header.raw_comp_len as usize];
-                self.read_exact_at_file(
+                read_exact_at(
                     &data_file,
                     entry.header.raw_offset(entry.chunk_offset),
                     &mut comp,
@@ -3897,7 +4088,7 @@ impl ZstdSegmentStore {
 
             if needed.contains(StreamMask::TRACES) && entry.trace_stream.is_none() {
                 let mut comp = vec![0u8; entry.header.trace_comp_len as usize];
-                self.read_exact_at_file(
+                read_exact_at(
                     &data_file,
                     entry.header.trace_offset(entry.chunk_offset),
                     &mut comp,
@@ -3915,7 +4106,7 @@ impl ZstdSegmentStore {
 
             if needed.contains(StreamMask::DELTAS) && entry.delta_stream.is_none() {
                 let mut comp = vec![0u8; entry.header.delta_comp_len as usize];
-                self.read_exact_at_file(
+                read_exact_at(
                     &data_file,
                     entry.header.delta_offset(entry.chunk_offset),
                     &mut comp,
@@ -3933,7 +4124,7 @@ impl ZstdSegmentStore {
 
             if needed.contains(StreamMask::FINALITY_DATA) && entry.finality_stream.is_none() {
                 let mut comp = vec![0u8; entry.header.finality_comp_len as usize];
-                self.read_exact_at_file(
+                read_exact_at(
                     &data_file,
                     entry.header.finality_offset(entry.chunk_offset),
                     &mut comp,
@@ -3950,9 +4141,33 @@ impl ZstdSegmentStore {
             }
         }
 
-        Ok(entry)
+        Ok(())
     }
 
+    fn put_cached_chunk(&self, mut entry: DecodedChunkEntry) {
+        entry.recompute_bytes();
+        let mut cache = self
+            .chunk_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.put(entry);
+    }
+
+    fn read_zidx_entry(
+        &self,
+        zidx_file: &File,
+        chunk_idx: u64,
+    ) -> Result<ZidxEntry, ZstdSegmentError> {
+        let mut buf = [0u8; ZIDX_ENTRY_BYTES];
+        let offset = chunk_idx
+            .checked_mul(ZIDX_ENTRY_BYTES as u64)
+            .ok_or_else(|| ZstdSegmentError::Corrupt(".zidx offset overflow".into()))?;
+        read_exact_at(zidx_file, offset, &mut buf)?;
+        ZidxEntry::decode(&buf, self.frame_blocks)
+    }
+}
+
+impl ZstdSegmentStore {
     fn decode_chunk_prefix_records(
         &self,
         segment_first_bn: u32,
@@ -3988,14 +4203,6 @@ impl ZstdSegmentStore {
         Ok(out)
     }
 
-    fn put_cached_chunk(&self, entry: DecodedChunkEntry) {
-        let mut cache = self
-            .chunk_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.put(entry);
-    }
-
     fn evict_segment_from_caches(&self, segment_first_bn: u32) {
         {
             let mut fds = self
@@ -4006,6 +4213,7 @@ impl ZstdSegmentStore {
         }
         {
             let mut chunks = self
+                .reader
                 .chunk_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4023,6 +4231,7 @@ impl ZstdSegmentStore {
         }
         {
             let mut chunks = self
+                .reader
                 .chunk_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4080,50 +4289,12 @@ impl ZstdSegmentStore {
         }
     }
 
-    fn read_zidx_entry(
-        &self,
-        zidx_file: &File,
-        chunk_idx: u64,
-    ) -> Result<ZidxEntry, ZstdSegmentError> {
-        let mut buf = [0u8; ZIDX_ENTRY_BYTES];
-        let offset = chunk_idx
-            .checked_mul(ZIDX_ENTRY_BYTES as u64)
-            .ok_or_else(|| ZstdSegmentError::Corrupt(".zidx offset overflow".into()))?;
-        self.read_exact_at_file(zidx_file, offset, &mut buf)?;
-        ZidxEntry::decode(&buf, self.config.frame_blocks)
-    }
-
     fn read_active_zidx_entry(&self, chunk_idx: u64) -> Result<ZidxEntry, ZstdSegmentError> {
         let zidx = self
             .active_zidx_file
             .as_ref()
             .ok_or_else(|| ZstdSegmentError::Corrupt("active .zidx handle is not open".into()))?;
-        self.read_zidx_entry(zidx, chunk_idx)
-    }
-
-    fn read_exact_at_file(
-        &self,
-        file: &File,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), ZstdSegmentError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt as _;
-            file.read_exact_at(buf, offset)?;
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            let _guard = self
-                .io_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut reader = file;
-            reader.seek(SeekFrom::Start(offset))?;
-            reader.read_exact(buf)?;
-            Ok(())
-        }
+        self.reader.read_zidx_entry(zidx, chunk_idx)
     }
 
     fn ensure_active_data_open(&mut self) -> Result<&mut File, ZstdSegmentError> {
@@ -4170,7 +4341,7 @@ impl ZstdSegmentStore {
             self.last_irreversible = BlockPosition::default();
             return Ok(());
         };
-        let mut entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
+        let entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::NONE)?;
         let meta = entry.meta.entries[slot];
         self.head = BlockPosition {
             block_num: last_bn,
@@ -4181,8 +4352,7 @@ impl ZstdSegmentStore {
         } else {
             meta.last_irreversible
         };
-        entry.recompute_bytes();
-        self.put_cached_chunk(entry);
+        self.reader.put_cached_chunk(entry);
         Ok(())
     }
 
@@ -4399,11 +4569,11 @@ impl ZstdSegmentStore {
             if chunk_first_bn > max_bn {
                 break;
             }
-            let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+            let zidx = self.reader.read_zidx_entry(&zidx_file, chunk_idx)?;
             if !zidx.stream_mask.contains(stream_bit) {
                 continue;
             }
-            let mut chunk = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::NONE)?;
+            let chunk = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::NONE)?;
             let mut found = None;
             for (slot, meta) in chunk.meta.entries.iter().enumerate() {
                 let bn = chunk.header.first_bn + (slot as u32);
@@ -4412,8 +4582,7 @@ impl ZstdSegmentStore {
                     break;
                 }
             }
-            chunk.recompute_bytes();
-            self.put_cached_chunk(chunk);
+            self.reader.put_cached_chunk(chunk);
             if found.is_some() {
                 return Ok(found);
             }
@@ -4436,7 +4605,7 @@ impl ZstdSegmentStore {
         let frame_blocks = self.config.frame_blocks;
         for chunk_idx in (0..total_chunks).rev() {
             let chunk_first_bn = seg_first_bn + (chunk_idx as u32) * frame_blocks;
-            let zidx = self.read_zidx_entry(&zidx_file, chunk_idx)?;
+            let zidx = self.reader.read_zidx_entry(&zidx_file, chunk_idx)?;
             let chunk_last_bn = chunk_first_bn + u32::from(zidx.block_count) - 1;
             if chunk_last_bn < min_bn {
                 break;
@@ -4444,7 +4613,7 @@ impl ZstdSegmentStore {
             if !zidx.stream_mask.contains(stream_bit) {
                 continue;
             }
-            let mut chunk = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::NONE)?;
+            let chunk = self.load_chunk_with_streams(loc, chunk_idx, StreamMask::NONE)?;
             let mut found = None;
             for (slot, meta) in chunk.meta.entries.iter().enumerate().rev() {
                 let bn = chunk.header.first_bn + (slot as u32);
@@ -4453,8 +4622,7 @@ impl ZstdSegmentStore {
                     break;
                 }
             }
-            chunk.recompute_bytes();
-            self.put_cached_chunk(chunk);
+            self.reader.put_cached_chunk(chunk);
             if found.is_some() {
                 return Ok(found);
             }
@@ -6143,9 +6311,35 @@ mod tests {
         assert_eq!(m.chunk_cache_hits, 2);
         assert_eq!(m.chunk_cache_misses, 4);
 
-        let cache = store.chunk_cache.lock().unwrap();
+        let cache = store.reader.chunk_cache.lock().unwrap();
         assert!(cache.entries.len() <= 2);
         assert!(cache.total_bytes <= 64 * 1024);
+    }
+
+    #[test]
+    fn pinned_zstd_id_miss_skips_raw_and_matching_reads_share_the_chunk_cache() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = ZstdSegmentConfig::blocks_default();
+        config.frame_blocks = 2;
+        let mut store = ZstdSegmentStore::open(tmp.path(), config).unwrap();
+        for n in 1..=2 {
+            store
+                .append_block(n, fake_block_id(n, 7), &[n as u8], false)
+                .unwrap();
+        }
+        store.clear_all_caches();
+        store.reset_read_metrics();
+        let pin = |n| store.pin_block(n).unwrap().unwrap();
+        assert_eq!(pin(1).read(Some(fake_block_id(1, 8))).unwrap(), None);
+        assert_eq!(store.read_metrics().raw_frames_decompressed, 0);
+        assert_eq!(
+            pin(1).read(Some(fake_block_id(1, 7))).unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(pin(2).read(None).unwrap(), Some(vec![2]));
+        let metrics = store.read_metrics();
+        assert_eq!(metrics.meta_frames_decompressed, 1);
+        assert_eq!(metrics.raw_frames_decompressed, 1);
     }
 
     #[test]

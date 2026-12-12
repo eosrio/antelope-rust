@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::block_log::{
     BLOCK_LOG_MAGIC, BLOCK_LOG_REPAIR_HINT, BlockLogError, BlockLogStats, map_tail_error,
+    pin_active_file,
 };
 use crate::segment_catalog::{
     DEFAULT_FD_CACHE_CAP, DirLock, FdCacheStats, SegmentCatalog, SegmentCatalogConfig,
@@ -417,6 +418,82 @@ struct SealedSegmentInfo {
     index_base_block_num: u32,
     /// In-memory offset fallback used only in RO mode when companion `.index` is absent.
     in_memory_offsets: Option<Vec<u64>>,
+}
+
+#[derive(Clone, Copy)]
+struct RecordBounds {
+    index_base: u32,
+    last: u32,
+    header_end: u64,
+    end: u64,
+}
+
+impl RecordBounds {
+    fn span(
+        self,
+        block_num: u32,
+        index: Option<&File>,
+        offsets: Option<&[u64]>,
+    ) -> Result<(u64, u64), BlockLogError> {
+        let pos = read_offset_from_source(index, offsets, self.index_base, block_num)?;
+        let next = if block_num == self.last {
+            // The next index entry may be written concurrently. Use the published end.
+            self.end
+        } else {
+            read_offset_from_source(index, offsets, self.index_base, block_num + 1)?
+        };
+        validate_record_span(pos, next, self.header_end, self.end, block_num)
+    }
+}
+
+enum PinnedSpan {
+    Disk(File, RecordBounds),
+    Memory(u64, u64),
+}
+
+pub(crate) struct PinnedSpringBlock {
+    log: File,
+    span: PinnedSpan,
+}
+
+impl PinnedSpringBlock {
+    fn span(&self, block_num: u32) -> Result<(u64, u64), BlockLogError> {
+        match &self.span {
+            PinnedSpan::Disk(index, bounds) => bounds.span(block_num, Some(index), None),
+            PinnedSpan::Memory(pos, len) => Ok((*pos, *len)),
+        }
+    }
+
+    pub(crate) fn read(
+        self,
+        block_num: u32,
+        expected: Option<Checksum256>,
+    ) -> Result<Option<Vec<u8>>, BlockLogError> {
+        let (pos, len) = self.span(block_num)?;
+        let raw = read_and_verify_record(&self.log, pos, len, block_num)?;
+        if let Some(id) = expected
+            && compute_block_id_from_raw(&raw)? != id
+        {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    pub(crate) fn id(self, block_num: u32) -> Result<Checksum256, BlockLogError> {
+        let (pos, len) = self.span(block_num)?;
+        read_block_id_at(&self.log, pos, len, block_num)
+    }
+}
+
+enum SpringLocation<'a> {
+    Active(&'a ActiveSpringSegment),
+    Sealed(&'a SegmentMeta),
+}
+
+struct SpringRecord<'a> {
+    location: SpringLocation<'a>,
+    bounds: RecordBounds,
+    offsets: Option<&'a [u64]>,
 }
 
 /// Spring-compatible stride-segmented block log supporting v1/v2/v3 + pruned RO logs and full
@@ -946,45 +1023,115 @@ impl SpringBlockLog {
         Ok(())
     }
 
-    /// Reads the raw `fc::raw`-encoded `SignedBlock` bytes for `block_num` in `O(log S)` segment
-    /// search + `O(1)` index seek.
-    pub fn get_raw_block_by_num(&self, block_num: u32) -> Result<Option<Vec<u8>>, BlockLogError> {
+    fn locate(&self, block_num: u32) -> Option<SpringRecord<'_>> {
         if block_num == 0 {
-            return Ok(None);
+            return None;
         }
-
-        // Fast path: check active segment first.
         if let Some(active) = &self.active
             && let (Some(first), Some(last)) = (active.first_block_num(), active.last_block_num())
             && block_num >= first
             && block_num <= last
         {
-            let (pos, raw_len) = read_record_span_from_active(active, block_num)?;
-            let raw = read_and_verify_record(&active.log_file, pos, raw_len, block_num)?;
-            return Ok(Some(raw));
+            return Some(SpringRecord {
+                location: SpringLocation::Active(active),
+                bounds: RecordBounds {
+                    index_base: active.index_base_block_num,
+                    last,
+                    header_end: active.preamble.header_end_pos,
+                    end: active.end_of_block_pos,
+                },
+                offsets: active.in_memory_offsets.as_deref(),
+            });
         }
-
-        // Retained segments: O(log S) binary search + bounded LRU FD cache.
-        let Some(seg) = self.catalog.find_segment(block_num) else {
-            return Ok(None);
-        };
-        let Some(info) = self.sealed_info.get(&seg.first_block_num) else {
-            return Ok(None);
-        };
+        let seg = self.catalog.find_segment(block_num)?;
+        let info = self.sealed_info.get(&seg.first_block_num)?;
         if info.block_count == 0
             || block_num < info.available_first_block_num
             || block_num > info.last_block_num
         {
-            return Ok(None);
+            return None;
         }
+        Some(SpringRecord {
+            location: SpringLocation::Sealed(seg),
+            bounds: RecordBounds {
+                index_base: info.index_base_block_num,
+                last: info.last_block_num,
+                header_end: info.preamble.header_end_pos,
+                end: info.end_of_block_pos,
+            },
+            offsets: info.in_memory_offsets.as_deref(),
+        })
+    }
 
-        let log_file = self
-            .catalog
-            .open_segment_log(seg)
-            .map_err(map_catalog_error)?;
-        let (pos, raw_len) = read_record_span_from_sealed(&self.catalog, seg, info, block_num)?;
-        let raw = read_and_verify_record(&log_file, pos, raw_len, block_num)?;
-        Ok(Some(raw))
+    pub(crate) fn pin_block(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<PinnedSpringBlock>, BlockLogError> {
+        let Some(record) = self.locate(block_num) else {
+            return Ok(None);
+        };
+        let log = match record.location {
+            SpringLocation::Active(active) => {
+                pin_active_file(&active.log_file, || self.dir.join("blocks.log"))?
+            }
+            SpringLocation::Sealed(seg) => File::open(&seg.log_path)?,
+        };
+        let span = if record.offsets.is_some() {
+            // A read-only mount may have rebuilt the whole index in RAM. Copy only this span.
+            let (pos, len) = record.bounds.span(block_num, None, record.offsets)?;
+            PinnedSpan::Memory(pos, len)
+        } else {
+            let index = match record.location {
+                SpringLocation::Active(active) => {
+                    let index = active.index_file.as_ref().ok_or_else(|| {
+                        BlockLogError::Corrupt(format!(
+                            "missing index handle for block {block_num}"
+                        ))
+                    })?;
+                    pin_active_file(index, || self.dir.join("blocks.index"))?
+                }
+                SpringLocation::Sealed(seg) => File::open(&seg.index_path)?,
+            };
+            PinnedSpan::Disk(index, record.bounds)
+        };
+        Ok(Some(PinnedSpringBlock { log, span }))
+    }
+
+    fn read_record<T>(
+        &self,
+        block_num: u32,
+        read: impl FnOnce(&File, u64, u64, u32) -> Result<T, BlockLogError>,
+    ) -> Result<Option<T>, BlockLogError> {
+        let Some(record) = self.locate(block_num) else {
+            return Ok(None);
+        };
+        let log_handle;
+        let index_handle;
+        let (log, index) = match record.location {
+            SpringLocation::Active(active) => (&active.log_file, active.index_file.as_ref()),
+            SpringLocation::Sealed(seg) => {
+                log_handle = self
+                    .catalog
+                    .open_segment_log(seg)
+                    .map_err(map_catalog_error)?;
+                index_handle = if record.offsets.is_some() {
+                    None
+                } else {
+                    self.catalog
+                        .open_segment_index(seg)
+                        .map_err(map_catalog_error)?
+                };
+                (log_handle.as_ref(), index_handle.as_deref())
+            }
+        };
+        let (pos, raw_len) = record.bounds.span(block_num, index, record.offsets)?;
+        read(log, pos, raw_len, block_num).map(Some)
+    }
+
+    /// Reads the raw `fc::raw`-encoded `SignedBlock` bytes for `block_num` in `O(log S)` segment
+    /// search + `O(1)` index seek.
+    pub fn get_raw_block_by_num(&self, block_num: u32) -> Result<Option<Vec<u8>>, BlockLogError> {
+        self.read_record(block_num, read_and_verify_record)
     }
 
     /// Computes the canonical `block_id` for `block_num` in `O(1)` I/O by reading only the
@@ -993,40 +1140,7 @@ impl SpringBlockLog {
         &self,
         block_num: u32,
     ) -> Result<Option<Checksum256>, BlockLogError> {
-        if block_num == 0 {
-            return Ok(None);
-        }
-
-        if let Some(active) = &self.active
-            && let (Some(first), Some(last)) = (active.first_block_num(), active.last_block_num())
-            && block_num >= first
-            && block_num <= last
-        {
-            let (pos, raw_len) = read_record_span_from_active(active, block_num)?;
-            let id = read_block_id_at(&active.log_file, pos, raw_len, block_num)?;
-            return Ok(Some(id));
-        }
-
-        let Some(seg) = self.catalog.find_segment(block_num) else {
-            return Ok(None);
-        };
-        let Some(info) = self.sealed_info.get(&seg.first_block_num) else {
-            return Ok(None);
-        };
-        if info.block_count == 0
-            || block_num < info.available_first_block_num
-            || block_num > info.last_block_num
-        {
-            return Ok(None);
-        }
-
-        let log_file = self
-            .catalog
-            .open_segment_log(seg)
-            .map_err(map_catalog_error)?;
-        let (pos, raw_len) = read_record_span_from_sealed(&self.catalog, seg, info, block_num)?;
-        let id = read_block_id_at(&log_file, pos, raw_len, block_num)?;
-        Ok(Some(id))
+        self.read_record(block_num, read_block_id_at)
     }
 
     /// Zero-RAM `O(1)` lookup by `block_id`: extracts `block_num = u32::from_be_bytes(id[0..4])`,
@@ -2367,74 +2481,6 @@ fn verify_record_at(
     }
 
     Ok(probed)
-}
-
-fn read_record_span_from_active(
-    active: &ActiveSpringSegment,
-    block_num: u32,
-) -> Result<(u64, u64), BlockLogError> {
-    let last_bn = active
-        .last_block_num()
-        .ok_or_else(|| BlockLogError::Corrupt("active segment empty during span lookup".into()))?;
-    let pos = read_offset_from_source(
-        active.index_file.as_ref(),
-        active.in_memory_offsets.as_deref(),
-        active.index_base_block_num,
-        block_num,
-    )?;
-    let next_pos = if block_num < last_bn {
-        read_offset_from_source(
-            active.index_file.as_ref(),
-            active.in_memory_offsets.as_deref(),
-            active.index_base_block_num,
-            block_num + 1,
-        )?
-    } else {
-        active.end_of_block_pos
-    };
-    validate_record_span(
-        pos,
-        next_pos,
-        active.preamble.header_end_pos,
-        active.end_of_block_pos,
-        block_num,
-    )
-}
-
-fn read_record_span_from_sealed(
-    catalog: &SegmentCatalog,
-    seg: &SegmentMeta,
-    info: &SealedSegmentInfo,
-    block_num: u32,
-) -> Result<(u64, u64), BlockLogError> {
-    let idx_handle = if info.in_memory_offsets.is_some() {
-        None
-    } else {
-        catalog.open_segment_index(seg).map_err(map_catalog_error)?
-    };
-    let pos = read_offset_from_source(
-        idx_handle.as_deref(),
-        info.in_memory_offsets.as_deref(),
-        info.index_base_block_num,
-        block_num,
-    )?;
-    let next_pos = if block_num < info.last_block_num {
-        read_offset_from_source(
-            idx_handle.as_deref(),
-            info.in_memory_offsets.as_deref(),
-            info.index_base_block_num,
-            block_num + 1,
-        )?
-    } else {
-        info.end_of_block_pos
-    };
-    validate_record_span(
-        pos,
-        next_pos,
-        info.preamble.header_end_pos,
-        info.end_of_block_pos,
-        block_num,
-    )
 }
 
 fn read_offset_from_source(

@@ -11,6 +11,8 @@
 //! Zero `unsafe` code throughout.
 
 mod bootstrap_weight;
+#[cfg(test)]
+mod cold_read_tests;
 mod legacy_follower;
 #[cfg(test)]
 mod legacy_tests;
@@ -1272,6 +1274,17 @@ impl RuntimeBlockProvider {
         Ok(())
     }
 
+    // Do not chain the payload read onto the RwLock expression: its temporary guard
+    // would live through disk I/O and decompression, stalling finalized appends.
+    fn pin_logged_block(&self, block_num: u32) -> Option<crate::block_log::PinnedBlock> {
+        self.block_log
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin_block(block_num)
+            .ok()
+            .flatten()
+    }
+
     fn block_log_bounds(&self) -> (u32, u32) {
         let log = self
             .block_log
@@ -1356,11 +1369,7 @@ impl BlockProvider for RuntimeBlockProvider {
         if let Some(raw) = cached {
             return Some(raw.bytes().to_vec());
         }
-        let log = self
-            .block_log
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        log.get_raw_block_by_num(block_num).ok().flatten()
+        self.pin_logged_block(block_num)?.read(None).ok().flatten()
     }
 
     fn get_raw_block_by_id(&self, block_id: &Checksum256) -> Option<Vec<u8>> {
@@ -1374,11 +1383,10 @@ impl BlockProvider for RuntimeBlockProvider {
         if let Some(raw) = cached {
             return Some(raw.bytes().to_vec());
         }
-        let log = self
-            .block_log
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        log.get_raw_block_by_id(block_id).ok().flatten()
+        self.pin_logged_block(BlockHeader::num_from_id(block_id))?
+            .read(Some(*block_id))
+            .ok()
+            .flatten()
     }
 
     fn block_id_for_num(&self, block_num: u32) -> Option<Checksum256> {
@@ -1391,11 +1399,7 @@ impl BlockProvider for RuntimeBlockProvider {
                 return Some(*id);
             }
         }
-        let log = self
-            .block_log
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        log.get_block_id_by_num(block_num).ok().flatten()
+        self.pin_logged_block(block_num)?.id().ok()
     }
 
     fn earliest_available_block_num(&self) -> u32 {
