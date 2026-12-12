@@ -162,7 +162,7 @@ use crate::snapshot_import_marker::{
 };
 use crate::vote_processor::{
     VerifiedVote, VoteEvent, VotePeer, VoteProcessor, VoteProcessorConfig, VoteRelay,
-    VoteTargetRegistry,
+    VoteTargetRegistry, VoteWorkers,
 };
 use crate::wormwire::{
     WormDbActionRecord, WormDbMutationRecord, WormDbPushConfig, WormDbPushEvent, WormDbPushHandle,
@@ -4290,6 +4290,7 @@ pub struct NodeRuntimeHandle {
     /// provider and its block log lock) until the chain writer and its finalizer worker drop
     /// their vote senders, so [`Self::wait_stopped`] awaits it after joining the writer.
     local_vote_gossip_task: Option<JoinHandle<()>>,
+    vote_workers: VoteWorkers,
 }
 
 /// First fatal failure (panic) observed on a critical runtime thread or task (PRR-078).
@@ -4948,6 +4949,21 @@ impl NodeRuntimeHandle {
         {
             task.abort();
             let _ = task.await;
+        }
+        // Peer intake has stopped. The OS vote workers retain the chain provider
+        // through their chain and relay callbacks until the threads actually exit.
+        // Join off the async executor so an immediate restart can reopen blocks.
+        if !self.vote_workers.is_empty() {
+            let workers = self.vote_workers;
+            match tokio::task::spawn_blocking(move || workers.join()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(payload)) => self
+                    .critical_failure
+                    .record("antelope-vote", panic_payload_message(payload.as_ref())),
+                Err(err) => self
+                    .critical_failure
+                    .record("antelope-vote", err.to_string()),
+            }
         }
         if let Some(wormdb) = self.wormdb_handle.take() {
             wormdb.shutdown().await;
@@ -6185,7 +6201,7 @@ impl NodeRuntime {
         // PRR-046: peer Savanna votes are verified on their own bounded thread pool (Spring
         // `vote_processor_t`), never on the chain writer. Verified votes are relayed at once
         // and handed to the writer for aggregation by this bridge task.
-        let vote_processor = {
+        let (vote_processor, vote_workers) = {
             let chain_provider = Arc::clone(&startup.provider);
             let relay_gossip = gossip.clone();
             let relay: VoteRelay = Arc::new(move |vote, from| {
@@ -6195,7 +6211,7 @@ impl NodeRuntime {
                     from.exclude_outbound(),
                 );
             });
-            let (processor, mut vote_rx) = VoteProcessor::start(
+            let (processor, mut vote_rx, workers) = VoteProcessor::start(
                 VoteProcessorConfig {
                     threads: if startup.latest_header_state.is_some() { config.vote_threads } else { 0 },
                     ..VoteProcessorConfig::default()
@@ -6239,7 +6255,7 @@ impl NodeRuntime {
                     }
                 }
             }));
-            processor
+            (processor, workers)
         };
 
         // Graceful drain grace-timer task: sleeps briefly after the writer signals
@@ -7077,6 +7093,7 @@ impl NodeRuntime {
             account_query_seeder,
             finalizer_worker: startup.finalizer_worker,
             local_vote_gossip_task: local_vote_gossip_task.into_inner(),
+            vote_workers,
         })
     }
 }
@@ -25950,6 +25967,8 @@ mod local_vote_gossip_stop_tests {
         let data_dir = tmp.path().join("node-data");
         for cycle in 0..3 {
             let mut cfg = test_config(data_dir.clone(), ReplayBackendKind::Mdbx);
+            // Exercise disabled, single-thread and pool teardown on consecutive restarts.
+            cfg.vote_threads = [0, 1, 4][cycle];
             if cycle > 0 {
                 cfg.snapshot = None;
             }
