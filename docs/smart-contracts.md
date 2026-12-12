@@ -26,12 +26,12 @@ The runner launches its own stdio MCP process. It waits for results, checks them
 | --- | --- |
 | Simulate Alice adding 7 | A new row appears in the preview. Querying the table still returns no rows. |
 | Execute 7 and then 5 | Wasmi and Winch agree. The single row has `owner` equal to `alice` and `total` equal to the decimal string `"12"`. Alice pays RAM. |
-| Change only the actor to Bob | Adding to Alice’s row fails with `missing authority of alice`. |
+| Repeat the 7-unit payload with Bob as actor | Adding to Alice’s row fails with `missing authority of alice`. |
 | Try zero and an overflowing sum | The two failures say `units must be positive` and `total overflow`. |
 | Run seed 42 | All 20 iterations pass. The report includes how many generated actions ran. |
 | Rewind and queue one action | The table returns to its baseline and `proposal_before_shutdown` is `pending`. |
 
-Change the expected payer in a **copy** of [tally.json](../.agents/skills/antelope-contracts/assets/tally.json) to `["dev"]` and run the same command with that copy. It should exit with `Unexpected RAM payers`. This checks a cost that the business value alone cannot reveal.
+Change the first step’s `expected_payers` in a **copy** of [tally.json](../.agents/skills/antelope-contracts/assets/tally.json) to `["dev"]` and run the same command with that copy. It should exit with `Unexpected RAM payers`. This checks a cost that the business value alone cannot reveal.
 
 ## Read the bytes before changing the logic
 
@@ -62,7 +62,7 @@ In your MCP client, set the command to the absolute path of the playground binar
 
 Ask the agent to do one specific change.
 
-> Use $antelope-contracts and $antelope-contract-testing. Adapt the tally to cap each owner at 100 points. Demonstrate Alice reaching 100, rejecting 101 and preserving Bob’s independent total. Check the RAM payer, test the same payload under another signer and report the seed and failing cases. Work locally and leave approval to me.
+> Use `$antelope-contracts` and `$antelope-contract-testing`. Adapt the tally to cap each owner at 100 points. Demonstrate Alice reaching 100, rejecting 101 and preserving Bob’s independent total. Check the RAM payer, test the same payload under another signer and report the seed and failing cases. Work locally and leave approval to me.
 
 An agent that supports repository skills can read the two directories in `.agents/skills`. To use them in another project, copy the complete skill folders, including the assets and script, into that client’s skill directory. With a plain chat client, provide the relevant Markdown and example files as context. The Python runner works independently of skill discovery.
 
