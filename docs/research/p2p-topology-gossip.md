@@ -1,9 +1,9 @@
-# RFC: Native P2P Topology Gossip, Encrypted BP Auto-Peering (`+bpauth1`) & Deterministic Schedule Optimization (`antelope-rust`)
+# RFC: Native P2P Topology Gossip, Encrypted BP Auto-Peering (`+bpauth2`) & Deterministic Schedule Optimization (`antelope-rust`)
 
 **Status:** Draft RFC for Community & BP Review (Tier 1 + Tier 2 + Opt-In Encrypted BP Auto-Peering, `antelope-rust`-native)  
 **Date:** 2026-12-10  
-**Scope:** Signed, zero-new-PKI P2P topology telemetry gossip (`+topo1`), 100% Spring-compatible capability negotiation, opt-in mutual BP-authenticated peering (`+bpauth1`) using offline-signed delegated `SentryPeeringCert`s (zero hot block-signing or BLS finalizer keys on internet-facing sentries), AEAD-encrypted BP-only endpoint envelopes (supporting IPv4, IPv6, and DNS hostnames with post-resolution SSRF protection), production Edge-to-Private-BP peering pipeline with `bp_mesh_tx_policy = "validated_only"`, zero-restart live peer rotation, anti-gaming deterministic integer topology map, operational monitoring + smart auto-peering (Tier 1), and deterministic latency-optimal producer schedule ordering (Tier 2).  
-**Consensus & Compatibility Guarantee:** Strictly **zero consensus changes** in Tier 1, Tier 2, and `+bpauth1`. Preserves 100% wire compatibility with `AntelopeIO/spring` `net_plugin` (`NET_VERSION_BASE + 11 = 0x04c0`): extension frames (variants `15` and `16`) are **never emitted** to Spring peers.
+**Scope:** Signed, zero-new-PKI P2P topology telemetry gossip (`+topo1`), 100% Spring-compatible capability negotiation, opt-in mutual BP-authenticated peering (`+bpauth2`) using offline-signed delegated `SentryPeeringCert`s (zero hot block-signing or BLS finalizer keys on internet-facing sentries), AEAD-encrypted BP-only endpoint envelopes (supporting IPv4, IPv6, and DNS hostnames with post-resolution SSRF protection), production Edge-to-Private-BP peering pipeline with `bp_mesh_tx_policy = "validated_only"`, zero-restart live peer rotation, anti-gaming deterministic integer topology map, operational monitoring + smart auto-peering (Tier 1), and deterministic latency-optimal producer schedule ordering (Tier 2).  
+**Consensus & Compatibility Guarantee:** Strictly **zero consensus changes** in Tier 1, Tier 2, and `+bpauth2`. Preserves 100% wire compatibility with `AntelopeIO/spring` `net_plugin` (`NET_VERSION_BASE + 11 = 0x04c0`): extension frames (variants `15` and `16`) are **never emitted** to Spring peers.
 
 ---
 
@@ -18,9 +18,9 @@ Antelope Savanna networks achieve sub-second finality (`200 ms` blocks on Alcor,
 
 This RFC specifies a lightweight, **`antelope-rust`-native** (no Spring sidecar) **P2P Topology Gossip & Encrypted BP Auto-Peering** suite delivering two equal-priority, chain-configurable consumers from a single deterministic integer topology map — plus optional zero-restart encrypted BP mesh management:
 
-- **100% Spring Wire-Compatible:** Capability negotiation uses opt-in `+topo1` and `+bpauth1` tokens inside `HandshakeMessage::agent` and gates `NetMessage` variant `15` (`TopologyReport`) and variant `16` (`BpPeering`) strictly on negotiated peers. Spring nodes never receive unknown wire frames or altered handshake layouts.
+- **100% Spring Wire-Compatible:** Capability negotiation uses opt-in `+topo1` and `+bpauth2` tokens inside `HandshakeMessage::agent` and gates `NetMessage` variant `15` (`TopologyReport`) and variant `16` (`BpPeering`) strictly on negotiated peers. Spring nodes never receive unknown wire frames or altered handshake layouts.
 - **Zero New PKI, Delegated Sentry Certs & Strict Privacy Boundary:** Active (and optionally top-N standby) producers authenticate compact `SignedTopologyReport` payloads (`NetMessage 15`) every `60–300 s` via offline-signed **`SentryPeeringCert`** credentials (recommended production default — keeping hot block-signing and Savanna BLS finalizer private keys completely off internet-facing sentries) or directly via existing on-chain **block-signing** (`ProducerAuthoritySchedule`) / **Savanna finalizer** (`FinalizerPolicy`) keys in single-box dev/testnet setups. Public topology edges are keyed strictly by `producer_name` (`Name`) or salted `node_id_hash` — **private peering IPs and hostnames are never placed in topology gossip**.
-- **Opt-In Mutual BP Auth (`+bpauth1`), Production Edge-to-BP Pipeline, Encrypted Envelopes (`NetMessage 16`) & Zero-Restart Live Rotation:** BPs opting into `[p2p].bp_auth_mode = "prefer" | "required"` run a clean production pipeline (`Public Internet -> Public Edge/API/P2P Nodes -> Dedicated Private BP Peering Nodes -> Other BPs & Producer`) with `[p2p].bp_mesh_tx_policy = "validated_only"` by default (forwarding locally executed, subjective-billing-validated pending txs across `+bpauth1` links while isolating blocks and Savanna votes in the high-priority `80 MiB` `PeerQueue` drained ahead of the `16 MiB` tx queue; `"blocks_and_votes_only"` is available opt-in). Sentries mutually authenticate via a 1-RTT `SentryPeeringCert` 2-step chain (`on-chain BP key -> SentryPeeringCert -> live sentry challenge sig`, reflection/replay-proof, `2 s` pre-auth timeout, per-IP rate limit), exchange multi-sentry `BpEndpointAnnouncement` records (IPv4, IPv6, or validated DNS `hostname:port` with strict post-resolution SSRF and DNS-rebinding guards) **AEAD-encrypted** (`ChaCha20-Poly1305` + `X25519`/`HKDF-SHA256` using existing workspace crates — zero new dependencies) strictly across `+bpauth1`-verified BP links, and perform **make-before-break live `PeerRegistry` rotation** with zero restarts and zero missed blocks/votes.
+- **Opt-In Mutual BP Auth (`+bpauth2`), Production Edge-to-BP Pipeline, Encrypted Envelopes (`NetMessage 16`) & Zero-Restart Live Rotation:** BPs opting into `[p2p].bp_auth_mode = "prefer" | "required"` run a clean production pipeline (`Public Internet -> Public Edge/API/P2P Nodes -> Dedicated Private BP Peering Nodes -> Other BPs & Producer`) with `[p2p].bp_mesh_tx_policy = "validated_only"` by default (forwarding locally executed, subjective-billing-validated pending txs across `+bpauth2` links while isolating blocks and Savanna votes in the high-priority `80 MiB` `PeerQueue` drained ahead of the `16 MiB` tx queue; `"blocks_and_votes_only"` is available opt-in). Sentries mutually authenticate via a 1-RTT `SentryPeeringCert` 2-step chain (`on-chain BP key -> SentryPeeringCert -> live sentry challenge sig`, reflection/replay-proof, `2 s` pre-auth timeout, per-IP rate limit), exchange multi-sentry `BpEndpointAnnouncement` records (IPv4, IPv6, or validated DNS `hostname:port` with strict post-resolution SSRF and DNS-rebinding guards) **AEAD-encrypted** (`ChaCha20-Poly1305` + `X25519`/`HKDF-SHA256` using existing workspace crates — zero new dependencies) strictly across `+bpauth2`-verified BP links, and perform **make-before-break live `PeerRegistry` rotation** with zero restarts and zero missed blocks/votes.
 - **Passive, Zero-Flood Telemetry (~24 B/edge, ~617 B/report):** Reuses existing `TimeMessage` keepalives, `BlockExecutionProfile`, and `vote_processor` timestamps to report transport RTT/jitter/loss, end-to-end block propagation lag, local block apply `p50`/`p99` + CPU billing skew, and Savanna vote latency/participation at **`< 250 B/s`** per link.
 - **Anti-Gaming & Bit-Exact Integer Determinism:** Symmetric `A <-> B` corroboration, triangle-inequality consistency checks, and rolling multi-epoch integer medians defeat self-reported `1 ms` spoofing and colluding outliers. Every converged node computes the exact same `topology_digest` with zero floating-point arithmetic.
 - **Dual Consumers (Equal Priority):**
@@ -50,7 +50,7 @@ Rather than introducing an external daemon or sidecar, `antelope-rust` already o
 1. **Hardware & CPU Billing Skew (Alcor Phase 10 Burst Pattern):** During the live Alcor Phase 10 burst workload, a high-frequency producer executed and billed a transaction burst at **`1.34 ms`** on-chain, while slower validating nodes took **`~200 ms`** to apply the exact same block — consuming nearly `100%` of Alcor's `200 ms` slot interval (versus steady-state Track P2 `antelope-rust` apply p50 of `0.67 ms` documented in [`spring-vs-rust-performance.md`](./spring-vs-rust-performance.md)). Because on-chain receipts record only the producer's local execution time, the network had no early warning until validators fell behind. Gossiping `apply_p50_us` / `apply_p99_us` alongside `cpu_skew_ratio_bps` makes validator hardware skew visible in real time.
 2. **Pre-Stall Savanna Finalizer Visibility:** In Savanna (`W = 21`, `T = 15`), finality halts when `7` finalizers (`halt_weight = W - T + 1`) fail to deliver timely strong votes. Today each node sees only its local arrival stream; sharing `vote_latency_p50_ms` and `vote_participation_bps` surfaces degraded finalizers or regional vote-relay bottlenecks *before* quorum collapses.
 3. **Inter-BP Handoff Latency & Partition Risk:** On a `200 ms` (Alcor) or `500 ms` (Vaulta/Telos) chain, consecutive producers placed across `220–280 ms` transoceanic links consume over half a slot just propagating the boundary block and its parent QC, raising missed-slot and micro-fork rates. Simultaneously, naive latency-only peering risks clustering a node entirely inside one metro/cloud region (eclipse/partition vulnerability).
-4. **Manual BP Peering Coordination & Restart Downtime:** Today, adding a regional sentry, replacing a DDoS-targeted BP IP, or rotating top-21 standby BPs forces operators to trade endpoints in private chat rooms, hand-edit static `peers` lists across 20+ nodes, and restart `antelope-node` — risking missed slots or vote gaps. Opt-in `+bpauth1` mutual key authentication, AEAD-encrypted BP-only endpoint envelopes, and live make-before-break `PeerRegistry` mutation eliminate both manual peering coordination and node restarts without leaking a single private IP to public followers.
+4. **Manual BP Peering Coordination & Restart Downtime:** Today, adding a regional sentry, replacing a DDoS-targeted BP IP, or rotating top-21 standby BPs forces operators to trade endpoints in private chat rooms, hand-edit static `peers` lists across 20+ nodes, and restart `antelope-node` — risking missed slots or vote gaps. Opt-in `+bpauth2` mutual key authentication, AEAD-encrypted BP-only endpoint envelopes, and live make-before-break `PeerRegistry` mutation eliminate both manual peering coordination and node restarts without leaking a single private IP to public followers.
 
 ---
 
@@ -71,7 +71,7 @@ flowchart TD
         R3["Bounded Low-Priority Relay\nTTL <= 6 | LRU Dedup | 4 KiB Cap"]
     end
 
-    subgraph BpPeeringPlane["Opt-In Encrypted BP Peering (+bpauth1, NetMessage 16)"]
+    subgraph BpPeeringPlane["Opt-In Encrypted BP Peering (+bpauth2, NetMessage 16)"]
         B1["Delegated SentryPeeringCert Auth\nZero Hot Signing Keys on Sentries\n1-RTT 2-Step Chain | 2s Pre-Auth Timeout"]
         B2["AEAD Endpoint Envelopes\nChaCha20-Poly1305 + X25519 Epoch DEK\nIPv4/IPv6/DNS | Strictly BP-to-BP"]
         B3["Zero-Restart Live Peer Reconciler\nPost-DNS SSRF Guard | Dial-Before-Drain\nvalidated_only Tx Policy (80 MiB Consensus First)"]
@@ -98,16 +98,16 @@ flowchart TD
     C2 -.->|"Future Governance"| C3
 
     B1 -->|"Verified BP Identity\n(Auto-Binds Telemetry)"| T1
-    B1 <-->|"Only +bpauth1-verified BPs\n(NEVER sent to followers or Spring)"| B2
+    B1 <-->|"Only +bpauth2-verified BPs\n(NEVER sent to followers or Spring)"| B2
     B2 --> B3
     C1 -->|"Target Neighbors & Multi-Sentry Ranks"| B3
 ```
 
-### Explicit Non-Goals (Tier 1, Tier 2 & `+bpauth1`)
+### Explicit Non-Goals (Tier 1, Tier 2 & `+bpauth2`)
 
 - **No Spring sidecar or Spring fork required:** Mixed Spring + `antelope-rust` meshes operate seamlessly; `antelope-rust` nodes form a self-healing topology and BP-peering overlay over existing P2P links.
-- **No consensus rule changes:** Neither block validity, QC verification, nor automatic on-chain schedule rotation is altered in Tier 1, Tier 2, or `+bpauth1`.
-- **No private infrastructure leakage to public peers:** Public `SignedTopologyReport` frames (`NetMessage 15`) **never** carry IPv4/IPv6 addresses, listening ports, internal hostnames, or `p2p_address` strings. Private multi-sentry BP endpoints exist **only** inside AEAD-encrypted `NetMessage 16` envelopes (`+bpauth1`) wrapped for authorized on-chain BPs and transmitted strictly across mutually verified BP links — public followers and Spring nodes never even receive ciphertext.
+- **No consensus rule changes:** Neither block validity, QC verification, nor automatic on-chain schedule rotation is altered in Tier 1, Tier 2, or `+bpauth2`.
+- **No private infrastructure leakage to public peers:** Public `SignedTopologyReport` frames (`NetMessage 15`) **never** carry IPv4/IPv6 addresses, listening ports, internal hostnames, or `p2p_address` strings. Private multi-sentry BP endpoints exist **only** inside AEAD-encrypted `NetMessage 16` envelopes (`+bpauth2`) wrapped for authorized on-chain BPs and transmitted strictly across mutually verified BP links — public followers and Spring nodes never even receive ciphertext.
 - **No consensus-queue contention:** Topology gossip and BP endpoint envelope relays run strictly off the consensus critical path and never share byte budgets with `signed_block` or `vote_message` queues.
 
 ---
@@ -122,7 +122,7 @@ Inspection of `crates/node/antelope-node/src/p2p.rs` and upstream `AntelopeIO/sp
 2. **`network_version` must stay within `NET_VERSION_BASE..=NET_VERSION_BASE + NET_VERSION_RANGE` (`0x04b5..=0x051f`):** Encoding capability bitflags in the upper bits of `network_version` causes Spring's `to_protocol_version` to downgrade the connection to `PROTO_VERSION_BASE (0)`, disabling Savanna votes (`PROTO_VERSION_SAVANNA = 9`) and `block_range` notices (`PROTO_VERSION_BLOCK_RANGE = 8`).
 3. **`net_message` is a closed `fc::static_variant` (`0..=13` in Spring):** Sending any variant tag `>= 14` (such as `antelope-rust`'s `14 = PqVote`, `15 = TopologyReport`, or `16 = BpPeering`) to a Spring peer triggers an `fc::exception` in `unpack` and drops the peer connection.
 
-### 3.2 Zero-Breakage Capability Negotiation (`+topo1` & `+bpauth1`)
+### 3.2 Zero-Breakage Capability Negotiation (`+topo1` & `+bpauth2`)
 
 To preserve **100% Spring compatibility** with zero `HandshakeMessage` schema changes:
 
@@ -131,16 +131,16 @@ To preserve **100% Spring compatibility** with zero `HandshakeMessage` schema ch
    - `antelope-rust` nodes append a structured, comma-separated capability suffix to their UTF-8 `agent` string based on enabled opt-in features:
      ```text
      antelope-rust-node/0.5 (+topo1)
-     antelope-rust-node/0.5 (+topo1,bpauth1)
+     antelope-rust-node/0.5 (+topo1,bpauth2)
      ```
-     (`+topo1` is advertised when `[topology].enabled = true`; `+bpauth1` is advertised when `[p2p].bp_auth_mode != "off"`.)
+     (`+topo1` is advertised when `[topology].enabled = true`; `+bpauth2` is advertised when `[p2p].bp_auth_mode != "off"`.)
    - Spring treats `agent` purely as a logged/displayed `std::string` (`max 256 B`) with zero protocol parsing.
 2. **Symmetric Per-Peer Capability Gate in `PeerRegistry`:**
    - Add `capabilities: PeerCapabilities` (bitflags: `TOPO_V1 = 1 << 0`, `BP_AUTH_V1 = 1 << 1`) and `bp_auth: BpAuthState` to each `PeerEntry` in `PeerRegistry` (`crates/node/antelope-node/src/p2p_server.rs`).
-   - Upon completing a valid `HandshakeMessage` (matching `chain_id`, non-duplicate `node_id`), parse the peer's `agent` string for exact tokens (`+topo1`, `bpauth1`) delimited by `(` / `,` and `,` / `)` (normalizing optional leading `+` on tokens inside `(+...)`).
+   - Upon completing a valid `HandshakeMessage` (matching `chain_id`, non-duplicate `node_id`), parse the peer's `agent` string for exact tokens (`+topo1`, `bpauth2`) delimited by `(` / `,` and `,` / `)` (normalizing optional leading `+` on tokens inside `(+...)`).
    - **Transmit Invariant (Fail-Closed):**
      - `NetMessage::TopologyReport` (variant `15`) is **ONLY** enqueued to peers where `local_config.topology.enabled && peer.capabilities.contains(PeerCapabilities::TOPO_V1)`.
-     - `NetMessage::BpPeering` (variant `16`) `AuthChallenge` / `AuthProof` is **ONLY** sent to peers advertising `+bpauth1` when `local_config.p2p.bp_auth_mode != "off"`; `PeeringKeyAnnounce` and `EndpointEnvelope` sub-messages are **ONLY** sent to peers whose `bp_auth` has reached `BpAuthState::Verified { .. }`.
+     - `NetMessage::BpPeering` (variant `16`) `AuthChallenge` / `AuthProof` is **ONLY** sent to peers advertising `+bpauth2` when `local_config.p2p.bp_auth_mode != "off"`; `PeeringKeyAnnounce` and `EndpointEnvelope` sub-messages are **ONLY** sent to peers whose `bp_auth` has reached `BpAuthState::Verified { .. }`.
      - Neither variant `15` nor variant `16` is **EVER** sent to Spring peers, light clients (`:blk`), or pre-handshake sockets.
    - **Receive Invariant (Fail-Closed):** If a peer that did *not* advertise the corresponding token (or has not completed handshake) sends variant tag `15` or `16`, the frame is rejected before body decode (`SB-06` tag peek via `NetMessage::peek_payload_tag`) and the connection's misbehavior counter is incremented (or disconnected immediately with `GoAwayReason::Authentication` on `bp_auth_mode = "required"`).
 
@@ -397,7 +397,7 @@ Tapped directly inside `crates/node/antelope-node/src/vote_processor.rs` upon ve
 
 Because Antelope P2P sockets do not natively carry a producer account name in `HandshakeMessage`, a node maps a direct TCP connection to a `producer_name` for `rtt_p50_ms` / `jitter_ms` / `loss_bps` reporting using a strict priority hierarchy:
 
-1. **Mutual `+bpauth1` Session Identity (Highest Cryptographic Trust):** When a connection completes the opt-in `+bpauth1` mutual challenge-response (2-step `SentryPeeringCert` chain rooted in on-chain keys, or direct key fallback in dev/testnet — Section 9.1), `PeerRegistry` cryptographically binds that socket directly to the peer's verified `producer_name` from `ChainState` with zero manual configuration.
+1. **Mutual `+bpauth2` Session Identity (Highest Cryptographic Trust):** When a connection completes the opt-in `+bpauth2` mutual challenge-response (2-step `SentryPeeringCert` chain rooted in on-chain keys, or direct key fallback in dev/testnet — Section 9.1), `PeerRegistry` cryptographically binds that socket directly to the peer's verified `producer_name` from `ChainState` with zero manual configuration.
 2. **Operator Local Peer Labels:** Optional local-only mapping in `[topology.peer_labels]` (`"peer-endpoint" = "producername"`) — never transmitted over the wire (useful for Spring peers or links with `bp_auth_mode = "off"`).
 3. **Optional Spring Handshake Key Match:** If the peer populates `HandshakeMessage::key` + `sig` (existing Spring `peer-key` / `peer-private-key` authentication) matching a key in active `ProducerAuthoritySchedule`, the connection is cryptographically bound to that `producer_name`.
 4. **Observed Direct-Hop Attribution (Fallback for `block_prop` / `vote_latency`):** Even without a direct link label, `block_prop_p50_ms` / `block_prop_p95_ms` and `vote_latency_p50_ms` are *always* cryptographically self-attributing because every block header is signed by `header.producer` and every vote is signed by `finalizer_key`. In that case, `DIRECT_P2P_PEER = 0` and `rtt_p50_ms = u16::MAX` (unavailable) while end-to-end propagation metrics are still reported cleanly.
@@ -532,7 +532,7 @@ When `[topology.auto_peering].enabled = true` (opt-in, default `false` during in
 1. **Operator-Pinned Peers & Deny-Lists Always Honored:** Every peer listed in `[p2p].peers` and `[topology.auto_peering].pinned_peers` is immutable and **never** evicted or replaced; every IP/CIDR or producer in `[p2p.bp_peering].deny_cidrs` / `deny_producers` is unconditionally rejected before dialing.
 2. **Candidate Address Resolution (Zero Public IP Leakage):** Auto-peering maps candidate `producer_name`s to dialable `host:port` endpoints from either:
    - **Mode A (Static / Public Directory):** Operator-configured local peer directories (`[topology.peer_directory]`) or an explicitly operator-approved public `bp.json` peer catalog — never from `NetMessage 15` topology gossip.
-   - **Mode B (Opt-In Encrypted BP Auto-Peering — Section 9):** Decrypted, on-chain authenticated `BpEndpointAnnouncement` envelopes (`NetMessage 16`, `+bpauth1`), which support **multiple regional sentries per BP** (`region_hint`, `role`, `priority`) and execute live zero-restart make-before-break `PeerRegistry` rotation (Section 9.3–9.4).
+   - **Mode B (Opt-In Encrypted BP Auto-Peering — Section 9):** Decrypted, on-chain authenticated `BpEndpointAnnouncement` envelopes (`NetMessage 16`, `+bpauth2`), which support **multiple regional sentries per BP** (`region_hint`, `role`, `priority`) and execute live zero-restart make-before-break `PeerRegistry` rotation (Section 9.3–9.4).
 3. **Deterministic Slot Allocation (`remaining_slots = max_auto_peers`):**
    - **Fast-Path Set (`k` peers, default `k = 4`):** Select the `k` healthy (`loss_bps < 200`, `head_lag_blocks <= 2`, not flagged `TRIANGLE_ANOMALY`) unpinned candidates with lowest integer score (tie-breaking by `v.as_u64()` ascending) to guarantee minimum latency for live block and Savanna vote delivery:
      ```text
@@ -740,18 +740,18 @@ Once Tier 1 and Tier 2 prove long-term stability across live testnets and mainne
 
 ---
 
-## 9. Opt-In Encrypted BP Auto-Peering, Delegated Sentry Auth (`+bpauth1`) & Zero-Restart Live Peer Rotation
+## 9. Opt-In Encrypted BP Auto-Peering, Delegated Sentry Auth (`+bpauth2`) & Zero-Restart Live Peer Rotation
 
 While Sections 3–8 solve **topology visibility** and **schedule optimization** with zero IP gossip, BP operators still face a persistent operational bottleneck: onboarding a new BP, adding a regional sentry, or rotating a DDoS-targeted sentry IP requires manual out-of-band IP coordination (chat channels/spreadsheets), hand-editing `[p2p].peers` across 20+ nodes, and restarting `antelope-node`.
 
-This section specifies an **opt-in, zero-new-PKI BP peering plane (`+bpauth1`, `NetMessage` variant `16`)** built directly on `antelope-node`'s existing `PeerRegistry`, `LocalKeyStore`, `x25519-dalek`, and `ring` crates — incorporating production BP security and traffic-isolation refinements (following EOSUSA's operational review). It achieves four goals simultaneously:
+This section specifies an **opt-in, zero-new-PKI BP peering plane (`+bpauth2`, `NetMessage` variant `16`)** built directly on `antelope-node`'s existing `PeerRegistry`, `LocalKeyStore`, `x25519-dalek`, and `ring` crates — incorporating production BP security and traffic-isolation refinements (following EOSUSA's operational review). It achieves four goals simultaneously:
 
 1. **Zero hot block-signing or BLS finalizer keys on internet-facing sentries** via compact offline/producer-signed **`SentryPeeringCert`** credentials with monotonic `cert_seq` / `revoked_before_seq` revocation.
-2. **Production Edge-to-Private-BP pipeline with safe validated transaction relay (`bp_mesh_tx_policy = "validated_only"` default)** so active producers receive locally executed, subjective-billing-filtered pending transactions across `+bpauth1` links while consensus frames (`signed_block`, Savanna `vote_message`) remain isolated in the high-priority `80 MiB` `PeerQueue`.
+2. **Production Edge-to-Private-BP pipeline with safe validated transaction relay (`bp_mesh_tx_policy = "validated_only"` default)** so active producers receive locally executed, subjective-billing-filtered pending transactions across `+bpauth2` links while consensus frames (`signed_block`, Savanna `vote_message`) remain isolated in the high-priority `80 MiB` `PeerQueue`.
 3. **Zero manual peering coordination & zero restarts** via authenticated, AEAD-encrypted multi-sentry endpoint announcements (supporting IPv4, IPv6, and validated DNS `hostname:port` entries protected by a strict post-resolution SSRF & DNS-rebinding guard) and make-before-break live `PeerRegistry` rotation.
 4. **Zero IP leakage to public followers or Spring nodes** and **100% Spring wire compatibility** whenever `[p2p].bp_auth_mode` is `"off"` or `"prefer"`.
 
-### 9.1 Production BP Pipeline, Delegated `SentryPeeringCert` & Mutual Auth (`+bpauth1`)
+### 9.1 Production BP Pipeline, Delegated `SentryPeeringCert` & Mutual Auth (`+bpauth2`)
 
 #### A. Dedicated Edge -> Private BP Peering Pipeline & `bp_mesh_tx_policy`
 
@@ -762,7 +762,7 @@ flowchart LR
     Internet["Public Internet\n(Wallets, dApps, Public Peers)"]
     Edge["Public Edge / API / P2P Nodes\n(Subjective Billing & Spam Filtering\nLocal Speculative Tx Execution)"]
     Sentry["Dedicated Private BP Peering Nodes\n(bp_auth_mode = 'required', Zero Public Listener\nHolds ONLY SentryPeeringCert + Disposable Key)"]
-    Mesh["Other BPs' Private Peering Nodes\n(+bpauth1 Mutual Auth & AEAD Envelopes)"]
+    Mesh["Other BPs' Private Peering Nodes\n(+bpauth2 Mutual Auth & AEAD Envelopes)"]
     Prod["Air-Gapped / Internal Producer & Finalizer\n(Holds Hot Block-Signing & BLS Finalizer Keys)"]
 
     Internet -->|"Raw Public Txs & Sync"| Edge
@@ -771,21 +771,21 @@ flowchart LR
     Sentry <-->|"Internal Private VLAN / WireGuard\nBlocks, Votes & Validated Pending Txs"| Prod
 ```
 
-To match this production topology without dropping legitimate user transactions before they reach the active block producer, `[p2p].bp_mesh_tx_policy` controls transaction relay across `+bpauth1`-authenticated links:
+To match this production topology without dropping legitimate user transactions before they reach the active block producer, `[p2p].bp_mesh_tx_policy` controls transaction relay across `+bpauth2`-authenticated links:
 
-- **`bp_mesh_tx_policy = "validated_only"` (Default):** Dedicated private BP peering nodes forward **only** pending transactions that have already passed local execution + subjective billing validation (from trusted internal Edge/API nodes or upstream verified BP links) across `+bpauth1` links, ensuring active producers consistently receive valid pending transactions for block inclusion while **never** relaying unvalidated or raw public spam into the BP mesh.
-- **`bp_mesh_tx_policy = "blocks_and_votes_only"` (Opt-In):** Disables transaction gossip across `+bpauth1` links (`suppress_tx_gossip = true` on `PeerGossipPolicy`) for operators who deliberately run a separate consensus-only mesh isolated from their transaction-relay tier.
+- **`bp_mesh_tx_policy = "validated_only"` (Default):** Dedicated private BP peering nodes forward **only** pending transactions that have already passed local execution + subjective billing validation (from trusted internal Edge/API nodes or upstream verified BP links) across `+bpauth2` links, ensuring active producers consistently receive valid pending transactions for block inclusion while **never** relaying unvalidated or raw public spam into the BP mesh.
+- **`bp_mesh_tx_policy = "blocks_and_votes_only"` (Opt-In):** Disables transaction gossip across `+bpauth2` links (`suppress_tx_gossip = true` on `PeerGossipPolicy`) for operators who deliberately run a separate consensus-only mesh isolated from their transaction-relay tier.
 - **Strict `PeerQueue` Priority Isolation (Both Modes):** Even under heavy valid transaction bursts in `"validated_only"` mode, consensus frames (`signed_block`, Savanna `vote_message`, and sync notices) reside strictly in the dedicated high-priority **`80 MiB` consensus `PeerQueue`**, which is **always drained ahead of** the separate **`16 MiB` transaction queue** (and the **`256 KiB` droppable extension queue** for `NetMessage 15/16`). Valid transaction forwarding can never head-of-line block or starve Savanna votes or blocks.
 
 #### B. Listener Modes & Port Separation
 
 Operators configure `[p2p].bp_auth_mode = "off" | "prefer" | "required"` (default `"off"`). Production BP peering nodes SHOULD run as dedicated private peering nodes with **zero public listener** (only `[p2p].bp_listen` with `bp_auth_mode = "required"`), while smaller deployments or migration stages can run `[p2p].bp_listen` (e.g. `0.0.0.0:19876` / `0.0.0.0:9877`) alongside a public/Spring-compatible `[p2p].listen` (`0.0.0.0:9876`):
 
-| `bp_auth_mode` | Advertises `+bpauth1`? | Behavior on Spring / Public Peer (No `+bpauth1`) | Behavior on `+bpauth1` Peer | Recommended Deployment |
+| `bp_auth_mode` | Advertises `+bpauth2`? | Behavior on Spring / Public Peer (No `+bpauth2`) | Behavior on `+bpauth2` Peer | Recommended Deployment |
 | :--- | :---: | :--- | :--- | :--- |
 | **`"off"`** (default) | No | Standard Spring `net_plugin` session (`0x04c0`); **never** sends variant `16`. | Treated as standard peer; **never** sends variant `16`. | Public Edge/API/SHiP nodes, public full nodes, initial rollout. |
 | **`"prefer"`** | Yes | Seamless fallback to standard Spring `net_plugin` session; **never** sends variant `16`. | Runs 1-RTT mutual BP auth (`SentryPeeringCert`); if valid, upgrades link to `BpAuthState::Verified`; if unscheduled/failed, falls back cleanly to unauthenticated public tier. | **Zero-downtime migration** on an existing shared `[p2p].listen` port. |
-| **`"required"`** | Yes | Immediately sends `GoAwayMessage { reason: GoAwayReason::Authentication, node_id }` and closes socket before any block/vote/tx/gossip traffic. | Must pass mutual `+bpauth1` proof within `bp_auth_timeout_ms` (`2_000 ms`) or socket is immediately closed. | **Dedicated Private BP Peering Nodes** (zero public listener, `bp_mesh_tx_policy = "validated_only"` default or `"blocks_and_votes_only"` opt-in). |
+| **`"required"`** | Yes | Immediately sends `GoAwayMessage { reason: GoAwayReason::Authentication, node_id }` and closes socket before any block/vote/tx/gossip traffic. | Must pass mutual `+bpauth2` proof within `bp_auth_timeout_ms` (`2_000 ms`) or socket is immediately closed. | **Dedicated Private BP Peering Nodes** (zero public listener, `bp_mesh_tx_policy = "validated_only"` default or `"blocks_and_votes_only"` opt-in). |
 
 Both listeners (when co-located) share the same `Arc<PeerRegistry>` and `GossipHub` in `node_runtime.rs`, while `P2pServerConfig` tracks per-listener `bp_auth_mode`, `bp_mesh_tx_policy`, and `PeerGossipPolicy`.
 
@@ -793,7 +793,7 @@ Both listeners (when co-located) share the same `Arc<PeerRegistry>` and `GossipH
 
 **Hard Production Security Invariant:** Internet-facing or dedicated peering sentries MUST **NEVER** hold hot block-signing private keys (`ProducerAuthoritySchedule`) or Savanna BLS finalizer private keys (`FinalizerPolicy`). If a sentry host is compromised, an attacker must gain **zero** ability to forge blocks or equivocate Savanna finality votes.
 
-To uphold this invariant with zero external CA infrastructure, `+bpauth1` introduces a compact, offline/producer-signed **`SentryPeeringCert`** rooted in the BP's existing on-chain keys:
+To uphold this invariant with zero external CA infrastructure, `+bpauth2` introduces a compact, offline/producer-signed **`SentryPeeringCert`** rooted in the BP's existing on-chain keys:
 
 ```rust
 /// Compact offline- or producer-signed delegated peering certificate (~150 B on the wire).
@@ -848,7 +848,7 @@ pub enum BpPeeringAuth {
   1. **Step 1 — Verify `SentryPeeringCert` against live `ChainState`:**
      - Check `cert.version == 1`, `cert.chain_id_prefix == local_chain_id[0..8]`, `cert.producer` is in active/pending/top-N standby schedule, `cert.not_before_ms <= now_ms + 30_000`, `now_ms <= cert.not_after_ms + 30_000`, `cert.revoked_before_seq <= cert.cert_seq`, and `cert.cert_seq >= highest_seen_revoked_before_seq[cert.producer]`.
      - Compute `cert_digest = SHA-256(b"antelope-sentry-cert-v1\0" || full_chain_id_32_bytes || fc_encode(cert_without_sig))` and verify `cert.signature` against `cert.producer`'s on-chain block-signing key (`ProducerAuthoritySchedule`), Savanna finalizer key (`FinalizerPolicy`), or optional on-chain `<producer>@peering` permission.
-     - Persist/update `highest_seen_revoked_before_seq[producer] = max(existing, cert.revoked_before_seq)`. Whenever a valid higher `revoked_before_seq` arrives, immediately disconnect any active `+bpauth1` sessions authenticated with `cert_seq < revoked_before_seq` and rotate the epoch DEK.
+     - Persist/update `highest_seen_revoked_before_seq[producer] = max(existing, cert.revoked_before_seq)`. Whenever a valid higher `revoked_before_seq` arrives, immediately disconnect any active `+bpauth2` sessions authenticated with `cert_seq < revoked_before_seq` and rotate the epoch DEK.
   2. **Step 2 — Verify Live Challenge / Message Signature:**
      - Verify `live_signature` over the domain-separated message digest (`bp_auth_digest`, `peering_key_digest`, `bp_envelope_digest`, or `topology_report_digest`) using `cert.sentry_peering_pubkey`.
 - **Offline Provisioning & Instant Sentry Compromise Recovery:**
@@ -881,13 +881,13 @@ Exposing a `bp_auth_mode = "required"` listener (even on a private/dedicated pee
 
 ```mermaid
 sequenceDiagram
-    participant A as BP Sentry A (Initiator, +bpauth1)
+    participant A as BP Sentry A (Initiator, +bpauth2)
     participant B as BP Sentry B (Listener, bp_auth_mode=required)
 
-    Note over A,B: Pre-Auth Gate: per-IP rate limit + 2s deadline (Optional: pq_tls X25519MLKEM768)
-    A->>B: NetMessage::Handshake (var 0, 0x04c0, node_id_A, agent="...(+topo1,bpauth1)")
-    B->>A: NetMessage::Handshake (var 0, 0x04c0, node_id_B, agent="...(+topo1,bpauth1)")
-    Note over A,B: Both validate chain_id, non-self node_id, and +bpauth1 token
+    Note over A,B: Pre-Auth Gate: per-IP rate limit + 2s deadline
+    A->>B: NetMessage::Handshake (var 0, 0x04c0, node_id_A, agent="...(+topo1,bpauth2)")
+    B->>A: NetMessage::Handshake (var 0, 0x04c0, node_id_B, agent="...(+topo1,bpauth2)")
+    Note over A,B: Both validate chain_id, non-self node_id, and +bpauth2 token
 
     par Simultaneous 32-Byte CSPRNG Challenges (1 RTT total)
         A->>B: NetMessage::BpPeering::AuthChallenge (var 16.0, nonce_A, ts_A)
@@ -908,7 +908,8 @@ sequenceDiagram
 - **Directional, Reflection-Proof Signing Digest:** Each sentry signs with its disposable `sentry_peering_privkey` (or direct key in dev/testnet fallback):
   ```text
   bp_auth_digest = SHA-256(
-      b"antelope-bp-auth-v1\0"
+      b"antelope-bp-auth-v2\0"
+      || signer_role (1 B)              // 1 = signer dialed the connection, 2 = signer accepted it
       || chain_id (32 B)
       || signer_node_id (32 B)          // signer's HandshakeMessage::node_id
       || verifier_node_id (32 B)        // verifier's HandshakeMessage::node_id
@@ -924,18 +925,20 @@ sequenceDiagram
   For `DirectOnChainKey(FinalizerBlsKey)` (dev/testnet fallback), the signer signs the exact same preimage under the dedicated BLS DST `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_ANTELOPE_BPAUTH_V1_`.
 - **Why Reflection and Replay Are Impossible:**
   1. **Directional ordering:** Swapping initiator/responder reverses `(signer_node_id, verifier_node_id)` and `(verifier_challenge_nonce, signer_challenge_nonce)`, so an attacker can never reflect `A`'s `AuthProof` back to `A`.
+  1a. **Connection role:** Both ends run the same prelude and `node_id` values come from the unauthenticated handshake, so ordering alone does not stop a relay: a party with no credential could dial two listeners, claim each one's `node_id` to the other, and pass each listener's challenge and proof across. `signer_role` closes that. A listener signs role `2` and accepts only role `1`, so a proof made by one listener never satisfies another. The retired `bpauth1` token signed a transcript without the role; nodes advertise and accept only `bpauth2`, and a peer that offers `bpauth1` is treated as not supporting BP authentication (`required` refuses it, `prefer` continues without private frames).
+  1b. **Not covered:** the prelude authenticates the two ends but agrees no session key, so frames after it are not bound to the proofs. A party on the network path of a genuine dialer-to-listener connection can still relay the prelude and then read or alter the plaintext session. Nothing in the node closes this today: the P2P transport is plain TCP, and `[p2p].pq_tls` does not apply to it (it only requires TLS when fetching genesis from a peer). Until the session is keyed and bound to the proofs, run BP-to-BP links that need this protection over an independently authenticated transport such as WireGuard, another VPN, or a mutually authenticated TLS tunnel.
   2. **Per-session CSPRNG nonces & `cert_seq` binding:** Fresh 256-bit `getrandom` nonces bind every proof to a single live TCP handshake, and binding `signer_cert_seq_le` locks the live challenge signature to its specific `SentryPeeringCert` generation.
-  3. **Domain separation:** `b"antelope-bp-auth-v1\0" || chain_id` (and `b"antelope-sentry-cert-v1\0" || chain_id` on the outer certificate) prevents cross-chain or cross-protocol signature reuse against blocks, Savanna votes, or topology reports.
+  3. **Domain separation:** `b"antelope-bp-auth-v2\0" || chain_id` (and `b"antelope-sentry-cert-v1\0" || chain_id` on the outer certificate) prevents cross-chain or cross-protocol signature reuse against blocks, Savanna votes, or topology reports.
   4. **Zero-RTT X25519 Key Binding:** Including `signer_peering_x25519_pk` and `key_epoch` directly inside `AuthProof` cryptographically authenticates the sentry's AEAD envelope-wrapping key during connection setup.
-- **Optional Wire Confidentiality Stacking:** Operators requiring full transport encryption for blocks, votes, and validated transactions can simultaneously enable `antelope-node`'s existing `[p2p].pq_tls = true` (`crate::pq_tls`, hybrid `X25519MLKEM768` TLS 1.3 via `rustls` — zero X.509 CA required because `+bpauth1` authenticates on-chain BP identity inside the TLS tunnel).
+- **Wire confidentiality is not provided by the node:** blocks, votes, validated transactions and the cleartext headers of private frames travel over plain TCP. `[p2p].pq_tls` does not change that; it only requires TLS when fetching genesis from a peer. Operators who need transport encryption or protection from an on-path party must supply it outside the node (WireGuard, another VPN, or a mutually authenticated TLS tunnel) until a channel-bound transport is implemented.
 
-### 9.2 Encrypted BP-Only Endpoint Envelopes (`NetMessage` Variant `16`, Gated on `+bpauth1`)
+### 9.2 Encrypted BP-Only Endpoint Envelopes (`NetMessage` Variant `16`, Gated on `+bpauth2`)
 
 #### A. Cryptographic Construction (Zero New External Crates)
 
 All cryptographic primitives are **already present in the `antelope-rust` workspace** (`crates/foundations/antelope-crypto/Cargo.toml` and `crates/node/antelope-node/Cargo.toml`):
 
-| Primitive | Existing Workspace Crate | Role in `+bpauth1` Envelopes |
+| Primitive | Existing Workspace Crate | Role in `+bpauth2` Envelopes |
 | :--- | :--- | :--- |
 | **Ephemeral Peering Key Exchange** | `x25519-dalek` (`3.0.0`, `static_secrets`, `getrandom`, `zeroize`) in `antelope-crypto` | Per-BP ephemeral X25519 peering keypair (`peering_x25519_sk` / `pk`, rotated on schedule/membership change or 24 h); rejects non-contributory low-order shared secrets per RFC 8446 §7.4.2. |
 | **Post-Quantum Upgrade Suite (v1.1 Ready)** | `antelope_crypto::kem::X25519MlKem768KeyPair` (`ml-kem 0.3.4`) | Reserved `cipher_suite = 1` (`X25519MLKEM768 + HKDF-SHA256 + ChaCha20-Poly1305`) for harvest-now-decrypt-later resistance with zero extra dependencies. |
@@ -946,7 +949,7 @@ All cryptographic primitives are **already present in the `antelope-rust` worksp
 #### B. Concrete Rust & `fc::raw` Wire Structs (`NetMessage` Variant `16`)
 
 ```rust
-/// NetMessage variant tag 16 (strictly gated on negotiated `+bpauth1` capability).
+/// NetMessage variant tag 16 (strictly gated on negotiated `+bpauth2` capability).
 pub const NET_MSG_BP_PEERING_TAG: u32 = 16;
 
 /// Hard SB-06 wire size ceiling for any NetMessage::BpPeering frame (16 KiB).
@@ -1036,7 +1039,7 @@ pub struct WrappedEpochKey {
     pub wrapped_dek: [u8; 48],                 // 48 B
 } // Total: 60 bytes
 
-/// Authenticated, AEAD-encrypted BP endpoint envelope (strictly relayed across +bpauth1 links).
+/// Authenticated, AEAD-encrypted BP endpoint envelope (strictly relayed across +bpauth2 links).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireEncryptedBpEnvelope {
     pub ttl: u8,                               // hop count (<= 8, not covered by sig)
@@ -1062,7 +1065,7 @@ pub struct WireEncryptedBpEnvelope {
     pub auth: BpPeeringAuth,                   // DelegatedSentryCert (default) or DirectOnChainKey
 }
 
-/// Top-level sub-enum for NetMessage variant 16 (gated on `+bpauth1`).
+/// Top-level sub-enum for NetMessage variant 16 (gated on `+bpauth2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireBpPeeringMessage {
     /// Sub-variant 0: 1-RTT mutual auth challenge.
@@ -1079,9 +1082,9 @@ pub enum WireBpPeeringMessage {
         timestamp_ms: u64,
         auth: BpPeeringAuth,
     },
-    /// Sub-variant 2: Gossiped ONLY across +bpauth1-verified BP links.
+    /// Sub-variant 2: Gossiped ONLY across +bpauth2-verified BP links.
     PeeringKeyAnnounce(SignedBpPeeringKey),
-    /// Sub-variant 3: Gossiped ONLY across +bpauth1-verified BP links.
+    /// Sub-variant 3: Gossiped ONLY across +bpauth2-verified BP links.
     EndpointEnvelope(WireEncryptedBpEnvelope),
 }
 ```
@@ -1146,7 +1149,7 @@ When BP `B` publishes a new encrypted `BpEndpointAnnouncement` (`seq_new > seq_o
 1. **Decrypt & Validate:** Reconciler decrypts `BpEndpointAnnouncement`, verifies `announcement.producer == envelope.publisher` and `announcement.seq == envelope.seq`, filters endpoints through SSRF/deny-CIDR checks, and selects `E_new` via the Topology Map sentry selector (Section 9.4).
 2. **Dial New First (`Make`):** Spawns a new outbound session to `E_new` holding a `MigrationOverlap { producer: B, replaces_conn_id: old_id }` reservation in `PeerRegistry` — temporarily permitting two concurrent connections for producer `B` (suppressing Spring's duplicate-`node_id` eviction until the health gate finishes).
 3. **Live Health Gate (`migration_verify_timeout_secs = 30 s`):** `E_new` is NOT promoted until it satisfies **all three**:
-   - completes `+bpauth1` mutual authentication verifying `producer == B`,
+   - completes `+bpauth2` mutual authentication verifying `producer == B`,
    - records `>= 1` valid `TimeMessage` RTT response, **and**
    - observes live block or Savanna vote delivery (or confirms `peer.fork_db_head_num >= local_head.saturating_sub(2)`).
    - If `E_new` fails verification, `E_old` remains **completely untouched**, `antelope_bp_peering_migration_failed_total` increments, and the reconciler automatically tries the next-priority healthy sentry in `B`'s announcement.
@@ -1158,7 +1161,7 @@ When BP `B` publishes a new encrypted `BpEndpointAnnouncement` (`seq_new > seq_o
 
 #### C. Schedule Exit, `SentryPeeringCert` Revocation & Local Hot Reload
 
-- **Immediate `SentryPeeringCert` Revocation (`revoked_before_seq`):** Whenever a peer receives any validly signed `SentryPeeringCert` for `producer` carrying a higher `revoked_before_seq`, it raises its monotonic floor `highest_seen_revoked_before_seq[producer]`, immediately disconnects any active `+bpauth1` sockets authenticated by `cert_seq < revoked_before_seq` with `GoAway(Authentication)`, rejects any further envelopes/reports from revoked certs, and triggers a fresh epoch DEK wrap on next announcement.
+- **Immediate `SentryPeeringCert` Revocation (`revoked_before_seq`):** Whenever a peer receives any validly signed `SentryPeeringCert` for `producer` carrying a higher `revoked_before_seq`, it raises its monotonic floor `highest_seen_revoked_before_seq[producer]`, immediately disconnects any active `+bpauth2` sockets authenticated by `cert_seq < revoked_before_seq` with `GoAway(Authentication)`, rejects any further envelopes/reports from revoked certs, and triggers a fresh epoch DEK wrap on next announcement.
 - **Schedule / Top-N Exit Grace Window (`schedule_exit_grace_secs = 600` = 10 min):** When `ChainState` removes producer `X` from the active + configured top-`N` standby set:
   1. Mark `X` as `GraceExiting { deadline: now + 600 s }` (preventing thrashing if `X` briefly bounces across the rank-21/22 boundary).
   2. During the grace window, existing sockets remain up for smooth handoff, while `X` is immediately excluded from any newly published encrypted envelopes.
@@ -1193,7 +1196,7 @@ Following `crates/node/antelope-node/src/config.rs` (`#[serde(default, deny_unkn
 listen = "0.0.0.0:9876"                # Public / Spring-compatible listener (omit on dedicated BP peering nodes)
 peers = ["seed.example.net:9876"]      # Operator-pinned static / internal edge peers (NEVER evicted)
 
-# Opt-in mutual BP authentication (+bpauth1) & BP mesh transaction relay policy
+# Opt-in mutual BP authentication (+bpauth2) & BP mesh transaction relay policy
 bp_auth_mode = "off"                   # "off" | "prefer" | "required" (default "off")
 bp_listen = "0.0.0.0:19876"            # Dedicated private BP peering listener (defaults to bp_auth_mode = "required")
 bp_mesh_tx_policy = "validated_only"   # "validated_only" (default: locally executed + subjective-billing-validated txs)
@@ -1201,8 +1204,6 @@ bp_mesh_tx_policy = "validated_only"   # "validated_only" (default: locally exec
 bp_auth_timeout_ms = 2000              # Strict pre-auth deadline before socket close (default 2s)
 bp_max_pre_auth_connections = 32       # Isolated pre-auth accept semaphore (never starves max_peers)
 bp_max_pre_auth_per_ip = 4             # Per-IP concurrent pre-auth cap (rate-limited at 2 conn/s, burst 6)
-# Optional: layer hybrid PQ TLS 1.3 (X25519MLKEM768) underneath +bpauth1
-pq_tls = false
 
 [p2p.bp_peering]
 enabled = false                        # Opt-in encrypted NetMessage 16 endpoint envelopes & live reconciler
@@ -1280,18 +1281,18 @@ schedule_cooldown_secs = 3600          # 1-hour minimum interval between recomme
 | **Unilateral Latency Spoofing (`1 ms` Lie)** | Dishonest BP reports `1 ms` RTT to all peers to attract peering or capture favorable schedule slots. | Symmetric `A <-> B` corroboration takes conservative `max(d_AB, d_BA)` on asymmetric outliers (`diff > max(15 ms, lo/4)`); reverse-triangle check flags `TRIANGLE_ANOMALY` and drops liar's unilateral claims. |
 | **Colluding BP Clique** | Two or more colluding BPs mutually report `1 ms` to each other and fake distances to honest BPs. | Triangle-inequality checks against the remaining honest majority (`> 2/3`) expose impossible shortcuts to non-colluding peers; colluding pair can at most place *themselves* adjacent (which is harmless if they truly sit in the same DC). |
 | **Replay & Stale-Report Injection** | Attacker replays a valid past `SignedTopologyReport` or `WireEncryptedBpEnvelope` from an earlier outage to trigger bad peering or route traffic to a retired IP. | Bounded freshness window (`|ts - now| <= 2 * epoch_duration_ms` for reports; `ttl_ms` for envelopes), strictly monotonic per-producer `seq`, and `(producer, epoch/seq)` LRU deduplication. |
-| **Cross-Protocol Signature Replay** | Attacker tries to repurpose a sentry cert, topology, auth, or envelope signature as a block header or Savanna vote signature (or vice versa). | Distinct domain separation prefixes (`b"antelope-sentry-cert-v1\0"`, `b"antelope-topology-report-v1\0"`, `b"antelope-bp-auth-v1\0"`, `b"antelope-bp-envelope-v1\0"`) paired with full 32-byte `chain_id`, and dedicated BLS DSTs (`..._ANTELOPE_TOPO_V1_`, `..._ANTELOPE_BPAUTH_V1_`). |
-| **`+bpauth1` Handshake Reflection & Replay** | Active MITM reflects Node `A`'s `AuthProof` back to `A`, or replays a recorded `AuthProof` on a fresh socket. | Mutual 1-RTT proof binds directional `(signer_node_id, verifier_node_id)`, `signer_cert_seq_le`, and both fresh 256-bit CSPRNG nonces `(verifier_challenge_nonce, signer_challenge_nonce)` plus `timestamp_ms` (`<= 30 s` window); swapping roles, certs, or sessions invalidates the digest immediately. |
+| **Cross-Protocol Signature Replay** | Attacker tries to repurpose a sentry cert, topology, auth, or envelope signature as a block header or Savanna vote signature (or vice versa). | Distinct domain separation prefixes (`b"antelope-sentry-cert-v1\0"`, `b"antelope-topology-report-v1\0"`, `b"antelope-bp-auth-v2\0"`, `b"antelope-bp-envelope-v1\0"`) paired with full 32-byte `chain_id`, and dedicated BLS DSTs (`..._ANTELOPE_TOPO_V1_`, `..._ANTELOPE_BPAUTH_V1_`). |
+| **`+bpauth2` Handshake Reflection, Relay & Replay** | Active MITM reflects Node `A`'s `AuthProof` back to `A`, relays proofs between two listeners it dialed, or replays a recorded `AuthProof` on a fresh socket. | Mutual 1-RTT proof binds the signer's connection role (dialer or listener), directional `(signer_node_id, verifier_node_id)`, `signer_cert_seq_le`, and both fresh 256-bit CSPRNG nonces `(verifier_challenge_nonce, signer_challenge_nonce)` plus `timestamp_ms` (`<= 30 s` window); swapping roles, certs, or sessions invalidates the digest immediately. |
 | **Compromised Sentry Host / Key Theft** | Attacker achieves root on an internet-facing or private peering sentry and steals its on-disk keys. | **Block-signing and Savanna BLS finalizer private keys are NEVER deployed on sentries** (`SentryPeeringCert` holds only a disposable `sentry_peering_privkey`). Recovery requires **zero** on-chain BP key rotation: the operator issues a new `SentryPeeringCert` with bumped `cert_seq` / `revoked_before_seq` (and rotates the sentry IP via `SIGHUP`), causing every peer BP to immediately evict the compromised sentry's cert and re-key the epoch DEK. |
 | **Pre-Auth Listener DoS / Scanner Flood** | Botnet opens thousands of sockets to `[p2p].bp_listen` sending garbage or forged `AuthProof` signatures to exhaust slots or CPU. | Dedicated `pre_auth_slots` semaphore (`32`, isolated from `max_peers`), bounded per-IP rate limiter (`2/s`, burst `6`, max `4` pre-auth sockets/IP), tight `2 s` pre-auth deadline, `16 KiB` `SB-06` cap, and `O(1)` schedule-membership, `revoked_before_seq`, + nonce pre-filter before any ECDSA/BLS verify. |
-| **Private IP / Sentry Leak to Public Followers** | Adversary runs public follower nodes to harvest private BP peering IPs for targeted DDoS. | **Dual isolation:** `SignedTopologyReport` (`15`) contains zero IP/hostname/port fields; `WireEncryptedBpEnvelope` (`16.3`) is AEAD-encrypted to active/top-N BPs and relayed **exclusively across `+bpauth1`-verified BP links** so public followers never even receive ciphertext. |
+| **Private IP / Sentry Leak to Public Followers** | Adversary runs public follower nodes to harvest private BP peering IPs for targeted DDoS. | **Dual isolation:** `SignedTopologyReport` (`15`) contains zero IP/hostname/port fields; `WireEncryptedBpEnvelope` (`16.3`) is AEAD-encrypted to active/top-N BPs and relayed **exclusively across `+bpauth2`-verified BP links** so public followers never even receive ciphertext. |
 | **Sentry IP Leak Defense-in-Depth (Compromised/Rogue Peer)** | A rogue or previously authorized BP leaks a sentry's IP or DNS hostname publicly. | Because dedicated private peering nodes run `bp_auth_mode = "required"` with zero public listener, unauthorized third-party sockets are dropped pre-auth with `GoAway(Authentication)` in `< 2 s`. The operator rotates the sentry endpoint via `SIGHUP` (`seq + 1`) and every authorized BP migrates live with zero downtime. |
 | **Compromised or Ejected BP Key Rotation** | A BP is voted out of the active/top-N schedule or rotates its on-chain signing/finalizer key after a compromise. | `ChainState` schedule updates immediately re-evaluate authorized keys: on-chain key rotation invalidates old `SentryPeeringCert`s and direct signatures instantaneously; schedule exit starts `schedule_exit_grace_secs` (`10 min`), excludes the exited BP from new DEK wraps, rotates the epoch DEK (`rotate_key_on_exit = true`), and disconnects its `required` BP sockets cleanly. |
 | **SSRF / Internal Network Probing & DNS Rebinding via `BpEndpointAnnouncement`** | A compromised BP advertises `127.0.0.1:8888`, `169.254.169.254:80`, RFC 1918/CGNAT IPs, or a DNS hostname that initially resolves to a public IP and then rebinds to an internal IP to force peer nodes to dial local admin/metadata ports. | `BpEndpointAddr::DnsName` enforces strict RFC 1123 hostname syntax (`<= 253` B, no whitespace/control chars). `LivePeerReconciler` enforces `block_private_ips = true` (rejecting `0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `224/4`, `240/4`, `::/128`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and unmapped `::ffff:0:0/96`) plus `[p2p.bp_peering].deny_cidrs` **strictly after DNS resolution** on every resolved `IpAddr` immediately before `TcpStream::connect(validated_sockaddr)` — and re-validates on every reconnect and DNS TTL refresh to defeat DNS rebinding (configurable opt-in `allow_private_cidrs` for private testnets only). |
 | **Consensus Queue Starvation / Public Tx Spam Flood** | Raw public transaction spam or a flood of oversized topology/envelope frames attempts to stall `signed_block` or `vote_message` delivery across the BP mesh. | Production pipeline filters raw public spam at the Edge tier via subjective billing; dedicated private BP peering nodes enforce `bp_mesh_tx_policy = "validated_only"` (default) or `"blocks_and_votes_only"` (opt-in). Crucially, consensus frames (`signed_block`, Savanna `vote_message`, notices) stay isolated in the high-priority **`80 MiB` `PeerQueue`** drained strictly ahead of the **`16 MiB` tx queue** and the droppable **`256 KiB` extension queue** (`MAX_TOPOLOGY_REPORT_BYTES = 4 KiB` / `MAX_BP_PEERING_FRAME_BYTES = 16 KiB`, `SB-06` pre-decode caps). |
 | **Eclipse Attack via Smart Auto-Peering** | Adversary manipulates peer metrics or sentry advertisements to force a node into connecting solely to attacker-controlled peers in one cluster. | Operator-pinned `[p2p].peers` are never evicted; `m` cross-region diversity slots enforce distinct `region_hint`s and farthest-first RTT maximization; churn is capped at `1` peer per `10 min`. |
 | **Clock-Skew Poisoning** | Local NTP drift skews `block_prop_p50_ms` (`first_seen_utc - block.timestamp`). | Passive 4-timestamp `TimeMessage` median clock-offset correction applied before computing block propagation lag; `CLOCK_OFFSET_CORRECTED` flag recorded per edge. |
-| **Spring Peer Disconnection Regression** | Sending unknown `NetMessage` tags `15` or `16` or modified `HandshakeMessage` disconnects live Spring `net_plugin` peers. | `HandshakeMessage` binary layout and `network_version` (`0x04c0`) remain 100% untouched; variants `15` and `16` are strictly gated on negotiated `+topo1` / `+bpauth1` capabilities in `PeerRegistry` (never sent to Spring peers in `bp_auth_mode = "off"` or `"prefer"`). |
+| **Spring Peer Disconnection Regression** | Sending unknown `NetMessage` tags `15` or `16` or modified `HandshakeMessage` disconnects live Spring `net_plugin` peers. | `HandshakeMessage` binary layout and `network_version` (`0x04c0`) remain 100% untouched; variants `15` and `16` are strictly gated on negotiated `+topo1` / `+bpauth2` capabilities in `PeerRegistry` (never sent to Spring peers in `bp_auth_mode = "off"` or `"prefer"`). |
 
 ---
 
@@ -1301,7 +1302,7 @@ schedule_cooldown_secs = 3600          # 1-hour minimum interval between recomme
 
 Per [`docs/ARCHITECTURE-RULES.md`](../ARCHITECTURE-RULES.md), consensus crates (`antelope-primitives`, `antelope-finality`, `antelope-chain`) stay completely free of networking and P2P gossip logic, and **zero new external Cargo dependencies** are introduced:
 
-- **`crates/node/antelope-node/src/p2p.rs`:** Add `NetMessage::TopologyReport(Box<WireSignedTopologyReport>)` (tag `15`), `NetMessage::BpPeering(Box<WireBpPeeringMessage>)` (tag `16`), `PeerCapabilities` parsing (`+topo1`, `+bpauth1`) from `HandshakeMessage::agent`, and `FcEncode`/`FcDecode` with strict `SB-06` size caps & canonical ordering validation.
+- **`crates/node/antelope-node/src/p2p.rs`:** Add `NetMessage::TopologyReport(Box<WireSignedTopologyReport>)` (tag `15`), `NetMessage::BpPeering(Box<WireBpPeeringMessage>)` (tag `16`), `PeerCapabilities` parsing (`+topo1`, `+bpauth2`) from `HandshakeMessage::agent`, and `FcEncode`/`FcDecode` with strict `SB-06` size caps & canonical ordering validation.
 - **`crates/node/antelope-node/src/p2p_server.rs` & `node_runtime.rs`:** Track `PeerCapabilities`, `BpAuthState` (including `cert_seq`), `PeerOrigin` (`OperatorPinned` vs. `AutoPeered`), `bp_mesh_tx_policy` (`validated_only` default vs. `blocks_and_votes_only`), and `MigrationOverlap` in `PeerRegistry`; add pre-auth accept semaphore + per-IP rate limiter + `2 s` pre-auth timeout; preserve strict 3-tier queue draining (`80 MiB` consensus > `16 MiB` validated tx/sync > `256 KiB` extension) and per-peer inbound token buckets; wire `LivePeerReconciler` + `SIGHUP` reload into `GossipHub` and dynamic outbound dialer tasks.
 - **`crates/node/antelope-node/src/bp_peering/` (new zero-`unsafe` submodule):**
   - `wire.rs` (`SentryPeeringCert`, `BpPeeringAuth`, `WireBpPeeringMessage`, `BpEndpointAnnouncement`, `BpEndpointAddr` with RFC 1123 `<= 253` B DNS validation, `SignedBpPeeringKey`, `WireEncryptedBpEnvelope`)
@@ -1314,21 +1315,21 @@ Per [`docs/ARCHITECTURE-RULES.md`](../ARCHITECTURE-RULES.md), consensus crates (
   - `engine.rs` (anti-gaming corroboration, triangle checks, 5-epoch rolling integer median, `topology_digest`, anomaly detector)
   - `peering.rs` (Consumer 1 deterministic `k + m` smart auto-peering + multi-sentry planner)
   - `schedule.rs` (Consumer 2 deterministic integer TSP solver + hysteresis gate)
-- **`crates/node/antelope-node/src/monitor.rs` & `monitor_ui.html`:** Expose read-only `GET /v1/monitor/topology` (including anonymized `+bpauth1` session/reconciler counters — **never** exposing decrypted peer IPs on unauthenticated HTTP endpoints!), Prometheus topology & BP-auth series on `/metrics`, and the Canvas Topology tab.
+- **`crates/node/antelope-node/src/monitor.rs` & `monitor_ui.html`:** Expose read-only `GET /v1/monitor/topology` (including anonymized `+bpauth2` session/reconciler counters — **never** exposing decrypted peer IPs on unauthenticated HTTP endpoints!), Prometheus topology & BP-auth series on `/metrics`, and the Canvas Topology tab.
 - **`crates/node/antelope-node/src/main.rs` & `config.rs`:** Add `[p2p]` BP-auth & `bp_mesh_tx_policy` fields, `[p2p.bp_peering]` (including `SentryPeeringCert` paths and DNS SSRF/testnet allowlist settings), `[topology]` TOML config, `antelope-node bp-peering sign-cert` offline cert-minting CLI, and `antelope-node topology recommend-schedule` CLI subcommand.
 
-### 12.2 Zero-Downtime Migration Path (Static `[p2p].peers` -> `+bpauth1` Auto-Peering)
+### 12.2 Zero-Downtime Migration Path (Static `[p2p].peers` -> `+bpauth2` Auto-Peering)
 
-BPs can migrate a live Savanna network from manual static peering to encrypted `+bpauth1` auto-peering with **zero coordinated flag-day and zero downtime**:
+BPs can migrate a live Savanna network from manual static peering to encrypted `+bpauth2` auto-peering with **zero coordinated flag-day and zero downtime**:
 
 1. **Stage A — Offline `SentryPeeringCert` Provisioning & Dual-Mode Upgrade (`bp_auth_mode = "prefer"`):**
    - Operators generate a disposable peering keypair on each private sentry, mint its offline-signed `SentryPeeringCert` on the producer/air-gapped signing host (keeping hot block-signing and BLS finalizer keys completely off sentries), and enable `bp_auth_mode = "prefer"` and `[topology].enabled = true` alongside existing static `[p2p].peers`.
    - Upgraded `antelope-rust` BPs immediately authenticate each other over existing sockets (`BpAuthState::Verified`) while remaining 100% compatible with Spring peers and non-upgraded nodes.
 2. **Stage B — Dedicated Private BP Peering Nodes (`bp_listen`, `bp_auth_mode = "required"`, `bp_mesh_tx_policy = "validated_only"`):**
    - Operators deploy dedicated private BP peering nodes (zero public listener, wired internally to their subjective-billing public Edge/API nodes and air-gapped producer) running `bp_listen = "0.0.0.0:19876"`, `bp_auth_mode = "required"`, `bp_mesh_tx_policy = "validated_only"`, and advertising regional IPv4/IPv6 or DNS `hostname:port` sentries under `[[p2p.bp_peering.advertise_endpoints]]`.
-   - `LivePeerReconciler` automatically discovers peer sentries via `NetMessage 16`, validates DNS + post-resolution SSRF checks, dials the lowest-latency sentry for each neighbor, verifies `+bpauth1` + live block/vote flow, and establishes redundant encrypted BP links alongside existing static peers.
+   - `LivePeerReconciler` automatically discovers peer sentries via `NetMessage 16`, validates DNS + post-resolution SSRF checks, dials the lowest-latency sentry for each neighbor, verifies `+bpauth2` + live block/vote flow, and establishes redundant encrypted BP links alongside existing static peers.
 3. **Stage C — Retire Static Peer Lists & Enable Zero-Restart Rotation:**
-   - Once Monitor metrics confirm all active BPs are peered via `+bpauth1` (`antelope_bp_peering_verified_peers`), operators trim legacy manual IP entries from `[p2p].peers` (keeping 1–2 trusted internal edge / bootstrap seeds pinned). From this point forward, sentry rotations (`SIGHUP`), compromised-sentry revocations (`revoked_before_seq` bump), and top-21 schedule changes happen automatically across the mesh with zero restarts.
+   - Once Monitor metrics confirm all active BPs are peered via `+bpauth2` (`antelope_bp_peering_verified_peers`), operators trim legacy manual IP entries from `[p2p].peers` (keeping 1–2 trusted internal edge / bootstrap seeds pinned). From this point forward, sentry rotations (`SIGHUP`), compromised-sentry revocations (`revoked_before_seq` bump), and top-21 schedule changes happen automatically across the mesh with zero restarts.
 
 ### 12.3 Phased Rollout Plan
 
@@ -1336,7 +1337,7 @@ BPs can migrate a live Savanna network from manual static peering to encrypted `
 | :--- | :--- | :--- |
 | **Phase 1 — Passive Telemetry & Spring-Safe Wire** | `+topo1` capability negotiation, `NetMessage` variant `15` codec, `ChainState` + `SentryPeeringCert` key verifier, passive taps (`RTT`, `block_prop`, `apply_p99` + CPU skew, `vote_latency`), `GET /v1/monitor/topology` + `/metrics`. | Interop soak against live Spring `v1.2.2` / `v1.4.1` peers confirming **0** unexpected disconnects, **0** variant `15` frames sent to Spring, and `100%` `FcEncode`/`FcDecode` fuzz + `SB-06` bounds tests. |
 | **Phase 2 — Anti-Gaming Engine & Monitor WebUI** | Symmetric `A <-> B` corroboration, triangle-inequality filter, 5-epoch rolling integer median, canonical `topology_digest`, anomaly detector (including Alcor Phase 10 skew replay test), Monitor WebUI Canvas graph. | Deterministic property tests verifying bit-identical `topology_digest` under arbitrary report arrival permutations + adversarial simulation tests (`1 ms` liar, colluding pair, clock drift). |
-| **Phase 3 — `SentryPeeringCert`, `+bpauth1` Handshake, Encrypted Envelopes & Zero-Restart Reconciler** | Offline `SentryPeeringCert` (`sign-cert` CLI, 2-step chain, monotonic `revoked_before_seq` eviction), `+bpauth1` 1-RTT mutual auth (`off`/`prefer`/`required`), `bp_mesh_tx_policy` (`validated_only` default / `blocks_and_votes_only` opt-in) with `80 MiB` consensus > `16 MiB` tx queue isolation, pre-auth per-IP rate limiter & `2 s` timeout, `NetMessage` variant `16` AEAD envelope (`x25519-dalek` + `ring`), `LivePeerReconciler` make-before-break migration, post-resolution DNS SSRF & DNS-rebinding guards, schedule-exit grace window, `SIGHUP` hot reload. | Adversarial P2P tests (reflection/replay rejection, `revoked_before_seq` instant sentry eviction, scanner flood isolation, post-DNS SSRF rejection covering RFC 1918/CGNAT/loopback/link-local/IPv4-mapped IPv6/DNS rebinding, `validated_only` tx-flood vs. `80 MiB` consensus queue priority, zero-ciphertext-to-followers assertion) + live sentry IP/DNS rotation soak confirming **0 missed blocks** and **0 dropped Savanna votes**. |
+| **Phase 3 — `SentryPeeringCert`, `+bpauth2` Handshake, Encrypted Envelopes & Zero-Restart Reconciler** | Offline `SentryPeeringCert` (`sign-cert` CLI, 2-step chain, monotonic `revoked_before_seq` eviction), `+bpauth2` 1-RTT mutual auth (`off`/`prefer`/`required`), `bp_mesh_tx_policy` (`validated_only` default / `blocks_and_votes_only` opt-in) with `80 MiB` consensus > `16 MiB` tx queue isolation, pre-auth per-IP rate limiter & `2 s` timeout, `NetMessage` variant `16` AEAD envelope (`x25519-dalek` + `ring`), `LivePeerReconciler` make-before-break migration, post-resolution DNS SSRF & DNS-rebinding guards, schedule-exit grace window, `SIGHUP` hot reload. | Adversarial P2P tests (reflection/replay rejection, `revoked_before_seq` instant sentry eviction, scanner flood isolation, post-DNS SSRF rejection covering RFC 1918/CGNAT/loopback/link-local/IPv4-mapped IPv6/DNS rebinding, `validated_only` tx-flood vs. `80 MiB` consensus queue priority, zero-ciphertext-to-followers assertion) + live sentry IP/DNS rotation soak confirming **0 missed blocks** and **0 dropped Savanna votes**. |
 | **Phase 4 — Smart Auto-Peering & Tier 2 Schedule Advisor** | Opt-in `k + m` multi-sentry auto-peering (preserving pinned peers + churn guard), integer multi-start NN + 2-opt/Or-opt solver + hysteresis gate, `antelope-node topology recommend-schedule` CLI. | Multi-region Alcor Testnet soak (`200 ms` Savanna) comparing handoff latency & missed-slot rates before vs. after multi-sentry peering and recommended schedule; zero peer flapping over 72 h. |
 | **Phase 5 — Community Pilot & Tier 3 Evaluation** | Cross-BP pilot on Alcor / Jungle4 / Telos Testnet / Vaulta; refine defaults from real BP feedback; author separate Tier 3 RFC if BPs want on-chain `eosio::submittopo` automation. | Published public telemetry report + BP governance sign-off. |
 
@@ -1351,13 +1352,13 @@ We specifically invite feedback from **Alcor, EOSUSA, Vaulta, Telos, and Antelop
 2. **`SentryPeeringCert` Lifetimes & Optional `@peering` Permission (EOSUSA Refinement Incorporated):**
    - Incorporating EOSUSA's operational review, v1 makes offline/producer-signed **`SentryPeeringCert`** the **recommended production default** so hot block-signing and Savanna BLS finalizer private keys never touch internet-facing or peering sentries (with `DirectOnChainKey` retained strictly for single-box dev/testnet setups).
    - What default certificate lifetime feels most ergonomic for BP operations (`30`, `90`, or `180` days), and do BPs want standardized support for signing `SentryPeeringCert` via an optional on-chain `<producer>@peering` permission in addition to the active block-signing / finalizer key?
-3. **Capability Negotiation (`HandshakeMessage::agent` `+topo1,bpauth1` Tokens):**
-   - Confirming with operators running diverse Spring versions (`v1.1`, `v1.2`, Telos `v1.4`, Alcor forks) and custom P2P firewalls/proxies: do any existing monitoring scripts or P2P filters match exact `agent` strings and break if `antelope-rust-node` appends `(+topo1,bpauth1)`? Would explicit opt-in defaults (`enabled = false`, `bp_auth_mode = "off"`) sufficiently protect existing scripts?
+3. **Capability Negotiation (`HandshakeMessage::agent` `+topo1,bpauth2` Tokens):**
+   - Confirming with operators running diverse Spring versions (`v1.1`, `v1.2`, Telos `v1.4`, Alcor forks) and custom P2P firewalls/proxies: do any existing monitoring scripts or P2P filters match exact `agent` strings and break if `antelope-rust-node` appends `(+topo1,bpauth2)`? Would explicit opt-in defaults (`enabled = false`, `bp_auth_mode = "off"`) sufficiently protect existing scripts?
 4. **Dedicated Private BP Peering Pipeline & `bp_mesh_tx_policy` Default (EOSUSA Refinement Incorporated):**
    - Incorporating EOSUSA's production pipeline feedback (`Public Internet -> Public Edge/API/P2P (subjective billing) -> Dedicated Private BP Peering (bp_auth_mode = "required", zero public listener) -> Other BPs & Producer`), v1 defaults to `[p2p].bp_mesh_tx_policy = "validated_only"` (with `80 MiB` consensus `PeerQueue` strictly prioritized ahead of the `16 MiB` tx queue) and offers `"blocks_and_votes_only"` as an opt-in mode.
-   - Are there any additional subjective-billing or tx-size guardrails operators want enforced before a validated pending transaction is relayed across `+bpauth1` links?
+   - Are there any additional subjective-billing or tx-size guardrails operators want enforced before a validated pending transaction is relayed across `+bpauth2` links?
 5. **Schedule-Exit Grace Window (`10 min` vs. `30 min`) & Standby Top-N Inclusion:**
-   - Should the default trust set for both topology reports and encrypted BP endpoint envelopes include only the active `21` producers, or top `30–42` paid standby producers (`allow_standby_top_n = 10..=21`) so newly promoted BPs already have verified `+bpauth1` peering and corroborated latency edges before entering active rotation?
+   - Should the default trust set for both topology reports and encrypted BP endpoint envelopes include only the active `21` producers, or top `30–42` paid standby producers (`allow_standby_top_n = 10..=21`) so newly promoted BPs already have verified `+bpauth2` peering and corroborated latency edges before entering active rotation?
    - Is `schedule_exit_grace_secs = 600` (`10 min`) the right grace window before disconnecting an exited BP and rotating the epoch DEK, or would `1,800 s` (`30 min`) better smooth frequent rank-21/22 vote flips?
 6. **Envelope Cipher Suite Default (`X25519` vs. Hybrid `X25519MLKEM768`):**
    - `antelope-crypto` already ships pure-Rust `X25519MlKem768KeyPair` (`ml-kem 0.3.4`). Wrapping a 21-BP envelope with `X25519` is `~1.6 KiB`, whereas hybrid `X25519MLKEM768` adds `1,088 B` per recipient (`~24 KiB` for 21 BPs, still `< 1 B/s` amortized). Should v1 default to compact `X25519` (`cipher_suite = 0`) with opt-in `X25519MLKEM768` (`cipher_suite = 1`), or ship hybrid PQ wrapping enabled by default?
