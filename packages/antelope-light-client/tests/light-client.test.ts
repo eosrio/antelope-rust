@@ -1078,6 +1078,21 @@ describe("PRR-084 verifyActionProof binds the proof to the request", () => {
     }
   });
 
+  test("verifies a receipt proof when the node reports incomplete action details", async () => {
+    const sync = await syncedPinnedClient(() => ({
+      ...rpc.action_proof_102,
+      details_omitted: true,
+    }));
+    try {
+      const result = await sync.verifyActionProof({ blockNumOrId: 102, actionIndex: 3 });
+      expect(result.verified).toBe(true);
+      expect(result.receipt_digest).toBe(rpc.action_proof_102.receipt_digest);
+      expect(result.proof.details_omitted).toBe(true);
+    } finally {
+      sync.free();
+    }
+  });
+
   test("rejects a valid proof for a different action in the requested block", async () => {
     const sync = await syncedPinnedClient(() => rpc.action_proof_102);
     try {

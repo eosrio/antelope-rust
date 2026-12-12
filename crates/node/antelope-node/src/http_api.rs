@@ -407,7 +407,7 @@ impl SpringErrorResponse {
 
 /// Canonical Spring `fc::exception` RPC error classification matching
 /// `AntelopeIO/spring` `libraries/chain/include/eosio/chain/exceptions.hpp` and
-/// `plugins/http_plugin/http_plugin.cpp`.
+/// `plugins/http_plugin/http_plugin.cpp`, plus node-specific light-client errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpringRpcError {
     /// `3000000` (`chain_exception`, HTTP `500`) — unexpected internal chain exception.
@@ -502,10 +502,13 @@ pub enum SpringRpcError {
     },
     /// `3000000` (`chain_exception`, HTTP `503`) — HTTP API server shutting down / temporarily unavailable.
     ServiceUnavailable(String),
+    /// Node-specific `3990001` (`action_proof_details_omitted`, HTTP `400`) — incomplete
+    /// cached action details prevent a reliable filter lookup.
+    ActionProofDetailsOmitted(String),
 }
 
 impl SpringRpcError {
-    /// Returns the exact canonical `AntelopeIO/spring` `exceptions.hpp` numeric FC exception code.
+    /// Returns the numeric FC exception code (node extensions use `399xxxx`).
     #[must_use]
     pub const fn fc_code(&self) -> i64 {
         match self {
@@ -550,10 +553,11 @@ impl SpringRpcError {
             Self::UnsupportedFeature(_) => 3_100_008,
             Self::PluginException(_) => 3_110_000,
             Self::InvalidHttpRequest { .. } => 3_200_006,
+            Self::ActionProofDetailsOmitted(_) => 3_990_001,
         }
     }
 
-    /// Returns the exact canonical `AntelopeIO/spring` `exceptions.hpp` symbolic exception name.
+    /// Returns the symbolic RPC exception name.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
@@ -598,10 +602,11 @@ impl SpringRpcError {
             Self::UnsupportedFeature(_) => "unsupported_feature",
             Self::PluginException(_) => "plugin_exception",
             Self::InvalidHttpRequest { .. } => "invalid_http_request",
+            Self::ActionProofDetailsOmitted(_) => "action_proof_details_omitted",
         }
     }
 
-    /// Returns the exact canonical `AntelopeIO/spring` `exceptions.hpp` `what()` summary.
+    /// Returns the RPC exception `what()` summary.
     #[must_use]
     pub const fn what(&self) -> &'static str {
         match self {
@@ -656,6 +661,7 @@ impl SpringRpcError {
             Self::UnsupportedFeature(_) => "Feature is currently unsupported",
             Self::PluginException(_) => "Plugin exception",
             Self::InvalidHttpRequest { .. } => "invalid http request",
+            Self::ActionProofDetailsOmitted(_) => "Action proof details omitted",
         }
     }
 
@@ -670,7 +676,8 @@ impl SpringRpcError {
             | Self::PackedTransactionTypeException(_)
             | Self::SymbolTypeException(_)
             | Self::AccountQueryException(_)
-            | Self::UnknownBlockException(_) => 400,
+            | Self::UnknownBlockException(_)
+            | Self::ActionProofDetailsOmitted(_) => 400,
             Self::UnsatisfiedAuthorization(_) => 401,
             Self::PluginException(_) => 403,
             Self::DeadlineException(_) => 408,
@@ -762,6 +769,7 @@ impl SpringRpcError {
             | Self::UnsupportedFeature(m)
             | Self::PluginException(m)
             | Self::InvalidHttpRequest { detail: m, .. }
+            | Self::ActionProofDetailsOmitted(m)
             | Self::ServiceUnavailable(m) => m.as_str(),
         }
     }
@@ -1109,7 +1117,7 @@ pub enum ApiError {
     /// Unexpected internal error (`HTTP 500`, `chain_exception`).
     #[error("{0}")]
     Internal(String),
-    /// Explicit canonical Spring RPC exception (`3000000`..`3200006`).
+    /// Explicit Spring-compatible RPC exception.
     #[error("{0}")]
     Spring(SpringRpcError),
 }
@@ -1257,7 +1265,7 @@ pub struct ActionProofFilter {
     pub data_prefix: Option<Vec<u8>>,
     /// Optional match requiring `action.data` to contain this contiguous byte slice.
     pub data_contains: Option<Vec<u8>>,
-    /// 0-based index among matching leaves in the block (default `0`).
+    /// 0-based index among matching non-`onblock` leaves (default `0`).
     pub occurrence: usize,
 }
 
@@ -1315,6 +1323,10 @@ pub struct ActionProofResponse {
     /// Consensus [`ActionReceipt`] emitted by the Antelope VM (omitted when not cached).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ActionReceipt>,
+    /// Some non-`onblock` details are missing in this block, not necessarily at this leaf.
+    /// Older nodes do not report coverage. The Merkle proof is unaffected.
+    #[serde(default)]
+    pub details_omitted: bool,
 }
 
 /// Metadata returned by `POST /v1/producer/create_snapshot` (`201 Created`).
