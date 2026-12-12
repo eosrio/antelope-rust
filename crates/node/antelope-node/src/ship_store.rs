@@ -5522,7 +5522,8 @@ impl ShipDiskStore {
     }
 
     /// Validates the manifest on open: a sidecar must exist with its recorded length and sit
-    /// below every stored record; a Spring-format marker must name the catalog's entry, and a
+    /// below every stored record unless superseded by native-v2 history from genesis.
+    /// A Spring-format marker must name the catalog's entry, and a
     /// pending one whose entry was written completely is completed. Unreferenced sidecars and
     /// temp files are removed.
     fn load_initial_state(&mut self) -> Result<(), ShipStoreError> {
@@ -5553,6 +5554,30 @@ impl ShipDiskStore {
                 if let Some(first) = self.backend().first_block_num()
                     && first <= state.block_num
                 {
+                    // Replacing the first native-v2 stride can extend history back to
+                    // genesis. Serve the regular delta at the old checkpoint, never
+                    // the full-state sidecar. Leave both files intact for rollback.
+                    if first == 1
+                        && state.block_num > 1
+                        && matches!(self.backend, ShipBackend::NativeV2(_))
+                        && self.backend().delta_block_range().0 == 1
+                        && let Some(record) = self.backend().get_block_filtered(
+                            state.block_num,
+                            ShipStreamMask {
+                                deltas: true,
+                                ..ShipStreamMask::NONE
+                            },
+                        )?
+                        && record.deltas.is_some()
+                        && record.block_id == state.block_id
+                        && record.prev_block_id == Some(state.prev_block_id)
+                    {
+                        tracing::info!(
+                            block_num = state.block_num,
+                            "SHiP history from genesis supersedes the initial full-state sidecar"
+                        );
+                        return Ok(());
+                    }
                     return Err(ShipStoreError::Corrupt(format!(
                         "the SHiP history at {} holds block {first}, at or below its initial full-state entry at block {}",
                         dir.display(),
@@ -9639,6 +9664,42 @@ mod initial_state_tests {
             .decode()
             .unwrap();
         assert_eq!(raw, rec);
+    }
+
+    #[test]
+    fn native_v2_genesis_must_cover_the_same_sidecar_checkpoint() {
+        for (salt, missing_delta) in [(9, None), (7, Some(1)), (7, Some(2))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let options = opts(ShipStorageFormat::NativeV2);
+            {
+                let mut store =
+                    ShipDiskStore::open_with_options(tmp.path(), options.clone()).unwrap();
+                for n in 1..=3 {
+                    let mut rec = record(n);
+                    if missing_delta == Some(n) {
+                        rec.deltas = None;
+                    }
+                    store
+                        .replace_or_append_with_lib(&rec, BlockPosition::default())
+                        .unwrap();
+                }
+                store.sync_all().unwrap();
+            }
+            initial_state::write_sidecar(
+                tmp.path(),
+                2,
+                id(2, salt),
+                id(1, 7),
+                options.chain_id,
+                options.zlib_level,
+                &mut |out| out.write_all(&[0]),
+            )
+            .unwrap();
+            assert!(matches!(
+                ShipDiskStore::open_with_options(tmp.path(), options),
+                Err(ShipStoreError::Corrupt(message)) if message.contains("at or below")
+            ));
+        }
     }
 
     #[test]

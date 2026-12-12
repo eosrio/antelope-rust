@@ -173,6 +173,19 @@ impl ReplayShipWriter {
                             continue;
                         }
                         let id = store.get_block_id(head.block_num)?;
+                        // Spring has no raw-block catalog. With only finality enabled,
+                        // legacy blocks precede the first catalog entry and have no ID.
+                        // Still verify every block that should have a finality payload.
+                        if id.is_none()
+                            && store.format() == ShipStorageFormat::Spring
+                            && !self.emit_traces
+                            && !self.emit_deltas
+                            && self.emit_finality
+                            && record.finality_data.is_none()
+                            && head.block_num < store.begin_block()
+                        {
+                            continue;
+                        }
                         ensure!(
                             id == Some(head.block_id),
                             "existing SHiP history is missing block #{} or disagrees with genesis replay",

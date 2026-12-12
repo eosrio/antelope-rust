@@ -54,7 +54,9 @@ use antelope_node::ship_diff::{
     DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES, DEFAULT_SHIP_DIFF_MAX_REPORTED, ShipDiffConfig,
     run_ship_diff,
 };
-use antelope_node::ship_store::{ShipRepairOptions, ShipStorageFormat, repair_ship_store};
+use antelope_node::ship_store::{
+    ShipRepairOptions, ShipStorageFormat, ShipStreamMask, repair_ship_store,
+};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -367,9 +369,29 @@ pub struct ShipBackfillArgs {
     /// WASM execution tier.
     #[arg(long, value_enum, default_value = "wasmi")]
     pub engine: ReplayEngineArg,
+    /// Omit transaction and action traces, matching run --no-ship-trace-history.
+    #[arg(long)]
+    pub no_ship_trace_history: bool,
+    /// Omit table deltas, matching run --no-ship-chain-state-history.
+    #[arg(long)]
+    pub no_ship_chain_state_history: bool,
+    /// Include Savanna finality data (default: true).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub finality_data_history: Option<bool>,
     /// Include detailed action trace fields. Match the existing SHiP archive setting.
     #[arg(long)]
     pub trace_history_debug_mode: bool,
+}
+
+impl ShipBackfillArgs {
+    fn streams(&self) -> ShipStreamMask {
+        ShipStreamMask {
+            raw_block: true,
+            traces: !self.no_ship_trace_history,
+            deltas: !self.no_ship_chain_state_history,
+            finality_data: self.finality_data_history.unwrap_or(true),
+        }
+    }
 }
 
 /// CLI arguments for `antelope-node ship repair`.
@@ -3043,6 +3065,7 @@ async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
             antelope_node::backfill_ship(antelope_node::ShipBackfillOptions {
                 spec,
                 genesis,
+                streams: args.streams(),
                 blocks_dir: args.blocks_dir,
                 blocks_retained_dir: args.blocks_retained_dir,
                 ship_dir: args.ship_dir,
@@ -3738,6 +3761,51 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from("node-data")));
         assert_eq!(cli.mode, NodeMode::Replay);
         assert!(cli.validate_only);
+    }
+
+    #[test]
+    fn ship_backfill_streams_match_run_flags() {
+        let parse = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(
+                [
+                    "antelope-node",
+                    "ship",
+                    "backfill",
+                    "--chain-spec",
+                    "chain.toml",
+                    "--genesis-json",
+                    "genesis.json",
+                    "--blocks-dir",
+                    "blocks",
+                    "--ship-dir",
+                    "out",
+                    "--stop-block",
+                    "1000000",
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Some(Commands::Ship(ShipArgs {
+                command: ShipCommands::Backfill(args),
+            })) = cli.command
+            else {
+                panic!("expected ship backfill");
+            };
+            args.streams()
+        };
+        assert_eq!(parse(&[]), ShipStreamMask::ALL);
+        assert_eq!(
+            parse(&["--no-ship-trace-history"]),
+            ShipStreamMask::from_flags(true, false, true, true)
+        );
+        assert_eq!(
+            parse(&[
+                "--no-ship-chain-state-history",
+                "--finality-data-history=false"
+            ]),
+            ShipStreamMask::from_flags(true, true, false, false)
+        );
     }
 
     #[test]

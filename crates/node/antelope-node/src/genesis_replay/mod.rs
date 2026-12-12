@@ -12,6 +12,7 @@ use crate::{
     genesis::LegacySpringGenesisState,
     node_runtime::NodeRuntimeConfig,
     ship_server::{BlockPosition, ShipArchive},
+    ship_store::ShipStreamMask,
 };
 use antelope_primitives::{
     Checksum256, FcDecode, FcEncode, SignedBlock, SignedBlockHeader, WireSignature,
@@ -30,6 +31,7 @@ pub struct ShipBackfillOptions {
     pub ship_dir: std::path::PathBuf,
     pub stop_block: u32,
     pub engine: antelope_chain::exec::ExecutionTier,
+    pub streams: ShipStreamMask,
     pub trace_debug_mode: bool,
 }
 
@@ -46,9 +48,7 @@ pub fn backfill_ship(options: ShipBackfillOptions) -> Result<()> {
 }
 
 fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
-    use crate::ship_store::{
-        ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat, ShipStreamMask,
-    };
+    use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat};
 
     let ShipBackfillOptions {
         spec,
@@ -58,6 +58,7 @@ fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
         ship_dir,
         stop_block,
         engine,
+        streams,
         trace_debug_mode,
     } = options;
     ensure!(
@@ -90,7 +91,6 @@ fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
             ship_dir.display()
         )
     })?;
-    let streams = ShipStreamMask::ALL;
     let store = ShipDiskStore::open_with_options(
         &ship_dir,
         ShipDiskStoreOptions {
@@ -374,23 +374,22 @@ mod tests {
     use super::*;
     use antelope_primitives::FcReader;
 
-    #[test]
-    fn ship_backfill_replaces_first_native_v2_segment() -> Result<()> {
-        use crate::{
-            genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis},
-            ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat, ShipStreamMask},
-        };
+    fn backfill_fixture(
+        root: &Path,
+        stop_block: u32,
+        streams: ShipStreamMask,
+    ) -> Result<std::path::PathBuf> {
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
         let spec = antelope_primitives::ChainSpec::from_toml_str(include_str!(
             "../../../../../specs/alcor-testnet.toml"
         ))?;
         let genesis =
             resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
-        let root = tempfile::tempdir()?;
-        let spring = root.path().join("spring");
+        let spring = root.join("spring");
         std::fs::create_dir(&spring)?;
         archive::write_alcor_fixture_archive(&spring, &genesis, 100)?;
         let source = GenesisReplayArchive::open(&spring, None, &genesis)?;
-        let native = root.path().join("blocks");
+        let native = root.join("blocks");
         {
             let mut log =
                 BlockLog::open_with_config(&native, BlockLogConfig::native_v2().with_stride(90))?;
@@ -401,26 +400,92 @@ mod tests {
             }
             log.sync_all()?;
         }
-        let backfill = |dir: &str, stop_block| {
-            let ship_dir = root.path().join(dir);
-            backfill_ship(ShipBackfillOptions {
-                spec: spec.clone(),
-                genesis: resolve_legacy_spring_genesis(
-                    ALCOR_TESTNET_LEGACY_GENESIS_JSON,
-                    &spec,
-                    None,
-                )?,
-                blocks_dir: native.clone(),
-                blocks_retained_dir: None,
-                ship_dir: ship_dir.clone(),
-                stop_block,
-                engine: antelope_chain::exec::ExecutionTier::Wasmi,
-                trace_debug_mode: false,
-            })?;
-            Ok::<_, anyhow::Error>(ship_dir)
+        let ship_dir = root.join("ship");
+        backfill_ship(ShipBackfillOptions {
+            spec,
+            genesis,
+            blocks_dir: native,
+            blocks_retained_dir: None,
+            ship_dir: ship_dir.clone(),
+            stop_block,
+            engine: antelope_chain::exec::ExecutionTier::Wasmi,
+            streams,
+            trace_debug_mode: false,
+        })?;
+        Ok(ship_dir)
+    }
+
+    #[test]
+    fn ship_backfill_respects_disabled_streams() -> Result<()> {
+        use crate::ship_store::ShipDiskStore;
+        for streams in [
+            ShipStreamMask::from_flags(true, false, false, true),
+            ShipStreamMask::from_flags(true, true, true, false),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = backfill_fixture(root.path(), 100, streams)?;
+            let store = ShipDiskStore::open(dir)?;
+            for n in [1, 85, 100] {
+                let record = store.get_block(n)?.unwrap();
+                assert!(record.raw_block.is_some());
+                assert_eq!(record.traces.is_some(), streams.traces);
+                assert_eq!(record.deltas.is_some(), streams.deltas);
+                assert_eq!(
+                    record.finality_data.is_some(),
+                    streams.finality_data && n >= 85
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn alcor_full_state_at_85(
+        spec: &antelope_primitives::ChainSpec,
+        genesis: &LegacySpringGenesisState,
+        expected: &crate::ship_store::ShipDiskStore,
+    ) -> Result<Vec<u8>> {
+        use antelope_state::{ChainState, ReversibleLimits, SnapshotInput};
+
+        let mut engine =
+            engine::Engine::new(spec, genesis, antelope_chain::exec::ExecutionTier::Wasmi)?;
+        let mut parent = genesis.genesis_block_id;
+        for height in 2..=100 {
+            let raw = expected.get_block(height)?.unwrap().raw_block.unwrap();
+            (parent, _, _) = verify(&mut engine, &raw, height, parent, false)?;
+            if let Some((height, id, snapshot)) = engine.checkpoint(1)? {
+                assert_eq!(height, 85);
+                assert_eq!(Some(id), expected.get_block_id(height)?);
+                let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+                state.load_from_v8_snapshot(SnapshotInput::Bytes(&snapshot))?;
+                let mut full = Vec::new();
+                antelope_chain::write_ship_full_state_deltas(
+                    &state,
+                    height,
+                    &mut full,
+                    &mut |_, _| {},
+                )?;
+                return Ok(full);
+            }
+        }
+        anyhow::bail!("Alcor fixture did not reach the Savanna checkpoint")
+    }
+
+    #[test]
+    fn ship_backfill_replaces_first_native_v2_segment() -> Result<()> {
+        use crate::{
+            genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis},
+            ship_initial_state::SHIP_INITIAL_STATE_MANIFEST_FILENAME,
+            ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat},
         };
-        let first = backfill("first", 90)?;
-        let all = backfill("all", 100)?;
+        let spec = antelope_primitives::ChainSpec::from_toml_str(include_str!(
+            "../../../../../specs/alcor-testnet.toml"
+        ))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let root = tempfile::tempdir()?;
+        let first = backfill_fixture(root.path(), 90, ShipStreamMask::ALL)?;
+        let all_root = tempfile::tempdir()?;
+        let all = backfill_fixture(all_root.path(), 100, ShipStreamMask::ALL)?;
         let expected = ShipDiskStore::open(&all)?;
         let live = root.path().join("live");
         let options = ShipDiskStoreOptions {
@@ -430,8 +495,21 @@ mod tests {
             streams: ShipStreamMask::ALL,
             ..Default::default()
         };
+        let manifest = live.join(SHIP_INITIAL_STATE_MANIFEST_FILENAME);
+        let sidecar;
         {
             let mut ship = ShipDiskStore::open_with_options(&live, options.clone())?;
+            let checkpoint = expected.get_block(85)?.unwrap();
+            let full = alcor_full_state_at_85(&spec, &genesis, &expected)?;
+            let state = ship.write_initial_state(
+                85,
+                checkpoint.block_id,
+                checkpoint.prev_block_id.unwrap(),
+                &mut |out| out.write_all(&full),
+            )?;
+            sidecar = state.sidecar_path.unwrap();
+            assert!(manifest.is_file() && sidecar.is_file());
+            assert_eq!(ship.get_block(85)?.unwrap().deltas, Some(full));
             for n in 86..=100 {
                 let record = expected.get_block(n)?.unwrap();
                 ship.replace_or_append_with_lib(
@@ -443,7 +521,8 @@ mod tests {
                 )?;
             }
             ship.sync_all()?;
-            assert_eq!(ship.first_block_num(), Some(86));
+            assert_eq!(ship.trace_block_range(), (86, 101));
+            assert_eq!(ship.delta_block_range(), (85, 101));
         }
         let live_segments = live.join("retained");
         for ext in ["zseg", "zidx"] {
@@ -458,6 +537,10 @@ mod tests {
             )?;
         }
         let ship = ShipDiskStore::open_with_options(&live, options)?;
+        assert!(ship.initial_state().is_none());
+        assert!(manifest.is_file() && sidecar.is_file());
+        assert_eq!(ship.trace_block_range(), (1, 101));
+        assert_eq!(ship.delta_block_range(), (1, 101));
         assert_eq!((ship.begin_block(), ship.end_block()), (1, 101));
         assert_eq!(ship.block_count(), 100);
         for n in 1..=100 {

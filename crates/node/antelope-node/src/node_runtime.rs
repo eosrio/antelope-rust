@@ -19212,6 +19212,55 @@ mod prr052_prr078_runtime_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn genesis_replay_ship_spring_finality_only_retries_before_bootstrap() -> Result<()> {
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
+        use crate::genesis_replay;
+
+        let root = TempDir::new()?;
+        let mut cfg = test_config(root.path().join("data"), ReplayBackendKind::Redb);
+        cfg.spec = ChainSpec::from_toml_file(workspace_root().join("specs/alcor-testnet.toml"))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &cfg.spec, None)?;
+        cfg.chain_id = genesis.chain_id;
+        cfg.snapshot = None;
+        let dir = root.path().join("history");
+        cfg.ship_dir = Some(dir.clone());
+        cfg.ship_retain_blocks = 0;
+        cfg.finality_data_history = true;
+        let blocks = root.path().join("blocks");
+        fs::create_dir(&blocks)?;
+        genesis_replay::archive::write_alcor_fixture_archive(&blocks, &genesis, 100)?;
+        let storage = NodeStorageConfig {
+            genesis_block_log: Some(blocks),
+            ship_format: ShipStorageFormat::Spring,
+            ship_trace_history: false,
+            ship_chain_state_history: false,
+            ..Default::default()
+        };
+
+        // Drop the prepared snapshot after SHiP sync, before database import, then retry.
+        let mut previous = None;
+        for _ in 0..2 {
+            let source = genesis_replay::open_archive(&storage, &genesis)?;
+            let prepared = genesis_replay::prepare(&cfg, &storage, genesis.clone(), source).await?;
+            let store = open_runtime_ship_store(&cfg, &storage, &dir, None)?;
+            assert_eq!(store.get_block_id(1)?, None);
+            assert_eq!(store.trace_block_range(), (0, 0));
+            assert_eq!(store.delta_block_range(), (0, 0));
+            let range = store.finality_data_block_range();
+            assert!(range.0 > 1);
+            assert_eq!(range.1, prepared.height + 1);
+            let tip = store.get_block(prepared.height)?.unwrap();
+            assert_eq!(tip.block_id, prepared.id);
+            let persisted = (range, tip.block_id, tip.finality_data.unwrap());
+            if let Some(first) = previous.replace(persisted.clone()) {
+                assert_eq!(first, persisted);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn genesis_replay_ship_keeps_alcor_history_across_handoff_and_restart() -> Result<()> {
         use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
         use crate::genesis_replay::archive::write_alcor_fixture_archive;
