@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="only light">
+<title>antelope-rust — An independent Antelope node in Rust</title>
+<meta name="description" content="Run an Antelope full node, produce blocks and verify Savanna finality. Explore public testnet results and verify Alcor headers in your browser.">
+<link rel="stylesheet" href="assets/fonts.css">
+<link rel="stylesheet" href="assets/landing.css">
+<script defer src="assets/sprint.js"></script>
+<link rel="icon" type="image/svg+xml" href="assets/mark.svg"></head><body id="top">
+<div class="page">
+<!-- Monochrome setting of docs/assets/logo-alpha.svg, shared by the masthead and plate III. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs><g id="mark">
+    <path fill="var(--ink)" d="M 256.00,75.00 L 275.46,76.05 L 284.91,56.08 L 316.69,63.33 L 316.55,85.43 L 334.53,92.92 L 351.61,102.31 L 368.79,88.42 L 394.28,108.75 L 384.56,128.59 L 397.51,143.15 L 408.82,159.02 L 430.33,153.95 L 444.47,183.33 L 427.11,196.99 L 432.46,215.72 L 435.77,234.93 L 457.34,239.70 L 457.34,272.30 L 435.77,277.07 L 432.46,296.28 L 427.11,315.01 L 444.47,328.67 L 430.33,358.05 L 408.82,352.98 L 397.51,368.85 L 384.56,383.41 L 394.28,403.25 L 368.79,423.58 L 351.61,409.69 L 334.53,419.08 L 316.55,426.57 L 316.69,448.67 L 284.91,455.92 L 275.46,435.95 L 256.00,437.00 L 236.54,435.95 L 227.09,455.92 L 195.31,448.67 L 195.45,426.57 L 177.47,419.08 L 160.39,409.69 L 143.21,423.58 L 117.72,403.25 L 127.44,383.41 L 114.49,368.85 L 103.18,352.98 L 81.67,358.05 L 67.53,328.67 L 84.89,315.01 L 79.54,296.28 L 76.23,277.07 L 54.66,272.30 L 54.66,239.70 L 76.23,234.93 L 79.54,215.72 L 84.89,196.99 L 67.53,183.33 L 81.67,153.95 L 103.18,159.02 L 114.49,143.15 L 127.44,128.59 L 117.72,108.75 L 143.21,88.42 L 160.39,102.31 L 177.47,92.92 L 195.45,85.43 L 195.31,63.33 L 227.09,56.08 L 236.54,76.05 ZZ"/>
+    <circle cx="256" cy="256" r="154" fill="var(--paper)"/>
+    <clipPath id="neck"><circle cx="256" cy="256" r="155"/></clipPath>
+    <g stroke="var(--paper)" stroke-linejoin="round" stroke-width="18">
+      <path d="M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z"/><path d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z"/>
+    </g>
+    <path fill="var(--ink)" d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z M 244 214 C 218 197, 194 190, 178 193 C 190 211, 212 225, 240 229 Z"/>
+    <g clip-path="url(#neck)">
+      <path fill="var(--ink)" d="M 136 424 C 148 334, 180 264, 234 218 C 256 202, 286 200, 308 212 L 383 264 C 388 268, 386 277, 377 282 L 344 291 C 317 293, 294 287, 275 278 C 256 312, 248 362, 250 424 Z"/>
+      <path fill="var(--paper)" d="M 156 426 C 166 346, 192 280, 232 232 C 206 282, 186 346, 178 426 Z M 284 232 L 320 247 L 304 250 L 278 238 Z"/>
+    </g>
+  </g></defs>
+</svg>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="#top" aria-label="Antelope Rust home"><svg viewBox="46 46 420 420" aria-hidden="true"><use href="#mark"/></svg>antelope-rust</a>
+  <nav aria-label="Main">
+    <a href="#post-quantum">Post-quantum</a>
+    <a href="#node">Node</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#chains">Chains</a>
+    <a href="#reports">Results</a>
+    <a href="#storage">Storage</a>
+  </nav>
+  <div class="out"><a href="docs.html">Docs</a><a class="git" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust" aria-label="GitHub repository"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .8a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.55v-2.17c-3.2.69-3.87-1.36-3.87-1.36-.53-1.34-1.28-1.69-1.28-1.69-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11.16 11.16 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05a4.48 4.48 0 0 1 1.18 3.1c0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.19c0 .3.21.66.79.55A11.5 11.5 0 0 0 12 .8Z"/></svg><span>GitHub</span></a></div>
+  <details class="mobileNav"><summary aria-label="Navigation menu"></summary><nav aria-label="Main">
+    <a href="#post-quantum">Post-quantum</a>
+    <a href="#node">Node</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#chains">Chains</a>
+    <a href="#reports">Results</a>
+    <a href="#storage">Storage</a>
+  </nav></details>
+</header>
+<main id="main">
+<div class="prelude"><div class="stay"><div class="poster">
+<section class="wrap hero" aria-labelledby="title">
+  <div class="intro">
+    <a class="release mono" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/releases/tag/v0.1.0-beta.13"><span aria-hidden="true"></span> v0.1.0-beta.13 <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a>
+    <a href="#post-quantum" class="pq-jump">Post-quantum<span>demo</span></a>
+    <h1 id="title">Antelope<br><i>in</i> Rust<span>.</span></h1>
+    <p>Run a modular, open-source Rust node for Antelope. Sync with Spring peers, produce blocks and vote on Savanna finality.</p>
+    <div class="buttons">
+      <a class="btn" href="#build"><svg viewBox="0 0 22 20" fill="none" stroke="currentColor" stroke-width="2" width="21" height="20" aria-hidden="true"><path d="M2 4l6 6-6 6m9 0h9"/></svg>Run a node</a>
+      <a class="btn light" href="light-client-demo/alcor.html">Try the light client <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a>
+    </div>
+  </div>
+  <figure class="print">
+    <span class="mono windHint" aria-hidden="true">Scroll</span>
+    <input class="pause" type="checkbox" id="pause-orbit" aria-label="Pause the orbit">
+    <label class="motionControl" for="pause-orbit" title="Pause or resume the orbit">
+      <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path class="pauseIcon" d="M11 10h3v12h-3zM18 10h3v12h-3z"/><path class="playIcon" d="M12 9l11 7-11 7Z"/></svg>
+    </label>
+    <svg viewBox="0 0 760 560" class="field" fill="none" aria-hidden="true">
+<defs><clipPath id="sun"><circle cx="392" cy="280" r="210"/></clipPath><linearGradient id="hatch"><stop stop-color="#191610" stop-opacity=".1"/><stop offset="1" stop-color="#191610" stop-opacity=".75"/></linearGradient></defs>
+<g color="#908c80" stroke-width="1.2"><g transform="translate(64 48)"><path d="M-6 0H6M0-6V6" stroke="currentColor" fill="none"/></g><g transform="translate(720 48)"><path d="M-6 0H6M0-6V6" stroke="currentColor" fill="none"/></g><g transform="translate(720 512)"><path d="M-6 0H6M0-6V6" stroke="currentColor" fill="none"/></g><g transform="translate(64 512)"><path d="M-6 0H6M0-6V6" stroke="currentColor" fill="none"/></g></g>
+<g stroke="#777468" opacity=".56" stroke-width=".7">
+<circle cx="392" cy="280" r="245"/><path class="indexRing" d="M222.0 0.0L236.0 0.0M231.7 12.1L235.7 12.4M230.7 24.3L234.7 24.7M229.1 36.3L233.1 36.9M226.9 48.2L230.8 49.1M220.2 59.0L228.0 61.1M220.6 71.7L224.4 72.9M216.6 83.1L220.3 84.6M211.9 94.4L215.6 96.0M206.7 105.3L210.3 107.1M192.3 111.0L204.4 118.0M194.6 126.4L197.9 128.5M187.7 136.4L190.9 138.7M180.3 146.0L183.4 148.5M172.4 155.2L175.4 157.9M161.2 161.2L166.9 166.9M155.2 172.4L157.9 175.4M146.0 180.3L148.5 183.4M136.4 187.7L138.7 190.9M126.4 194.6L128.5 197.9M111.0 192.3L118.0 204.4M105.3 206.7L107.1 210.3M94.4 211.9L96.0 215.6M83.1 216.6L84.6 220.3M71.7 220.6L72.9 224.4M59.0 220.2L61.1 228.0M48.2 226.9L49.1 230.8M36.3 229.1L36.9 233.1M24.3 230.7L24.7 234.7M12.1 231.7L12.4 235.7M0.0 222.0L0.0 236.0M-12.1 231.7L-12.4 235.7M-24.3 230.7L-24.7 234.7M-36.3 229.1L-36.9 233.1M-48.2 226.9L-49.1 230.8M-59.0 220.2L-61.1 228.0M-71.7 220.6L-72.9 224.4M-83.1 216.6L-84.6 220.3M-94.4 211.9L-96.0 215.6M-105.3 206.7L-107.1 210.3M-111.0 192.3L-118.0 204.4M-126.4 194.6L-128.5 197.9M-136.4 187.7L-138.7 190.9M-146.0 180.3L-148.5 183.4M-155.2 172.4L-157.9 175.4M-161.2 161.2L-166.9 166.9M-172.4 155.2L-175.4 157.9M-180.3 146.0L-183.4 148.5M-187.7 136.4L-190.9 138.7M-194.6 126.4L-197.9 128.5M-192.3 111.0L-204.4 118.0M-206.7 105.3L-210.3 107.1M-211.9 94.4L-215.6 96.0M-216.6 83.1L-220.3 84.6M-220.6 71.7L-224.4 72.9M-220.2 59.0L-228.0 61.1M-226.9 48.2L-230.8 49.1M-229.1 36.3L-233.1 36.9M-230.7 24.3L-234.7 24.7M-231.7 12.1L-235.7 12.4M-222.0 0.0L-236.0 0.0M-231.7 -12.1L-235.7 -12.4M-230.7 -24.3L-234.7 -24.7M-229.1 -36.3L-233.1 -36.9M-226.9 -48.2L-230.8 -49.1M-220.2 -59.0L-228.0 -61.1M-220.6 -71.7L-224.4 -72.9M-216.6 -83.1L-220.3 -84.6M-211.9 -94.4L-215.6 -96.0M-206.7 -105.3L-210.3 -107.1M-192.3 -111.0L-204.4 -118.0M-194.6 -126.4L-197.9 -128.5M-187.7 -136.4L-190.9 -138.7M-180.3 -146.0L-183.4 -148.5M-172.4 -155.2L-175.4 -157.9M-161.2 -161.2L-166.9 -166.9M-155.2 -172.4L-157.9 -175.4M-146.0 -180.3L-148.5 -183.4M-136.4 -187.7L-138.7 -190.9M-126.4 -194.6L-128.5 -197.9M-111.0 -192.3L-118.0 -204.4M-105.3 -206.7L-107.1 -210.3M-94.4 -211.9L-96.0 -215.6M-83.1 -216.6L-84.6 -220.3M-71.7 -220.6L-72.9 -224.4M-59.0 -220.2L-61.1 -228.0M-48.2 -226.9L-49.1 -230.8M-36.3 -229.1L-36.9 -233.1M-24.3 -230.7L-24.7 -234.7M-12.1 -231.7L-12.4 -235.7M-0.0 -222.0L-0.0 -236.0M12.1 -231.7L12.4 -235.7M24.3 -230.7L24.7 -234.7M36.3 -229.1L36.9 -233.1M48.2 -226.9L49.1 -230.8M59.0 -220.2L61.1 -228.0M71.7 -220.6L72.9 -224.4M83.1 -216.6L84.6 -220.3M94.4 -211.9L96.0 -215.6M105.3 -206.7L107.1 -210.3M111.0 -192.3L118.0 -204.4M126.4 -194.6L128.5 -197.9M136.4 -187.7L138.7 -190.9M146.0 -180.3L148.5 -183.4M155.2 -172.4L157.9 -175.4M161.2 -161.2L166.9 -166.9M172.4 -155.2L175.4 -157.9M180.3 -146.0L183.4 -148.5M187.7 -136.4L190.9 -138.7M194.6 -126.4L197.9 -128.5M192.3 -111.0L204.4 -118.0M206.7 -105.3L210.3 -107.1M211.9 -94.4L215.6 -96.0M216.6 -83.1L220.3 -84.6M220.6 -71.7L224.4 -72.9M220.2 -59.0L228.0 -61.1M226.9 -48.2L230.8 -49.1M229.1 -36.3L233.1 -36.9M230.7 -24.3L234.7 -24.7M231.7 -12.1L235.7 -12.4" transform="translate(392 280)"/>
+<path d="M392 15v530M32 280h710" stroke-dasharray="2 5"/></g>
+<circle class="arc" cx="392" cy="280" r="245" pathLength="1" stroke="var(--red)" stroke-width="2" stroke-dasharray="1" stroke-dashoffset="1" transform="rotate(-90 392 280)"/>
+<g class="spoke">
+<rect x="386" y="29" width="12" height="12" fill="var(--red)"/>
+<rect x="387" y="520" width="10" height="10" stroke="var(--ink)" stroke-width="1.4" fill="var(--paper)"/>
+</g>
+<g transform="translate(74 168)"><path d="M0 0h231" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:231px;animation-delay:-2.4s"/></g>
+<g transform="translate(14 195)"><path d="M0 0h234" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:234px;animation-delay:-0.7s"/></g>
+<g transform="translate(110 222)"><path d="M0 0h155" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:155px;animation-delay:-5s"/></g>
+<g transform="translate(48 249)"><path d="M0 0h220" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:220px;animation-delay:-3.9s"/></g>
+<g transform="translate(6 276)"><path d="M0 0h278" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:278px;animation-delay:-0.15s"/></g>
+<g transform="translate(94 303)"><path d="M0 0h173" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:173px;animation-delay:-2.8s"/></g>
+<g transform="translate(51 330)"><path d="M0 0h160" stroke="url(#hatch)" stroke-width=".85"/><rect width="6" height="6" y="-3" class="packet" style="--dx:160px;animation-delay:-4.7s"/></g>
+
+<g class="day"><circle cx="392" cy="280" r="210" fill="var(--red)"/><g clip-path="url(#sun)"><g class="horizon"><path d="M174 360H605" stroke="var(--paper)" stroke-width="0.35"/><path d="M174 368H605" stroke="var(--paper)" stroke-width="0.41"/><path d="M174 376H605" stroke="var(--paper)" stroke-width="0.55"/><path d="M174 384H605" stroke="var(--paper)" stroke-width="0.73"/><path d="M174 392H605" stroke="var(--paper)" stroke-width="0.95"/><path d="M174 400H605" stroke="var(--paper)" stroke-width="1.20"/><path d="M174 408H605" stroke="var(--paper)" stroke-width="1.49"/><path d="M174 416H605" stroke="var(--paper)" stroke-width="1.81"/><path d="M174 424H605" stroke="var(--paper)" stroke-width="2.16"/><path d="M174 432H605" stroke="var(--paper)" stroke-width="2.54"/><path d="M174 440H605" stroke="var(--paper)" stroke-width="2.94"/><path d="M174 448H605" stroke="var(--paper)" stroke-width="3.36"/><path d="M174 456H605" stroke="var(--paper)" stroke-width="3.81"/><path d="M174 464H605" stroke="var(--paper)" stroke-width="4.29"/><path d="M174 472H605" stroke="var(--paper)" stroke-width="4.78"/><path d="M174 480H605" stroke="var(--paper)" stroke-width="5.30"/><path d="M174 488H605" stroke="var(--paper)" stroke-width="5.84"/><path d="M174 496H605" stroke="var(--paper)" stroke-width="6.40"/><path d="M174 504H605" stroke="var(--paper)" stroke-width="6.98"/><path d="M174 512H605" stroke="var(--paper)" stroke-width="7.58"/></g></g></g>
+</svg>
+    <img decoding="sync" fetchpriority="high" width="1536" height="1024" src="assets/springbok.webp" alt="An engraved springbok leaping in front of a vermilion sun.">
+    <figcaption><span class="mono">FIG. 01</span> <i>Antidorcas marsupialis</i></figcaption>
+  </figure>
+</section>
+<section class="tempo wrap" aria-label="Alcor Testnet block timing">
+  <div class="tempoCopy">
+    <div class="mono">Alcor Testnet &nbsp;/&nbsp; Block interval</div>
+    <div class="interval">200<i>ms</i></div>
+    <h2>Five blocks. <i>One second.</i></h2>
+    <p>Alcor gives each producer 30 slots in six seconds. Scroll through the first five.</p>
+    <div class="ruler" aria-hidden="true"><span></span></div>
+  </div>
+  <svg class="dial" viewBox="-290 -270 580 540" fill="none" stroke="currentColor" aria-hidden="true">
+    <defs>
+      <g id="notch">
+        <path d="M0 -193v13"/>
+        <path id="tic4" d="M0 -193v7"/>
+        <use href="#tic4" transform="rotate(3.6)"/><use href="#tic4" transform="rotate(7.2)"/>
+        <use href="#tic4" transform="rotate(10.8)"/><use href="#tic4" transform="rotate(14.4)"/>
+      </g>
+      <g id="segment">
+        <use href="#notch"/><use href="#notch" transform="rotate(18)"/>
+        <use href="#notch" transform="rotate(36)"/><use href="#notch" transform="rotate(54)"/>
+        <path d="M0 -196V-165" stroke-width="2"/>
+      </g>
+      <clipPath id="window"><rect x="-100" y="-75" width="200" height="132"/></clipPath>
+    </defs>
+    <g stroke-width="1.4">
+      <use href="#segment"/><use href="#segment" transform="rotate(72)"/><use href="#segment" transform="rotate(144)"/><use href="#segment" transform="rotate(216)"/><use href="#segment" transform="rotate(288)"/>
+    </g>
+    <circle r="196"/><circle r="171" opacity=".58"/><circle r="121"/><circle r="114" stroke-dasharray="1 5"/>
+    <circle class="sweep" transform="rotate(-90)" r="146" pathLength="1" stroke-width="43" stroke="var(--paper)" stroke-dasharray="1"/>
+    <g class="hand"><path d="M0 -121V-203" stroke-width="3"/><path fill="currentColor" d="M-6 -205H6L0 -195Z"/></g>
+    <g clip-path="url(#window)" fill="currentColor" stroke="none" text-anchor="middle">
+      <g class="drum" transform="translate(-3)"><text y="42">00</text><text y="186">01</text><text y="330">02</text><text y="474">03</text><text y="618">04</text><text y="762">05</text></g>
+    </g>
+    <g fill="currentColor" stroke="none" text-anchor="middle" class="units">
+      <text y="78">BLOCK<tspan class="plural">S</tspan></text><text x="233" y="-37">200</text>
+      <text x="139" y="225">400</text><text x="-139" y="225">600</text>
+      <text x="-233" y="-37">800</text><text y="-256">1,000 ms</text>
+    </g>
+    <g transform="translate(213 -69)"><path d="M0 -16 15 -8V9L0 17 -15 9V-8Z" stroke-dasharray="2 3"/><use class="strike" style="--hit:0" href="#block"/></g><g transform="translate(132 182)"><path d="M0 -16 15 -8V9L0 17 -15 9V-8Z" stroke-dasharray="2 3"/><use class="strike" style="--hit:1" href="#block"/></g>
+    <g transform="translate(-132 182)"><path d="M0 -16 15 -8V9L0 17 -15 9V-8Z" stroke-dasharray="2 3"/><use class="strike" style="--hit:2" href="#block"/></g><g transform="translate(-213 -69)"><path d="M0 -16 15 -8V9L0 17 -15 9V-8Z" stroke-dasharray="2 3"/><use class="strike" style="--hit:3" href="#block"/></g><g transform="translate(0 -224)"><path d="M0 -16 15 -8V9L0 17 -15 9V-8Z" stroke-dasharray="2 3"/><use class="strike" style="--hit:4" href="#block"/></g>
+    <use href="#reg" x="-253" y="222"/><use href="#reg" x="253" y="222"/>
+    <use href="#reg" x="253" y="-222"/><use href="#reg" x="-253" y="-222"/>
+  </svg>
+</section>
+</div>
+<section class="wrap stats" id="results" aria-label="Selected testnet measurements">
+  <a href="#production"><span class="mono">Alcor Testnet</span><strong>3,690</strong><span>Blocks produced in 123 rounds</span><svg class="glyph" viewBox="0 0 60 48" aria-hidden="true"><path d="m31 1 21 11-21 11L10 12zM10 16l21 11 21-11v7L31 34 10 23zm0 11 21 11 21-11v7L31 45 10 34Z"/></svg></a>
+  <a href="#application"><span class="mono">Alcor Testnet</span><strong>666 <small>μs</small></strong><span>Median time to apply a block</span><svg class="glyph" viewBox="0 0 60 48" aria-hidden="true"><g stroke="currentColor" fill="none" stroke-width="2.5"><circle cx="31" cy="26" r="18"/><path d="M24 3h14m-7 0v5M46 13l4-4M31 26l9-10M31 12v3M17 26h3m22 0h3M31 37v3"/></g><circle cx="31" cy="26" r="3"/></svg></a>
+  <a href="#wax"><span class="mono">WAX Testnet</span><strong>25<span>/</span>25</strong><span>State sections matched Spring</span><svg class="glyph" viewBox="0 0 60 48" aria-hidden="true"><rect x="10" y="1" width="6" height="6"/><rect x="19" y="1" width="6" height="6"/><rect x="28" y="1" width="6" height="6"/><rect x="37" y="1" width="6" height="6"/><rect x="46" y="1" width="6" height="6"/><rect x="10" y="10" width="6" height="6"/><rect x="19" y="10" width="6" height="6"/><rect x="28" y="10" width="6" height="6"/><rect x="37" y="10" width="6" height="6"/><rect x="46" y="10" width="6" height="6"/><rect x="10" y="19" width="6" height="6"/><rect x="19" y="19" width="6" height="6"/><rect x="28" y="19" width="6" height="6"/><rect x="37" y="19" width="6" height="6"/><rect x="46" y="19" width="6" height="6"/><rect x="10" y="28" width="6" height="6"/><rect x="19" y="28" width="6" height="6"/><rect x="28" y="28" width="6" height="6"/><rect x="37" y="28" width="6" height="6"/><rect x="46" y="28" width="6" height="6"/><rect x="10" y="37" width="6" height="6"/><rect x="19" y="37" width="6" height="6"/><rect x="28" y="37" width="6" height="6"/><rect x="37" y="37" width="6" height="6"/><rect x="46" y="37" width="6" height="6"/></svg></a>
+</section>
+
+</div></div>
+<section class="wrap quantum" id="post-quantum" aria-labelledby="pq-title">
+  <div class="pq-copy">
+    <div class="kicker mono">Devnet experiment &nbsp; / &nbsp; ML-DSA-87</div>
+    <h2 id="pq-title">Post-quantum<br><i>finality.</i></h2>
+    <p>ML-DSA-87 is designed to resist attacks by quantum computers. On Antelope’s isolated devnet, Savanna finalizers can use it to sign votes. This example needs three valid votes out of four to reach quorum.</p>
+    <div id="pq-lab" hidden>
+      <div class="pq-task"><h3 id="pq-action">Flip a bit in the first signature</h3><button id="pq-reset" type="button">Reset <span aria-hidden="true">↺</span></button></div>
+      <div id="pq-bits" role="group" aria-labelledby="pq-action"></div>
+      <p id="pq-response" role="status" aria-live="polite" aria-atomic="true"></p>
+    </div>
+    <div id="pq-static">
+      <div class="mono">Precomputed example · Signature 1</div>
+      <input type="checkbox" id="pq-flip" aria-label="Flip the first bit in signature 1">
+      <label for="pq-flip"><span class="original">Flip the first bit</span><span class="changed">Restore the bit</span></label>
+      <span class="original">11010110 · 3 valid votes</span><span class="changed">01010110 · 2 valid votes</span>
+    </div>
+    <details class="pq-notes">
+      <summary>Where is this enabled?</summary>
+      <p>The <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/specs/pq-devnet.toml">devnet configuration</a> enables post-quantum signing and finality. Each network chooses its own rules. Installing the node alone won’t change them.</p>
+      <p>Operators can also use ML-DSA-87 to <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/crates/node/antelope-node/tests/pqc_stage0_transport_and_cli.rs#L543-L646">sign snapshot manifests</a> independently of consensus.</p>
+      <p>With JavaScript enabled, your browser uses <a target="_blank" rel="noopener noreferrer" href="https://github.com/paulmillr/noble-post-quantum">noble-post-quantum</a> to check three <a target="_blank" rel="noopener noreferrer" href="https://csrc.nist.gov/pubs/fips/204/final">ML-DSA-87</a> signatures from the <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/tools/light-client-demo/fixtures/pq_and_action_proofs.json">light client test data</a> against the same block digest. The four finalizers have equal weight. This test runs offline. The WAX and Alcor measurements below come from separate runs.</p>
+    </details>
+  </div>
+  <figure class="pq-plate">
+    <div class="pq-seal" aria-hidden="true">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="-275 -250 550 500" fill="none" stroke="currentColor" stroke-width=".9">
+  <defs>
+    <ellipse pathLength="1" id="petal" cx="0" cy="-165" rx="52" ry="72"/>
+    <g id="floret"><use href="#petal" transform="rotate(0)"/><use href="#petal" transform="rotate(3)"/><use href="#petal" transform="rotate(6)"/><use href="#petal" transform="rotate(9)"/><use href="#petal" transform="rotate(12)"/><use href="#petal" transform="rotate(15)"/></g>
+    <ellipse pathLength="1" id="loop" cx="0" cy="-162" rx="81" ry="45" transform="rotate(22 0 -162)"/>
+    <g id="rosette"><use href="#loop" transform="rotate(0)"/><use href="#loop" transform="rotate(3)"/><use href="#loop" transform="rotate(6)"/><use href="#loop" transform="rotate(9)"/><use href="#loop" transform="rotate(12)"/></g>
+    <path id="tic" d="M0 -88v5M0-245v4"/>
+    <g id="dashes"><use href="#tic" transform="rotate(0)"/><use href="#tic" transform="rotate(4)"/><use href="#tic" transform="rotate(8)"/><use href="#tic" transform="rotate(12)"/><use href="#tic" transform="rotate(16)"/><use href="#tic" transform="rotate(20)"/><use href="#tic" transform="rotate(24)"/><use href="#tic" transform="rotate(28)"/><use href="#tic" transform="rotate(32)"/></g>
+    <path id="reg" d="M-6 0H6M0 -6V6"/>
+  </defs>
+  <g stroke="#918e81">
+    <use href="#reg" x="-252" y="-228"/><use href="#reg" x="252" y="-228"/>
+    <use href="#reg" x="-252" y="228"/><use href="#reg" x="252" y="228"/>
+    <path d="M-264 0H264M0-249V249" stroke-dasharray="2 5"/>
+    <circle r="220" stroke-width=".7"/>
+  </g>
+  <g class="lace" stroke-width=".86" color="#e5501d"><use href="#floret" transform="rotate(0)"/><use href="#floret" transform="rotate(18)"/><use href="#floret" transform="rotate(36)"/><use href="#floret" transform="rotate(54)"/><use href="#floret" transform="rotate(72)"/><use href="#floret" transform="rotate(90)"/><use href="#floret" transform="rotate(108)"/><use href="#floret" transform="rotate(126)"/><use href="#floret" transform="rotate(144)"/><use href="#floret" transform="rotate(162)"/><use href="#floret" transform="rotate(180)"/><use href="#floret" transform="rotate(198)"/><use href="#floret" transform="rotate(216)"/><use href="#floret" transform="rotate(234)"/><use href="#floret" transform="rotate(252)"/><use href="#floret" transform="rotate(270)"/><use href="#floret" transform="rotate(288)"/><use href="#floret" transform="rotate(306)"/><use href="#floret" transform="rotate(324)"/><use href="#floret" transform="rotate(342)"/></g>
+  <g class="counterprint" stroke-width=".74"><use href="#rosette" transform="rotate(0)"/><use href="#rosette" transform="rotate(30)"/><use href="#rosette" transform="rotate(60)"/><use href="#rosette" transform="rotate(90)"/><use href="#rosette" transform="rotate(120)"/><use href="#rosette" transform="rotate(150)"/><use href="#rosette" transform="rotate(180)"/><use href="#rosette" transform="rotate(210)"/><use href="#rosette" transform="rotate(240)"/><use href="#rosette" transform="rotate(270)"/><use href="#rosette" transform="rotate(300)"/><use href="#rosette" transform="rotate(330)"/></g>
+  <circle r="94" stroke-width="1.4" fill="var(--paper)"/>
+  <circle r="91"/><circle r="79" stroke-width=".65"/>
+  <g stroke-width="1.05"><use href="#dashes" transform="rotate(0)"/><use href="#dashes" transform="rotate(36)"/><use href="#dashes" transform="rotate(72)"/><use href="#dashes" transform="rotate(108)"/><use href="#dashes" transform="rotate(144)"/><use href="#dashes" transform="rotate(180)"/><use href="#dashes" transform="rotate(216)"/><use href="#dashes" transform="rotate(252)"/><use href="#dashes" transform="rotate(288)"/><use href="#dashes" transform="rotate(324)"/></g>
+</svg>
+      <div class="pq-count"><span class="mono">Block 10</span><b><span id="pq-n"><span class="original">3</span><span class="changed">2</span></span><i>/</i>4</b><span class="mono" id="pq-state"><span class="original">Quorum met</span><span class="changed">No quorum</span></span></div>
+    </div>
+    <figcaption><span class="mono">FIG. 02</span> <i>Savanna quorum</i></figcaption>
+  </figure>
+</section>
+
+<section class="wrap pad" id="node">
+  <div class="kicker mono">The node</div>
+  <div class="lead"><h2>One binary.<br><i>Six roles.</i></h2>
+    <p>Choose the roles you need in <code>antelope-node</code>. A producer can sign blocks while a separate API node answers queries without holding signing keys.</p>
+  </div>
+  <div class="roles"><article class="role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6Z M8 12l3 3 5-6"/></svg><div><h3>Validate</h3><p>Check incoming blocks from Spring peers. Store chain state in MDBX or redb and resume from disk after a restart.</p></div></article>
+<article class="role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 2 7v10l10 5 10-5V7Z M2 7l10 5 10-5M12 12v10M7 4.5l10 5"/></svg><div><h3>Produce</h3><p>Build and sign blocks in your scheduled slots. Tune handoff timing for networks such as Alcor Testnet with its 200 ms block interval.</p></div></article>
+<article class="role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 11V8a4 4 0 1 1 8 0v3 M5 11H19V21H5Z M12 15v2"/></svg><div><h3>Finalize</h3><p>Vote on Savanna finality with BLS12-381 keys. Restore the finalizer’s safety record across restarts.</p></div></article>
+<article class="role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v6H3zM3 14h18v6H3zM6 7h2m-2 10h2"/></svg><div><h3>Serve</h3><p>Serve applications through HTTP APIs. Stream block data, action traces and state deltas to existing SHiP clients.</p></div></article>
+<article class="role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6h12l-3-3m3 3-3 3M2 13h20l-3-3m3 3-3 3M2 20h12l-3-3m3 3-3 3"/></svg><div><h3>Stream</h3><p>Scan tables and subscribe to state changes over the binary Deep API. Push updates to a WormWire consumer.</p></div></article>
+<article class="role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg><div><h3>Observe</h3><p>Inspect sync progress, peer health, finality lag and Wasm timings in the embedded monitor or export metrics to Prometheus.</p></div></article></div>
+</section>
+
+<section id="architecture">
+  <div class="anchors" aria-hidden="true"><span id="receive" style="--step:0"></span><span id="execute" style="--step:1"></span><span id="store" style="--step:2"></span><span id="finalize" style="--step:3"></span></div>
+  <div class="wrap pad duo">
+    <div>
+      <div class="kicker mono">Architecture</div>
+      <h2>Follow <i>a block.</i></h2>
+      <div class="chapters">
+<nav class="steps" aria-label="Block processing stages">
+  <a href="#receive" class="phase0"><span class="mono">01</span>Validate</a>
+  <a href="#execute" class="phase1"><span class="mono">02</span>Execute</a>
+  <a href="#store" class="phase2"><span class="mono">03</span>Store</a>
+  <a href="#finalize" class="phase3"><span class="mono">04</span>Finalize</a>
+</nav>
+<div class="notes">
+  <div class="phase0"><h3>Receive and validate</h3><p>The node checks the producer’s signature and verifies that the block follows the rules of this chain.</p></div>
+  <div class="phase1"><h3>Execute the contracts</h3><p>The WebAssembly engine runs each action. The node compares the receipts it produces with the ones in the block.</p></div>
+  <div class="phase2"><h3>Write the new state</h3><p>The node writes the changes and keeps undo data while the block is reversible. Applications can now query the updated state.</p></div>
+  <div class="phase3"><h3>Verify finality</h3><p>Savanna finalizers sign votes with BLS keys. The light client checks the signatures and voting threshold before it accepts a certificate.</p></div>
+</div>
+</div>
+      <div class="rows"><details name="flow" open><summary><span>01</span> Receive and validate</summary><p>The peer-to-peer layer brings in signed blocks. The node checks the producer and chain rules before it commits a new head.</p></details>
+<details name="flow"><summary><span>02</span> Execute contracts</summary><p>The WebAssembly engine runs contract actions. Deterministic floating-point operations keep results consistent across machines. The node checks the resulting receipts against the block.</p></details>
+<details name="flow"><summary><span>03</span> Store and serve state</summary><p>The chain writer applies state changes and records undo data for reversible blocks. Applications can follow updates through the State History Plugin protocol or query the HTTP API.</p></details>
+<details name="flow"><summary><span>04</span> Verify finality</summary><p>Savanna finalizers sign votes with BLS keys. Try checking successive Alcor headers locally from a trusted checkpoint in the <a class="external" href="light-client-demo/alcor.html">browser verifier <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19L19 5M6 5h13v13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" fill="none"/></svg></a>.</p></details></div>
+
+      <a class="link" href="architecture.html">Explore the architecture <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a>
+    </div>
+    <figure class="assemblyPlate">
+      <div class="art">
+<input class="pause" type="checkbox" id="pause-motion" aria-label="Pause block animation">
+<label for="pause-motion" class="motionControl" title="Pause or resume block animation">
+  <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+    <path class="pauseIcon" d="M11 10h3v12h-3zM18 10h3v12h-3z"/>
+    <path class="playIcon" d="M12 9l11 7-11 7Z"/>
+  </svg>
+</label>
+<svg class="assembly" viewBox="0 0 650 545" role="img" aria-labelledby="drawingTitle" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+<title id="drawingTitle">A block moves from the node to contract execution and storage. Finalizers vote on the block.</title>
+<defs>
+  <pattern id="engrave" patternUnits="userSpaceOnUse" width="5" height="5">
+    <path d="M-1 1L1 -1M0 5L5 0M4 6L6 4" stroke-width="1"/>
+  </pattern>
+  <pattern id="points" patternUnits="userSpaceOnUse" width="10" height="10">
+    <circle r="1.2" fill="currentColor" stroke="none" cx="5" cy="5"/>
+  </pattern>
+  <path id="face" d="M0 -96 188 0 0 96 -188 0Z"/>
+  <g id="sheet">
+    <path d="M-188 0V18L0 114 188 18V0Z" fill="var(--paper)"/>
+    <path d="M0 96V114L188 18V0Z" fill="url(#engrave)"/>
+    <path d="M-188 6L0 102M-188 12L0 108" stroke-width="1"/>
+    <use href="#face" fill="currentColor" stroke="var(--ink)"/>
+    <g fill="var(--ink)" stroke="none">
+      <ellipse cx="-161" rx="5" ry="2.7"/><ellipse cx="161" rx="5" ry="2.7"/>
+      <ellipse cy="-82" rx="5" ry="2.7"/><ellipse cy="82" rx="5" ry="2.7"/>
+    </g>
+  </g>
+  <g id="block" stroke="var(--ink)">
+    <path d="M-15 -8V9L0 17 15 9V-8Z" fill="var(--red)"/>
+    <path d="M0 0V17L15 9V-8Z" fill="var(--ink)"/>
+    <path d="M0 -16 15 -8 0 0 -15 -8Z" fill="var(--paper)"/>
+  </g>
+  <g id="cross"><path d="M-7 0H7M0 -7V7" stroke-width="1.1"/></g>
+  <g id="pins" stroke-dasharray="3 5" stroke-width="1" stroke="var(--ink)">
+    <path d="M0 -82V-199M-161 0V-117M161 0V-117M0 82V-35"/>
+  </g>
+  <g id="register" fill="var(--ink)" stroke="none">
+    <path d="M0 -12 24 0 0 12 -24 0Z"/>
+    <path d="M-24 4L0 16 24 4" stroke="var(--ink)"/>
+  </g>
+</defs>
+<g stroke="var(--gray)">
+  <use href="#cross" x="39" y="39"/><use href="#cross" x="611" y="39"/>
+  <use href="#cross" x="39" y="493"/><use href="#cross" x="611" y="493"/>
+  <path d="M325 6V490M63 240H587M95 6V470M555 6V470" stroke-dasharray="1 6" stroke-width=".8"/>
+</g>
+<g class="baseSheet">
+  <g transform="translate(325 354)">
+    <use href="#face" y="29" fill="url(#engrave)" stroke="none"/>
+    <use href="#sheet" color="var(--paper)" stroke="var(--ink)"/>
+    <g stroke-width="1">
+      <use href="#register" x="-64" y="3"/><use href="#register" x="-32" y="19"/><use href="#register" y="35"/>
+      <use href="#register" x="32" y="19"/><use href="#register" x="64" y="3"/>
+      <path d="M-78 16L0 56 78 16M-89 19L0 65 89 19"/>
+    </g>
+  </g>
+  <g class="call stateLabel">
+    <path d="M483 366L541 396H626"/><circle cx="483" cy="366" r="4"/>
+    <text x="547" y="387">03 STATE</text>
+  </g>
+  <g class="call voteLabel">
+    <path d="M232 405V415L158 453H27"/><circle cx="232" cy="405" r="4"/>
+    <text x="28" y="444">04 FINALITY</text>
+  </g>
+</g>
+<use class="guides" href="#pins" x="325" y="354"/>
+<g class="engineSheet"><g transform="translate(325 237)">
+  <use href="#sheet" color="var(--red)" stroke="var(--ink)"/>
+  <use href="#face" transform="scale(.77)" fill="url(#points)" stroke-width="1"/>
+  <path d="M-108 9L0 64 108 9M-90 9L0 55 90 9M-72 9L0 46 72 9" stroke="var(--paper)" stroke-width="3"/>
+</g>
+<g class="call execLabel">
+  <path d="M173 255L124 280H15"/><circle cx="173" cy="255" r="4"/>
+  <text x="16" y="271">02 EXECUTE</text>
+</g>
+</g>
+<use class="guides" href="#pins" x="325" y="237"/>
+<g class="coverSheet">
+  <g transform="translate(325 120)">
+    <use href="#sheet" color="var(--paper)" stroke="var(--ink)"/>
+    <use href="#face" transform="scale(.77)" stroke-width="1"/>
+    <g stroke-width="1.2">
+      <path d="M-117 0H-93M93 0H117M0 -60V-48M0 60V48"/>
+      <ellipse rx="94" ry="48" stroke-dasharray="2 5"/>
+    </g>
+    <use href="#mark" transform="scale(.39 .2) translate(-256 -256)" stroke="none"/>
+  </g>
+  <g class="call nodeLabel">
+    <path d="M477 121L536 91H620"/><circle cx="477" cy="121" r="4"/>
+    <text x="546" y="82">01 NODE</text>
+  </g>
+</g>
+<g class="journey">
+<path class="route" d="M164 10V237L325 319V436L232 389" stroke="var(--burnt)" stroke-dasharray="3 5" stroke-width="1.8"/>
+<g class="signal parcel" style="--stage:executeBlock"><use href="#block"/></g>
+<g class="endorse" transform="translate(232 389)">
+  <circle r="16" fill="var(--paper)"/>
+  <path d="M-7 -1L-1 5 8 -6" stroke-width="3" stroke="var(--burnt)"/>
+  <circle class="signal" r="16" stroke="var(--red)" style="--stage:sealVote"/>
+</g></g>
+<g transform="translate(458 315) rotate(-14)" aria-hidden="true">
+ <g class="stamp" stroke="var(--burnt)">
+   <circle r="124" fill="var(--paper)" stroke-width="4"/>
+   <circle r="116" stroke-dasharray="1 4" stroke-width="7"/>
+   <circle r="108" stroke-width="2"/>
+   <g fill="var(--burnt)" stroke="none" text-anchor="middle">
+     <text y="-67" font-family="monospace" letter-spacing="4" font-size="17">SAVANNA</text>
+     <text y="23" font-family="DM,sans-serif" font-size="68" font-weight="760" letter-spacing="-4">FINAL</text>
+   </g>
+   <path d="M-96 -35H96M-96 35H96" stroke-width="3"/>
+   <path d="M-23 67L-7 82L24 52" stroke-width="9"/>
+   <path d="M-64 65H-40M40 65H64" stroke-width="2"/>
+ </g>
+</g>
+</svg>
+</div>
+
+      <figcaption><span class="mono">FIG. 03</span> <i>Execution and state</i></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="wrap pad chains" id="chains" aria-labelledby="chains-title">
+  <div class="kicker mono">Modular architecture</div>
+  <h2 id="chains-title">One core. <i>Different rules.</i></h2>
+  <p class="chainIntro">A <a href="specs.html">TOML spec</a> sets block timing and system accounts. It selects extensions compiled into the node. Developers can add new rules in Rust.</p>
+  <fieldset class="choices">
+    <legend>Explore chain customizations</legend>
+    <input type="radio" name="chain" id="c-wax" checked><label for="c-wax">WAX</label>
+    <input type="radio" name="chain" id="c-alcor"><label for="c-alcor">Alcor</label>
+    <input type="radio" name="chain" id="c-fio"><label for="c-fio">FIO</label>
+    <input type="radio" name="chain" id="c-wire"><label for="c-wire">Wire</label>
+  </fieldset>
+  <div class="examples" aria-live="polite">
+    <article class="wax">
+      <div class="mono">Bundled spec · WAX Testnet</div>
+      <h3>RSA signatures in contracts</h3>
+      <p>The WAX spec lets contracts call a Rust function to check RSA signatures. We tested it with two signed messages from the <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/docs/wax-rsa.md">WAX Testnet random number service</a>.</p>
+      <a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/specs/wax-testnet.toml">View the WAX spec ↗</a>
+      <div class="punch">
+        <div class="mono">wax-testnet.toml <span>01 / 04</span></div>
+        <code><b>[extensions]</b>
+custom_intrinsics = [
+  "verify_rsa_sha256_sig"
+]</code>
+        <svg aria-hidden="true" viewBox="0 0 168 17" preserveAspectRatio="none"><path d="M0 2h168" stroke-dasharray="2 2 2 10 2 2 2 6 2 2 2 2 2 2 2 2 2 14 2 2 2 18 2 2 2 10 2 10 2 6"/><path d="M0 8h168" stroke-dasharray="2 6 2 14 2 6 2 6 2 2 2 2 2 14 2 6 2 10 2 2 2 2 2 6 2 10 2 6 2 18"/><path d="M0 14h168" stroke-dasharray="2 18 2 14 2 2 2 10 2 10 2 14 2 18 2 18 2 18 2 10 2 18 2 10 2 10 2 18 2 2"/></svg>
+      </div>
+    </article>
+    <article class="alcor">
+      <div class="mono">Bundled spec · Alcor Testnet</div>
+      <h3>A faster block schedule</h3>
+      <p>Alcor schedules 30 blocks per producer at 200 ms each. WAX schedules 12 at 500 ms. The same node binary gives each producer six seconds on either network.</p>
+      <a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/specs/alcor-testnet.toml">View the Alcor spec ↗</a>
+      <div class="punch">
+        <div class="mono">alcor-testnet.toml <span>02 / 04</span></div>
+        <code><b>[timing]</b>
+block_interval_ms = 200
+epoch_ms = 1735689600000
+blocks_per_round = 30</code>
+        <svg aria-hidden="true" viewBox="0 0 168 17" preserveAspectRatio="none"><path d="M0 2h168" stroke-dasharray="2 2 2 6 2 18 2 6 2 14 2 2 2 2 2 10 2 6 2 10 2 10 2 2 2 10 2 18 2 14"/><path d="M0 8h168" stroke-dasharray="2 14 2 18 2 14 2 2 2 6 2 2 2 2 2 14 2 6 2 18 2 2 2 2 2 10 2 6 2 10"/><path d="M0 14h168" stroke-dasharray="2 6 2 14 2 2 2 2 2 14 2 2 2 14 2 6 2 18 2 10 2 10 2 2 2 18 2 14 2 18"/></svg>
+      </div>
+    </article>
+    <article class="fio">
+      <div class="mono">FIO · Example only</div>
+      <h3>Look up a payment address</h3>
+      <p>FIO maps a handle to a public address for a specific chain and token. The Rust node would need a new API handler to look up that mapping in FIO’s tables.</p>
+      <a class="link" target="_blank" rel="noopener noreferrer" href="https://dev.fio.net/docs/resolve-fio-handle">Explore the FIO API ↗</a>
+      <div class="punch">
+        <div class="mono">FIO API example <span>03 / 04</span></div>
+        <code><b>/v1/chain/get_pub_address</b>
+{
+  "fio_address": "alice@demo",
+  "chain_code": "ETH",
+  "token_code": "USDC"
+}</code>
+        <svg aria-hidden="true" viewBox="0 0 168 17" preserveAspectRatio="none"><path d="M0 2h168" stroke-dasharray="2 2 2 10 2 2 2 2 2 14 2 2 2 18 2 10 2 6 2 6 2 2 2 18 2 6 2 18 2 18"/><path d="M0 8h168" stroke-dasharray="2 18 2 10 2 2 2 10 2 6 2 18 2 10 2 14 2 10 2 6 2 6 2 18 2 10 2 18 2 18"/><path d="M0 14h168" stroke-dasharray="2 2 2 2 2 14 2 14 2 18 2 18 2 2 2 10 2 10 2 18 2 14 2 10 2 18 2 2 2 2"/></svg>
+      </div>
+    </article>
+    <article class="wire">
+      <div class="mono">Wire Network · Example only</div>
+      <h3>A different system account</h3>
+      <p>Wire uses <code>sysio</code> where WAX uses <code>eosio</code>. A spec can describe that identity. Full support would require testing Wire’s permissions and implementing any missing rules.</p>
+      <a class="link" target="_blank" rel="noopener noreferrer" href="https://docs.wire.network/docs/guides/how-to-create-an-account">Read the Wire guide ↗</a>
+      <div class="punch">
+        <div class="mono">Identity example <span>04 / 04</span></div>
+        <code><b>[identity]</b>
+system_account = "sysio"
+system_account_prefix = "sysio."</code>
+        <svg aria-hidden="true" viewBox="0 0 168 17" preserveAspectRatio="none"><path d="M0 2h168" stroke-dasharray="2 18 2 6 2 10 2 2 2 6 2 2 2 10 2 10 2 18 2 10 2 10 2 18 2 10 2 18 2 18"/><path d="M0 8h168" stroke-dasharray="2 18 2 10 2 14 2 10 2 6 2 10 2 6 2 6 2 10 2 10 2 10 2 10 2 2 2 2 2 14"/><path d="M0 14h168" stroke-dasharray="2 6 2 18 2 2 2 2 2 2 2 18 2 2 2 2 2 6 2 10 2 2 2 14 2 10 2 6 2 14"/></svg>
+      </div>
+    </article>
+  </div>
+  <figure class="deck" aria-hidden="true"><figcaption><span class="mono">FIG. 04</span> <i>Chain customizations</i></figcaption></figure>
+</section>
+
+<section class="wrap pad" id="reports">
+  <div class="kicker mono">Test results</div>
+  <div class="lead"><h2>On the <i>record.</i></h2><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/actions/workflows/ci.yml">View current CI <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div>
+  <div class="ledger">
+    <details open>
+      <summary><span class="mono">WAX Testnet</span><b>Snapshot comparison</b><strong>25/25 sections</strong></summary>
+      <div class="entry" id="wax">
+        <p>We replayed 21,564 blocks from a Spring snapshot. At block <b>442,213,600</b>, Rust and Spring CE v1.3.1wax02 agreed on the canonical contents of all 25 state sections, including code metadata. Each snapshot held 97,470,108 logical rows. The files used different encodings.</p>
+        <p>The replay on 12 December 2026 used beta.13 with <code>--finality-data-history=false</code>. <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/pull/31">PR #31</a> fixes startup with the default setting.</p>
+        <div class="hash"><span class="mono">Canonical state root</span><code>304f46c97ed547b5b5ff0d00ad85a67db7e4b794bafb18b66c35f076afd2323b</code></div>
+      </div>
+    </details>
+    <details><summary><span class="mono">Alcor Testnet</span><b>Block production</b><strong>3,690 blocks</strong></summary>
+    <div class="entry" id="production"><p>The producer filled all 30 slots in each of 123 consecutive scheduled rounds. The node recorded zero fork switches during that run.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/docs/research/spring-vs-rust-performance.md#L191-L202">Read the production report <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+    <details><summary><span class="mono">Alcor Testnet</span><b>Block application</b><strong>666 μs median</strong></summary>
+    <div class="entry" id="application"><p>A separate follower run at height 5,660,947 measured the time to apply a remote block locally, including header checks and state updates.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/docs/research/spring-vs-rust-performance.md#L257-L266">Read the follower report <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+    <details><summary><span class="mono">Alcor Testnet</span><b>Wasm compatibility</b><strong>36/36 checks</strong></summary>
+    <div class="entry"><p>All 36 live checks matched Spring v1.2.2, including runtime traps.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/docs/vm-and-conformance.md#L52-L65">Inspect the VM checks <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+    <details><summary><span class="mono">SoftFloat</span><b>Arithmetic comparisons</b><strong>1,534,565 cases</strong></summary>
+    <div class="entry"><p>Rust and the C reference returned identical results across 92 floating-point operations in this suite.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/actions/runs/48912611215/job/150431548623">View the comparison run <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+    <details><summary><span class="mono">Savanna</span><b>Finality simulation</b><strong>10,000 runs</strong></summary>
+    <div class="entry"><p>A simulation with 21 finalizers recorded zero conflicting finalizations in 10,000 deterministic fault runs.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/docs/roadmap.md#L87">Read the simulation results <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+    <details><summary><span class="mono">Snapshot v8</span><b>Round trips</b><strong>3/3 snapshots</strong></summary>
+    <div class="entry"><p>Snapshots from Ultra, Proton and Telos testnets totaled 1.36 GiB. Each round trip matched byte for byte. The largest peak resident memory measurement was 16.76 MiB.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/docs/research/phase1-snapshot-roundtrip.md#L83-L91">Read the round-trip report <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+    <details><summary><span class="mono">Workspace CI</span><b>Commit 34b79b8</b><strong>1,918 passed</strong></summary>
+    <div class="entry"><p>All nine jobs passed at commit 34b79b8. Four tests in the workspace job were ignored.</p><a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/actions/runs/48912611215/job/150431548711">View the test run <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div></details>
+  </div>
+</section>
+
+<section class="wrap pad duo" id="storage">
+  <div><div class="kicker mono">Storage · Alcor Testnet</div>
+    <h2>Inside the <i>block log.</i></h2>
+    <p>Native-v2 groups 64 blocks at a time and compresses related fields with Zstandard. We measured two 256-block slices to see how much space this saves with different receipt counts.</p>
+    <a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/crates/node/antelope-node/src/repack.rs#L351-L458">Inspect the repack code <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a>
+    <div class="methods"><details class="legend"><summary>How were the samples checked?</summary><p class="fine">We fetched Alcor blocks 2–257 and 7,177,537–7,177,792 from the Spring API, checked each block ID and transaction root, then converted the logs from Spring format to native-v2 and back. A local decoder handled Alcor signatures in block 229.</p><p class="fine">The bars use logical file sizes, including indexes and the native write-ahead log. These short runs do not predict the size of a full archive.</p></details>
+<details class="legend"><summary>How much space does an index use?</summary><p class="fine">For 400 million blocks, one Spring index at 8 bytes per block uses 3.2 GB. A native-v2 index at 16 bytes per 64-block chunk uses 100 MB. That’s an estimated 32× ratio for the index entries alone, excluding headers and other files.</p><p class="fine"><a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/crates/node/antelope-node/src/block_log_spring.rs#L71-L72">Spring entry size</a> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/34b79b8b715f87cc41a0755208a7df996fab5376/crates/node/antelope-node/src/zstd_segment.rs#L132-L142">Native entry size</a></p></details></div>
+  </div>
+  <figure class="chart">
+    <div class="chartHead"><h3>Early blocks</h3><b>−4.3%</b></div>
+    <div class="mono">2–257 · 70 receipts</div>
+    <div class="bar">Spring <span>261,732 B</span></div>
+    <div class="bar native" style="--ratio:95.69%">Native-v2 <span>250,455 B</span></div>
+    <div class="chartHead"><h3>Quiet blocks</h3><b>−10.5%</b></div>
+    <div class="mono">7,177,537–7,177,792 · 0 receipts</div>
+    <div class="bar">Spring <span>105,184 B</span></div>
+    <div class="bar native" style="--ratio:89.52%">Native-v2 <span>94,160 B</span></div>
+    <p class="fine">Each pair uses its own Spring baseline. All 512 blocks matched byte for byte after conversion back. These samples exclude SHiP state history.</p>
+  </figure>
+</section>
+
+<section class="night" id="build"><div class="wrap pad duo">
+  <div><div class="kicker mono">Get started</div>
+    <h2>Run <i>a node.</i></h2>
+    <p>Use the repository’s Rust toolchain to build beta.13. For a snapshot boot, copy the <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/v0.1.0-beta.13/docs/examples/node-config.example.toml">example config</a> to <code>node.local.toml</code>, select a chain spec and supply a matching v8 snapshot and peers.</p>
+    <a class="btn" href="getting-started.html">Open the operator guide <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a>
+  </div>
+  <div class="terminal"><div class="mono"><span>Terminal</span>v0.1.0-beta.13</div><pre><code><em>$ </em>git clone --branch v0.1.0-beta.13 \
+  https://github.com/eosrio/antelope-rust.git
+<em>$ </em>cd antelope-rust
+<em>$ </em>cargo build --locked --release -p antelope-node
+
+<span style="color:#a7b7c7"># After configuring node.local.toml</span>
+<em>$ </em>./target/release/antelope-node run \
+  --config node.local.toml</code></pre></div>
+</div></section>
+</main>
+<footer class="wrap"><a class="brand" href="#top" aria-label="Antelope Rust home"><svg viewBox="46 46 420 420" aria-hidden="true"><use href="#mark"/></svg>antelope-rust</a><div class="links"><a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/releases">Releases <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a><a href="block-production.html">Block production <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a><a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/main/LICENSE">MIT license <svg width="18" height="18" viewBox="0 0 20 20" class="up" aria-hidden="true"><path d="M4 16 16 4M5.5 4H16v10.5" fill="none" stroke="currentColor" stroke-width="1.65"/></svg></a></div><a href="#top">Back to top ↑</a></footer>
+
+</div>
+<!-- pq:bundle -->
+</body></html>
