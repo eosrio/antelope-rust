@@ -637,6 +637,8 @@ mod tests {
         enabled: watch::Sender<bool>,
         received: Mutex<Vec<PrivatePacket>>,
         registered: AtomicU64,
+        /// Sessions ever admitted. Unlike `registered`, a disconnect does not clear it.
+        admitted: AtomicU64,
         held: std::sync::atomic::AtomicBool,
         stale: std::sync::atomic::AtomicBool,
         allow_stale: std::sync::atomic::AtomicBool,
@@ -691,6 +693,7 @@ mod tests {
                 enabled: watch::channel(true).0,
                 received: Mutex::new(Vec::new()),
                 registered: AtomicU64::new(0),
+                admitted: AtomicU64::new(0),
                 held: false.into(),
                 stale: false.into(),
                 allow_stale: false.into(),
@@ -747,6 +750,7 @@ mod tests {
         ) -> Result<watch::Receiver<bool>> {
             ensure!(self.admits(allow_stale), "authority suspended");
             self.registered.store(id, Ordering::Release);
+            self.admitted.fetch_add(1, Ordering::AcqRel);
             self.allow_stale.store(allow_stale, Ordering::Release);
             tx.try_send(Arc::new(PrivatePacket::Key(self.key_packet())))?;
             Ok(self.enabled.subscribe())
@@ -843,15 +847,24 @@ mod tests {
             to_b.send_raw_frame(&frame(&a), T).await.unwrap();
         }
         for reader in [&mut from_a, &mut from_b] {
-            // Either the refusal arrives or the socket is already closed.
-            if let Ok(bye) = reader.recv_frame_payload(T).await {
-                assert!(matches!(
+            // The listener must refuse: either its authentication go-away arrives, or it
+            // has already closed the socket. A timeout or any other frame is not a refusal.
+            match reader.recv_frame_payload(T).await {
+                Ok(bye) => assert!(matches!(
                     NetMessage::decode_payload(&bye).unwrap(),
                     NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
-                ));
+                )),
+                Err(crate::p2p::P2pError::Closed) => {}
+                Err(crate::p2p::P2pError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(other) => panic!("listener did not refuse the relayed proof: {other:?}"),
             }
         }
         for (producer, listener) in [(&producer_a, &listener_a), (&producer_b, &listener_b)] {
+            assert_eq!(producer.admitted.load(Ordering::Acquire), 0);
             assert_eq!(producer.registered.load(Ordering::Acquire), 0);
             assert!(producer.received.lock().unwrap().is_empty());
             assert_eq!(listener.peer_count(), 0);

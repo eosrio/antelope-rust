@@ -884,7 +884,7 @@ sequenceDiagram
     participant A as BP Sentry A (Initiator, +bpauth2)
     participant B as BP Sentry B (Listener, bp_auth_mode=required)
 
-    Note over A,B: Pre-Auth Gate: per-IP rate limit + 2s deadline (Optional: pq_tls X25519MLKEM768)
+    Note over A,B: Pre-Auth Gate: per-IP rate limit + 2s deadline
     A->>B: NetMessage::Handshake (var 0, 0x04c0, node_id_A, agent="...(+topo1,bpauth2)")
     B->>A: NetMessage::Handshake (var 0, 0x04c0, node_id_B, agent="...(+topo1,bpauth2)")
     Note over A,B: Both validate chain_id, non-self node_id, and +bpauth2 token
@@ -926,11 +926,11 @@ sequenceDiagram
 - **Why Reflection and Replay Are Impossible:**
   1. **Directional ordering:** Swapping initiator/responder reverses `(signer_node_id, verifier_node_id)` and `(verifier_challenge_nonce, signer_challenge_nonce)`, so an attacker can never reflect `A`'s `AuthProof` back to `A`.
   1a. **Connection role:** Both ends run the same prelude and `node_id` values come from the unauthenticated handshake, so ordering alone does not stop a relay: a party with no credential could dial two listeners, claim each one's `node_id` to the other, and pass each listener's challenge and proof across. `signer_role` closes that. A listener signs role `2` and accepts only role `1`, so a proof made by one listener never satisfies another. The retired `bpauth1` token signed a transcript without the role; nodes advertise and accept only `bpauth2`, and a peer that offers `bpauth1` is treated as not supporting BP authentication (`required` refuses it, `prefer` continues without private frames).
-  1b. **Not covered:** the prelude authenticates the two ends but agrees no session key, so frames after it are not bound to the proofs. A party on the network path of a genuine dialer-to-listener connection can still relay the prelude and then read or alter the plaintext session. Enable `[p2p].pq_tls` where that matters.
+  1b. **Not covered:** the prelude authenticates the two ends but agrees no session key, so frames after it are not bound to the proofs. A party on the network path of a genuine dialer-to-listener connection can still relay the prelude and then read or alter the plaintext session. Nothing in the node closes this today: the P2P transport is plain TCP, and `[p2p].pq_tls` does not apply to it (it only requires TLS when fetching genesis from a peer). Until the session is keyed and bound to the proofs, run BP-to-BP links that need this protection over an independently authenticated transport such as WireGuard, another VPN, or a mutually authenticated TLS tunnel.
   2. **Per-session CSPRNG nonces & `cert_seq` binding:** Fresh 256-bit `getrandom` nonces bind every proof to a single live TCP handshake, and binding `signer_cert_seq_le` locks the live challenge signature to its specific `SentryPeeringCert` generation.
   3. **Domain separation:** `b"antelope-bp-auth-v2\0" || chain_id` (and `b"antelope-sentry-cert-v1\0" || chain_id` on the outer certificate) prevents cross-chain or cross-protocol signature reuse against blocks, Savanna votes, or topology reports.
   4. **Zero-RTT X25519 Key Binding:** Including `signer_peering_x25519_pk` and `key_epoch` directly inside `AuthProof` cryptographically authenticates the sentry's AEAD envelope-wrapping key during connection setup.
-- **Optional Wire Confidentiality Stacking:** Operators requiring full transport encryption for blocks, votes, and validated transactions can simultaneously enable `antelope-node`'s existing `[p2p].pq_tls = true` (`crate::pq_tls`, hybrid `X25519MLKEM768` TLS 1.3 via `rustls` — zero X.509 CA required because `+bpauth2` authenticates on-chain BP identity inside the TLS tunnel).
+- **Wire confidentiality is not provided by the node:** blocks, votes, validated transactions and the cleartext headers of private frames travel over plain TCP. `[p2p].pq_tls` does not change that; it only requires TLS when fetching genesis from a peer. Operators who need transport encryption or protection from an on-path party must supply it outside the node (WireGuard, another VPN, or a mutually authenticated TLS tunnel) until a channel-bound transport is implemented.
 
 ### 9.2 Encrypted BP-Only Endpoint Envelopes (`NetMessage` Variant `16`, Gated on `+bpauth2`)
 
