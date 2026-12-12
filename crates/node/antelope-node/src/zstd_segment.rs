@@ -2464,6 +2464,9 @@ impl ZstdSegmentStore {
         }
 
         // 3. Recover `tip.wal` (truncating any torn tail) and reconcile in-flight flush/rewind.
+        if config.kind == SegmentKind::Blocks {
+            recover_block_wal_handoff(&tip_wal_path, config.read_only)?;
+        }
         let mut tip_state = recover_tip_wal(&tip_wal_path, &config, &mut truncated_tail_bytes)?;
 
         let mut store = Self {
@@ -3690,6 +3693,9 @@ impl ZstdSegmentStore {
         flags: u32,
         rewind_target_bn: u32,
     ) -> Result<(), ZstdSegmentError> {
+        // The new chunk may already be durable. On any failure leave this
+        // handle closed: only startup reconciliation can safely retry a trim.
+        self.tip_wal_file = None;
         let tmp_name = format!(
             "{}.{}.tmp",
             self.config.kind.tip_wal_filename(),
@@ -3725,9 +3731,19 @@ impl ZstdSegmentStore {
             trace_durability("sync wal tmp");
         }
 
-        // Close active `tip.wal` handle before rename (Windows-safe!).
-        self.tip_wal_file = None;
-        fs::rename(&tmp_path, &self.tip_wal_path)?;
+        match fs::rename(&tmp_path, &self.tip_wal_path) {
+            Ok(()) => {}
+            #[cfg(windows)]
+            Err(err)
+                if self.config.kind == SegmentKind::Blocks
+                    && matches!(err.raw_os_error(), Some(5 | 32)) =>
+            {
+                // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION replacing
+                // an open destination. Never wait for a remote reader.
+                replace_pinned_block_wal(&tmp_path, &self.tip_wal_path)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
         trace_durability("rename wal");
         sync_parent_dir(&self.dir)?;
         trace_durability("sync dir");
@@ -4306,10 +4322,11 @@ impl ZstdSegmentStore {
     }
 
     fn ensure_tip_wal_open(&mut self) -> Result<&mut File, ZstdSegmentError> {
-        if self.tip_wal_file.is_none() {
-            self.tip_wal_file = Some(open_rw_file(&self.tip_wal_path)?);
-        }
-        Ok(self.tip_wal_file.as_mut().expect("opened"))
+        self.tip_wal_file.as_mut().ok_or_else(|| {
+            ZstdSegmentError::Io(io::Error::other(
+                "tip.wal replacement failed; reopen the store before writing",
+            ))
+        })
     }
 
     fn refresh_tip_positions(&mut self) -> Result<(), ZstdSegmentError> {
@@ -4713,6 +4730,38 @@ fn open_rw_file(path: &Path) -> Result<File, ZstdSegmentError> {
         .open(path)?)
 }
 
+/// The old generation still contains every record, including any suffix
+/// beyond the durable chunk. Keep it recoverable until the new name exists.
+/// Both renames target free names, which works with delete-sharing readers
+/// even where replacing an open destination does not (Windows exFAT).
+#[cfg(any(windows, test))]
+fn replace_pinned_block_wal(synced: &Path, wal: &Path) -> io::Result<()> {
+    let previous = wal.with_extension("wal.previous");
+    fs::rename(wal, &previous)?;
+    fs::rename(synced, wal)?;
+    crate::segment_catalog::retire_moved_file(&previous)
+}
+
+/// A restored generation goes through normal committed-prefix reconciliation.
+/// Recognize the marker on every OS so a moved data directory also recovers.
+fn recover_block_wal_handoff(wal: &Path, read_only: bool) -> Result<(), ZstdSegmentError> {
+    let previous = wal.with_extension("wal.previous");
+    if !previous.try_exists()? {
+        return Ok(());
+    }
+    if !wal.try_exists()? {
+        if read_only {
+            return Err(ZstdSegmentError::Corrupt(
+                "interrupted block WAL replacement; reopen writable to recover".into(),
+            ));
+        }
+        fs::rename(previous, wal)?;
+    } else if !read_only {
+        crate::segment_catalog::retire_moved_file(&previous)?;
+    }
+    Ok(())
+}
+
 fn cleanup_stale_tmp_files(dir: &Path) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
@@ -4760,7 +4809,7 @@ fn move_file_cross_fs_safe(src: &Path, dst: &Path) -> Result<(), ZstdSegmentErro
             }
             fs::rename(&tmp_path, dst)?;
             sync_parent_dir(parent)?;
-            fs::remove_file(src)?;
+            crate::segment_catalog::retire_moved_file(src)?;
             Ok(())
         }
         Err(err) => Err(ZstdSegmentError::Io(err)),
@@ -7272,6 +7321,122 @@ mod tests {
         "rename wal",
         "sync dir",
     ];
+
+    #[test]
+    fn block_wal_handoff_recovers_committed_prefix_and_live_suffix() {
+        for installed in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let cfg = ZstdSegmentConfig::blocks_default();
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for n in 1..=3 {
+                store
+                    .append_block(n, fake_block_id(n, 7), &[n as u8], true)
+                    .unwrap();
+            }
+            let records = store.read_all_tip_records().unwrap();
+            store.commit_chunk(&records[..2]).unwrap();
+            let wal = store.tip_wal_path.clone();
+            let previous = wal.with_extension("wal.previous");
+            // Crash on either side of installing the replacement. The durable
+            // chunk must not be committed twice or lose the unflushed #3.
+            if installed {
+                fs::copy(&wal, &previous).unwrap();
+                store.rewrite_tip_wal(&records[2..], 0, 0).unwrap();
+                store
+                    .append_block(4, fake_block_id(4, 7), &[4], true)
+                    .unwrap();
+            }
+            drop(store);
+            if !installed {
+                fs::rename(&wal, &previous).unwrap();
+                let mut ro = cfg.clone();
+                ro.read_only = true;
+                assert!(ZstdSegmentStore::open(tmp.path(), ro).is_err());
+                assert!(previous.exists());
+            }
+            let mut reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            assert!(!previous.exists());
+            let last = if installed { 4 } else { 3 };
+            assert_eq!(reopened.last_block_num(), Some(last));
+            assert_eq!(reopened.stats().tip_block_count, u64::from(last - 2));
+            for n in 1..=last {
+                assert_eq!(
+                    reopened.get_raw_block_by_num(n).unwrap(),
+                    Some(vec![n as u8])
+                );
+            }
+            reopened
+                .append_block(last + 1, fake_block_id(last + 1, 7), &[9], true)
+                .unwrap();
+            assert_eq!(
+                reopened.get_raw_block_by_num(last + 1).unwrap(),
+                Some(vec![9])
+            );
+        }
+    }
+
+    #[test]
+    fn successive_wal_handoffs_do_not_wait_for_older_readers() {
+        let tmp = TempDir::new().unwrap();
+        let wal = tmp.path().join("blocks_tip.wal");
+        fs::write(&wal, [0]).unwrap();
+        let mut readers = Vec::new();
+        for n in 1..=3u8 {
+            readers.push(File::open(&wal).unwrap());
+            let next = tmp.path().join(format!("new-{n}"));
+            fs::write(&next, [n]).unwrap();
+            replace_pinned_block_wal(&next, &wal).unwrap();
+        }
+        for (i, mut reader) in readers.into_iter().enumerate() {
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [i as u8]);
+        }
+        assert_eq!(fs::read(&wal).unwrap(), [3]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_wal_move_requires_reopen_and_never_duplicates_the_chunk() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 2;
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        store
+            .append_block(1, fake_block_id(1, 7), &[1], true)
+            .unwrap();
+        // Unlike our own readers this external handle denies FILE_SHARE_DELETE.
+        let deny_delete = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&store.tip_wal_path)
+            .unwrap();
+        assert!(matches!(
+            store.append_block(2, fake_block_id(2, 7), &[2], true),
+            Err(ZstdSegmentError::Io(_))
+        ));
+        drop(deny_delete);
+        assert!(
+            store
+                .append_block(3, fake_block_id(3, 7), &[3], true)
+                .is_err()
+        );
+        drop(store);
+        let mut reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.stats().active_chunk_count, 1);
+        assert_eq!(reopened.stats().tip_block_count, 0);
+        assert!(reopened.verify_chunk_crc_at(2).unwrap());
+        reopened
+            .append_block(3, fake_block_id(3, 7), &[3], true)
+            .unwrap();
+        for n in 1..=3 {
+            assert_eq!(
+                reopened.get_raw_block_by_num(n).unwrap(),
+                Some(vec![n as u8])
+            );
+        }
+    }
 
     #[test]
     fn prr055_chunk_and_zidx_are_durable_before_tip_wal_is_trimmed_without_sync() {

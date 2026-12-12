@@ -58,7 +58,14 @@ jobs:
         run: |
           # MDBX bindgen needs the DLL alongside the runner's LLVM tools.
           $env:LIBCLANG_PATH = Split-Path -Parent (Get-Command clang.exe).Source
-          cargo test --locked -p antelope-node --lib -- cold_read_tests reversible_cache block_log zstd_segment::tests native_v2_columnar_zstd
+          $filters = @('cold_read_tests', 'reversible_cache', 'block_log', 'zstd_segment::tests', 'segment_catalog::tests', 'native_v2_columnar_zstd')
+          cargo test --locked -p antelope-node --lib -- --color never @filters | Tee-Object -Variable results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($filter in $filters) {
+            if (-not ($results -like "test *$filter* ... ok")) {
+              throw "No passing Windows storage test for $filter"
+            }
+          }
 
   native-blst:
     name: Native Savanna BLS Votes
