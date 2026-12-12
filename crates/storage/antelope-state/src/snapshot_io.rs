@@ -290,12 +290,17 @@ impl<B: FinalizedBackend> ChainState<B> {
                         key: SINGLETON_KEY.to_vec(),
                         value: raw[..encoded_len].to_vec(),
                     });
-                    if let (Some(bn), Some(sav)) = (head_block_num, bs.savanna.as_ref()) {
-                        finalized_ckpt = Some(FinalizedCheckpoint {
-                            block_num: bn,
-                            block_id: sav.block_id,
-                        });
-                    }
+                    let head_id = bs
+                        .savanna
+                        .as_ref()
+                        .map(|s| s.block_id)
+                        .or_else(|| bs.legacy.as_ref().map(|l| l.id));
+                    finalized_ckpt = head_block_num.zip(head_id).map(|(block_num, block_id)| {
+                        FinalizedCheckpoint {
+                            block_num,
+                            block_id,
+                        }
+                    });
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
                         batch.push(StorageWriteOp::Put {

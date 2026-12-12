@@ -69,7 +69,7 @@ pub(super) struct ParsedLegacyHeader {
 
 // Structural checks from Spring privileged.cpp::set_proposed_producers_common.
 // The account and activated key-type checks depend on execution state.
-fn validate_producers(producers: &[ProducerAuthority]) -> Result<(), ScheduleError> {
+pub(super) fn validate_producers(producers: &[ProducerAuthority]) -> Result<(), ScheduleError> {
     if producers.len() > MAX_LEGACY_PRODUCERS {
         return Err(ScheduleError::TooManyProducers(producers.len()));
     }

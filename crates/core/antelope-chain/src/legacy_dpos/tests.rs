@@ -325,6 +325,13 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
         }
         let previous = state;
         state = previous.apply_block(&block, &registry, execution).unwrap();
+        // Restore every parent, including the promotion block signed by the *old*
+        // producer and blocks carrying additional WTMSIG signatures.
+        let authority = &previous
+            .scheduled_producer(block.signed_header.header.timestamp)
+            .authority;
+        let checkpoint = state.encode_checkpoint(&block, authority).unwrap();
+        (state, _) = LegacyDposState::decode_checkpoint(&checkpoint, previous.timing).unwrap();
         assert_eq!(state.block_id(), block.block_id().unwrap());
         assert_eq!(state.block_num(), height);
         assert_eq!(

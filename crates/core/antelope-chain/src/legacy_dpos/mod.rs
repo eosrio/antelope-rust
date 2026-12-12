@@ -1,8 +1,9 @@
-//! Authenticated pre-Savanna DPoS header replay, starting at Spring block 1.
+//! Authenticated pre-Savanna DPoS replay from genesis or a trusted Spring v8 checkpoint.
 //!
 //! Each state describes one fork head. Applying a block returns its child without changing
 //! the parent. [`LegacyReplayState`] also executes the block and verifies the Savanna handoff.
 
+mod checkpoint;
 mod confirmations;
 mod preactivation;
 mod proposal;
@@ -35,6 +36,9 @@ pub use signing::LegacySigningError;
 /// A legacy header failed consensus validation.
 #[derive(Debug, Error)]
 pub enum LegacyDposError {
+    /// The supplied checkpoint cannot represent a consistent legacy fork head.
+    #[error("invalid legacy checkpoint: {0}")]
+    Checkpoint(&'static str),
     /// The block does not extend the supplied head.
     #[error("legacy block does not link to parent {0}")]
     Previous(Checksum256),
@@ -91,6 +95,8 @@ pub struct LegacyDposState {
     active: Arc<ProducerAuthoritySchedule>,
     pending: Option<Arc<ProducerAuthoritySchedule>>,
     pending_height: u32,
+    // Spring retains the announcement version even after clearing the producer list.
+    pending_version: u32,
     // Spring retains this digest in subsequent signature preimages after promotion.
     pending_hash: Checksum256,
     blockroot_nodes: Vec<Checksum256>,
@@ -128,6 +134,7 @@ impl LegacyDposState {
             timing,
             pending: Some(Arc::clone(&active)),
             active,
+            pending_version: 0,
             pending_height: 0,
             pending_hash,
             blockroot_nodes: Vec::new(),
@@ -273,8 +280,10 @@ impl LegacyDposState {
             active = promoted_schedule;
         }
         let mut pending_hash = self.pending_hash;
+        let mut pending_version = self.pending_version;
         let mut pending_height = self.pending_height;
         if let Some((proposal, hash)) = parsed.schedule {
+            pending_version = proposal.version;
             pending = (!proposal.producers.is_empty()).then(|| Arc::new(proposal));
             pending_hash = hash;
             pending_height = height;
@@ -305,6 +314,7 @@ impl LegacyDposState {
             timing: self.timing,
             active,
             pending,
+            pending_version,
             pending_height,
             pending_hash,
             blockroot_nodes,
