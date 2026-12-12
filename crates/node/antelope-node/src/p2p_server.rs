@@ -853,8 +853,7 @@ struct InboundPeerControlInner {
     delivered_hi: AtomicU32,
     /// Wakes the connection's sync driver when `peer_head` moved (PRR-048).
     sync_notify: Notify,
-    /// Asks the connection to send our handshake again (Spring `rejected_block` ->
-    /// `send_handshake()` on a rejection that is not a violation, PRR-047).
+    /// Resend our handshake on rejection (PRR-047) or to advertise a new sync target.
     handshake_notify: Notify,
     /// Last block of the sync range we asked this inbound connection for (`0` without one).
     /// Blocks inside it are solicited: they do not count against the per-peer message rate
@@ -1024,9 +1023,17 @@ impl InboundPeerControl {
         self.disconnect(GoAwayReason::Unlinkable)
     }
 
-    /// Asks the connection to send our handshake again (PRR-047).
+    /// Asks the connection to send our handshake again after rejection or catch-up.
     pub(crate) fn request_handshake(&self) {
         self.inner.handshake_notify.notify_one();
+    }
+
+    pub(crate) async fn handshake_requested(&self) {
+        self.inner.handshake_notify.notified().await;
+    }
+
+    pub(crate) fn note_advertised_head(&self, head: u32) {
+        self.inner.serving.state().advertised_head = Some(head);
     }
 
     /// Rejected blocks since the last accepted one.
@@ -1121,12 +1128,8 @@ impl InboundPeerControl {
     /// Recheck queued broadcasts at the writer: a request or a new handshake can arrive
     /// after fanout. Only the consensus queue carries unsolicited blocks.
     pub(crate) fn allows_consensus_frame(&self, frame: &[u8]) -> bool {
-        consensus_block_num(frame).is_none_or(|num| {
-            self.inner
-                .serving
-                .state()
-                .allows_live_block(self.inner.peer_head.load(Ordering::Acquire), num)
-        })
+        consensus_block_num(frame)
+            .is_none_or(|num| self.inner.serving.state().allows_live_block(self, num))
     }
 
     /// Records that block `block_num` from this connection was validated: applied, or already
@@ -2855,12 +2858,10 @@ impl PeerRegistry {
             {
                 continue;
             }
-            // Spring bcast_block skips peers syncing from us. recv_handshake already
-            // advertises our head/LIB, so there is no per-block notice to send instead.
+            // Spring bcast_block skips peers syncing from us.
             let result = if let (Some(num), Some(control)) = (block_num, &entry.control) {
                 let mut serving = control.inner.serving.state();
-                if !serving.allows_live_block(control.inner.peer_head.load(Ordering::Acquire), num)
-                {
+                if !serving.allows_live_block(control, num) {
                     continue;
                 }
                 let result = entry.consensus_tx.try_enqueue(&frame);
@@ -3742,6 +3743,9 @@ impl PeerRequested {
 
 #[derive(Debug, Default)]
 struct SyncServeState {
+    /// Last advertised or pending handshake target, independent of the peer's progress.
+    advertised_head: Option<u32>,
+    last_refresh: Option<Instant>,
     /// Live deliveries and completed ranges keep a receive-only peer current between
     /// handshakes. Never use our own sends to advance inbound sync or advertised heads.
     sent_through: u32,
@@ -3764,12 +3768,46 @@ struct SyncServeState {
 }
 
 impl SyncServeState {
-    fn allows_live_block(&self, peer_head: u32, num: u32) -> bool {
-        // Allow normal relay skew (Spring's default handshake margin, 10 blocks).
-        self.requested.is_none()
-            && !self.draining
-            && num.saturating_sub(peer_head.max(self.sent_through))
-                <= min_blocks_distance(DEFAULT_KEEPALIVE_INTERVAL)
+    fn behind(&self, control: &InboundPeerControl, num: u32) -> bool {
+        let peer_head = control.inner.peer_head.load(Ordering::Acquire);
+        num.saturating_sub(peer_head.max(self.sent_through))
+            > min_blocks_distance(DEFAULT_KEEPALIVE_INTERVAL)
+    }
+
+    fn allows_live_block(&self, control: &InboundPeerControl, num: u32) -> bool {
+        if self.requested.is_some() || self.draining {
+            return false;
+        }
+        if self.behind(control, num) {
+            // The gap may have opened after the last range drained. Let the serving
+            // task check the actual chain head outside the registry lock.
+            if self.refresh_due(num) {
+                control.inner.serving.notify.notify_one();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn refresh_due(&self, head: u32) -> bool {
+        // A peer that finished our advertised range needs the next target immediately.
+        // Otherwise throttle reminders while the chain advances and the peer is idle.
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+        self.advertised_head.is_some_and(|advertised| {
+            head > advertised
+                && (self.sent_through >= advertised
+                    || self
+                        .last_refresh
+                        .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL))
+        })
+    }
+
+    fn refresh_if_behind(&mut self, control: &InboundPeerControl, head: u32) {
+        if self.requested.is_none() && self.behind(control, head) && self.refresh_due(head) {
+            self.advertised_head = Some(head);
+            self.last_refresh = Some(Instant::now());
+            control.request_handshake();
+        }
     }
 
     /// Ends the range in progress, if any.
@@ -3978,6 +4016,12 @@ impl PeerSyncServer {
                 let mut final_block = false;
                 let frame = match job {
                     None => {
+                        // Also reached after the final write drains, even if no more
+                        // live blocks arrive to wake us.
+                        if task_shared.blocks_connection.load(Ordering::Acquire) {
+                            let head = provider.head_info().head_block_num;
+                            task_shared.state().refresh_if_behind(&control, head);
+                        }
                         task_shared.notify.notified().await;
                         continue;
                     }
@@ -4718,11 +4762,11 @@ async fn handle_peer_connection(
                     }
                     continue;
                 }
-                () = peer_control.inner.handshake_notify.notified(), if peer_id.is_some() => {
-                    // PRR-047: the runtime rejected one of the peer's blocks without closing the
-                    // connection; tell the peer our head and LIB again (Spring `rejected_block`).
+                () = peer_control.handshake_requested(), if peer_id.is_some() => {
+                    // Refresh our head and LIB after a rejection or a sync range.
                     handshake_gen = handshake_gen.saturating_add(1);
                     let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
+                    peer_control.note_advertised_head(reply.fork_db_head_num);
                     last_handshake_sent = Some((reply.fork_db_head_id, Instant::now()));
                     if let Some(frame) = encode_net_message_frame(
                         &NetMessage::Handshake(Box::new(reply)),
@@ -5039,6 +5083,7 @@ async fn handle_peer_connection(
                             handshake_gen = handshake_gen.saturating_add(1);
                             let reply =
                                 build_server_handshake(&config, provider.as_ref(), handshake_gen);
+                            peer_control.note_advertised_head(reply.fork_db_head_num);
                             last_handshake_sent = Some((reply.fork_db_head_id, Instant::now()));
                             vec![NetMessage::Handshake(Box::new(reply))]
                         }
@@ -5088,6 +5133,7 @@ async fn handle_peer_connection(
                     // frame delivered to this peer.
                     handshake_gen = handshake_gen.saturating_add(1);
                     let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
+                    peer_control.note_advertised_head(reply.fork_db_head_num);
                     last_handshake_sent = Some((reply.fork_db_head_id, Instant::now()));
                     if let Some(frame) = encode_net_message_frame(
                         &NetMessage::Handshake(Box::new(reply)),
@@ -8582,6 +8628,79 @@ mod prr048_prr049_tests {
         NetMessage::Handshake(Box::new(hs))
     }
 
+    async fn expect_block(rx: &mut P2pReadHalf, n: u32) {
+        let (msg, _) = rx.recv_message_with_raw(IO).await.unwrap();
+        assert!(
+            matches!(&msg, NetMessage::SignedBlock(b) if b.block_num() == n),
+            "expected block #{n}, got {msg:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_source_catchup_refreshes_old_head_then_resumes_live_blocks() {
+        let chain_id = Checksum256::from_bytes([0x37; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        for n in 1..=20 {
+            provider.insert_block(n, numbered_id(n), raw_block_numbered(n));
+        }
+        let cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        let (handle, _events) = P2pServer::bind(cfg, provider.clone()).await.unwrap();
+        let mut client = P2pClient::connect_full_node_with_node_id(
+            &handle.local_addr().to_string(),
+            Checksum256::from_bytes([0x38; 32]),
+            IO,
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let old = client
+            .handshake(chain_id, 0, Checksum256::ZERO, 0, Checksum256::ZERO, IO)
+            .await
+            .unwrap();
+        assert_eq!(old.fork_db_head_num, 20);
+        let (mut rx, mut tx) = client.into_split();
+        replies_until_ping_reply(&mut rx, &mut tx).await;
+        tx.request_sync_blocks(1, 10, IO).await.unwrap();
+        for n in 1..=10 {
+            expect_block(&mut rx, n).await;
+        }
+
+        // The source advances during catch-up and then goes quiet. No further
+        // broadcast or second peer can tell the requester about the missing tail.
+        for n in 21..=35 {
+            provider.insert_block(n, numbered_id(n), raw_block_numbered(n));
+        }
+        tx.request_sync_blocks(11, old.fork_db_head_num, IO)
+            .await
+            .unwrap();
+        for n in 11..=20 {
+            expect_block(&mut rx, n).await;
+        }
+        let (NetMessage::Handshake(fresh), _) = rx
+            .recv_message_with_raw(IO)
+            .await
+            .expect("the old range drained without a head refresh")
+        else {
+            panic!("expected a fresh handshake");
+        };
+        assert!(fresh.generation > old.generation);
+        assert_eq!(fresh.fork_db_head_num, 35);
+        assert_eq!(fresh.fork_db_head_id, numbered_id(35));
+        tx.request_sync_blocks(21, fresh.fork_db_head_num, IO)
+            .await
+            .unwrap();
+        for n in 21..=35 {
+            expect_block(&mut rx, n).await;
+        }
+        assert!(replies_until_ping_reply(&mut rx, &mut tx).await.is_empty());
+        for n in 36..=48 {
+            provider.insert_block(n, numbered_id(n), raw_block_numbered(n));
+            assert_eq!(handle.broadcast_raw_signed_block(raw_block_numbered(n)), 1);
+            expect_block(&mut rx, n).await;
+        }
+        handle.wait_stopped().await;
+    }
+
     #[tokio::test]
     async fn live_block_skips_only_the_lagging_peer_until_it_rehandshakes() {
         let chain_id = Checksum256::from_bytes([0x34; 32]);
@@ -8608,14 +8727,6 @@ mod prr048_prr049_tests {
         assert!(matches!(replies.as_slice(), [NetMessage::Notice(n)]
             if n.known_blocks.mode == IdListMode::LastIrrCatchUp && n.known_blocks.pending == 4999));
         replies_until_ping_reply(&mut live, &mut live_tx).await;
-
-        async fn expect_block(rx: &mut P2pReadHalf, n: u32) {
-            let (msg, _) = rx.recv_message_with_raw(IO).await.unwrap();
-            assert!(
-                matches!(&msg, NetMessage::SignedBlock(b) if b.block_num() == n),
-                "expected block #{n}, got {msg:?}"
-            );
-        }
 
         assert_eq!(
             handle.broadcast_raw_signed_block(raw_block_numbered(5000)),

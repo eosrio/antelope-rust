@@ -15542,6 +15542,7 @@ async fn run_outbound_p2p_session(
     // queue is full.
     let (vote_control, mut vote_close_rx) = InboundPeerControl::with_close_receiver();
     vote_control.set_peer_head(peer_head_initial);
+    vote_control.note_advertised_head(head.head_block_num);
     // PRR-049: per-peer bounded priority queues in the shared registry, as for inbound peers:
     // blocks and votes are never dropped in favour of transactions, and a full consensus queue
     // disconnects the session (it reconnects and resyncs) instead of silently skipping frames.
@@ -15633,6 +15634,7 @@ async fn run_outbound_p2p_session(
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let (auth_closed, mut writer_auth_closed) = watch::channel(false);
     let writer_control = vote_control.clone();
+    let handshake_provider = Arc::clone(&writer.provider);
     let mut writer_task = tokio::spawn(async move {
         // Spring `p2p-keepalive-interval-ms`: a `time_message` ping every keepalive interval keeps
         // the peer's heartbeat check (twice its own interval) satisfied, and the peer's replies
@@ -15671,13 +15673,22 @@ async fn run_outbound_p2p_session(
                     let ping = NetMessage::Time(TimeMessage { org: 0, rec: 0, xmt: org, dst: 0 });
                     if tx_half.send_message(&ping, timeout).await.is_err() { break; }
                 }
-                ctrl = ctrl_rx.recv() => match ctrl {
+                // Consume refreshes on the writer so they never cancel a partial TCP read.
+                ctrl = async {
+                    tokio::select! {
+                        msg = ctrl_rx.recv() => msg,
+                        () = writer_control.handshake_requested() => {
+                            Some(OutboundControlMsg::SendHandshake(handshake_provider.head_info()))
+                        }
+                    }
+                } => match ctrl {
                     Some(OutboundControlMsg::SyncRequest { start, end }) => {
                         if tx_half.request_sync_blocks(start, end, timeout).await.is_err() {
                             break;
                         }
                     }
                     Some(OutboundControlMsg::SendHandshake(info)) => {
+                        writer_control.note_advertised_head(info.head_block_num);
                         if tx_half
                             .send_handshake(
                                 chain_id,
@@ -20721,6 +20732,71 @@ mod prr050_prr051_p2p_tests {
                 None => panic!("node closed the session"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn outbound_peer_refreshes_when_idle_and_again_on_draining_the_old_target() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let (mut peer, old) = accept_fake_peer(&listener, chain_id, 0).await;
+        replies_until_ping_reply(&mut peer).await;
+        let start = old.fork_db_head_num + 1;
+        // Populate the serving cache without relaying the intervening blocks.
+        let provider = &handle.writer.provider;
+        let advance = |n| {
+            let mut head = provider.head_info();
+            let raw = raw_block(head.head_block_id, n, 0);
+            head.head_block_num = n;
+            head.head_block_id = crate::p2p_server::make_block_id(n);
+            provider.record_applied_block(n, head.head_block_id, raw.clone().into(), head);
+            raw
+        };
+        for n in start..start + 10 {
+            advance(n);
+        }
+        handle
+            .gossip
+            .broadcast_raw_signed_block(advance(start + 10));
+        let mut target = old;
+        for end in [start + 10, start + 21] {
+            let Some(NetMessage::Handshake(fresh)) =
+                read_msg(&mut peer, Duration::from_secs(5)).await
+            else {
+                panic!("outbound peer missed the head refresh to #{end}");
+            };
+            assert_eq!(fresh.fork_db_head_num, end);
+            assert!(fresh.generation > target.generation);
+            if end == start + 10 {
+                // Suppress a burst without spamming handshakes. Draining this first
+                // target must still trigger the next refresh within the cooldown.
+                for n in start + 11..=start + 21 {
+                    handle.gossip.broadcast_raw_signed_block(advance(n));
+                }
+                assert!(replies_until_ping_reply(&mut peer).await.is_empty());
+            }
+            let start_block = target.fork_db_head_num + 1;
+            let request = NetMessage::SyncRequest(crate::p2p::SyncRequestMessage {
+                start_block,
+                end_block: fresh.fork_db_head_num,
+            })
+            .encode_payload()
+            .unwrap();
+            write_payload(&mut peer, &request).await.unwrap();
+            for n in start_block..=end {
+                assert!(matches!(read_msg(&mut peer, FAKE_IO).await,
+                    Some(NetMessage::SignedBlock(b)) if b.block_num() == n));
+            }
+            target = *fresh;
+        }
+        assert!(replies_until_ping_reply(&mut peer).await.is_empty());
+        handle
+            .gossip
+            .broadcast_raw_signed_block(advance(start + 22));
+        assert!(matches!(read_msg(&mut peer, FAKE_IO).await,
+            Some(NetMessage::SignedBlock(b)) if b.block_num() == start + 22));
+        drop(peer);
+        handle.wait_stopped().await.unwrap();
     }
 
     /// Review (blocking): an outbound session answered no re-handshake at all. Like listener
