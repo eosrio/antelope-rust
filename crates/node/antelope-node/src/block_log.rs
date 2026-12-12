@@ -28,7 +28,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::{Checksum256, CodecError, FcDecode, SignedBlock};
@@ -413,6 +413,93 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
     /// Reads raw `fc::raw`-encoded `SignedBlock` bytes by `block_id` in `O(1)` zero-RAM time.
     fn get_raw_block_by_id(&self, block_id: &Checksum256)
     -> Result<Option<Vec<u8>>, BlockLogError>;
+}
+
+// Only the runtime mounts append-only backends. Don't expose long-lived reads on stores
+// that also support rewinding (in particular the SHiP use of ZstdSegmentStore).
+trait AppendOnlyBackend: BlockLogBackend {
+    fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError>;
+}
+
+enum BlockSource {
+    V1 {
+        log: File,
+        index: File,
+        index_offset: u64,
+    },
+    V2(crate::zstd_segment::PinnedZstdBlock),
+    Spring(crate::block_log_spring::PinnedSpringBlock),
+}
+
+/// A single published record. Neither index reads nor payload I/O need the append guard.
+pub(crate) struct PinnedBlock {
+    block_num: u32,
+    source: BlockSource,
+}
+
+impl PinnedBlock {
+    pub(crate) fn read(
+        self,
+        expected: Option<Checksum256>,
+    ) -> Result<Option<Vec<u8>>, BlockLogError> {
+        #[cfg(test)]
+        BEFORE_BLOCK_READ.with(|hook| {
+            if let Some(pause) = hook.take() {
+                pause();
+            }
+        });
+        match self.source {
+            BlockSource::V1 {
+                log,
+                index,
+                index_offset,
+            } => {
+                let entry = read_v1_index(&index, index_offset)?;
+                if expected.is_some_and(|id| id != entry.block_id) {
+                    return Ok(None);
+                }
+                read_verified_v1_record(&log, self.block_num, entry).map(Some)
+            }
+            BlockSource::V2(block) => block.read(expected).map_err(map_zstd_error),
+            BlockSource::Spring(block) => block.read(self.block_num, expected),
+        }
+    }
+
+    pub(crate) fn id(self) -> Result<Checksum256, BlockLogError> {
+        match self.source {
+            BlockSource::V1 {
+                index,
+                index_offset,
+                ..
+            } => Ok(read_v1_index(&index, index_offset)?.block_id),
+            BlockSource::V2(block) => block.id().map_err(map_zstd_error),
+            BlockSource::Spring(block) => block.id(self.block_num),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_BLOCK_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A Unix pread doesn't move the cursor. Windows seek_read does, so a duplicate of
+/// the writer's handle would race seek + write. Open an independent, delete-sharing
+/// reader there, while the active name still refers to this generation.
+pub(crate) fn pin_active_file<P: AsRef<Path>>(
+    file: &File,
+    path: impl FnOnce() -> P,
+) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        file.try_clone()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        File::open(path())
+    }
 }
 
 // =============================================================================
@@ -895,17 +982,15 @@ impl NativeV1BlockLog {
         })
     }
 
+    fn index_offset(&self, block_num: u32) -> Option<u64> {
+        let rel = u64::from(block_num.checked_sub(self.first_block_num)?);
+        (rel < self.block_count).then_some(rel * INDEX_ENTRY_BYTES as u64)
+    }
+
     fn read_index_entry(&self, block_num: u32) -> Result<Option<IndexEntry>, BlockLogError> {
-        if self.block_count == 0 || block_num < self.first_block_num {
-            return Ok(None);
-        }
-        let rel = u64::from(block_num - self.first_block_num);
-        if rel >= self.block_count {
-            return Ok(None);
-        }
-        let mut buf = [0u8; INDEX_ENTRY_BYTES];
-        read_exact_at(&self.index_file, rel * (INDEX_ENTRY_BYTES as u64), &mut buf)?;
-        Ok(Some(IndexEntry::decode(&buf)))
+        self.index_offset(block_num)
+            .map(|offset| read_v1_index(&self.index_file, offset))
+            .transpose()
     }
 
     fn read_and_verify_entry(
@@ -914,6 +999,25 @@ impl NativeV1BlockLog {
         entry: IndexEntry,
     ) -> Result<Vec<u8>, BlockLogError> {
         read_verified_v1_record(&self.log_file, block_num, entry)
+    }
+}
+
+fn read_v1_index(index: &File, offset: u64) -> Result<IndexEntry, BlockLogError> {
+    let mut buf = [0u8; INDEX_ENTRY_BYTES];
+    read_exact_at(index, offset, &mut buf)?;
+    Ok(IndexEntry::decode(&buf))
+}
+
+impl AppendOnlyBackend for NativeV1BlockLog {
+    fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError> {
+        let Some(index_offset) = self.index_offset(block_num) else {
+            return Ok(None);
+        };
+        Ok(Some(BlockSource::V1 {
+            log: pin_active_file(&self.log_file, || self.dir.join("blocks.log"))?,
+            index: pin_active_file(&self.index_file, || self.dir.join("blocks.index"))?,
+            index_offset,
+        }))
     }
 }
 
@@ -1321,7 +1425,7 @@ pub struct NativeV2BlockLog {
     dir: PathBuf,
     retained_dir: PathBuf,
     read_only: bool,
-    store: RwLock<ZstdSegmentStore>,
+    store: ZstdSegmentStore,
     sealed_bytes_cache: Mutex<SealedBytesCache>,
 }
 
@@ -1369,7 +1473,7 @@ impl NativeV2BlockLog {
             dir,
             retained_dir,
             read_only,
-            store: RwLock::new(store),
+            store,
             sealed_bytes_cache: Mutex::new(initial_cache),
         })
     }
@@ -1477,6 +1581,15 @@ fn compute_sealed_bytes_split(
     }
 }
 
+impl AppendOnlyBackend for NativeV2BlockLog {
+    fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError> {
+        self.store
+            .pin_block(block_num)
+            .map(|block| block.map(BlockSource::V2))
+            .map_err(map_zstd_error)
+    }
+}
+
 impl BlockLogBackend for NativeV2BlockLog {
     fn format(&self) -> BlockLogFormat {
         BlockLogFormat::NativeV2
@@ -1487,38 +1600,20 @@ impl BlockLogBackend for NativeV2BlockLog {
     }
 
     fn first_block_num(&self) -> Option<u32> {
-        let store = self
-            .store
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let begin = store.begin_block();
+        let begin = self.store.begin_block();
         (begin > 0).then_some(begin)
     }
 
     fn last_block_num(&self) -> Option<u32> {
-        let store = self
-            .store
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.last_block_num()
+        self.store.last_block_num()
     }
 
     fn block_count(&self) -> u64 {
-        let store = self
-            .store
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.stats().retained_block_count
+        self.store.stats().retained_block_count
     }
 
     fn stats(&self) -> BlockLogStats {
-        let zstats = {
-            let store = self
-                .store
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.stats()
-        };
+        let zstats = self.store.stats();
         let (sealed_data_bytes, sealed_zidx_bytes) = self.sealed_data_and_index_bytes(
             zstats.sealed_segment_count,
             zstats.sealed_bytes,
@@ -1561,37 +1656,21 @@ impl BlockLogBackend for NativeV2BlockLog {
                 MAX_RECORD_PAYLOAD_BYTES
             )));
         }
-        let store = self
-            .store
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store
+        self.store
             .append_block(block_num, block_id, raw_signed_block, sync)
             .map_err(map_zstd_error)
     }
 
     fn sync_all(&self) -> Result<(), BlockLogError> {
-        let mut store = self
-            .store
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.sync_all().map_err(map_zstd_error)
+        self.store.sync_all().map_err(map_zstd_error)
     }
 
     fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>, BlockLogError> {
-        let store = self
-            .store
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.get_block_id(block_num).map_err(map_zstd_error)
+        self.store.get_block_id(block_num).map_err(map_zstd_error)
     }
 
     fn get_raw_block_by_num(&self, block_num: u32) -> Result<Option<Vec<u8>>, BlockLogError> {
-        let store = self
-            .store
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store
+        self.store
             .get_raw_block_by_num(block_num)
             .map_err(map_zstd_error)
     }
@@ -1600,11 +1679,9 @@ impl BlockLogBackend for NativeV2BlockLog {
         &self,
         block_id: &Checksum256,
     ) -> Result<Option<Vec<u8>>, BlockLogError> {
-        let store = self
-            .store
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.get_raw_block_by_id(*block_id).map_err(map_zstd_error)
+        self.store
+            .get_raw_block_by_id(*block_id)
+            .map_err(map_zstd_error)
     }
 }
 
@@ -1644,6 +1721,12 @@ impl SpringBlockLogBackend {
     #[must_use]
     pub const fn inner(&self) -> &SpringBlockLog {
         &self.inner
+    }
+}
+
+impl AppendOnlyBackend for SpringBlockLogBackend {
+    fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError> {
+        Ok(self.inner.pin_block(block_num)?.map(BlockSource::Spring))
     }
 }
 
@@ -2093,6 +2176,16 @@ impl HybridBlockLog {
     }
 }
 
+impl AppendOnlyBackend for HybridBlockLog {
+    fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError> {
+        if block_num <= self.cutoff_block {
+            Ok(self.spring.pin_block(block_num)?.map(BlockSource::Spring))
+        } else {
+            self.native.pin_block(block_num)
+        }
+    }
+}
+
 impl BlockLogBackend for HybridBlockLog {
     fn format(&self) -> BlockLogFormat {
         BlockLogFormat::Hybrid
@@ -2265,7 +2358,7 @@ fn write_hybrid_manifest_atomic(
 /// stride), and zero-copy `Hybrid` storage with zero-RAM `O(1)` `block_id` lookups.
 #[derive(Debug)]
 pub struct BlockLog {
-    backend: Box<dyn BlockLogBackend>,
+    backend: Box<dyn AppendOnlyBackend>,
 }
 
 impl BlockLog {
@@ -2338,7 +2431,7 @@ impl BlockLog {
             }
         }
 
-        let backend: Box<dyn BlockLogBackend> = match effective {
+        let backend: Box<dyn AppendOnlyBackend> = match effective {
             BlockLogFormat::Auto => unreachable!("resolved above"),
             BlockLogFormat::NativeV1 => {
                 let inner = if config.read_only {
@@ -2391,6 +2484,16 @@ impl BlockLog {
     /// Inclusive, independently readable spans advertised by the mounted storage backend.
     pub(crate) fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
         self.backend.retained_ranges()
+    }
+
+    pub(crate) fn pin_block(&self, block_num: u32) -> Result<Option<PinnedBlock>, BlockLogError> {
+        if block_num == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .backend
+            .pin_block(block_num)?
+            .map(|source| PinnedBlock { block_num, source }))
     }
 
     /// Returns the number of blocks currently stored in this log.
@@ -3235,7 +3338,7 @@ fn decode_fork_db_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn fake_block_id(num: u32, salt: u8) -> Checksum256 {
@@ -3478,7 +3581,11 @@ mod tests {
         (block_num, id, raw)
     }
 
-    fn make_valid_chain(start: u32, count: u32, base_salt: u8) -> Vec<(u32, Checksum256, Vec<u8>)> {
+    pub(crate) fn make_valid_chain(
+        start: u32,
+        count: u32,
+        base_salt: u8,
+    ) -> Vec<(u32, Checksum256, Vec<u8>)> {
         let mut prev = Checksum256([base_salt; 32]);
         if start > 1 {
             prev.0[0..4].copy_from_slice(&(start - 1).to_be_bytes());
