@@ -1715,11 +1715,28 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                 ),
                             });
                         }
-                        let billed_accounts = collect_billed_accounts(
+                        // Spring validates the explicit CPU bill in
+                        // `transaction_context::init` before it records
+                        // `bill_to_accounts` (`transaction_context.cpp:167-181`). A
+                        // receipt above the transaction's own objective cap fails
+                        // there with `tx_cpu_usage_exceeded`, so the hard-fail
+                        // branch then bills an empty account set and only the
+                        // block usage grows (`controller.cpp:3008`).
+                        let billed_accounts = if scheduled_cpu_bill_exceeds_transaction_cap(
+                            &exec_env.chain_config(&sched)?,
+                            exec_env.rl_config(&sched)?.as_ref(),
+                            sched.get_resource_limits_state()?.as_ref(),
                             &trx,
-                            next_features_ref
-                                .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer),
-                        );
+                            u64::from(receipt.header.cpu_usage_us),
+                        ) {
+                            Vec::new()
+                        } else {
+                            collect_billed_accounts(
+                                &trx,
+                                next_features_ref
+                                    .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer),
+                            )
+                        };
                         add_transaction_resource_usage_with_limits(
                             &mut sched,
                             &billed_accounts,
@@ -6093,6 +6110,48 @@ fn ship_extras_for_success(
             .map(|a| i64::try_from(a.elapsed_us).unwrap_or(i64::MAX))
             .collect(),
     }
+}
+
+/// Whether Spring's `transaction_context::init` rejects an explicit CPU bill for a
+/// scheduled transaction with `tx_cpu_usage_exceeded`, which happens before the billed
+/// accounts are recorded (`transaction_context.cpp:118-170`, `583-620`).
+///
+/// The objective limit starts at the CPU left in the block. It becomes a transaction
+/// cap only when `max_transaction_cpu_usage` or the header's `max_cpu_usage_ms` is at
+/// or below it. A bill above a limit that is still the block's own is
+/// `block_cpu_usage_exceeded`, which Spring treats as subjective and which the block
+/// charge rejects, so it is not reported here.
+fn scheduled_cpu_bill_exceeds_transaction_cap(
+    cfg: &ChainConfig,
+    rl_cfg: Option<&antelope_state::types::ResourceLimitsConfigRow>,
+    rl_state: Option<&antelope_state::types::ResourceLimitsStateRow>,
+    trx: &Transaction,
+    billed_cpu_us: u64,
+) -> bool {
+    if billed_cpu_us == 0 {
+        return false;
+    }
+    let mut limit = match (rl_state, rl_cfg) {
+        (Some(rls), Some(rc)) => rc
+            .cpu_limit_parameters
+            .max
+            .saturating_sub(rls.pending_cpu_usage),
+        _ => u64::from(cfg.max_block_cpu_usage),
+    };
+    let mut limited_by_transaction = false;
+    let max_transaction_cpu = u64::from(cfg.max_transaction_cpu_usage);
+    if max_transaction_cpu <= limit {
+        limit = max_transaction_cpu;
+        limited_by_transaction = true;
+    }
+    if trx.header.max_cpu_usage_ms > 0 {
+        let header_cpu = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
+        if header_cpu <= limit {
+            limit = header_cpu;
+            limited_by_transaction = true;
+        }
+    }
+    limited_by_transaction && billed_cpu_us > limit
 }
 
 fn collect_billed_accounts(trx: &Transaction, only_bill_first_authorizer: bool) -> Vec<Name> {

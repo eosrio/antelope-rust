@@ -619,14 +619,16 @@ fn check_updateauth_authorization(
     let _auth = Authority::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "updateauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "updateauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the affected permission needs to be the actor of the declared authorization".into(),
         }));
@@ -663,14 +665,16 @@ fn check_deleteauth_authorization(
     let permission = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "deleteauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "deleteauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the permission to delete needs to be the actor of the declared authorization".into(),
         }));
@@ -702,14 +706,16 @@ fn check_linkauth_authorization(
     let _requirement = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "linkauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "linkauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
         }));
@@ -763,14 +769,16 @@ fn check_unlinkauth_authorization(
     let msg_type = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "unlinkauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "unlinkauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
         }));
@@ -813,10 +821,12 @@ fn check_canceldelay_authorization(
     let trx_id = Checksum256::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "canceldelay action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "canceldelay action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     assert_permission_satisfies(
