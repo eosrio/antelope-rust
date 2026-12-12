@@ -1889,6 +1889,11 @@ pub fn resolve_run_options(
         p2p_inbound_admission.cooldown_max >= p2p_inbound_admission.cooldown,
         "p2p misbehavior_cooldown_max_secs must not be less than misbehavior_cooldown_secs"
     );
+    anyhow::ensure!(
+        p2p_inbound_admission.cooldown_max <= crate::p2p_admission::MAX_MISBEHAVIOR_COOLDOWN,
+        "p2p misbehavior_cooldown_max_secs must not exceed {} (30 days)",
+        crate::p2p_admission::MAX_MISBEHAVIOR_COOLDOWN.as_secs()
+    );
     // Spring: "p2p-keepalive_interval-ms must be greater than 0".
     anyhow::ensure!(
         p2p_keepalive_interval_ms > 0,
@@ -3265,6 +3270,16 @@ finality_data_history = false
             format!("{err:#}").contains("misbehavior_cooldown"),
             "{err:#}"
         );
+
+        let longest = crate::p2p_admission::MAX_MISBEHAVIOR_COOLDOWN.as_secs();
+        for (secs, accepted) in [(longest, true), (longest + 1, false), (u64::MAX, false)] {
+            // A value TOML cannot hold as an integer is refused when the file is read.
+            let resolved = NodeConfigFile::from_toml_str(&format!(
+                "[p2p]\nmisbehavior_cooldown_secs = {secs}\nmisbehavior_cooldown_max_secs = {secs}\n"
+            ))
+            .and_then(|f| resolve_run_options(Some(f), base()));
+            assert_eq!(resolved.is_ok(), accepted, "{secs}");
+        }
     }
 
     /// PRR-046 / Issue #1: Spring's `vote-threads` is configurable from `[node]` and the CLI

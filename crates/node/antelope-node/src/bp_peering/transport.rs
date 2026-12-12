@@ -112,6 +112,27 @@ fn payload(tag: u8, body: &impl FcEncode) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
+/// Marks an authentication failure that only a misbehaving peer produces: a malformed
+/// handshake frame, or a proof that does not verify. A timeout, a peer without the
+/// capability and an authorization that went stale are not marked.
+#[derive(Debug)]
+pub(crate) struct AuthMisbehavior;
+
+impl std::fmt::Display for AuthMisbehavior {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid BP authentication frame or proof")
+    }
+}
+
+/// Whether a failed [`BpLink::authenticate`] should count against the peer's host.
+pub(crate) fn is_auth_misbehavior(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<AuthMisbehavior>().is_some()
+        || matches!(
+            err.downcast_ref::<crate::p2p::P2pError>(),
+            Some(crate::p2p::P2pError::FrameTooLarge { .. })
+        )
+}
+
 fn decode<T: FcEncode + FcDecode>(bytes: &[u8], tag: u8) -> Result<T> {
     ensure!(
         bytes.len() <= MAX_BP_FRAME_BYTES && bytes.starts_with(&[16, tag]),
@@ -267,7 +288,7 @@ impl Link {
                 ordinary = Some(raw);
                 bail!("expected BP challenge");
             }
-            let theirs: AuthChallenge = decode(&raw, 0)?;
+            let theirs: AuthChallenge = decode(&raw, 0).context(AuthMisbehavior)?;
             theirs.validate(now_ms())?;
             let sending = AuthTranscript {
                 signer_role: role,
@@ -291,7 +312,7 @@ impl Link {
                 ordinary = Some(raw);
                 bail!("expected BP proof");
             }
-            let received: AuthProof = decode(&raw, 1)?;
+            let received: AuthProof = decode(&raw, 1).context(AuthMisbehavior)?;
             let receiving = AuthTranscript {
                 signer_role: role.opposite(),
                 chain_id: chain,
@@ -309,7 +330,9 @@ impl Link {
             let endpoint = endpoint.map(str::to_owned);
             let producer = received.producer;
             let mut ticket = blocking_auth(move || {
-                verifier.verify(&receiving, &received, now_ms(), allow_stale)?;
+                verifier
+                    .verify(&receiving, &received, now_ms(), allow_stale)
+                    .context(AuthMisbehavior)?;
                 let authorization =
                     verifier.verified(id, &received, outbound, endpoint.as_deref(), allow_stale)?;
                 Ok(AdmissionTicket {
@@ -868,6 +891,98 @@ mod tests {
             assert_eq!(producer.registered.load(Ordering::Acquire), 0);
             assert!(producer.received.lock().unwrap().is_empty());
             assert_eq!(listener.peer_count(), 0);
+        }
+    }
+
+    /// A listener that requires authentication is handed its own proof back. The proof cannot verify, and the dialer's host must then be refused at
+    /// accept time: without that, each attempt costs the listener a signature and a
+    /// verification and costs the dialer one reconnect.
+    #[tokio::test]
+    async fn a_proof_that_does_not_verify_starts_the_hosts_cooldown() {
+        let producer = Fixture::new(1);
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), CHAIN);
+        cfg.bp_auth_mode = Mode::Required;
+        cfg.inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+            max_peers_per_host: 0,
+            cooldown: Duration::from_secs(60),
+            cooldown_max: Duration::from_secs(60),
+            limit_loopback: true,
+        };
+        let registry = Arc::new(PeerRegistry::new());
+        registry.set_bp_transport(producer.clone()).unwrap();
+        let listener = P2pServer::bind_with_registry(
+            cfg,
+            Arc::new(InMemoryBlockProvider::new(CHAIN)),
+            registry,
+        )
+        .await
+        .unwrap()
+        .0;
+        let addr = listener.local_addr();
+        let refused = || async move {
+            let Ok(mut raw) = tokio::net::TcpStream::connect(addr).await else {
+                return true;
+            };
+            let mut byte = [0u8; 1];
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                tokio::io::AsyncReadExt::read(&mut raw, &mut byte),
+            )
+            .await
+            .is_ok()
+        };
+        assert!(!refused().await, "a host with no strike is admitted");
+
+        let mut dialer = client(addr, Checksum256([0xC3; 32])).await;
+        dialer.enable_bp_auth();
+        dialer
+            .handshake(
+                CHAIN,
+                0,
+                Checksum256::default(),
+                0,
+                Checksum256::default(),
+                T,
+            )
+            .await
+            .unwrap();
+        let (mut from, mut to) = dialer.into_split();
+        let frame = |payload: &[u8]| {
+            let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(payload);
+            frame
+        };
+        // Answer the listener's challenge with a fresh one of our own, so that it signs.
+        let challenge = from.recv_frame_payload(T).await.unwrap();
+        assert!(challenge.starts_with(&[16, 0]));
+        let ours = AuthChallenge::fresh(now_ms()).unwrap();
+        to.send_raw_frame(&payload(0, &ours).unwrap(), T)
+            .await
+            .unwrap();
+        // Hand the listener's own proof back to it. It is a genuine proof, signed for the
+        // listener role, so it cannot verify as a dialer's.
+        let proof = from.recv_frame_payload(T).await.unwrap();
+        assert!(proof.starts_with(&[16, 1]));
+        to.send_raw_frame(&frame(&proof), T).await.unwrap();
+        // Wait for the listener to finish with the connection.
+        while from.recv_frame_payload(T).await.is_ok() {}
+        assert_eq!(producer.admitted.load(Ordering::Acquire), 0);
+        assert!(refused().await, "the host is refused after a failed proof");
+    }
+
+    #[test]
+    fn only_marked_authentication_failures_count_against_the_host() {
+        let marked = anyhow::anyhow!("bad signature").context(AuthMisbehavior);
+        assert!(is_auth_misbehavior(&marked));
+        assert!(is_auth_misbehavior(&marked.context("outer context")));
+        let oversized = anyhow::Error::from(crate::p2p::P2pError::FrameTooLarge { len: 9, max: 8 });
+        assert!(is_auth_misbehavior(&oversized));
+        for honest in [
+            anyhow::anyhow!("peer does not support required BP authentication"),
+            anyhow::anyhow!("BP authentication deadline expired"),
+            anyhow::Error::from(crate::p2p::P2pError::Closed),
+        ] {
+            assert!(!is_auth_misbehavior(&honest), "{honest:#}");
         }
     }
 

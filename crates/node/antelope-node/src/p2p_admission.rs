@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,9 @@ pub const DEFAULT_MISBEHAVIOR_COOLDOWN: Duration = Duration::from_secs(10);
 /// Default upper bound of the cooldown. Strikes are forgotten once a host has gone twice this
 /// long without a new one.
 pub const DEFAULT_MISBEHAVIOR_COOLDOWN_MAX: Duration = Duration::from_secs(600);
+/// Longest cooldown the limiter applies. Larger values are clamped, which also keeps every
+/// deadline computed from them representable.
+pub const MAX_MISBEHAVIOR_COOLDOWN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Hosts remembered at once. Each entry is a few dozen bytes.
 const MAX_TRACKED_HOSTS: usize = 4096;
 
@@ -100,7 +104,8 @@ struct State {
     strikes: HashMap<HostKey, Strikes>,
 }
 
-/// Shared per-listener admission state.
+/// Shared per-listener admission state. Each listener has its own: a host cooling down on
+/// one listener of a node is not refused by another.
 pub(crate) struct InboundAdmission {
     cfg: InboundAdmissionConfig,
     state: Mutex<State>,
@@ -111,10 +116,34 @@ pub(crate) struct HostSlot {
     admission: Arc<InboundAdmission>,
     /// `None` for an exempt address.
     key: Option<HostKey>,
+    /// Set by the first strike, so a connection is struck at most once.
+    struck: Arc<AtomicBool>,
+}
+
+/// Starts the cooldown of the host a connection came from. Unlike [`HostSlot`] it can be
+/// cloned and outlives the connection: whoever reaches a verdict on the connection records
+/// the strike, whether or not the connection is still open by then. The peer chooses when
+/// its socket closes, so the strike must not depend on the connection task noticing.
+#[derive(Clone)]
+pub(crate) struct HostPenalty {
+    admission: Arc<InboundAdmission>,
+    key: Option<HostKey>,
+    struck: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for HostPenalty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPenalty")
+            .field("exempt", &self.key.is_none())
+            .field("struck", &self.struck.load(Ordering::Acquire))
+            .finish()
+    }
 }
 
 impl InboundAdmission {
-    pub(crate) fn new(cfg: InboundAdmissionConfig) -> Arc<Self> {
+    pub(crate) fn new(mut cfg: InboundAdmissionConfig) -> Arc<Self> {
+        cfg.cooldown = cfg.cooldown.min(MAX_MISBEHAVIOR_COOLDOWN);
+        cfg.cooldown_max = cfg.cooldown_max.min(MAX_MISBEHAVIOR_COOLDOWN);
         Arc::new(Self {
             cfg,
             state: Mutex::new(State::default()),
@@ -141,6 +170,7 @@ impl InboundAdmission {
             return Ok(HostSlot {
                 admission: Arc::clone(self),
                 key: None,
+                struck: Arc::default(),
             });
         };
         let mut state = self.lock();
@@ -155,6 +185,7 @@ impl InboundAdmission {
         Ok(HostSlot {
             admission: Arc::clone(self),
             key: Some(key),
+            struck: Arc::default(),
         })
     }
 
@@ -163,13 +194,14 @@ impl InboundAdmission {
             return;
         }
         let max = self.cfg.cooldown_max.max(self.cfg.cooldown);
+        let forget_after = max.saturating_mul(2);
         let mut state = self.lock();
         if !state.strikes.contains_key(&key) && state.strikes.len() >= MAX_TRACKED_HOSTS {
             // Forget hosts whose strikes have lapsed; failing that, the one whose cooldown
             // ends soonest. A party with thousands of hosts is not slowed by this table anyway.
             state
                 .strikes
-                .retain(|_, s| now.saturating_duration_since(s.last) < max * 2);
+                .retain(|_, s| now.saturating_duration_since(s.last) < forget_after);
             if state.strikes.len() >= MAX_TRACKED_HOSTS
                 && let Some(oldest) = state
                     .strikes
@@ -185,7 +217,7 @@ impl InboundAdmission {
             last: now,
             until: now,
         });
-        if now.saturating_duration_since(entry.last) >= max * 2 {
+        if now.saturating_duration_since(entry.last) >= forget_after {
             entry.count = 0;
         }
         entry.count = entry.count.saturating_add(1);
@@ -197,7 +229,9 @@ impl InboundAdmission {
             .checked_mul(1u32 << shift)
             .map_or(max, |d| d.min(max));
         entry.last = now;
-        entry.until = now + cooldown;
+        // `cooldown` is at most [`MAX_MISBEHAVIOR_COOLDOWN`]; a clock that still cannot
+        // represent the deadline keeps the previous one.
+        entry.until = now.checked_add(cooldown).unwrap_or(entry.until);
     }
 
     #[cfg(test)]
@@ -215,7 +249,31 @@ impl HostSlot {
     }
 
     fn penalize_at(&self, now: Instant) {
-        if let Some(key) = self.key {
+        self.penalty().penalize_at(now);
+    }
+
+    /// A handle that can record this connection's strike from elsewhere, and after the
+    /// connection is gone.
+    pub(crate) fn penalty(&self) -> HostPenalty {
+        HostPenalty {
+            admission: Arc::clone(&self.admission),
+            key: self.key,
+            struck: Arc::clone(&self.struck),
+        }
+    }
+}
+
+impl HostPenalty {
+    /// Records the connection's strike. Later calls for the same connection, through this or
+    /// any other handle, do nothing.
+    pub(crate) fn penalize(&self) {
+        self.penalize_at(Instant::now());
+    }
+
+    fn penalize_at(&self, now: Instant) {
+        if let Some(key) = self.key
+            && !self.struck.swap(true, Ordering::AcqRel)
+        {
             self.admission.strike_at(key, now);
         }
     }
@@ -379,6 +437,59 @@ mod tests {
         });
         a.admit(ip("203.0.113.7")).unwrap().penalize();
         assert!(a.admit(ip("203.0.113.7")).is_ok());
+    }
+
+    #[test]
+    fn a_strike_recorded_after_the_connection_closed_still_cools_the_host() {
+        let a = InboundAdmission::new(cfg());
+        let host = ip("203.0.113.7");
+        let slot = a.admit(host).unwrap();
+        let penalty = slot.penalty();
+        drop(slot);
+        assert_eq!(a.tracked_hosts(), (0, 0));
+        penalty.penalize();
+        assert_eq!(a.admit(host).err(), Some(Refusal::CoolingDown));
+    }
+
+    #[test]
+    fn a_connection_is_struck_once_however_many_handles_report_it() {
+        let a = InboundAdmission::new(cfg());
+        let host = ip("203.0.113.7");
+        let t0 = Instant::now();
+        let slot = a.admit_at(host, t0).unwrap();
+        let penalty = slot.penalty();
+        slot.penalize_at(t0);
+        penalty.penalize_at(t0);
+        penalty.clone().penalize_at(t0);
+        drop(slot);
+        // One strike: the base cooldown, not a doubled one.
+        let after_base = t0 + Duration::from_secs(10);
+        assert!(a.admit_at(host, after_base).is_ok());
+    }
+
+    #[test]
+    fn extreme_cooldowns_are_clamped_and_do_not_overflow() {
+        let a = InboundAdmission::new(InboundAdmissionConfig {
+            max_peers_per_host: 0,
+            cooldown: Duration::MAX,
+            cooldown_max: Duration::MAX,
+            limit_loopback: false,
+        });
+        let host = ip("203.0.113.7");
+        let t0 = Instant::now();
+        for _ in 0..40 {
+            a.admit_at(host, t0).map(|s| s.penalize_at(t0)).ok();
+        }
+        a.strike_at(HostKey::new(host), t0);
+        assert_eq!(a.admit_at(host, t0).err(), Some(Refusal::CoolingDown));
+        let lapsed = t0 + MAX_MISBEHAVIOR_COOLDOWN;
+        assert!(a.admit_at(host, lapsed).is_ok());
+        // Fill the table so the eviction path runs with the same limits.
+        for i in 0..(MAX_TRACKED_HOSTS as u32 + 2) {
+            let other = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+            a.strike_at(HostKey::new(other), t0);
+        }
+        assert!(a.tracked_hosts().1 <= MAX_TRACKED_HOSTS);
     }
 
     #[test]

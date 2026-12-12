@@ -863,6 +863,9 @@ struct InboundPeerControlInner {
     /// Blocks inside it are solicited: they do not count against the per-peer message rate
     /// limit, as Spring has no such limit on a sync source.
     sync_requested_end: AtomicU32,
+    /// Starts the cooldown of the host this connection came from. Set once by the listener;
+    /// absent on a control built outside one.
+    host_penalty: std::sync::OnceLock<crate::p2p_admission::HostPenalty>,
 }
 
 /// Why a connection was asked to close (PRR-048, PRR-049).
@@ -985,6 +988,7 @@ impl InboundPeerControl {
                     sync_notify: Notify::new(),
                     handshake_notify: Notify::new(),
                     sync_requested_end: AtomicU32::new(0),
+                    host_penalty: std::sync::OnceLock::new(),
                 }),
             },
             close_rx,
@@ -1059,7 +1063,7 @@ impl InboundPeerControl {
     }
 
     fn close_with(&self, cause: PeerCloseCause, reason: GoAwayReason) -> bool {
-        self.inner.close_tx.send_if_modified(|cur| {
+        let first = self.inner.close_tx.send_if_modified(|cur| {
             if cur.is_none() {
                 // Stored before the receiver is woken, so it always sees the matching cause.
                 self.inner
@@ -1070,7 +1074,27 @@ impl InboundPeerControl {
             } else {
                 false
             }
-        })
+        });
+        // The strike is recorded here, by whoever reached the verdict, and not by the
+        // connection task. The peer chooses when its socket closes: a task that has already
+        // ended, or is ending for another reason, would let the verdict go unrecorded.
+        if first
+            && matches!(
+                cause,
+                PeerCloseCause::Misbehavior
+                    | PeerCloseCause::InvalidRequest
+                    | PeerCloseCause::SyncTimeout
+            )
+            && let Some(penalty) = self.inner.host_penalty.get()
+        {
+            penalty.penalize();
+        }
+        first
+    }
+
+    /// Lets a verdict on this connection start its host's cooldown. First call wins.
+    pub(crate) fn set_host_penalty(&self, penalty: crate::p2p_admission::HostPenalty) {
+        let _ = self.inner.host_penalty.set(penalty);
     }
 
     /// Evicts the connection in favour of a configured outbound session holding the same
@@ -4597,6 +4621,7 @@ async fn handle_peer_connection(
     let mut pending_tx_out = Some(tx_out_tx);
     // The runtime's verdicts on this connection's blocks (PRR-047).
     let (peer_control, mut close_rx) = InboundPeerControl::with_close_receiver();
+    peer_control.set_host_penalty(host_slot.penalty());
     // Blocks served for the peer's `sync_request_message` / `request_message` (PRR-049).
     let sync_server = PeerSyncServer::spawn(
         Arc::clone(&provider),
@@ -4798,11 +4823,12 @@ async fn handle_peer_connection(
                             PeerCloseCause::SyncUnavailable => {}
                             // The sync driver already counted and logged the stall and queued the
                             // range cancel (Spring `sync_timeout` -> `close(true)`, no go_away).
-                            // It advertised blocks it did not serve. Closing alone lets it
-                            // reconnect at once and hold the sync slot again.
-                            PeerCloseCause::SyncTimeout => host_slot.penalize(),
+                            // It advertised blocks it did not serve. Closing alone would let
+                            // it reconnect at once and hold the sync slot again, so the verdict
+                            // also started its host's cooldown (`close_with`).
+                            PeerCloseCause::SyncTimeout => {}
+                            // The verdict already started the host's cooldown (`close_with`).
                             PeerCloseCause::Misbehavior | PeerCloseCause::InvalidRequest => {
-                                host_slot.penalize();
                                 registry.record_misbehavior_disconnect();
                                 tracing::debug!(
                                     "P2P    closing inbound connection {peer_addr} without go_away ({reason:?})"
@@ -4923,6 +4949,9 @@ async fn handle_peer_connection(
         }
         if tag == Some(15) {
             if !topology.receive(&payload) {
+                // Unnegotiated, oversized or malformed. A report over the rate budget is
+                // dropped without closing and is not a strike.
+                host_slot.penalize();
                 registry.record_misbehavior_disconnect();
                 break;
             }
@@ -5230,10 +5259,14 @@ async fn handle_peer_connection(
                         } else {
                             auth.await
                         };
-                        drop(preauth_slot.take());
                         match result {
                             Ok(ordinary) => prefetched = ordinary,
-                            Err(_) => {
+                            Err(err) => {
+                                // The pre-authentication permit is kept until this task ends,
+                                // so the connection stays counted while it is torn down.
+                                if bp::is_auth_misbehavior(&err) {
+                                    host_slot.penalize();
+                                }
                                 send_go_away_best_effort(
                                     &consensus_tx,
                                     GoAwayReason::Authentication,
@@ -5273,6 +5306,9 @@ async fn handle_peer_connection(
                         };
                         established_slot = Some(slot);
                     }
+                    // Released only now that the connection holds an established permit: at
+                    // no point is it counted by neither budget.
+                    drop(preauth_slot.take());
                     reader.max_frame_bytes = config.max_frame_bytes;
                     // Optional prelude interruption keeps partial bytes in FrameReader.
                     reader.deadline = None;
@@ -6457,6 +6493,48 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(n, 0, "nothing may follow the go_away");
         NetMessage::decode_payload(&body).unwrap()
+    }
+
+    /// The runtime reaches its verdict on a block or vote some time after the frame arrived,
+    /// and the peer chooses when its socket closes. A verdict on a connection whose task has
+    /// already ended must still start the host's cooldown; the causes that are not the
+    /// peer's fault must not.
+    #[test]
+    fn a_verdict_after_the_connection_ended_still_cools_the_host() {
+        use crate::p2p_admission::{InboundAdmission, InboundAdmissionConfig, Refusal};
+        type Verdict = fn(&InboundPeerControl) -> bool;
+        let strikes: [Verdict; 3] = [
+            |c| c.disconnect(GoAwayReason::FatalOther),
+            InboundPeerControl::close_invalid_request,
+            InboundPeerControl::close_sync_timeout,
+        ];
+        let benign: [Verdict; 3] = [
+            InboundPeerControl::evict_duplicate,
+            InboundPeerControl::disconnect_lagging,
+            InboundPeerControl::close_sync_unavailable,
+        ];
+        let admission = InboundAdmission::new(InboundAdmissionConfig::default());
+        for (i, (verdict, expect_strike)) in strikes
+            .iter()
+            .map(|v| (v, true))
+            .chain(benign.iter().map(|v| (v, false)))
+            .enumerate()
+        {
+            let host = std::net::IpAddr::from([203, 0, 113, i as u8 + 1]);
+            let slot = admission.admit(host).expect("fresh host");
+            let (control, close_rx) = InboundPeerControl::with_close_receiver();
+            control.set_host_penalty(slot.penalty());
+            // The connection task is gone: its receiver and its slot are dropped.
+            drop(close_rx);
+            drop(slot);
+            assert!(verdict(&control), "first close request");
+            assert!(!verdict(&control), "second close request");
+            assert_eq!(
+                admission.admit(host).err(),
+                expect_strike.then_some(Refusal::CoolingDown),
+                "verdict {i}"
+            );
+        }
     }
 
     /// `true` when the listener closed a fresh connection without reading anything from it.
