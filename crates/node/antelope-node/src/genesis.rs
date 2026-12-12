@@ -2009,22 +2009,6 @@ mod tests {
 
     use crate::bootstrap::{SnapshotBootstrapOptions, load_snapshot_bootstrap_with_options};
 
-    fn test_spec() -> ChainSpec {
-        ChainSpec {
-            network: NetworkSpec {
-                name: "test-savanna".to_owned(),
-                chain_id: Checksum256([0x11; 32]),
-            },
-            timing: TimingSpec::ANTELOPE_500MS,
-            identity: IdentitySpec {
-                system_account: Name::from_str("eosio").unwrap(),
-                system_account_prefix: "eosio.".to_owned(),
-                default_key_prefix: "EOS".to_owned(),
-            },
-            extensions: ForkExtensions::default(),
-        }
-    }
-
     #[test]
     fn legacy_checkpoint_resumes_exact_finalized_state_and_replays_reversible_tail() -> Result<()> {
         use antelope_state::{DurabilityMode, MdbxBackend, RedbBackend};
@@ -2134,6 +2118,22 @@ mod tests {
         assert!(db.get_block_state_raw()?.is_none());
         assert!(LegacyReplayState::from_chain_state(spec, &mut db).is_err());
         Ok(())
+    }
+
+    fn test_spec() -> ChainSpec {
+        ChainSpec {
+            network: NetworkSpec {
+                name: "test-savanna".to_owned(),
+                chain_id: Checksum256([0x11; 32]),
+            },
+            timing: TimingSpec::ANTELOPE_500MS,
+            identity: IdentitySpec {
+                system_account: Name::from_str("eosio").unwrap(),
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: ForkExtensions::default(),
+        }
     }
 
     #[test]
