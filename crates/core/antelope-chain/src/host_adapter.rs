@@ -555,7 +555,9 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     inline_actions: Vec<Action>,
     cfa_inline_actions: Vec<Action>,
     scheduled_events: Vec<ScheduledHostEvent>,
+    remaining_net: u64,
     deferred_net_usage: u64,
+    rejected_deferred_net_usage: Option<u64>,
     ram_deltas: RamDeltaList,
     validate_ram_usage: BTreeSet<Name>,
     proposed_schedule: Option<Vec<ProducerAuthority>>,
@@ -636,6 +638,9 @@ pub struct ApplyHostOutputs {
     pub scheduled_events: Vec<ScheduledHostEvent>,
     /// Unrounded NET bytes prepaid for retiring transactions created by `send_deferred`.
     pub deferred_net_usage: u64,
+    /// Attempted cumulative bytes if `send_deferred` hit the transaction's remaining NET.
+    /// Keep this separate from the WASM trap text so block exhaustion cannot be forged.
+    pub rejected_deferred_net_usage: Option<u64>,
     /// Signed RAM deltas emitted by DB mutations in this action.
     pub ram_deltas: RamDeltaList,
     /// Accounts whose RAM quota must be verified at transaction finalize.
@@ -678,6 +683,13 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     #[must_use]
     pub const fn with_enclosing_transaction_id(mut self, id: Checksum256) -> Self {
         self.enclosing_transaction_id = Some(id);
+        self
+    }
+
+    /// Eager NET allowance remaining at entry to this receiver, in unrounded bytes.
+    #[must_use]
+    pub const fn with_remaining_net(mut self, bytes: u64) -> Self {
+        self.remaining_net = bytes;
         self
     }
 
@@ -809,7 +821,9 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             inline_actions: Vec::new(),
             cfa_inline_actions: Vec::new(),
             scheduled_events: Vec::new(),
+            remaining_net: u64::MAX,
             deferred_net_usage: 0,
+            rejected_deferred_net_usage: None,
             ram_deltas: RamDeltaList::new(),
             validate_ram_usage: BTreeSet::new(),
             proposed_schedule: None,
@@ -832,6 +846,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             cfa_inline_actions: self.cfa_inline_actions,
             scheduled_events: self.scheduled_events,
             deferred_net_usage: self.deferred_net_usage,
+            rejected_deferred_net_usage: self.rejected_deferred_net_usage,
             ram_deltas: self.ram_deltas,
             validate_ram_usage: self.validate_ram_usage,
             proposed_schedule: self.proposed_schedule,

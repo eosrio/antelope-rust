@@ -42,6 +42,12 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             .deferred_net_usage
             .checked_add(u64::from(cfg.base_per_transaction_net_usage) + TRANSACTION_ID_NET_USAGE)
             .ok_or_else(|| execution_error("deferred transaction NET usage overflow"))?;
+        // Spring apply_context.cpp:470-474 charges before payer/authority checks
+        // or modifying the generated transaction, even if it would be replaced.
+        if net_usage > self.remaining_net {
+            self.rejected_deferred_net_usage = Some(net_usage);
+            return Err(execution_error("send_deferred exceeds remaining NET"));
+        }
         let delay_us = i64::from(trx.header.delay_sec.0) * 1_000_000;
         if !self.privileged {
             self.authorize_deferred(payer, &trx.actions, delay_us)?;
@@ -97,20 +103,31 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             Some(id) => id,
             None => self.trx.id().map_err(execution_error)?,
         };
-        let mut context = FcWriter::with_capacity(56);
-        context.write_raw(parent_id.as_bytes());
-        context.write_raw(&sender_id.to_le_bytes());
-        context.write_u64(self.receiver.as_u64());
         match trx.transaction_extensions.as_slice() {
-            [] => trx.transaction_extensions.push(Extension {
-                kind: 0,
-                data: context.into_bytes(),
-            }),
-            [ext] if ext.kind == 0 && ext.data == context.as_slice() => {}
+            [] => {
+                let mut context = FcWriter::with_capacity(56);
+                context.write_raw(parent_id.as_bytes());
+                context.write_raw(&sender_id.to_le_bytes());
+                context.write_u64(self.receiver.as_u64());
+                trx.transaction_extensions.push(Extension {
+                    kind: 0,
+                    data: context.into_bytes(),
+                });
+            }
             [ext] if ext.kind == 0 => {
-                return Err(execution_error(
-                    "mismatching deferred transaction generation context",
-                ));
+                // FC unpacks the three fields without requiring EOF. Keep
+                // the original bytes, including any tail, for packing and ID.
+                let mut reader = FcReader::new(&ext.data);
+                let actual_parent = Checksum256::fc_decode(&mut reader).map_err(execution_error)?;
+                let actual_id = u128::fc_decode(&mut reader).map_err(execution_error)?;
+                let actual_sender = Name::fc_decode(&mut reader).map_err(execution_error)?;
+                if (actual_parent, actual_id, actual_sender)
+                    != (parent_id, sender_id, self.receiver)
+                {
+                    return Err(execution_error(
+                        "mismatching deferred transaction generation context",
+                    ));
+                }
             }
             _ => return Err(execution_error("invalid deferred transaction extension")),
         }
@@ -379,6 +396,54 @@ mod tests {
             .get_generated_transaction_by_sender_id(h.receiver.as_u64(), SENDER_ID)
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn generation_context_retains_trailing_bytes_in_child_id() {
+        let mut state = state();
+        let set = features(&[ReplaceDeferred, NoDuplicateDeferredId, RestrictActionToSelf]);
+        let parent = transaction();
+        let mut h = host(&mut state, &set, &parent);
+        let payer = h.receiver;
+        h.send_deferred(SENDER_ID, payer, &parent.to_fc_bytes().unwrap(), false)
+            .unwrap();
+        let original = scheduled(&h);
+        let mut trx = Transaction::fc_decode(&mut FcReader::new(&original.packed_trx)).unwrap();
+        trx.transaction_extensions[0]
+            .data
+            .extend_from_slice(&[0, 0xff, 7]);
+        let packed = trx.to_fc_bytes().unwrap();
+        h.send_deferred(SENDER_ID, payer, &packed, true).unwrap();
+        let stored = scheduled(&h);
+        assert_ne!(stored.trx_id, original.trx_id);
+        assert_eq!(stored.trx_id, trx.id().unwrap().0);
+        assert_eq!(stored.packed_trx, packed);
+    }
+
+    #[test]
+    fn send_checks_cumulative_net_at_current_price_before_payer_and_storage() {
+        let mut state = state();
+        let set = features(&[ReplaceDeferred, NoDuplicateDeferredId, RamRestrictions]);
+        let parent = transaction();
+        let bytes = parent.to_fc_bytes().unwrap();
+        let mut h = host(&mut state, &set, &parent).with_remaining_net(92);
+        h.send_deferred(SENDER_ID, h.receiver, &bytes, false)
+            .unwrap();
+        let original = scheduled(&h);
+
+        // A changed base affects the next charge, but not the original allowance.
+        let mut gp = h.state.get_global_property().unwrap().unwrap();
+        gp.configuration.base_per_transaction_net_usage = 16;
+        h.state.put_global_property(&gp).unwrap();
+        let err = h
+            .send_deferred(SENDER_ID, well_known_name("bob"), &bytes, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("remaining NET"), "{err}");
+        assert_eq!(scheduled(&h), original);
+        let out = h.into_outputs();
+        assert_eq!(out.deferred_net_usage, 45);
+        assert_eq!(out.rejected_deferred_net_usage, Some(93));
+        assert_eq!(out.ram_deltas.as_slice().len(), 1);
     }
 
     #[test]

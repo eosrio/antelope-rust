@@ -87,11 +87,12 @@ use crate::ship::{
 };
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
-    add_transaction_resource_usage, apply_protocol_feature_activations_checked,
-    compute_account_cpu_limit_with_row, process_account_limit_updates,
-    process_block_resource_usage, record_input_transaction, sync_resource_limits_block_parameters,
-    update_producers_authority, validate_and_bill_transaction_resources_cached,
-    validate_referenced_accounts, validate_transaction_expiration, validate_transaction_tapos,
+    add_transaction_resource_usage_with_limits, apply_protocol_feature_activations_checked,
+    compute_account_cpu_limit_with_row, compute_account_net_limit_with_row,
+    process_account_limit_updates, process_block_resource_usage, record_input_transaction,
+    sync_resource_limits_block_parameters, update_producers_authority,
+    validate_and_bill_transaction_resources_cached, validate_referenced_accounts,
+    validate_transaction_expiration, validate_transaction_tapos,
     verify_account_ram_usage_with_pending,
 };
 use crate::trx::{
@@ -1482,6 +1483,18 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     continue;
                 }
 
+                // Spring disallow_transaction_extensions rejects the block.
+                // Expired rows retire above without initializing the deferred
+                // context. No receipt or onerror may mask this failure.
+                if trx.header.expiration != 0 && !trx.transaction_extensions.is_empty() {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "nonzero-expiration deferred transaction {trx_id} has extensions"
+                        ),
+                    });
+                }
+
                 // 7d. Execute deferred body inside nested Level-3 `Transaction` undo session.
                 let mut inner = sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
                 match execute_transaction_body_with_overrides(
@@ -1664,7 +1677,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
 
                         // 7f. Hard-fail path (`controller.cpp:2993-3019`): require receipt
                         //     `HardFail`, bill `cpu_usage_us` to original `trx`'s billed
-                        //     accounts without failing limits, and squash outer GTO removal.
+                        //     accounts, enforce account and block limits, then commit GTO removal.
                         if receipt.header.status != TransactionStatus::HardFail
                             || receipt.header.net_usage_words.0 != 0
                         {
@@ -1682,13 +1695,14 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                             next_features_ref
                                 .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer),
                         );
-                        add_transaction_resource_usage(
+                        add_transaction_resource_usage_with_limits(
                             &mut sched,
                             &billed_accounts,
                             u64::from(receipt.header.cpu_usage_us),
                             0,
                             pending_slot.as_u32(),
                             block_num,
+                            |state, owner| exec_env.rl_limits_cached(state, owner),
                         )?;
                         sched.squash()?;
                         transaction_traces.push(TransactionTrace {
@@ -4000,13 +4014,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             .max_block_cpu_budget_us
             .unwrap_or(u64::from(cfg.max_block_cpu_usage))
             .min(u64::from(cfg.max_block_cpu_usage));
-        let block_net_budget_bytes = cfg.max_block_net_usage;
         // Account for implicit `eosio::onblock`'s billed CPU in remaining block budget (PRR-003).
         let mut used_cpu_us: u64 = onblock_trace
             .as_ref()
             .and_then(|t| t.receipt)
             .map_or(0, |r| u64::from(r.cpu_usage_us));
-        let mut used_net_bytes: u64 = 0;
 
         let mut transaction_receipts: Vec<TransactionReceipt> =
             Vec::with_capacity(req.candidate_transactions.len());
@@ -4096,6 +4108,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 continue;
             }
 
+            let cfg = exec_env.chain_config(&blk)?;
             let net_cfg = NetBillingConfig {
                 base_per_transaction_net_usage: cfg.base_per_transaction_net_usage,
                 context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
@@ -4112,15 +4125,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     continue;
                 }
             };
-            let rounded_net = initial_net.div_ceil(8) * 8;
-            if used_net_bytes.saturating_add(rounded_net) > block_net_budget_bytes {
-                rejected_transactions.push(RejectedMempoolTransaction {
-                    trx_id,
-                    reason: "block NET budget exhausted".into(),
-                    permanent: false,
-                });
-                continue;
-            }
             if used_cpu_us.saturating_add(u64::from(cfg.min_transaction_cpu_usage))
                 > block_cpu_budget_us
             {
@@ -4150,29 +4154,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 req.production_deadline,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits, input_ram_delta)) => {
-                    // A Wasm call may have scheduled more transactions after
-                    // the initial packed-input budget check.
-                    if used_net_bytes.saturating_add(trace.net_usage) > block_net_budget_bytes {
-                        tx_session.undo()?;
-                        exec_env.invalidate_all_caches();
-                        rejected_transactions.push(RejectedMempoolTransaction {
-                            trx_id,
-                            reason: "block NET budget exhausted".into(),
-                            permanent: false,
-                        });
-                        continue;
-                    }
                     let receipt_header = trace.receipt.unwrap_or(TransactionReceiptHeader {
                         status: TransactionStatus::Executed,
                         cpu_usage_us: cfg.min_transaction_cpu_usage,
-                        net_usage_words: bytes_to_net_usage_words(rounded_net),
+                        net_usage_words: bytes_to_net_usage_words(trace.net_usage),
                     });
                     tx_session.squash()?;
                     exec_env.merge_pending_limits(tx_pending_limits);
                     block_proposals.merge_from(proposals);
                     used_cpu_us =
                         used_cpu_us.saturating_add(u64::from(receipt_header.cpu_usage_us));
-                    used_net_bytes = used_net_bytes.saturating_add(trace.net_usage);
                     total_actions_executed =
                         total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                     block_action_receipt_digests.extend(digests.savanna);
@@ -4752,6 +4743,8 @@ struct BlockExecEnv<'a> {
     allow_modern_profile: bool,
     legacy_producer_proposals: Option<std::cell::Cell<bool>>,
     cached_global_props: std::cell::RefCell<Option<(ChainConfig, WasmConfig)>>,
+    // Snapshots without resource-limit rows still need one shared block budget.
+    fallback_block_net: std::cell::Cell<Option<u64>>,
     cached_rl_config:
         std::cell::RefCell<Option<Option<antelope_state::types::ResourceLimitsConfigRow>>>,
     cached_rl_limits:
@@ -4855,6 +4848,7 @@ impl<'a> BlockExecEnv<'a> {
             allow_modern_profile,
             legacy_producer_proposals: None,
             cached_global_props: std::cell::RefCell::new(None),
+            fallback_block_net: std::cell::Cell::new(None),
             cached_rl_config: std::cell::RefCell::new(None),
             cached_rl_limits: std::cell::RefCell::new(HashMap::new()),
             block_pending_limits: std::cell::RefCell::new(BTreeMap::new()),
@@ -5487,6 +5481,116 @@ impl From<ChainError> for TxExecError {
 impl From<antelope_state::StateError> for TxExecError {
     fn from(err: antelope_state::StateError) -> Self {
         Self::NonDeterministic(ChainError::from(err))
+    }
+}
+
+/// Spring transaction_context::init fixes the objective NET limits before
+/// actions run. Only the eager check includes account leeway. Finalization
+/// recomputes account capacity after any resource-limit changes.
+struct TransactionNetUsage {
+    used: u64,
+    eager_limit: u64,
+    due_to_block: bool,
+}
+
+impl TransactionNetUsage {
+    fn new<B: FinalizedBackend>(
+        state: &ChainState<B>,
+        env: &BlockExecEnv<'_>,
+        cfg: &ChainConfig,
+        trx: &Transaction,
+        read_only: bool,
+    ) -> Result<Self, ChainError> {
+        let rl_state = state.get_resource_limits_state()?;
+        let block_remaining = match (rl_state, env.rl_config(state)?) {
+            (Some(rls), Some(rc)) => rc
+                .net_limit_parameters
+                .max
+                .saturating_sub(rls.pending_net_usage),
+            _ => {
+                let remaining = env
+                    .fallback_block_net
+                    .get()
+                    .unwrap_or(cfg.max_block_net_usage);
+                env.fallback_block_net.set(Some(remaining));
+                remaining
+            }
+        };
+        let mut transaction_limit = if read_only {
+            u64::MAX
+        } else {
+            u64::from(cfg.max_transaction_net_usage)
+        };
+        if trx.header.max_net_usage_words.0 != 0 {
+            transaction_limit =
+                transaction_limit.min(u64::from(trx.header.max_net_usage_words.0) * 8);
+        }
+        let mut account_limit = u64::MAX;
+        if !read_only && rl_state.is_some_and(|s| s.total_net_weight != 0) {
+            let only_first = env
+                .features
+                .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer);
+            for auth in trx.actions.iter().flat_map(|a| &a.authorization) {
+                let limits = env.rl_limits_cached(state, auth.actor.as_u64())?;
+                if let Some(available) = compute_account_net_limit_with_row(
+                    state,
+                    auth.actor,
+                    limits,
+                    env.pending_slot.as_u32(),
+                    env.block_num,
+                )? {
+                    account_limit = account_limit.min(available);
+                }
+                if only_first {
+                    break;
+                }
+            }
+        }
+        let account_limit = account_limit.saturating_add(u64::from(cfg.net_usage_leeway));
+        // Chain/header caps win ties with the block limit. Account + leeway
+        // must be strictly smaller to change the error class (Spring:132-201).
+        let due_to_block = block_remaining < transaction_limit && block_remaining <= account_limit;
+        let eager_limit = block_remaining.min(transaction_limit).min(account_limit) / 8 * 8;
+        Ok(Self {
+            used: 0,
+            eager_limit,
+            due_to_block,
+        })
+    }
+
+    fn remaining(&self) -> u64 {
+        self.eager_limit - self.used
+    }
+
+    fn charge(
+        &mut self,
+        bytes: u64,
+        block_num: u32,
+        billing_mode: &TxCpuBillingMode<'_>,
+    ) -> Result<(), TxExecError> {
+        if bytes > self.remaining() {
+            let limit = self.eager_limit;
+            let attempted = self.used.saturating_add(bytes);
+            let reason = if self.due_to_block {
+                format!("block NET budget exhausted ({attempted} bytes > {limit} bytes)")
+            } else {
+                format!(
+                    "transaction net usage ({attempted} bytes) exceeds objective limit ({limit} bytes)"
+                )
+            };
+            let err = ChainError::ValidationFailed { block_num, reason };
+            // Subjective block exhaustion must bypass both scheduled failure
+            // handlers. The implicit onblock call has its own rejection rules.
+            return Err(
+                if self.due_to_block && !matches!(billing_mode, TxCpuBillingMode::ImplicitOnblock) {
+                    TxExecError::TransientBudget(err)
+                } else {
+                    TxExecError::Permanent(err)
+                },
+            );
+        }
+        self.used += bytes;
+        Ok(())
     }
 }
 
@@ -6127,13 +6231,6 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     };
     let publication_time_us = publication_time_us_override.unwrap_or(env.pending_block_time_us);
 
-    if is_scheduled && trx.header.expiration != 0 && !trx.transaction_extensions.is_empty() {
-        return Err(ChainError::ValidationFailed {
-            block_num: env.block_num,
-            reason: "nonzero-expiration deferred transaction has extensions".into(),
-        }
-        .into());
-    }
     let delayed = !is_implicit && !is_scheduled && trx.header.delay_sec.0 != 0;
     // Spring executes context-free actions once, on input. On retirement
     // only the ordinary actions run, regardless of the original delay_sec.
@@ -6143,7 +6240,9 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         trx.context_free_actions.len()
     };
     let act_len = if delayed { 0 } else { trx.actions.len() };
-    let mut net_usage = initial_net_usage;
+    let initial_cfg = env.chain_config(state)?;
+    let mut net_usage = TransactionNetUsage::new(state, env, &initial_cfg, trx, read_only)?;
+    net_usage.charge(initial_net_usage, env.block_num, &billing_mode)?;
     let top_level_count = cfa_len.saturating_add(act_len);
     // Spring `transaction_context::exec` (`transaction_context.cpp:347-383`, PRR-020):
     // pre-schedule ALL context-free actions (1..=C) and ALL top-level actions (C+1..=C+A)
@@ -6253,7 +6352,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         }
     }
 
-    let rounded_net_usage = net_usage.div_ceil(8) * 8;
+    let rounded_net_usage = net_usage.used.div_ceil(8) * 8;
     let input_status = if delayed {
         TransactionStatus::Delayed
     } else {
@@ -6404,7 +6503,9 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     };
 
     if should_bill && !read_only {
-        let cfg = env.chain_config(state)?;
+        let mut cfg = env.chain_config(state)?;
+        cfg.max_block_net_usage = initial_cfg.max_block_net_usage;
+        cfg.max_transaction_net_usage = initial_cfg.max_transaction_net_usage;
         let rl_cfg = env.rl_config(state)?;
         let get_effective_limits = |st: &ChainState<B>, owner: u64| {
             if let Some(&row) = tx_pending_limits.get(&owner) {
@@ -6458,6 +6559,10 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                 env.block_num,
             )?;
         }
+        if let Some(remaining) = env.fallback_block_net.get() {
+            env.fallback_block_net
+                .set(Some(remaining - rounded_net_usage));
+        }
     }
 
     let ordered_traces: Vec<ActionTrace> = action_traces.into_iter().flatten().collect();
@@ -6510,6 +6615,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     cfg: &antelope_state::types::ChainConfig,
     trx: &Transaction,
     packed_trx_id: Option<Checksum256>,
+    remaining_net: u64,
     context_free_data: &[Vec<u8>],
     act: &Action,
     cur_receiver: Name,
@@ -6561,6 +6667,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             already_notified: BTreeSet::new(),
         },
     )
+    .with_remaining_net(remaining_net)
     .with_num_supported_key_types(num_key_types)
     .with_legacy_producer_proposals(
         env.legacy_producer_proposals
@@ -6625,7 +6732,7 @@ fn execute_action_tree<B: FinalizedBackend>(
     receipt_digests: &mut ActionReceiptDigests,
     validate_ram_usage: &mut BTreeSet<Name>,
     proposals: &mut TxPolicyProposals,
-    net_usage: &mut u64,
+    net_usage: &mut TransactionNetUsage,
     tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
 ) -> Result<(), TxExecError> {
     // Spring uses packed_trx.id() for the generation context. A legacy
@@ -6980,6 +7087,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     &cfg,
                     trx,
                     packed_trx_id,
+                    net_usage.remaining(),
                     context_free_data,
                     act,
                     cur_receiver,
@@ -7087,6 +7195,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     &cfg,
                     trx,
                     packed_trx_id,
+                    net_usage.remaining(),
                     context_free_data,
                     act,
                     cur_receiver,
@@ -7126,6 +7235,15 @@ fn execute_action_tree<B: FinalizedBackend>(
                 env.invalidate_whitelisted_intrinsics();
             }
 
+            // Check the attempted charge even on a WASM trap, before deciding
+            // whether a scheduled body may invoke onerror or become HardFail.
+            net_usage.charge(
+                outputs
+                    .rejected_deferred_net_usage
+                    .unwrap_or(outputs.deferred_net_usage),
+                env.block_num,
+                billing_mode,
+            )?;
             match exec_res {
                 ExecutionOutcome::Completed | ExecutionOutcome::Exited { .. } => {}
                 ExecutionOutcome::Trapped(antelope_wasm_engine::TrapKind::DeadlineExceeded) => {
@@ -7150,12 +7268,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                 }
             }
 
-            *net_usage = net_usage
-                .checked_add(outputs.deferred_net_usage)
-                .ok_or_else(|| ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: "deferred transaction NET overflow".into(),
-                })?;
             return_value = outputs.return_value;
             console = outputs.console;
             for entry in outputs.ram_deltas.as_slice() {

@@ -1154,18 +1154,19 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             });
         }
     }
-    add_transaction_resource_usage(
+    add_transaction_resource_usage_with_limits(
         state,
         billed_accounts,
         billed_cpu_us,
         rounded_net_usage,
         pending_slot,
         block_num,
+        get_rl_limits,
     )
 }
 
-/// Decays and bills CPU/NET usage for `billed_accounts` and accumulates block pending usage
-/// (`resource_limits.cpp:138-219`).
+/// Decays and bills CPU/NET with the committed account weights and enforces both
+/// account and block limits (Spring `resource_limits.cpp:150-219`).
 pub fn add_transaction_resource_usage<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     billed_accounts: &[Name],
@@ -1174,9 +1175,38 @@ pub fn add_transaction_resource_usage<B: FinalizedBackend>(
     time_slot: u32,
     block_num: u32,
 ) -> Result<(), ChainError> {
+    add_transaction_resource_usage_with_limits(
+        state,
+        billed_accounts,
+        cpu_usage_us,
+        net_usage_bytes,
+        time_slot,
+        block_num,
+        |st, owner| Ok(st.get_resource_limits(owner)?),
+    )
+}
+
+/// Spring bills HardFail receipts directly via `add_transaction_usage` after
+/// undoing the body and handler. Use pending-first weights from the surviving
+/// block state and the receipt's explicit CPU, without a producer-side clamp.
+pub(crate) fn add_transaction_resource_usage_with_limits<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    billed_accounts: &[Name],
+    cpu_usage_us: u64,
+    net_usage_bytes: u64,
+    time_slot: u32,
+    block_num: u32,
+    mut get_limits: impl FnMut(
+        &ChainState<B>,
+        u64,
+    )
+        -> Result<Option<antelope_state::types::ResourceLimitsRow>, ChainError>,
+) -> Result<(), ChainError> {
     let Some(cfg) = state.get_resource_limits_config()? else {
         return Ok(());
     };
+    let mut limits_state = state.get_resource_limits_state()?;
+    let mut updated = Vec::with_capacity(billed_accounts.len());
     for &acct in billed_accounts {
         let Some(mut usage) = state.get_resource_usage(acct.as_u64())? else {
             continue;
@@ -1195,12 +1225,84 @@ pub fn add_transaction_resource_usage<B: FinalizedBackend>(
             cfg.account_cpu_usage_average_window,
             block_num,
         )?;
-        state.put_resource_usage(&usage)?;
+        if let Some(rls) = &limits_state
+            && let Some(limits) = get_limits(state, acct.as_u64())?
+        {
+            // add_transaction_usage floors the updated usage. The earlier
+            // get_account_*_limit_ex queries round up the previous usage instead.
+            let check_window = |resource: &str,
+                                value_ex: u64,
+                                window: u32,
+                                weight: i64,
+                                total: u64,
+                                virtual_limit: u64| {
+                if weight < 0 || total == 0 {
+                    return Ok(());
+                }
+                let window = u128::from(window);
+                let used = u128::from(value_ex) * window / u128::from(RATE_LIMITING_PRECISION);
+                let capacity = u128::from(virtual_limit) * window;
+                let allowed = capacity.wrapping_mul(weight as u128) / u128::from(total);
+                if used > allowed {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "account {acct} {resource} usage in window ({used}) exceeds limit ({allowed})"
+                        ),
+                    });
+                }
+                Ok(())
+            };
+            check_window(
+                "CPU",
+                usage.cpu_usage.value_ex,
+                cfg.account_cpu_usage_average_window,
+                limits.cpu_weight,
+                rls.total_cpu_weight,
+                rls.virtual_cpu_limit,
+            )?;
+            check_window(
+                "NET",
+                usage.net_usage.value_ex,
+                cfg.account_net_usage_average_window,
+                limits.net_weight,
+                rls.total_net_weight,
+                rls.virtual_net_limit,
+            )?;
+        }
+        updated.push(usage);
     }
 
-    if let Some(mut rls) = state.get_resource_limits_state()? {
-        rls.pending_cpu_usage = rls.pending_cpu_usage.saturating_add(cpu_usage_us);
-        rls.pending_net_usage = rls.pending_net_usage.saturating_add(net_usage_bytes);
+    if let Some(rls) = &mut limits_state {
+        let charge_block = |resource: &str, pending: u64, charge: u64, max: u64| {
+            pending
+                .checked_add(charge)
+                .filter(|&usage| usage <= max)
+                .ok_or_else(|| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "block {resource} usage ({pending} + {charge}) exceeds limit ({max})"
+                    ),
+                })
+        };
+        rls.pending_cpu_usage = charge_block(
+            "CPU",
+            rls.pending_cpu_usage,
+            cpu_usage_us,
+            cfg.cpu_limit_parameters.max,
+        )?;
+        rls.pending_net_usage = charge_block(
+            "NET",
+            rls.pending_net_usage,
+            net_usage_bytes,
+            cfg.net_limit_parameters.max,
+        )?;
+    }
+    // An over-budget receipt must leave all payer rows and block counters intact.
+    for usage in updated {
+        state.put_resource_usage(&usage)?;
+    }
+    if let Some(rls) = limits_state {
         state.put_resource_limits_state(&rls)?;
     }
     Ok(())
@@ -2249,6 +2351,131 @@ mod tests {
         assert_eq!(rls.pending_net_usage, 0);
         assert!(rls.virtual_cpu_limit > 200_000);
         assert!(rls.virtual_net_limit > 1_048_576);
+    }
+
+    fn hard_fail_state() -> ChainState<antelope_state::MemBackend> {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let parameters = ElasticLimitParameters {
+            max: 20,
+            ..Default::default()
+        };
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: parameters,
+                net_limit_parameters: parameters,
+                account_cpu_usage_average_window: 3,
+                account_net_usage_average_window: 3,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow {
+                pending_cpu_usage: 3,
+                total_cpu_weight: 3,
+                total_net_weight: 3,
+                virtual_cpu_limit: 10,
+                virtual_net_limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        for (account, weight) in [("alice", -1), ("bob", 1)] {
+            let owner = well_known_name(account).as_u64();
+            state
+                .put_resource_limits(&ResourceLimitsRow {
+                    owner,
+                    net_weight: weight,
+                    cpu_weight: weight,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+            state
+                .put_resource_usage(&ResourceUsageRow {
+                    owner,
+                    net_usage: Default::default(),
+                    cpu_usage: Default::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn hard_fail_checks_updated_account_window_and_bills_the_block_once() {
+        let mut state = hard_fail_state();
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let accounts = &[alice, bob];
+        // Bob can spend 10 us in three slots. His first 1 us charge rounds up
+        // to 333334 in value_ex. The post-charge check still permits 9 more.
+        add_transaction_resource_usage(&mut state, accounts, 1, 0, 10, 5).unwrap();
+        assert_eq!(
+            compute_account_cpu_limit(&state, bob, 10, 5).unwrap(),
+            Some(8)
+        );
+        add_transaction_resource_usage(&mut state, accounts, 9, 0, 10, 5).unwrap();
+        let before = state.get_resource_limits_state().unwrap().unwrap();
+        assert_eq!(before.pending_cpu_usage, 13);
+        let err = add_transaction_resource_usage(&mut state, accounts, 1, 0, 10, 5).unwrap_err();
+        assert!(err.to_string().contains("account bob CPU"));
+        assert_eq!(state.get_resource_limits_state().unwrap(), Some(before));
+        for account in accounts {
+            let usage = state.get_resource_usage(account.as_u64()).unwrap().unwrap();
+            assert_eq!(usage.cpu_usage.consumed, 10);
+        }
+        // One slot of decay leaves 6 us charged in the window.
+        add_transaction_resource_usage(&mut state, accounts, 4, 0, 11, 6).unwrap();
+    }
+
+    #[test]
+    fn hard_fail_applies_pending_weights_even_with_zero_net_charge() {
+        let mut state = hard_fail_state();
+        let alice = well_known_name("alice");
+        add_transaction_resource_usage(&mut state, &[alice], 1, 1, 10, 5).unwrap();
+        let before = state.get_resource_usage(alice.as_u64()).unwrap();
+        let limits = state.get_resource_limits(alice.as_u64()).unwrap().unwrap();
+        for (resource, cpu_weight, net_weight) in [("CPU", 0, -1), ("NET", -1, 0)] {
+            let pending = ResourceLimitsRow {
+                cpu_weight,
+                net_weight,
+                ..limits
+            };
+            let err = add_transaction_resource_usage_with_limits(
+                &mut state,
+                &[alice],
+                1,
+                0,
+                10,
+                5,
+                |_, _| Ok(Some(pending)),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("account alice {resource}"))
+            );
+            assert_eq!(state.get_resource_usage(alice.as_u64()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn hard_fail_enforces_remaining_block_cpu_even_for_unlimited_payers() {
+        let mut state = hard_fail_state();
+        let alice = well_known_name("alice");
+        let before = state.get_resource_limits_state().unwrap();
+        let err = add_transaction_resource_usage(&mut state, &[alice], 18, 0, 10, 5).unwrap_err();
+        assert!(err.to_string().contains("block CPU"));
+        assert_eq!(state.get_resource_limits_state().unwrap(), before);
+        let usage = state.get_resource_usage(alice.as_u64()).unwrap().unwrap();
+        assert_eq!(usage.cpu_usage, UsageAccumulator::default());
+        add_transaction_resource_usage(&mut state, &[alice], 17, 0, 10, 5).unwrap();
+        assert_eq!(
+            state
+                .get_resource_limits_state()
+                .unwrap()
+                .unwrap()
+                .pending_cpu_usage,
+            20
+        );
     }
 
     #[test]

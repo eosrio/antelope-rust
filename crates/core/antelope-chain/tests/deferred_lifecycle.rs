@@ -155,9 +155,13 @@ fn genesis_state(state: &mut ChainState<MemBackend>) {
 }
 
 fn chain() -> Controller {
+    chain_with_contract(CONTRACT)
+}
+
+fn chain_with_contract(contract: &str) -> Controller {
     let mut state = ChainState::new_in_memory(ReversibleLimits::default());
     genesis_state(&mut state);
-    let code = wat::parse_str(CONTRACT).unwrap();
+    let code = wat::parse_str(contract).unwrap();
     let hash = sha256(&code).0;
     state
         .put_code(&CodeRow {
@@ -835,4 +839,247 @@ fn canceldelay_requires_original_authorizer_and_refunds_delayed_input() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn forbidden_legacy_extensions_reject_the_block_except_when_retired_expired() {
+    let mut trx = delayed();
+    trx.header.expiration = 1;
+    trx.transaction_extensions
+        .push(antelope_primitives::Extension {
+            kind: 0,
+            data: vec![0; 56],
+        });
+    let id = trx.id().unwrap();
+    let payer = n("bob");
+    let pending = TIMING.slot_to_timestamp_us(BlockSlot(105)).unwrap();
+    for expired in [false, true] {
+        let mut c = chain();
+        let row = GeneratedTransactionRow {
+            trx_id: id.0,
+            sender: 0,
+            sender_id: u128::from_le_bytes(id.0[16..].try_into().unwrap()),
+            payer: payer.as_u64(),
+            published: pending - 2_000_000,
+            delay_until: pending - 1,
+            expiration: if expired { pending - 1 } else { pending + 1 },
+            packed_trx: trx.to_fc_bytes().unwrap(),
+        };
+        let cost = ROW_RAM + row.packed_trx.len() as u64;
+        let mut usage = c.state().get_resource_usage(row.payer).unwrap().unwrap();
+        usage.ram_usage += cost;
+        c.state_mut().put_resource_usage(&usage).unwrap();
+        c.state_mut().put_generated_transaction(&row).unwrap();
+        if expired {
+            replay(&mut c, 105, scheduled(id, TransactionStatus::Expired, 0)).unwrap();
+            assert_eq!(ram(&c, payer), 0);
+        } else {
+            let err =
+                replay(&mut c, 105, scheduled(id, TransactionStatus::HardFail, 0)).unwrap_err();
+            assert!(err.to_string().contains("nonzero-expiration"), "{err}");
+            assert_eq!(ram(&c, payer), cost);
+            assert_eq!(
+                c.state().get_generated_transaction(&id.0).unwrap(),
+                Some(row)
+            );
+        }
+    }
+}
+
+fn set_block_net_remaining(c: &mut Controller, remaining: u64) {
+    use antelope_state::types::{
+        ElasticLimitParameters, ResourceLimitsConfigRow, ResourceLimitsStateRow,
+    };
+
+    c.state_mut()
+        .put_resource_limits_config(&ResourceLimitsConfigRow {
+            cpu_limit_parameters: ElasticLimitParameters {
+                max: 200_000,
+                ..Default::default()
+            },
+            net_limit_parameters: ElasticLimitParameters {
+                max: 1_048_576,
+                ..Default::default()
+            },
+            account_cpu_usage_average_window: 120,
+            account_net_usage_average_window: 120,
+        })
+        .unwrap();
+    c.state_mut()
+        .put_resource_limits_state(&ResourceLimitsStateRow {
+            pending_net_usage: 1_048_576 - remaining,
+            virtual_net_limit: 1_048_576,
+            virtual_cpu_limit: 200_000,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn producer_checks_cumulative_sends_before_duplicate_id_and_classifies_the_tightest_limit() {
+    for limited_by_block in [true, false] {
+        let mut c = chain();
+        let alice = n("alice");
+        let send_twice = Transaction {
+            actions: vec![send(alice, false), send(alice, false)],
+            ..Default::default()
+        };
+        let input = sign(&c, send_twice);
+        // One send fits, but the next send must stop before duplicate-ID lookup.
+        let cap = input_words(&input, true).0 * 8;
+        set_block_net_remaining(&mut c, u64::from(cap));
+        if !limited_by_block {
+            // A transaction cap equal to remaining block space wins the tie.
+            let mut gp = c.state().get_global_property().unwrap().unwrap();
+            gp.configuration.max_transaction_net_usage = cap;
+            c.state_mut().put_global_property(&gp).unwrap();
+        }
+        let id = input.id().unwrap();
+        let block = produce(&mut c, vec![input]);
+        assert_eq!(block.rejected_transactions.len(), 1);
+        let failure = &block.rejected_transactions[0];
+        assert_eq!(failure.permanent, !limited_by_block, "{failure:?}");
+        let reason = if limited_by_block {
+            "block NET budget"
+        } else {
+            "transaction net usage"
+        };
+        assert!(failure.reason.contains(reason), "{failure:?}");
+        assert!(pending(&c).is_none());
+        assert_eq!(ram(&c, alice), 0);
+        assert!(c.state().get_transaction(&id.0).unwrap().is_none());
+    }
+}
+
+fn seed_net_parent(c: &mut Controller, sender: Name, trx: Transaction) -> GeneratedTransactionRow {
+    let now = TIMING.slot_to_timestamp_us(BlockSlot(105)).unwrap();
+    let row = GeneratedTransactionRow {
+        trx_id: trx.id().unwrap().0,
+        sender: sender.as_u64(),
+        sender_id: 77,
+        payer: n("bob").as_u64(),
+        published: now - 5_000_000,
+        delay_until: now - 1,
+        expiration: now + 1,
+        packed_trx: trx.to_fc_bytes().unwrap(),
+    };
+    let mut usage = c.state().get_resource_usage(row.payer).unwrap().unwrap();
+    usage.ram_usage += ROW_RAM + row.packed_trx.len() as u64;
+    c.state_mut().put_resource_usage(&usage).unwrap();
+    c.state_mut().put_generated_transaction(&row).unwrap();
+    row
+}
+
+#[test]
+fn scheduled_block_net_exhaustion_cannot_be_retired_as_hard_fail_or_soft_fail() {
+    for (sender, status) in [
+        (Name::EMPTY, TransactionStatus::HardFail),
+        (n("bob"), TransactionStatus::SoftFail),
+    ] {
+        let mut c = chain();
+        let mut parent = delayed();
+        parent.actions = vec![send(n("bob"), false); 2];
+        let row = seed_net_parent(&mut c, sender, parent);
+        let before = ram(&c, n("bob"));
+        // The second send crosses the rounded-down eager cap and would
+        // otherwise hit the duplicate sender ID, allowing a failed receipt.
+        set_block_net_remaining(&mut c, 87);
+        let receipt = scheduled(Checksum256(row.trx_id), status, 0);
+        let err = replay(&mut c, 105, receipt).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("block NET budget exhausted (88 bytes > 80 bytes)"),
+            "{err}"
+        );
+        assert_eq!(ram(&c, n("bob")), before);
+        assert!(pending(&c).is_none());
+        assert_eq!(
+            c.state().get_generated_transaction(&row.trx_id).unwrap(),
+            Some(row)
+        );
+    }
+}
+
+#[test]
+fn onerror_send_exhausting_block_net_must_reject_the_block() {
+    // The original receiver traps. The onerror notification schedules a child.
+    let body = send(n("alice"), false);
+    let child = &body.data[28..];
+    let payload = child
+        .iter()
+        .map(|byte| format!("\\{byte:02x}"))
+        .collect::<String>();
+    let contract = format!(
+        r#"(module
+      (import "env" "send_deferred" (func $send (param i32 i64 i32 i32 i32)))
+      (memory 1)
+      (data (i32.const 16) "{payload}")
+      (func (export "apply") (param i64 i64 i64)
+        (if (i64.eq (local.get 0) (local.get 1)) (then unreachable))
+        (call $send (i32.const 128) (local.get 0) (i32.const 16) (i32.const {}) (i32.const 0))))"#,
+        child.len()
+    );
+    let mut c = chain_with_contract(&contract);
+    let row = seed_net_parent(
+        &mut c,
+        n("alice"),
+        Transaction {
+            actions: vec![body],
+            ..Default::default()
+        },
+    );
+    set_block_net_remaining(&mut c, 44);
+    let id = Checksum256(row.trx_id);
+    let err = replay(&mut c, 105, scheduled(id, TransactionStatus::HardFail, 0)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("block NET budget exhausted (44 bytes > 40 bytes)"),
+        "{err}"
+    );
+    assert_eq!(
+        c.state().get_generated_transaction(&row.trx_id).unwrap(),
+        Some(row)
+    );
+    assert_eq!(ram(&c, n("alice")), 0);
+
+    set_block_net_remaining(&mut c, 48);
+    replay(&mut c, 105, scheduled(id, TransactionStatus::SoftFail, 6)).unwrap();
+    assert!(ram(&c, n("alice")) > ROW_RAM);
+}
+
+#[test]
+fn header_wins_block_net_tie_but_account_leeway_must_be_strictly_lower() {
+    // Bob has zero available NET. Only the leeway is available at send time.
+    for (header_words, leeway, block_exhausted) in [(5, 40, false), (0, 39, false), (0, 40, true)] {
+        let mut c = chain();
+        let bob = n("bob");
+        set_block_net_remaining(&mut c, 40);
+        let mut gp = c.state().get_global_property().unwrap().unwrap();
+        gp.configuration.net_usage_leeway = leeway;
+        c.state_mut().put_global_property(&gp).unwrap();
+        let mut limits = c
+            .state()
+            .get_resource_limits(bob.as_u64())
+            .unwrap()
+            .unwrap();
+        limits.net_weight = 0;
+        c.state_mut().put_resource_limits(&limits).unwrap();
+        let mut resources = c.state().get_resource_limits_state().unwrap().unwrap();
+        resources.total_net_weight = 1;
+        c.state_mut().put_resource_limits_state(&resources).unwrap();
+        let mut parent = delayed();
+        parent.header.max_net_usage_words = VarUint32(header_words);
+        parent.actions = vec![send(bob, false)];
+        let row = seed_net_parent(&mut c, Name::EMPTY, parent);
+        let receipt = scheduled(Checksum256(row.trx_id), TransactionStatus::HardFail, 0);
+        let result = replay(&mut c, 105, receipt);
+        if block_exhausted {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("block NET budget"), "{err}");
+        } else {
+            let detail = result.unwrap();
+            let err = detail.ship_trace_extras[0].except.as_deref().unwrap();
+            assert!(err.contains("transaction net usage"), "{err}");
+        }
+    }
 }
