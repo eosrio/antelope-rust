@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 // Each lookup pins at most a data/index pair, including handles that have
 // already left the bounded sealed-file caches. Leave headroom for writers.
-pub(super) const MAX_READERS: usize = 16;
+pub(super) const MAX_READERS: usize = 8;
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -14,6 +14,8 @@ pub(super) struct ColdReads {
     active: Mutex<usize>,
     available: Condvar,
     failures: Mutex<Warnings>,
+    #[cfg(test)]
+    pub(super) on_wait: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -57,7 +59,14 @@ impl ColdReads {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut count = self
             .available
-            .wait_while(count, |n| *n >= MAX_READERS)
+            .wait_while(count, |n| {
+                let full = *n >= MAX_READERS;
+                #[cfg(test)]
+                if full && let Some(observer) = self.on_wait.get() {
+                    let _ = observer.send(());
+                }
+                full
+            })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *count += 1;
         Permit(self)

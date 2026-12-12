@@ -6322,6 +6322,49 @@ mod tests {
     }
 
     #[test]
+    fn detached_pin_rejects_rewindable_ship_even_on_a_miss() {
+        let tmp = TempDir::new().unwrap();
+        let store = ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::ship_default()).unwrap();
+        assert!(matches!(
+            store.pin_block(1),
+            Err(ZstdSegmentError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn sealed_block_pins_share_cached_pair_until_eviction() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = ZstdSegmentConfig::blocks_default();
+        config.frame_blocks = 2;
+        config.stride = 2;
+        config.max_retained_files = Some(1);
+        let mut store = ZstdSegmentStore::open(tmp.path(), config).unwrap();
+        let append = |store: &mut ZstdSegmentStore, n: u32| {
+            store
+                .append_block(n, fake_block_id(n, 7), &[n as u8], false)
+                .unwrap();
+        };
+        append(&mut store, 1);
+        append(&mut store, 2);
+        let first = store.pin_block(1).unwrap().unwrap();
+        let PinnedSource::Chunk { data, index, .. } = &first.0 else {
+            panic!("expected sealed pair");
+        };
+        let log = Arc::downgrade(data);
+        let idx = Arc::downgrade(index);
+        let second = store.pin_block(2).unwrap().unwrap();
+        // One cached pair plus two pins on the very same handles.
+        assert_eq!((log.strong_count(), idx.strong_count()), (3, 3));
+        assert_eq!(second.id().unwrap(), fake_block_id(2, 7));
+        append(&mut store, 3);
+        append(&mut store, 4);
+        assert!(store.pin_block(1).unwrap().is_none());
+        assert_eq!((log.strong_count(), idx.strong_count()), (1, 1));
+        assert_eq!(first.read(None).unwrap(), Some(vec![1]));
+        assert_eq!((log.strong_count(), idx.strong_count()), (0, 0));
+    }
+
+    #[test]
     fn pinned_zstd_id_miss_skips_raw_and_matching_reads_share_the_chunk_cache() {
         let tmp = TempDir::new().unwrap();
         let mut config = ZstdSegmentConfig::blocks_default();

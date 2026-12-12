@@ -3167,6 +3167,35 @@ mod tests {
     }
 
     #[test]
+    fn sealed_spring_pins_release_cached_pair_on_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = SpringBlockLogConfig::new(tmp.path()).with_chain_id(Checksum256([3; 32]));
+        cfg.stride = 2;
+        cfg.max_retained_files = Some(1);
+        let mut store = SpringBlockLog::open_rw(cfg).unwrap();
+        let chain = make_chain(101, 4);
+        for (n, id, bytes) in &chain[..2] {
+            store.append_raw_with_sync(*n, *id, bytes, false).unwrap();
+        }
+        let first = store.pin_block(101).unwrap().unwrap();
+        let PinnedSpan::Disk(index, _) = &first.span else {
+            panic!("expected a sealed index");
+        };
+        let log = Arc::downgrade(&first.log);
+        let idx = Arc::downgrade(index);
+        let second = store.pin_block(102).unwrap().unwrap();
+        assert_eq!((log.strong_count(), idx.strong_count()), (3, 3));
+        assert_eq!(second.id(102).unwrap(), chain[1].1);
+        for (n, id, bytes) in &chain[2..] {
+            store.append_raw_with_sync(*n, *id, bytes, false).unwrap();
+        }
+        assert!(store.pin_block(101).unwrap().is_none());
+        assert_eq!((log.strong_count(), idx.strong_count()), (1, 1));
+        assert_eq!(first.read(101, None).unwrap().as_ref(), Some(&chain[0].2));
+        assert_eq!((log.strong_count(), idx.strong_count()), (0, 0));
+    }
+
+    #[test]
     fn stride_rotation_archival_pruning_and_120_segment_fd_cap() {
         let genesis = sample_genesis();
         let cid = genesis.compute_chain_id().unwrap();
