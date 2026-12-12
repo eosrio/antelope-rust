@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +33,9 @@ use tokio::task::JoinHandle;
 
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
 use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
+use crate::node_runtime::{
+    MAX_ACTION_PROOF_CACHE_BYTES, MAX_BOOTSTRAP_CACHE_BYTES, MAX_RECENT_BLOCK_CACHE_BYTES,
+};
 use crate::p2p_server::{P2pServerHandle, P2pServerStats, PeerRegistry};
 use crate::ship_server::{ShipArchive, ShipWriterProgress};
 use crate::wormwire::{WormDbDropReason, WormDbSinkStats, WormDbSinkStatsSnapshot};
@@ -474,6 +478,13 @@ pub struct MonitorSnapshot {
     pub inbound_connected_peers: usize,
     pub latency: LatencySummaryView,
     pub wasm_cache: WasmCacheStats,
+    /// Retained payload only, excluding cache bookkeeping. Exported on Prometheus `/metrics`.
+    #[serde(skip_serializing)]
+    pub bootstrap_cache_bytes: usize,
+    #[serde(skip_serializing)]
+    pub action_proof_cache_bytes: usize,
+    #[serde(skip_serializing)]
+    pub recent_block_cache_bytes: usize,
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
     pub savanna_votes: SavannaVotesView,
@@ -677,6 +688,9 @@ pub struct TelemetryHub {
     pub(crate) topology: std::sync::OnceLock<Arc<crate::topology::TopologyService>>,
     init: TelemetryInit,
     inner: Mutex<TelemetryInner>,
+    bootstrap_cache_bytes: AtomicUsize,
+    action_proof_cache_bytes: AtomicUsize,
+    recent_block_cache_bytes: AtomicUsize,
 }
 
 impl TelemetryHub {
@@ -726,6 +740,9 @@ impl TelemetryHub {
             bp_peering: Default::default(),
             topology: Default::default(),
             init,
+            bootstrap_cache_bytes: AtomicUsize::new(0),
+            action_proof_cache_bytes: AtomicUsize::new(0),
+            recent_block_cache_bytes: AtomicUsize::new(0),
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
                 boot_mode_label: init_boot_label,
@@ -801,6 +818,16 @@ impl TelemetryHub {
                 ship_archive: None,
             }),
         })
+    }
+
+    /// Independent gauges: the writer need not take the snapshot mutex or publish cache contents.
+    pub(crate) fn record_cache_bytes(&self, bootstrap: usize, proofs: usize, recent: usize) {
+        self.bootstrap_cache_bytes
+            .store(bootstrap, Ordering::Relaxed);
+        self.action_proof_cache_bytes
+            .store(proofs, Ordering::Relaxed);
+        self.recent_block_cache_bytes
+            .store(recent, Ordering::Relaxed);
     }
 
     /// Records whether local block production is paused by `[producer].max_reversible_blocks`
@@ -1867,6 +1894,9 @@ impl TelemetryHub {
         block_log_last: u32,
     ) -> MonitorSnapshot {
         let now_us = (unix_ms as i64).saturating_mul(1_000);
+        let bootstrap_cache_bytes = self.bootstrap_cache_bytes.load(Ordering::Relaxed);
+        let action_proof_cache_bytes = self.action_proof_cache_bytes.load(Ordering::Relaxed);
+        let recent_block_cache_bytes = self.recent_block_cache_bytes.load(Ordering::Relaxed);
         let g = self
             .inner
             .lock()
@@ -2027,6 +2057,9 @@ impl TelemetryHub {
             inbound_connected_peers,
             latency,
             wasm_cache: g.wasm_cache,
+            bootstrap_cache_bytes,
+            action_proof_cache_bytes,
+            recent_block_cache_bytes,
             storage: StorageView {
                 backend: self.init.backend.to_owned(),
                 state_bytes: g.disk_sizes.state_bytes,
@@ -3216,6 +3249,37 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_fork_tree_rejected_total {}",
         s.fork_tree.rejected_total
     );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_cache_payload_bytes Retained payload bytes by cache (raw bytes for recent blocks), excluding bookkeeping."
+    );
+    let _ = writeln!(out, "# TYPE antelope_cache_payload_bytes gauge");
+    for (cache, bytes) in [
+        ("light_bootstrap", s.bootstrap_cache_bytes),
+        ("action_proof", s.action_proof_cache_bytes),
+        ("recent_block", s.recent_block_cache_bytes),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_cache_payload_bytes{{cache=\"{cache}\"}} {bytes}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_cache_payload_cap_bytes Maximum retained payload bytes by cache."
+    );
+    let _ = writeln!(out, "# TYPE antelope_cache_payload_cap_bytes gauge");
+    for (cache, cap) in [
+        ("light_bootstrap", MAX_BOOTSTRAP_CACHE_BYTES),
+        ("action_proof", MAX_ACTION_PROOF_CACHE_BYTES),
+        ("recent_block", MAX_RECENT_BLOCK_CACHE_BYTES),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_cache_payload_cap_bytes{{cache=\"{cache}\"}} {cap}"
+        );
+    }
 
     let _ = writeln!(
         out,
@@ -4904,6 +4968,28 @@ mod tests {
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn prometheus_cache_payload_gauges_track_eviction_and_caps() {
+        let hub = TelemetryHub::new(test_init());
+        hub.record_cache_bytes(8_192, 4_096, 2_048);
+        hub.record_cache_bytes(512, 0, 1_024);
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_cache_payload_bytes gauge\n"));
+        assert!(prom.contains("# TYPE antelope_cache_payload_cap_bytes gauge\n"));
+        for (cache, bytes, cap) in [
+            ("light_bootstrap", 512, MAX_BOOTSTRAP_CACHE_BYTES),
+            ("action_proof", 0, MAX_ACTION_PROOF_CACHE_BYTES),
+            ("recent_block", 1_024, MAX_RECENT_BLOCK_CACHE_BYTES),
+        ] {
+            assert!(prom.contains(&format!(
+                "antelope_cache_payload_bytes{{cache=\"{cache}\"}} {bytes}\n"
+            )));
+            assert!(prom.contains(&format!(
+                "antelope_cache_payload_cap_bytes{{cache=\"{cache}\"}} {cap}\n"
+            )));
+        }
     }
 
     #[test]
