@@ -288,13 +288,6 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
     ctrl: &mut SavannaChainController<B>,
     output_path: &Path,
 ) -> Result<(Checksum256, u64)> {
-    let parent = output_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed creating snapshot parent dir {}", parent.display()))?;
-
     // When reversible blocks are pending, `apply_block_detailed` / `produce_block` already
     // staged `BlockState(head)` in `live_overlay` while preserving finalized `BlockState(lib)`
     // in the durable backend; only write `BlockState` directly to the backend when `head == lib`.
@@ -306,6 +299,20 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
             .set_block_state_raw(bs_bytes)
             .context("failed persisting v8 block_state prior to atomic snapshot export")?;
     }
+    export_staged_snapshot_v8_atomic(ctrl.state(), output_path)
+}
+
+/// Publish state whose v8 block_state already describes the live overlay.
+pub(crate) fn export_staged_snapshot_v8_atomic<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    output_path: &Path,
+) -> Result<(Checksum256, u64)> {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed creating snapshot parent dir {}", parent.display()))?;
 
     let file_name = output_path
         .file_name()
@@ -315,7 +322,7 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
     let tmp_name = format!(".tmp-{}-{}-{file_name}", std::process::id(), seq);
     let tmp_path = parent.join(tmp_name);
 
-    let export_res = ctrl.state().export_to_v8_snapshot_file(&tmp_path);
+    let export_res = state.export_to_v8_snapshot_file(&tmp_path);
     let summary = match export_res {
         Ok(s) => s,
         Err(e) => {

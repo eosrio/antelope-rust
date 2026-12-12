@@ -1171,6 +1171,7 @@ pub struct LegacyBlockExecutor {
 
 /// Execution commitments for legacy and transitional block validation.
 pub(crate) struct LegacyBlockExecution {
+    pub actions_executed: u32,
     pub legacy_action_mroot: Checksum256,
     pub savanna_action_mroot: Checksum256,
     pub proposed_finalizers: Option<FinalizerPolicy>,
@@ -1255,6 +1256,7 @@ impl LegacyBlockExecutor {
             false,
         )?;
         Ok(LegacyBlockExecution {
+            actions_executed: block_action_receipt_digests.legacy.len() as u32,
             legacy_action_mroot: compute_block_action_mroot(
                 &block_action_receipt_digests.legacy,
                 false,

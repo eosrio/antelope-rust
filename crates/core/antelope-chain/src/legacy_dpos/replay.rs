@@ -47,6 +47,7 @@ pub struct LegacyReplayState {
     spec: Arc<ChainSpec>,
     legacy: LegacyDposState,
     header: BlockHeader,
+    actions_executed: u32,
     features: Arc<FeatureSet>,
     transition: Option<TransitionHead>,
 }
@@ -80,6 +81,7 @@ impl LegacyReplayState {
             spec: Arc::new(spec),
             legacy,
             header,
+            actions_executed: 0,
             features: Arc::new(features),
             transition: None,
         })
@@ -160,9 +162,20 @@ impl LegacyReplayState {
             spec: Arc::new(spec),
             legacy,
             header,
+            actions_executed: 0,
             features: Arc::new(features),
             transition: None,
         })
+    }
+
+    /// Authenticated header at this branch's execution head.
+    pub fn header(&self) -> &BlockHeader {
+        &self.header
+    }
+
+    /// Number of action receipts executed at this head, or zero at the initial anchor.
+    pub fn actions_executed(&self) -> u32 {
+        self.actions_executed
     }
 
     pub fn block_id(&self) -> Checksum256 {
@@ -372,6 +385,7 @@ impl LegacyReplayState {
             spec: Arc::clone(&self.spec),
             legacy,
             header: header.clone(),
+            actions_executed: body.actions_executed,
             features,
             transition,
         })

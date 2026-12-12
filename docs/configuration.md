@@ -38,6 +38,18 @@
 | `allow_insecure_http` | Bool | `false` | CLI `--allow-insecure-http[=true\|false]`. Explicitly allow plain `http://` URLs for `snapshot`. |
 | `abi_serializer_max_time_ms` | Integer (`u64`) | `15` | CLI `--abi-serializer-max-time-ms <MS>`. Per-call ABI (de)serialization deadline in milliseconds for all HTTP API endpoints and Deep API `decode_abi` (Spring `abi-serializer-max-time-ms`; must be `>= 1`, `0` fails startup). |
 
+For a pre-Savanna chain, use `--snapshot` with a trusted **legacy-only Spring v8**
+snapshot, the matching `--spec`, and `--p2p-peer`. The same binary selects the
+legacy DPoS follower from the snapshot, not the network name. Use `mdbx` or `redb`
+to restart without the snapshot. On restart, the node verifies the block log and
+replays saved reversible forks above the durable checkpoint.
+
+This mode follows blocks and exports snapshots. HTTP head mode publishes `get_info`
+and `get_block`; operations requiring the Savanna controller are unavailable.
+Do not configure production, finalizer keys, HA, SHiP, indexing or light proofs.
+The follower rejects transition blocks. To follow after a Savanna upgrade, start
+from a verified post-transition snapshot in a separate data directory.
+
 ### `[node]`
 
 | Key | Type | Default | Description |
