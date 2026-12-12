@@ -1,6 +1,6 @@
 {
   "name": "@eosrio/antelope-light-client",
-  "version": "0.1.0-beta.12",
+  "version": "0.1.0-beta.13",
   "description": "WebAssembly Savanna BFT & Post-Quantum finality light client and action_mroot Merkle proof verifier for Antelope blockchains, anchored to a caller-pinned checkpoint.",
   "license": "MIT",
   "author": "EOS Rio",

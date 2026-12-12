@@ -3,6 +3,29 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.13] - 2026-12-12
+
+SHiP Genesis Block `#1` + Offline Backfill, Spring 1.2.2 P2P Catch-Up Parity, `ModernCryptoV2`, Topology Gossip Phase 2 Encrypted BP Auto-Peering, Quiet Follower `-65%` CPU Optimization, and One-Binary Legacy DPoS / WAX Core (`W1`–`W4`) release of **`antelope-rust`**.
+
+### Highlights
+
+- **SHiP Genesis Block `#1` Emission & Offline Single-Segment Backfill (#28):**
+  - Wires `ShipWriter` through legacy `genesis_replay` so fresh genesis syncs emit contiguous SHiP blocks, action traces, and state deltas from block `#1` through the Savanna handoff (`#85` -> `#86`) with zero gaps or duplicates.
+  - Adds `antelope-node ship backfill --stop-block <N>` so already-synced `native-v2` archives (`ship-86-1000000.{zseg,zidx}`) can regenerate only segment 1 (`ship-1-1000000.{zseg,zidx}`) and swap in place while safely superseding the `#85` full-state sidecar.
+- **P2P Catch-Up Live-Block Gating & Handshake Refresh (#30):**
+  - Matches Spring 1.2.2 `net_plugin` behavior by suppressing unsolicited live `SignedBlock` broadcasts to peers actively draining a sync range or lagging `> 10` blocks behind, preventing Spring `rejected_block ... max violations reached` disconnects while automatically refreshing handshakes and resuming live delivery on catch-up.
+- **One-Binary Legacy DPoS & WAX Core (`W1`–`W4`: #22, #25, #26, #27):**
+  - Ships `specs/wax.toml` and `specs/wax-testnet.toml` plus runtime-gated `env.verify_rsa_sha256_sig` (`custom_intrinsics`, zero per-chain builds).
+  - Adds generic legacy DPoS v8 `bs_l` snapshot restore, durable DPoS checkpoints, persistent legacy DPoS follower (fork choice, rollback, restart, P2P), and full deferred transaction lifecycle (`create`/`replace`/`cancel`/`onerror`/RAM).
+- **`ModernCryptoV2` Host Intrinsics (#21):**
+  - Adds 7 runtime-gated crypto host intrinsics (`ed25519_point_add`, `ed25519_scalar_mult_base`, `ed25519_weighted_sum`, `ed25519_verify_batch`, `secp256k1_point_add`, `secp256k1_weighted_sum`, `bip340_verify`) with unified `0/-1` ABI and Winch -> Wasmi parity.
+- **Topology Gossip Phase 2 — Encrypted BP Auto-Peering (#18):**
+  - Adds opt-in `+bpauth1` encrypted BP auto-peering (`SentryPeeringCert`, `NetMessage 16`, `LivePeerReconciler`) with full Spring `v1.2.2` interop.
+- **Quiet Follower `-65%` CPU Optimization (#23) & Clean Shutdown (#24):**
+  - Eliminates redundant BLS point decompression on quiet followers (cutting 8-peer follower CPU by ~65% with zero validation removed) and joins vote-verification worker threads cleanly on shutdown.
+- **Storage Guide Precision (#29):**
+  - Clarifies `native-v2` 400M-block `.zidx` index sizing (`3.2 GB` vs `100 MB`, `32×`) and labels synthetic `repack` fixtures accurately.
+
 ## [0.1.0-beta.12] - 2026-12-11
 
 Full Block `#1` Plain Spring `genesis.json` -> Savanna Replay, Opt-In `native-blst` BLS12-381 Verification, P2P Topology Gossip Phase 1, Domain 3 Taproot MPC Verification, WebTransport Hot Cert Rotation, and Live Alcor Browser Light-Client Demo Polish release of **`antelope-rust`**.
