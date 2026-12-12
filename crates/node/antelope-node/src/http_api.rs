@@ -4904,6 +4904,15 @@ fn handle_push_transaction(
     Ok((success_status, result))
 }
 
+fn ensure_submission_active(cancel: &AtomicBool) -> Result<(), ApiError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ApiError::Timeout(
+            "Transaction submission cancelled: the request exceeded its deadline".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Executes one transaction given in any `push_transaction` body form and answers
 /// `{transaction_id, processed}`.
 fn push_transaction_result(
@@ -4913,8 +4922,11 @@ fn push_transaction_result(
     read_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Value, ApiError> {
+    ensure_submission_active(cancel)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
     let packed = parse_packed_transaction_params(params, read_only, &mut abi_cache)?;
+    // Packed or hex-only input bypasses the ABI codec's cancellation checks.
+    ensure_submission_active(cancel)?;
     let trace = service.push_transaction(&packed, read_only)?;
     let timing = service.timing_spec();
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
@@ -4937,6 +4949,7 @@ fn handle_push_transactions(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
+    ensure_submission_active(cancel)?;
     require_params_body(body)?;
     let items: Vec<Value> = serde_json::from_slice(body).map_err(|e| {
         ApiError::BadRequest(format!("push_transactions expects a JSON array: {e}"))
@@ -4956,6 +4969,9 @@ fn handle_push_transactions(
                 ))
             })
             .and_then(|params| push_transaction_result(config, service, params, false, cancel));
+        // Cancellation belongs to the entire request. Ordinary per-transaction errors
+        // still occupy their respective slots, including execution timeouts.
+        ensure_submission_active(cancel)?;
         results.push(result.unwrap_or_else(|e| {
             json!({
                 "transaction_id": Checksum256::ZERO.to_string(),
@@ -6180,6 +6196,25 @@ fn parse_signatures_field(
     }
 }
 
+/// Only an omitted header field defaults to zero. Coercing a malformed value to zero
+/// would silently change both the signed bytes and the transaction ID.
+fn transaction_header_uint<T: TryFrom<u64>>(
+    obj: &Map<String, Value>,
+    field: &str,
+) -> Result<T, ApiError> {
+    let value = match obj.get(field) {
+        None => Some(0),
+        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        Some(v) => v.as_u64(),
+    };
+    value.and_then(|v| T::try_from(v).ok()).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "'{field}' must be an unsigned decimal integer in range for {}",
+            std::any::type_name::<T>()
+        ))
+    })
+}
+
 fn parse_transaction_json(
     val: &Value,
     abi_cache: &mut AbiCache<'_>,
@@ -6200,47 +6235,21 @@ fn parse_transaction_json(
             ));
         }
     };
-    let ref_block_num = obj
-        .get("ref_block_num")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let ref_block_num = u16::try_from(ref_block_num)
-        .map_err(|_| ApiError::BadRequest("'ref_block_num' overflows u16".into()))?;
-    let ref_block_prefix = obj
-        .get("ref_block_prefix")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let ref_block_prefix = u32::try_from(ref_block_prefix)
-        .map_err(|_| ApiError::BadRequest("'ref_block_prefix' overflows u32".into()))?;
-    let max_net_usage_words = obj
-        .get("max_net_usage_words")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let max_net_usage_words = u32::try_from(max_net_usage_words)
-        .map_err(|_| ApiError::BadRequest("'max_net_usage_words' overflows u32".into()))?;
-    let max_cpu_usage_ms = obj
-        .get("max_cpu_usage_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let max_cpu_usage_ms = u8::try_from(max_cpu_usage_ms)
-        .map_err(|_| ApiError::BadRequest("'max_cpu_usage_ms' overflows u8".into()))?;
-    let delay_sec = obj.get("delay_sec").and_then(Value::as_u64).unwrap_or(0);
-    let delay_sec = u32::try_from(delay_sec)
-        .map_err(|_| ApiError::BadRequest("'delay_sec' overflows u32".into()))?;
+    let header = TransactionHeader {
+        expiration,
+        ref_block_num: transaction_header_uint(obj, "ref_block_num")?,
+        ref_block_prefix: transaction_header_uint(obj, "ref_block_prefix")?,
+        max_net_usage_words: VarUint32(transaction_header_uint(obj, "max_net_usage_words")?),
+        max_cpu_usage_ms: transaction_header_uint(obj, "max_cpu_usage_ms")?,
+        delay_sec: VarUint32(transaction_header_uint(obj, "delay_sec")?),
+    };
 
     let context_free_actions = parse_actions_array(obj.get("context_free_actions"), abi_cache)?;
     let actions = parse_actions_array(obj.get("actions"), abi_cache)?;
     let transaction_extensions = parse_extensions_opt(obj.get("transaction_extensions"))?;
 
     Ok(Transaction {
-        header: TransactionHeader {
-            expiration,
-            ref_block_num,
-            ref_block_prefix,
-            max_net_usage_words: VarUint32(max_net_usage_words),
-            max_cpu_usage_ms,
-            delay_sec: VarUint32(delay_sec),
-        },
+        header,
         context_free_actions,
         actions,
         transaction_extensions,
@@ -8058,6 +8067,76 @@ mod tests {
     }
 
     #[test]
+    fn get_transaction_id_preserves_decimal_header_strings() {
+        let svc = MockChainService::new();
+        let expected = Transaction {
+            header: TransactionHeader {
+                ref_block_num: 123,
+                ref_block_prefix: u32::MAX,
+                max_net_usage_words: VarUint32(500),
+                max_cpu_usage_ms: u8::MAX,
+                delay_sec: VarUint32(15),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut trx = json!({
+            "ref_block_num": 123, "ref_block_prefix": u32::MAX, "max_net_usage_words": 500,
+            "max_cpu_usage_ms": u8::MAX, "delay_sec": 15,
+        });
+        let route = "/v1/chain/get_transaction_id";
+        let id = json!(expected.id().unwrap().to_string());
+        assert_eq!(post_json(&svc, route, &trx), (200, id.clone()));
+        for value in trx.as_object_mut().unwrap().values_mut() {
+            *value = Value::String(value.to_string());
+        }
+        assert_eq!(post_json(&svc, route, &trx), (200, id));
+    }
+
+    #[test]
+    fn get_transaction_id_rejects_invalid_header_integers() {
+        let svc = MockChainService::new();
+        for (field, invalid) in [
+            (
+                "ref_block_num",
+                json!([
+                    "",
+                    "abc",
+                    "-1",
+                    "1.5",
+                    1.5,
+                    -1,
+                    null,
+                    false,
+                    [],
+                    {},
+                    "65536",
+                    65536
+                ]),
+            ),
+            ("ref_block_prefix", json!(["4294967296"])),
+            ("max_net_usage_words", json!([-1])),
+            ("max_cpu_usage_ms", json!(["256"])),
+            ("delay_sec", json!(["18446744073709551616"])),
+        ] {
+            for value in invalid.as_array().unwrap() {
+                let (status, body) = post_json(
+                    &svc,
+                    "/v1/chain/get_transaction_id",
+                    &json!({(field): value}),
+                );
+                assert_eq!(status, 400, "{field} = {value}: {body}");
+                assert!(
+                    body["error"]["details"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(field)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn push_transactions_reports_each_result_in_order() {
         let svc = MockChainService::new();
         let good = json!({"signatures": [], "transaction": sample_transfer_trx()});
@@ -9064,6 +9143,7 @@ mod prr012_prr045_request_context_tests {
         time_limits: Mutex<Vec<Option<Duration>>>,
         compute_calls: AtomicUsize,
         push_calls: AtomicUsize,
+        cancel_on_push: Option<Arc<AtomicBool>>,
         /// `get_table_rows` waits for its request's cancel flag and records whether it saw it.
         wait_for_cancel: bool,
         saw_cancel: Mutex<Option<bool>>,
@@ -9182,6 +9262,9 @@ mod prr012_prr045_request_context_tests {
             _read_only: bool,
         ) -> Result<TransactionTrace, ApiError> {
             self.push_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(cancel) = &self.cancel_on_push {
+                cancel.store(true, Ordering::Relaxed);
+            }
             Ok(trace())
         }
         fn compute_transaction(
@@ -9311,6 +9394,53 @@ mod prr012_prr045_request_context_tests {
         let remaining = svc.saw_context.lock().unwrap().expect("context deadline");
         assert!(remaining <= Duration::from_millis(150), "{remaining:?}");
         handle.wait_stopped().await.unwrap();
+    }
+
+    #[test]
+    fn cancelled_submissions_never_reach_the_service() {
+        let svc = RecordingService::default();
+        let cfg = HttpApiConfig::default();
+        let trx = json!({"packed_trx": hex::encode(Transaction::default().to_fc_bytes().unwrap())});
+        for (route, body) in [
+            ("/v1/chain/send_transaction2", json!({"transaction": trx})),
+            ("/v1/chain/push_transactions", json!([trx, trx])),
+            ("/v1/chain/push_transactions", json!([])),
+            ("/v1/chain/push_transaction", json!({"actions": []})),
+            ("/v1/chain/send_transaction", trx),
+        ] {
+            let (status, bytes) = dispatch_http_request_with_cancel(
+                &cfg,
+                &svc,
+                "POST",
+                route,
+                &serde_json::to_vec(&body).unwrap(),
+                &AtomicBool::new(true),
+            );
+            assert_eq!(svc.push_calls.load(Ordering::Relaxed), 0, "{route}");
+            assert_eq!(status, 408, "{route}: {}", String::from_utf8_lossy(&bytes));
+            let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.name, "deadline_exception");
+            assert_eq!(err.error.code, 3_080_006);
+        }
+    }
+
+    #[test]
+    fn cancelled_batch_stops_after_the_in_flight_transaction() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let svc = RecordingService {
+            cancel_on_push: Some(Arc::clone(&cancel)),
+            ..Default::default()
+        };
+        let (status, bytes) = dispatch_http_request_with_cancel(
+            &HttpApiConfig::default(),
+            &svc,
+            "POST",
+            "/v1/chain/push_transactions",
+            br#"[{"actions":[]},{"actions":[]}]"#,
+            &cancel,
+        );
+        assert_eq!(svc.push_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(status, 408, "{}", String::from_utf8_lossy(&bytes));
     }
 
     /// Spring registers `compute_transaction` unconditionally (`chain_api_plugin.cpp:156`) and
