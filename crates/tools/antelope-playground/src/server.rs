@@ -51,8 +51,12 @@ use crate::templates::{
 };
 use crate::types::{CompileDiagnostic, CompileRequest, CompiledContract, CompilerFrontend};
 
-/// Embedded zero-dependency Human Mission-Control WebUI (`GET /`).
+/// Embedded playground. The website's fonts are compiled into the same binary.
 pub const PLAYGROUND_UI_HTML: &str = include_str!("ui.html");
+const UI_FONTS: &str = include_str!("../../../../tools/site/assets/fonts.css");
+const DM_SANS: &[u8] = include_bytes!("../../../../tools/site/assets/dm-sans.woff2");
+const INSTRUMENT_SERIF: &[u8] =
+    include_bytes!("../../../../tools/site/assets/instrument-serif.woff2");
 
 /// Request header carrying the per-process API session token required on every `POST`.
 pub const API_TOKEN_HEADER: &str = "X-Playground-Token";
@@ -1797,7 +1801,9 @@ impl HttpAccessPolicy {
             }
         }
 
-        let ui_html = PLAYGROUND_UI_HTML.replace(UI_TOKEN_PLACEHOLDER, &session_token);
+        let ui_html = PLAYGROUND_UI_HTML
+            .replace("/* PLAYGROUND_FONTS */", UI_FONTS)
+            .replace(UI_TOKEN_PLACEHOLDER, &session_token);
         Ok(Self {
             allowed_authorities,
             session_token,
@@ -2197,6 +2203,15 @@ async fn handle_http_connection(
                 true,
             )
             .await?;
+        }
+        ("GET", "/dm-sans.woff2") | ("GET", "/instrument-serif.woff2") => {
+            let font = if req.path == "/dm-sans.woff2" {
+                DM_SANS
+            } else {
+                INSTRUMENT_SERIF
+            };
+            write_http_response(&mut stream, "200 OK", "font/woff2", font, head_only, false)
+                .await?;
         }
         ("GET", "/healthz") => {
             write_json_value(&mut stream, "200 OK", &json!({ "ok": true }), head_only).await?;
