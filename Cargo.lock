@@ -111,6 +111,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "wat",
 ]
 
 [[package]]

@@ -921,6 +921,11 @@ fn apply_unlinkauth<B: FinalizedBackend>(
     Ok(vec![(account, -(BILLABLE_SIZE_PERMISSION_LINK as i64))])
 }
 
+pub(crate) fn delayed_sender_id(id: &Checksum256) -> u128 {
+    // Spring transaction_id_to_sender_id forms uint128(hi = _hash[3], lo = _hash[2]).
+    u128::from_le_bytes(id.as_bytes()[16..].try_into().expect("last 128 bits"))
+}
+
 fn apply_canceldelay<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     act: &Action,
@@ -928,11 +933,26 @@ fn apply_canceldelay<B: FinalizedBackend>(
     let mut r = FcReader::new(&act.data);
     let canceling_auth = PermissionLevel::fc_decode(&mut r)
         .map_err(|e| decode_err(ctx.block_num, "canceldelay", e))?;
-    let _trx_id =
+    let trx_id =
         Checksum256::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "canceldelay", e))?;
     require_actor_auth(act, canceling_auth.actor, ctx.block_num)?;
-    // Post-DISABLE_DEFERRED_TRXS_STAGE_1, cancel_deferred_transaction is a consensus no-op.
-    Ok(Vec::new())
+    if ctx
+        .features
+        .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
+    {
+        return Ok(Vec::new());
+    }
+    // Authorization has checked the original transaction. Only delayed user
+    // inputs have a null sender. Never cancel a contract's generated row.
+    let Some(row) = ctx
+        .state
+        .get_generated_transaction_by_sender_id(0, delayed_sender_id(&trx_id))?
+    else {
+        return Ok(Vec::new());
+    };
+    ctx.state.delete_generated_transaction(&row.trx_id)?;
+    let refund = antelope_state::generated_trx_billable_size(row.packed_trx.len()) as i64;
+    Ok(vec![(Name::from_raw(row.payer), -refund)])
 }
 
 /// Ensures `account_metadata_object::flags` privileged helper constant matches Spring.
@@ -948,6 +968,98 @@ mod tests {
 
     use super::*;
     use crate::state_adapter::chain_authority_to_state;
+
+    #[test]
+    fn canceldelay_refunds_only_delayed_inputs_before_disable_stage_one() {
+        use antelope_state::types::GeneratedTransactionRow;
+        let alice = well_known_name("alice");
+        let eosio = well_known_name("eosio");
+        let id = Checksum256(std::array::from_fn(|i| i as u8));
+        let sender_id = 0x1f1e1d1c_1b1a1918_17161514_13121110;
+        assert_eq!(delayed_sender_id(&id), sender_id);
+        let auth = PermissionLevel {
+            actor: alice,
+            permission: well_known_name("active"),
+        };
+        let mut data = FcWriter::new();
+        auth.fc_encode(&mut data).unwrap();
+        id.fc_encode(&mut data).unwrap();
+        let action = Action {
+            account: eosio,
+            name: well_known_name("canceldelay"),
+            authorization: vec![auth],
+            data: data.into_bytes(),
+        };
+        for disabled in [false, true] {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut features = FeatureSet::empty();
+            if disabled {
+                features
+                    .activate(ProtocolFeature::DisableDeferredTrxsStage1, 1)
+                    .unwrap();
+            }
+            let row = GeneratedTransactionRow {
+                trx_id: id.0,
+                sender: 0,
+                sender_id,
+                payer: alice.as_u64(),
+                published: 1_000_000,
+                delay_until: 2_000_000,
+                expiration: 3_000_000,
+                packed_trx: vec![42; 10],
+            };
+            state.put_generated_transaction(&row).unwrap();
+            // Same sender ID, different sender. A native cancellation must
+            // never remove the entry created by an unrelated contract.
+            state
+                .put_generated_transaction(&GeneratedTransactionRow {
+                    trx_id: [0x42; 32],
+                    sender: alice.as_u64(),
+                    ..row
+                })
+                .unwrap();
+            let mut ctx = NativeActionCtx {
+                state: &mut state,
+                features: &features,
+                block_num: 2,
+                pending_block_time_us: 1_500_000,
+                pending_block_slot: 3,
+                wasm_validator: None,
+            };
+            let result = dispatch_native_action(&mut ctx, eosio, &action).unwrap();
+            assert!(result.handled);
+            if disabled {
+                assert!(result.ram_deltas.is_empty());
+            } else {
+                assert_eq!(
+                    result.ram_deltas,
+                    [(
+                        alice,
+                        -(antelope_state::generated_trx_billable_size(10) as i64)
+                    )]
+                );
+            }
+            assert_eq!(
+                ctx.state
+                    .get_generated_transaction(&id.0)
+                    .unwrap()
+                    .is_some(),
+                disabled
+            );
+            assert!(
+                ctx.state
+                    .get_generated_transaction(&[0x42; 32])
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                dispatch_native_action(&mut ctx, eosio, &action)
+                    .unwrap()
+                    .ram_deltas
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn native_newaccount_updateauth_linkauth_unlinkauth_setcode_setabi_roundtrip() {

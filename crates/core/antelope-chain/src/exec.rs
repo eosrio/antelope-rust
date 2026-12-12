@@ -1344,7 +1344,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
             TxDeadline::unbounded(),
             TxCpuBillingMode::ImplicitOnblock,
         ) {
-            Ok((trace, digests, proposals, tx_pending_limits)) => {
+            Ok((trace, digests, proposals, tx_pending_limits, _)) => {
                 tx_session.squash()?;
                 exec_env.merge_pending_limits(tx_pending_limits);
                 exec_env.merge_validated_proposals(blk, &mut block_proposals, proposals)?;
@@ -1382,7 +1382,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
             TransactionReceiptTrx::Packed(packed) => {
                 let tx_t0 = Instant::now();
                 let mut tx_session = blk.begin_transaction()?;
-                let (trace, digests, proposals, tx_pending_limits) =
+                let (trace, digests, proposals, tx_pending_limits, input_ram_delta) =
                     execute_packed_input_transaction(
                         &mut tx_session,
                         wasm_cache,
@@ -1400,7 +1400,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                 total_actions_executed =
                     total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                 block_action_receipt_digests.extend(digests);
-                let extras = ship_extras_for_success(&trace, tx_t0.elapsed(), None, None);
+                let extras =
+                    ship_extras_for_success(&trace, tx_t0.elapsed(), None, input_ram_delta);
                 transaction_traces.push(trace);
                 ship_trace_extras.push(extras);
             }
@@ -1501,9 +1502,10 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     Some(gto.published),
                     None,
                 ) {
-                    Ok((trace, digests, proposals, tx_pending_limits)) => {
+                    Ok((trace, digests, proposals, tx_pending_limits, _)) => {
                         if receipt.header.status != TransactionStatus::Executed
-                            || receipt.header.net_usage_words.0 != 0
+                            || receipt.header.net_usage_words
+                                != bytes_to_net_usage_words(trace.net_usage)
                         {
                             return Err(ChainError::ValidationFailed {
                                 block_num,
@@ -1604,9 +1606,10 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                 Some(gto.published),
                                 Some(sender_name),
                             ) {
-                                Ok((mut err_trace, digests, proposals, tx_pending_limits)) => {
+                                Ok((mut err_trace, digests, proposals, tx_pending_limits, _)) => {
                                     if receipt.header.status != TransactionStatus::SoftFail
-                                        || receipt.header.net_usage_words.0 != 0
+                                        || receipt.header.net_usage_words
+                                            != bytes_to_net_usage_words(err_trace.net_usage)
                                     {
                                         return Err(ChainError::ValidationFailed {
                                             block_num,
@@ -2729,6 +2732,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             (None, None) => unreachable!("sync_unpacked populated whenever matched_pre is None"),
         };
 
+        // Spring treats read-only and dry-run requests as transient.
+        // A signed speculative push can still simulate delayed input before stage 1.
+        if (read_only || dry_run) && trx.header.delay_sec.0 != 0 {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: "transaction cannot be delayed".into(),
+            });
+        }
         if !trx.transaction_extensions.is_empty() {
             return Err(ChainError::ValidationFailed {
                 block_num,
@@ -2886,7 +2897,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
         };
 
-        let (trace, _digests, _proposals, _tx_pending_limits) = execute_transaction_body(
+        let (trace, _digests, _proposals, _tx_pending_limits, _) = execute_transaction_body(
             &mut tx_session,
             &mut self.wasm_cache,
             &exec_env,
@@ -3954,7 +3965,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 TxDeadline::unbounded(),
                 TxCpuBillingMode::ImplicitOnblock,
             ) {
-                Ok((trace, digests, proposals, tx_pending_limits)) => {
+                Ok((trace, digests, proposals, tx_pending_limits, _)) => {
                     tx_session.squash()?;
                     exec_env.merge_pending_limits(tx_pending_limits);
                     block_proposals.merge_from(proposals);
@@ -4138,7 +4149,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 remaining_block_cpu,
                 req.production_deadline,
             ) {
-                Ok((trace, digests, proposals, tx_pending_limits)) => {
+                Ok((trace, digests, proposals, tx_pending_limits, input_ram_delta)) => {
+                    // A Wasm call may have scheduled more transactions after
+                    // the initial packed-input budget check.
+                    if used_net_bytes.saturating_add(trace.net_usage) > block_net_budget_bytes {
+                        tx_session.undo()?;
+                        exec_env.invalidate_all_caches();
+                        rejected_transactions.push(RejectedMempoolTransaction {
+                            trx_id,
+                            reason: "block NET budget exhausted".into(),
+                            permanent: false,
+                        });
+                        continue;
+                    }
                     let receipt_header = trace.receipt.unwrap_or(TransactionReceiptHeader {
                         status: TransactionStatus::Executed,
                         cpu_usage_us: cfg.min_transaction_cpu_usage,
@@ -4149,7 +4172,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     block_proposals.merge_from(proposals);
                     used_cpu_us =
                         used_cpu_us.saturating_add(u64::from(receipt_header.cpu_usage_us));
-                    used_net_bytes = used_net_bytes.saturating_add(rounded_net);
+                    used_net_bytes = used_net_bytes.saturating_add(trace.net_usage);
                     total_actions_executed =
                         total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                     block_action_receipt_digests.extend(digests.savanna);
@@ -4158,7 +4181,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         trx: TransactionReceiptTrx::Packed(Box::new(packed)),
                     });
                     included_trx_ids.push(trx_id);
-                    let extras = ship_extras_for_success(&trace, tx_t0.elapsed(), None, None);
+                    let extras =
+                        ship_extras_for_success(&trace, tx_t0.elapsed(), None, input_ram_delta);
                     transaction_traces.push(trace);
                     ship_trace_extras.push(extras);
                 }
@@ -5469,9 +5493,9 @@ impl From<antelope_state::StateError> for TxExecError {
 enum TxCpuBillingMode<'a> {
     /// Deterministic block validation: receipt header comes directly from the signed block.
     ValidateReceipt(&'a TransactionReceiptHeader),
-    /// Deterministic scheduled (`Id` receipt) body attempt (`net = 0`, explicit `cpu_usage_us`, PRR-088).
+    /// Deterministic scheduled (`Id` receipt) body attempt (explicit `cpu_usage_us`, PRR-088).
     ValidateScheduledBody { cpu_usage_us: u32 },
-    /// Deterministic `eosio::onerror` handler on deferred tx failure (`SoftFail`, `net = 0`, PRR-088).
+    /// Deterministic `eosio::onerror` handler on deferred tx failure (`SoftFail`, PRR-088).
     ValidateOnerror { cpu_usage_us: u32 },
     /// Implicit `eosio::onblock`: billed `cfg.min_transaction_cpu_usage` to `eosio`, `net = 0` (PRR-003).
     ImplicitOnblock,
@@ -5565,11 +5589,13 @@ impl ActionReceiptDigests {
     }
 }
 
+// Delayed inputs charge RAM on the transaction, separate from individual action traces.
 type ExecutedTxOutput = (
     TransactionTrace,
     ActionReceiptDigests,
     TxPolicyProposals,
     BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
+    Option<(Name, i64)>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -5954,7 +5980,49 @@ fn collect_billed_accounts(trx: &Transaction, only_bill_first_authorizer: bool) 
     }
 }
 
-fn build_onerror_transaction(
+/// Store delayed input inside the current transaction undo session. The
+/// retirement NET charge is already included by calculate_initial_net_usage.
+fn schedule_delayed_input<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    env: &BlockExecEnv<'_>,
+    trx: &Transaction,
+    id: &Checksum256,
+) -> Result<(Name, i64), ChainError> {
+    let invalid = |reason: &str| ChainError::ValidationFailed {
+        block_num: env.block_num,
+        reason: format!("delayed transaction {id}: {reason}"),
+    };
+    let payer = trx
+        .first_authorizer()
+        .ok_or_else(|| invalid("missing first authorizer"))?;
+    let sender_id = crate::native::delayed_sender_id(id);
+    if state.get_generated_transaction(id.as_bytes())?.is_some()
+        || state
+            .get_generated_transaction_by_sender_id(0, sender_id)?
+            .is_some()
+    {
+        return Err(invalid("duplicate generated transaction"));
+    }
+    let delay_until = env.pending_block_time_us + i64::from(trx.header.delay_sec.0) * 1_000_000;
+    let window = env.chain_config(state)?.deferred_trx_expiration_window;
+    let packed_trx = trx.to_fc_bytes().map_err(|e| invalid(&e.to_string()))?;
+    let delta = generated_trx_billable_size(packed_trx.len()) as i64;
+    state.put_generated_transaction(&antelope_state::types::GeneratedTransactionRow {
+        trx_id: *id.as_bytes(),
+        sender: 0,
+        sender_id,
+        payer: payer.as_u64(),
+        published: env.pending_block_time_us,
+        delay_until,
+        expiration: delay_until + i64::from(window) * 1_000_000,
+        packed_trx,
+    })?;
+    add_pending_ram_usage(state, payer, delta, env.block_num)?;
+    Ok((payer, delta))
+}
+
+/// Builds the implicit eosio::onerror transaction sent to a failed deferred transaction's sender.
+pub fn build_onerror_transaction(
     sender: Name,
     sender_id: u128,
     packed_trx: &[u8],
@@ -6059,8 +6127,23 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     };
     let publication_time_us = publication_time_us_override.unwrap_or(env.pending_block_time_us);
 
-    let cfa_len = trx.context_free_actions.len();
-    let act_len = trx.actions.len();
+    if is_scheduled && trx.header.expiration != 0 && !trx.transaction_extensions.is_empty() {
+        return Err(ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: "nonzero-expiration deferred transaction has extensions".into(),
+        }
+        .into());
+    }
+    let delayed = !is_implicit && !is_scheduled && trx.header.delay_sec.0 != 0;
+    // Spring executes context-free actions once, on input. On retirement
+    // only the ordinary actions run, regardless of the original delay_sec.
+    let cfa_len = if is_scheduled {
+        0
+    } else {
+        trx.context_free_actions.len()
+    };
+    let act_len = if delayed { 0 } else { trx.actions.len() };
+    let mut net_usage = initial_net_usage;
     let top_level_count = cfa_len.saturating_add(act_len);
     // Spring `transaction_context::exec` (`transaction_context.cpp:347-383`, PRR-020):
     // pre-schedule ALL context-free actions (1..=C) and ALL top-level actions (C+1..=C+A)
@@ -6077,7 +6160,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         BTreeMap::new();
 
     // 1. Execute pre-scheduled context-free actions first (ordinals `1..=cfa_len`).
-    for (idx, act) in trx.context_free_actions.iter().enumerate() {
+    for (idx, act) in trx.context_free_actions[..cfa_len].iter().enumerate() {
         let first_ordinal = (idx as u32) + 1;
         execute_action_tree(
             state,
@@ -6102,12 +6185,13 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             &mut receipt_digests,
             &mut validate_ram_usage,
             &mut proposals,
+            &mut net_usage,
             &mut tx_pending_limits,
         )?;
     }
 
     // 2. Execute pre-scheduled top-level actions (ordinals `cfa_len+1..=cfa_len+act_len`).
-    for (idx, act) in trx.actions.iter().enumerate() {
+    for (idx, act) in trx.actions[..act_len].iter().enumerate() {
         let first_ordinal = (cfa_len.saturating_add(idx) as u32) + 1;
         let receiver = initial_receiver_override.unwrap_or(act.account);
         execute_action_tree(
@@ -6133,9 +6217,18 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             &mut receipt_digests,
             &mut validate_ram_usage,
             &mut proposals,
+            &mut net_usage,
             &mut tx_pending_limits,
         )?;
     }
+
+    let input_ram_delta = if delayed {
+        let (payer, delta) = schedule_delayed_input(state, env, trx, &trx_id)?;
+        validate_ram_usage.insert(payer);
+        Some((payer, delta))
+    } else {
+        None
+    };
 
     // 3. Transaction finalization (`transaction_context.cpp:396-448`).
     if !is_implicit && !is_scheduled && !read_only {
@@ -6160,16 +6253,21 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         }
     }
 
-    let rounded_net_usage = initial_net_usage.div_ceil(8) * 8;
+    let rounded_net_usage = net_usage.div_ceil(8) * 8;
+    let input_status = if delayed {
+        TransactionStatus::Delayed
+    } else {
+        TransactionStatus::Executed
+    };
     let computed_words = bytes_to_net_usage_words(rounded_net_usage);
 
     let (receipt, check_min_cpu, should_bill) = match billing_mode {
         TxCpuBillingMode::ValidateReceipt(exp) => {
-            if exp.status != TransactionStatus::Executed {
+            if exp.status != input_status {
                 return Err(TxExecError::Permanent(ChainError::ValidationFailed {
                     block_num: env.block_num,
                     reason: format!(
-                        "transaction {trx_id} executed cleanly but block receipt status is {:?}",
+                        "transaction {trx_id} produced status {input_status:?} but block receipt status is {:?}",
                         exp.status
                     ),
                 }));
@@ -6189,7 +6287,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             TransactionReceiptHeader {
                 status: TransactionStatus::Executed,
                 cpu_usage_us,
-                net_usage_words: VarUint32(0),
+                net_usage_words: computed_words,
             },
             true,
             true,
@@ -6198,7 +6296,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             TransactionReceiptHeader {
                 status: TransactionStatus::SoftFail,
                 cpu_usage_us,
-                net_usage_words: VarUint32(0),
+                net_usage_words: computed_words,
             },
             true,
             true,
@@ -6240,7 +6338,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                 })?;
             (
                 TransactionReceiptHeader {
-                    status: TransactionStatus::Executed,
+                    status: input_status,
                     cpu_usage_us: billed_u32,
                     net_usage_words: computed_words,
                 },
@@ -6295,7 +6393,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                 })?;
             (
                 TransactionReceiptHeader {
-                    status: TransactionStatus::Executed,
+                    status: input_status,
                     cpu_usage_us: billed_u32,
                     net_usage_words: computed_words,
                 },
@@ -6377,6 +6475,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         receipt_digests,
         proposals,
         tx_pending_limits,
+        input_ram_delta,
     ))
 }
 
@@ -6410,6 +6509,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     env: &BlockExecEnv<'_>,
     cfg: &antelope_state::types::ChainConfig,
     trx: &Transaction,
+    packed_trx_id: Option<Checksum256>,
     context_free_data: &[Vec<u8>],
     act: &Action,
     cur_receiver: Name,
@@ -6471,6 +6571,10 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)
     .with_pending_limits(tx_pending_limits, block_pending_ref);
+    let backend = match packed_trx_id {
+        Some(id) => backend.with_enclosing_transaction_id(id),
+        None => backend,
+    };
     let backend = match host_deadline {
         Some(d) => backend.with_execution_deadline(d),
         None => backend,
@@ -6521,8 +6625,14 @@ fn execute_action_tree<B: FinalizedBackend>(
     receipt_digests: &mut ActionReceiptDigests,
     validate_ram_usage: &mut BTreeSet<Name>,
     proposals: &mut TxPolicyProposals,
+    net_usage: &mut u64,
     tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
 ) -> Result<(), TxExecError> {
+    // Spring uses packed_trx.id() for the generation context. A legacy
+    // replacement may retain a receipt ID different from its current bytes.
+    // In that case let the host hash the unpacked scheduled body on demand.
+    let packed_trx_id = (!matches!(billing_mode, TxCpuBillingMode::ValidateScheduledBody { .. }))
+        .then_some(*trx_id);
     // Stack-inline notification queue & deduplication list (zero heap allocation for <= 4
     // recipients, covering 99.9%+ of Antelope actions including `eosio.token::transfer`).
     // Tuple: `(receiver, action_ordinal, creator_action_ordinal, closest_unnotified_ancestor, sender)`.
@@ -6869,6 +6979,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     env,
                     &cfg,
                     trx,
+                    packed_trx_id,
                     context_free_data,
                     act,
                     cur_receiver,
@@ -6975,6 +7086,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     env,
                     &cfg,
                     trx,
+                    packed_trx_id,
                     context_free_data,
                     act,
                     cur_receiver,
@@ -7038,6 +7150,12 @@ fn execute_action_tree<B: FinalizedBackend>(
                 }
             }
 
+            *net_usage = net_usage
+                .checked_add(outputs.deferred_net_usage)
+                .ok_or_else(|| ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: "deferred transaction NET overflow".into(),
+                })?;
             return_value = outputs.return_value;
             console = outputs.console;
             for entry in outputs.ram_deltas.as_slice() {
@@ -7277,6 +7395,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 receipt_digests,
                 validate_ram_usage,
                 proposals,
+                net_usage,
                 tx_pending_limits,
             )?;
         }
@@ -7306,6 +7425,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 receipt_digests,
                 validate_ram_usage,
                 proposals,
+                net_usage,
                 tx_pending_limits,
             )?;
         }
