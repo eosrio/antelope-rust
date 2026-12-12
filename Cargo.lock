@@ -133,6 +133,7 @@ dependencies = [
  "antelope-primitives",
  "bls12_381",
  "blst",
+ "curve25519-dalek",
  "ed25519-dalek",
  "fn-dsa",
  "getrandom 0.4.3",

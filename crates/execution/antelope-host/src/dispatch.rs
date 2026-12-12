@@ -16,7 +16,7 @@ use crate::builtins::{
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
 use crate::registry::{
     FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
-    lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
+    lookup_intrinsic_id, lookup_modern_crypto_intrinsic, lookup_modern_crypto_v2_intrinsic,
 };
 
 /// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
@@ -85,7 +85,9 @@ impl<B: HostBackend> HostRuntime<B> {
         if let Some(id) = lookup_intrinsic_id(symbol) {
             return self.dispatch_id(id, args, linear_memory);
         }
-        if let Some(meta) = lookup_modern_crypto_intrinsic(symbol) {
+        if let Some(meta) = lookup_modern_crypto_intrinsic(symbol)
+            .or_else(|| lookup_modern_crypto_v2_intrinsic(symbol))
+        {
             return self.dispatch_modern_crypto(meta, args, linear_memory);
         }
         Err(HostError::UnknownIntrinsic {
@@ -108,7 +110,10 @@ impl<B: HostBackend> HostRuntime<B> {
         // Precondition 2: enforce activation gate (`ed25519_verify` may be enabled standalone
         // via chain-spec genesis `custom_intrinsics`, e.g. Alcor Testnet, without exposing
         // `schnorr_bip340_verify` or `p256_verify`).
-        let gate_active = if meta.name == "ed25519_verify" {
+        let v2 = meta.gate == crate::ActivationGate::ModernCryptoV2;
+        let gate_active = if v2 {
+            self.backend.is_modern_crypto_v2_active(meta.name)
+        } else if meta.name == "ed25519_verify" {
             self.modern_crypto_v1_override
                 .unwrap_or_else(|| self.backend.is_ed25519_verify_active())
         } else {
@@ -135,13 +140,17 @@ impl<B: HostBackend> HostRuntime<B> {
             });
         }
 
-        let (view, mem): (LinearMemoryView, &[u8]) = match linear_memory {
+        let (view, mem): (LinearMemoryView, &mut [u8]) = match linear_memory {
             Some(slice) => (
                 LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
                 slice,
             ),
-            None => (LinearMemoryView::no_memory(), &[]),
+            None => (LinearMemoryView::no_memory(), &mut []),
         };
+        if v2 {
+            return crate::modern_crypto_v2::dispatch(meta.name, args, mem, view, &self.backend)
+                .map(Some);
+        }
 
         try_dispatch_modern_crypto(meta.name, args, mem, view, &self.backend)?
             .ok_or(HostError::UnimplementedIntrinsic { name: meta.name })

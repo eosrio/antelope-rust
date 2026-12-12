@@ -18,6 +18,10 @@ pub const RESERVED_PRIVATE_FORK_FEATURE_ID: u32 = 500_000;
 /// (`builtin_protocol_feature_t::mldsa_verify = 500001`).
 pub const ALCOR_MLDSA_VERIFY_FEATURE_ID: u32 = RESERVED_PRIVATE_FORK_FEATURE_ID + 1;
 
+/// Opt-in registration of the private ModernCryptoV2 protocol feature.
+/// This alone does not activate the intrinsics.
+pub const MODERN_CRYPTO_V2_CUSTOM_FEATURE: &str = "modern_crypto_v2";
+
 /// `ChainSpec::extensions.custom_features` gate enabling Alcor's `MLDSA_VERIFY` protocol feature.
 pub const ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE: &str = "alcor_mldsa_verify";
 
@@ -170,6 +174,8 @@ pub enum ProtocolFeature {
     /// `PQ_SAVANNA_FINALITY` (ID `500_002`; post-quantum Savanna `PqQc` & BLS->PQ dual-policy
     /// hot-swap finality; strictly gated by `ChainSpec.extensions.custom_features`).
     PqSavannaFinality = RESERVED_PRIVATE_FORK_FEATURE_ID + 2,
+    /// Private fork curve and batch-verification extension. Never part of Spring ALL.
+    ModernCryptoV2 = RESERVED_PRIVATE_FORK_FEATURE_ID + 3,
 }
 
 /// The 21 builtin features required as direct dependencies of `SAVANNA` (`protocol_feature_manager.cpp:343-364`).
@@ -244,6 +250,7 @@ impl ProtocolFeature {
         match self {
             Self::PqSignatures => Some("pq_signatures"),
             Self::PqSavannaFinality => Some("pq_savanna_finality"),
+            Self::ModernCryptoV2 => Some(MODERN_CRYPTO_V2_CUSTOM_FEATURE),
             _ => None,
         }
     }
@@ -283,28 +290,28 @@ impl ProtocolFeature {
             Self::Savanna => "SAVANNA",
             Self::PqSignatures => "PQ_SIGNATURES",
             Self::PqSavannaFinality => "PQ_SAVANNA_FINALITY",
+            Self::ModernCryptoV2 => "MODERN_CRYPTO_V2",
         }
     }
 
-    /// Parses a Spring or PQ-extension protocol-feature codename into a [`ProtocolFeature`].
-    #[must_use]
-    pub fn from_codename(name: &str) -> Option<Self> {
+    fn known_features() -> impl Iterator<Item = Self> {
         Self::ALL
-            .iter()
-            .chain(Self::PQ_FEATURES.iter())
-            .copied()
-            .find(|f| f.codename() == name)
+            .into_iter()
+            .chain(Self::PQ_FEATURES)
+            .chain([Self::ModernCryptoV2])
     }
 
-    /// Looks up a builtin or PQ-extension feature by its numeric discriminant, returning `None`
+    /// Parses a Spring or private-extension protocol-feature codename into a [`ProtocolFeature`].
+    #[must_use]
+    pub fn from_codename(name: &str) -> Option<Self> {
+        Self::known_features().find(|f| f.codename() == name)
+    }
+
+    /// Looks up a builtin or private-extension feature by its numeric discriminant, returning `None`
     /// for reserved IDs (`14`, `15`) or unknown values.
     #[must_use]
     pub fn from_id(id: u32) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .chain(Self::PQ_FEATURES.iter())
-            .copied()
-            .find(|f| f.id() == id)
+        Self::known_features().find(|f| f.id() == id)
     }
 
     /// Returns the direct builtin dependencies enforced before activating `self`.
@@ -409,6 +416,10 @@ impl ProtocolFeature {
                 "a857eeb932774c511a40efb30346ec01bfb7796916b54c3c69fe7e5fb70d5cba"
             }
             Self::Savanna => "01a8bebb4922c38293a8909668f7d00ba4a21a455c69719ad7dcc33ea1e631c0",
+            // SHA-256("ANTELOPE_MODERN_CRYPTO_V2_PROTOCOL_FEATURE_V1")
+            Self::ModernCryptoV2 => {
+                "5b2f9e3818b30ba63ab003127763d1735f9629876a11fa71d2f61d9a6ef617aa"
+            }
             // SHA-256("ANTELOPE_PQ_SIGNATURES_PROTOCOL_FEATURE_V1")
             Self::PqSignatures => {
                 "f23e89463736d2193b4efe4173b90c83c8bd04e71c91cea89a212417dbd8a620"
@@ -444,14 +455,10 @@ impl ProtocolFeature {
         h.finalize()
     }
 
-    /// Looks up a Spring builtin or PQ-extension protocol feature by its default `feature_digest`.
+    /// Looks up a Spring builtin or private-extension protocol feature by its default `feature_digest`.
     #[must_use]
     pub fn from_default_digest(digest: &Checksum256) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .chain(Self::PQ_FEATURES.iter())
-            .copied()
-            .find(|f| f.default_digest() == *digest)
+        Self::known_features().find(|f| f.default_digest() == *digest)
     }
 
     /// Returns `true` iff Spring requires prior `preactivate_feature` before header activation
@@ -863,6 +870,13 @@ impl FeatureSet {
             && self.is_digest_activated(&alcor_mldsa_verify_feature_digest())
     }
 
+    /// Require both chain-spec registration and an activated digest, including on snapshot restore.
+    #[must_use]
+    pub fn is_modern_crypto_v2_activated(&self) -> bool {
+        self.has_custom_feature(MODERN_CRYPTO_V2_CUSTOM_FEATURE)
+            && self.is_activated(ProtocolFeature::ModernCryptoV2)
+    }
+
     /// Returns `true` iff `PQ_SIGNATURES` is activated or enabled via `custom_features`.
     #[must_use]
     pub fn is_pq_signatures_enabled(&self) -> bool {
@@ -1065,6 +1079,40 @@ mod tests {
             fs.validate_header_activations(100, &empty, &[dep, dep]),
             Err(FeatureError::DigestAlreadyActivated(dep))
         );
+    }
+
+    #[test]
+    fn modern_crypto_v2_requires_opt_in_and_protocol_activation() {
+        let feature = ProtocolFeature::ModernCryptoV2;
+        let digest = feature.default_digest();
+        assert_eq!(
+            digest.to_string(),
+            "612e2fcaefed30d702e8404a052ae2c11c373fecc9ac65384fdfa23f0d67ad8a"
+        );
+        assert_eq!(ProtocolFeature::from_id(500003), Some(feature));
+        assert_eq!(
+            ProtocolFeature::from_codename("MODERN_CRYPTO_V2"),
+            Some(feature)
+        );
+        assert!(!ProtocolFeature::ALL.contains(&feature));
+        let mut features = FeatureSet::all_savanna_active(1);
+        assert_eq!(
+            features.validate_preactivate(&digest, 100, &[], &[]),
+            Err(FeatureError::Unrecognized(digest))
+        );
+        let mut restored = features.clone();
+        restored.activate_digest_at(digest, 2);
+        assert!(!restored.is_modern_crypto_v2_activated());
+        features.enable_custom_feature(MODERN_CRYPTO_V2_CUSTOM_FEATURE);
+        assert!(!features.is_modern_crypto_v2_activated());
+        assert!(features.requires_preactivation(&digest));
+        features
+            .validate_preactivate(&digest, 100, &[], &[])
+            .unwrap();
+        features.activate_digest_at(digest, 2);
+        assert!(features.is_modern_crypto_v2_activated());
+        features.deactivate(feature);
+        assert!(!features.is_modern_crypto_v2_activated());
     }
 
     #[test]

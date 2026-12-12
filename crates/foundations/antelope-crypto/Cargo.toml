@@ -14,6 +14,7 @@ native-blst = ["dep:blst"]
 [dependencies]
 antelope-primitives.workspace = true
 bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
+curve25519-dalek = "5.1"
 ed25519-dalek = "3"
 fn-dsa = "0.4"
 k256 = { version = "0.14", features = ["ecdsa", "schnorr"] }

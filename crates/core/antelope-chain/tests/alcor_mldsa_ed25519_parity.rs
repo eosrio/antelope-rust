@@ -2013,3 +2013,211 @@ fn alcor_testnet_mldsa_verify_protocol_feature_lifecycle_and_genesis_ed25519_ver
         );
     }
 }
+
+/// A single contract imports all seven functions. Each call must return zero,
+/// and the point operations consume bytes written by earlier calls.
+fn modern_crypto_v2_contract() -> Vec<u8> {
+    use antelope_host::{ActivationGate, MODERN_CRYPTO_V2_HOST_INTRINSICS};
+    use antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES;
+
+    // Memory layout: zero scalar, Ed output, Ed identity, two Ed outputs,
+    // BE scalar 1, two copies of G, two secp outputs, one empty message length.
+    let mut data = vec![0; 328];
+    data[64] = 1;
+    data[191] = 1;
+    let g =
+        hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap();
+    data[192..225].copy_from_slice(&g);
+    data[225..258].copy_from_slice(&g);
+    // RFC 8032 test 1 (empty message) and BIP-340 vector 0 (32 zero bytes).
+    data.extend(
+        hex::decode(concat!(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
+            "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA8215",
+            "25F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0",
+        ))
+        .unwrap(),
+    );
+    let calls: &[(&str, &[i32])] = &[
+        ("ed25519_scalar_mult_base", &[0, 32, 32, 32]),
+        ("ed25519_point_add", &[32, 32, 64, 32, 96, 32]),
+        ("ed25519_weighted_sum", &[0, 32, 96, 32, 128, 32]),
+        ("secp256k1_point_add", &[192, 33, 225, 33, 258, 33]),
+        ("secp256k1_weighted_sum", &[160, 32, 258, 33, 291, 33]),
+        ("ed25519_verify_batch", &[0, 0, 324, 4, 360, 64, 328, 32]),
+        ("bip340_verify", &[0, 32, 456, 64, 424, 32]),
+    ];
+    assert_eq!(calls.len(), MODERN_CRYPTO_V2_HOST_INTRINSICS.len());
+    assert_eq!(calls.len(), MODERN_CRYPTO_V2_HOST_SIGNATURES.len());
+    let mut wasm = WASM_HEADER.to_vec();
+    let mut types = vec![4];
+    for arity in [4, 6, 8] {
+        push_func_type(&mut types, &vec![TY_I32; arity], &[TY_I32]);
+    }
+    push_func_type(&mut types, &[TY_I64; 3], &[]);
+    push_section(&mut wasm, 1, &types);
+
+    let mut imports = vec![calls.len() as u8];
+    let mut body = vec![0]; // no locals
+    for (idx, &(name, args)) in calls.iter().enumerate() {
+        assert!(
+            MODERN_CRYPTO_V2_HOST_INTRINSICS
+                .iter()
+                .any(|m| m.name == name && m.gate == ActivationGate::ModernCryptoV2)
+        );
+        assert!(
+            MODERN_CRYPTO_V2_HOST_SIGNATURES
+                .iter()
+                .any(|s| s.name == name && s.params.len() == args.len())
+        );
+        push_import_func(&mut imports, "env", name, ((args.len() - 4) / 2) as u32);
+        for &arg in args {
+            body.push(0x41); // i32.const
+            push_leb_i32(&mut body, arg);
+        }
+        body.extend([0x10, idx as u8, 0x04, 0x40, 0x00, 0x0b]); // call, if nonzero, unreachable, end
+    }
+    body.push(0x0b);
+    push_section(&mut wasm, 2, &imports);
+    push_section(&mut wasm, 3, &[1, 3]); // apply type
+    push_section(&mut wasm, 5, &[1, 1, 1, 1]); // one page
+    let mut exports = vec![2];
+    push_str(&mut exports, "memory");
+    exports.extend([2, 0]);
+    push_str(&mut exports, "apply");
+    exports.extend([0, calls.len() as u8]);
+    push_section(&mut wasm, 7, &exports);
+    let mut code = vec![1];
+    push_leb_u32(&mut code, body.len() as u32);
+    code.extend(body);
+    push_section(&mut wasm, 10, &code);
+    let mut segment = vec![1, 0, 0x41, 0, 0x0b];
+    push_leb_u32(&mut segment, data.len() as u32);
+    segment.extend(data);
+    push_section(&mut wasm, 11, &segment);
+    wasm
+}
+
+#[test]
+fn modern_crypto_v2_requires_activation_and_replays_all_seven_imports() {
+    let mut spec = ChainSpec::from_toml_str(ALCOR_TOML).unwrap();
+    let digest = ProtocolFeature::ModernCryptoV2.default_digest();
+    let contract = modern_crypto_v2_contract();
+    let (sk, pk) = deterministic_k1(33);
+    let mut keys = LocalKeyStore::new();
+    keys.insert_block_key(PrivateKey::K1(sk));
+    let account = n("edtest");
+    let accounts = &[(EOSIO_ACCOUNT, true), (account, false)];
+    let preactivate = vec![
+        encode_setcode_action(EOSIO_ACCOUNT, 0, 0, &build_preactivate_contract_wasm()),
+        Action {
+            account: EOSIO_ACCOUNT,
+            name: n("preact"),
+            authorization: vec![PermissionLevel {
+                actor: EOSIO_ACCOUNT,
+                permission: n("active"),
+            }],
+            data: digest.as_bytes().to_vec(),
+        },
+    ];
+    let (mut unconfigured, id, slot) = build_controller_with_tier(
+        spec.clone(),
+        ExecutionTier::Wasmi,
+        false,
+        pk.clone(),
+        accounts,
+    );
+    let slot1 = BlockSlot::new(slot.as_u32() + 1);
+    let tx = make_signed_tx(&spec, slot1, 100, id, preactivate.clone(), &sk);
+    assert!(
+        unconfigured
+            .push_transaction_speculative(&tx, false)
+            .is_err()
+    );
+
+    // Recognizing the feature is distinct from activating it.
+    spec.extensions
+        .custom_features
+        .push("modern_crypto_v2".to_owned());
+    let (mut producer, id, _) = build_controller_with_tier(
+        spec.clone(),
+        ExecutionTier::Winch,
+        false,
+        pk.clone(),
+        accounts,
+    );
+    let (mut peer, _, _) =
+        build_controller_with_tier(spec.clone(), ExecutionTier::Wasmi, false, pk, accounts);
+    let deploy = encode_setcode_action(account, 0, 0, &contract);
+    let early = make_signed_tx(&spec, slot1, 100, id, vec![deploy.clone()], &sk);
+    assert!(
+        producer
+            .push_transaction_speculative(&early, false)
+            .is_err()
+    );
+
+    let request = |slot, tx, activations| ProduceBlockRequest {
+        slot,
+        expected_producer: Some(EOSIO_ACCOUNT),
+        qc: None,
+        qc_proof: None,
+        candidate_transactions: vec![tx],
+        additional_protocol_feature_activations: activations,
+        max_block_cpu_budget_us: None,
+        max_transaction_time_us: Some(200_000),
+        production_deadline: None,
+    };
+    let tx = make_signed_tx(&spec, slot1, 100, id, preactivate, &sk);
+    let first = producer
+        .produce_block(request(slot1, tx, vec![]), &keys, None)
+        .unwrap();
+    assert!(
+        first.rejected_transactions.is_empty(),
+        "{:?}",
+        first.rejected_transactions
+    );
+    peer.apply_block_detailed(&first.raw_signed_block).unwrap();
+
+    let slot2 = BlockSlot::new(slot1.as_u32() + 1);
+    let invoke = Action {
+        account,
+        name: n("verify"),
+        authorization: vec![PermissionLevel {
+            actor: account,
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let tx = make_signed_tx(
+        &spec,
+        slot2,
+        101,
+        first.detailed.outcome.block_id,
+        vec![deploy, invoke],
+        &sk,
+    );
+    let second = producer
+        .produce_block(request(slot2, tx, vec![digest]), &keys, None)
+        .unwrap();
+    assert!(
+        second.rejected_transactions.is_empty(),
+        "{:?}",
+        second.rejected_transactions
+    );
+    peer.apply_block_detailed(&second.raw_signed_block).unwrap();
+    for node in [&producer, &peer] {
+        let ps = node.state().get_protocol_state().unwrap().unwrap();
+        for sig in antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
+            assert_eq!(
+                ps.whitelisted_intrinsics
+                    .iter()
+                    .filter(|s| s.as_str() == sig.name)
+                    .count(),
+                1
+            );
+        }
+    }
+}
