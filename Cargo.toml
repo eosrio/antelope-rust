@@ -44,7 +44,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: ABI-decoded doubles must parse back to the exact bits.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
