@@ -77,10 +77,11 @@ z[i] = u128_le(SHA512(seed || u32_le(i))[0..16]) | 1
 ```
 
 The index starts at zero. No OS random source is used. Each signature
-requires canonical S and R, and both R and the public key must pass the
-small-order checks. The implementation sends mixed-order points and
-noncanonical public-key encodings through the existing strict single
-verifier to preserve its semantics. For the remaining prime-order terms it
+requires canonical S, R and public key encodings. Both R and the public key
+must pass the small-order checks. Batch parity with the existing single
+verifier applies to canonical RFC 8032 inputs. V2 rejects noncanonical public
+keys before any fallback. The deployed single verifier remains unchanged.
+Canonical mixed-order points use the strict single verifier. For the remaining prime-order terms it
 checks the weighted sum of the Ed25519 verification equations against the
 identity. This is a deterministic Fiat–Shamir batch check and warrants
 independent cryptographic review before activation.

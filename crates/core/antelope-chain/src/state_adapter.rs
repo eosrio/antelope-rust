@@ -1648,9 +1648,6 @@ pub fn apply_protocol_feature_activations<B: FinalizedBackend>(
                     activation_block_num: block_num,
                 });
         }
-        if *digest == crate::features::ProtocolFeature::ModernCryptoV2.default_digest() {
-            add_modern_crypto_v2_intrinsics(&mut ps.whitelisted_intrinsics);
-        }
         if *digest == alcor_mldsa_digest {
             add_whitelisted_intrinsic_preserving_defaults(
                 &mut ps.whitelisted_intrinsics,
@@ -1859,6 +1856,26 @@ mod tests {
 
     use super::*;
     use crate::authority::{AuthCheckConfig, check_actions_authorization};
+
+    #[test]
+    fn recording_modern_crypto_v2_digest_alone_cannot_extend_the_whitelist() {
+        use antelope_state::types::ProtocolStateRow;
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let digest = crate::features::ProtocolFeature::ModernCryptoV2.default_digest();
+        let original = vec!["get_action".to_owned()];
+        state
+            .put_protocol_state(&ProtocolStateRow {
+                activated_protocol_features: vec![],
+                preactivated_protocol_features: vec![digest.0],
+                whitelisted_intrinsics: original.clone(),
+                num_supported_key_types: 2,
+            })
+            .unwrap();
+        apply_protocol_feature_activations(&mut state, &[digest], 2).unwrap();
+        let ps = state.get_protocol_state().unwrap().unwrap();
+        assert_eq!(ps.activated_protocol_features[0].feature_digest, digest.0);
+        assert_eq!(ps.whitelisted_intrinsics, original);
+    }
 
     #[test]
     fn activating_deferred_features_refunds_legacy_ram() {

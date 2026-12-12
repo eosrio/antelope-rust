@@ -38,6 +38,14 @@ fn weight(seed: &[u8; 64], i: u32) -> Scalar {
     Scalar::from(u128::from_le_bytes(low) | 1)
 }
 
+// Require canonical encodings before a mixed-order item can reach the
+// single verifier. The deployed single verifier's public-key parser is looser.
+fn signature_point(bytes: [u8; 32]) -> Option<EdwardsPoint> {
+    CompressedEdwardsY(bytes)
+        .decompress_rfc8032()
+        .filter(|p| !p.is_small_order())
+}
+
 /// Verify a concatenated batch with LE u32 message lengths. Invalid batches
 /// return false. A deadline failure propagates distinctly from signature failure.
 pub fn verify_ed25519_batch<E>(
@@ -91,20 +99,17 @@ pub fn verify_ed25519_batch<E>(
         else {
             return Ok(false);
         };
-        let Some(r) = CompressedEdwardsY(r_bytes.try_into().unwrap()).decompress_rfc8032() else {
+        let Some(r) = signature_point(r_bytes.try_into().unwrap()) else {
             return Ok(false);
         };
-        let Some(a) = CompressedEdwardsY(*pk).decompress() else {
+        let Some(a) = signature_point(*pk) else {
             return Ok(false);
         };
-        if r.is_small_order() || a.is_small_order() {
-            return Ok(false);
-        }
         // Strict single verification compares the compressed R and hashes
         // the original public key bytes. Mixed-order points cannot safely be
         // combined with coefficients reduced modulo L. Check those items
         // separately with the *same* strict verifier as env.ed25519_verify.
-        if !a.is_torsion_free() || !r.is_torsion_free() || a.compress().as_bytes() != pk {
+        if !a.is_torsion_free() || !r.is_torsion_free() {
             if !verify_ed25519(pk, msg, sig).unwrap_or(false) {
                 return Ok(false);
             }
@@ -176,6 +181,25 @@ mod tests {
             }),
             Err("deadline")
         );
+    }
+
+    #[test]
+    fn noncanonical_public_key_is_rejected_before_single_verifier_fallback() {
+        // y = p + 3 decodes to y = 3 with permissive field reduction. This
+        // point is not small-order, so that check alone cannot distinguish it.
+        let mut noncanonical = [0xff; 32];
+        noncanonical[0] = 0xf0;
+        noncanonical[31] = 0x7f;
+        let point = CompressedEdwardsY(noncanonical).decompress().unwrap();
+        assert!(!point.is_small_order());
+        assert!(signature_point(point.compress().to_bytes()).is_some());
+        assert!(signature_point(noncanonical).is_none());
+        assert!(!verify(
+            &[],
+            &[0; 4],
+            &hex::decode(&SIGS[..128]).unwrap(),
+            &noncanonical
+        ));
     }
 
     #[test]
