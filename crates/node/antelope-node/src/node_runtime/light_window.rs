@@ -69,6 +69,17 @@ impl<T: Record> Window<T> {
         }
     }
 
+    fn release(&mut self, charge: usize) {
+        self.bytes = self.bytes.checked_sub(charge).unwrap_or_else(|| {
+            let mut prior = None;
+            self.entries.values().fold(0usize, |total, entry| {
+                let bytes = entry.charge(prior);
+                prior = Some(entry.as_ref());
+                total.saturating_add(bytes)
+            })
+        });
+    }
+
     pub(super) fn rewind(&mut self, height: u32) {
         while self
             .entries
@@ -77,7 +88,7 @@ impl<T: Record> Window<T> {
         {
             let (_, stale) = self.entries.pop_last().unwrap();
             self.ids.remove(&stale.id());
-            self.bytes -= stale.charge(self.latest());
+            self.release(stale.charge(self.latest()));
         }
     }
 
@@ -97,7 +108,7 @@ impl<T: Record> Window<T> {
         );
         let charge = record.charge(self.latest());
         if charge <= self.max_bytes {
-            self.bytes += charge;
+            self.bytes = self.bytes.saturating_add(charge);
             self.ids.insert(record.id(), height);
             self.entries.insert(height, Arc::new(record));
         }
@@ -107,10 +118,12 @@ impl<T: Record> Window<T> {
             }
             let (_, oldest) = self.entries.pop_first().unwrap();
             self.ids.remove(&oldest.id());
-            self.bytes -= oldest.charge(
-                self.entries
-                    .first_key_value()
-                    .map(|(_, next)| next.as_ref()),
+            self.release(
+                oldest.charge(
+                    self.entries
+                        .first_key_value()
+                        .map(|(_, next)| next.as_ref()),
+                ),
             );
         }
     }

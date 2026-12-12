@@ -213,6 +213,7 @@ pub const MAX_LIGHT_PROOF_CACHE_BLOCKS: usize = 100_000;
 // An action burst should shorten proof history, not displace bootstrap checkpoints.
 pub(crate) const MAX_BOOTSTRAP_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_ACTION_PROOF_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BLOCK_DETAIL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum combined `action.data.len() + return_value.len()` cached per action leaf in
 /// [`LightProofCache`]. Larger payloads (e.g. huge WASM `setcode` uploads) still retain their
@@ -549,6 +550,16 @@ struct CachedActionDetails {
     entries: Box<[CachedActionDetail]>,
     // Computed at copy time so insertion and eviction never scan leaves under the lock.
     bytes: usize,
+    omitted: bool,
+}
+
+impl CachedActionDetails {
+    fn omitted() -> Self {
+        Self {
+            omitted: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Per-block Savanna action-proof inputs cached in [`LightProofCache`] so
@@ -666,7 +677,7 @@ impl LightProofCache {
             debug_assert_eq!(record.block_num, height);
             // Digest/tree spare capacity can put an otherwise fitting trace over budget.
             if record.charge(None) > MAX_ACTION_PROOF_CACHE_BYTES {
-                record.action_details = CachedActionDetails::default();
+                record.action_details = CachedActionDetails::omitted();
             }
             self.action_proofs.append(height, record);
         }
@@ -797,7 +808,7 @@ fn matches_action_proof_filter(
 /// Lock-minimal [`BlockProvider`] shared across `P2pServer`, `HttpApiServer`, and the
 /// dedicated chain writer thread.
 ///
-/// Serves reversible tip blocks from a bounded cache with scratch storage for overflow, Savanna light-client
+/// Serves reversible tip blocks from a bounded cache backed by fork_db, Savanna light-client
 /// bootstraps and action proofs from a dedicated bounded [`LightProofCache`], and finalized
 /// historical blocks from the crash-safe [`BlockLog`], never blocking on consensus execution.
 pub(crate) struct RuntimeBlockProvider {
@@ -959,15 +970,16 @@ impl RuntimeBlockProvider {
 
     fn record_applied_block(
         &self,
-        block_num: u32,
-        block_id: Checksum256,
+        head: ChainHeadInfo,
         raw_signed_block: Arc<[u8]>,
-        new_head: ChainHeadInfo,
-    ) -> Result<()> {
-        ReversibleBlockCache::record(&self.cache, block_num, block_id, raw_signed_block, new_head)?;
+        backing: Option<&Arc<ForkDbEntry>>,
+    ) {
+        self.cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(head, raw_signed_block, backing);
         // Taken after the cache lock is released: the gate is never locked while holding it.
-        self.block_gate.record_accepted(block_id);
-        Ok(())
+        self.block_gate.record_accepted(head.head_block_id);
     }
 
     fn record_light_proof(
@@ -996,13 +1008,19 @@ impl RuntimeBlockProvider {
         let recent = self
             .cache
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retained_bytes();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (resident, borrowed) = (recent.retained_bytes(), recent.borrowed_bytes);
+        drop(recent);
         let light = self
             .light_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        telemetry.record_cache_bytes(light.bootstraps.bytes, light.action_proofs.bytes, recent);
+        telemetry.record_cache_bytes(
+            light.bootstraps.bytes,
+            light.action_proofs.bytes,
+            resident,
+            borrowed,
+        );
     }
 
     fn get_light_bootstrap(
@@ -1107,6 +1125,12 @@ impl RuntimeBlockProvider {
                 (idx, digest, detail_at(idx))
             }
             ActionProofSelector::Filter(ref filter) => {
+                if rec.action_details.omitted {
+                    return Err(ApiError::BadRequest(format!(
+                        "action details omitted for block #{}: cache limit exceeded; use action_index or receipt_digest",
+                        rec.block_num
+                    )));
+                }
                 let contains = filter
                     .data_contains
                     .as_deref()
@@ -1328,9 +1352,9 @@ impl BlockProvider for RuntimeBlockProvider {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .raw_by_num(block_num)
-            .cloned();
+            .and_then(|entry| entry.pin());
         if let Some(raw) = cached {
-            return raw.read();
+            return Some(raw.bytes().to_vec());
         }
         let log = self
             .block_log
@@ -1346,9 +1370,9 @@ impl BlockProvider for RuntimeBlockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .by_id
             .get(block_id)
-            .cloned();
+            .and_then(|entry| entry.pin());
         if let Some(raw) = cached {
-            return raw.read();
+            return Some(raw.bytes().to_vec());
         }
         let log = self
             .block_log
@@ -8110,10 +8134,7 @@ impl SideEffectDetailed {
         let mut details = Vec::new();
         let aligned = traces.len() == action_receipt_digests.len();
         let mut next_search_start = 0;
-        let budget = MAX_ACTION_PROOF_CACHE_BYTES.saturating_sub(
-            size_of::<BlockActionProofRecord>() + std::mem::size_of_val(action_receipt_digests),
-        );
-        let mut remaining = budget;
+        let mut remaining = MAX_BLOCK_DETAIL_BYTES;
         for (index, (at, rcpt)) in traces.into_iter().enumerate() {
             if (at.act.account == SYSTEM_EOSIO_ACCOUNT && at.act.name == SYSTEM_ONBLOCK_ACTION)
                 || at.act.data.len().saturating_add(at.return_value.len())
@@ -8145,7 +8166,7 @@ impl SideEffectDetailed {
             let Some(left) = remaining.checked_sub(cost) else {
                 // Avoid cloning an arbitrarily large expanded trace. Keep the digest
                 // proof, not a partial detail list with misleading filter occurrences.
-                return CachedActionDetails::default();
+                return CachedActionDetails::omitted();
             };
             remaining = left;
             details.push(CachedActionDetail {
@@ -8157,7 +8178,8 @@ impl SideEffectDetailed {
         }
         CachedActionDetails {
             entries: details.into_boxed_slice(),
-            bytes: budget - remaining,
+            bytes: MAX_BLOCK_DETAIL_BYTES - remaining,
+            omitted: false,
         }
     }
 
@@ -11856,9 +11878,11 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     let ship_raw_block = (ctx.ship_writer.is_some()
         && (ctx.ship_store_raw_block || ctx.ship_trace_history))
         .then(|| Arc::clone(&raw_shared));
-    ctx.provider
-        .record_applied_block(block_num, block_id, raw_shared, new_head_info)
-        .map_err(|err| mark_writer_fatal(ctx, err))?;
+    ctx.provider.record_applied_block(
+        new_head_info,
+        raw_shared,
+        ctx.fork_db.shared_entry(&block_id),
+    );
     ctx.provider.record_light_proof(
         new_head_info,
         light_bootstrap,
@@ -18126,21 +18150,55 @@ mod tests {
     fn light_proof_cache_frame_sized_and_expanded_notifications() {
         let leaf = MAX_CACHED_ACTION_DETAIL_BYTES;
         let leaves = crate::p2p::DEFAULT_MAX_FRAME_BYTES / leaf;
-        let proof = expanded_proof(1, leaves, leaf);
-        assert_eq!(proof.action_details.entries.len(), leaves);
-        let mut cache = LightProofCache::default();
-        cache.record_block(synthetic_head(1, 1), synthetic_bootstrap(1, 1), Some(proof));
-        assert!(cache.action_proofs.bytes >= crate::p2p::DEFAULT_MAX_FRAME_BYTES);
-        assert!(cache.action_proofs.bytes <= MAX_ACTION_PROOF_CACHE_BYTES);
-        let proof = expanded_proof(2, MAX_ACTION_PROOF_CACHE_BYTES / leaf, leaf);
-        cache.record_block(synthetic_head(2, 1), synthetic_bootstrap(2, 1), Some(proof));
-        let large = cache.lookup_action_proof(BlockLookup::Num(2)).unwrap();
-        assert!(large.action_details.entries.is_empty());
-        assert_eq!(
-            large.action_receipt_digests.len(),
-            MAX_ACTION_PROOF_CACHE_BYTES / leaf
+        let tmp = TempDir::new().unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            Checksum256::ZERO,
+            BlockLog::open(tmp.path().join("blocks")).unwrap(),
+            synthetic_head(1, 1),
+            None,
+            DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
         );
-        assert!(cache.lookup_action_proof(BlockLookup::Num(1)).is_ok());
+        let small = expanded_proof(1, MAX_BLOCK_DETAIL_BYTES / leaf - 1, leaf);
+        assert_eq!(
+            small.action_details.entries.len(),
+            MAX_BLOCK_DETAIL_BYTES / leaf - 1
+        );
+        provider.record_light_proof(synthetic_head(1, 1), synthetic_bootstrap(1, 1), small);
+        for n in 2..=3 {
+            let count = if n == 2 {
+                leaves
+            } else {
+                MAX_ACTION_PROOF_CACHE_BYTES / leaf
+            };
+            let proof = expanded_proof(n, count, leaf);
+            assert!(proof.action_details.entries.is_empty());
+            let digest = proof.action_receipt_digests[count - 1];
+            provider.record_light_proof(synthetic_head(n, 1), synthetic_bootstrap(n, 1), proof);
+            let err = provider
+                .get_action_proof(
+                    BlockLookup::Num(n),
+                    ActionProofSelector::Filter(Default::default()),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ApiError::BadRequest(message) if message.contains("details omitted"))
+            );
+            let by_digest = provider
+                .get_action_proof(
+                    BlockLookup::Num(n),
+                    ActionProofSelector::ReceiptDigest(digest),
+                )
+                .unwrap();
+            assert_eq!(by_digest.leaf_index, count - 1);
+            assert!(by_digest.action.is_none());
+        }
+        assert!(
+            provider
+                .get_action_proof(BlockLookup::Num(1), ActionProofSelector::Index(0))
+                .unwrap()
+                .action
+                .is_some()
+        );
     }
 
     #[test]
@@ -18509,19 +18567,16 @@ mod tests {
         );
         let blk_id = Checksum256::from_bytes([0x22; 32]);
         let shared: Arc<[u8]> = Arc::from(&[1u8, 2, 3, 4][..]);
-        provider
-            .record_applied_block(
-                10,
-                blk_id,
-                Arc::clone(&shared),
-                ChainHeadInfo {
-                    head_block_num: 10,
-                    head_block_id: blk_id,
-                    lib_block_num: 8,
-                    lib_block_id: Checksum256::ZERO,
-                },
-            )
-            .expect("cache block");
+        provider.record_applied_block(
+            ChainHeadInfo {
+                head_block_num: 10,
+                head_block_id: blk_id,
+                lib_block_num: 8,
+                lib_block_id: Checksum256::ZERO,
+            },
+            Arc::clone(&shared),
+            None,
+        );
         let cache = provider.cache.read().expect("cache read");
         let by_num_arc = cache.raw_by_num(10).expect("by_num").resident();
         let by_id_arc = cache.by_id.get(&blk_id).expect("by_id").resident();
@@ -20407,14 +20462,14 @@ mod prr053_runtime_tests {
         let head_num = lib + MAX_REVERSIBLE_CACHE_BLOCKS as u32 + 500;
         for n in 1..=head_num {
             let raw: Arc<[u8]> = Arc::from(n.to_le_bytes().as_slice());
-            ReversibleBlockCache::record(&cache, n, id(n), raw, head(n, lib)).unwrap();
+            cache.write().unwrap().record(head(n, lib), raw, None);
         }
         // Finality stalled at LIB 10: every reversible block above LIB is still served.
         let stalled = cache.read().unwrap();
         for n in (lib + 1)..=head_num {
             assert_eq!(stalled.by_num.get(&n), Some(&id(n)));
             let raw = stalled.raw_by_num(n).expect("reversible block cached");
-            assert_eq!(raw.read().unwrap(), n.to_le_bytes());
+            assert_eq!(raw.pin().unwrap().bytes(), n.to_le_bytes());
             assert!(stalled.by_id.contains_key(&id(n)));
         }
         // Only finalized blocks were trimmed.
@@ -20425,14 +20480,10 @@ mod prr053_runtime_tests {
 
         // Once finality resumes, finalized blocks are trimmed back to the normal bound.
         let next = head_num + 1;
-        ReversibleBlockCache::record(
-            &cache,
-            next,
-            id(next),
-            Arc::from(&[1u8][..]),
-            head(next, next - 1),
-        )
-        .unwrap();
+        cache
+            .write()
+            .unwrap()
+            .record(head(next, next - 1), Arc::from(&[1u8][..]), None);
         let cache = cache.read().unwrap();
         assert_eq!(cache.by_num.len(), MAX_REVERSIBLE_CACHE_BLOCKS);
         assert_eq!(cache.by_id.len(), MAX_REVERSIBLE_CACHE_BLOCKS);
@@ -21005,9 +21056,7 @@ mod prr050_prr051_p2p_tests {
             let raw = raw_block(head.head_block_id, n, 0);
             head.head_block_num = n;
             head.head_block_id = crate::p2p_server::make_block_id(n);
-            provider
-                .record_applied_block(n, head.head_block_id, raw.clone().into(), head)
-                .unwrap();
+            provider.record_applied_block(head, raw.clone().into(), None);
             raw
         };
         for n in start..start + 10 {

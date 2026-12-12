@@ -28,7 +28,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::{Checksum256, CodecError, FcDecode, SignedBlock};
@@ -2955,7 +2955,7 @@ pub struct ForkDbEntry {
 #[derive(Debug)]
 pub struct ForkDbStore {
     path: PathBuf,
-    entries: BTreeMap<Checksum256, ForkDbEntry>,
+    entries: BTreeMap<Checksum256, Arc<ForkDbEntry>>,
 }
 
 impl ForkDbStore {
@@ -3020,21 +3020,25 @@ impl ForkDbStore {
                 "fork_db entry payload exceeds size limit".into(),
             ));
         }
-        self.entries.insert(entry.block_id, entry);
+        self.entries.insert(entry.block_id, Arc::new(entry));
         Ok(())
+    }
+
+    /// The canonical read index may borrow, but must not prolong, fork-db retention.
+    pub(crate) fn shared_entry(&self, id: &Checksum256) -> Option<&Arc<ForkDbEntry>> {
+        self.entries.get(id)
     }
 
     /// Looks up a reversible block entry by `block_id`.
     #[must_use]
     pub fn get_by_id(&self, block_id: &Checksum256) -> Option<&ForkDbEntry> {
-        self.entries.get(block_id)
+        self.shared_entry(block_id).map(Arc::as_ref)
     }
 
     /// Returns all reversible fork entries at height `block_num` (supporting competing forks).
     #[must_use]
     pub fn get_by_num(&self, block_num: u32) -> Vec<&ForkDbEntry> {
-        self.entries
-            .values()
+        self.entries()
             .filter(|e| e.block_num == block_num)
             .collect()
     }
@@ -3066,7 +3070,7 @@ impl ForkDbStore {
 
     /// Iterates over all stored reversible entries.
     pub fn entries(&self) -> impl Iterator<Item = &ForkDbEntry> {
-        self.entries.values()
+        self.entries.values().map(Arc::as_ref)
     }
 
     /// Atomically persists all entries to disk via write-temp -> `sync_all` -> `rename`
@@ -3133,9 +3137,9 @@ fn cleanup_orphan_fork_db_temps(path: &Path) {
 }
 
 fn encode_fork_db_file(
-    entries: &BTreeMap<Checksum256, ForkDbEntry>,
+    entries: &BTreeMap<Checksum256, Arc<ForkDbEntry>>,
 ) -> Result<Vec<u8>, BlockLogError> {
-    let mut ordered: Vec<&ForkDbEntry> = entries.values().collect();
+    let mut ordered: Vec<&ForkDbEntry> = entries.values().map(Arc::as_ref).collect();
     ordered.sort_by(|a, b| {
         a.block_num
             .cmp(&b.block_num)
@@ -3164,7 +3168,9 @@ fn encode_fork_db_file(
     Ok(out)
 }
 
-fn decode_fork_db_file(bytes: &[u8]) -> Result<BTreeMap<Checksum256, ForkDbEntry>, BlockLogError> {
+fn decode_fork_db_file(
+    bytes: &[u8],
+) -> Result<BTreeMap<Checksum256, Arc<ForkDbEntry>>, BlockLogError> {
     if bytes.len() < 20 {
         return Err(BlockLogError::Corrupt("truncated fork_db file".into()));
     }
@@ -3210,12 +3216,12 @@ fn decode_fork_db_file(bytes: &[u8]) -> Result<BTreeMap<Checksum256, ForkDbEntry
         pos += raw_len;
         entries.insert(
             block_id,
-            ForkDbEntry {
+            Arc::new(ForkDbEntry {
                 block_num,
                 block_id,
                 previous_id,
                 raw_signed_block,
-            },
+            }),
         );
     }
 

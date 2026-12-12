@@ -485,6 +485,8 @@ pub struct MonitorSnapshot {
     pub action_proof_cache_bytes: usize,
     #[serde(skip_serializing)]
     pub recent_block_cache_bytes: usize,
+    #[serde(skip_serializing)]
+    pub recent_block_borrowed_bytes: usize,
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
     pub savanna_votes: SavannaVotesView,
@@ -691,6 +693,7 @@ pub struct TelemetryHub {
     bootstrap_cache_bytes: AtomicUsize,
     action_proof_cache_bytes: AtomicUsize,
     recent_block_cache_bytes: AtomicUsize,
+    recent_block_borrowed_bytes: AtomicUsize,
 }
 
 impl TelemetryHub {
@@ -743,6 +746,7 @@ impl TelemetryHub {
             bootstrap_cache_bytes: AtomicUsize::new(0),
             action_proof_cache_bytes: AtomicUsize::new(0),
             recent_block_cache_bytes: AtomicUsize::new(0),
+            recent_block_borrowed_bytes: AtomicUsize::new(0),
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
                 boot_mode_label: init_boot_label,
@@ -821,13 +825,21 @@ impl TelemetryHub {
     }
 
     /// Independent gauges: the writer need not take the snapshot mutex or publish cache contents.
-    pub(crate) fn record_cache_bytes(&self, bootstrap: usize, proofs: usize, recent: usize) {
+    pub(crate) fn record_cache_bytes(
+        &self,
+        bootstrap: usize,
+        proofs: usize,
+        recent: usize,
+        borrowed: usize,
+    ) {
         self.bootstrap_cache_bytes
             .store(bootstrap, Ordering::Relaxed);
         self.action_proof_cache_bytes
             .store(proofs, Ordering::Relaxed);
         self.recent_block_cache_bytes
             .store(recent, Ordering::Relaxed);
+        self.recent_block_borrowed_bytes
+            .store(borrowed, Ordering::Relaxed);
     }
 
     /// Records whether local block production is paused by `[producer].max_reversible_blocks`
@@ -1897,6 +1909,7 @@ impl TelemetryHub {
         let bootstrap_cache_bytes = self.bootstrap_cache_bytes.load(Ordering::Relaxed);
         let action_proof_cache_bytes = self.action_proof_cache_bytes.load(Ordering::Relaxed);
         let recent_block_cache_bytes = self.recent_block_cache_bytes.load(Ordering::Relaxed);
+        let recent_block_borrowed_bytes = self.recent_block_borrowed_bytes.load(Ordering::Relaxed);
         let g = self
             .inner
             .lock()
@@ -2060,6 +2073,7 @@ impl TelemetryHub {
             bootstrap_cache_bytes,
             action_proof_cache_bytes,
             recent_block_cache_bytes,
+            recent_block_borrowed_bytes,
             storage: StorageView {
                 backend: self.init.backend.to_owned(),
                 state_bytes: g.disk_sizes.state_bytes,
@@ -3250,6 +3264,16 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         s.fork_tree.rejected_total
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP antelope_recent_block_borrowed_bytes Canonical bytes indexed from fork_db without an extra cache copy."
+    );
+    let _ = writeln!(out, "# TYPE antelope_recent_block_borrowed_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_recent_block_borrowed_bytes {}",
+        s.recent_block_borrowed_bytes
+    );
     let _ = writeln!(
         out,
         "# HELP antelope_cache_payload_bytes Retained payload bytes by cache (raw bytes for recent blocks), excluding bookkeeping."
@@ -4973,9 +4997,10 @@ mod tests {
     #[test]
     fn prometheus_cache_payload_gauges_track_eviction_and_caps() {
         let hub = TelemetryHub::new(test_init());
-        hub.record_cache_bytes(8_192, 4_096, 2_048);
-        hub.record_cache_bytes(512, 0, 1_024);
+        hub.record_cache_bytes(8_192, 4_096, 2_048, 0);
+        hub.record_cache_bytes(512, 0, 1_024, 16_384);
         let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("antelope_recent_block_borrowed_bytes 16384\n"));
         assert!(prom.contains("# TYPE antelope_cache_payload_bytes gauge\n"));
         assert!(prom.contains("# TYPE antelope_cache_payload_cap_bytes gauge\n"));
         for (cache, bytes, cap) in [

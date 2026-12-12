@@ -223,8 +223,10 @@ The deterministic three-region simulation assigns every within-region RTT 6 ms a
 | `light_proof_cache_blocks` | Integer (`usize`) | `18000` | CLI `--light-proof-cache-blocks <BLOCKS>` (`1..=100000`). Maximum history for `/v1/chain/get_light_bootstrap` and `/v1/chain/get_action_proof` (~1 hour at 200 ms or ~2.5 hours at 500 ms). Each cache also has an independent 32 MiB payload budget. Heavy traffic shortens the available history, oldest first. |
 
 Recent signed blocks have a separate 32 MiB in-memory payload budget. Finalized
-blocks remain available from the block log; excess reversible blocks use temporary
-storage until finalization or a fork switch. Monitor `antelope_cache_payload_bytes`
+blocks remain available from the block log. Additional reversible blocks are
+read from the existing fork database without copying them into the cache or
+writing scratch files. `antelope_recent_block_borrowed_bytes` measures the
+canonical payload indexed this way. Monitor `antelope_cache_payload_bytes`
 and `antelope_cache_payload_cap_bytes` by `cache` (`light_bootstrap`, `action_proof`,
 `recent_block`). These measure retained cache contents, not total process RSS:
 indexes, allocator overhead, in-flight responses and consensus state are separate.

@@ -421,8 +421,8 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.fork_db.entries().map(|e| e.block_id)
     }
 
-    pub(super) fn canonical(&self, height: u32) -> Option<&ForkDbEntry> {
-        self.fork_db.get_by_id(&self.at(height)?.block_id())
+    pub(super) fn canonical(&self, height: u32) -> Option<&Arc<ForkDbEntry>> {
+        self.fork_db.shared_entry(&self.at(height)?.block_id())
     }
 
     pub(super) fn flush(&mut self) -> Result<()> {

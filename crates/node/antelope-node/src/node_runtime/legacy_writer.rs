@@ -163,33 +163,22 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         };
         if let Some(raw) = linear {
             self.provider.record_applied_block(
-                head.head_block_num,
-                head.head_block_id,
-                raw.into(),
                 head,
-            )?;
+                raw.into(),
+                self.follower.canonical(head.head_block_num),
+            );
         } else {
             // Finalized bytes (including the portion newly finalized on the winning
             // branch) are always available in the log. Never serve orphaned cache hits.
-            // Build the complete replacement off-lock, so a failed spill cannot expose
-            // a partial branch, and release the old scratch files after the swap.
-            let rebuilt = RwLock::new(ReversibleBlockCache::new(head));
+            // Build an index of existing fork-db allocations before the atomic swap.
+            let mut rebuilt = ReversibleBlockCache::new(head);
             for height in (lib_block_num..head.head_block_num).map(|n| n + 1) {
                 let entry = self
                     .follower
                     .canonical(height)
                     .context("missing canonical legacy block")?;
-                ReversibleBlockCache::record(
-                    &rebuilt,
-                    height,
-                    entry.block_id,
-                    Arc::from(entry.raw_signed_block.as_slice()),
-                    head,
-                )?;
+                rebuilt.borrow_entry(entry);
             }
-            let rebuilt = rebuilt
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let old = std::mem::replace(
                 &mut *self
                     .provider
