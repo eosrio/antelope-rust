@@ -205,8 +205,15 @@ pub(super) fn additional_signatures(
             return Err(ScheduleError::DuplicateSignaturesExtension);
         }
         // Spring's reflector rejects empty vectors and repeated signatures.
-        signatures =
-            Some(AdditionalBlockSignaturesExtension::from_fc_bytes(&extension.data)?.signatures);
+        // The validated payload becomes an inline FC vector in the checkpoint. A
+        // prefix decode would let a suffix overwrite the following Savanna tag.
+        signatures = Some(
+            AdditionalBlockSignaturesExtension::from_fc_bytes_exact(
+                &extension.data,
+                "additional block signatures",
+            )?
+            .signatures,
+        );
     }
     Ok(signatures.unwrap_or_default())
 }

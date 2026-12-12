@@ -349,16 +349,24 @@ impl LegacyReplayState {
                 .encode_checkpoint(block, authority)
                 .map_err(|err| invalid(height, err))?;
             session.put_block_state_raw_staged(bytes)?;
-            session.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
-                block_num: height,
-                block_id: legacy.id.0,
-                block_time_us: self
-                    .spec
-                    .timing
-                    .slot_to_timestamp_us(header.timestamp)
-                    .map_err(|err| invalid(height, err))?,
-            })?;
+        } else if self.transition.is_none() {
+            // IF genesis is no longer restorable as legacy-only state. Invalidate the
+            // image in this block's undo session: popping it restores the parent, while
+            // finalizing it cannot pair transition tables with a stale legacy header.
+            session.delete_slot(
+                antelope_state::StorageSlot::BlockState,
+                &antelope_state::SINGLETON_KEY,
+            )?;
         }
+        session.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
+            block_num: height,
+            block_id: legacy.id.0,
+            block_time_us: self
+                .spec
+                .timing
+                .slot_to_timestamp_us(header.timestamp)
+                .map_err(|err| invalid(height, err))?,
+        })?;
         session.commit_block_without_write_set(height, legacy.block_id())?;
         Ok(Self {
             spec: Arc::clone(&self.spec),

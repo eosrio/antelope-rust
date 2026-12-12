@@ -180,6 +180,7 @@ impl LegacyDposState {
         } else if header.schedule_version.wrapping_add(1) != state.active.version
             || state.pending.is_some()
             || pending_height > lib
+            || !matches_pending_hash(&state.active, pending_hash, wtmsig)?
         {
             return Err(Checkpoint("invalid promotion"));
         }

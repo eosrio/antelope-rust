@@ -194,6 +194,14 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             signers.push(&second_key);
         }
         let block = signed_block(header.clone(), &history, pending_hash, &signers);
+        if height == 17 {
+            let mut malformed = block.clone();
+            malformed.block_extensions[0].data.push(0);
+            assert!(matches!(
+                state.apply_block(&malformed, &registry, execution),
+                Err(LegacyDposError::Schedule(ScheduleError::Codec(_)))
+            ));
+        }
         if height == 14 {
             // Fork one block before v2 would have promoted. IF genesis drops the
             // pending producer list, but the old signing digest remains in use.
@@ -331,6 +339,38 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
             .scheduled_producer(block.signed_header.header.timestamp)
             .authority;
         let checkpoint = state.encode_checkpoint(&block, authority).unwrap();
+        if header.schedule_version != active_version {
+            // The old signer still verifies, but the promoted schedule must be the
+            // very one committed by the retained pending-schedule digest.
+            let mut tampered = state.clone();
+            Arc::make_mut(&mut tampered.active).producers.swap(0, 1);
+            let bytes = tampered.encode_checkpoint(&block, authority).unwrap();
+            assert!(matches!(
+                LegacyDposState::decode_checkpoint(&bytes, previous.timing),
+                Err(LegacyDposError::Checkpoint("invalid promotion"))
+            ));
+        }
+        if height == 17 {
+            use antelope_state::{ChainState, MemBackend, ReversibleLimits};
+
+            let store = Arc::new(MemBackend::new());
+            let open = || ChainState::with_backend(Arc::clone(&store), ReversibleLimits::default());
+            let mut db = open();
+            db.set_committed_lib_block_num(height - 1);
+            let mut session = db.open_block_session().unwrap();
+            session
+                .put_block_state_raw_staged(checkpoint.clone())
+                .unwrap();
+            session
+                .commit_block_without_write_set(height, state.block_id())
+                .unwrap();
+            db.commit_irreversible_with_sync(height, true).unwrap();
+            drop(db);
+            let durable = open().get_block_state_raw().unwrap().unwrap();
+            let (restored, _) =
+                LegacyDposState::decode_checkpoint(&durable, previous.timing).unwrap();
+            assert_eq!(restored.block_id(), block.block_id().unwrap());
+        }
         (state, _) = LegacyDposState::decode_checkpoint(&checkpoint, previous.timing).unwrap();
         assert_eq!(state.block_id(), block.block_id().unwrap());
         assert_eq!(state.block_num(), height);

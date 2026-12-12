@@ -2027,12 +2027,24 @@ mod tests {
 
     #[test]
     fn legacy_checkpoint_resumes_exact_finalized_state_and_replays_reversible_tail() -> Result<()> {
+        use antelope_state::{DurabilityMode, MdbxBackend, RedbBackend};
+        let dir = tempfile::tempdir()?;
+        check_legacy_restart(|| {
+            RedbBackend::open_or_create(dir.path().join("legacy.redb"), DurabilityMode::Durable)
+        })?;
+        check_legacy_restart(|| {
+            MdbxBackend::open_or_create(dir.path().join("legacy.mdbx"), DurabilityMode::Durable)
+        })
+    }
+
+    fn check_legacy_restart<B: FinalizedBackend>(
+        backend: impl Fn() -> std::result::Result<B, antelope_state::StateError>,
+    ) -> Result<()> {
         use antelope_chain::{
             exec::{ExecutionTier, LegacyBlockExecutor},
             legacy_dpos::LegacyReplayState,
         };
         use antelope_primitives::{FcDecode, FcReader, SignedBlock};
-        use antelope_state::{DurabilityMode, RedbBackend};
 
         // Different timing and genesis extensions from the public 500 ms checkpoint fixture.
         let spec = ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml"))?;
@@ -2067,11 +2079,9 @@ mod tests {
         source.pop_reversible_block()?;
         let mut image = Vec::new();
         source.export_to_v8_snapshot_writer(&mut image)?;
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("legacy.redb");
         let open = || -> Result<_> {
             Ok(ChainState::with_backend(
-                RedbBackend::open_or_create(&path, DurabilityMode::Durable)?,
+                backend()?,
                 ReversibleLimits::default(),
             ))
         };
@@ -2091,7 +2101,7 @@ mod tests {
             assert_eq!(db.get_finalized_checkpoint_v2()?.unwrap().block_num, 32);
         }
         let mut db = open()?;
-        let restored = LegacyReplayState::from_chain_state(spec, &mut db)?;
+        let restored = LegacyReplayState::from_chain_state(spec.clone(), &mut db)?;
         assert_eq!(restored.block_id(), blocks[31].block_id()?);
         assert_eq!(db.committed_lib_block_num(), 32);
         assert_eq!(restored.last_irreversible_block_num(), 31);
@@ -2106,6 +2116,23 @@ mod tests {
         assert_eq!(db.get_checkpoint()?.unwrap().block_num, 32);
         let head = restored.apply_block(&mut db, &mut executor, &blocks[32])?;
         assert_eq!(head.block_id(), blocks[32].block_id()?);
+
+        // Keep finalizing through IF genesis. No older legacy checkpoint may be
+        // offered for restart over the newer transition database.
+        let mut reader = FcReader::new(include_bytes!(
+            "../../../core/antelope-chain/tests/fixtures/alcor_transition_blocks_34_to_86.fc"
+        ));
+        let mut transition = head;
+        while !transition.is_ready_for_savanna() {
+            let block = SignedBlock::fc_decode(&mut reader)?;
+            transition = transition.apply_block(&mut db, &mut executor, &block)?;
+        }
+        db.commit_irreversible_with_sync(transition.last_irreversible_block_num(), true)?;
+        drop(db);
+        let mut db = open()?;
+        assert_eq!(db.get_finalized_checkpoint_v2()?.unwrap().block_num, 83);
+        assert!(db.get_block_state_raw()?.is_none());
+        assert!(LegacyReplayState::from_chain_state(spec, &mut db).is_err());
         Ok(())
     }
 
