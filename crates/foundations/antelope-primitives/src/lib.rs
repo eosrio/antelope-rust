@@ -8,6 +8,7 @@
 
 pub mod bitset;
 pub mod block;
+pub mod bls_wire;
 pub mod checksum;
 pub mod codec;
 pub mod name;
