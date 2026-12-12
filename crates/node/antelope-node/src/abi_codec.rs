@@ -181,6 +181,48 @@ struct RawAbiVariant {
     types: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum JsonTarget<'a> {
+    Spring,
+    Encoder(&'a AtomicBool),
+}
+
+// Only rewrite typed ABI fields. Memo text, map keys and variant tags can
+// legitimately contain exactly the same strings as public keys.
+fn prepare_key(ty: &str, value: &mut Value) -> Result<(), AbiCodecError> {
+    let Value::String(s) = value else {
+        return Ok(());
+    };
+    let invalid = |e: antelope_crypto::CryptoError| AbiCodecError::Other(e.to_string());
+    if ty == "public_key"
+        && let Some(body) = s.strip_prefix("PUB_EM_")
+    {
+        let digits = body
+            .strip_prefix("0x")
+            .or_else(|| body.strip_prefix("0X"))
+            .unwrap_or(body);
+        // Already compressed keys (including stored opaque bytes) are native
+        // rs_abieos input. Validate and compress only Spring's longer forms.
+        if matches!(digits.len(), 128 | 130) {
+            let key = alcor_strings::parse_em_public_key_body(digits).map_err(invalid)?;
+            *s = format!("PUB_EM_0x{}", hex::encode(key));
+        }
+    } else if ty == "public_key"
+        && let Some(body) = s.strip_prefix("PUB_ED_")
+    {
+        alcor_strings::check_ed_body_len::<32>(body, "ED public key").map_err(invalid)?;
+    } else if ty == "signature"
+        && let Some(body) = s.strip_prefix("SIG_ED_")
+    {
+        alcor_strings::check_ed_body_len::<96>(body, "ED signature").map_err(invalid)?;
+    } else if ty == "private_key"
+        && let Some(body) = s.strip_prefix("PVT_ED_")
+    {
+        alcor_strings::check_ed_body_len::<64>(body, "ED private key").map_err(invalid)?;
+    }
+    Ok(())
+}
+
 impl AbiSchema {
     /// Parses the lightweight schema from raw binary ABI bytes.
     #[must_use]
@@ -243,7 +285,7 @@ impl AbiSchema {
         type_name: &str,
         value: &mut Value,
     ) -> Result<(), AbiCodecError> {
-        self.normalize_inner(type_name, value, 0)
+        self.normalize_inner(type_name, value, 0, JsonTarget::Spring)
     }
 
     fn normalize_inner(
@@ -251,25 +293,29 @@ impl AbiSchema {
         raw_type: &str,
         value: &mut Value,
         depth: usize,
+        target: JsonTarget<'_>,
     ) -> Result<(), AbiCodecError> {
+        if let JsonTarget::Encoder(cancel) = target {
+            ensure_not_cancelled(cancel)?;
+        }
         if depth >= MAX_NORMALIZE_DEPTH {
             return Ok(());
         }
         // Strip binary extension suffix (`T$`) and resolve typedefs.
         let ty = self.resolve_typedef(raw_type.trim());
         if let Some(inner) = ty.strip_suffix('$') {
-            return self.normalize_inner(inner, value, depth + 1);
+            return self.normalize_inner(inner, value, depth + 1, target);
         }
         if let Some(inner) = ty.strip_suffix('?') {
             if !value.is_null() {
-                self.normalize_inner(inner, value, depth + 1)?;
+                self.normalize_inner(inner, value, depth + 1, target)?;
             }
             return Ok(());
         }
         if let Some(inner) = ty.strip_suffix("[]") {
             if let Some(arr) = value.as_array_mut() {
                 for item in arr {
-                    self.normalize_inner(inner, item, depth + 1)?;
+                    self.normalize_inner(inner, item, depth + 1, target)?;
                 }
             }
             return Ok(());
@@ -285,13 +331,19 @@ impl AbiSchema {
             let inner = &ty[..bracket];
             if let Some(arr) = value.as_array_mut() {
                 for item in arr {
-                    self.normalize_inner(inner, item, depth + 1)?;
+                    self.normalize_inner(inner, item, depth + 1, target)?;
                 }
             }
             return Ok(());
         }
 
         match ty {
+            "public_key" | "signature" | "private_key"
+                if matches!(target, JsonTarget::Encoder(_)) =>
+            {
+                return prepare_key(ty, value);
+            }
+            _ if matches!(target, JsonTarget::Encoder(_)) => {}
             // Spring `fc::to_hex` always emits lowercase hex; `rs_abieos` emits uppercase.
             "bytes" | "checksum160" | "checksum256" | "checksum512" | "float128" => {
                 if let Value::String(s) = value {
@@ -384,18 +436,20 @@ impl AbiSchema {
 
         // Variants: `["alt_type_name", inner_value]`.
         if self.variants.contains_key(ty) {
-            if let Some(arr) = value.as_array_mut()
-                && arr.len() == 2
-                && let Some(alt_ty) = arr[0].as_str().map(str::to_owned)
+            if let Some([Value::String(alt_ty), inner]) =
+                value.as_array_mut().map(Vec::as_mut_slice)
             {
-                self.normalize_inner(&alt_ty, &mut arr[1], depth + 1)?;
+                self.normalize_inner(alt_ty, inner, depth + 1, target)?;
             }
             return Ok(());
         }
 
         // Structs (including base struct inheritance chain).
         if let Some(obj) = value.as_object_mut() {
-            if obj.is_empty() && self.structs.contains_key(ty) {
+            if matches!(target, JsonTarget::Spring)
+                && obj.is_empty()
+                && self.structs.contains_key(ty)
+            {
                 return Err(AbiCodecError::Other(format!(
                     "Unable to unpack '{ty}' from stream"
                 )));
@@ -408,7 +462,7 @@ impl AbiSchema {
                 };
                 for (field_name, field_type) in &st.fields {
                     if let Some(field_val) = obj.get_mut(field_name) {
-                        self.normalize_inner(field_type, field_val, depth + 1)?;
+                        self.normalize_inner(field_type, field_val, depth + 1, target)?;
                     }
                 }
                 if st.base.is_empty() {
@@ -524,6 +578,20 @@ pub(crate) fn json_to_bin(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, AbiCodecError> {
     ensure_not_cancelled(cancel)?;
+    // Avoid parsing ordinary requests twice. Escaped JSON can spell a key
+    // prefix using Unicode escapes even when its literal bytes aren't present.
+    let normalized;
+    let json = if json.contains("PUB_EM_") || json.contains("_ED_") || json.contains("\\u") {
+        let mut value =
+            serde_json::from_str(json).map_err(|e| AbiCodecError::Other(e.to_string()))?;
+        entry
+            .schema
+            .normalize_inner(type_name, &mut value, 0, JsonTarget::Encoder(cancel))?;
+        normalized = value.to_string();
+        normalized.as_str()
+    } else {
+        json
+    };
     let mut out = Vec::new();
     entry
         .handle
@@ -1035,6 +1103,45 @@ mod tests {
             val["ed"],
             "PUB_ED_d3BnJPPEyCfyBakQ2tUYbZuxEAaut2mt2VBD3AHCtMx"
         );
+        assert_eq!(
+            json_to_bin(entry, "row", &val.to_string(), &cancel).unwrap(),
+            bin
+        );
+    }
+
+    #[test]
+    fn alcor_typed_keys_round_trip_without_rewriting_memo_text() {
+        let abi = abi_bin(
+            r#"{
+            "version":"eosio::abi/1.1",
+            "types":[{"new_type_name":"key_alias","type":"public_key"}],
+            "structs":[
+                {"name":"base","base":"","fields":[{"name":"memo","type":"string"}]},
+                {"name":"row","base":"base","fields":[{"name":"keys","type":"key_alias[]"},{"name":"choice","type":"choice"}]}
+            ],
+            "variants":[{"name":"choice","types":["public_key","string"]}]
+        }"#,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("keys"), || Some(abi)).unwrap().unwrap();
+        let compressed = "02fc1c4b9cb3cb694770ab124ad378d61ece3c56d0e1945fb4d226950bedbc3d57";
+        let key = format!(
+            "PUB_EM_{}",
+            alcor_strings::em_public_key_body(
+                &hex::decode(compressed).unwrap().try_into().unwrap()
+            )
+        );
+        let input = serde_json::json!({"memo":key, "keys":[key], "choice":["public_key",key]});
+        let bin = json_to_bin(entry, "row", &input.to_string(), &cancel).unwrap();
+        assert_eq!(
+            bin_to_json_value(entry, "row", &bin, &cancel).unwrap(),
+            input
+        );
+        let invalid = format!("\"PUB_EM_04{}\"", "ff".repeat(64));
+        assert!(json_to_bin(entry, "public_key", &invalid, &cancel).is_err());
+        let oversized = format!("\"PUB_ED_{}\"", "1".repeat(45));
+        assert!(json_to_bin(entry, "public_key", &oversized, &cancel).is_err());
     }
 
     /// Issue #7: Spring 1.2.2 value format parity for hex casing, int64/uint64 thresholds,

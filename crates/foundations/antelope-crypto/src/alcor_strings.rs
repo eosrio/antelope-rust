@@ -86,11 +86,30 @@ pub fn ed_body(bytes: &[u8]) -> String {
     base58_encode(bytes)
 }
 
+/// Reject impossible encoded lengths before either the native or ABI Base58
+/// decoder does quadratic work. Leading zero bytes each use one `1` digit.
+pub fn check_ed_body_len<const N: usize>(
+    body: &str,
+    kind: &'static str,
+) -> Result<(), CryptoError> {
+    // log(256) / log(58) < 1.366; 44 digits for a key, 132 for a signature.
+    let max = (N * 1366).div_ceil(1000);
+    if body.len() > max {
+        return Err(CryptoError::InvalidLength {
+            kind,
+            expected: max,
+            actual: body.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Parses the part after `PUB_ED_` (`N = 32`) or `SIG_ED_` (`N = 96`).
 pub fn parse_ed_body<const N: usize>(
     body: &str,
     kind: &'static str,
 ) -> Result<[u8; N], CryptoError> {
+    check_ed_body_len::<N>(body, kind)?;
     let bytes = base58_decode(body)?;
     bytes
         .as_slice()
@@ -160,6 +179,25 @@ mod tests {
         assert_eq!(em_signature_body(&sig), EM_SIG_SPRING);
         assert_eq!(parse_em_signature_body(&EM_SIG_SPRING[2..]).unwrap(), sig);
         assert!(parse_em_signature_body("0x00").is_err());
+    }
+
+    #[test]
+    fn ed_base58_bounds_allow_full_width_and_zero_prefixed_values() {
+        for key in [[0; 32], [0xff; 32]] {
+            assert_eq!(parse_ed_body(&ed_body(&key), "key").unwrap(), key);
+        }
+        let sig = [0xff; 96];
+        assert_eq!(parse_ed_body(&ed_body(&sig), "signature").unwrap(), sig);
+        // The first character isn't Base58: a character error here would mean
+        // we entered the decoder before checking the encoded length.
+        assert!(matches!(
+            parse_ed_body::<32>(&"0".repeat(45), "key"),
+            Err(CryptoError::InvalidLength { actual: 45, .. })
+        ));
+        assert!(matches!(
+            parse_ed_body::<96>(&"0".repeat(133), "signature"),
+            Err(CryptoError::InvalidLength { actual: 133, .. })
+        ));
     }
 
     #[test]

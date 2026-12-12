@@ -7484,6 +7484,46 @@ mod tests {
         assert_eq!(pub_k1_parsed, key);
     }
 
+    #[test]
+    fn wax_raw_block_tags_packed_and_scheduled_receipts_without_changing_get_block() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../core/antelope-chain/tests/fixtures/wax_deferred_vectors.json"
+        ))
+        .unwrap();
+        let mut svc = MockChainService::new();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let cancel = AtomicBool::new(false);
+        for case in ["setrand", "onerror"] {
+            let bytes = hex::decode(vectors[case]["signed_block"].as_str().unwrap()).unwrap();
+            svc.sample_block = SignedBlock::from_fc_bytes_exact(&bytes, "WAX block").unwrap();
+            let body = json!({"block_num_or_id": vectors[case]["id"]}).to_string();
+            let get = |raw| {
+                handle_get_block(&cfg, &svc, body.as_bytes(), raw, &cancel)
+                    .unwrap()
+                    .1
+            };
+            let raw = get(true);
+            let decoded = get(false);
+            for (i, receipt) in svc.sample_block.transactions.iter().enumerate() {
+                let wire = &raw["transactions"][i]["trx"];
+                let expanded = &decoded["transactions"][i]["trx"];
+                match &receipt.trx {
+                    TransactionReceiptTrx::Packed(pt) => {
+                        assert_eq!(wire.as_array().unwrap().len(), 2);
+                        assert_eq!(wire[0], 1);
+                        assert_eq!(wire[1]["packed_trx"], hex::encode(&pt.packed_trx));
+                        assert!(wire[1].get("transaction").is_none());
+                        assert_eq!(expanded["id"], pt.id().unwrap().to_string());
+                    }
+                    TransactionReceiptTrx::Id(id) => {
+                        assert_eq!(*wire, json!([0, id.to_string()]));
+                        assert_eq!(expanded, &id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn full_spring_endpoints_rs_abieos_and_rpc_block_client_interop() {
         let svc = Arc::new(MockChainService::new());
