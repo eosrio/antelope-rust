@@ -163,34 +163,31 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         };
         if let Some(raw) = linear {
             self.provider.record_applied_block(
-                head.head_block_num,
-                head.head_block_id,
-                raw.into(),
                 head,
+                raw.into(),
+                self.follower.canonical(head.head_block_num),
             );
         } else {
-            let mut cache = self
-                .provider
-                .cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Finalized bytes (including the portion newly finalized on the winning
             // branch) are always available in the log. Never serve orphaned cache hits.
-            cache.by_num.clear();
-            cache.by_id.clear();
-            cache.head = head;
+            // Build an index of existing fork-db allocations before the atomic swap.
+            let mut rebuilt = ReversibleBlockCache::new(head);
             for height in (lib_block_num..head.head_block_num).map(|n| n + 1) {
                 let entry = self
                     .follower
                     .canonical(height)
                     .context("missing canonical legacy block")?;
-                cache.record(
-                    height,
-                    entry.block_id,
-                    Arc::from(entry.raw_signed_block.as_slice()),
-                    head,
-                );
+                rebuilt.borrow_entry(entry);
             }
+            let old = std::mem::replace(
+                &mut *self
+                    .provider
+                    .cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                rebuilt,
+            );
+            drop(old);
         }
         self.provider.publish_committed_lib(lib_block_num);
         self.telemetry.record_committed_lib(lib_block_num);
@@ -233,6 +230,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             .info
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(info));
+        self.provider.record_cache_bytes(&self.telemetry);
         Ok(())
     }
 

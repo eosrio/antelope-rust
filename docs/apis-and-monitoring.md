@@ -114,6 +114,8 @@ Zero-dependency, single-binary read-only operator dashboard served directly from
 
 - **Chain, Finality & Health:**
   `antelope_head_block_num`, `antelope_lib_block_num`, `antelope_committed_lib_block_num`, `antelope_finality_lag_blocks`, `antelope_block_age_seconds`, `antelope_blocks_applied_total`, `antelope_blocks_per_sec`, `antelope_transactions_applied_total`, `antelope_actions_executed_total`, `antelope_fork_switches_total`, `antelope_strong_qcs_total`, `antelope_weak_qcs_total`, `antelope_critical_failure`, `antelope_tls_hybrid_pq_enabled`
+- **Recent-block and light-client caches:**
+  `antelope_cache_payload_bytes{cache}` and `antelope_cache_payload_cap_bytes{cache}` report the accounted resident payload and its limit for each [independent window](./configuration.md#http). `antelope_recent_block_borrowed_bytes` measures reversible payload served from the fork database without a second copy. A bootstrap can outlive the action proof at the same height. Evicted proofs return `unknown_block`. Individual leaves over 64 KiB omit their details. If eligible details exceed 4 MiB in one block, filters return `action details omitted`; select by index or receipt digest instead.
 - **Reversible State & Fork Tree:**
   `antelope_reversible_overlay_bytes`, `antelope_reversible_blocks`, `antelope_reversible_blocks_spilled_to_wal`, `antelope_reversible_depth_alert`, `antelope_fork_tree_canonical_blocks`, `antelope_fork_tree_noncanonical_blocks`, `antelope_fork_tree_noncanonical_bytes`, `antelope_fork_tree_evicted_total`, `antelope_fork_tree_rejected_total`
 - **Block Production & Watermarks:**

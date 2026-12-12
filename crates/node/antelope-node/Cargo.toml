@@ -30,6 +30,7 @@ clap = { workspace = true, features = ["env"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.4"
 hex.workspace = true
+memchr = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 ring = "0.17"
 rs_abieos = { git = "https://github.com/eosrio/rs-abieos", rev = "6c055321e55095d0c7e53b395c03e66dbf8108f9", default-features = false, features = ["rust-backend"] }
