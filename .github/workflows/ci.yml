@@ -43,6 +43,23 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: cargo test --workspace
 
+  windows-storage:
+    name: Windows Storage
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Test pinned reads, WAL replacement, rotation and retention
+        run: |
+          # MDBX bindgen needs the DLL alongside the runner's LLVM tools.
+          $env:LIBCLANG_PATH = Split-Path -Parent (Get-Command clang.exe).Source
+          cargo test --locked -p antelope-node --lib -- cold_read_tests reversible_cache block_log zstd_segment::tests native_v2_columnar_zstd
+
   native-blst:
     name: Native Savanna BLS Votes
     runs-on: ubuntu-latest
