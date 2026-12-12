@@ -1204,8 +1204,6 @@ bp_mesh_tx_policy = "validated_only"   # "validated_only" (default: locally exec
 bp_auth_timeout_ms = 2000              # Strict pre-auth deadline before socket close (default 2s)
 bp_max_pre_auth_connections = 32       # Isolated pre-auth accept semaphore (never starves max_peers)
 bp_max_pre_auth_per_ip = 4             # Per-IP concurrent pre-auth cap (rate-limited at 2 conn/s, burst 6)
-# Optional: layer hybrid PQ TLS 1.3 (X25519MLKEM768) underneath +bpauth2
-pq_tls = false
 
 [p2p.bp_peering]
 enabled = false                        # Opt-in encrypted NetMessage 16 endpoint envelopes & live reconciler
