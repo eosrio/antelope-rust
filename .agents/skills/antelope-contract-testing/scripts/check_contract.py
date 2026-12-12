@@ -75,8 +75,9 @@ def check(pg, path, case):
     rejections = []
     initial = read_table()
     call("state_snapshot", label="baseline")
+    rows = initial
     for i, step in enumerate(case["steps"], 1):
-        before = read_table()
+        before = rows
         preview = call("tx_simulate", **action(step))
         require(preview["status"] == "executed" and preview["simulated"]
                 and preview["lockstep_verified"], f"Simulation {i}: {preview.get('error')}")
@@ -86,16 +87,19 @@ def check(pg, path, case):
                 and committed["lockstep_verified"], f"Execution {i}: {committed.get('error')}")
         require(preview["state_diffs"] == committed["state_diffs"], f"Diff mismatch at step {i}")
 
+        rows = read_table()
+        payers = [row["payer"] for row in rows]
+        if "expected_payers" in step:
+            require(payers == step["expected_payers"], f"Unexpected RAM payers at step {i}: {payers}")
         evidence.append({
+            "payers": payers,
             "action": step["action"], "actor": step["actor"],
             "return_hex": committed["action_traces"][0]["return_value_hex"],
             "ram_bytes": {d["account"]: d["delta_bytes"] for d in committed["ram_deltas"]},
         })
 
-    rows = read_table()
     decoded = [row["json"] for row in rows]
     require(decoded == case["expected_rows"], f"Unexpected final rows: {decoded}")
-    payers = [row["payer"] for row in rows]
     require(payers == case["expected_payers"], f"Unexpected RAM payers: {payers}")
     for step in case["reject"]:
         report = call("tx_simulate", **action(step))

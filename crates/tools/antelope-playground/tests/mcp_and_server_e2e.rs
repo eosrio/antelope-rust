@@ -146,6 +146,7 @@ async fn mcp_json_rpc_session_full_lifecycle() {
         .await
         .expect("resources/list");
     let resources = res_list["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 9);
     for (path, mime, source) in [
         (
             "antelope-contracts/SKILL.md",
@@ -183,10 +184,11 @@ async fn mcp_json_rpc_session_full_lifecycle() {
         assert_eq!(entry["mimeType"], mime);
         let response = mcp
             .handle_value(json!({
-                "jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": { "uri": uri }
+                "jsonrpc": "2.0", "id": path, "method": "resources/read", "params": { "uri": uri }
             }))
             .await
             .expect("read skill file");
+        assert_eq!(response["id"], path);
         let item = &response["result"]["contents"][0];
         assert_eq!(item["uri"], uri);
         assert_eq!(item["mimeType"], mime);
@@ -209,16 +211,22 @@ async fn mcp_json_rpc_session_full_lifecycle() {
     assert!(sdk_text.contains("pub fn require_auth"));
     assert!(sdk_text.contains("pub struct Reader"));
 
-    let missing_res = mcp
-        .handle_value(json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "resources/read",
-            "params": { "uri": "playground://does-not-exist" }
-        }))
-        .await
-        .expect("unknown resource");
-    assert_eq!(missing_res["error"]["code"], -32002);
+    for uri in [
+        "playground://does-not-exist",
+        "playground://skills/antelope-contracts/assets/../SKILL.md",
+    ] {
+        let missing_res = mcp
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": uri,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .await
+            .expect("unknown resource");
+        assert_eq!(missing_res["id"], uri);
+        assert_eq!(missing_res["error"]["code"], -32002);
+    }
 
     // 4. `contract_compile` & `contract_deploy` (real `counter_rs` when rustc+wasm32 available!).
     let caps = probe_capabilities();

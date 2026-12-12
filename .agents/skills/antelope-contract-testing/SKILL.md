@@ -33,7 +33,7 @@ Write the case before running it. This example expects an owner-authorized `add`
 }
 ```
 
-The runner compares simulated and committed table diffs for each step, verifies the final decoded rows and RAM payers in primary-key order, and simulates the negative controls against that state. Match ABI JSON types exactly, including decimal strings for `uint64` results. Use a small complete table. The runner rejects paginated results. It then runs the fuzz case, rewinds, and rehearses a single pending proposal. Shutdown discards the sandbox and proposal. A nonzero exit indicates a failed or incomplete check.
+The runner compares simulated and committed table diffs for each step, verifies the final decoded rows and RAM payers in primary-key order, and simulates the negative controls against that state. For multi-step cases, set `expected_payers` on each intermediate step in primary-key order. This catches an incorrect RAM charge even if the next write corrects it. The top-level `expected_payers` applies to the final state. Match ABI JSON types exactly, including decimal strings for `uint64` results. Use a small complete table. The runner rejects paginated results. It then runs the fuzz case, rewinds, and rehearses a single pending proposal. Shutdown discards the sandbox and proposal. A nonzero exit indicates a failed or incomplete check.
 
 ## Interactive or custom cases
 
