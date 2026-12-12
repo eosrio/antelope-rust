@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use antelope_primitives::{
@@ -447,12 +448,12 @@ impl RecordBounds {
 }
 
 enum PinnedSpan {
-    Disk(File, RecordBounds),
+    Disk(Arc<File>, RecordBounds),
     Memory(u64, u64),
 }
 
 pub(crate) struct PinnedSpringBlock {
-    log: File,
+    log: Arc<File>,
     span: PinnedSpan,
 }
 
@@ -1071,10 +1072,13 @@ impl SpringBlockLog {
             return Ok(None);
         };
         let log = match record.location {
-            SpringLocation::Active(active) => {
-                pin_active_file(&active.log_file, || self.dir.join("blocks.log"))?
-            }
-            SpringLocation::Sealed(seg) => File::open(&seg.log_path)?,
+            SpringLocation::Active(active) => Arc::new(pin_active_file(&active.log_file, || {
+                self.dir.join("blocks.log")
+            })?),
+            SpringLocation::Sealed(seg) => self
+                .catalog
+                .open_segment_log(seg)
+                .map_err(map_catalog_error)?,
         };
         let span = if record.offsets.is_some() {
             // A read-only mount may have rebuilt the whole index in RAM. Copy only this span.
@@ -1088,9 +1092,17 @@ impl SpringBlockLog {
                             "missing index handle for block {block_num}"
                         ))
                     })?;
-                    pin_active_file(index, || self.dir.join("blocks.index"))?
+                    Arc::new(pin_active_file(index, || self.dir.join("blocks.index"))?)
                 }
-                SpringLocation::Sealed(seg) => File::open(&seg.index_path)?,
+                SpringLocation::Sealed(seg) => self
+                    .catalog
+                    .open_segment_index(seg)
+                    .map_err(map_catalog_error)?
+                    .ok_or_else(|| {
+                        BlockLogError::Corrupt(format!(
+                            "missing sealed index for block {block_num}"
+                        ))
+                    })?,
             };
             PinnedSpan::Disk(index, record.bounds)
         };
@@ -3152,6 +3164,35 @@ mod tests {
         assert_eq!(pre.first_block_num, 1);
         assert_eq!(pre.header_end_pos, 16 + 110);
         assert_eq!(pre.chain_id, cid);
+    }
+
+    #[test]
+    fn sealed_spring_pins_release_cached_pair_on_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = SpringBlockLogConfig::new(tmp.path()).with_chain_id(Checksum256([3; 32]));
+        cfg.stride = 2;
+        cfg.max_retained_files = Some(1);
+        let mut store = SpringBlockLog::open_rw(cfg).unwrap();
+        let chain = make_chain(101, 4);
+        for (n, id, bytes) in &chain[..2] {
+            store.append_raw_with_sync(*n, *id, bytes, false).unwrap();
+        }
+        let first = store.pin_block(101).unwrap().unwrap();
+        let PinnedSpan::Disk(index, _) = &first.span else {
+            panic!("expected a sealed index");
+        };
+        let log = Arc::downgrade(&first.log);
+        let idx = Arc::downgrade(index);
+        let second = store.pin_block(102).unwrap().unwrap();
+        assert_eq!((log.strong_count(), idx.strong_count()), (3, 3));
+        assert_eq!(second.id(102).unwrap(), chain[1].1);
+        for (n, id, bytes) in &chain[2..] {
+            store.append_raw_with_sync(*n, *id, bytes, false).unwrap();
+        }
+        assert!(store.pin_block(101).unwrap().is_none());
+        assert_eq!((log.strong_count(), idx.strong_count()), (1, 1));
+        assert_eq!(first.read(101, None).unwrap().as_ref(), Some(&chain[0].2));
+        assert_eq!((log.strong_count(), idx.strong_count()), (0, 0));
     }
 
     #[test]

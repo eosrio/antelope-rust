@@ -166,6 +166,7 @@ fn cold_reads_reject_corrupt_record_trailers() {
         let provider = provider(BlockLog::open_with_config(dir.path(), config).unwrap());
         append(&provider, &blocks);
         check_block(&provider, &blocks[0]);
+        assert_eq!(provider.cold_reads.failures(), (false, 0));
         let mut log = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -178,5 +179,89 @@ fn cold_reads_reject_corrupt_record_trailers() {
         log.write_all(&[byte[0] ^ 1]).unwrap();
         assert_eq!(provider.get_raw_block_by_num(101), None);
         assert_eq!(provider.get_raw_block_by_id(&blocks[0].1), None);
+        assert_eq!(provider.cold_reads.failures(), (true, 1));
     }
+}
+
+#[test]
+fn saturated_cold_reads_leave_descriptors_and_locks_available_for_rotation() {
+    use super::cold_reads::MAX_READERS;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = make_valid_chain(101, 5, 17);
+    let config = BlockLogConfig::native_v2()
+        .with_stride(4)
+        .with_frame_blocks(2);
+    let provider = &provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+    append(provider, &blocks[..2]);
+    std::thread::scope(|scope| {
+        // Each paused active reader holds two independent file handles.
+        let (paused, ready) = mpsc::channel();
+        let mut resumes = Vec::new();
+        let mut readers = Vec::new();
+        for _ in 0..MAX_READERS {
+            let (resume, go) = mpsc::channel();
+            resumes.push(resume);
+            let paused = paused.clone();
+            readers.push(scope.spawn(move || {
+                BEFORE_BLOCK_READ.with(|hook| {
+                    hook.set(Some(Box::new(move || {
+                        paused.send(()).unwrap();
+                        let _ = go.recv();
+                    })));
+                });
+                provider.get_raw_block_by_num(101)
+            }));
+        }
+        let timeout = Duration::from_secs(10);
+        for _ in 0..MAX_READERS {
+            ready.recv_timeout(timeout).expect("reader did not pin");
+        }
+
+        let (waiting, queued) = mpsc::channel();
+        provider.cold_reads.on_wait.set(waiting).unwrap();
+        let lookup = scope.spawn(|| provider.block_id_for_num(102));
+        queued
+            .recv_timeout(timeout)
+            .expect("ID lookup bypassed the shared limit");
+        assert!(provider.cache.try_write().is_ok());
+        assert!(provider.block_log.try_write().is_ok());
+        append(provider, &blocks[2..]); // rotate, then reuse the active names
+        for resume in resumes {
+            resume.send(()).unwrap();
+        }
+        for read in readers {
+            assert_eq!(
+                read.join().unwrap().as_deref(),
+                Some(blocks[0].2.as_slice())
+            );
+        }
+        assert_eq!(lookup.join().unwrap(), Some(blocks[1].1));
+        check_block(provider, &blocks[4]);
+        assert_eq!(provider.cold_reads.failures(), (false, 0));
+    });
+}
+
+#[test]
+fn missing_sealed_file_is_a_pin_error_not_a_retention_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = make_valid_chain(101, 4, 23);
+    let config = BlockLogConfig::spring()
+        .with_chain_id(Checksum256([3; 32]))
+        .with_stride(4)
+        .with_retained_dir(Some(dir.path().join("retained")));
+    let provider = provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+    append(&provider, &blocks);
+    assert_eq!(provider.block_id_for_num(100), None);
+    assert_eq!(provider.get_raw_block_by_num(105), None);
+    assert_eq!(provider.cold_reads.failures(), (false, 0));
+    let path = dir.path().join("retained/blocks-101-104.index");
+    let backup = path.with_extension("saved");
+    std::fs::rename(&path, &backup).unwrap();
+    assert_eq!(provider.block_id_for_num(101), None);
+    assert_eq!(provider.cold_reads.failures(), (true, 0));
+    std::fs::rename(backup, path).unwrap();
+    check_block(&provider, &blocks[0]);
+    assert_eq!(provider.cold_reads.failures(), (true, 0));
 }
