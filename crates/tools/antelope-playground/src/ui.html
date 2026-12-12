@@ -184,6 +184,18 @@
     justify-content: space-between;
     gap: 10px;
   }
+  #reset-dialog {
+    color: var(--fg);
+    background: var(--surface);
+    width: min(430px, 92vw);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 22px;
+  }
+  #reset-dialog::backdrop { background: rgb(0 0 0 / .55); }
+  #reset-dialog h2 { margin: 0; letter-spacing: -.04em; }
+  #reset-dialog p { color: var(--fg-2); margin: 10px 0 20px; font-size: 15px; }
+  #reset-dialog .row-flex { justify-content: flex-end; }
   .banner.visible { display: flex; }
   #btn-dismiss-banner { flex: none; white-space: nowrap; }
   #btn-dismiss-banner .icon { display: none; }
@@ -338,7 +350,7 @@
   .list-row-sub { font-size: 11px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* Main Stage */
-  section.stage {
+  .stage {
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -857,7 +869,7 @@
         <option value="lockstep">lockstep</option>
       </select>
       <button type="button" class="btn" id="btn-reset" title="Reset sandbox to clean genesis state" aria-label="Reset sandbox"><svg class="icon reset" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6M3.5 11a8.5 8.5 0 1 1 2 7"/></svg><span>Reset</span></button>
-      <button type="button" class="btn btn-primary" id="btn-demo"><svg class="icon play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4L20 12 6 20Z"/></svg><span id="demo-label">Run Vault Audit</span></button>
+      <button type="button" class="btn btn-primary" id="btn-demo"><svg class="icon play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4L20 12 6 20Z"/></svg><span id="demo-label">Vault Audit Demo</span></button>
     </div>
   </header>
   <div class="telemetry">
@@ -873,6 +885,15 @@
       <span id="cap-wat">WAT: Ready</span>
     </div>
   </div>
+
+  <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-warning">
+    <h2 id="reset-title">Reset the sandbox?</h2>
+    <p id="reset-warning">This clears deployed contracts, table data and snapshots for everyone sharing this sandbox. You can’t undo the reset.</p>
+    <form method="dialog" class="row-flex">
+      <button type="submit" class="btn" value="cancel" autofocus>Cancel</button>
+      <button type="submit" class="btn btn-primary" value="reset" id="confirm-reset">Reset sandbox</button>
+    </form>
+  </dialog>
 
   <div class="banner" id="global-banner" role="status">
     <span id="global-banner-text"></span>
@@ -2150,6 +2171,15 @@
       const res = await apiFetch("/api/demo/vault-audit", { method: "POST" });
       if (res.ok) {
         const d = res.data;
+        const rule = d.vulnerable_fuzz?.counterexample?.violation?.invariant;
+        if (d.vulnerable_fuzz?.passed !== false || rule?.kind !== "action_must_reject"
+            || rule.action !== "withdraw" || d.patched_fuzz?.passed !== true
+            || d.patched_fuzz.iterations_run !== d.requested_iterations || !(d.requested_iterations > 0)
+            || d.deposit_report?.status !== "executed" || d.deposit_report.lockstep_verified !== true
+            || d.proposal?.status !== "pending") {
+          showBanner("Vault audit incomplete. Check the withdrawal test, patch results and proposal status.", "err");
+          return;
+        }
         renderExecutionInspector(d.deposit_report, null);
         renderFuzzReport(d.patched_fuzz);
         $("tbl-code").value = "dev";
@@ -2159,16 +2189,18 @@
         await queryTable();
         showBanner(
           "Vault audit (" + d.frontend_used + ") · Unauthorized withdrawal detected. Patch " +
-          d.patched_fuzz.iterations_run + "/" + d.patched_fuzz.iterations_run + " PASS · " + d.proposal.id + " awaits approval.",
+          d.patched_fuzz.iterations_run + "/" + d.requested_iterations + " PASS · " + d.proposal.id + " awaits approval.",
           "ok"
         );
         switchTab("trace");
       } else {
         showBanner((res.data && res.data.error) || "Vault Audit Demo failed", "err");
       }
+    } catch (error) {
+      showBanner("Vault audit interrupted. " + error.message, "err");
     } finally {
       btn.disabled = false;
-      $("demo-label").textContent = "Run Vault Audit";
+      $("demo-label").textContent = "Vault Audit Demo";
     }
   }
 
@@ -2272,8 +2304,21 @@
     setTheme(cur === "dark" ? "light" : "dark");
   });
   $("btn-dismiss-banner").addEventListener("click", hideBanner);
-  $("btn-demo").addEventListener("click", runVaultAuditDemo);
-  $("btn-reset").addEventListener("click", resetSandbox);
+  function confirmReset(demo) {
+    const dialog = $("reset-dialog");
+    dialog.returnValue = "";
+    $("reset-title").textContent = demo ? "Reset and run the Vault Audit Demo?" : "Reset the sandbox?";
+    $("confirm-reset").textContent = demo ? "Reset and run demo" : "Reset sandbox";
+    dialog.onclose = () => {
+      if (dialog.returnValue === "reset") {
+        if (demo) runVaultAuditDemo();
+        else resetSandbox();
+      }
+    };
+    dialog.showModal();
+  }
+  $("btn-demo").addEventListener("click", () => confirmReset(true));
+  $("btn-reset").addEventListener("click", () => confirmReset(false));
   $("btn-take-snap").addEventListener("click", takeSnapshot);
   $("btn-create-acct").addEventListener("click", createAccount);
   $("btn-query-table").addEventListener("click", queryTable);

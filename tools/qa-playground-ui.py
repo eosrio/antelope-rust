@@ -164,8 +164,23 @@ def main() -> int:
             page.keyboard.press("ArrowLeft")
             expect(page.locator("#panel-trace")).to_be_visible()
 
-            # Run Vault Audit Demo end-to-end
-            page.locator("#btn-demo").click()
+            # Cancelling a demo must leave the shared sandbox alone.
+            demo = page.locator("#btn-demo")
+            confirm = page.locator("#confirm-reset")
+            audit_path = "**/api/demo/vault-audit"
+            demo_posts = []
+            page.on("request", lambda r: demo_posts.append(r.method)
+                    if r.url.endswith("/api/demo/vault-audit") else None)
+            demo.click()
+            expect(page.locator("#reset-warning")).to_contain_text("snapshots")
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            expect(page.locator("#reset-dialog")).to_be_hidden()
+            with page.expect_response(audit_path, timeout=30000) as response:
+                demo.click()
+                confirm.click()
+            if demo_posts != ["POST"]:
+                raise RuntimeError("The demo must only run once after confirmation")
+            report = response.value.json()
             banner = page.locator("#global-banner")
             expect(banner).to_contain_text("40/40 PASS", timeout=30000)
             expect(banner).to_contain_text("prop-0001")
@@ -230,6 +245,17 @@ def main() -> int:
             expect(page.locator("#sidebar")).to_be_visible()
             page.locator("#btn-rail").click()
             expect(page.locator("#sidebar")).to_be_hidden()
+
+            # Reuse the real response and change one verdict at a time. These
+            # intercepted requests must never reset the sandbox a second time.
+            for key, verdict in [("patched_fuzz", False), ("vulnerable_fuzz", True)]:
+                altered = {**report, key: {**report[key], "passed": verdict}}
+                page.route(audit_path, lambda route: route.fulfill(json=altered), times=1)
+                demo.click()
+                confirm.click()
+                expect(banner).to_contain_text("Vault audit incomplete")
+                expect(banner).not_to_contain_text("PASS")
+                page.locator("#btn-dismiss-banner").click()
 
             context.close()
             browser.close()

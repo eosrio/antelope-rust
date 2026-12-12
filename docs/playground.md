@@ -35,7 +35,7 @@ cargo build --release -p antelope-playground
 
 ## Explore the playground
 
-Open [the local playground](http://127.0.0.1:8787/) after starting `serve` or `mcp --ui-listen`. The interface and fonts ship in the binary. **Run Vault Audit** runs a local example and queues a proposal for review.
+Open [the local playground](http://127.0.0.1:8787/) after starting `serve` or `mcp --ui-listen`. The interface and fonts ship in the binary. Use a disposable instance for **Vault Audit Demo**. Confirming the reset clears deployed contracts, table data and snapshots for everyone using that sandbox. A successful demo queues a proposal for review.
 
 - **Trace** shows which table rows changed, how much RAM the action used and which contracts it called.
 - **Studio** lets you edit a Rust or WAT template, compile it and run actions in the sandbox.
