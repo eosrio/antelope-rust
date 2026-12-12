@@ -51,8 +51,12 @@ use crate::templates::{
 };
 use crate::types::{CompileDiagnostic, CompileRequest, CompiledContract, CompilerFrontend};
 
-/// Embedded zero-dependency Human Mission-Control WebUI (`GET /`).
+/// Embedded playground. The website's fonts are compiled into the same binary.
 pub const PLAYGROUND_UI_HTML: &str = include_str!("ui.html");
+const UI_FONTS: &str = include_str!("../../../../tools/site/assets/fonts.css");
+const DM_SANS: &[u8] = include_bytes!("../../../../tools/site/assets/dm-sans.woff2");
+const INSTRUMENT_SERIF: &[u8] =
+    include_bytes!("../../../../tools/site/assets/instrument-serif.woff2");
 
 /// Request header carrying the per-process API session token required on every `POST`.
 pub const API_TOKEN_HEADER: &str = "X-Playground-Token";
@@ -514,6 +518,7 @@ pub struct ProposalDecisionResponse {
 /// Complete report returned by `POST /api/demo/vault-audit` & `antelope-playground demo`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultAuditDemoReport {
+    pub requested_iterations: usize,
     pub frontend_used: CompilerFrontend,
     pub vulnerable_compile_ms: u64,
     pub vulnerable_code_hash: String,
@@ -1356,6 +1361,17 @@ impl PlaygroundHub {
 
         // Step 2: Fuzz vulnerable contract -> MUST catch unauthorized withdraw!
         let vulnerable_fuzz = self.fuzz(source, fuzz_req.clone()).await?;
+        let expected_failure = vulnerable_fuzz
+            .counterexample
+            .as_ref()
+            .is_some_and(|example| {
+                matches!(&example.violation.invariant,
+                InvariantRule::ActionMustReject { account, action, forbidden_actor, .. }
+                    if account == "dev" && action == "withdraw" && forbidden_actor == "bob")
+            });
+        if vulnerable_fuzz.passed || !expected_failure {
+            bail!("demo did not reproduce the unauthorized withdrawal");
+        }
 
         // Step 3: Compile + deploy patched vault
         let patched_deploy = self
@@ -1399,10 +1415,17 @@ impl PlaygroundHub {
             )
             .await?;
 
-        self.take_snapshot(source, "post-patch-verified").await?;
+        if deposit_report.status != ExecutionStatus::Executed || !deposit_report.lockstep_verified {
+            bail!("demo deposit failed lockstep verification");
+        }
 
         // Step 5: Re-run exact same fuzzer against patched contract -> 100% PASS!
+        let requested_iterations = fuzz_req.iterations;
         let patched_fuzz = self.fuzz(source, fuzz_req).await?;
+        if !patched_fuzz.passed || patched_fuzz.iterations_run != requested_iterations {
+            bail!("patched vault failed or did not complete the requested fuzz iterations");
+        }
+        self.take_snapshot(source, "post-patch-verified").await?;
 
         // Step 6: Queue audited release proposal for human sign-off
         let proposal = self
@@ -1414,7 +1437,7 @@ impl PlaygroundHub {
                         "Fixed missing require_auth(owner) in dev::withdraw caught by deterministic InvariantFuzzer (seed=42). Patched build ({}) passed {}/{} fuzz iterations with 0 violations and lockstep Wasmi==Winch parity.",
                         &patched_deploy.code_hash[..12.min(patched_deploy.code_hash.len())],
                         patched_fuzz.iterations_run,
-                        patched_fuzz.iterations_run
+                        requested_iterations
                     ),
                     proposed_by: Some("audit-agent".to_owned()),
                     target_account: "dev".to_owned(),
@@ -1446,6 +1469,7 @@ impl PlaygroundHub {
             .await?;
 
         Ok(VaultAuditDemoReport {
+            requested_iterations,
             frontend_used: frontend,
             vulnerable_compile_ms: vuln_deploy.compile_ms.unwrap_or(0),
             vulnerable_code_hash: vuln_deploy.code_hash,
@@ -1797,7 +1821,9 @@ impl HttpAccessPolicy {
             }
         }
 
-        let ui_html = PLAYGROUND_UI_HTML.replace(UI_TOKEN_PLACEHOLDER, &session_token);
+        let ui_html = PLAYGROUND_UI_HTML
+            .replace("/* PLAYGROUND_FONTS */", UI_FONTS)
+            .replace(UI_TOKEN_PLACEHOLDER, &session_token);
         Ok(Self {
             allowed_authorities,
             session_token,
@@ -2197,6 +2223,15 @@ async fn handle_http_connection(
                 true,
             )
             .await?;
+        }
+        ("GET", "/dm-sans.woff2") | ("GET", "/instrument-serif.woff2") => {
+            let font = if req.path == "/dm-sans.woff2" {
+                DM_SANS
+            } else {
+                INSTRUMENT_SERIF
+            };
+            write_http_response(&mut stream, "200 OK", "font/woff2", font, head_only, false)
+                .await?;
         }
         ("GET", "/healthz") => {
             write_json_value(&mut stream, "200 OK", &json!({ "ok": true }), head_only).await?;

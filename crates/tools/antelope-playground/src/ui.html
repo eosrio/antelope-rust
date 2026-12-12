@@ -6,64 +6,62 @@
 <meta name="apg-session-token" content="__APG_SESSION_TOKEN__">
 <title>antelope-playground · AI Contract Studio</title>
 <style>
-  :root, [data-theme="dark"] {
-    --bg: #0b0e14;
-    --surface: #111621;
-    --surface-2: #161c2a;
-    --surface-3: #1b2233;
-    --surface-hover: #1e2638;
-    --border: #222a3a;
-    --border-strong: #313d54;
-    --fg: #e6edf7;
-    --fg-2: #9aa7bd;
-    --fg-3: #6c7a93;
-    --accent: #38bdf8;
-    --accent-soft: rgba(56, 189, 248, 0.12);
-    --accent-border: rgba(56, 189, 248, 0.38);
-    --mcp: #a78bfa;
-    --mcp-soft: rgba(167, 139, 250, 0.14);
-    --mcp-border: rgba(167, 139, 250, 0.4);
-    --ok: #22c55e;
-    --ok-soft: rgba(34, 197, 94, 0.12);
-    --ok-border: rgba(34, 197, 94, 0.36);
-    --warn: #f59e0b;
-    --warn-soft: rgba(245, 158, 11, 0.12);
-    --warn-border: rgba(245, 158, 11, 0.38);
-    --err: #ef4444;
-    --err-soft: rgba(239, 68, 68, 0.12);
-    --err-border: rgba(239, 68, 68, 0.38);
-    --code-bg: #0d1119;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  /* PLAYGROUND_FONTS */
+  :root {
+    --sans: DM, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --gutter: clamp(14px, 1.6vw, 28px);
+    --orange: #fa501f;
+    --ink: #191a16;
+    --paper: #f7f4eb;
+    color-scheme: dark;
+    --bg: #161713;
+    --surface: #20211d;
+    --surface-2: #262722;
+    --surface-3: #30312b;
+    --surface-hover: #33342e;
+    --border: #393a33;
+    --border-strong: #595a50;
+    --fg: var(--paper);
+    --fg-2: #cccbbf;
+    --fg-3: #a7a799;
+    --accent: #ff865e;
+    --mcp: #c4aff7;
+    --ok: #8bd3a7;
+    --warn: #f6bd65;
+    --err: #ff9285;
+    --code-bg: #181915;
+    --selection: #74341d;
+    --accent-soft: color-mix(in srgb, var(--orange) 10%, var(--surface));
+    --accent-border: color-mix(in srgb, var(--accent) 45%, var(--surface));
+    --ok-soft: color-mix(in srgb, var(--ok) 9%, var(--surface));
+    --ok-border: color-mix(in srgb, var(--ok) 36%, var(--surface));
+    --warn-soft: color-mix(in srgb, var(--warn) 9%, var(--surface));
+    --warn-border: color-mix(in srgb, var(--warn) 36%, var(--surface));
+    --err-soft: color-mix(in srgb, var(--err) 9%, var(--surface));
+    --err-border: color-mix(in srgb, var(--err) 36%, var(--surface));
+    --mcp-soft: color-mix(in srgb, var(--mcp) 9%, var(--surface));
+    --mcp-border: color-mix(in srgb, var(--mcp) 36%, var(--surface));
   }
-
   [data-theme="light"] {
-    --bg: #f4f6fa;
-    --surface: #ffffff;
-    --surface-2: #f8fafc;
-    --surface-3: #eef2f7;
-    --surface-hover: #e9eff7;
-    --border: #dce3ee;
-    --border-strong: #c2cde0;
-    --fg: #0f172a;
-    --fg-2: #475569;
-    --fg-3: #64748b;
-    --accent: #0284c7;
-    --accent-soft: rgba(2, 132, 199, 0.1);
-    --accent-border: rgba(2, 132, 199, 0.35);
-    --mcp: #7c3aed;
-    --mcp-soft: rgba(124, 58, 237, 0.1);
-    --mcp-border: rgba(124, 58, 237, 0.35);
-    --ok: #15803d;
-    --ok-soft: rgba(21, 128, 61, 0.1);
-    --ok-border: rgba(21, 128, 61, 0.34);
-    --warn: #b45309;
-    --warn-soft: rgba(180, 83, 9, 0.1);
-    --warn-border: rgba(180, 83, 9, 0.35);
-    --err: #dc2626;
-    --err-soft: rgba(220, 38, 38, 0.1);
-    --err-border: rgba(220, 38, 38, 0.34);
-    --code-bg: #f1f5f9;
+    color-scheme: light;
+    --bg: var(--paper);
+    --surface: #fffdf7;
+    --surface-2: #f4f1e7;
+    --surface-3: #ebe7dc;
+    --surface-hover: #ece9df;
+    --border: #d6d3c8;
+    --border-strong: #aea99a;
+    --fg: var(--ink);
+    --fg-2: #494a41;
+    --fg-3: #66665b;
+    --accent: #b0320d;
+    --mcp: #624297;
+    --ok: #176541;
+    --warn: #855106;
+    --err: #ad2c1f;
+    --code-bg: #fbf9f1;
+    --selection: #ffd3bf;
   }
 
   * { box-sizing: border-box; }
@@ -77,7 +75,7 @@
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
   }
-  ::selection { background: var(--accent-soft); color: var(--fg); }
+  ::selection { background: var(--selection); color: var(--fg); }
   ::-webkit-scrollbar { width: 8px; height: 8px; }
   ::-webkit-scrollbar-track { background: var(--bg); }
   ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
@@ -87,46 +85,35 @@
   .muted { color: var(--fg-3); }
   .sub { color: var(--fg-2); }
 
-  /* Top operational bar */
-  header.topbar {
-    position: sticky;
-    top: 0;
-    z-index: 40;
+  body { max-width: 1920px; margin-inline: auto; }
+  body, button { letter-spacing: -.012em; }
+  .mono, code, pre, textarea { letter-spacing: 0; }
+  input { accent-color: var(--accent); }
+  .icon { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .topbar, .brand-group, .controls-group, .telemetry, .metrics {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 10px;
-    min-height: 50px;
-    padding: 6px 16px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
   }
-  .brand-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-  .brand-title {
-    font-size: 14px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    color: var(--fg);
-    white-space: nowrap;
-  }
-  .brand-sub {
-    font-size: 12px;
-    color: var(--fg-3);
-    white-space: nowrap;
-  }
-  .controls-group {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
+  .topbar, .telemetry { justify-content: space-between; padding-inline: var(--gutter); }
+  .topbar { padding-block: 15px; border-bottom: 1px solid var(--fg); }
+  .brand-title { font-size: 22px; font-weight: 760; letter-spacing: -.06em; }
+  .brand-group { white-space: nowrap; line-height: 1; margin: 0; }
+  .brand-group > svg { width: 39px; height: 39px; }
+  .brand-sub { font: italic 400 26px/1 IS, Georgia, serif; letter-spacing: -.015em; }
+  .brand-sub::before { content: "/"; font: 300 20px var(--sans); margin-right: 10px; color: var(--border-strong); }
+  .period { color: var(--orange); }
+  .telemetry { padding-block: 9px; border-bottom: 1px solid var(--border); flex-wrap: wrap; font: 11px/1.4 var(--mono); }
+  .metrics { flex-wrap: wrap; gap: 6px 14px; color: var(--fg-2); min-width: 0; }
+  .metrics > span { display: inline-flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+  .metrics > span + span { padding-left: 14px; border-left: 1px solid var(--border); }
+  #pill-sse .dot { box-shadow: 0 0 0 3px var(--surface-3); margin-left: 3px; }
+  #pill-sse { color: var(--fg); }
+  #engine-select { height: 34px; width: auto; background: transparent; }
+  #btn-theme { padding-inline: 9px; }
+  [data-theme=dark] .moon, [data-theme=light] .sun, #btn-rail { display: none; }
+  #btn-demo .icon { width: 14px; height: 14px; fill: currentColor; }
+  #btn-demo:disabled .icon { opacity: .5; }
 
   .chip {
     display: inline-flex;
@@ -139,7 +126,8 @@
     color: var(--fg-2);
     font-size: 11px;
     font-weight: 500;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    max-width: 100%;
   }
   .chip-ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-soft); }
   .chip-warn { color: var(--warn); border-color: var(--warn-border); background: var(--warn-soft); }
@@ -164,34 +152,28 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 29px;
-    padding: 0 11px;
+    min-height: 34px;
+    padding: 6px 13px;
     border-radius: 5px;
     border: 1px solid var(--border-strong);
     background: var(--surface-2);
     color: var(--fg);
     font-family: var(--sans);
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
-    white-space: nowrap;
+    line-height: 1.3;
     transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
   }
   .btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent-border); }
   .btn:disabled { opacity: 0.52; cursor: not-allowed; }
-  .btn-primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #06131f;
-    font-weight: 600;
-  }
-  [data-theme="light"] .btn-primary { color: #ffffff; }
-  .btn-primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+  .btn-primary { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+  .btn-primary:hover:not(:disabled) { background: var(--orange); color: #120d08; border-color: var(--orange); }
   .btn-ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-soft); }
-  .btn-ok:hover:not(:disabled) { background: var(--ok); color: #051b0c; }
+  .btn-ok:hover:not(:disabled) { background: var(--ok); color: var(--bg); }
   .btn-err { color: var(--err); border-color: var(--err-border); background: var(--err-soft); }
-  .btn-err:hover:not(:disabled) { background: var(--err); color: #ffffff; }
-  .btn-sm { height: 24px; padding: 0 8px; font-size: 11px; }
+  .btn-err:hover:not(:disabled) { background: var(--err); color: var(--bg); }
+  .btn-sm { min-height: 31px; padding: 4px 10px; font-size: 12px; }
 
   .banner {
     display: none;
@@ -202,7 +184,21 @@
     justify-content: space-between;
     gap: 10px;
   }
+  #reset-dialog {
+    color: var(--fg);
+    background: var(--surface);
+    width: min(430px, 92vw);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 22px;
+  }
+  #reset-dialog::backdrop { background: rgb(0 0 0 / .55); }
+  #reset-dialog h2 { margin: 0; letter-spacing: -.04em; }
+  #reset-dialog p { color: var(--fg-2); margin: 10px 0 20px; font-size: 15px; }
+  #reset-dialog .row-flex { justify-content: flex-end; }
   .banner.visible { display: flex; }
+  #btn-dismiss-banner { flex: none; white-space: nowrap; }
+  #btn-dismiss-banner .icon { display: none; }
   .banner-err { background: var(--err-soft); border-color: var(--err-border); color: var(--err); }
   .banner-ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
   .banner-info { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
@@ -210,9 +206,8 @@
   /* Two-column Mission Control Shell */
   .shell {
     display: grid;
-    grid-template-columns: 332px minmax(0, 1fr);
-    min-height: calc(100vh - 50px);
-    max-width: 1720px;
+    grid-template-columns: clamp(285px, 23vw, 355px) minmax(0, 1fr);
+    min-height: calc(100vh - 104px);
     margin: 0 auto;
   }
 
@@ -235,19 +230,30 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 9px 12px;
-    background: var(--surface-2);
+    padding: 12px 16px;
+    min-height: 52px;
+    background: transparent;
     border-bottom: 1px solid var(--border);
   }
   .rail-title {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--fg-2);
+    display: inline-flex;
+    gap: 9px;
+    align-items: center;
+    font-size: 15px;
+    font-weight: 640;
+    letter-spacing: -.028em;
   }
+  .rail-title .icon { color: var(--accent); }
+  .rail-hdr .chip { background: transparent; padding: 1px 6px; }
+  .rail-section:last-child { border-bottom: none; }
+  .rail-body .empty, .rail #feed-list .empty { text-align: left; }
+  .rail #feed-list .empty { padding: 20px 16px; }
+  #accounts-list .list-row { background: transparent; border: 0; border-radius: 0; border-top: 1px solid var(--border); padding: 8px 0 4px; }
+  #accounts-list .list-row-main { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px; }
+  #accounts-list .list-row-title::before { content: "@"; color: var(--fg-3); margin-right: 2px; }
+  #accounts-list .list-row-sub { margin-left: auto; }
   .feed-list {
-    max-height: 360px;
+    max-height: clamp(240px, 38vh, 460px);
     overflow-y: auto;
   }
   .feed-item {
@@ -298,7 +304,7 @@
   }
 
   .rail-body {
-    padding: 10px 12px;
+    padding: 14px 16px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -310,7 +316,9 @@
   }
   .input, select, textarea {
     width: 100%;
-    padding: 6px 9px;
+    min-width: 0;
+    min-height: 32px;
+    padding: 7px 9px;
     border-radius: 5px;
     border: 1px solid var(--border-strong);
     background: var(--code-bg);
@@ -318,6 +326,8 @@
     font-family: var(--sans);
     font-size: 12px;
   }
+  /* WebKit sizes native selects independently of min-height. */
+  select.input { height: 32px; }
   .input.mono, textarea.mono, select.mono { font-family: var(--mono); }
   .input::placeholder, textarea::placeholder { color: var(--fg-3); }
   textarea { resize: vertical; line-height: 1.45; }
@@ -340,7 +350,7 @@
   .list-row-sub { font-size: 11px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* Main Stage */
-  section.stage {
+  .stage {
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -354,15 +364,20 @@
     padding: 0 16px;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
-    overflow-x: auto;
+    position: sticky;
+    top: 0;
+    z-index: 5;
   }
-  .tab-list { display: flex; gap: 4px; }
+  .tab-list { display: flex; gap: clamp(14px, 2.25vw, 40px); }
+  .tab-btn .icon { color: var(--fg-3); }
+  .tab-btn[aria-selected=true] .icon { color: var(--accent); }
   .tab-btn {
     position: relative;
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    padding: 11px 14px;
+    padding: 0 2px;
+    min-height: 51px;
     background: transparent;
     border: none;
     color: var(--fg-2);
@@ -380,8 +395,8 @@
     left: 0;
     right: 0;
     bottom: 0;
-    height: 2px;
-    background: var(--accent);
+    height: 3px;
+    background: var(--orange);
   }
   .tab-badge {
     display: inline-flex;
@@ -404,7 +419,7 @@
   }
 
   .stage-body {
-    padding: 16px;
+    padding: var(--gutter);
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -425,18 +440,18 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 9px 14px;
-    background: var(--surface-2);
+    padding: 13px 17px;
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
   .panel-title {
     margin: 0;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 18px;
+    letter-spacing: -.04em;
+    font-weight: 640;
     color: var(--fg);
   }
-  .panel-body { padding: 14px; min-width: 0; }
+  .panel-body { padding: 17px; min-width: 0; }
 
   .grid-2 {
     display: grid;
@@ -603,8 +618,8 @@
     gap: 4px;
   }
   .field-label {
-    font-size: 11px;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 580;
     color: var(--fg-2);
   }
   .row-flex {
@@ -642,7 +657,7 @@
     padding: 24px 14px;
     text-align: center;
     color: var(--fg-3);
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .seg {
@@ -656,84 +671,259 @@
     border-right: 1px solid var(--border-strong);
     background: var(--surface);
     color: var(--fg-2);
-    padding: 4px 10px;
-    font-size: 11px;
+    padding: 7px 11px;
+    font-family: var(--sans);
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
   }
   .seg button:last-child { border-right: none; }
   .seg button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
-  @media (max-width: 1024px) {
-    .shell { grid-template-columns: 1fr; }
-    aside.rail { border-right: none; border-bottom: 1px solid var(--border); }
-    .feed-list { max-height: 240px; }
-    .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .grid-2, .grid-3, .diff-cols { grid-template-columns: 1fr; }
-    .ram-row { grid-template-columns: 90px minmax(0, 1fr) 115px; }
+  .controls-group { margin-left: auto; }
+  #btn-theme { order: 1; }
+  #cap-rust.ready, #cap-wat { color: var(--ok); }
+  #cap-rust.missing { color: var(--warn); }
+  .row-flex, .field-group, .seg, .feed-top, .feed-badges { min-width: 0; }
+  .panel, .banner, .kpi-val, .feed-item, .scorecard { overflow-wrap: anywhere; }
+  .feed-top, .feed-badges { flex-wrap: wrap; }
+  .seg button { flex: 1 1 auto; }
+  .inline-form .btn { flex: none; }
+  .seg button:hover { background: var(--surface-hover); }
+  .seg button:focus-visible, .feed-item:focus-visible { outline-offset: -2px; }
+  #template-buttons button { font-family: var(--mono); }
+  .kpi-strip { grid-template-columns: 1fr 1fr 1.12fr 1.6fr 1fr; }
+  .kpi-label, .eyebrow {
+    text-transform: uppercase;
+    letter-spacing: .07em;
+    font: 11px/1.4 var(--mono);
   }
-  @media (max-width: 520px) {
-    header.topbar { padding: 8px 10px; }
-    .stage-body { padding: 10px; }
-    .btn { height: 34px; }
-    .tab-btn { padding: 10px 10px; font-size: 12px; }
+  .kpi-cell { padding: 14px; }
+  .kpi-val { min-height: 22px; margin-top: 6px; }
+  .kpi-val .chip { padding: 2px 5px; font-size: 11px; }
+  .welcome {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: clamp(24px, 3vw, 54px);
+    border-radius: 0;
+    border-width: 1px 0;
+    border-color: var(--fg);
+  }
+  .eyebrow { display: flex; align-items: center; gap: 9px; color: var(--fg-2); }
+  .eyebrow::before { content: ""; width: 7px; height: 7px; background: var(--orange); }
+  .welcome h2 { margin: 14px 0 9px; font-size: clamp(38px, 3.6vw, 64px); letter-spacing: -.065em; line-height: 1; font-weight: 630; }
+  .welcome i { font: italic 400 1.09em/.9 IS, Georgia, serif; letter-spacing: -.022em; }
+  .welcome p { margin: 0 0 20px; max-width: 49ch; font-size: 15px; color: var(--fg-2); }
+  .welcome .btn span { font-size: 17px; margin-left: 6px; }
+  .trace-print { flex: none; width: 36%; max-width: 405px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .trace-route { stroke-dasharray: 1; animation: trace-route 1.15s ease-in-out; }
+    @keyframes trace-route { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  }
+  .query { display: grid; grid-template-columns: 100px 100px 130px auto; gap: 8px; align-items: end; }
+  .query .btn { min-height: 32px; }
+  .source-heading { display: flex; align-items: baseline; justify-content: space-between; }
+  #cursor { font-size: 11px; white-space: pre; }
+  .editor {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    background: var(--code-bg);
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .editor:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #gutter, #studio-source {
+    margin: 0;
+    padding: 12px;
+    font: 13px/21px var(--mono);
+    tab-size: 4;
+    border: none;
+    border-radius: 0;
+    outline: none;
+  }
+  #gutter {
+    user-select: none;
+    height: 0;
+    min-height: 100%;
+    padding-bottom: 36px;
+    overflow: hidden;
+    color: var(--fg-3);
+    text-align: right;
+    background: var(--surface-2);
+    border-right: 1px solid var(--border);
+  }
+  #studio-source { min-height: 160px; caret-color: var(--accent); }
+  .panel-title + .seg { margin-left: 6px; }
+  #proposals-list .empty { padding: 64px 16px; }
+  #proposals-list .empty strong { display: block; font-size: 24px; letter-spacing: -.04em; color: var(--fg); margin-bottom: 6px; }
+  #proposals-list .empty code { color: var(--accent); }
+  @media (min-width: 901px) {
+    .rail { position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto; }
+    .rail-section { flex-shrink: 0; min-height: auto; }
+  }
+  @media (max-width: 1120px) {
+    .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .kpi-cell:nth-child(4) { grid-column: span 2; }
+    #panel-studio > .grid-2, #trace-inspector > .grid-2 { grid-template-columns: 1fr; }
+    .trace-print { width: 28%; }
+    .welcome h2 { font-size: 38px; }
+  }
+  @media (max-width: 900px) {
+    .shell { display: block; }
+    aside.rail { display: none; border: 0; }
+    aside.rail.expanded { display: flex; }
+    .feed-list { max-height: 260px; }
+    #btn-rail { display: inline-flex; }
+    #btn-rail[aria-expanded=true] { background: var(--accent-soft); border-color: var(--accent); }
+    .topbar { flex-wrap: wrap; padding-block: 10px; }
+    .controls-group { order: 2; width: 100%; margin: 0; }
+    #btn-demo { margin-left: auto; }
+    .metrics { gap: 6px 9px; }
+    .metrics > span + span { padding-left: 9px; }
+    .telemetry { gap: 6px; }
+    .tabs .tab-list { width: 100%; justify-content: space-between; }
+  }
+  @media (max-width: 640px) {
+    .grid-2, .diff-cols { grid-template-columns: 1fr; }
+    .grid-3 { gap: 8px; }
+    .ram-row { grid-template-columns: 78px minmax(0, 1fr) 108px; }
+    .kpi-strip { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    .kpi-cell:nth-child(4) { grid-column: auto; }
+    .kpi-cell:last-child { grid-column: span 2; }
+    .kpi-cell { padding: 10px; }
+    .controls-group { gap: 6px; }
+    .brand-group { gap: 6px; }
+    .brand-title { font-size: 19px; }
+    .brand-group > svg { width: 32px; height: 32px; }
+    .brand-sub { font-size: 23px; }
+    #btn-dismiss-banner .icon { display: block; }
+    #btn-dismiss-banner span, #btn-reset span, #btn-rail span, .trace-print, .tab-btn .icon { display: none; }
+    .btn, .btn-sm, #engine-select { min-height: 38px; padding-inline: 9px; }
+    #engine-select, select.input { height: 38px; }
+    #engine-select { padding-inline: 5px; }
+    .metrics { font-size: 10px; gap: 4px 7px; }
+    .metrics > span + span { padding-left: 7px; }
+    .tabs .tab-list { gap: 5px; }
+    nav.tabs { padding-inline: 12px; }
+    .tab-btn { min-height: 44px; font-size: 13px; gap: 4px; }
+    .panel-hdr, .panel-body { padding: 13px; }
+    .welcome { padding: 26px 16px; }
+    .welcome p { font-size: 14px; }
+    .query { width: 100%; grid-template-columns: 1fr 1fr 1.3fr; }
+    .query .btn { grid-column: 1/-1; min-height: 38px; }
+    .panel-title + .seg { width: 100%; margin: 0; }
+    .seg button { min-height: 38px; padding: 6px; }
+    .grid-3 .field-group { justify-content: end; }
+    #panel-studio .grid-3 { grid-template-columns: 1fr 1fr; }
+    #panel-studio .grid-3 .field-group:nth-child(2) { grid-column: 1/-1; grid-row: 2; }
+    .input { min-height: 38px; }
+    #gutter, #studio-source { padding-inline: 7px; font-size: 12px; }
+    #proposals-list .empty { padding: 30px 0; }
+  }
+  @media (max-width: 390px) {
+    :root { --gutter: 10px; }
+    #btn-demo { font-size: 12px; gap: 4px; padding-inline: 7px; }
+    .controls-group { gap: 4px; }
+    #btn-demo .icon { display: none; }
+    #btn-rail, #btn-reset { padding-inline: 7px; }
+    .brand-sub { font-size: 21px; }
+    .brand-title { font-size: 17px; }
+    .tab-btn { font-size: 12px; }
+    .welcome h2 { font-size: 34px; }
+  }
+  @media (max-width: 360px) {
+    .brand-group { gap: 4px; }
+    .brand-group > svg { width: 28px; height: 28px; }
+    .brand-sub::before { margin-right: 5px; }
+    .brand-title { font-size: 16px; }
+    .brand-sub { font-size: 20px; }
   }
 </style>
 </head>
 <body>
   <header class="topbar">
-    <div class="brand-group">
-      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
-        <polyline points="3.3 7 12 12 20.7 7"></polyline>
-        <line x1="12" y1="22" x2="12" y2="12"></line>
-      </svg>
-      <span class="brand-title">antelope-playground</span>
-      <span class="brand-sub">AI Contract Studio</span>
-      <span class="chip mono" id="pill-head">Head #—</span>
-      <span class="chip mono" id="pill-engine">Engine: —</span>
-      <span class="chip mono" id="pill-accounts">Accounts: —</span>
-      <span class="chip chip-mcp mono" id="pill-fork" style="display:none;">Fork: —</span>
-      <span class="chip" id="pill-sse"><span class="dot" id="sse-dot"></span><span id="sse-label">SSE Connecting</span></span>
-    </div>
+    <h1 class="brand-group">
+      <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="46 46 420 420"><path fill="var(--fg)" d="M 256.00,75.00 L 275.46,76.05 L 284.91,56.08 L 316.69,63.33 L 316.55,85.43 L 334.53,92.92 L 351.61,102.31 L 368.79,88.42 L 394.28,108.75 L 384.56,128.59 L 397.51,143.15 L 408.82,159.02 L 430.33,153.95 L 444.47,183.33 L 427.11,196.99 L 432.46,215.72 L 435.77,234.93 L 457.34,239.70 L 457.34,272.30 L 435.77,277.07 L 432.46,296.28 L 427.11,315.01 L 444.47,328.67 L 430.33,358.05 L 408.82,352.98 L 397.51,368.85 L 384.56,383.41 L 394.28,403.25 L 368.79,423.58 L 351.61,409.69 L 334.53,419.08 L 316.55,426.57 L 316.69,448.67 L 284.91,455.92 L 275.46,435.95 L 256.00,437.00 L 236.54,435.95 L 227.09,455.92 L 195.31,448.67 L 195.45,426.57 L 177.47,419.08 L 160.39,409.69 L 143.21,423.58 L 117.72,403.25 L 127.44,383.41 L 114.49,368.85 L 103.18,352.98 L 81.67,358.05 L 67.53,328.67 L 84.89,315.01 L 79.54,296.28 L 76.23,277.07 L 54.66,272.30 L 54.66,239.70 L 76.23,234.93 L 79.54,215.72 L 84.89,196.99 L 67.53,183.33 L 81.67,153.95 L 103.18,159.02 L 114.49,143.15 L 127.44,128.59 L 117.72,108.75 L 143.21,88.42 L 160.39,102.31 L 177.47,92.92 L 195.45,85.43 L 195.31,63.33 L 227.09,56.08 L 236.54,76.05 ZZ"/>
+    <circle cx="256" cy="256" r="154" fill="var(--bg)"/>
+    <clipPath id="neck"><circle cx="256" cy="256" r="155"/></clipPath>
+    <g stroke="var(--bg)" stroke-linejoin="round" stroke-width="18">
+      <path d="M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z"/><path d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z"/>
+    </g>
+    <path fill="var(--fg)" d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z M 244 214 C 218 197, 194 190, 178 193 C 190 211, 212 225, 240 229 Z"/>
+    <g clip-path="url(#neck)">
+      <path fill="var(--fg)" d="M 136 424 C 148 334, 180 264, 234 218 C 256 202, 286 200, 308 212 L 383 264 C 388 268, 386 277, 377 282 L 344 291 C 317 293, 294 287, 275 278 C 256 312, 248 362, 250 424 Z"/>
+      <path fill="var(--bg)" d="M 156 426 C 166 346, 192 280, 232 232 C 206 282, 186 346, 178 426 Z M 284 232 L 320 247 L 304 250 L 278 238 Z"/>
+    </g></svg>
+      <span class="brand-title">antelope-rust</span>
+      <span class="brand-sub">Playground<span class="period">.</span></span>
+    </h1>
+    <button type="button" class="btn" id="btn-theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg><svg class="icon moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15.5A9 9 0 0 1 8.5 4 9 9 0 1 0 20 15.5Z"/></svg></button>
     <div class="controls-group">
-      <button type="button" class="btn btn-primary" id="btn-demo">Run Vault Audit Demo</button>
-      <select id="engine-select" class="input mono" style="width:auto;height:29px;padding:0 8px;" title="Select WASM execution engine for Reset">
+      <button type="button" class="btn" id="btn-rail" aria-label="Activity, snapshots and accounts" aria-controls="sidebar" aria-expanded="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3ZM10 4v16"/></svg> <span>Activity</span></button>
+      <select id="engine-select" class="input mono" aria-label="Engine for sandbox reset" title="Choose the engine to use on reset">
         <option value="winch">winch</option>
         <option value="wasmi">wasmi</option>
         <option value="lockstep">lockstep</option>
       </select>
-      <button type="button" class="btn" id="btn-reset" title="Reset sandbox to clean genesis state">Reset</button>
-      <button type="button" class="btn" id="btn-theme" title="Toggle Light / Dark theme">Light</button>
+      <button type="button" class="btn" id="btn-reset" title="Reset sandbox to clean genesis state" aria-label="Reset sandbox"><svg class="icon reset" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6M3.5 11a8.5 8.5 0 1 1 2 7"/></svg><span>Reset</span></button>
+      <button type="button" class="btn btn-primary" id="btn-demo"><svg class="icon play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4L20 12 6 20Z"/></svg><span id="demo-label">Vault Audit Demo</span></button>
     </div>
   </header>
+  <div class="telemetry">
+    <div class="metrics">
+      <span id="pill-sse"><span class="dot" id="sse-dot"></span><span id="sse-label">SSE Connecting</span></span>
+      <span id="pill-head">Head #—</span>
+      <span id="pill-engine">Engine: —</span>
+      <span id="pill-accounts">Accounts: —</span>
+      <span id="pill-fork" style="display:none;">Fork: —</span>
+    </div>
+    <div class="metrics">
+      <span id="cap-rust">Rust: —</span>
+      <span id="cap-wat">WAT: Ready</span>
+    </div>
+  </div>
+
+  <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-warning">
+    <h2 id="reset-title">Reset the sandbox?</h2>
+    <p id="reset-warning">This clears deployed contracts, table data and snapshots for everyone sharing this sandbox. You can’t undo the reset.</p>
+    <form method="dialog" class="row-flex">
+      <button type="submit" class="btn" value="cancel" autofocus>Cancel</button>
+      <button type="submit" class="btn btn-primary" value="reset" id="confirm-reset">Reset sandbox</button>
+    </form>
+  </dialog>
 
   <div class="banner" id="global-banner" role="status">
     <span id="global-banner-text"></span>
-    <button type="button" class="btn btn-sm" id="btn-dismiss-banner">Dismiss</button>
+    <button type="button" class="btn btn-sm" id="btn-dismiss-banner" aria-label="Dismiss">
+      <span>Dismiss</span>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
   </div>
 
   <div class="shell">
     <!-- LEFT RAIL -->
-    <aside class="rail">
+    <aside class="rail" id="sidebar" aria-label="Sandbox activity and accounts">
       <div class="rail-section">
         <div class="rail-hdr">
-          <span class="rail-title">Live Agent Activity Feed</span>
+          <span class="rail-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4l3-9 5 18 4-12 2 3h2"/></svg>Agent activity</span>
           <span class="chip mono" id="feed-count">0</span>
         </div>
         <div class="feed-list" id="feed-list">
-          <div class="empty">Waiting for MCP tool calls or Studio actions...</div>
+          <div class="empty">MCP calls and studio actions will appear here.</div>
         </div>
       </div>
 
       <div class="rail-section">
         <div class="rail-hdr">
-          <span class="rail-title">Time-Travel Snapshots</span>
+          <span class="rail-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>Snapshots</span>
           <span class="chip mono" id="snap-count">0</span>
         </div>
         <div class="rail-body">
           <div class="inline-form">
-            <input type="text" class="input mono" id="snap-label-input" placeholder="checkpoint-1">
+            <input type="text" class="input mono" id="snap-label-input" aria-label="Snapshot name" placeholder="checkpoint-1">
             <button type="button" class="btn btn-sm" id="btn-take-snap">Snapshot</button>
           </div>
           <div id="snap-list" style="display:flex;flex-direction:column;gap:6px;">
@@ -742,14 +932,14 @@
         </div>
       </div>
 
-      <div class="rail-section" style="flex:1;">
+      <div class="rail-section">
         <div class="rail-hdr">
-          <span class="rail-title">Contracts &amp; Accounts</span>
+          <span class="rail-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10"/></svg>Contracts &amp; accounts</span>
           <span class="chip mono" id="contract-count">0 deployed</span>
         </div>
         <div class="rail-body">
           <div class="inline-form">
-            <input type="text" class="input mono" id="acct-name-input" placeholder="new account (e.g. vault1)">
+            <input type="text" class="input mono" id="acct-name-input" aria-label="New account name" placeholder="Account name">
             <button type="button" class="btn btn-sm" id="btn-create-acct">+ Account</button>
           </div>
           <div id="contracts-list" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -760,63 +950,69 @@
     </aside>
 
     <!-- MAIN STAGE -->
-    <section class="stage">
+    <main class="stage">
       <nav class="tabs" aria-label="Verification views">
-        <div class="tab-list" role="tablist">
-          <button type="button" class="tab-btn" role="tab" aria-selected="true" data-tab="trace">Trace &amp; State Diffs</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="studio">Contract Studio &amp; Fork</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="fuzz">Invariant Fuzzer</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="proposals">
-            Human Approval Gate <span class="tab-badge zero mono" id="proposal-badge">0</span>
-          </button>
-        </div>
-        <div class="row-flex" style="padding:4px 0;">
-          <span class="chip mono" id="cap-rust">Rust: —</span>
-          <span class="chip mono" id="cap-wat">WAT: Ready</span>
+        <div class="tab-list" role="tablist" aria-label="Verification views">
+          <button type="button" class="tab-btn" role="tab" aria-selected="true" id="tab-trace" aria-controls="panel-trace" data-tab="trace"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h5v5H4ZM15 15h5v5h-5ZM7 9v6a2 2 0 0 0 2 2h6M12 6h8m-3-3 3 3-3 3"/></svg>Trace</button>
+          <button type="button" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" id="tab-studio" aria-controls="panel-studio" data-tab="studio"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 6l-5 6 5 6m10-12 5 6-5 6M14 4l-4 16"/></svg>Studio</button>
+          <button type="button" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" id="tab-fuzz" aria-controls="panel-fuzz" data-tab="fuzz"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8m-6 0v6L3 20a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1L14 9V3M7 14h10"/></svg>Fuzzer</button>
+          <button type="button" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" id="tab-proposals" aria-controls="panel-proposals" data-tab="proposals"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6ZM8 12l3 3 5-6"/></svg>Approvals<span class="tab-badge zero mono" id="proposal-badge">0</span></button>
         </div>
       </nav>
 
       <div class="stage-body">
         <!-- TAB 1: TRACE & STATE DIFFS -->
-        <div class="tab-panel active" id="panel-trace" role="tabpanel">
+        <div class="tab-panel active" id="panel-trace" role="tabpanel" aria-labelledby="tab-trace">
           <div id="trace-inspector">
-            <div class="panel">
-              <div class="panel-hdr">
-                <h2 class="panel-title">Execution &amp; State Diff Inspector</h2>
-                <span class="muted">Click any item in the Activity Feed or run the Vault Audit Demo</span>
+            <div class="panel welcome">
+              <div>
+                <div class="eyebrow">Execution inspector</div>
+                <h2>Trace a <i>contract</i><span class="period">.</span></h2>
+                <p>Run an action or select an event in Agent activity to inspect state changes, RAM usage and the call tree.</p>
+                <button type="button" class="btn btn-primary" id="open-studio">Open studio <span aria-hidden="true">→</span></button>
               </div>
-              <div class="panel-body">
-                <div class="empty">No execution selected yet. Click <strong>Run Vault Audit Demo</strong> above or invoke a contract action in <strong>Contract Studio</strong> or via MCP.</div>
-              </div>
+              <svg viewBox="0 0 300 150" fill="none" aria-hidden="true" class="trace-print">
+                <defs>
+                  <pattern id="grid" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="6" cy="6" r=".8" fill="currentColor" opacity=".35"/></pattern>
+                </defs>
+                <path fill="url(#grid)" d="M0 0h300v150H0z"/>
+                <path stroke="currentColor" d="M0 6h12M6 0v12M288 6h12m-6-6v12M0 138h12m-6-6v12m282-6h12m-6-6v12"/>
+                <g stroke="currentColor" stroke-width="1.4">
+                  <path d="M30 78h48c30 0 28-48 60-48h72M78 78c30 0 28 36 60 36h60q12 0 12-12v-6q0-18 18-18h42" stroke-dasharray="4 4"/>
+                  <path class="trace-route" pathLength="1" d="M30 78h120c30 0 28-48 60-48s28 48 60 48" stroke="var(--orange)" stroke-width="2.5"/>
+                  <g fill="var(--surface)"><circle cx="30" cy="78" r="6"/><circle cx="78" cy="78" r="6"/><circle cx="138" cy="30" r="6"/><circle cx="138" cy="114" r="6"/><circle cx="270" cy="78" r="6"/></g>
+                </g>
+                <g stroke="var(--orange)"><circle cx="210" cy="30" r="18"/><circle cx="210" cy="30" r="7" fill="var(--orange)"/><path d="M144 72h12v12h-12z" fill="var(--orange)"/></g>
+              </svg>
             </div>
           </div>
 
           <div class="panel">
-            <div class="panel-hdr">
-              <h2 class="panel-title">Live Table State Explorer</h2>
-              <div class="row-flex">
-                <input type="text" class="input mono" id="tbl-code" value="dev" placeholder="code" style="width:92px;">
-                <input type="text" class="input mono" id="tbl-scope" value="dev" placeholder="scope" style="width:92px;">
-                <input type="text" class="input mono" id="tbl-name" value="balances" placeholder="table" style="width:110px;">
-                <button type="button" class="btn btn-sm" id="btn-query-table">Query Rows</button>
+            <div class="panel-hdr query-head">
+              <h2 class="panel-title">Live table state</h2>
+              <div class="query">
+                <label class="field-group field-label">Code<input type="text" class="input mono" id="tbl-code" value="dev" placeholder="code"></label>
+                <label class="field-group field-label">Scope<input type="text" class="input mono" id="tbl-scope" value="dev" placeholder="scope"></label>
+                <label class="field-group field-label">Table<input type="text" class="input mono" id="tbl-name" value="balances" placeholder="table"></label>
+                <button type="button" class="btn btn-sm" id="btn-query-table">Query rows</button>
               </div>
             </div>
             <div class="panel-body" id="table-explorer-body">
-              <div class="empty">Select a deployed contract on the left or query a table above to inspect live ABI-decoded rows.</div>
+              <div class="empty">Query a table to inspect its ABI-decoded rows.</div>
             </div>
           </div>
         </div>
 
         <!-- TAB 2: CONTRACT STUDIO & LIVE FORK -->
-        <div class="tab-panel" id="panel-studio" role="tabpanel">
+        <div class="tab-panel" id="panel-studio" role="tabpanel" aria-labelledby="tab-studio">
           <div class="panel">
             <div class="panel-hdr">
               <div class="row-flex">
-                <h2 class="panel-title">Contract Authoring &amp; Spring MVP Compiler</h2>
+                <h2 class="panel-title">Contract studio</h2>
                 <div class="seg" id="template-buttons">
-                  <button type="button" data-tpl="counter_rs">counter_rs</button>
-                  <button type="button" data-tpl="vault_audit_rs">vault_audit_rs</button>
-                  <button type="button" data-tpl="hello_wat">hello_wat</button>
+                  <button type="button" data-tpl="counter_rs">Counter.rs</button>
+                  <button type="button" data-tpl="vault_audit_rs">Vault.rs</button>
+                  <button type="button" data-tpl="hello_wat">Hello.wat</button>
                 </div>
                 <label class="chip" id="vault-vuln-wrap" style="display:none;cursor:pointer;">
                   <input type="checkbox" id="chk-vault-vuln" style="margin:0;">
@@ -824,7 +1020,7 @@
                 </label>
               </div>
               <div class="row-flex">
-                <button type="button" class="btn" id="btn-compile">Compile (Spring MVP Check)</button>
+                <button type="button" class="btn" id="btn-compile" title="Compile and validate against Spring MVP">Compile</button>
                 <button type="button" class="btn btn-primary" id="btn-deploy">Compile &amp; Deploy</button>
               </div>
             </div>
@@ -849,11 +1045,17 @@
                 </div>
               </div>
               <div class="field-group">
-                <label class="field-label" for="studio-source">Contract Source</label>
-                <textarea id="studio-source" class="mono" rows="13" spellcheck="false"></textarea>
+                <div class="source-heading">
+                  <label class="field-label" for="studio-source">Contract source</label>
+                  <span class="mono muted" id="cursor"></span>
+                </div>
+                <div class="editor">
+                  <pre id="gutter" aria-hidden="true"></pre>
+                  <textarea id="studio-source" class="mono" rows="13" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
+                </div>
               </div>
               <details>
-                <summary class="field-label" style="cursor:pointer;">Optional Explicit ABI JSON (leave empty to synthesize from //@abi comments)</summary>
+                <summary class="field-label" style="cursor:pointer;">Custom ABI JSON · defaults to //@abi comments</summary>
                 <textarea id="studio-abi" class="mono" rows="6" spellcheck="false" style="margin-top:6px;"></textarea>
               </details>
               <div id="compile-result-box"></div>
@@ -863,7 +1065,7 @@
           <div class="grid-2">
             <div class="panel">
               <div class="panel-hdr">
-                <h2 class="panel-title">ABI-Driven Action Runner</h2>
+                <h2 class="panel-title">Action runner</h2>
                 <label class="chip" style="cursor:pointer;">
                   <input type="checkbox" id="chk-lockstep" checked style="margin:0;">
                   <span>Lockstep (Wasmi == Winch)</span>
@@ -905,7 +1107,7 @@
 
             <div class="panel">
               <div class="panel-hdr">
-                <h2 class="panel-title">Live RPC Account Forker</h2>
+                <h2 class="panel-title">Fork an account</h2>
                 <div class="row-flex">
                   <button type="button" class="btn btn-sm" data-rpc="http://127.0.0.1:18888">Localhost</button>
                   <button type="button" class="btn btn-sm" data-rpc="https://api.acc.alcor.exchange">Alcor Testnet</button>
@@ -931,7 +1133,7 @@
                   <input type="text" class="input mono" id="fork-tables" placeholder="stat, accounts">
                 </div>
                 <div class="row-flex">
-                  <button type="button" class="btn btn-primary" id="btn-fork">Fork Live Account into Sandbox</button>
+                  <button type="button" class="btn btn-primary" id="btn-fork">Fork into sandbox</button>
                 </div>
                 <div id="fork-result-box"></div>
               </div>
@@ -940,18 +1142,18 @@
         </div>
 
         <!-- TAB 3: INVARIANT FUZZER & SECURITY SCORECARD -->
-        <div class="tab-panel" id="panel-fuzz" role="tabpanel">
+        <div class="tab-panel" id="panel-fuzz" role="tabpanel" aria-labelledby="tab-fuzz">
           <div class="panel">
             <div class="panel-hdr">
               <div class="row-flex">
-                <h2 class="panel-title">Deterministic Property &amp; Invariant Fuzzer</h2>
+                <h2 class="panel-title">Invariant fuzzer</h2>
                 <div class="seg" id="fuzz-presets">
-                  <button type="button" class="active" data-preset="vault">Vault Auth &amp; Solvency</button>
-                  <button type="button" data-preset="counter">Counter Non-Negative</button>
-                  <button type="button" data-preset="hello">Hello WAT Bounds</button>
+                  <button type="button" class="active" data-preset="vault">Vault auth &amp; solvency</button>
+                  <button type="button" data-preset="counter">Counter ≥ 0</button>
+                  <button type="button" data-preset="hello">WAT bounds</button>
                 </div>
               </div>
-              <button type="button" class="btn btn-primary" id="btn-run-fuzz">Run Invariant Fuzzer</button>
+              <button type="button" class="btn btn-primary" id="btn-run-fuzz">Run fuzzer</button>
             </div>
             <div class="panel-body" style="display:flex;flex-direction:column;gap:10px;">
               <div class="grid-3">
@@ -982,24 +1184,24 @@
           </div>
 
           <div id="fuzz-report-box">
-            <div class="panel"><div class="panel-body"><div class="empty">Run the fuzzer above or launch <strong>Run Vault Audit Demo</strong> to inspect live security scorecards and shrunk counterexamples.</div></div></div>
+            <div class="panel"><div class="panel-body"><div class="empty">Run the fuzzer to check the deployed contract and inspect any counterexamples.</div></div></div>
           </div>
         </div>
 
         <!-- TAB 4: HUMAN APPROVAL GATE -->
-        <div class="tab-panel" id="panel-proposals" role="tabpanel">
+        <div class="tab-panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals">
           <div class="panel">
             <div class="panel-hdr">
-              <h2 class="panel-title">Human Approval Gate — AI Agent Proposals</h2>
-              <span class="muted">AI agents queue audited bundles via MCP <code>proposal_queue</code>; humans review diffs &amp; sign off here</span>
+              <h2 class="panel-title">Agent proposals</h2>
+              <span class="muted">Review simulated changes before approving an agent’s proposal.</span>
             </div>
             <div class="panel-body" id="proposals-list" style="display:flex;flex-direction:column;gap:12px;">
-              <div class="empty">No proposals queued yet. Run the Vault Audit Demo or call MCP <code>proposal_queue</code>.</div>
+              <div class="empty"><strong>No proposals to review.</strong> Run the vault audit demo or queue a proposal via MCP <code>proposal_queue</code>.</div>
             </div>
           </div>
         </div>
       </div>
-    </section>
+    </main>
   </div>
 
 <script>
@@ -1065,14 +1267,20 @@
 
   function setTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    $("btn-theme").textContent = theme === "dark" ? "Light" : "Dark";
+    $("btn-theme").title = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
+    $("btn-theme").setAttribute("aria-label", $("btn-theme").title);
     try { localStorage.setItem("apg_theme", theme); } catch (_) {}
   }
 
   function switchTab(tab) {
     state.activeTab = tab;
+    setRail(false);
+    if (document.querySelector(".stage").getBoundingClientRect().top < 0) {
+      document.querySelector(".stage").scrollIntoView();
+    }
     document.querySelectorAll(".tab-btn").forEach((b) => {
-      b.setAttribute("aria-selected", b.dataset.tab === tab ? "true" : "false");
+      b.tabIndex = b.dataset.tab === tab ? 0 : -1;
+      b.setAttribute("aria-selected", String(b.dataset.tab === tab));
     });
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === "panel-" + tab);
@@ -1103,10 +1311,10 @@
       const capR = $("cap-rust");
       if (st.capabilities.rust_frontend_ready) {
         capR.textContent = "Rust WASM32: Ready";
-        capR.className = "chip chip-ok mono";
+        capR.className = "ready";
       } else {
         capR.textContent = "Rust WASM32: Missing";
-        capR.className = "chip chip-warn mono";
+        capR.className = "missing";
       }
     }
 
@@ -1159,6 +1367,7 @@
           $("tbl-name").value = b.dataset.qtable;
           switchTab("trace");
           queryTable();
+          $("table-explorer-body").scrollIntoView({ block: "center" });
         });
       });
     }
@@ -1200,7 +1409,7 @@
     $("feed-count").textContent = String(state.activities.length);
     const list = $("feed-list");
     if (state.activities.length === 0) {
-      list.innerHTML = '<div class="empty">Waiting for MCP tool calls or Studio actions...</div>';
+      list.innerHTML = '<div class="empty">MCP calls and studio actions will appear here.</div>';
       return;
     }
     list.innerHTML = state.activities.map((ev) => {
@@ -1372,34 +1581,35 @@
         '</div></div>'
       : '';
 
+    const diffCount = rep.state_diffs?.length ?? 0;
     box.innerHTML =
       '<div class="kpi-strip">' +
         '<div class="kpi-cell"><div class="kpi-label">Status</div><div class="kpi-val"><span class="chip ' + stClass + ' mono">' + esc((rep.status || "").toUpperCase()) + '</span></div></div>' +
         '<div class="kpi-cell"><div class="kpi-label">Execution Time</div><div class="kpi-val">' + esc(fmtUs(rep.elapsed_us)) + '</div></div>' +
         '<div class="kpi-cell"><div class="kpi-label">Mode / Block</div><div class="kpi-val">' + simChip + '</div></div>' +
         '<div class="kpi-cell"><div class="kpi-label">Determinism</div><div class="kpi-val">' + lockstepChip + '</div></div>' +
-        '<div class="kpi-cell"><div class="kpi-label">State Diffs</div><div class="kpi-val">' + (rep.state_diffs ? rep.state_diffs.length : 0) + ' rows</div></div>' +
+        '<div class="kpi-cell"><div class="kpi-label">State Diffs</div><div class="kpi-val">' + diffCount + (diffCount === 1 ? ' row' : ' rows') + '</div></div>' +
       '</div>' +
       diagsHtml +
       '<div class="panel" style="margin-top:12px;">' +
         '<div class="panel-hdr">' +
-          '<h3 class="panel-title">Before → After ABI-Decoded Table Diffs</h3>' +
+          '<h3 class="panel-title">Table changes by row</h3>' +
           '<span class="mono muted">' + (ev ? esc(ev.summary) : 'tx ' + esc((rep.tx_id || '').slice(0, 12))) + '</span>' +
         '</div>' +
         '<div class="panel-body">' + renderDiffCards(rep.state_diffs) + '</div>' +
       '</div>' +
       '<div class="grid-2" style="margin-top:12px;">' +
         '<div class="panel">' +
-          '<div class="panel-hdr"><h3 class="panel-title">Byte-Level RAM Deltas</h3></div>' +
+          '<div class="panel-hdr"><h3 class="panel-title">RAM changes</h3></div>' +
           '<div class="panel-body">' + renderRamDeltas(rep.ram_deltas) + '</div>' +
         '</div>' +
         '<div class="panel">' +
-          '<div class="panel-hdr"><h3 class="panel-title">Contract Console Output</h3></div>' +
+          '<div class="panel-hdr"><h3 class="panel-title">Contract console</h3></div>' +
           '<div class="panel-body"><pre class="codebox">' + esc(rep.console || "(no console output)") + '</pre></div>' +
         '</div>' +
       '</div>' +
       '<div class="panel" style="margin-top:12px;">' +
-        '<div class="panel-hdr"><h3 class="panel-title">Nested Action &amp; Notification Call Tree</h3></div>' +
+        '<div class="panel-hdr"><h3 class="panel-title">Actions and notifications</h3></div>' +
         '<div class="panel-body">' + renderTraceTree(rep.action_traces) + '</div>' +
       '</div>';
   }
@@ -1419,6 +1629,8 @@
     $("studio-name").value = tpl.id;
     $("studio-frontend").value = tpl.frontend;
     $("studio-source").value = tpl.source;
+    source.setSelectionRange(0, 0);
+    updateEditor();
     $("studio-abi").value = tpl.abi_json || "";
     if (tpl.sample_actions && tpl.sample_actions.length > 0) {
       const sample = tpl.sample_actions[0];
@@ -1599,7 +1811,7 @@
   function renderProposals(proposals) {
     const list = $("proposals-list");
     if (!proposals || proposals.length === 0) {
-      list.innerHTML = '<div class="empty">No proposals queued yet. Run the Vault Audit Demo or call MCP <code>proposal_queue</code>.</div>';
+      list.innerHTML = '<div class="empty"><strong>No proposals to review.</strong> Run the vault audit demo or queue a proposal via MCP <code>proposal_queue</code>.</div>';
       return;
     }
     const sorted = proposals.slice().sort((a, b) => {
@@ -1953,12 +2165,21 @@
   async function runVaultAuditDemo() {
     const btn = $("btn-demo");
     btn.disabled = true;
-    btn.textContent = "Running Audit Demo…";
-    showBanner("Running live Vault Audit Demo: compiling vulnerable vault -> fuzzing exploit -> compiling patch -> proving 100% pass…", "info");
+    $("demo-label").textContent = "Running audit…";
+    showBanner("Testing an unauthorized withdrawal, then checking the patched vault…", "info");
     try {
       const res = await apiFetch("/api/demo/vault-audit", { method: "POST" });
       if (res.ok) {
         const d = res.data;
+        const rule = d.vulnerable_fuzz?.counterexample?.violation?.invariant;
+        if (d.vulnerable_fuzz?.passed !== false || rule?.kind !== "action_must_reject"
+            || rule.action !== "withdraw" || d.patched_fuzz?.passed !== true
+            || d.patched_fuzz.iterations_run !== d.requested_iterations || !(d.requested_iterations > 0)
+            || d.deposit_report?.status !== "executed" || d.deposit_report.lockstep_verified !== true
+            || d.proposal?.status !== "pending") {
+          showBanner("Vault audit incomplete. Check the withdrawal test, patch results and proposal status.", "err");
+          return;
+        }
         renderExecutionInspector(d.deposit_report, null);
         renderFuzzReport(d.patched_fuzz);
         $("tbl-code").value = "dev";
@@ -1967,17 +2188,19 @@
         await refreshStatus();
         await queryTable();
         showBanner(
-          "Vault Audit Demo complete (" + d.frontend_used + "): caught unauthorized withdraw in vulnerable build, verified patched build (" +
-          d.patched_fuzz.iterations_run + "/" + d.patched_fuzz.iterations_run + " PASS), and queued " + d.proposal.id + " for Human Approval!",
+          "Vault audit (" + d.frontend_used + ") · Unauthorized withdrawal detected. Patch " +
+          d.patched_fuzz.iterations_run + "/" + d.requested_iterations + " PASS · " + d.proposal.id + " awaits approval.",
           "ok"
         );
         switchTab("trace");
       } else {
         showBanner((res.data && res.data.error) || "Vault Audit Demo failed", "err");
       }
+    } catch (error) {
+      showBanner("Vault audit interrupted. " + error.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "Run Vault Audit Demo";
+      $("demo-label").textContent = "Vault Audit Demo";
     }
   }
 
@@ -2032,7 +2255,44 @@
     };
   }
 
+  // Source coordinates mirror the unwrapped textarea, including empty final lines.
+  const source = $("studio-source");
+  const gutter = $("gutter");
+  let lineCount = 0;
+  function updateCursor() {
+    const index = source.selectionDirection === "backward" ? source.selectionStart : source.selectionEnd;
+    const prefix = source.value.slice(0, index);
+    $("cursor").textContent = "Ln " + prefix.split("\n").length + "  Col " + (index - prefix.lastIndexOf("\n"));
+  }
+
+  function updateEditor() {
+    const count = source.value.split("\n").length;
+    if (lineCount !== count) {
+      gutter.textContent = Array.from({ length: count }, (_, i) => i + 1).join("\n");
+      lineCount = count;
+    }
+    gutter.scrollTop = source.scrollTop;
+    updateCursor();
+  }
+  source.addEventListener("input", updateEditor);
+  source.addEventListener("scroll", () => { gutter.scrollTop = source.scrollTop; });
+  source.addEventListener("keyup", updateCursor);
+  source.addEventListener("click", updateCursor);
+  source.addEventListener("select", updateCursor);
+  updateEditor();
+
+  function setRail(open) {
+    $("sidebar").classList.toggle("expanded", open);
+    $("btn-rail").setAttribute("aria-expanded", String(open));
+  }
+  $("btn-rail").addEventListener("click", () => setRail(!$("sidebar").classList.contains("expanded")));
+  $("open-studio").addEventListener("click", () => {
+    switchTab("studio");
+    $("tab-studio").focus();
+  });
+
   // ---- Wire Events & Boot ----
+
 
   try {
     const saved = localStorage.getItem("apg_theme");
@@ -2044,8 +2304,21 @@
     setTheme(cur === "dark" ? "light" : "dark");
   });
   $("btn-dismiss-banner").addEventListener("click", hideBanner);
-  $("btn-demo").addEventListener("click", runVaultAuditDemo);
-  $("btn-reset").addEventListener("click", resetSandbox);
+  function confirmReset(demo) {
+    const dialog = $("reset-dialog");
+    dialog.returnValue = "";
+    $("reset-title").textContent = demo ? "Reset and run the Vault Audit Demo?" : "Reset the sandbox?";
+    $("confirm-reset").textContent = demo ? "Reset and run demo" : "Reset sandbox";
+    dialog.onclose = () => {
+      if (dialog.returnValue === "reset") {
+        if (demo) runVaultAuditDemo();
+        else resetSandbox();
+      }
+    };
+    dialog.showModal();
+  }
+  $("btn-demo").addEventListener("click", () => confirmReset(true));
+  $("btn-reset").addEventListener("click", () => confirmReset(false));
   $("btn-take-snap").addEventListener("click", takeSnapshot);
   $("btn-create-acct").addEventListener("click", createAccount);
   $("btn-query-table").addEventListener("click", queryTable);
@@ -2060,6 +2333,16 @@
 
   document.querySelectorAll(".tab-btn").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
+    b.addEventListener("keydown", (e) => {
+      const tabs = Array.from(document.querySelectorAll(".tab-btn"));
+      const i = tabs.indexOf(b);
+      const moves = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 };
+      if (!(e.key in moves)) return;
+      e.preventDefault();
+      const next = tabs[(moves[e.key] + tabs.length) % tabs.length];
+      next.focus();
+      switchTab(next.dataset.tab);
+    });
   });
   document.querySelectorAll("#template-buttons button").forEach((b) => {
     b.addEventListener("click", () => loadTemplate(b.dataset.tpl));

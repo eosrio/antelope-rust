@@ -600,6 +600,23 @@ async fn http_server_and_sse_shared_state_e2e() {
         );
     }
 
+    // The studio uses the website fonts without a CDN or a runtime assets directory.
+    assert!(html.contains("@font-face"));
+    assert!(!html.contains("/* PLAYGROUND_FONTS */"));
+    for name in ["dm-sans.woff2", "instrument-serif.woff2"] {
+        assert!(html.contains(name));
+        let url = format!("{base}/{name}");
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "font/woff2");
+        let bytes = response.bytes().await.unwrap();
+        assert!(bytes.starts_with(b"wOF2"));
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()["content-length"], bytes.len().to_string());
+        assert!(head.bytes().await.unwrap().is_empty());
+    }
+
     // 2. Open live SSE stream (`GET /api/stream`) BEFORE mutations and read initial `init` frame!
     let mut sse_stream = TcpStream::connect(addr).await.expect("connect SSE socket");
     let sse_req =

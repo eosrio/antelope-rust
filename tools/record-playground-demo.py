@@ -404,6 +404,7 @@ def main() -> int:
                     "Real rustc compile -> vulnerable deploy -> exploit caught -> patched -> Wasmi == Winch verified",
                 )
                 smooth_move_and_click(page, page.locator("#btn-demo"), pause_after=350)
+                smooth_move_and_click(page, page.locator("#confirm-reset"), pause_after=350)
                 page.wait_for_function(
                     "() => document.body.innerText.includes('prop-0001') && document.body.innerText.includes('40/40 PASS')",
                     timeout=30000,

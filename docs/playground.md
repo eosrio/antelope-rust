@@ -33,6 +33,17 @@ cargo build --release -p antelope-playground
   --json
 ```
 
+## Explore the playground
+
+Open [the local playground](http://127.0.0.1:8787/) after starting `serve` or `mcp --ui-listen`. The interface and fonts ship in the binary. Use a disposable instance for **Vault Audit Demo**. Confirming the reset clears deployed contracts, table data and snapshots for everyone using that sandbox. A successful demo queues a proposal for review.
+
+- **Trace** shows which table rows changed, how much RAM the action used and which contracts it called.
+- **Studio** lets you edit a Rust or WAT template, compile it and run actions in the sandbox.
+- **Fuzzer** shows the invariant checks for the patched vault. Change the seed or the number of iterations to try another run.
+- **Approvals** lets you inspect a proposed change and its simulated effects before deciding whether to execute it.
+
+Use the left and right arrow keys while focused on a tab. On narrow screens, use the sidebar button next to the engine selector to see agent activity, snapshots and accounts. The sun or moon button switches themes and saves your preference in this browser.
+
 ## MCP Server (`antelope-playground mcp`)
 
 Speaks standard JSON-RPC 2.0 MCP (`2024-11-05`) over stdio. When `--ui-listen <ADDR>` is supplied, the MCP server and the Mission-Control WebUI share the exact same live sandbox runtime and stream every agent tool call over SSE (`/api/stream`) in real time.

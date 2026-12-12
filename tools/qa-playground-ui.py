@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Headless Playwright visual & DOM QA check for the antelope-playground WebUI.
 
-Verifies desktop (1440x900) and mobile (390x844) layouts across all 4 tabs,
+Verifies desktop (1440x900) and mobile (320 and 390 px) layouts across all 4 tabs,
 dark/light themes, Vault Audit Demo end-to-end execution, zero horizontal
 overflow, zero console errors, zero uncaught page errors, and zero failed
 HTTP requests.
@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 
 def repo_root() -> Path:
@@ -154,12 +154,36 @@ def main() -> int:
             )
             print("Desktop initial horizontal overflow:", overflow_desktop)
 
-            # Run Vault Audit Demo end-to-end
-            page.locator("#btn-demo").click()
-            page.wait_for_function(
-                "() => document.body.innerText.includes('prop-0001') && document.body.innerText.includes('40/40 PASS')",
-                timeout=30000,
-            )
+            # A CSS fallback can mask a missing embedded font in screenshots.
+            for font in ["16px DM", "italic 24px IS"]:
+                if not page.evaluate("async spec => (await document.fonts.load(spec)).length", font):
+                    raise RuntimeError(f"Missing embedded font: {font}")
+
+            page.locator("#open-studio").click()
+            expect(page.locator("#tab-studio")).to_be_focused()
+            page.keyboard.press("ArrowLeft")
+            expect(page.locator("#panel-trace")).to_be_visible()
+
+            # Cancelling a demo must leave the shared sandbox alone.
+            demo = page.locator("#btn-demo")
+            confirm = page.locator("#confirm-reset")
+            audit_path = "**/api/demo/vault-audit"
+            demo_posts = []
+            page.on("request", lambda r: demo_posts.append(r.method)
+                    if r.url.endswith("/api/demo/vault-audit") else None)
+            demo.click()
+            expect(page.locator("#reset-warning")).to_contain_text("snapshots")
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            expect(page.locator("#reset-dialog")).to_be_hidden()
+            with page.expect_response(audit_path, timeout=30000) as response:
+                demo.click()
+                confirm.click()
+            if demo_posts != ["POST"]:
+                raise RuntimeError("The demo must only run once after confirmation")
+            report = response.value.json()
+            banner = page.locator("#global-banner")
+            expect(banner).to_contain_text("40/40 PASS", timeout=30000)
+            expect(banner).to_contain_text("prop-0001")
             page.wait_for_timeout(1200)
 
             if out_dir:
@@ -197,6 +221,41 @@ def main() -> int:
             )
             if out_dir:
                 page.screenshot(path=str(out_dir / "pg_mobile_390x844.png"), full_page=False)
+
+            # No document overflow does not guarantee the toolbar fits. Check
+            # for wrapped controls with real audit results in the status banner.
+            for width in [390, 320]:
+                page.set_viewport_size({"width": width, "height": 844})
+                if not page.evaluate(
+                    """() => {
+                        const box = s => document.querySelector(s).getBoundingClientRect();
+                        return box('#btn-theme').top < box('.brand-group').bottom
+                            && box('#btn-dismiss-banner').height <= box('#btn-theme').height;
+                    }"""
+                ):
+                    raise RuntimeError(f"Wrapped theme or dismiss control at {width}px")
+                for tab in ["trace", "fuzz", "proposals", "studio"]:
+                    page.locator(f"#tab-{tab}").click()
+                    expect(page.locator(f"#panel-{tab}")).to_be_visible()
+                    if page.evaluate("document.documentElement.scrollWidth > innerWidth"):
+                        raise RuntimeError(f"Horizontal overflow on {tab} at {width}px")
+            page.locator("#btn-dismiss-banner").click()
+            expect(page.locator("#global-banner")).to_be_hidden()
+            page.locator("#btn-rail").click()
+            expect(page.locator("#sidebar")).to_be_visible()
+            page.locator("#btn-rail").click()
+            expect(page.locator("#sidebar")).to_be_hidden()
+
+            # Reuse the real response and change one verdict at a time. These
+            # intercepted requests must never reset the sandbox a second time.
+            for key, verdict in [("patched_fuzz", False), ("vulnerable_fuzz", True)]:
+                altered = {**report, key: {**report[key], "passed": verdict}}
+                page.route(audit_path, lambda route: route.fulfill(json=altered), times=1)
+                demo.click()
+                confirm.click()
+                expect(banner).to_contain_text("Vault audit incomplete")
+                expect(banner).not_to_contain_text("PASS")
+                page.locator("#btn-dismiss-banner").click()
 
             context.close()
             browser.close()
