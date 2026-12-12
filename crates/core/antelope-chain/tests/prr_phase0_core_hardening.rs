@@ -11,8 +11,9 @@
 //! - `PRR-022`: `eosio::canceldelay` validates GTO existence (`sender == EMPTY`), `canceling_auth`
 //!   membership, and propagates deferred tx wait credit.
 //! - `PRR-023`: `send_inline` / `send_context_free_inline` require strictly `< max_inline_action_size`.
-//! - `PRR-027`: `check_transaction_authorization` / `check_permission_authorization` trap on missing
-//!   permissions and unsupported key tags, returning `false` only on `authorization_exception`.
+//! - `PRR-027`: `check_transaction_authorization` traps on missing declared permissions and both
+//!   intrinsics trap on unsupported key tags; every `authorization_exception` answers `false`,
+//!   which for `check_permission_authorization` includes a missing or empty-named permission.
 //! - `PRR-060`: SHiP `build_ship_block_deltas_ordered` emits no-op updates and splits same-block
 //!   remove+recreate into `removed (present=false)` + `created (present=true)`.
 //! - `PRR-086`: Pre-`RAM_RESTRICTIONS` enforces payer authorization on `db_*` RAM charges.
@@ -750,12 +751,22 @@ fn prr027_host_auth_intrinsics_trap_on_missing_permission_and_unsupported_key_ta
         Err(HostError::Execution { .. })
     ));
 
-    // 4. `check_permission_authorization` on non-existent `(account, permission)` -> MUST TRAP!
-    assert!(matches!(
-        backend.check_permission_authorization(alice, n("nonexistent"), &right_keys_bytes, &[], 0),
-        Err(HostError::Execution { .. })
-    ));
-    // And direct `authority::check_permission_authorization` also returns `Err` on missing perm!
+    // 4. `check_permission_authorization` on a non-existent or empty-named permission answers
+    //    false: Spring's checker looks it up with `find_permission`, a missing row adds no
+    //    weight, and `unsatisfied_authorization` / `invalid_permission` are both caught.
+    for (account, permission) in [
+        (alice, n("nonexistent")),
+        (alice, Name::EMPTY),
+        (Name::EMPTY, n("active")),
+    ] {
+        assert!(
+            !backend
+                .check_permission_authorization(account, permission, &right_keys_bytes, &[], 0)
+                .unwrap(),
+            "{account}@{permission} must answer false"
+        );
+    }
+    // And direct `authority::check_permission_authorization` answers false as well.
     let lookup = antelope_chain::StatePermissionLookup(&state);
     let cfg = AuthCheckConfig {
         max_authority_depth: 6,
@@ -766,7 +777,7 @@ fn prr027_host_auth_intrinsics_trap_on_missing_permission_and_unsupported_key_ta
         block_num: 1,
     };
     assert!(
-        check_permission_authorization(
+        !check_permission_authorization(
             &lookup,
             alice,
             n("nonexistent"),
@@ -774,7 +785,7 @@ fn prr027_host_auth_intrinsics_trap_on_missing_permission_and_unsupported_key_ta
             &BTreeSet::new(),
             &cfg
         )
-        .is_err()
+        .unwrap()
     );
 }
 
@@ -870,6 +881,60 @@ fn prr027_native_auth_action_shape_failures_return_false_like_spring() {
                 "{action} declared by another actor must answer false"
             );
         }
+    }
+
+    // Spring's `find_permission` / `get_permission` raise `invalid_permission` (an
+    // `authorization_exception`) for an empty permission name, before any lookup
+    // (`authorization_manager.cpp:267-277`).
+    let mut empty_target = names(&[alice, Name::EMPTY, n("owner")]);
+    empty_target.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]);
+    let mut empty_parent = names(&[alice, n("fresh"), Name::EMPTY]);
+    empty_parent.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]);
+    for (label, action, data, auth) in [
+        (
+            "updateauth with an empty permission name",
+            "updateauth",
+            empty_target,
+            owner,
+        ),
+        (
+            "updateauth creating under an empty parent",
+            "updateauth",
+            empty_parent,
+            owner,
+        ),
+        (
+            "deleteauth with an empty permission name",
+            "deleteauth",
+            names(&[alice, Name::EMPTY]),
+            owner,
+        ),
+        (
+            "updateauth declared with an empty permission",
+            "updateauth",
+            {
+                let mut data = names(&[alice, n("active"), n("owner")]);
+                data.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]);
+                data
+            },
+            PermissionLevel {
+                actor: alice,
+                permission: Name::EMPTY,
+            },
+        ),
+    ] {
+        let trx = dummy_trx(vec![Action {
+            account: n("eosio"),
+            name: n(action),
+            authorization: vec![auth],
+            data,
+        }]);
+        assert!(
+            !backend
+                .check_transaction_authorization(&trx.to_fc_bytes().unwrap(), &keys, &[])
+                .unwrap(),
+            "{label} must answer false"
+        );
     }
 }
 
@@ -3103,13 +3168,17 @@ fn hard_fail_receipt_above_transaction_cpu_cap_bills_no_account_like_spring() {
     use antelope_state::types::GeneratedTransactionRow;
 
     let alice = n("alice");
-    // (header max_cpu_usage_ms, receipt cpu_usage_us, alice is billed)
+    // (header max_cpu_usage_ms, receipt cpu_usage_us, action, alice is billed)
     // The chain caps a transaction at 150_000 us and a block at 200_000 us.
-    for (header_cpu_ms, cpu_usage_us, billed) in [
-        (0u8, 150_000u32, true),
-        (0, 150_001, false),
-        (1, 1_000, true),
-        (1, 1_001, false),
+    // `boom` traps; `fine` would execute successfully. Spring rejects an over-cap bill in
+    // `transaction_context::init`, before any action runs, so `fine` hard-fails too.
+    for (header_cpu_ms, cpu_usage_us, action, billed) in [
+        (0u8, 150_000u32, "boom", true),
+        (0, 150_001, "boom", false),
+        (1, 1_000, "boom", true),
+        (1, 1_001, "boom", false),
+        (0, 150_001, "fine", false),
+        (1, 1_001, "fine", false),
     ] {
         let mut env = build_e2e_env(ExecutionTier::Wasmi);
         env.ctrl
@@ -3124,7 +3193,7 @@ fn hard_fail_receipt_above_transaction_cpu_cap_bills_no_account_like_spring() {
         let pbt = env.spec.timing.slot_to_timestamp_us(slot).unwrap();
         let mut trx = dummy_trx(vec![Action {
             account: alice,
-            name: n("boom"),
+            name: n(action),
             authorization: vec![PermissionLevel {
                 actor: alice,
                 permission: n("active"),
@@ -3177,9 +3246,22 @@ fn hard_fail_receipt_above_transaction_cpu_cap_bills_no_account_like_spring() {
                 net_usage_words: VarUint32(0),
             },
         );
-        env.ctrl
+        let detailed = env
+            .ctrl
             .apply_block_detailed(&raw)
             .expect("Spring accepts this hard-fail receipt");
+        let failure = detailed
+            .ship_trace_extras
+            .iter()
+            .filter_map(|extras| extras.except.as_deref())
+            .next_back()
+            .expect("hard-fail trace carries its failure reason");
+        // An over-cap bill fails before the body runs, whatever the body would do.
+        assert_eq!(
+            failure.contains("greater than the maximum billable CPU time"),
+            !billed,
+            "header max_cpu_usage_ms={header_cpu_ms}, receipt cpu_usage_us={cpu_usage_us}, action={action}: {failure}"
+        );
         let after = env
             .ctrl
             .state()
@@ -3195,7 +3277,7 @@ fn hard_fail_receipt_above_transaction_cpu_cap_bills_no_account_like_spring() {
         };
         assert_eq!(
             after, expected,
-            "header max_cpu_usage_ms={header_cpu_ms}, receipt cpu_usage_us={cpu_usage_us}"
+            "header max_cpu_usage_ms={header_cpu_ms}, receipt cpu_usage_us={cpu_usage_us}, action={action}"
         );
     }
 }
