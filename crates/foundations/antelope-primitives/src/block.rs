@@ -24,167 +24,6 @@ use crate::codec::{
 };
 use crate::{BlockSlot, Checksum256, Name};
 
-/// Pure-Rust BLS12-381 wire point validation (`Fp` canonical `< p` and affine curve equations
-/// `y^2 = x^3 + 4` for G1, `y^2 = x^3 + 4(1+u)` for G2) mirroring `AntelopeIO/bls12-381`
-/// `g1::fromAffineBytesLE` and `g2::fromAffineBytesLE` with `{.check_valid = true}`:
-/// - rejects non-canonical field elements (`>= p`),
-/// - accepts all-zero point at infinity,
-/// - rejects off-curve points,
-/// - intentionally performs NO prime-order subgroup check at wire unpack (checked at verify).
-mod bls_wire {
-    /// BLS12-381 base field prime `p` in 6 little-endian 64-bit limbs:
-    /// `0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab`.
-    const P: [u64; 6] = [
-        0xb9fe_ffff_ffff_aaab,
-        0x1eab_fffe_b153_ffff,
-        0x6730_d2a0_f6b0_f624,
-        0x6477_4b84_f385_12bf,
-        0x4b1b_a7b6_434b_acd7,
-        0x1a01_11ea_397f_e69a,
-    ];
-
-    const ZERO: [u64; 6] = [0; 6];
-    const FOUR: [u64; 6] = [4, 0, 0, 0, 0, 0];
-
-    fn fp_lt(a: &[u64; 6], b: &[u64; 6]) -> bool {
-        let mut i = 6;
-        while i > 0 {
-            i -= 1;
-            if a[i] != b[i] {
-                return a[i] < b[i];
-            }
-        }
-        false
-    }
-
-    fn fp_from_le(bytes: &[u8]) -> Option<[u64; 6]> {
-        let mut limbs = [0u64; 6];
-        for (i, limb) in limbs.iter_mut().enumerate() {
-            let start = i * 8;
-            *limb = u64::from_le_bytes([
-                bytes[start],
-                bytes[start + 1],
-                bytes[start + 2],
-                bytes[start + 3],
-                bytes[start + 4],
-                bytes[start + 5],
-                bytes[start + 6],
-                bytes[start + 7],
-            ]);
-        }
-        if fp_lt(&limbs, &P) { Some(limbs) } else { None }
-    }
-
-    fn raw_add(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
-        let mut out = [0u64; 6];
-        let mut carry = 0u128;
-        for i in 0..6 {
-            let sum = u128::from(a[i]) + u128::from(b[i]) + carry;
-            out[i] = sum as u64;
-            carry = sum >> 64;
-        }
-        out
-    }
-
-    fn raw_sub(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
-        let mut out = [0u64; 6];
-        let mut borrow = 0u64;
-        for i in 0..6 {
-            let (d1, b1) = a[i].overflowing_sub(b[i]);
-            let (d2, b2) = d1.overflowing_sub(borrow);
-            out[i] = d2;
-            borrow = u64::from(b1) + u64::from(b2);
-        }
-        out
-    }
-
-    /// Modular addition in `Fp`. Safe without overflow because `P < 2^381`, so `a + b < 2^382 < 2^384`.
-    fn fp_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
-        let sum = raw_add(&a, &b);
-        if !fp_lt(&sum, &P) {
-            raw_sub(&sum, &P)
-        } else {
-            sum
-        }
-    }
-
-    fn fp_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
-        if fp_lt(&a, &b) {
-            raw_sub(&raw_add(&a, &P), &b)
-        } else {
-            raw_sub(&a, &b)
-        }
-    }
-
-    fn fp_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
-        let mut acc = ZERO;
-        for limb_idx in (0..6).rev() {
-            let limb = b[limb_idx];
-            for bit in (0..64).rev() {
-                acc = fp_add(acc, acc);
-                if ((limb >> bit) & 1) != 0 {
-                    acc = fp_add(acc, a);
-                }
-            }
-        }
-        acc
-    }
-
-    type Fp2 = ([u64; 6], [u64; 6]);
-
-    fn fp2_add(a: Fp2, b: Fp2) -> Fp2 {
-        (fp_add(a.0, b.0), fp_add(a.1, b.1))
-    }
-
-    fn fp2_mul(a: Fp2, b: Fp2) -> Fp2 {
-        let a0b0 = fp_mul(a.0, b.0);
-        let a1b1 = fp_mul(a.1, b.1);
-        let a0b1 = fp_mul(a.0, b.1);
-        let a1b0 = fp_mul(a.1, b.0);
-        (fp_sub(a0b0, a1b1), fp_add(a0b1, a1b0))
-    }
-
-    pub(super) fn validate_g1_le(bytes: &[u8; 96]) -> bool {
-        let Some(x) = fp_from_le(&bytes[0..48]) else {
-            return false;
-        };
-        let Some(y) = fp_from_le(&bytes[48..96]) else {
-            return false;
-        };
-        if x == ZERO && y == ZERO {
-            return true;
-        }
-        let y2 = fp_mul(y, y);
-        let x2 = fp_mul(x, x);
-        let x3 = fp_mul(x2, x);
-        y2 == fp_add(x3, FOUR)
-    }
-
-    pub(super) fn validate_g2_le(bytes: &[u8; 192]) -> bool {
-        let Some(x0) = fp_from_le(&bytes[0..48]) else {
-            return false;
-        };
-        let Some(x1) = fp_from_le(&bytes[48..96]) else {
-            return false;
-        };
-        let Some(y0) = fp_from_le(&bytes[96..144]) else {
-            return false;
-        };
-        let Some(y1) = fp_from_le(&bytes[144..192]) else {
-            return false;
-        };
-        if x0 == ZERO && x1 == ZERO && y0 == ZERO && y1 == ZERO {
-            return true;
-        }
-        let x = (x0, x1);
-        let y = (y0, y1);
-        let y2 = fp2_mul(y, y);
-        let x2 = fp2_mul(x, x);
-        let x3 = fp2_mul(x2, x);
-        y2 == fp2_add(x3, (FOUR, FOUR))
-    }
-}
-
 /// Raw wire encoding of a Spring `fc::crypto::blslib::bls_public_key` (96-byte LE affine G1).
 ///
 /// NOTE: Spring `bls_public_key.hpp:56-81` packs a `varuint32(96)` length prefix
@@ -206,7 +45,7 @@ impl WireBlsPublicKey {
     /// and lies on BLS12-381 G1 (`y^2 = x^3 + 4`, accepting all-zero infinity; no
     /// subgroup check), matching Spring `bls_public_key::from_affine_bytes_le`.
     pub fn validate_wire_encoding(&self) -> Result<(), CodecError> {
-        if bls_wire::validate_g1_le(&self.0) {
+        if crate::bls_wire::decode_g1_le(&self.0).is_ok() {
             Ok(())
         } else {
             Err(CodecError::InvalidValue {
@@ -289,7 +128,7 @@ impl WireBlsSignature {
     /// and lies on BLS12-381 G2 (`y^2 = x^3 + 4(1+u)`, accepting all-zero infinity; no
     /// subgroup check), matching Spring `bls_signature::to_jacobian_montgomery_le`.
     pub fn validate_wire_encoding(&self) -> Result<(), CodecError> {
-        if bls_wire::validate_g2_le(&self.0) {
+        if crate::bls_wire::decode_g2_le(&self.0).is_ok() {
             Ok(())
         } else {
             Err(CodecError::InvalidValue {
