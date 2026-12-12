@@ -535,6 +535,11 @@ footer {
     padding: 16px;
   }
 }
+#snapshot-check:not([hidden]) {
+  display: block;
+  margin-top: 12px;
+  color: var(--mint);
+}
 #change-start {
   margin-right: auto;
 }

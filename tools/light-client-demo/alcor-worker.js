@@ -6,6 +6,7 @@ import { followLightStream } from "./wasm/light-stream.js";
 
 import {
   ALCOR_SPRING_RPC as RPC,
+  checkSnapshotFinalizers,
   selectAlcorCheckpoint,
 } from "./alcor-snapshot.js";
 
@@ -67,7 +68,10 @@ async function initialize(config) {
     if (pin.chain_id !== CHAIN_ID)
       throw new Error("Checkpoint chain ID mismatch.");
     const snapshotMode = config.startMode === "snapshot";
-    const selected = await selectAlcorCheckpoint(config.startMode, pin);
+    const { checkpoint: selected, reference } = await selectAlcorCheckpoint(
+      config.startMode,
+      pin,
+    );
     client = SavannaLightClient.fromBootstrapJson(
       snapshotMode ? JSON.stringify(selected) : text,
       JSON.stringify(pin.timing_spec),
@@ -86,6 +90,10 @@ async function initialize(config) {
       block_num: head,
       block_id: selected.block_id,
       trust: snapshotMode ? "operator-snapshot" : "pinned",
+      // No ready message or streaming until the imported policy agrees.
+      finalizers: snapshotMode
+        ? checkSnapshotFinalizers(status.active_finalizer_policy, reference)
+        : null,
       epoch_ms: pin.timing_spec.epoch_ms,
     };
     postMessage({ type: "ready", version: version(), anchor, status });
