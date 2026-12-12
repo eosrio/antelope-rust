@@ -842,6 +842,8 @@ struct InboundPeerControlInner {
     /// Highest block number the peer is known to have (handshake, notice, blocks it sent or
     /// unlinkable blocks the runtime saw from it), for inbound sync (PRR-048).
     peer_head: AtomicU32,
+    /// The opposite direction: requests we serve and live blocks we send to this peer.
+    serving: Arc<SyncServeShared>,
     /// Highest block number from the peer on this connection that was validated or applied
     /// (PRR-048); decoded but unvalidated blocks never raise it.
     received_hi: AtomicU32,
@@ -970,6 +972,11 @@ impl InboundPeerControl {
                     close_tx,
                     close_cause: AtomicU8::new(PeerCloseCause::Misbehavior.to_u8()),
                     peer_head: AtomicU32::new(0),
+                    serving: Arc::new(SyncServeShared {
+                        state: Mutex::new(SyncServeState::default()),
+                        notify: Notify::new(),
+                        blocks_connection: AtomicBool::new(true),
+                    }),
                     received_hi: AtomicU32::new(0),
                     delivered_hi: AtomicU32::new(0),
                     sync_notify: Notify::new(),
@@ -1102,9 +1109,24 @@ impl InboundPeerControl {
         self.inner.sync_notify.notify_one();
     }
 
-    fn set_peer_head(&self, block_num: u32) {
+    pub(crate) fn set_peer_head(&self, block_num: u32) {
+        // A fresh handshake supersedes even a higher estimate from previous sends.
+        let mut state = self.inner.serving.state();
+        state.sent_through = 0;
         self.inner.peer_head.store(block_num, Ordering::Release);
+        drop(state);
         self.inner.sync_notify.notify_one();
+    }
+
+    /// Recheck queued broadcasts at the writer: a request or a new handshake can arrive
+    /// after fanout. Only the consensus queue carries unsolicited blocks.
+    pub(crate) fn allows_consensus_frame(&self, frame: &[u8]) -> bool {
+        consensus_block_num(frame).is_none_or(|num| {
+            self.inner
+                .serving
+                .state()
+                .allows_live_block(self.inner.peer_head.load(Ordering::Acquire), num)
+        })
     }
 
     /// Records that block `block_num` from this connection was validated: applied, or already
@@ -2816,6 +2838,7 @@ impl PeerRegistry {
         exclude_id: Option<u64>,
     ) -> usize {
         // One shared copy of the frame for every peer; each peer's queue is charged its size.
+        let block_num = consensus_block_num(&frame);
         let frame: Arc<[u8]> = frame.into();
         let state = self.read_state();
         let excluded_nodes = state.excluded_node_ids(exclude_addr, exclude_id);
@@ -2832,7 +2855,23 @@ impl PeerRegistry {
             {
                 continue;
             }
-            match entry.consensus_tx.try_enqueue(&frame) {
+            // Spring bcast_block skips peers syncing from us. recv_handshake already
+            // advertises our head/LIB, so there is no per-block notice to send instead.
+            let result = if let (Some(num), Some(control)) = (block_num, &entry.control) {
+                let mut serving = control.inner.serving.state();
+                if !serving.allows_live_block(control.inner.peer_head.load(Ordering::Acquire), num)
+                {
+                    continue;
+                }
+                let result = entry.consensus_tx.try_enqueue(&frame);
+                if result.is_ok() {
+                    serving.sent_through = serving.sent_through.max(num);
+                }
+                result
+            } else {
+                entry.consensus_tx.try_enqueue(&frame)
+            };
+            match result {
                 Ok(()) => sent += 1,
                 Err(EnqueueError::Full) => {
                     self.consensus_frames_dropped
@@ -2985,7 +3024,7 @@ impl P2pServerHandle {
         self.registry.stats()
     }
 
-    /// Broadcasts a raw `fc::raw`-encoded `SignedBlock` (variant `7`) to all handshaked peers
+    /// Broadcasts a raw `fc::raw`-encoded `SignedBlock` (variant `7`) to current block peers
     /// via each peer's high-priority consensus queue, returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_raw_signed_block(&self, raw_signed_block: Vec<u8>) -> usize {
@@ -3299,6 +3338,15 @@ fn build_server_handshake(
         os: std::env::consts::OS.to_owned(),
         agent: config.agent.clone(),
         generation,
+    }
+}
+
+/// Locally encoded consensus frames have a four-byte length and a one-byte variant tag.
+fn consensus_block_num(frame: &[u8]) -> Option<u32> {
+    let payload = frame.get(4..)?;
+    match payload.first() {
+        Some(7) => signed_block_frame_num(payload, 1),
+        _ => None,
     }
 }
 
@@ -3692,8 +3740,13 @@ impl PeerRequested {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct SyncServeState {
+    /// Live deliveries and completed ranges keep a receive-only peer current between
+    /// handshakes. Never use our own sends to advance inbound sync or advertised heads.
+    sent_through: u32,
+    /// The final requested block still has to clear the lower-priority sync queue.
+    draining: bool,
     /// Spring `peer_requested`: the range being served, if any.
     requested: Option<PeerRequested>,
     /// Bumped when the range is cancelled, ends, or is replaced, never when only its end is
@@ -3711,6 +3764,14 @@ struct SyncServeState {
 }
 
 impl SyncServeState {
+    fn allows_live_block(&self, peer_head: u32, num: u32) -> bool {
+        // Allow normal relay skew (Spring's default handshake margin, 10 blocks).
+        self.requested.is_none()
+            && !self.draining
+            && num.saturating_sub(peer_head.max(self.sent_through))
+                <= min_blocks_distance(DEFAULT_KEEPALIVE_INTERVAL)
+    }
+
     /// Ends the range in progress, if any.
     fn reset_requested(&mut self) {
         if self.requested.take().is_some() {
@@ -3772,6 +3833,7 @@ impl SyncServeState {
     }
 }
 
+#[derive(Debug)]
 struct SyncServeShared {
     state: Mutex<SyncServeState>,
     notify: Notify,
@@ -3881,11 +3943,7 @@ impl PeerSyncServer {
         control: InboundPeerControl,
         node_id: Checksum256,
     ) -> Self {
-        let shared = Arc::new(SyncServeShared {
-            state: Mutex::new(SyncServeState::default()),
-            notify: Notify::new(),
-            blocks_connection: AtomicBool::new(true),
-        });
+        let shared = Arc::clone(&control.inner.serving);
         let task_shared = Arc::clone(&shared);
         let task_provider = Arc::clone(&provider);
         let task_control = control.clone();
@@ -3917,6 +3975,7 @@ impl PeerSyncServer {
                         })
                     }
                 };
+                let mut final_block = false;
                 let frame = match job {
                     None => {
                         task_shared.notify.notified().await;
@@ -3964,7 +4023,15 @@ impl PeerSyncServer {
                                 // block is queued, so a later request starts a new range.
                                 requested.last = num;
                                 if requested.last >= requested.end {
+                                    // A fresh sync range can rewind an optimistic live send
+                                    // estimate. A block_nack may just repair an older block.
+                                    state.sent_through = match requested.sync_type {
+                                        PeerSyncType::BlockNack => state.sent_through.max(num),
+                                        _ => num,
+                                    };
                                     state.reset_requested();
+                                    state.draining = true;
+                                    final_block = true;
                                 }
                                 None
                             } else {
@@ -3998,6 +4065,12 @@ impl PeerSyncServer {
                 };
                 if out.send_charged(frame).await.is_err() {
                     break;
+                }
+                if final_block {
+                    // Live frames preempt sync frames. Do not let a tip overtake the tail
+                    // of this range, even if enqueueing its last block had to wait.
+                    out.drained().await;
+                    task_shared.state().draining = false;
                 }
             }
         });
@@ -4480,6 +4553,7 @@ async fn handle_peer_connection(
     let mut prefetched = None;
     let (auth_closed, mut writer_auth_closed) = watch::channel(false);
     let local_node_id = config.node_id;
+    let writer_control = peer_control.clone();
     let mut writer_task = tokio::spawn(async move {
         let mut tx_open = true;
         let mut sync_open = true;
@@ -4500,6 +4574,7 @@ async fn handle_peer_connection(
                 }
                 maybe_consensus = consensus_rx.recv() => {
                     match maybe_consensus {
+                        Some(frame) if !writer_control.allows_consensus_frame(frame.as_bytes()) => continue,
                         Some(frame) => frame,
                         None => break,
                     }
@@ -5107,6 +5182,7 @@ async fn handle_peer_connection(
                     // its `sync_request_message`s and sends it no blocks or votes
                     // (`is_blocks_connection`).
                     let blocks = !is_transactions_only_address(&hs.p2p_address);
+                    peer_control.set_peer_head(hs.fork_db_head_num);
                     if let Some(tx_sender) = pending_tx_out.take() {
                         registry.activate_inbound_peer(
                             id,
@@ -5119,7 +5195,6 @@ async fn handle_peer_connection(
                             blocks,
                         );
                     }
-                    peer_control.set_peer_head(hs.fork_db_head_num);
                     handshaked.store(true, Ordering::Release);
                     sync_server.set_blocks_connection(blocks);
                     sync_server.set_peer_fork_db_root(hs.fork_db_root_num);
@@ -5629,8 +5704,8 @@ mod tests {
             chain_id,
             0,
             Checksum256::ZERO,
-            0,
-            Checksum256::ZERO,
+            bn200 - 1,
+            Checksum256::from_bytes(prev),
             Duration::from_secs(2),
         )
         .await
@@ -5648,8 +5723,8 @@ mod tests {
             p2p_address: "127.0.0.1:2 - abcdef0".into(),
             fork_db_root_num: 0,
             fork_db_root_id: Checksum256::ZERO,
-            fork_db_head_num: 0,
-            fork_db_head_id: Checksum256::ZERO,
+            fork_db_head_num: bn200 - 1,
+            fork_db_head_id: Checksum256::from_bytes(prev),
             os: "test".into(),
             agent: "full-peer".into(),
             generation: 1,
@@ -6614,12 +6689,14 @@ mod tests {
             "transactions never cost consensus room"
         );
 
+        let (_, block) = make_padded_raw_block(Checksum256::ZERO, 1, 512 * 1024);
+        let frame = encode_raw_variant_frame(7, &block, DEFAULT_MAX_FRAME_BYTES).unwrap();
         assert_eq!(
-            registry.broadcast_consensus_frame_except(vec![0x07; 512 * 1024], None, None),
+            registry.broadcast_consensus_frame_except(frame.clone(), None, None),
             1
         );
         assert_eq!(
-            registry.broadcast_consensus_frame_except(vec![0x07; 512 * 1024], None, None),
+            registry.broadcast_consensus_frame_except(frame, None, None),
             0,
             "over the byte budget"
         );
@@ -7446,6 +7523,54 @@ mod prr048_prr049_tests {
         let mut v = vec![7u8];
         v.extend(vec![n as u8; 8]);
         v
+    }
+
+    #[tokio::test]
+    async fn live_block_waits_for_requested_range_to_drain_and_resumes_without_handshake() {
+        let (server, mut rx, control, _close) = request_server(Checksum256::ZERO);
+        let frame =
+            encode_raw_variant_frame(7, &raw_block_numbered(11), DEFAULT_MAX_FRAME_BYTES).unwrap();
+        control.set_peer_head(10);
+        assert!(control.allows_consensus_frame(&frame));
+        server.sync_request(SyncRequestMessage {
+            start_block: 1,
+            end_block: 10,
+        });
+        // A tip queued before the request must also be suppressed at write time.
+        assert!(!control.allows_consensus_frame(&frame));
+        let vote = encode_raw_variant_frame(9, &[0; 128], DEFAULT_MAX_FRAME_BYTES).unwrap();
+        assert!(control.allows_consensus_frame(&vote));
+        server.sync_request(SyncRequestMessage {
+            start_block: 0,
+            end_block: 0,
+        });
+        assert!(control.allows_consensus_frame(&frame));
+
+        control.set_peer_head(0);
+        assert!(!control.allows_consensus_frame(&frame));
+        server.sync_request(SyncRequestMessage {
+            start_block: 1,
+            end_block: 10,
+        });
+        for n in 1..10 {
+            assert_eq!(next_served(&mut rx).await, served_block(n));
+        }
+        let last = rx.recv().await.unwrap();
+        assert_eq!(&last.as_bytes()[4..], served_block(10));
+        // Even with a near-tip head, consensus cannot overtake the last write.
+        let next =
+            encode_raw_variant_frame(7, &raw_block_numbered(10), DEFAULT_MAX_FRAME_BYTES).unwrap();
+        assert!(!control.allows_consensus_frame(&next));
+        assert!(!control.allows_consensus_frame(&frame));
+        drop(last);
+        tokio::time::timeout(IO, async {
+            while !control.allows_consensus_frame(&frame) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live after the last sync write");
+        assert_eq!(control.inner.peer_head.load(Ordering::Acquire), 0);
     }
 
     /// PRR-049: the shared serving routine follows Spring `peer_requested`: a range is served in
@@ -8455,6 +8580,74 @@ mod prr048_prr049_tests {
         );
         hs.p2p_address = "192.0.2.5:9876 - 5151515".to_owned();
         NetMessage::Handshake(Box::new(hs))
+    }
+
+    #[tokio::test]
+    async fn live_block_skips_only_the_lagging_peer_until_it_rehandshakes() {
+        let chain_id = Checksum256::from_bytes([0x34; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        for n in 101..=200 {
+            provider.insert_block(n, numbered_id(n), raw_block_numbered(n));
+        }
+        provider.set_head_info(ChainHeadInfo {
+            lib_block_num: 4990,
+            lib_block_id: numbered_id(4990),
+            head_block_num: 4999,
+            head_block_id: numbered_id(4999),
+        });
+        let cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.unwrap();
+        let addr = handle.local_addr();
+        let id = Checksum256::from_bytes([0x35; 32]);
+        let (mut behind, mut tx) = handshake_as(addr, chain_id, id, 100).await.unwrap();
+        let (mut live, mut live_tx) =
+            handshake_as(addr, chain_id, Checksum256::from_bytes([0x36; 32]), 4999)
+                .await
+                .unwrap();
+        let replies = replies_until_ping_reply(&mut behind, &mut tx).await;
+        assert!(matches!(replies.as_slice(), [NetMessage::Notice(n)]
+            if n.known_blocks.mode == IdListMode::LastIrrCatchUp && n.known_blocks.pending == 4999));
+        replies_until_ping_reply(&mut live, &mut live_tx).await;
+
+        async fn expect_block(rx: &mut P2pReadHalf, n: u32) {
+            let (msg, _) = rx.recv_message_with_raw(IO).await.unwrap();
+            assert!(
+                matches!(&msg, NetMessage::SignedBlock(b) if b.block_num() == n),
+                "expected block #{n}, got {msg:?}"
+            );
+        }
+
+        assert_eq!(
+            handle.broadcast_raw_signed_block(raw_block_numbered(5000)),
+            1
+        );
+        expect_block(&mut live, 5000).await;
+        tx.request_sync_blocks(101, 200, IO).await.unwrap();
+        for n in 101..=200 {
+            expect_block(&mut behind, n).await;
+        }
+        // Finishing a historical chunk is not catching up to the live chain.
+        assert_eq!(
+            handle.broadcast_raw_signed_block(raw_block_numbered(5001)),
+            1
+        );
+        expect_block(&mut live, 5001).await;
+        tx.send_message(&rehandshake(chain_id, id, 4990, 5001, 2), IO)
+            .await
+            .unwrap();
+        assert!(
+            replies_until_ping_reply(&mut behind, &mut tx)
+                .await
+                .is_empty()
+        );
+        // Both receive-only peers stay current beyond the initial handshake margin.
+        for n in 5002..=5020 {
+            assert_eq!(handle.broadcast_raw_signed_block(raw_block_numbered(n)), 2);
+            expect_block(&mut behind, n).await;
+            expect_block(&mut live, n).await;
+        }
+        assert_eq!(handle.stats().consensus_frames_dropped, 0);
+        handle.wait_stopped().await;
     }
 
     /// Review (blocking): the listener answered every re-handshake with its own handshake. A
