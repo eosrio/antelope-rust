@@ -196,6 +196,59 @@ async fn legacy_snapshot_rejects_ship_even_without_finality_data() -> Result<()>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn borrowed_reads_race_the_live_legacy_writer_across_lib() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let snapshot = tmp.path().join("legacy.bin");
+    let spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    let blocks = snapshot_at_15(&spec, &snapshot)?;
+    let mut cfg = test_config(tmp.path().join("node"), ReplayBackendKind::Redb);
+    cfg.chain_id = spec.network.chain_id;
+    cfg.spec = spec;
+    cfg.snapshot = Some(snapshot.display().to_string());
+    let node = NodeRuntime::start(cfg).await?;
+    let provider = Arc::clone(&node.writer.provider);
+    provider.cache.write().unwrap().byte_limit = 1;
+    let expected = blocks[15].to_fc_bytes()?;
+    node.apply_raw_block(expected.clone()).await?;
+    let id = blocks[15].block_id()?;
+    assert_eq!(
+        provider.cache.read().unwrap().borrowed_bytes,
+        expected.len()
+    );
+    // One start signal only. No ordering between subsequent lookups and the
+    // real writer's append, state commit, fork pruning and cache publication.
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (finish, mut done) = tokio::sync::oneshot::channel();
+    let reader = tokio::task::spawn_blocking(move || {
+        let check = || {
+            assert_eq!(provider.get_raw_block_by_num(16).as_ref(), Some(&expected));
+            assert_eq!(provider.get_raw_block_by_id(&id).as_ref(), Some(&expected));
+        };
+        check();
+        ready.send(()).unwrap();
+        while matches!(
+            done.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            check();
+            std::thread::yield_now();
+        }
+        check();
+        assert!(provider.head_info().lib_block_num >= 16);
+        assert!(provider.cache.read().unwrap().raw_by_num(16).is_none());
+    });
+    started.await?;
+    for block in &blocks[16..20] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let _ = finish.send(());
+    reader.await?;
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_head() -> Result<()>
 {
     let tmp = tempfile::tempdir()?;

@@ -487,6 +487,8 @@ pub struct MonitorSnapshot {
     pub recent_block_cache_bytes: usize,
     #[serde(skip_serializing)]
     pub recent_block_borrowed_bytes: usize,
+    #[serde(skip_serializing)]
+    pub missing_reversible_backing: usize,
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
     pub savanna_votes: SavannaVotesView,
@@ -694,6 +696,7 @@ pub struct TelemetryHub {
     action_proof_cache_bytes: AtomicUsize,
     recent_block_cache_bytes: AtomicUsize,
     recent_block_borrowed_bytes: AtomicUsize,
+    missing_reversible_backing: AtomicUsize,
 }
 
 impl TelemetryHub {
@@ -747,6 +750,7 @@ impl TelemetryHub {
             action_proof_cache_bytes: AtomicUsize::new(0),
             recent_block_cache_bytes: AtomicUsize::new(0),
             recent_block_borrowed_bytes: AtomicUsize::new(0),
+            missing_reversible_backing: AtomicUsize::new(0),
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
                 boot_mode_label: init_boot_label,
@@ -831,6 +835,7 @@ impl TelemetryHub {
         proofs: usize,
         recent: usize,
         borrowed: usize,
+        missing: usize,
     ) {
         self.bootstrap_cache_bytes
             .store(bootstrap, Ordering::Relaxed);
@@ -838,6 +843,16 @@ impl TelemetryHub {
             .store(proofs, Ordering::Relaxed);
         self.recent_block_cache_bytes
             .store(recent, Ordering::Relaxed);
+        self.missing_reversible_backing
+            .store(missing, Ordering::Relaxed);
+        self.record_borrowed_bytes(borrowed);
+    }
+
+    pub(crate) fn has_borrowed_blocks(&self) -> bool {
+        self.recent_block_borrowed_bytes.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn record_borrowed_bytes(&self, borrowed: usize) {
         self.recent_block_borrowed_bytes
             .store(borrowed, Ordering::Relaxed);
     }
@@ -1910,6 +1925,7 @@ impl TelemetryHub {
         let action_proof_cache_bytes = self.action_proof_cache_bytes.load(Ordering::Relaxed);
         let recent_block_cache_bytes = self.recent_block_cache_bytes.load(Ordering::Relaxed);
         let recent_block_borrowed_bytes = self.recent_block_borrowed_bytes.load(Ordering::Relaxed);
+        let missing_reversible_backing = self.missing_reversible_backing.load(Ordering::Relaxed);
         let g = self
             .inner
             .lock()
@@ -2074,6 +2090,7 @@ impl TelemetryHub {
             action_proof_cache_bytes,
             recent_block_cache_bytes,
             recent_block_borrowed_bytes,
+            missing_reversible_backing,
             storage: StorageView {
                 backend: self.init.backend.to_owned(),
                 state_bytes: g.disk_sizes.state_bytes,
@@ -3273,6 +3290,19 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_recent_block_borrowed_bytes {}",
         s.recent_block_borrowed_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_recent_block_missing_backing_total Reversible overflow blocks without matching fork database backing."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_recent_block_missing_backing_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_recent_block_missing_backing_total {}",
+        s.missing_reversible_backing
     );
     let _ = writeln!(
         out,
@@ -4997,10 +5027,11 @@ mod tests {
     #[test]
     fn prometheus_cache_payload_gauges_track_eviction_and_caps() {
         let hub = TelemetryHub::new(test_init());
-        hub.record_cache_bytes(8_192, 4_096, 2_048, 0);
-        hub.record_cache_bytes(512, 0, 1_024, 16_384);
+        hub.record_cache_bytes(8_192, 4_096, 2_048, 0, 0);
+        hub.record_cache_bytes(512, 0, 1_024, 16_384, 2);
         let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
         assert!(prom.contains("antelope_recent_block_borrowed_bytes 16384\n"));
+        assert!(prom.contains("antelope_recent_block_missing_backing_total 2\n"));
         assert!(prom.contains("# TYPE antelope_cache_payload_bytes gauge\n"));
         assert!(prom.contains("# TYPE antelope_cache_payload_cap_bytes gauge\n"));
         for (cache, bytes, cap) in [

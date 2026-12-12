@@ -815,6 +815,7 @@ pub(crate) struct RuntimeBlockProvider {
     topology_arrivals: std::sync::OnceLock<crate::p2p_server::TopologyArrivals>,
     chain_id: Checksum256,
     cache: RwLock<ReversibleBlockCache>,
+    missing_reversible_backing: AtomicUsize,
     light_cache: RwLock<LightProofCache>,
     finalized_tip: watch::Sender<u32>,
     block_log: RwLock<BlockLog>,
@@ -871,6 +872,7 @@ impl RuntimeBlockProvider {
             chain_id,
             topology_arrivals: std::sync::OnceLock::new(),
             cache: RwLock::new(ReversibleBlockCache::new(initial_head)),
+            missing_reversible_backing: AtomicUsize::new(0),
             light_cache: RwLock::new(light_cache),
             finalized_tip: watch::channel(initial_head.lib_block_num).0,
             block_log: RwLock::new(block_log),
@@ -974,12 +976,64 @@ impl RuntimeBlockProvider {
         raw_signed_block: Arc<[u8]>,
         backing: Option<&Arc<ForkDbEntry>>,
     ) {
-        self.cache
+        let indexed = self
+            .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record(head, raw_signed_block, backing);
+        if !indexed {
+            self.missing_reversible_backing
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(height = head.head_block_num, id = %head.head_block_id,
+                "reversible cache full and no matching fork_db backing; block unavailable until logged");
+        }
         // Taken after the cache lock is released: the gate is never locked while holding it.
         self.block_gate.record_accepted(head.head_block_id);
+    }
+
+    /// Publish a complete branch, never a temporarily shortened chain between
+    /// two blocks of a switch. Validate the parent walk before taking the lock.
+    fn replace_reversible_branch<'a>(
+        &self,
+        head: ChainHeadInfo,
+        mut lookup: impl FnMut(u32, &Checksum256) -> Option<&'a Arc<ForkDbEntry>>,
+    ) -> Result<()> {
+        let mut rebuilt = ReversibleBlockCache::new(head);
+        let mut id = head.head_block_id;
+        for n in (head.lib_block_num..head.head_block_num).rev() {
+            let height = n + 1;
+            let entry = lookup(height, &id)
+                .filter(|entry| entry.block_num == height && entry.block_id == id)
+                .with_context(|| format!("missing canonical fork_db block #{height} {id}"))?;
+            rebuilt.borrow_entry(entry);
+            id = entry.previous_id;
+        }
+        anyhow::ensure!(
+            id == head.lib_block_id,
+            "replacement branch does not connect to published LIB"
+        );
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::swap(&mut *cache, &mut rebuilt);
+        drop(cache);
+        Ok(())
+    }
+
+    /// Release a borrowed height before its owner is pruned, but only once the
+    /// identical canonical block is readable from the log.
+    fn retire_logged(&self, height: u32, id: Checksum256, telemetry: &TelemetryHub) {
+        if !telemetry.has_borrowed_blocks() {
+            return;
+        }
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.retire_logged(height, id) {
+            telemetry.record_borrowed_bytes(cache.borrowed_bytes);
+        }
     }
 
     fn record_light_proof(
@@ -993,7 +1047,9 @@ impl RuntimeBlockProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.record_block(new_head, bootstrap, Some(proof_record));
-        drop(guard);
+    }
+
+    fn notify_finalized_tip(&self, new_head: ChainHeadInfo) {
         // Publish only after signed block bytes and the bootstrap cache are both visible.
         self.finalized_tip.send_if_modified(|height| {
             if new_head.lib_block_num <= *height {
@@ -1020,6 +1076,7 @@ impl RuntimeBlockProvider {
             light.action_proofs.bytes,
             resident,
             borrowed,
+            self.missing_reversible_backing.load(Ordering::Relaxed),
         );
     }
 
@@ -11535,11 +11592,14 @@ fn reversible_raw_block_for_pop(
     fork_db: &ForkDbStore,
     block_id: &Checksum256,
     fallback: impl FnOnce() -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
+) -> Option<reversible_cache::PinnedBlock> {
+    use reversible_cache::PinnedBlock;
+    // Rollback already needs these bytes. Pin the original allocation rather
+    // than copying it so published weak lookups survive fork_db removal/persist.
     fork_db
-        .get_by_id(block_id)
-        .map(|entry| entry.raw_signed_block.clone())
-        .or_else(fallback)
+        .shared_entry(block_id)
+        .map(|entry| PinnedBlock::Fork(Arc::clone(entry)))
+        .or_else(|| fallback().map(|raw| PinnedBlock::Resident(raw.into())))
 }
 
 /// Appends every canonical finalized block (`<= lib_num`) not yet in the block log, walking
@@ -11586,6 +11646,7 @@ fn flush_finalized_blocks_to_log<B: FinalizedBackend>(
             .ok_or_else(|| anyhow!("finalized block #{num} vanished from fork_db"))?;
         ctx.provider
             .append_finalized_to_log_with_sync(num, id, &entry.raw_signed_block, false)?;
+        ctx.provider.retire_logged(num, id, &ctx.telemetry);
         appended = appended.saturating_add(1);
     }
     Ok(appended)
@@ -11795,12 +11856,14 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     }
 
     // 3. Update reversible ForkDbStore and flush contiguous canonical finalized blocks into BlockLog.
-    let _ = ctx.fork_db.insert(ForkDbEntry {
+    if let Err(err) = ctx.fork_db.insert(ForkDbEntry {
         block_num,
         block_id,
         previous_id: prev_id,
         raw_signed_block,
-    });
+    }) {
+        tracing::warn!(block_num, %block_id, %err, "cannot retain canonical block in fork_db");
+    }
     let flushed_count = flush_finalized_blocks_to_log(ctx, block_id, lib_num)
         .map_err(|err| mark_writer_fatal(ctx, err))?;
     let next_since_sync = ctx
@@ -11878,11 +11941,23 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     let ship_raw_block = (ctx.ship_writer.is_some()
         && (ctx.ship_store_raw_block || ctx.ship_trace_history))
         .then(|| Arc::clone(&raw_shared));
-    ctx.provider.record_applied_block(
-        new_head_info,
-        raw_shared,
-        ctx.fork_db.shared_entry(&block_id),
-    );
+    // A switch applies the winning path to the controller before recording its
+    // side effects. Keep serving the pinned previous path through persistence,
+    // then switch both indexes together, including on a finalized valid prefix.
+    let at_head = ctx.ctrl.head().block_id == block_id;
+    if at_head && ctx.provider.head_info().head_block_id == prev_id {
+        ctx.provider.record_applied_block(
+            new_head_info,
+            raw_shared,
+            ctx.fork_db.shared_entry(&block_id),
+        );
+    } else {
+        if at_head {
+            ctx.provider
+                .replace_reversible_branch(new_head_info, |_, id| ctx.fork_db.shared_entry(id))?;
+        }
+        ctx.provider.block_gate.record_accepted(block_id);
+    }
     ctx.provider.record_light_proof(
         new_head_info,
         light_bootstrap,
@@ -11897,11 +11972,14 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             action_details: detailed.action_details,
         },
     );
+    if at_head {
+        ctx.provider.notify_finalized_tip(new_head_info);
+    }
     ctx.provider.record_cache_bytes(&ctx.telemetry);
     // PRR-045: publish the `get_info` snapshot only now that the block is in the provider, so a
     // reported head is always servable by `get_block` (Spring: the head is always in fork_db).
     // A multi-block fork switch publishes once, at the entry that is the controller head.
-    if !ctx.replaying_startup_fork_db && ctx.ctrl.head().block_id == block_id {
+    if !ctx.replaying_startup_fork_db && at_head {
         publish_chain_info(ctx);
     }
 
@@ -12316,9 +12394,10 @@ fn run_deferred_local_votes<B: FinalizedBackend>(ctx: &mut WriterContext<B>) {
 
 fn replay_saved_old_branch_with_qc_proofs<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
-    saved_old_branch: &[Vec<u8>],
+    saved_old_branch: &[reversible_cache::PinnedBlock],
 ) {
     for old_raw in saved_old_branch {
+        let old_raw = old_raw.bytes();
         let old_qc_proof = SignedBlock::from_fc_bytes(old_raw).ok().and_then(|sb| {
             let prev_id = sb.signed_header.header.previous;
             let qc = extract_qc_from_signed_block(&sb)?;
@@ -12639,7 +12718,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
         .fork_tree
         .header_state(&common_ancestor_id)
         .map(SavannaBlockHeaderState::timestamp);
-    let mut saved_old_branch: Vec<Vec<u8>> = Vec::with_capacity(pop_count);
+    let mut saved_old_branch = Vec::with_capacity(pop_count);
     let mut saved_old_ids: Vec<Checksum256> = Vec::with_capacity(pop_count);
     let mut saved_old_meta: Vec<(Checksum256, String, BlockSlot)> = Vec::with_capacity(pop_count);
     {
@@ -12656,7 +12735,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     "missing raw bytes for canonical block {cur_id} required for atomic fork switch"
                 ))
             })?;
-            let parsed_old = SignedBlock::from_fc_bytes(&raw).map_err(|e| {
+            let parsed_old = SignedBlock::from_fc_bytes(raw.bytes()).map_err(|e| {
                 LocalApplyError(format!("decode canonical block {cur_id} for rollback: {e}"))
             })?;
             saved_old_ids.push(cur_id);
@@ -12870,7 +12949,8 @@ fn execute_branch_switch<B: FinalizedBackend>(
                 .unwrap_or(0)
                 / 1_000_000) as u32;
             for old_raw in &saved_old_branch {
-                ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
+                ctx.mempool
+                    .reinsert_from_popped_block(old_raw.bytes(), head_sec);
             }
             ctx.fork_tree.remove_branch(&prune_id);
         }
@@ -12937,7 +13017,8 @@ fn execute_branch_switch<B: FinalizedBackend>(
         .unwrap_or(0)
         / 1_000_000) as u32;
     for old_raw in &saved_old_branch {
-        ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
+        ctx.mempool
+            .reinsert_from_popped_block(old_raw.bytes(), head_sec);
     }
 
     if let Some(guard) = bp_transition {
@@ -20509,16 +20590,13 @@ mod prr053_runtime_tests {
             fallback_used = true;
             None
         });
-        assert_eq!(raw, Some(vec![4, 2]));
+        assert_eq!(raw.unwrap().bytes(), &[4, 2]);
         assert!(!fallback_used);
 
         // Blocks fork_db does not hold fall back to the other reversible sources.
         let raw = reversible_raw_block_for_pop(&fork_db, &id(43), || Some(vec![4, 3]));
-        assert_eq!(raw, Some(vec![4, 3]));
-        assert_eq!(
-            reversible_raw_block_for_pop(&fork_db, &id(44), || None),
-            None
-        );
+        assert_eq!(raw.unwrap().bytes(), &[4, 3]);
+        assert!(reversible_raw_block_for_pop(&fork_db, &id(44), || None).is_none());
     }
 
     #[test]

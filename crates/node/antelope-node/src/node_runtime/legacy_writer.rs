@@ -168,26 +168,8 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 self.follower.canonical(head.head_block_num),
             );
         } else {
-            // Finalized bytes (including the portion newly finalized on the winning
-            // branch) are always available in the log. Never serve orphaned cache hits.
-            // Build an index of existing fork-db allocations before the atomic swap.
-            let mut rebuilt = ReversibleBlockCache::new(head);
-            for height in (lib_block_num..head.head_block_num).map(|n| n + 1) {
-                let entry = self
-                    .follower
-                    .canonical(height)
-                    .context("missing canonical legacy block")?;
-                rebuilt.borrow_entry(entry);
-            }
-            let old = std::mem::replace(
-                &mut *self
-                    .provider
-                    .cache
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                rebuilt,
-            );
-            drop(old);
+            self.provider
+                .replace_reversible_branch(head, |height, _| self.follower.canonical(height))?;
         }
         self.provider.publish_committed_lib(lib_block_num);
         self.telemetry.record_committed_lib(lib_block_num);
@@ -276,6 +258,16 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         let known = self.follower.known(&id);
         let linear = block.signed_header.header.previous == self.follower.id();
         let provider = &self.provider;
+        // Selection can prune losing entries before publish(). Keep the old read
+        // view complete until the swap, even while fork_db is being persisted.
+        let _pins = (!known && !linear).then(|| {
+            provider
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pin_borrowed()
+        });
+        let telemetry = &self.telemetry;
         let changed = !known
             && self.follower.push(&block, &raw, &mut |entry, sync| {
                 provider.append_finalized_to_log_with_sync(
@@ -283,7 +275,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     entry.block_id,
                     &entry.raw_signed_block,
                     sync,
-                )
+                )?;
+                provider.retire_logged(entry.block_num, entry.block_id, telemetry);
+                Ok(())
             })?;
         let head = self.head();
         let outcome = BlockApplyOutcome {
