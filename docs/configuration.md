@@ -237,6 +237,10 @@ canonical payload indexed this way. Monitor `antelope_cache_payload_bytes`
 and `antelope_cache_payload_cap_bytes` by `cache` (`light_bootstrap`, `action_proof`,
 `recent_block`). These measure retained cache contents, not total process RSS:
 indexes, allocator overhead, in-flight responses and consensus state are separate.
+`antelope_recent_block_missing_backing_total` counts missing or mismatched
+fork database entries on cache overflow or during a branch switch. If the
+ancestor walk reaches a gap (for example at a snapshot), the node publishes
+the reachable suffix. Peers may need another source for earlier blocks.
 
 ### Browser light stream
 

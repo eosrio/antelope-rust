@@ -66,7 +66,7 @@ pub(super) struct ReversibleBlockCache {
     borrowed: BTreeSet<u32>,
     pub(super) borrowed_bytes: usize,
     retained_bytes: usize,
-    byte_limit: usize,
+    pub(super) byte_limit: usize,
 }
 
 impl ReversibleBlockCache {
@@ -90,9 +90,45 @@ impl ReversibleBlockCache {
         self.by_id.get(self.by_num.get(&num)?)
     }
 
+    pub(super) fn pin_borrowed(&self) -> Vec<PinnedBlock> {
+        self.borrowed
+            .iter()
+            .filter_map(|n| self.raw_by_num(*n)?.pin())
+            .collect()
+    }
+
+    pub(super) fn retire_logged(&mut self, height: u32, id: Checksum256) -> bool {
+        // An append on a replacement branch must not invalidate the old published view.
+        if self.borrowed.contains(&height) && self.by_num.get(&height) == Some(&id) {
+            self.remove(height);
+            return true;
+        }
+        false
+    }
+
     fn remove(&mut self, num: u32) {
-        let id = self.by_num.remove(&num).expect("cached height");
-        match self.by_id.remove(&id).expect("cached block ID") {
+        self.borrowed.remove(&num);
+        let Some(entry) = self
+            .by_num
+            .remove(&num)
+            .and_then(|id| self.by_id.remove(&id))
+        else {
+            tracing::warn!(
+                num,
+                "inconsistent reversible block indexes; recounting payload"
+            );
+            self.retained_bytes = self.by_id.values().map(RawBlock::retained_bytes).sum();
+            self.borrowed_bytes = self
+                .by_id
+                .values()
+                .filter_map(|raw| match raw {
+                    RawBlock::Borrowed { len, .. } => Some(*len),
+                    RawBlock::Resident(_) => None,
+                })
+                .sum();
+            return;
+        };
+        match entry {
             RawBlock::Resident(raw) => {
                 self.retained_bytes = self
                     .retained_bytes
@@ -100,7 +136,6 @@ impl ReversibleBlockCache {
                     .unwrap_or_else(|| self.by_id.values().map(RawBlock::retained_bytes).sum());
             }
             RawBlock::Borrowed { len, .. } => {
-                self.borrowed.remove(&num);
                 self.borrowed_bytes = self.borrowed_bytes.saturating_sub(len);
             }
         }
@@ -127,7 +162,7 @@ impl ReversibleBlockCache {
         head: ChainHeadInfo,
         raw: Arc<[u8]>,
         backing: Option<&Arc<ForkDbEntry>>,
-    ) {
+    ) -> bool {
         let num = head.head_block_num;
         let lib = head.lib_block_num;
         let id = head.head_block_id;
@@ -147,7 +182,9 @@ impl ReversibleBlockCache {
         let mut free = self.byte_limit.saturating_sub(self.retained_bytes);
         if raw.len() > free && raw.len() <= self.byte_limit {
             for (_, old_id) in self.by_num.range(..=lib) {
-                free = free.saturating_add(self.by_id[old_id].retained_bytes());
+                if let Some(old) = self.by_id.get(old_id) {
+                    free = free.saturating_add(old.retained_bytes());
+                }
                 if free >= raw.len() {
                     break;
                 }
@@ -166,11 +203,15 @@ impl ReversibleBlockCache {
             self.retained_bytes = self.retained_bytes.saturating_add(raw.len());
             self.by_num.insert(num, id);
             self.by_id.insert(id, RawBlock::Resident(raw));
-        } else if num > lib
-            && let Some(entry) = backing.filter(|e| e.block_id == id && e.block_num == num)
-        {
+        } else if num > lib {
+            let Some(entry) = backing.filter(|e| {
+                e.block_id == id && e.block_num == num && e.raw_signed_block.len() == raw.len()
+            }) else {
+                return false;
+            };
             self.borrow_entry(entry);
         }
+        true
     }
 }
 
@@ -226,6 +267,24 @@ mod tests {
     }
 
     #[test]
+    fn log_handoff_retires_the_borrow_even_before_the_next_publication() {
+        let (_dir, provider, mut forks) = provider(1);
+        let hub = crate::monitor::test_hub();
+        record(&provider, &mut forks, head(1, 0), &[1, 2]);
+        provider.record_cache_bytes(&hub);
+        assert_eq!(hub.snapshot(0, 0, 0).recent_block_borrowed_bytes, 2);
+        provider.retire_logged(1, id(2), &hub);
+        assert_eq!(hub.snapshot(0, 0, 0).recent_block_borrowed_bytes, 2);
+        provider
+            .append_finalized_to_log_with_sync(1, id(1), &[1, 2], false)
+            .unwrap();
+        provider.retire_logged(1, id(1), &hub);
+        assert_eq!(hub.snapshot(0, 1, 1).recent_block_borrowed_bytes, 0);
+        assert_eq!(provider.cache.read().unwrap().borrowed_bytes, 0);
+        assert_eq!(provider.get_raw_block_by_num(1), Some(vec![1, 2]));
+    }
+
+    #[test]
     fn four_eight_mib_blocks_fit_then_one_byte_borrows_without_scratch() {
         let (dir, provider, mut forks) = provider(MAX_RECENT_BLOCK_CACHE_BYTES);
         for n in 1..=4 {
@@ -249,33 +308,85 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_reads_cross_lib_without_a_gap() {
+    fn borrowed_switch_serves_published_path_through_removal_and_persist() {
         let (_dir, provider, mut forks) = provider(1);
-        record(&provider, &mut forks, head(1, 0), &[1, 2]);
-        std::thread::scope(|scope| {
-            let (done, phase) = std::sync::mpsc::sync_channel(0);
-            let provider = &provider;
-            scope.spawn(move || {
-                for _ in 0..4 {
-                    for _ in 0..16 {
-                        assert_eq!(provider.get_raw_block_by_num(1), Some(vec![1, 2]));
-                        assert_eq!(provider.get_raw_block_by_id(&id(1)), Some(vec![1, 2]));
-                    }
-                    done.send(()).unwrap();
-                }
-            });
-            phase.recv().unwrap();
-            provider
-                .append_finalized_to_log_with_sync(1, id(1), &[1, 2], false)
+        record(&provider, &mut forks, head(1, 0), &[1, 1]);
+        record(&provider, &mut forks, head(2, 0), &[2, 2]);
+        let rollback: Vec<_> = (1..=2)
+            .map(|n| {
+                crate::node_runtime::reversible_raw_block_for_pop(&forks, &id(n), || None).unwrap()
+            })
+            .collect();
+        for n in 1..=2 {
+            forks.remove(&id(n));
+        }
+        forks.persist().unwrap();
+        let mut parent = id(0);
+        for n in 1..=3 {
+            let block_id = Checksum256::from_bytes([n as u8 + 30; 32]);
+            forks
+                .insert(ForkDbEntry {
+                    block_num: n,
+                    block_id,
+                    previous_id: parent,
+                    raw_signed_block: vec![n as u8 + 10; 2],
+                })
                 .unwrap();
-            phase.recv().unwrap();
-            assert_eq!(forks.prune_irreversible(1), 1);
-            phase.recv().unwrap();
-            record(provider, &mut forks, head(2, 1), &[3]);
-            phase.recv().unwrap();
+            parent = block_id;
+            // The peer requested a range up to our advertised head. A miss
+            // at any point here makes SyncServe send go_away.
+            for num in 1..=provider.head_info().head_block_num {
+                assert_eq!(provider.get_raw_block_by_num(num), Some(vec![num as u8; 2]));
+            }
+        }
+        let next = ChainHeadInfo {
+            head_block_id: parent,
+            ..head(3, 0)
+        };
+        provider.replace_reversible_branch(next, |n, id| {
+            if n == 2 { None } else { forks.shared_entry(id) }
         });
-        assert_eq!(provider.cache.read().unwrap().borrowed_bytes, 0);
-        assert_eq!(provider.get_raw_block_by_num(1), Some(vec![1, 2]));
+        assert_eq!(provider.head_info().head_block_id, parent);
+        assert_eq!(provider.get_raw_block_by_num(3), Some(vec![13; 2]));
+        assert_eq!(provider.get_raw_block_by_num(2), None);
+        assert_eq!(provider.get_raw_block_by_id(&id(1)), None);
+        assert_eq!(
+            provider
+                .missing_reversible_backing
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        provider.replace_reversible_branch(next, |_, id| forks.shared_entry(id));
+        for num in 1..=3 {
+            assert_eq!(
+                provider.get_raw_block_by_num(num),
+                Some(vec![num as u8 + 10; 2])
+            );
+        }
+        assert!(provider.get_raw_block_by_id(&id(2)).is_none());
+        drop(rollback);
+    }
+
+    #[test]
+    fn missing_or_mismatched_backing_never_serves_another_block() {
+        let (_dir, provider, mut forks) = provider(1);
+        record(&provider, &mut forks, head(1, 0), &[1, 1]);
+        provider.record_applied_block(head(2, 0), Arc::from(&[2, 2][..]), None);
+        provider.record_applied_block(
+            head(3, 0),
+            Arc::from(&[3, 3][..]),
+            forks.shared_entry(&id(1)),
+        );
+        assert_eq!(
+            provider
+                .missing_reversible_backing
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(provider.get_raw_block_by_num(1), Some(vec![1, 1]));
+        assert!(provider.get_raw_block_by_num(2).is_none());
+        assert!(provider.get_raw_block_by_num(3).is_none());
+        assert_eq!(provider.cache.read().unwrap().retained_bytes(), 0);
     }
 
     #[test]

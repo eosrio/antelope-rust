@@ -1472,6 +1472,29 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
     );
     assert!(!fresh, "stale snapshot authorized private peering");
 
+    // First replace a competing block at the snapshot boundary. The winning
+    // #101a is now borrowed from fork_db when the QC forces the second switch.
+    let earlier = (genesis.controller_builder)()
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(first_a_slot - 1),
+                expected_producer: Some(n("proda")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &ks,
+            None,
+        )
+        .unwrap();
+    handle
+        .apply_raw_block(earlier.raw_signed_block)
+        .await
+        .unwrap();
     for raw in &branch_a_raws {
         handle
             .apply_raw_block(raw.clone())
@@ -1496,6 +1519,25 @@ async fn fork_switch_evicts_abandoned_branch_from_light_proof_cache_over_http() 
         .await
         .expect("json");
     assert_eq!(pre_bs.block_id, branch_a_ids[2]);
+
+    let metrics = http
+        .get(format!(
+            "http://{}/metrics",
+            handle.monitor_local_addr().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let borrowed = format!(
+        "antelope_recent_block_borrowed_bytes {}",
+        branch_a_raws[0].len()
+    );
+    assert!(metrics.lines().any(|line| line == borrowed));
 
     // Trigger real Savanna fork switch onto shorter strong-QC Branch B (#101b -> #102b).
     handle

@@ -779,11 +779,49 @@ mod tests {
         let gate = Arc::new(BlockGate::default());
         follower.set_gate(Arc::clone(&gate));
         assert!(gate.is_known(&old));
+        use crate::node_runtime::{BlockProvider, ChainHeadInfo, RuntimeBlockProvider};
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            Checksum256::ZERO,
+            BlockLog::open(fixture.dir.path().join("read-log"))?,
+            ChainHeadInfo::default(),
+            None,
+            1,
+        );
+        let publish = |branch: &Follower| {
+            let (lib_block_num, lib_block_id) = branch.lib();
+            let head = ChainHeadInfo {
+                head_block_num: branch.head().block_num(),
+                head_block_id: branch.id(),
+                lib_block_num,
+                lib_block_id,
+            };
+            provider.replace_reversible_branch(head, |height, _| branch.canonical(height))
+        };
+        publish(&follower);
+        let pins = provider.pin_reversible_branch();
+        let previous_raw = follower.canonical(11).unwrap().raw_signed_block.clone();
+        assert_eq!(provider.block_id_for_num(11), Some(old));
         // Height 7 with DPoS LIB 4 beats height 11 with DPoS LIB 3, even though
         // *both* are at or below the trusted database floor.
         assert!(reversible(&mut follower, &voting.next(3 * round, 3)?)?);
         assert_eq!(follower.id(), third.block_id()?);
         assert_eq!(follower.canonical(5).unwrap().block_id, first.block_id()?);
+        // The losing head can still be requested until the new view is
+        // published. Its fork_db owner and the live switch pin both exist.
+        assert_eq!(
+            Arc::strong_count(follower.fork_db.shared_entry(&old).unwrap()),
+            2
+        );
+        assert_eq!(provider.get_raw_block_by_num(11), Some(previous_raw));
+        publish(&follower);
+        assert_eq!(provider.get_raw_block_by_num(5), Some(first.to_fc_bytes()?));
+        assert_eq!(
+            provider.get_raw_block_by_id(&third.block_id()?),
+            Some(third.to_fc_bytes()?)
+        );
+        assert!(provider.get_raw_block_by_num(11).is_none());
+        assert!(provider.get_raw_block_by_id(&old).is_none());
+        drop(pins);
         assert_eq!(follower.actions_executed(), 1);
         assert!(reversible(&mut follower, &voting.next(4 * round, 2)?)?);
         assert!(reversible(&mut follower, &voting.next(5 * round, 2)?)?);
