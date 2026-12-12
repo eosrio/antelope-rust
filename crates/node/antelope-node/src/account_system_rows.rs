@@ -391,7 +391,9 @@ fn decode_row(
     }
     let mut val: Value = serde_json::from_str(out)
         .map_err(|e| ApiError::AbiError(format!("decoded '{type_name}' is not JSON: {e}")))?;
-    schema.normalize_spring_json(type_name, &mut val);
+    schema
+        .normalize_spring_json(type_name, &mut val)
+        .map_err(|e| e.into_api_error(&format!("failed decoding '{type_name}'")))?;
     Ok(val)
 }
 
