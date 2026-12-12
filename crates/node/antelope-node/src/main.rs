@@ -331,6 +331,8 @@ pub struct ShipArgs {
 /// Subcommands under `antelope-node ship`.
 #[derive(Debug, Subcommand)]
 pub enum ShipCommands {
+    /// Replay a finalized block log from plain Spring genesis into a fresh native-v2 SHiP segment.
+    Backfill(ShipBackfillArgs),
     /// Streamingly convert and optionally verify a SHiP archive directory across storage formats.
     Repack(ShipRepackArgs),
     /// Live dual-client Spring vs. Rust SHiP v1 shadow comparator (exit 0 = identical, 1 = divergence, 2 = error).
@@ -339,6 +341,35 @@ pub enum ShipCommands {
     /// deeper than a torn tail (truncates at the first unreadable record; the node must be
     /// stopped).
     Repair(ShipRepairArgs),
+}
+
+/// CLI arguments for `antelope-node ship backfill`.
+#[derive(Debug, Args)]
+pub struct ShipBackfillArgs {
+    /// Chain specification TOML.
+    #[arg(long)]
+    pub chain_spec: PathBuf,
+    /// Original plain Spring genesis.json.
+    #[arg(long)]
+    pub genesis_json: PathBuf,
+    /// Read-only finalized block log directory, with history from block #1.
+    #[arg(long)]
+    pub blocks_dir: PathBuf,
+    /// Override the block log's retained segment directory.
+    #[arg(long)]
+    pub blocks_retained_dir: Option<PathBuf>,
+    /// SHiP output directory. Its parent must exist and this directory must be new.
+    #[arg(long)]
+    pub ship_dir: PathBuf,
+    /// Inclusive last block to replay. Also sets the SHiP segment stride.
+    #[arg(long)]
+    pub stop_block: u32,
+    /// WASM execution tier.
+    #[arg(long, value_enum, default_value = "wasmi")]
+    pub engine: ReplayEngineArg,
+    /// Include detailed action trace fields. Match the existing SHiP archive setting.
+    #[arg(long)]
+    pub trace_history_debug_mode: bool,
 }
 
 /// CLI arguments for `antelope-node ship repair`.
@@ -3001,6 +3032,30 @@ async fn run_ship_diff_cmd(args: ShipDiffArgs) -> Result<()> {
 
 async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
     match args.command {
+        ShipCommands::Backfill(args) => {
+            let spec = ChainSpec::from_toml_file(&args.chain_spec)?;
+            let json = std::fs::read_to_string(&args.genesis_json)
+                .with_context(|| format!("reading {}", args.genesis_json.display()))?;
+            let genesis =
+                antelope_node::genesis::resolve_legacy_spring_genesis(&json, &spec, None)?;
+            let dir = args.ship_dir.clone();
+            let stop = args.stop_block;
+            antelope_node::backfill_ship(antelope_node::ShipBackfillOptions {
+                spec,
+                genesis,
+                blocks_dir: args.blocks_dir,
+                blocks_retained_dir: args.blocks_retained_dir,
+                ship_dir: args.ship_dir,
+                stop_block: stop,
+                engine: args.engine.into(),
+                trace_debug_mode: args.trace_history_debug_mode,
+            })?;
+            println!(
+                "Wrote SHiP blocks #1 through #{stop} to {}",
+                dir.join("retained").display()
+            );
+            Ok(())
+        }
         ShipCommands::Diff(diff_args) => run_ship_diff_cmd(diff_args).await,
         ShipCommands::Repair(repair_args) => run_ship_repair_cmd(&repair_args),
         ShipCommands::Repack(repack_args) => {

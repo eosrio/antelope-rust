@@ -628,6 +628,23 @@ pub fn write_ship_full_state_deltas<B: FinalizedBackend, W: Write>(
         });
     }
 
+    write_ship_state_deltas(state, block_num, out, progress)
+}
+
+/// Streams block #1's state, including seeded rows still in the genesis overlay.
+pub fn write_ship_genesis_deltas<B: FinalizedBackend, W: Write>(
+    state: &ChainState<B>,
+    out: &mut W,
+) -> Result<ShipFullStateSummary, ChainError> {
+    write_ship_state_deltas(state, 1, out, &mut |_, _| {})
+}
+
+fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
+    state: &ChainState<B>,
+    block_num: u32,
+    out: &mut W,
+    progress: &mut dyn FnMut(&'static str, u64),
+) -> Result<ShipFullStateSummary, ChainError> {
     let _read_scope = state.begin_read_scope()?;
 
     let mut non_empty: Vec<(ChainbaseTable, &'static str, u32)> = Vec::new();
@@ -690,9 +707,8 @@ pub fn write_ship_full_state_deltas<B: FinalizedBackend, W: Write>(
 
         let mut emitted = 0u64;
         let mut stream_err: Option<ChainError> = None;
-        let visit_res = state.for_each_finalized_in_slot(
-            StorageSlot::from_chainbase_table(table),
-            &mut |k, v| {
+        let visit_res =
+            state.for_each_merged_in_slot(StorageSlot::from_chainbase_table(table), |k, v| {
                 let row_bytes = match encode_ship_row_bytes(table, k, v, block_num) {
                     Ok(b) => b,
                     Err(e) => {
@@ -733,8 +749,7 @@ pub fn write_ship_full_state_deltas<B: FinalizedBackend, W: Write>(
                     progress(table_name, emitted);
                 }
                 Ok(())
-            },
-        );
+            });
 
         if let Some(err) = stream_err {
             return Err(err);

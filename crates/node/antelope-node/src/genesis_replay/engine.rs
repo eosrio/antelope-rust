@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use antelope_chain::{
-    SavannaChainController,
-    exec::{ExecutionTier, LegacyBlockExecutor},
+    BlockFinalityData, SavannaChainController,
+    exec::{ExecutionTier, LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::LegacyReplayState,
+    ship::{ShipBlockDeltas, write_ship_genesis_deltas},
 };
 use antelope_finality::SavannaBootstrapState;
-use antelope_primitives::{ChainSpec, Checksum256, FcEncode, SignedBlock};
+use antelope_primitives::{ChainSpec, Checksum256, SignedBlock};
 use antelope_state::{ChainState, MemBackend, ReversibleLimits};
 use antelope_wasm_frontend::WasmConfig;
 use anyhow::{Context, Result, ensure};
@@ -37,6 +38,12 @@ enum Phase {
 
 pub(super) struct Engine {
     phase: Phase,
+}
+
+pub(super) struct BlockHistory {
+    pub traces: LegacyBlockTraces,
+    pub deltas: Option<ShipBlockDeltas>,
+    pub finality_data: Option<BlockFinalityData>,
 }
 
 impl Engine {
@@ -69,25 +76,33 @@ impl Engine {
     }
 
     /// Accept exactly one child of the verified head. The genesis header is already in state.
-    pub(super) fn apply(&mut self, block: &SignedBlock) -> Result<()> {
+    pub(super) fn apply(&mut self, block: &SignedBlock, emit_deltas: bool) -> Result<BlockHistory> {
         let parent = block.signed_header.header.previous;
-        match &mut self.phase {
+        let history = match &mut self.phase {
             Phase::Legacy(legacy) => {
                 ensure!(
                     parent == legacy.replay.block_id(),
                     "legacy replay block does not extend verified head"
                 );
-                let next =
-                    legacy
-                        .replay
-                        .apply_block(&mut legacy.db, &mut legacy.executor, block)?;
+                let (next, traces, deltas) = legacy.replay.apply_block_with_history(
+                    &mut legacy.db,
+                    &mut legacy.executor,
+                    block,
+                    emit_deltas,
+                )?;
                 legacy
                     .db
                     .commit_irreversible_with_sync(next.last_irreversible_block_num(), false)?;
                 legacy.replay = next;
+                let history = BlockHistory {
+                    traces,
+                    deltas,
+                    finality_data: None,
+                };
                 if !legacy.replay.is_ready_for_savanna() {
-                    return Ok(());
+                    return Ok(history);
                 }
+                history
             }
             Phase::Savanna { controller, .. } => {
                 ensure!(
@@ -98,28 +113,62 @@ impl Engine {
                     block.is_proper_svnn_block(),
                     "expected a proper Savanna block after the critical block"
                 );
-                let raw = block.to_fc_bytes()?;
-                controller.apply_signed_block_with_sink_and_hints(block, &raw, None, None, None)?;
-                return Ok(());
+                controller.set_emit_ship_deltas(emit_deltas);
+                let out = controller.apply_signed_block_with_sink_and_hints(
+                    block,
+                    &[],
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(BlockHistory {
+                    traces: LegacyBlockTraces {
+                        onblock_trace: out.onblock_trace,
+                        onblock_trace_extras: out.onblock_trace_extras,
+                        transaction_traces: out.transaction_traces,
+                        ship_trace_extras: out.ship_trace_extras,
+                        no_dup_deferred_id_active: controller
+                            .features()
+                            .is_activated(antelope_chain::ProtocolFeature::NoDuplicateDeferredId),
+                    },
+                    deltas: emit_deltas.then_some(out.ship_deltas),
+                    finality_data: Some(out.finality_data),
+                });
             }
             Phase::HandoffFailed => {
                 anyhow::bail!("Savanna handoff failed; rebuild the replay prefix")
             }
-        }
+        };
         let Phase::Legacy(legacy) = std::mem::replace(&mut self.phase, Phase::HandoffFailed) else {
             unreachable!("only legacy replay can reach the handoff")
         };
-        let mut controller = SavannaChainController::from_legacy_transition(
+        let controller = SavannaChainController::from_legacy_transition(
             legacy.db,
             legacy.replay.into_savanna()?,
             legacy.tier,
         )?;
-        controller.set_emit_ship_deltas(false);
         self.phase = Phase::Savanna {
             controller: Box::new(controller),
             critical_height: block.block_num(),
         };
-        Ok(())
+        Ok(history)
+    }
+
+    pub(super) fn genesis_deltas(&self) -> Result<Vec<u8>> {
+        let Phase::Legacy(legacy) = &self.phase else {
+            anyhow::bail!("genesis deltas must be captured before the handoff");
+        };
+        let mut bytes = Vec::new();
+        write_ship_genesis_deltas(&legacy.db, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn lib(&self) -> u32 {
+        match &self.phase {
+            Phase::Legacy(legacy) => legacy.replay.last_irreversible_block_num(),
+            Phase::Savanna { controller, .. } => controller.committed_lib_block_num(),
+            Phase::HandoffFailed => unreachable!("LIB is only read after successful execution"),
+        }
     }
 
     pub(super) fn handoff_failed(&self) -> bool {
@@ -189,7 +238,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
-    use antelope_primitives::{FcDecode, FcReader};
+    use antelope_primitives::{FcDecode, FcEncode, FcReader};
 
     fn alcor() -> (ChainSpec, Engine) {
         let spec =
@@ -242,12 +291,12 @@ mod tests {
         let (spec, mut engine) = alcor();
         let blocks = blocks();
         assert!(engine.checkpoint(1).unwrap().is_none());
-        assert!(engine.apply(&blocks[0]).is_err()); // the genesis block is already seeded
+        assert!(engine.apply(&blocks[0], false).is_err()); // the genesis block is already seeded
         for block in &blocks[1..86] {
             if block.block_num() == 85 {
-                assert!(engine.apply(&blocks[85]).is_err()); // cannot skip directly to #86
+                assert!(engine.apply(&blocks[85], false).is_err()); // cannot skip directly to #86
             }
-            engine.apply(block).unwrap();
+            engine.apply(block, false).unwrap();
             assert!(
                 engine.checkpoint(1).unwrap().is_none(),
                 "premature export at #{}",
@@ -257,7 +306,7 @@ mod tests {
 
         let mut exported = None;
         for block in &blocks[86..] {
-            engine.apply(block).unwrap();
+            engine.apply(block, false).unwrap();
             assert!(engine.checkpoint(101).unwrap().is_none());
             if let Some(checkpoint) = engine.checkpoint(1).unwrap() {
                 exported = Some((block.block_num(), checkpoint));
@@ -295,7 +344,7 @@ mod tests {
                 .apply_signed_block_with_sink_and_hints(block, &raw, None, None, None)
                 .unwrap();
             if block.block_num() > verified_head {
-                engine.apply(block).unwrap();
+                engine.apply(block, false).unwrap();
             }
         }
         let (final_height, final_id, final_image) = engine.checkpoint(1).unwrap().unwrap();

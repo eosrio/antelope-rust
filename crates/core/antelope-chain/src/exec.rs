@@ -1176,6 +1176,16 @@ pub(crate) struct LegacyBlockExecution {
     pub legacy_action_mroot: Checksum256,
     pub savanna_action_mroot: Checksum256,
     pub proposed_finalizers: Option<FinalizerPolicy>,
+    pub traces: LegacyBlockTraces,
+}
+
+/// Transaction execution data for SHiP on DPoS and transitional blocks.
+pub struct LegacyBlockTraces {
+    pub onblock_trace: Option<TransactionTrace>,
+    pub onblock_trace_extras: Option<ShipTraceExtras>,
+    pub transaction_traces: Vec<TransactionTrace>,
+    pub ship_trace_extras: Vec<ShipTraceExtras>,
+    pub no_dup_deferred_id_active: bool,
 }
 
 impl LegacyBlockExecutor {
@@ -1244,6 +1254,10 @@ impl LegacyBlockExecutor {
         let ValidatedBlockBody {
             block_action_receipt_digests,
             block_proposals,
+            onblock_trace,
+            onblock_trace_extras,
+            transaction_traces,
+            ship_trace_extras,
             ..
         } = execute_validated_block_body(
             blk,
@@ -1267,6 +1281,15 @@ impl LegacyBlockExecutor {
                 true,
             ),
             proposed_finalizers: block_proposals.proposed_finalizers,
+            traces: LegacyBlockTraces {
+                onblock_trace,
+                onblock_trace_extras,
+                transaction_traces,
+                ship_trace_extras,
+                no_dup_deferred_id_active: exec_env
+                    .features
+                    .is_activated(ProtocolFeature::NoDuplicateDeferredId),
+            },
         })
     }
 }

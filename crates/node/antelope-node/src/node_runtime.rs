@@ -5186,7 +5186,10 @@ enum RunGenesis {
 
 enum GenesisBootstrap {
     Savanna(Box<ResolvedGenesis>),
-    Legacy(Vec<u8>),
+    Legacy {
+        snapshot: Vec<u8>,
+        ship: Option<ShipArchive>,
+    },
 }
 
 enum BootstrapSource {
@@ -5730,7 +5733,14 @@ impl NodeRuntime {
                             prepared.publish_prefix(&blocks_dir, log_cfg)?;
                             tracing::info!(height=prepared.height, id=%prepared.id, "published verified genesis history");
                             replay_tail = Some(prepared.tail);
-                            GenesisBootstrap::Legacy(prepared.snapshot)
+                            if config.ship_dir.is_some() {
+                                // Genesis replay has already applied this option to the store.
+                                storage_cfg.ship_delete_state_history = false;
+                            }
+                            GenesisBootstrap::Legacy {
+                                snapshot: prepared.snapshot,
+                                ship: prepared.ship,
+                            }
                         }
                     };
                     (BootstrapSource::Genesis(image), None)
@@ -8045,6 +8055,14 @@ const fn ship_disk_hot_ram_capacity(ship_retain_blocks: usize) -> usize {
     }
 }
 
+pub(crate) const fn ship_memory_capacity(ship_retain_blocks: usize) -> usize {
+    if ship_retain_blocks == 0 {
+        DEFAULT_SHIP_ARCHIVE_CAPACITY
+    } else {
+        ship_retain_blocks
+    }
+}
+
 struct ShipSideEffectPayload {
     onblock_trace: Option<TransactionTrace>,
     onblock_trace_extras: Option<ShipTraceExtras>,
@@ -8724,6 +8742,90 @@ fn has_rotated_spring_ship_segments_in_dir(dir: &Path) -> bool {
     })
 }
 
+pub(crate) fn open_runtime_ship_store(
+    config: &NodeRuntimeConfig,
+    storage_cfg: &NodeStorageConfig,
+    ship_dir: &Path,
+    checkpoint: Option<(u32, u32)>,
+) -> Result<ShipDiskStore> {
+    let (base_head, initial_committed_lib) =
+        checkpoint.map_or((0, None), |(head, lib)| (head, Some(lib)));
+    let retain_blocks = if config.ship_retain_blocks == 0 {
+        None
+    } else {
+        Some(u32::try_from(config.ship_retain_blocks).unwrap_or(u32::MAX))
+    };
+    let ship_effective_format = if storage_cfg.legacy_v1_empty_default
+        && storage_cfg.ship_format == ShipStorageFormat::Auto
+    {
+        match detect_ship_storage_format(ship_dir)
+            .with_context(|| format!("failed detecting SHiP format at {}", ship_dir.display()))?
+        {
+            Some(_) => ShipStorageFormat::Auto,
+            None => ShipStorageFormat::NativeV1,
+        }
+    } else {
+        storage_cfg.ship_format
+    };
+    let ship_opts = ShipDiskStoreOptions {
+        format: ship_effective_format,
+        retain_blocks,
+        sync_on_append: false,
+        stride: storage_cfg.ship_stride,
+        max_retained_files: storage_cfg.ship_max_retained_files,
+        archive_dir: storage_cfg.ship_archive_dir.clone(),
+        zlib_level: storage_cfg.ship_zlib_level,
+        spring_dir: storage_cfg.ship_spring_dir.clone(),
+        spring_retained_dir: storage_cfg.ship_spring_retained_dir.clone(),
+        hybrid_cutoff_block: storage_cfg.ship_hybrid_cutoff_block,
+        chain_id: Some(config.chain_id),
+        streams: ShipStreamMask {
+            raw_block: true,
+            traces: storage_cfg.ship_trace_history,
+            deltas: storage_cfg.ship_chain_state_history,
+            finality_data: config.finality_data_history,
+        },
+        ..ShipDiskStoreOptions::default()
+    };
+    if let Some(lib) = initial_committed_lib {
+        verify_initial_hybrid_ship_cutoff_le_lib(ship_dir, &ship_opts, lib)?;
+    }
+    // PRR-061: a damaged initial-state marker or sidecar would fail the open below,
+    // so `--delete-state-history` removes them first; the history goes right after.
+    if storage_cfg.ship_delete_state_history && ship_dir.is_dir() {
+        crate::ship_initial_state::remove_for_delete_state_history(ship_dir).with_context(
+            || {
+                format!(
+                    "failed removing the SHiP initial-state entry at {} on --delete-state-history",
+                    ship_dir.display()
+                )
+            },
+        )?;
+    }
+    let mut disk_store = ShipDiskStore::open_with_options(ship_dir, ship_opts)
+        .with_context(|| format!("failed opening SHiP disk store at {}", ship_dir.display()))?;
+    // PRR-074: `--delete-state-history` (Spring's flag) is the only full wipe of the
+    // SHiP history; `--reset-from-snapshot` keeps it (see below).
+    if storage_cfg.ship_delete_state_history {
+        delete_ship_state_history(&mut disk_store, ship_dir)?;
+    } else {
+        // PRR-082: a crash between Spring catalog appends can leave the per-stream
+        // catalogs at different tips. Trim catalogs that are ahead back to the
+        // common tip (replay regenerates those blocks), or refuse to start when the
+        // common tip is below committed state.
+        disk_store
+            .reconcile_streams(base_head)
+            .with_context(|| {
+                format!(
+                    "SHiP disk archive at {} cannot be reconciled with committed chain state #{}; pass --delete-state-history (this deletes the SHiP history), remove the lagging catalog's files so that stream restarts empty at the next block, or point --ship-dir at a fresh directory",
+                    ship_dir.display(),
+                    base_head,
+                )
+            })?;
+    }
+    Ok(disk_store)
+}
+
 fn verify_initial_hybrid_ship_cutoff_le_lib(
     ship_dir: &Path,
     opts: &ShipDiskStoreOptions,
@@ -8831,6 +8933,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 ) {
     let init_res = (|| -> Result<(ActiveWriter<B>, WriterStartupState)> {
         let mut boot_is_genesis = false;
+        let mut genesis_ship = None;
         let resumed_checkpoint = match bootstrap_source {
             BootstrapSource::Snapshot(snap_path) => {
                 // Missing or mismatched checkpoints can select this branch even without
@@ -8907,14 +9010,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             BootstrapSource::Genesis(resolved_genesis) => {
                 boot_is_genesis = true;
-                let from_legacy = matches!(resolved_genesis, GenesisBootstrap::Legacy(_));
+                let from_legacy = matches!(resolved_genesis, GenesisBootstrap::Legacy { .. });
                 let v8_bytes = match resolved_genesis {
                     GenesisBootstrap::Savanna(g) => {
                         build_genesis_v8_snapshot_bytes(&g)
                             .context("failed building Savanna genesis v8 state")?
                             .0
                     }
-                    GenesisBootstrap::Legacy(bytes) => bytes,
+                    GenesisBootstrap::Legacy { snapshot, ship } => {
+                        genesis_ship = ship;
+                        snapshot
+                    }
                 };
                 let import_marker = persistent_state_path(&config)
                     .map(|state_path| {
@@ -9255,82 +9361,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             || config.ship_dir.is_some()
         {
             let archive = if let Some(ref ship_dir) = config.ship_dir {
-                let retain_blocks = if config.ship_retain_blocks == 0 {
-                    None
-                } else {
-                    Some(u32::try_from(config.ship_retain_blocks).unwrap_or(u32::MAX))
-                };
-                let ship_effective_format = if storage_cfg.legacy_v1_empty_default
-                    && storage_cfg.ship_format == ShipStorageFormat::Auto
-                {
-                    match detect_ship_storage_format(ship_dir).with_context(|| {
-                        format!("failed detecting SHiP format at {}", ship_dir.display())
-                    })? {
-                        Some(_) => ShipStorageFormat::Auto,
-                        None => ShipStorageFormat::NativeV1,
-                    }
-                } else {
-                    storage_cfg.ship_format
-                };
-                let ship_opts = ShipDiskStoreOptions {
-                    format: ship_effective_format,
-                    retain_blocks,
-                    sync_on_append: false,
-                    stride: storage_cfg.ship_stride,
-                    max_retained_files: storage_cfg.ship_max_retained_files,
-                    archive_dir: storage_cfg.ship_archive_dir.clone(),
-                    zlib_level: storage_cfg.ship_zlib_level,
-                    spring_dir: storage_cfg.ship_spring_dir.clone(),
-                    spring_retained_dir: storage_cfg.ship_spring_retained_dir.clone(),
-                    hybrid_cutoff_block: storage_cfg.ship_hybrid_cutoff_block,
-                    chain_id: Some(config.chain_id),
-                    streams: ShipStreamMask {
-                        raw_block: true,
-                        traces: storage_cfg.ship_trace_history,
-                        deltas: storage_cfg.ship_chain_state_history,
-                        finality_data: config.finality_data_history,
-                    },
-                    ..ShipDiskStoreOptions::default()
-                };
-                verify_initial_hybrid_ship_cutoff_le_lib(
+                let disk_store = open_runtime_ship_store(
+                    &config,
+                    &storage_cfg,
                     ship_dir,
-                    &ship_opts,
-                    initial_committed_lib,
+                    Some((base_head.block_num, initial_committed_lib)),
                 )?;
-                // PRR-061: a damaged initial-state marker or sidecar would fail the open below,
-                // so `--delete-state-history` removes them first; the history goes right after.
-                if storage_cfg.ship_delete_state_history && ship_dir.is_dir() {
-                    crate::ship_initial_state::remove_for_delete_state_history(ship_dir)
-                        .with_context(|| {
-                            format!(
-                                "failed removing the SHiP initial-state entry at {} on --delete-state-history",
-                                ship_dir.display()
-                            )
-                        })?;
-                }
-                let mut disk_store = ShipDiskStore::open_with_options(ship_dir, ship_opts)
-                    .with_context(|| {
-                        format!("failed opening SHiP disk store at {}", ship_dir.display())
-                    })?;
-                // PRR-074: `--delete-state-history` (Spring's flag) is the only full wipe of the
-                // SHiP history; `--reset-from-snapshot` keeps it (see below).
-                if storage_cfg.ship_delete_state_history {
-                    delete_ship_state_history(&mut disk_store, ship_dir)?;
-                } else {
-                    // PRR-082: a crash between Spring catalog appends can leave the per-stream
-                    // catalogs at different tips. Trim catalogs that are ahead back to the
-                    // common tip (replay regenerates those blocks), or refuse to start when the
-                    // common tip is below committed state.
-                    disk_store
-                        .reconcile_streams(base_head.block_num)
-                        .with_context(|| {
-                            format!(
-                                "SHiP disk archive at {} cannot be reconciled with committed chain state #{}; pass --delete-state-history (this deletes the SHiP history), remove the lagging catalog's files so that stream restarts empty at the next block, or point --ship-dir at a fresh directory",
-                                ship_dir.display(),
-                                base_head.block_num,
-                            )
-                        })?;
-                }
                 ship_hybrid_cutoff = disk_store.hybrid_cutoff().map(|m| m.cutoff_block);
                 if resumed_checkpoint.is_none()
                     && let Some(cutoff) = ship_hybrid_cutoff
@@ -9416,18 +9452,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         "--delete-state-history has no effect: SHiP keeps its history only in memory (no SHiP directory)"
                     );
                 }
-                let cap = if config.ship_retain_blocks == 0 {
-                    DEFAULT_SHIP_ARCHIVE_CAPACITY
-                } else {
-                    config.ship_retain_blocks
-                };
-                let archive = ShipArchive::new(
-                    config.chain_id,
-                    cap,
-                    storage_cfg.ship_trace_history,
-                    storage_cfg.ship_chain_state_history,
-                    config.finality_data_history,
-                );
+                let archive = genesis_ship.unwrap_or_else(|| {
+                    ShipArchive::new(
+                        config.chain_id,
+                        ship_memory_capacity(config.ship_retain_blocks),
+                        storage_cfg.ship_trace_history,
+                        storage_cfg.ship_chain_state_history,
+                        config.finality_data_history,
+                    )
+                });
                 archive.set_initial_head(
                     BlockPosition {
                         block_num: base_head.block_num,
@@ -19104,7 +19137,7 @@ mod prr052_prr078_runtime_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn plain_genesis_runs_offline_then_resumes_verified_state() -> Result<()> {
+    async fn genesis_replay_runs_offline_then_resumes_verified_state() -> Result<()> {
         use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
         use crate::genesis_replay::archive::write_alcor_fixture_archive;
         let root = TempDir::new()?;
@@ -19165,12 +19198,174 @@ mod prr052_prr078_runtime_tests {
                     "0000006411e07aa7636610826cf7e1e5cf0e4d03caa1155fabcb2825de7e91e5"
                 );
                 assert!(head.last_irreversible_block_num >= 85);
+                assert!(handle.ship_archive().is_none());
+                assert!(!data.join("ship").exists());
                 assert_eq!(
                     matches!(handle.boot_mode(), BootMode::Resumed { .. }),
                     restarting
                 );
                 handle.shutdown();
                 handle.wait_stopped().await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn genesis_replay_ship_keeps_alcor_history_across_handoff_and_restart() -> Result<()> {
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
+        use crate::genesis_replay::archive::write_alcor_fixture_archive;
+        use crate::ship_server::{
+            GetBlocksRequestV0, GetBlocksRequestV1, ShipRequest, ShipResult, ShipWsClient,
+        };
+
+        let root = TempDir::new()?;
+        let spec = ChainSpec::from_toml_file(workspace_root().join("specs/alcor-testnet.toml"))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let genesis_json = root.path().join("genesis.json");
+        fs::write(&genesis_json, ALCOR_TESTNET_LEGACY_GENESIS_JSON)?;
+        let archive = root.path().join("blocks");
+        fs::create_dir(&archive)?;
+        write_alcor_fixture_archive(&archive, &genesis, 100)?;
+        let source = crate::genesis_replay::open_archive(
+            &NodeStorageConfig {
+                genesis_block_log: Some(archive.clone()),
+                ..Default::default()
+            },
+            &genesis,
+        )?
+        .unwrap();
+
+        let spring_ship = root.path().join("spring").join("history");
+        for (name, format) in [
+            ("native", ShipStorageFormat::NativeV2),
+            ("spring", ShipStorageFormat::Spring),
+            ("hybrid", ShipStorageFormat::Hybrid),
+            ("memory", ShipStorageFormat::NativeV2),
+        ] {
+            let data = root.path().join(name);
+            let mut cfg = test_config(data.clone(), ReplayBackendKind::Redb);
+            cfg.chain_id = genesis.chain_id;
+            cfg.spec = spec.clone();
+            cfg.snapshot = None;
+            cfg.genesis_json = Some(genesis_json.clone());
+            cfg.ship_listen = Some("127.0.0.1:0".parse()?);
+            cfg.ship_dir = (name != "memory").then(|| data.join("history"));
+            cfg.ship_retain_blocks = 0;
+            cfg.finality_data_history = true;
+            let storage = NodeStorageConfig {
+                genesis_block_log: Some(archive.clone()),
+                ship_format: format,
+                ship_stride: 90,
+                ship_spring_dir: (name == "hybrid").then(|| spring_ship.clone()),
+                ship_hybrid_cutoff_block: (name == "hybrid").then_some(85),
+                ship_trace_history: true,
+                ship_trace_history_debug_mode: true,
+                ship_chain_state_history: true,
+                ..Default::default()
+            };
+            if name == "native" {
+                let short = root.path().join("short-ship-source");
+                fs::create_dir(&short)?;
+                write_alcor_fixture_archive(&short, &genesis, 84)?;
+                let incomplete = NodeStorageConfig {
+                    genesis_block_log: Some(short),
+                    ..storage.clone()
+                };
+                match NodeRuntime::start_with_storage_options(cfg.clone(), incomplete).await {
+                    Err(err) => assert!(
+                        format!("{err:#}").contains("no source for genesis replay at block #85"),
+                        "{err:#}"
+                    ),
+                    Ok(_) => panic!("incomplete archive must fail before the handoff"),
+                }
+                let partial = ShipDiskStore::open(cfg.ship_dir.as_ref().unwrap())?;
+                assert_eq!(partial.first_block_num(), Some(1));
+                assert!(partial.last_block_num().unwrap() < 85);
+            }
+            let attempts = if name == "memory" { 1 } else { 2 };
+            for _ in 0..attempts {
+                let handle = NodeRuntime::start_with_storage_options(cfg.clone(), storage.clone())
+                    .await
+                    .with_context(|| format!("starting {name} genesis SHiP"))?;
+                let ship = handle.ship_archive().unwrap();
+                ship.flush_async().await;
+                let status = ship.status_v1().base;
+                assert_eq!(status.trace_begin_block, 1, "{name}");
+                assert_eq!(status.chain_state_begin_block, 1, "{name}");
+                assert_eq!(status.trace_end_block, 101, "{name}");
+                assert_eq!(status.chain_state_end_block, 101, "{name}");
+                for height in 1..=status.head.block_num {
+                    let record = ship
+                        .get_block(height)
+                        .with_context(|| format!("missing {name} SHiP block #{height}"))?;
+                    let raw = source.read_raw(height)?;
+                    let block = SignedBlock::from_fc_bytes_exact(&raw, "Alcor fixture")?;
+                    assert_eq!(record.block_id, block.block_id()?);
+                    if [1, 85, 86].contains(&height) {
+                        assert!(record.traces.is_some(), "{name} traces #{height}");
+                        assert!(record.deltas.is_some(), "{name} deltas #{height}");
+                    }
+                    if height == 1 {
+                        assert_eq!(record.traces.as_deref(), Some([0].as_slice()));
+                        assert!(
+                            record
+                                .deltas
+                                .as_ref()
+                                .is_some_and(|deltas| deltas.len() > 1)
+                        );
+                    }
+                }
+                let (mut client, _) = ShipWsClient::connect(
+                    handle.ship_local_addr().unwrap(),
+                    Duration::from_secs(5),
+                    4 * 1024 * 1024,
+                )
+                .await?;
+                client.send_request(&ShipRequest::GetStatusV1).await?;
+                let ShipResult::GetStatusV1(status) = client.recv_result().await? else {
+                    panic!("expected SHiP get_status response");
+                };
+                assert_eq!(status.base.trace_begin_block, 1, "{name}");
+                assert_eq!(status.base.chain_state_begin_block, 1, "{name}");
+                client
+                    .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                        base: GetBlocksRequestV0 {
+                            start_block_num: 85,
+                            end_block_num: 87,
+                            max_messages_in_flight: 2,
+                            have_positions: vec![],
+                            irreversible_only: true,
+                            fetch_block: true,
+                            fetch_traces: true,
+                            fetch_deltas: true,
+                        },
+                        fetch_finality_data: false,
+                    }))
+                    .await?;
+                for height in [85, 86] {
+                    let ShipResult::GetBlocksV1(result) = client.recv_result().await? else {
+                        panic!("expected SHiP get_blocks response");
+                    };
+                    assert_eq!(result.base.this_block.unwrap().block_num, height);
+                    assert_eq!(result.base.block, Some(source.read_raw(height)?));
+                    assert!(result.base.traces.is_some());
+                    assert!(result.base.deltas.is_some());
+                }
+                client.close().await?;
+                handle.shutdown();
+                handle.wait_stopped().await?;
+            }
+            if name == "native" {
+                for ext in ["zseg", "zidx"] {
+                    assert!(
+                        data.join("history")
+                            .join("retained")
+                            .join(format!("ship-1-90.{ext}"))
+                            .is_file()
+                    );
+                }
             }
         }
         Ok(())

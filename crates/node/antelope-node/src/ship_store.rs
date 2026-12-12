@@ -4919,27 +4919,8 @@ impl ShipDiskStore {
             return Ok(false);
         };
         let block_num = record.block_num;
-        if block_num <= last {
-            let streams = self.dedupe_streams(record, block_num);
-            let holds = match &self.backend {
-                ShipBackend::NativeV1(v1) => v1.holds_block(block_num, record.block_id, streams)?,
-                ShipBackend::NativeV2(v2) => {
-                    backend_holds_block(v2.as_ref(), block_num, record.block_id, streams)?
-                }
-                ShipBackend::Spring(b) => {
-                    spring_store_holds_block(b.inner_ref()?, block_num, record.block_id, streams)?
-                }
-                ShipBackend::Hybrid(h) => {
-                    if block_num <= h.cutoff_block {
-                        spring_store_holds_block(&h.spring, block_num, record.block_id, streams)?
-                    } else {
-                        backend_holds_block(&h.native, block_num, record.block_id, streams)?
-                    }
-                }
-            };
-            if holds {
-                return Ok(true);
-            }
+        if block_num <= last && self.holds_record(record)? {
+            return Ok(true);
         }
         // The facade lookup also resolves the initial-state block, so a rewind record right
         // above it is checked against the entry's id (PRR-061).
@@ -4956,6 +4937,27 @@ impl ShipDiskStore {
             });
         }
         Ok(false)
+    }
+
+    /// Check an overlapping replay record's ID and required streams without changing the store.
+    pub(crate) fn holds_record(&self, record: &ShipBlockRecord) -> Result<bool, ShipStoreError> {
+        let block_num = record.block_num;
+        let streams = self.dedupe_streams(record, block_num);
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.holds_block(block_num, record.block_id, streams),
+            ShipBackend::NativeV2(v2) => {
+                backend_holds_block(v2.as_ref(), block_num, record.block_id, streams)
+            }
+            ShipBackend::Spring(b) => {
+                spring_store_holds_block(b.inner_ref()?, block_num, record.block_id, streams)
+            }
+            ShipBackend::Hybrid(h) if block_num <= h.cutoff_block => {
+                spring_store_holds_block(&h.spring, block_num, record.block_id, streams)
+            }
+            ShipBackend::Hybrid(h) => {
+                backend_holds_block(&h.native, block_num, record.block_id, streams)
+            }
+        }
     }
 
     /// Streams the dedupe check requires: those `record` carries that this store keeps.
