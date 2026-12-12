@@ -1073,7 +1073,9 @@ mod tests {
         bin.extend_from_slice(&4_294_967_295_u64.to_le_bytes()); // u_small (boundary)
         bin.extend_from_slice(&4_294_967_296_u64.to_le_bytes()); // u_large
         bin.extend_from_slice(&1.5_f32.to_le_bytes()); // f32_val
-        bin.extend_from_slice(&2.5_f64.to_le_bytes()); // f64_val
+        // f64_val: a Telos producer's `total_votes`, which a parser that is not correctly
+        // rounded reads back one ulp high.
+        bin.extend_from_slice(&f64::from_bits(0x421e_0f6c_ad92_2e01).to_le_bytes());
         // K1 public key: variant 0 + 33-byte compressed secp256k1 generator point G
         bin.push(0);
         bin.extend_from_slice(&[
@@ -1103,7 +1105,7 @@ mod tests {
         assert_eq!(val["u_small"], serde_json::json!(4_294_967_295_u64));
         assert_eq!(val["u_large"], serde_json::json!("4294967296"));
         assert_eq!(val["f32_val"], serde_json::json!("1.50000000000000000"));
-        assert_eq!(val["f64_val"], serde_json::json!("2.50000000000000000"));
+        assert_eq!(val["f64_val"], serde_json::json!("32276949860.54492568969726562"));
 
         // 7c: K1 public_key emits legacy `EOS...` matching Spring 1.2.2 `public_key::to_string`.
         let pk = val["pk"].as_str().expect("pk string");
