@@ -86,6 +86,13 @@ enum HeaderMode {
     Replay { if_genesis: bool },
 }
 
+struct AuthenticatedHeader {
+    id: Checksum256,
+    parsed: schedule::ParsedLegacyHeader,
+    blockroot_nodes: Vec<Checksum256>,
+    wtmsig: bool,
+}
+
 /// Producer schedule, Merkle frontier and DPoS votes authenticated at a legacy fork head.
 #[derive(Clone, Debug)]
 pub struct LegacyDposState {
@@ -186,6 +193,14 @@ impl LegacyDposState {
         &producers[round as usize % producers.len()]
     }
 
+    /// Authenticate a candidate before switching execution to this parent. This checks
+    /// the signed transaction root and producer authority, not the executed proposal,
+    /// feature queue, votes or action receipts. It never substitutes for full replay.
+    pub fn precheck_block(&self, block: &SignedBlock) -> Result<(), LegacyDposError> {
+        self.authenticate_header(block, &HeaderMode::LegacyOnly)?;
+        Ok(())
+    }
+
     /// Verify the legacy header, producer signatures and transaction receipt root.
     /// The feature registry supplies this network's recognition policy. WTMSIG eligibility
     /// comes from this branch's signed ancestry. The caller executes the transactions
@@ -202,13 +217,11 @@ impl LegacyDposState {
         self.authenticate_block(block, registry, execution, HeaderMode::LegacyOnly)
     }
 
-    fn authenticate_block(
+    fn authenticate_header(
         &self,
         block: &SignedBlock,
-        registry: &FeatureSet,
-        execution: LegacyExecutionContext<'_>,
-        mode: HeaderMode,
-    ) -> Result<Self, LegacyDposError> {
+        mode: &HeaderMode,
+    ) -> Result<AuthenticatedHeader, LegacyDposError> {
         let header = &block.signed_header.header;
         if header.previous != self.id {
             return Err(LegacyDposError::Previous(self.id));
@@ -236,8 +249,52 @@ impl LegacyDposState {
                 schedule::parse_transition_header(header, self.active.version, wtmsig)?
             }
         };
-        verify_block_transaction_mroot(block)?;
         let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
+        // A new announcement changes this block's signing digest. Otherwise the
+        // last announced hash survives even after promotion or IF cancellation.
+        let pending_hash = parsed
+            .schedule
+            .as_ref()
+            .map_or(&self.pending_hash, |(_, hash)| hash);
+
+        // Before this append the tree contains IDs for heights 1 through parent height - 1.
+        let mut count = u64::from(self.block_num() - 1);
+        let mut blockroot_nodes = self.blockroot_nodes.clone();
+        let root = signing::append_blockroot(&mut count, &mut blockroot_nodes, self.id)?;
+        let digest = header.digest()?;
+        signing::verify_signatures(
+            &signing::signing_digest(&digest, &root, pending_hash),
+            &producer.authority,
+            &block.signed_header.producer_signature,
+            &additional,
+            wtmsig,
+        )?;
+        verify_block_transaction_mroot(block)?;
+        let mut id = digest;
+        id.0[..4].copy_from_slice(&height.to_be_bytes());
+        Ok(AuthenticatedHeader {
+            id,
+            parsed,
+            blockroot_nodes,
+            wtmsig,
+        })
+    }
+
+    fn authenticate_block(
+        &self,
+        block: &SignedBlock,
+        registry: &FeatureSet,
+        execution: LegacyExecutionContext<'_>,
+        mode: HeaderMode,
+    ) -> Result<Self, LegacyDposError> {
+        let AuthenticatedHeader {
+            id,
+            parsed,
+            blockroot_nodes,
+            wtmsig,
+        } = self.authenticate_header(block, &mode)?;
+        let height = BlockHeader::num_from_id(&id);
+        let header = &block.signed_header.header;
         let (confirmations, promoted) = self.confirmations.advance(
             height,
             header.producer,
@@ -293,21 +350,6 @@ impl LegacyDposState {
             // The replay driver checks execution before accepting this state.
             pending = None;
         }
-
-        // Before this append the tree contains IDs for heights 1 through parent height - 1.
-        let mut count = u64::from(self.block_num() - 1);
-        let mut blockroot_nodes = self.blockroot_nodes.clone();
-        let root = signing::append_blockroot(&mut count, &mut blockroot_nodes, self.id)?;
-        let digest = header.digest()?;
-        signing::verify_signatures(
-            &signing::signing_digest(&digest, &root, &pending_hash),
-            &producer.authority,
-            &block.signed_header.producer_signature,
-            &additional,
-            wtmsig,
-        )?;
-        let mut id = digest;
-        id.0[..4].copy_from_slice(&height.to_be_bytes());
         Ok(Self {
             id,
             timestamp: header.timestamp,

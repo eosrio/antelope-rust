@@ -1,11 +1,14 @@
 //! Single-writer legacy DPoS fork choice. Only the selected path owns execution undo
 //! sessions. Side branches retain signed blocks, never independent copies of the database.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, ExecutionTier, exec::LegacyBlockExecutor, legacy_dpos::LegacyReplayState,
+    ChainError, ExecutionTier,
+    exec::LegacyBlockExecutor,
+    legacy_dpos::{LegacyDposState, LegacyReplayState},
     state_wasm_config_to_frontend,
 };
 use antelope_primitives::{BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, SignedBlock};
@@ -15,6 +18,7 @@ use antelope_state::{
 };
 use anyhow::{Context, Result, ensure};
 
+use super::{BlockGate, UnlinkableBlockError};
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
 
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
@@ -22,9 +26,12 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     executor: LegacyBlockExecutor,
     // Front is the durable anchor, not necessarily the DPoS LIB implied by its own votes.
     path: VecDeque<LegacyReplayState>,
+    // Selected parents already have this context in `path`. Keep only popped parents
+    // here, bounded by the same admission and pruning rules as their signed bytes.
+    side_parents: HashMap<Checksum256, Arc<LegacyDposState>>,
     fork_db: ForkDbStore,
     payload_bytes: u64,
-    pending_persist: u32,
+    gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
 
@@ -89,9 +96,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             state,
             executor,
             path: VecDeque::from([anchor]),
+            side_parents: HashMap::new(),
             fork_db,
             payload_bytes: 0,
-            pending_persist: 0,
+            gate: None,
             failed: false,
         };
         let count = follower.fork_db.len();
@@ -104,7 +112,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         }
         follower.prune();
         ensure!(
-            !follower.over_budget(),
+            !Self::exceeds_limits(follower.len(), follower.payload_bytes),
             "legacy fork_db exceeds reversible limits"
         );
         // ForkDbStore is a BTreeMap keyed by ID; its big-endian height prefix puts
@@ -123,7 +131,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 "legacy fork_db metadata mismatch for {id}"
             );
             follower
-                .consider(&block)
+                .consider(&block, id)
                 .with_context(|| format!("replaying legacy fork_db block {id}"))?;
         }
         follower.finalize(&mut |entry, last| before_commit(log, entry, last))?;
@@ -131,6 +139,13 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             follower.fork_db.persist()?;
         }
         Ok(follower)
+    }
+
+    pub(super) fn set_gate(&mut self, gate: Arc<BlockGate>) {
+        for id in self.ids() {
+            gate.record_accepted(id);
+        }
+        self.gate = Some(gate);
     }
 
     pub(super) fn push(
@@ -149,10 +164,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             return Ok(false);
         }
         let height = block.block_num();
-        ensure!(
-            height > self.lib().0,
-            "legacy block #{height} conflicts with durable LIB"
-        );
         // Keep exactly the bytes authenticated by apply_block. A mismatch must never
         // become the input to a later switch, startup replay, or irreversible log append.
         let packed = block.to_fc_bytes()?;
@@ -166,7 +177,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             previous_id: block.signed_header.header.previous,
             raw_signed_block: packed,
         })?;
-        let changed = match self.consider(block) {
+        let changed = match self.consider(block, id) {
             Ok(changed) => changed,
             Err(err) => {
                 self.fork_db.remove(&id);
@@ -180,26 +191,36 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if changed {
             self.finalize(before_commit)?;
         }
-        self.trim_side_branches()?;
-        // Persist rewrites the whole tree. Count admissions rather than LIB changes
-        // so even a stalled network checkpoints its reversible branches periodically.
-        self.pending_persist += 1;
-        if self.pending_persist >= super::RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS {
-            self.fork_db.persist()?;
-            self.pending_persist = 0;
+        if !self.trim_side_branches(id)? {
+            self.failed = false;
+            anyhow::bail!("legacy side block #{height} exceeds reversible limits");
         }
+        // No admission may be published until *both* the selected and losing
+        // branches can be reconstructed after an abrupt restart.
+        self.fork_db.persist()?;
         self.failed = false;
         Ok(changed)
     }
 
-    fn consider(&mut self, block: &SignedBlock) -> Result<bool> {
+    fn consider(&mut self, block: &SignedBlock, id: Checksum256) -> Result<bool> {
         let parent = block.signed_header.header.previous;
-        if !self.known(&parent) {
-            return Err(ChainError::UnknownParent {
-                block_num: block.block_num(),
-                previous: parent,
-            }
-            .into());
+        if parent != self.id() {
+            // The fork store also contains not-yet-verified entries during startup.
+            // Only parents that already passed execution are eligible. A forged child
+            // must not force undo or re-execution of either branch. Linear extensions
+            // authenticate just once, in apply_block below.
+            let context = self
+                .at(BlockHeader::num_from_id(&parent))
+                .filter(|head| head.block_id() == parent)
+                .map(LegacyReplayState::signing_context)
+                .or_else(|| self.side_parents.get(&parent).cloned())
+                .ok_or_else(|| UnlinkableBlockError {
+                    block_num: block.block_num(),
+                    block_id: id,
+                    prev_id: parent,
+                    head_block_num: self.head().block_num(),
+                })?;
+            context.precheck_block(block)?;
         }
         let old = rank(self.tip());
         self.failed = true;
@@ -256,12 +277,15 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 self.state.pop_reversible_block()? == Some(expected),
                 "legacy undo history disagrees with selected fork"
             );
-            self.path.pop_back();
+            let popped = self.path.pop_back().expect("reversible head");
+            self.side_parents
+                .insert(expected.1, popped.signing_context());
         }
         for child in suffix.into_iter().rev() {
             let entry = self.fork_db.get_by_id(&child).expect("connected branch");
             let block = SignedBlock::from_fc_bytes_exact(&entry.raw_signed_block, "legacy fork")?;
             self.extend(&block)?;
+            self.side_parents.remove(&child);
         }
         Ok(())
     }
@@ -291,12 +315,12 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let (height, anchor) = self.lib();
         // A lagging disk image need not contain the losing parent at LIB. Remove
         // detached children at LIB+1 and propagate that decision in height order.
-        self.fork_db.prune_irreversible(height);
         self.payload_bytes = 0;
         let mut stale = HashSet::new();
         for entry in self.fork_db.entries() {
-            if (entry.block_num - 1 == height && entry.previous_id != anchor)
-                || stale.contains(&entry.previous_id)
+            if entry.block_num <= height
+                || (entry.previous_id != anchor
+                    && (entry.block_num - 1 == height || stale.contains(&entry.previous_id)))
             {
                 stale.insert(entry.block_id);
             } else {
@@ -304,38 +328,56 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             }
         }
         for id in stale {
-            self.fork_db.remove(&id);
+            self.remove(&id);
         }
     }
 
-    fn over_budget(&self) -> bool {
-        self.fork_db.len() > DEFAULT_MAX_REVERSIBLE_BLOCKS as usize
-            || self.payload_bytes > DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES
+    fn remove(&mut self, id: &Checksum256) {
+        self.fork_db.remove(id);
+        self.side_parents.remove(id);
+        if let Some(gate) = &self.gate {
+            gate.forget(id);
+        }
     }
 
-    fn trim_side_branches(&mut self) -> Result<()> {
-        if self.over_budget() {
+    fn exceeds_limits(count: usize, bytes: u64) -> bool {
+        count > DEFAULT_MAX_REVERSIBLE_BLOCKS as usize
+            || bytes > DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES
+    }
+
+    fn trim_side_branches(&mut self, incoming: Checksum256) -> Result<bool> {
+        let mut count = self.len();
+        let mut bytes = self.payload_bytes;
+        if Self::exceeds_limits(count, bytes) {
             // Evict from the leaves down so retained blocks can always be replayed.
             // Side-fork churn cannot crowd out a canonical extension.
-            let mut side: Vec<_> = self
+            let side: Vec<_> = self
                 .fork_db
                 .entries()
-                .filter_map(|entry| {
-                    let selected = self
-                        .at(entry.block_num)
-                        .is_some_and(|h| h.block_id() == entry.block_id);
-                    (!selected).then_some((entry.block_id, entry.raw_signed_block.len()))
-                })
+                .filter(|entry| self.side_parents.contains_key(&entry.block_id))
+                .map(|entry| (entry.block_id, entry.raw_signed_block.len()))
                 .collect();
-            while self.over_budget() {
-                let (id, len) = side
-                    .pop()
+            let mut leaves = side.iter().rev();
+            while Self::exceeds_limits(count, bytes) {
+                let &(id, len) = leaves
+                    .next()
                     .context("legacy canonical branch exceeds reversible limits")?;
-                self.payload_bytes -= len as u64;
-                self.fork_db.remove(&id);
+                // If the incoming leaf itself would be evicted, reject just that
+                // admission. Leave the durable tree and all previous branches intact.
+                if id == incoming {
+                    self.payload_bytes -= len as u64;
+                    self.remove(&id);
+                    return Ok(false);
+                }
+                count -= 1;
+                bytes -= len as u64;
+            }
+            self.payload_bytes = bytes;
+            for (id, _) in side.into_iter().rev().take(self.len() - count) {
+                self.remove(&id);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn tip(&self) -> &LegacyReplayState {
@@ -390,8 +432,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         );
         self.failed = true;
         self.state.sync_backend()?;
-        self.fork_db.persist()?;
-        self.pending_persist = 0;
         self.failed = false;
         Ok(())
     }
@@ -403,15 +443,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use antelope_chain::{EOSIO_ACCOUNT, build_onblock_transaction, wire_pubkey_to_state};
     use antelope_crypto::{
         LegacyMerkle, MerkleTree, PrivateKey, format_ecdsa_public_key, sha256, sha256_pair,
     };
     use antelope_primitives::{
         ActionReceipt, BlockSlot, Extension, FinalityExtension, LegacyProducerKey,
-        LegacyProducerSchedule, SignedBlockHeader, VarUint32,
+        LegacyProducerSchedule, SignedBlockHeader, TransactionReceipt, TransactionReceiptTrx,
+        VarUint32,
     };
     use antelope_state::{MemBackend, ReversibleLimits, types as storage};
     use antelope_wasm_frontend::WasmConfig;
@@ -603,6 +642,103 @@ mod tests {
     }
 
     #[test]
+    fn failed_fork_db_persist_prevents_admission_and_stops_writer() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        // A directory at the destination makes atomic replacement fail, even when
+        // the test runs as a privileged user.
+        std::fs::create_dir(follower.fork_db.path())?;
+        let mut branch = fixture.base.clone();
+        let block = branch.next(branch.round, 1)?;
+        assert!(reversible(&mut follower, &block).is_err());
+        assert!(follower.failed());
+        assert!(reversible(&mut follower, &block).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn forged_side_child_cannot_force_a_pop_or_replay_after_abrupt_restart() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let mut main = fixture.base.clone();
+        let mut side = fixture.base.clone();
+        let round = main.round;
+        for slot in round..round + 3 {
+            assert!(reversible(&mut follower, &main.next(slot, 0)?)?);
+        }
+        let head = follower.id();
+        let parent = side.next(round + 4, 1)?;
+        assert!(!reversible(&mut follower, &parent)?);
+        // No flush or orderly writer shutdown: both the head and the last losing
+        // candidate, including its signing context, must survive.
+        drop(follower);
+        let mut follower = fixture.open()?;
+        assert_eq!(follower.id(), head);
+        assert!(follower.known(&parent.block_id()?));
+        follower.state.set_capture_last_write_set(true);
+        let child = side.next(2 * round, 2)?;
+        let mut forged = child.clone();
+        forged.signed_header.producer_signature = parent.signed_header.producer_signature;
+        let mut tampered = child.clone();
+        tampered.transactions.push(TransactionReceipt {
+            header: Default::default(),
+            trx: TransactionReceiptTrx::Id(Checksum256([17; 32])),
+        });
+        for invalid in [forged, tampered] {
+            assert!(reversible(&mut follower, &invalid).is_err());
+            assert!(!follower.failed());
+            assert_eq!(follower.id(), head);
+            assert_eq!(follower.state().get_checkpoint()?.unwrap().block_id, head.0);
+            // A pop followed by restoration would have committed a new write set.
+            assert!(follower.state.take_last_write_set().is_none());
+        }
+        assert!(!reversible(&mut follower, &child)?);
+        assert_eq!(follower.state.take_last_write_set().unwrap().block_id, head);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_and_evicted_parents_are_unlinkable_and_not_gated_as_known() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let mut main = fixture.base.clone();
+        let mut side = fixture.base.clone();
+        let round = main.round;
+        for slot in round..round + 3 {
+            assert!(reversible(&mut follower, &main.next(slot, 0)?)?);
+        }
+        let parent = side.next(round + 4, 1)?;
+        let child = side.next(2 * round, 2)?;
+        let assert_unlinkable = |follower: &mut Follower| -> Result<()> {
+            let err = reversible(follower, &child).unwrap_err();
+            let unlinkable = err.downcast_ref::<UnlinkableBlockError>().unwrap();
+            assert_eq!(unlinkable.block_num, child.block_num());
+            assert_eq!(unlinkable.block_id, child.block_id()?);
+            assert_eq!(unlinkable.prev_id, parent.block_id()?);
+            assert_eq!(unlinkable.head_block_num, follower.head().block_num());
+            assert!(!follower.failed());
+            Ok(())
+        };
+        assert_unlinkable(&mut follower)?;
+        assert!(!reversible(&mut follower, &parent)?);
+        let gate = Arc::new(BlockGate::default());
+        follower.set_gate(Arc::clone(&gate));
+        assert!(gate.is_known(&parent.block_id()?));
+
+        // Exhaust the payload budget without allocating a multi-gigabyte fixture.
+        follower.payload_bytes = DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES;
+        assert!(reversible(&mut follower, &child).is_err());
+        assert!(!follower.failed());
+        assert!(!follower.known(&child.block_id()?));
+        assert!(!follower.side_parents.contains_key(&child.block_id()?));
+        assert!(reversible(&mut follower, &main.next(round + 3, 0)?)?);
+        assert!(!gate.is_known(&parent.block_id()?));
+        assert!(!follower.known(&parent.block_id()?));
+        assert_unlinkable(&mut follower)?;
+        Ok(())
+    }
+
+    #[test]
     fn shorter_fork_wins_by_votes_after_invalid_switch_and_restart() -> Result<()> {
         let mut fixture = Fixture::new()?;
         let mut follower = fixture.open()?;
@@ -640,6 +776,9 @@ mod tests {
         let mut follower = fixture.open()?;
         assert_eq!(follower.id(), old);
         assert!(follower.known(&second.block_id()?));
+        let gate = Arc::new(BlockGate::default());
+        follower.set_gate(Arc::clone(&gate));
+        assert!(gate.is_known(&old));
         // Height 7 with DPoS LIB 4 beats height 11 with DPoS LIB 3, even though
         // *both* are at or below the trusted database floor.
         assert!(reversible(&mut follower, &voting.next(3 * round, 3)?)?);
@@ -660,6 +799,10 @@ mod tests {
         })?);
         assert_eq!(follower.lib(), (5, first.block_id()?));
         assert!(!follower.known(&old));
+        assert!(!gate.is_known(&old));
+        assert!(!gate.is_known(&first.block_id()?));
+        assert!(gate.is_known(&second.block_id()?));
+        assert!(follower.side_parents.is_empty());
         assert_eq!(
             follower
                 .state()

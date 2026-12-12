@@ -41,8 +41,11 @@
 For a pre-Savanna chain, use `--snapshot` with a trusted **legacy-only Spring v8**
 snapshot, the matching `--spec`, and `--p2p-peer`. The same binary selects the
 legacy DPoS follower from the snapshot, not the network name. Use `mdbx` or `redb`
-to restart without the snapshot. On restart, the node verifies the block log and
-replays saved reversible forks above the durable checkpoint.
+to restart without the snapshot. The node saves reversible forks before acknowledging
+blocks and verifies them again on restart. If a nonempty block log ends below the
+legacy checkpoint, restore the matching log or move the old log aside before restart.
+Use a separate data directory for a legacy snapshot; it cannot replace Savanna state,
+even with `--reset-from-snapshot`.
 
 This mode follows blocks and exports snapshots. HTTP head mode publishes `get_info`
 and `get_block`; operations requiring the Savanna controller are unavailable.

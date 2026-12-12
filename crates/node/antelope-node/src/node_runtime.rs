@@ -3392,8 +3392,13 @@ fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
 }
 
 impl ChainApiService for RuntimeChainApiService {
+    fn supports_light_stream(&self) -> bool {
+        self.writer.latest_header_state.is_some()
+    }
+
     fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
-        Some(self.writer.provider.finalized_tip.subscribe())
+        self.supports_light_stream()
+            .then(|| self.writer.provider.finalized_tip.subscribe())
     }
 
     fn timing_spec(&self) -> TimingSpec {
@@ -8828,6 +8833,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let mut boot_is_genesis = false;
         let resumed_checkpoint = match bootstrap_source {
             BootstrapSource::Snapshot(snap_path) => {
+                // Missing or mismatched checkpoints can select this branch even without
+                // --reset-from-snapshot. Check the incoming consensus row before marking
+                // the store incomplete or allowing the importer to clear any tables.
+                if state
+                    .get_block_state()?
+                    .is_some_and(|bs| bs.savanna.is_some())
+                {
+                    crate::bootstrap::load_snapshot_bootstrap(&snap_path).context(
+                        "refusing to replace Savanna state without a valid Savanna snapshot; use a separate data directory for legacy DPoS",
+                    )?;
+                }
                 // PRR-058: the backend persists the finalized checkpoint early in the import, so a
                 // durable marker records that the import is in progress until it fully succeeded.
                 let import_marker = persistent_state_path(&config)
@@ -9052,7 +9068,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let anchor = state
                 .get_finalized_checkpoint()?
                 .context("missing legacy snapshot checkpoint")?;
-            let (mut log, forks, _) = open_history(anchor.block_num)?;
+            let (log, forks, _) = open_history(anchor.block_num)?;
             let base = BlockLogBase {
                 block_num: anchor.block_num,
                 block_id: Checksum256(anchor.block_id),
@@ -9062,7 +9078,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     StateOrigin::Snapshot
                 },
             };
-            reconcile_block_log_with_state(&mut log, &forks, base)?;
             let (writer, startup) = legacy_writer::LegacyWriter::start(
                 &config,
                 state,

@@ -27,6 +27,21 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         snapshot_dir: PathBuf,
         telemetry: Arc<TelemetryHub>,
     ) -> Result<(Self, WriterStartupState)> {
+        // Below the checkpoint we have no predecessor signing context. Even a
+        // perfectly linked fork_db index cannot authenticate the missing payloads.
+        if let Some(last) = log.last_block_num() {
+            ensure!(
+                last >= base.block_num,
+                "block log ends at #{last}, behind legacy checkpoint #{}; restore the matching log or move it aside",
+                base.block_num
+            );
+            let first = log.first_block_num().context("missing block log start")?;
+            ensure!(
+                first <= base.block_num.saturating_add(1),
+                "block log starts at #{first}, leaving a gap after legacy checkpoint #{}",
+                base.block_num
+            );
+        }
         if let Some(id) = log.get_block_id_by_num(base.block_num)? {
             ensure!(
                 id == base.block_id,
@@ -34,7 +49,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 base.block_num
             );
         }
-        let follower = LegacyFollower::open(
+        let mut follower = LegacyFollower::open(
             state,
             config.spec.clone(),
             config.engine,
@@ -83,9 +98,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             1,
         ));
         provider.set_block_log_base(base.block_num);
-        for id in follower.ids() {
-            provider.block_gate.record_accepted(id);
-        }
+        follower.set_gate(Arc::clone(&provider.block_gate));
         let info = Arc::new(RwLock::new(None));
         let startup = WriterStartupState {
             provider: Arc::clone(&provider),

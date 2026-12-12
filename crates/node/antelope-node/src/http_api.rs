@@ -1438,10 +1438,16 @@ pub struct ActivatedProtocolFeaturesResult {
 
 /// Decoupled, `Send + Sync` chain query and transaction service powering [`HttpApiServer`].
 ///
-/// Every method executes inside `tokio::task::spawn_blocking` off the HTTP async reactor and
-/// returns strictly typed Rust structs or raw binary bytes — **zero `rs_abieos` ABI decoding
+/// Chain queries execute inside `tokio::task::spawn_blocking` off the HTTP async reactor and
+/// return strictly typed Rust structs or raw binary bytes — **zero `rs_abieos` ABI decoding
 /// or `serde_json` formatting occurs inside the state writer**.
 pub trait ChainApiService: Send + Sync + 'static {
+    /// Whether this service can stream finalized Savanna headers. Checked on the async
+    /// reactor before a WebSocket upgrade, so this must not block.
+    fn supports_light_stream(&self) -> bool {
+        false
+    }
+
     /// Current finalized height and notifications after subsequent finalized headers are readable.
     fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
         None
@@ -2071,9 +2077,10 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 
 async fn read_http_request(
     conn: &mut ConnReader,
-    config: &HttpApiConfig,
+    state: &ServerState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(HttpRequest, Instant), ReadRequestError> {
+    let config = &state.config;
     // Wait for first byte of request (respecting keep-alive idle timeout and shutdown).
     if conn.buffered().is_empty() {
         conn.read_more_idle(config.keep_alive_timeout, shutdown_rx)
@@ -2301,6 +2308,8 @@ async fn read_http_request(
         .split_once('?')
         .map_or((target, None), |(p, q)| (p, Some(q)));
     let light_stream = if path == crate::light_stream::PATH && method != "OPTIONS" {
+        crate::light_stream::require_supported(state.service.as_ref())
+            .map_err(ReadRequestError::Upgrade)?;
         if method != "GET" || !is_http_11 || !body.is_empty() {
             return Err(ReadRequestError::BadRequest(
                 "expected WebSocket HTTP/1.1 GET".into(),
@@ -2428,9 +2437,7 @@ async fn handle_connection(
             break;
         }
 
-        let (req, deadline) = match read_http_request(&mut conn, &state.config, &mut shutdown_rx)
-            .await
-        {
+        let (req, deadline) = match read_http_request(&mut conn, &state, &mut shutdown_rx).await {
             Ok(pair) => pair,
             Err(ReadRequestError::Eof | ReadRequestError::IdleTimeout | ReadRequestError::Io) => {
                 break;
@@ -2793,7 +2800,10 @@ fn dispatch_http_request_with_cancel(
 
     let result: Result<(u16, Value), ApiError> = match normalized {
         "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
-        "/v1/node/get_supported_apis" => Ok((200, handle_get_supported_apis(config))),
+        "/v1/node/get_supported_apis" => Ok((
+            200,
+            handle_get_supported_apis(config, service.supports_light_stream()),
+        )),
         "/v1/chain/get_block" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block(config, service, body, false, cancel)),
         "/v1/chain/get_raw_block" => require_post(is_post, method, method_tag)
@@ -2804,7 +2814,7 @@ fn dispatch_http_request_with_cancel(
             .and_then(|()| handle_get_block_info(service, body)),
         "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header_state(service, body)),
-        LIGHT_STREAM_INFO_PATH => {
+        LIGHT_STREAM_INFO_PATH if service.supports_light_stream() => {
             let mut info = json!({
                 "websocket_path": crate::light_stream::PATH,
                 "webtransport_url": config.light_webtransport_url,
@@ -3269,9 +3279,12 @@ fn handle_get_info(
     Ok(Value::Object(obj))
 }
 
-fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
+fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool) -> Value {
     // `BASE_SUPPORTED_APIS` is kept strictly sorted (unit-tested) for the `binary_search`.
     let mut apis: Vec<&str> = BASE_SUPPORTED_APIS.to_vec();
+    if !supports_light_stream {
+        apis.retain(|&api| api != LIGHT_STREAM_INFO_PATH);
+    }
     if config.enable_account_queries {
         const ACCOUNT_QUERIES_API: &str = "/v1/chain/get_accounts_by_authorizers";
         let pos = apis
@@ -6383,6 +6396,7 @@ mod tests {
         timing: TimingSpec,
         token_abi_bin: Vec<u8>,
         sample_block: SignedBlock,
+        supports_light_stream: bool,
         finalized: watch::Sender<u32>,
         available_blocks: std::ops::RangeInclusive<u32>,
         sample_key: WirePublicKey,
@@ -6485,6 +6499,7 @@ mod tests {
                 timing,
                 token_abi_bin,
                 sample_block: block,
+                supports_light_stream: true,
                 finalized: watch::channel(99).0,
                 available_blocks: 100..=100,
                 sample_key,
@@ -6503,10 +6518,10 @@ mod tests {
         )
     }
 
-    async fn open_light_socket(
+    async fn light_handshake(
         addr: SocketAddr,
         from: u32,
-    ) -> crate::ship_server::WsFrameReader<tokio::io::BufReader<TcpStream>> {
+    ) -> (String, tokio::io::BufReader<TcpStream>) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut peer = TcpStream::connect(addr).await.unwrap();
         peer.write_all(upgrade_request(addr, from).as_bytes())
@@ -6517,9 +6532,54 @@ mod tests {
         while !headers.ends_with("\r\n\r\n") {
             assert_ne!(client.read_line(&mut headers).await.unwrap(), 0);
         }
+        (headers, client)
+    }
+
+    async fn open_light_socket(
+        addr: SocketAddr,
+        from: u32,
+    ) -> crate::ship_server::WsFrameReader<tokio::io::BufReader<TcpStream>> {
+        let (headers, client) = light_handshake(addr, from).await;
         assert!(headers.starts_with("HTTP/1.1 101"));
         assert!(headers.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
         crate::ship_server::WsFrameReader::new(client, false, 1024 * 1024)
+    }
+
+    #[tokio::test]
+    async fn unsupported_light_stream_rejects_upgrade_and_omits_discovery() {
+        let mut service = MockChainService::new();
+        service.supports_light_stream = false;
+        let service = Arc::new(service);
+        // A finality subscription alone must not enable resumable streams.
+        assert!(matches!(
+            crate::light_stream::LightStream::open(service.clone(), Some(100)).await,
+            Err(ApiError::NotFound(_))
+        ));
+        let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        config.light_webtransport_url =
+            Some("https://node.example:4433/v1/chain/light_stream".into());
+        let server = HttpApiServer::bind(config, service).await.unwrap();
+        let addr = server.local_addr();
+        let (headers, _) = light_handshake(addr, 100).await;
+        assert!(headers.starts_with("HTTP/1.1 404"), "{headers}");
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let info = format!("http://{addr}{LIGHT_STREAM_INFO_PATH}");
+        for request in [client.get(&info), client.post(&info)] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 404);
+        }
+        let listing: Value = client
+            .get(format!("http://{addr}/v1/node/get_supported_apis"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let apis = listing["apis"].as_array().unwrap();
+        assert!(!apis.iter().any(|api| api == LIGHT_STREAM_INFO_PATH));
+        server.wait_stopped().await.unwrap();
     }
 
     #[tokio::test]
@@ -6740,6 +6800,10 @@ mod tests {
     }
 
     impl ChainApiService for MockChainService {
+        fn supports_light_stream(&self) -> bool {
+            self.supports_light_stream
+        }
+
         fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
             Some(self.finalized.subscribe())
         }
@@ -7362,6 +7426,7 @@ mod tests {
             .await
             .unwrap();
         let api_list = apis["apis"].as_array().unwrap();
+        assert!(api_list.iter().any(|api| api == LIGHT_STREAM_INFO_PATH));
         assert!(
             api_list
                 .iter()
@@ -7472,7 +7537,7 @@ mod tests {
     }
 
     fn supported_apis(cfg: &HttpApiConfig) -> Vec<String> {
-        handle_get_supported_apis(cfg)["apis"]
+        handle_get_supported_apis(cfg, true)["apis"]
             .as_array()
             .expect("apis array")
             .iter()
@@ -8888,7 +8953,7 @@ mod prr012_prr045_request_context_tests {
             dispatch_http_request(&cfg, &svc, "GET", "/v1/chain/compute_transaction", b"{}");
         assert_eq!(status, 405);
 
-        let apis = handle_get_supported_apis(&cfg);
+        let apis = handle_get_supported_apis(&cfg, svc.supports_light_stream());
         assert!(
             apis["apis"]
                 .as_array()

@@ -39,6 +39,96 @@ fn snapshot_at_15(spec: &ChainSpec, path: &Path) -> Result<Vec<SignedBlock>> {
     Ok(blocks)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_snapshot_cannot_displace_uncheckpointed_savanna_state() -> Result<()> {
+    use antelope_state::{META_CHECKPOINT_KEY, StorageSlot, StorageWriteOp};
+
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = test_config(tmp.path().to_owned(), ReplayBackendKind::Redb);
+    let path = persistent_state_path(&cfg).unwrap();
+    let open =
+        || ChainState::open_redb(&path, DurabilityMode::Durable, ReversibleLimits::default());
+    let mut state = open()?;
+    state.load_from_v8_snapshot(Path::new(cfg.snapshot.as_ref().unwrap()))?;
+    let original = state.get_block_state_raw()?.unwrap();
+    state.backend().apply_batch(
+        &[StorageWriteOp::Delete {
+            slot: StorageSlot::SnapshotMeta,
+            key: META_CHECKPOINT_KEY.to_vec(),
+        }],
+        Some(DurabilityMode::Durable),
+    )?;
+    drop(state);
+
+    let legacy = tmp.path().join("legacy.bin");
+    let spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    snapshot_at_15(&spec, &legacy)?;
+    cfg.snapshot = Some(legacy.display().to_string());
+    for reset in [false, true] {
+        cfg.reset_from_snapshot = reset;
+        let error = NodeRuntime::start(cfg.clone())
+            .await
+            .err()
+            .context("accepted downgrade")?;
+        assert!(
+            format!("{error:#}").contains("refusing to replace Savanna state"),
+            "{error:#}"
+        );
+        assert!(!crate::snapshot_import_marker::snapshot_import_marker_path(&path).exists());
+        let state = open()?;
+        assert!(!state.has_incomplete_snapshot_load()?);
+        assert_eq!(state.get_block_state_raw()?.unwrap(), original);
+        assert!(state.get_finalized_checkpoint()?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_resume_does_not_fill_a_log_gap_from_unauthenticated_fork_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let snapshot = tmp.path().join("legacy.bin");
+    let mut cfg = test_config(tmp.path().to_owned(), ReplayBackendKind::Redb);
+    cfg.spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    cfg.chain_id = cfg.spec.network.chain_id;
+    cfg.snapshot = None;
+    let blocks = snapshot_at_15(&cfg.spec, &snapshot)?;
+    let mut state = ChainState::open_redb(
+        persistent_state_path(&cfg).unwrap(),
+        DurabilityMode::Durable,
+        ReversibleLimits::default(),
+    )?;
+    state.load_from_v8_snapshot(&snapshot)?;
+    drop(state);
+
+    let dir = cfg.data_dir.join("blocks");
+    let mut log = BlockLog::open(&dir)?;
+    let previous_id = blocks[13].block_id()?;
+    log.append_raw(14, previous_id, &blocks[13].to_fc_bytes()?)?;
+    drop(log);
+    let mut forks = ForkDbStore::open(cfg.data_dir.join("fork_db.dat"))?;
+    let mut forged = blocks[14].clone();
+    forged.signed_header.producer_signature = blocks[13].signed_header.producer_signature.clone();
+    forks.insert(ForkDbEntry {
+        block_num: 15,
+        block_id: blocks[14].block_id()?,
+        previous_id,
+        raw_signed_block: forged.to_fc_bytes()?,
+    })?;
+    forks.persist()?;
+    let error = NodeRuntime::start(cfg)
+        .await
+        .err()
+        .context("accepted forged gap repair")?;
+    assert!(
+        format!("{error:#}").contains("behind legacy checkpoint #15"),
+        "{error:#}"
+    );
+    let log = BlockLog::open(&dir)?;
+    assert_eq!(log.last_block_num(), Some(14));
+    assert!(log.get_raw_block_by_num(15)?.is_none());
+    Ok(())
+}
+
 async fn sync_from_peer(
     node: &NodeRuntimeHandle,
     listener: &TcpListener,
@@ -54,7 +144,10 @@ async fn sync_from_peer(
         blocks[start as usize - 2].block_id()?
     );
     assert_eq!(expect_sync_request(&mut peer).await, (start, end));
-    for block in &blocks[start as usize - 1..end as usize] {
+    // Deliver a child before its missing parent. The peer must remain connected
+    // and replay the buffered child; there is no second copy on this connection.
+    let requested = &blocks[start as usize - 1..end as usize];
+    for block in requested[..2].iter().rev().chain(&requested[2..]) {
         send_block(&mut peer, &block.to_fc_bytes()?).await?;
     }
     let head = tokio::time::timeout(Duration::from_secs(5), async {
@@ -97,6 +190,20 @@ async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_
     let before = node.head_state().await?;
     let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
     let client = Client::new();
+    let discovery = client
+        .get(format!("{base}/get_light_stream_info"))
+        .send()
+        .await?;
+    assert_eq!(discovery.status(), reqwest::StatusCode::NOT_FOUND);
+    let upgrade = client
+        .get(format!("{base}/light_stream?from=24"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await?;
+    assert_eq!(upgrade.status(), reqwest::StatusCode::NOT_FOUND);
     let info: serde_json::Value = client
         .get(format!("{base}/get_info"))
         .send()
@@ -139,8 +246,16 @@ async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_
     assert_eq!(forged.block_id()?, blocks[25].block_id()?);
     let mut unlinked = blocks[25].clone();
     unlinked.signed_header.header.previous.0[31] ^= 1;
-    for invalid in [forged, unlinked] {
-        assert!(node.apply_raw_block(invalid.to_fc_bytes()?).await.is_err());
+    for (invalid, missing_parent) in [(forged, false), (unlinked, true)] {
+        let error = node
+            .apply_raw_block(invalid.to_fc_bytes()?)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.is::<UnlinkableBlockError>(),
+            missing_parent,
+            "{error:#}"
+        );
         assert_eq!(node.head_state().await?, before);
         assert_eq!(node.committed_lib_block_num(), committed);
         assert_eq!(node.block_log_last_block_num(), log_tip);
