@@ -1117,9 +1117,11 @@ impl InboundPeerControl {
     }
 
     pub(crate) fn set_peer_head(&self, block_num: u32) {
-        // A fresh handshake supersedes even a higher estimate from previous sends.
+        // A handshake supersedes previous sends, but cannot reflect a still-draining range.
         let mut state = self.inner.serving.state();
-        state.sent_through = 0;
+        if !state.draining {
+            state.sent_through = 0;
+        }
         self.inner.peer_head.store(block_num, Ordering::Release);
         drop(state);
         self.inner.sync_notify.notify_one();
@@ -3781,7 +3783,7 @@ impl SyncServeState {
         if self.behind(control, num) {
             // The gap may have opened after the last range drained. Let the serving
             // task check the actual chain head outside the registry lock.
-            if self.refresh_due(num) {
+            if self.advertised_head.is_some_and(|head| num > head) {
                 control.inner.serving.notify.notify_one();
             }
             return false;
@@ -3789,25 +3791,26 @@ impl SyncServeState {
         true
     }
 
-    fn refresh_due(&self, head: u32) -> bool {
+    /// Returns the deadline for a deferred refresh, if any.
+    fn refresh_if_behind(&mut self, control: &InboundPeerControl, head: u32) -> Option<Instant> {
+        let advertised = self.advertised_head?;
+        if head <= advertised || self.requested.is_some() || !self.behind(control, head) {
+            return None;
+        }
         // A peer that finished our advertised range needs the next target immediately.
         // Otherwise throttle reminders while the chain advances and the peer is idle.
         const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-        self.advertised_head.is_some_and(|advertised| {
-            head > advertised
-                && (self.sent_through >= advertised
-                    || self
-                        .last_refresh
-                        .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL))
-        })
-    }
-
-    fn refresh_if_behind(&mut self, control: &InboundPeerControl, head: u32) {
-        if self.requested.is_none() && self.behind(control, head) && self.refresh_due(head) {
-            self.advertised_head = Some(head);
-            self.last_refresh = Some(Instant::now());
-            control.request_handshake();
+        let now = Instant::now();
+        if self.sent_through < advertised
+            && let Some(last) = self.last_refresh
+            && now < last + REFRESH_INTERVAL
+        {
+            return Some(last + REFRESH_INTERVAL);
         }
+        self.advertised_head = Some(head);
+        self.last_refresh = Some(now);
+        control.request_handshake();
+        None
     }
 
     /// Ends the range in progress, if any.
@@ -4018,11 +4021,18 @@ impl PeerSyncServer {
                     None => {
                         // Also reached after the final write drains, even if no more
                         // live blocks arrive to wake us.
+                        let mut retry_at = None;
                         if task_shared.blocks_connection.load(Ordering::Acquire) {
                             let head = provider.head_info().head_block_num;
-                            task_shared.state().refresh_if_behind(&control, head);
+                            retry_at = task_shared.state().refresh_if_behind(&control, head);
                         }
-                        task_shared.notify.notified().await;
+                        // Recheck the latest head at cooldown expiry even if broadcasts stop.
+                        let notified = task_shared.notify.notified();
+                        if let Some(deadline) = retry_at {
+                            let _ = tokio::time::timeout_at(deadline.into(), notified).await;
+                        } else {
+                            notified.await;
+                        }
                         continue;
                     }
                     Some(SyncServeJob::UnknownBlock) => {
@@ -7572,7 +7582,7 @@ mod prr048_prr049_tests {
     }
 
     #[tokio::test]
-    async fn live_block_waits_for_requested_range_to_drain_and_resumes_without_handshake() {
+    async fn live_block_waits_for_range_to_drain_despite_rehandshake() {
         let (server, mut rx, control, _close) = request_server(Checksum256::ZERO);
         let frame =
             encode_raw_variant_frame(7, &raw_block_numbered(11), DEFAULT_MAX_FRAME_BYTES).unwrap();
@@ -7603,6 +7613,9 @@ mod prr048_prr049_tests {
         }
         let last = rx.recv().await.unwrap();
         assert_eq!(&last.as_bytes()[4..], served_block(10));
+        // A re-handshake can still report the old head while the final write drains.
+        control.set_peer_head(0);
+        assert_eq!(server.shared.state().sent_through, 10);
         // Even with a near-tip head, consensus cannot overtake the last write.
         let next =
             encode_raw_variant_frame(7, &raw_block_numbered(10), DEFAULT_MAX_FRAME_BYTES).unwrap();
@@ -7617,6 +7630,37 @@ mod prr048_prr049_tests {
         .await
         .expect("live after the last sync write");
         assert_eq!(control.inner.peer_head.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_peer_gets_latest_head_when_refresh_cooldown_expires() {
+        let provider = numbered_provider(Checksum256::ZERO);
+        let (out, _rx) = PeerQueue::channel(1, DEFAULT_PEER_SYNC_QUEUE_BYTES);
+        let (control, _close) = InboundPeerControl::with_close_receiver();
+        control.note_advertised_head(10);
+        let server = PeerSyncServer::spawn(
+            provider.clone(),
+            out,
+            DEFAULT_MAX_FRAME_BYTES,
+            control.clone(),
+            Checksum256::ZERO,
+        );
+        tokio::time::timeout(IO, control.handshake_requested())
+            .await
+            .expect("initial refresh to head 20");
+        let first = server.shared.state().last_refresh.unwrap();
+
+        // Advance during cooldown, then leave the serving task idle.
+        for n in 21..=35 {
+            provider.insert_block(n, numbered_id(n), raw_block_numbered(n));
+            assert!(!server.shared.state().allows_live_block(&control, n));
+        }
+        tokio::time::timeout(IO, control.handshake_requested())
+            .await
+            .expect("refresh without another broadcast");
+        let state = server.shared.state();
+        assert!(state.last_refresh.unwrap() >= first + Duration::from_secs(2));
+        assert_eq!(state.advertised_head, Some(35));
     }
 
     /// PRR-049: the shared serving routine follows Spring `peer_requested`: a range is served in
