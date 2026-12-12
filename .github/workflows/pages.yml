@@ -8,6 +8,7 @@ on:
       - "specs/**"
       - "README.md"
       - "tools/build-docs.py"
+      - "tools/site/**"
       - "tools/light-client-demo/**"
       - "packages/antelope-light-client/src/light-stream.js"
       - "crates/tools/antelope-light-wasm/**"
@@ -25,7 +26,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Static Docs & WASM Light Client Demo
+    name: Build landing page, docs and WASM light client
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,12 +58,26 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/antelope-light-demo-wasm
         run: python3 tools/light-client-demo/build-demo-wasm.py
-      - name: Generate and link-check static docs site
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify the public ML-DSA fixture and bundle the browser demo
+        working-directory: tools/site
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          node --check assets/sprint.js
+      - name: Generate and link-check the site
         run: python3 tools/build-docs.py --out _site --check
-      - name: Verify live WASM demo artifacts are present in _site
+      - name: Verify landing, docs and live WASM demo artifacts
         shell: bash
         run: |
           set -euo pipefail
+          test -s _site/index.html
+          test -s _site/docs.html
+          test -s _site/assets/pq.js
+          test -s _site/assets/sprint.js
+          test -s _site/assets/springbok.webp
           test -f _site/light-client-demo/index.html
           test -f _site/light-client-demo/wasm/light-stream.js
           test -f _site/light-client-demo/wasm/antelope_light_wasm.js

@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/static/v1?label=Rust&message=2024+Edition&color=ea580c)](https://www.rust-lang.org/)
 [![Consensus](https://img.shields.io/static/v1?label=Consensus&message=Savanna+200ms+BLS12-381&color=38bdf8)](./docs/getting-started.md)
 
-[Documentation (`docs/`)](./docs/getting-started.md) · [Deep API & WormDB](./docs/deep-api.md) · [Engineering Plan](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md) · [Roadmap](./docs/roadmap.md)
+[Website](https://eosrio.github.io/antelope-rust/) · [Documentation](https://eosrio.github.io/antelope-rust/docs.html) · [Deep API & WormDB](./docs/deep-api.md) · [Engineering Plan](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md) · [Roadmap](./docs/roadmap.md)
 
 </div>
 
@@ -87,13 +87,20 @@ listen = "127.0.0.1:9090" # read-only operator WebUI (/), SSE (/api/stream), JSO
 | [Roadmap & Verification Status](./docs/roadmap.md) | Phase 0 through Phase 5 completed milestones, open release gates, independent audit references, and licensing/privacy rules. |
 | [Research, Benchmarks & Reports](./docs/research.md) | Index of Phase 0 viability spikes, mainnet bytecode census, Winch/Cranelift/storage benchmarks, light-client, shadow, and production E2E reports. |
 
-### Build the Static Docs Site Locally
+### Build the website locally
 
-The GitHub Pages site is generated directly from `docs/*.md` with zero external dependencies (Python 3 standard library only):
+The Python generator combines the landing page in `tools/site/`, the [node manual](https://eosrio.github.io/antelope-rust/docs.html), and the light client demo into a single Pages artifact. Guide and report URLs stay at their original paths.
 
 ```bash
-python3 tools/build-docs.py --check
-# Serves cleanly from _site/ via: python3 -m http.server -d _site 8000
+python3 tools/build-docs.py --out _site --check
+python3 -m http.server -d _site 8000
+```
+
+For the interactive signature check and live light client, run the following before generating the site. Pages runs both builds. The signature bundle uses Node.js 22 and the public test fixture. The WASM build needs the `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version in `Cargo.lock`.
+
+```bash
+(cd tools/site && npm ci --ignore-scripts && npm run build)
+python3 tools/light-client-demo/build-demo-wasm.py
 ```
 
 ---

@@ -1,0 +1,9 @@
+{
+  "name": "antelope-rust-site",
+  "private": true,
+  "scripts": { "build": "node build-pq.mjs" },
+  "devDependencies": {
+    "@noble/post-quantum": "0.8.0",
+    "esbuild": "0.28.2"
+  }
+}

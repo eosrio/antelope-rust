@@ -4,7 +4,7 @@
 Compiles docs/*.md, docs/research/*.md, specs/README.md, and docs/examples/node-config.example.toml
 into a fast, self-contained GitHub Pages HTML documentation portal with:
   - Single-source Markdown fidelity (GFM tables, fenced code blocks, callouts, anchors)
-  - Light / Dark switchable theme (aligned with the embedded Monitor WebUI dark palette)
+  - Light / dark documentation using the landing page type and palette
   - Interactive 5-layer Architecture Explorer on the home sheet
   - Instant Ctrl+K / '/' client-side full-text search (search-index.json)
   - Automatic internal .md -> .html and repository link resolution + --check link verification
@@ -556,62 +556,62 @@ def html_to_plain_text(fragment: str) -> str:
 CSS = r"""
 :root {
   color-scheme: light;
-  --bg: #fbfcfd;
-  --surface: #ffffff;
-  --surface-alt: #f1f5f9;
-  --surface-code: #f8fafc;
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --ink: #0f172a;
-  --ink-soft: #334155;
-  --muted: #475569;
-  --accent: #0369a1;
-  --accent-hover: #075985;
-  --accent-soft: rgba(3, 105, 161, 0.08);
-  --ok: #15803d;
-  --tok-kw: #0369a1;
-  --tok-str: #15803d;
-  --tok-com: #64748b;
-  --tok-key: #0f766e;
-  --tok-num: #b45309;
-  --tok-sec: #7c3aed;
-  --tok-flag: #0369a1;
+  --bg: #f7f4eb;
+  --surface: #faf8f1;
+  --surface-alt: #edeae0;
+  --surface-code: #f1eee5;
+  --border: #d6d2c7;
+  --border-strong: #aaa69b;
+  --ink: #191a16;
+  --ink-soft: #3d3e36;
+  --muted: #5e5e53;
+  --accent: #ab310c;
+  --accent-hover: #802604;
+  --accent-soft: rgb(250 80 31 / 9%);
+  --ok: #33713e;
+  --tok-kw: #a53311;
+  --tok-str: #33633d;
+  --tok-com: #69695e;
+  --tok-key: #12615c;
+  --tok-num: #974512;
+  --tok-sec: #78438a;
+  --tok-flag: #9b3419;
 
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: DM, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* 3-step body typographic scale (h1 and header brand wordmark exempt) */
-  --text-h2: 1.375rem;
-  --text-body: 0.96875rem;
+  --text-h2: clamp(1.5rem, 2.1vw, 1.94rem);
+  --text-body: 1rem;
   --text-sm: 0.84375rem;
 
-  --header-h: 56px;
-  --sidebar-w: 228px;
-  --toc-w: 192px;
+  --header-h: 70px;
+  --sidebar-w: 240px;
+  --toc-w: 208px;
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b0f17;
-  --surface: #111827;
-  --surface-alt: #161f30;
-  --surface-code: #0d1422;
-  --border: #1e2a3d;
-  --border-strong: #2d3d56;
-  --ink: #e5ecf6;
-  --ink-soft: #cbd5e1;
-  --muted: #94a3b8;
-  --accent: #38bdf8;
-  --accent-hover: #7dd3fc;
-  --accent-soft: rgba(56, 189, 248, 0.11);
-  --ok: #22c55e;
-  --tok-kw: #38bdf8;
-  --tok-str: #4ade80;
-  --tok-com: #64748b;
-  --tok-key: #5eead4;
-  --tok-num: #fbbf24;
-  --tok-sec: #c084fc;
-  --tok-flag: #7dd3fc;
+  --bg: #191a16;
+  --surface: #1f201c;
+  --surface-alt: #292a24;
+  --surface-code: #22231e;
+  --border: #414139;
+  --border-strong: #747468;
+  --ink: #f7f4eb;
+  --ink-soft: #e2dfd4;
+  --muted: #b9b7aa;
+  --accent: #ff8255;
+  --accent-hover: #ffab89;
+  --accent-soft: rgb(255 114 69 / 12%);
+  --ok: #97cb90;
+  --tok-kw: #ff916a;
+  --tok-str: #a3d697;
+  --tok-com: #b1b1a4;
+  --tok-key: #8fd5c8;
+  --tok-num: #ffcd8d;
+  --tok-sec: #dda6ed;
+  --tok-flag: #ff9c77;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -648,13 +648,13 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   top: 0;
   z-index: 40;
   height: var(--header-h);
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--ink);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 0 20px;
+  padding: 0 max(24px, (100vw - 1512px)/2);
+  background: var(--bg);
 }
 .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .menu-btn {
@@ -673,15 +673,15 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  font-size: 1.0625rem;
-  font-weight: 700;
-  letter-spacing: -0.025em;
+  font-size: 1.28rem;
+  font-weight: 720;
+  letter-spacing: -.055em;
   color: var(--ink);
   white-space: nowrap;
 }
 .brand:hover { text-decoration: none; color: var(--ink); }
 .brand svg { width: 20px; height: 20px; color: var(--accent); flex-shrink: 0; }
-.brand-logo { width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; display: block; }
+.brand-logo { width: 35px; height: 35px; flex-shrink: 0; display: block; }
 
 .topbar-right { display: flex; align-items: center; gap: 12px; }
 .search-trigger {
@@ -743,6 +743,37 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   color: var(--ink);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
+
+/* The masthead, type and registration marks follow the landing page. */
+.skip { position: fixed; z-index: 50; left: 1rem; top: -6em; background: var(--bg); padding: 12px; }
+.skip:focus { top: 1rem; }
+[data-theme="dark"] .brand-logo { filter: invert(1); }
+.docs-home { border-left: 1px solid var(--border-strong); padding-left: 12px; color: var(--ink-soft); }
+.folio, .sidebar .nav-group-title, .toc .toc-title, .code-head .code-lang {
+  font: 500 .69rem/1.5 var(--font-mono);
+  letter-spacing: .075em;
+  text-transform: uppercase;
+}
+.folio { display: flex; gap: 10px; align-items: center; margin-bottom: 22px; color: var(--muted); }
+.folio::before { content: ""; width: 8px; height: 8px; background: #fa501f; }
+.folio a { color: var(--ink); }
+.cover { display: grid; grid-template-columns: minmax(0, 1fr) 30%; gap: 3%; align-items: center; }
+.doc-article .cover h1 { font-size: clamp(3rem,5.3vw,5.65rem); line-height: 1; margin-bottom: .24em; }
+.cover h1 i { font: italic 1.05em/1 IS, Georgia, serif; }
+.cover h1 span { color: #fa501f; }
+.doc-article .cover p { margin: 0; font-size: 1.06rem; line-height: 1.58; }
+.cover-print { position: relative; isolation: isolate; }
+.cover-print::before { content: ""; position: absolute; inset: 3% auto auto 19%; width: 63%; aspect-ratio: 1; border-radius: 50%; background: #fa501f; z-index: -1; }
+.cover-print img { display: block; width: 100%; height: auto; }
+.doc-article { overflow-wrap: anywhere; }
+.doc-article pre { overflow-wrap: normal; }
+.doc-article .arch-tabs { flex-wrap: wrap; }
+.sidebar .nav-list a.active { border-radius: 0; border-left-color: #fa501f; }
+.sidebar .nav-group-title, .toc .toc-title { color: var(--muted); margin-bottom: 10px; }
+.doc-article .guide-title { font-size: 1.08rem; letter-spacing: -.025em; }
+.doc-article h3 { letter-spacing: -.015em; }
+.doc-article .code-block, .doc-article .arch-explorer, .doc-article .table-wrap { border-radius: 5px; }
+.doc-article .primary-btn, .doc-article .secondary-btn { border-radius: 4px; min-height: 42px; }
 
 /* Three-column docs shell */
 .shell {
@@ -811,7 +842,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 /* Main article sheet */
 .content {
   min-width: 0;
-  padding: 32px 26px 68px;
+  padding: 38px clamp(28px,3.4vw,64px) 76px;
 }
 .doc-article {
   max-width: 980px;
@@ -819,10 +850,10 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 }
 .doc-article h1 {
   margin: 0 0 14px;
-  font-size: clamp(1.85rem, 3vw, 2.35rem);
-  line-height: 1.15;
-  letter-spacing: -0.03em;
-  font-weight: 750;
+  font-size: clamp(2.25rem, 4vw, 3.8rem);
+  line-height: 1.03;
+  letter-spacing: -.057em;
+  font-weight: 640;
   color: var(--ink);
 }
 .doc-article h2 {
@@ -830,9 +861,9 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   padding-top: 18px;
   border-top: 1px solid var(--border);
   font-size: var(--text-h2);
-  line-height: 1.28;
-  letter-spacing: -0.02em;
-  font-weight: 700;
+  line-height: 1.16;
+  letter-spacing: -.04em;
+  font-weight: 640;
   color: var(--ink);
 }
 .doc-article h3 {
@@ -986,8 +1017,8 @@ tr:last-child td { border-bottom: 0; }
   align-items: center;
   padding: 9px 16px;
   border-radius: 6px;
-  background: var(--accent);
-  color: #ffffff;
+  background: var(--ink);
+  color: var(--bg);
   font-size: var(--text-sm);
   font-weight: 600;
   transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -1720,6 +1751,8 @@ tr:last-child td { border-bottom: 0; }
 }
 
 @media (max-width: 920px) {
+  :root { --header-h: 60px; }
+  .brand-logo { width: 27px; height: 27px; }
   .topbar { padding: 0 12px; gap: 8px; }
   .topbar-left { gap: 8px; }
   .topbar-right { gap: 8px; }
@@ -1735,9 +1768,9 @@ tr:last-child td { border-bottom: 0; }
     z-index: 35;
     transform: translateX(-100%);
     transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+    visibility: hidden;
   }
-  .sidebar.open { transform: translateX(0); }
+  .sidebar.open { visibility: visible; transform: translateX(0); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25); }
   .content { padding: 24px 18px 56px; }
   .search-trigger { min-width: auto; padding: 0 9px; }
   .search-trigger .search-label, .search-trigger kbd { display: none; }
@@ -1752,6 +1785,18 @@ tr:last-child td { border-bottom: 0; }
   .pager .pager-next { grid-column: 1; text-align: left; }
 }
 
+@media (max-width: 540px) {
+  .cover { display: block; }
+  .cover-print, .docs-home { display: none; }
+  .doc-article .cover h1 { font-size: clamp(2.6rem, 12.8vw, 4rem); }
+  .home-actions { gap: 8px; }
+  .home-actions a { padding-inline: 11px; }
+  .topbar-left, .topbar-right { gap: 5px; }
+}
+@media (max-width: 380px) {
+  .brand span { display: none; }
+  .docs-home { display: inline; border: 0; padding: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { transition: none !important; }
@@ -1981,10 +2026,10 @@ def build_sidebar_html(pages: list[DocSpec], current_out: str, root_prefix: str)
     core_groups = ["Start", "Operations", "Internals", "Project", "Reference"]
     parts: list[str] = []
 
-    home_cls = ' class="active"' if current_out == "index.html" else ""
+    home_cls = ' class="active"' if current_out == "docs.html" else ""
     parts.append(
         f'<div class="nav-group"><ul class="nav-list">'
-        f'<li><a href="{root_prefix}index.html"{home_cls}>Overview</a></li>'
+        f'<li><a href="{root_prefix}docs.html"{home_cls}>Overview</a></li>'
         f'</ul></div>'
     )
 
@@ -2154,7 +2199,8 @@ def build_home_body(pages: list[DocSpec]) -> tuple[str, list[Heading]]:
         )
 
     quickstart_code = highlight_code(
-        "cargo build --release -p antelope-node\n"
+        "cargo build --locked --release -p antelope-node\n"
+        "# First configure alcor-testnet.local.toml as described in Getting Started\n"
         "./target/release/antelope-node run --config alcor-testnet.local.toml\n"
         "# Open http://127.0.0.1:9090/ for live Monitor WebUI, latency histograms & VM profiler",
         "bash",
@@ -2171,11 +2217,16 @@ def build_home_body(pages: list[DocSpec]) -> tuple[str, list[Heading]]:
             )
 
     body = f"""
-<h1 id="top">antelope-rust Documentation</h1>
-<p>Independent, MIT-licensed Antelope (Spring and Savanna) node implementation in Rust. Built with a clean-room WebAssembly 1.0 MVP frontend, pure-Rust SoftFloat 3e, 197 host intrinsics, MDBX storage, and active Savanna BLS12-381 finality.</p>
+<div class="cover">
+  <div>
+    <h1 id="top">Node <i>manual</i><span>.</span></h1>
+    <p>Build an Antelope node in Rust, connect to a network, and verify finality. Start with a local node or try the light client in your browser.</p>
+  </div>
+  <div class="cover-print" aria-hidden="true"><img src="assets/springbok.webp" alt="" width="1536" height="1024"></div>
+</div>
 <div class="home-actions">
-  <a class="primary-btn" href="getting-started.html">Get started with antelope-node</a>
-  <a class="secondary-btn" href="light-client-demo/index.html">Launch WASM Light Client Demo</a>
+  <a class="primary-btn" href="getting-started.html">Run a node &rarr;</a>
+  <a class="secondary-btn" href="light-client-demo/index.html">Open the verifier lab &rarr;</a>
 </div>
 
 <h2 id="architecture-layers">Interactive Five-Layer Architecture<a class="anchor" href="#architecture-layers" aria-label="Link to section">#</a></h2>
@@ -2188,7 +2239,7 @@ def build_home_body(pages: list[DocSpec]) -> tuple[str, list[Heading]]:
 </div>
 
 <h2 id="quickstart">Quickstart<a class="anchor" href="#quickstart" aria-label="Link to section">#</a></h2>
-<p>Build the release binary, point a local TOML config at a built-in spec in <code>specs/</code>, and launch with the embedded operator dashboard:</p>
+<p>Build the release binary, follow <a href="getting-started.html">Getting Started</a> to configure a network, and launch with the embedded operator dashboard:</p>
 <div class="code-block" data-lang="bash">
   <div class="code-head"><span class="code-lang">bash</span><button type="button" class="copy-btn" aria-label="Copy code">Copy</button></div>
   <pre><code>{quickstart_code}</code></pre>
@@ -2258,7 +2309,8 @@ def render_shell(
         f'<a href="{REPO_URL}" target="_blank" rel="noopener">GitHub Repository</a>'
     )
 
-    page_title = "antelope-rust Documentation" if current_out == "index.html" else f"{title} | antelope-rust Docs"
+    group = next((p.group for p in pages if p.out == current_out), "Overview")
+    page_title = "antelope-rust Documentation" if current_out == "docs.html" else f"{title} | antelope-rust Docs"
 
     mermaid_script = ""
     if 'class="mermaid"' in body_html:
@@ -2273,31 +2325,31 @@ def render_shell(
         theme: 'base',
         themeVariables: dark ? {
           darkMode: true,
-          background: '#11161d',
-          primaryColor: '#1b2430',
+          background: '#191a16',
+          primaryColor: '#312b22',
           primaryTextColor: '#e6edf3',
-          primaryBorderColor: '#3b4a5e',
+          primaryBorderColor: '#ff8255',
           lineColor: '#7d92ad',
           secondaryColor: '#16202a',
           tertiaryColor: '#1f2937',
           clusterBkg: '#0f141b',
           clusterBorder: '#2d3a4b',
           edgeLabelBackground: '#11161d',
-          fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, sans-serif',
+          fontFamily: 'DM, -apple-system, BlinkMacSystemFont, sans-serif',
           fontSize: '13px'
         } : {
           darkMode: false,
-          background: '#ffffff',
-          primaryColor: '#f4f7fb',
+          background: '#f7f4eb',
+          primaryColor: '#f5e7d8',
           primaryTextColor: '#111827',
-          primaryBorderColor: '#cbd5e1',
+          primaryBorderColor: '#ab310c',
           lineColor: '#475569',
           secondaryColor: '#eff6ff',
-          tertiaryColor: '#f8fafc',
-          clusterBkg: '#f8fafc',
+          tertiaryColor: '#f7f4eb',
+          clusterBkg: '#f7f4eb',
           clusterBorder: '#cbd5e1',
           edgeLabelBackground: '#ffffff',
-          fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, sans-serif',
+          fontFamily: 'DM, -apple-system, BlinkMacSystemFont, sans-serif',
           fontSize: '13px'
         }
       });
@@ -2331,10 +2383,8 @@ def render_shell(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(page_title)}</title>
   <meta name="description" content="{html.escape(description)}">
-  <link rel="icon" type="image/svg+xml" href="{root_prefix}assets/logo.svg">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="icon" type="image/svg+xml" href="{root_prefix}assets/mark.svg">
+  <link rel="stylesheet" href="{root_prefix}assets/fonts.css">
   <link rel="stylesheet" href="{root_prefix}assets/style.css">
   <script>
     (function(){{
@@ -2345,15 +2395,17 @@ def render_shell(
   </script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="topbar">
     <div class="topbar-left">
       <button type="button" class="menu-btn" id="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
       </button>
       <a class="brand" href="{root_prefix}index.html">
-        <img class="brand-logo" src="{root_prefix}assets/logo.svg" width="28" height="28" alt="" aria-hidden="true">
+        <img class="brand-logo" src="{root_prefix}assets/mark.svg" width="28" height="28" alt="" aria-hidden="true">
         <span>antelope-rust</span>
       </a>
+      <a class="docs-home" href="{root_prefix}docs.html">Docs</a>
     </div>
     <div class="topbar-right">
       <button type="button" class="search-trigger" id="search-open" aria-label="Search documentation">
@@ -2378,8 +2430,9 @@ def render_shell(
       {sidebar_html}
     </nav>
 
-    <main class="content">
+    <main class="content" id="main">
       <article class="doc-article">
+        <div class="folio"><a href="{root_prefix}docs.html">Documentation</a> / {html.escape(group)}</div>
         {body_html}
         {pager_html}
         <footer class="doc-footer">
@@ -2728,12 +2781,21 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
     rendered: list[RenderedPage] = []
     search_index: list[dict[str, object]] = []
 
-    # Render index.html
+    # Keep all guides at their established URLs, including nested research pages.
+    site = repo_root / "tools" / "site"
+    shutil.copytree(site / "assets", out_dir / "assets", dirs_exist_ok=True)
+    landing = (site / "index.html").read_text(encoding="utf-8")
+    # A Python-only checkout has the static signature examples. Pages builds
+    # the optional verifier explicitly and checks the bundle before upload.
+    if (site / "assets" / "pq.js").is_file():
+        landing = landing.replace("<!-- pq:bundle -->", '<script defer src="assets/pq.js"></script>')
+    (out_dir / "index.html").write_text(landing, encoding="utf-8")
+
     home_body, home_headings = build_home_body(pages)
     home_html = render_shell(
         title="Overview",
         description="Independent MIT-licensed Antelope (Spring and Savanna) node implementation in Rust.",
-        current_out="index.html",
+        current_out="docs.html",
         body_html=home_body,
         headings=home_headings,
         pages=pages,
@@ -2741,7 +2803,7 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
         next_page=pages[0] if pages else None,
         source_rel="README.md",
     )
-    (out_dir / "index.html").write_text(home_html, encoding="utf-8")
+    (out_dir / "docs.html").write_text(home_html, encoding="utf-8")
 
     # Render every markdown / example page
     for idx, spec in enumerate(pages):
@@ -2811,7 +2873,16 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
 
     if check_links:
         missing: list[str] = []
-        valid_outputs = {"index.html"} | {p.out for p in pages} | static_site_files
+        # Cover the hand-authored landing page and navigation as well as Markdown.
+        for name, markup in (("index.html", landing), ("docs.html", home_html)):
+            ids = set(re.findall(r'\bid="([^"]+)"', markup))
+            for href in re.findall(r'\s(?:href|src)="([^"]+)"', markup):
+                if href.startswith(("https:", "http:", "data:", "mailto:")):
+                    continue
+                path, _, fragment = href.partition("#")
+                if (path and not (out_dir / path).is_file()) or (not path and fragment and fragment not in ids):
+                    missing.append(f"{name} -> {href}")
+        valid_outputs = {"index.html", "docs.html"} | {p.out for p in pages} | static_site_files
         for rp in rendered:
             for target in rp.internal_links:
                 if target not in valid_outputs or not (out_dir / target).is_file():
@@ -2822,7 +2893,7 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
                 print(f"  {m}", file=sys.stderr)
             return 1
 
-    print(f"Built {len(pages) + 1} documentation pages into {out_dir} (search index: {len(search_index)} entries).")
+    print(f"Built the landing page and {len(pages) + 1} documentation pages into {out_dir} (search index: {len(search_index)} entries).")
     return 0
 
 
