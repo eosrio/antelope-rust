@@ -550,16 +550,9 @@ struct CachedActionDetails {
     entries: Box<[CachedActionDetail]>,
     // Computed at copy time so insertion and eviction never scan leaves under the lock.
     bytes: usize,
-    omitted: bool,
-}
-
-impl CachedActionDetails {
-    fn omitted() -> Self {
-        Self {
-            omitted: true,
-            ..Self::default()
-        }
-    }
+    // Number of entries before the first missing non-onblock leaf. Later entries
+    // can still enrich exact lookups but cannot establish a filter occurrence.
+    prefix_before_gap: Option<usize>,
 }
 
 /// Per-block Savanna action-proof inputs cached in [`LightProofCache`] so
@@ -672,13 +665,8 @@ impl LightProofCache {
         self.action_proofs.rewind(height);
         let compact = self.compact_bootstrap(bootstrap);
         self.bootstraps.append(height, compact);
-        if let Some(mut record) = proof {
-            use light_window::Record;
+        if let Some(record) = proof {
             debug_assert_eq!(record.block_num, height);
-            // Digest/tree spare capacity can put an otherwise fitting trace over budget.
-            if record.charge(None) > MAX_ACTION_PROOF_CACHE_BYTES {
-                record.action_details = CachedActionDetails::omitted();
-            }
             self.action_proofs.append(height, record);
         }
     }
@@ -1125,19 +1113,15 @@ impl RuntimeBlockProvider {
                 (idx, digest, detail_at(idx))
             }
             ActionProofSelector::Filter(ref filter) => {
-                if rec.action_details.omitted {
-                    return Err(ApiError::BadRequest(format!(
-                        "action details omitted for block #{}: cache limit exceeded; use action_index or receipt_digest",
-                        rec.block_num
-                    )));
-                }
                 let contains = filter
                     .data_contains
                     .as_deref()
                     .map(memchr::memmem::Finder::new);
                 let mut matched_count = 0usize;
                 let mut chosen: Option<&CachedActionDetail> = None;
-                for detail in &rec.action_details.entries {
+                let details = &rec.action_details;
+                let prefix_len = details.prefix_before_gap.unwrap_or(details.entries.len());
+                for detail in &details.entries[..prefix_len] {
                     check_active()?;
                     if matches_action_proof_filter(detail, filter, contains.as_ref()) {
                         if matched_count == filter.occurrence {
@@ -1148,6 +1132,12 @@ impl RuntimeBlockProvider {
                     }
                 }
                 let Some(detail) = chosen else {
+                    if details.prefix_before_gap.is_some() {
+                        return Err(SpringRpcError::ActionProofDetailsOmitted(format!(
+                            "cannot determine occurrence {} in block #{}: action details omitted; use action_index or receipt_digest",
+                            filter.occurrence, rec.block_num
+                        )).into());
+                    }
                     return if matched_count == 0 {
                         Err(ApiError::BadRequest(format!(
                             "no matching action found in block #{} (leaf_count={leaf_count})",
@@ -1211,6 +1201,7 @@ impl RuntimeBlockProvider {
             action,
             return_value,
             receipt,
+            details_omitted: rec.action_details.prefix_before_gap.is_some(),
         })
     }
 
@@ -8097,12 +8088,14 @@ impl SideEffectDetailed {
         onblock_trace: Option<&TransactionTrace>,
         transaction_traces: &[TransactionTrace],
         action_receipt_digests: &[Checksum256],
+        proof_base_bytes: usize,
     ) -> CachedActionDetails {
         if action_receipt_digests.is_empty() {
             return CachedActionDetails::default();
         }
         // Fast path: single-action `eosio::onblock`-only block (most idle blocks) -> 0 heap allocs.
-        if transaction_traces.is_empty()
+        if action_receipt_digests.len() == 1
+            && transaction_traces.is_empty()
             && let Some(onb) = onblock_trace
             && onb.action_traces.len() == 1
             && onb.action_traces[0].act.account == SYSTEM_EOSIO_ACCOUNT
@@ -8111,6 +8104,14 @@ impl SideEffectDetailed {
             return CachedActionDetails::default();
         }
 
+        let budget = MAX_BLOCK_DETAIL_BYTES
+            .min(MAX_ACTION_PROOF_CACHE_BYTES.saturating_sub(proof_base_bytes));
+        if budget == 0 {
+            return CachedActionDetails {
+                prefix_before_gap: Some(0),
+                ..Default::default()
+            };
+        }
         let mut traces: Vec<(&ActionTrace, &ActionReceipt)> =
             Vec::with_capacity(action_receipt_digests.len());
         if let Some(onb) = onblock_trace {
@@ -8129,19 +8130,14 @@ impl SideEffectDetailed {
         }
         // Execution order in `antelope-chain` assigns strictly increasing `global_sequence` as
         // each Savanna action receipt digest is pushed to `action_receipt_digests`.
-        traces.sort_by_key(|(_, rcpt)| rcpt.global_sequence);
+        traces.sort_unstable_by_key(|(_, rcpt)| rcpt.global_sequence);
 
         let mut details = Vec::new();
         let aligned = traces.len() == action_receipt_digests.len();
         let mut next_search_start = 0;
-        let mut remaining = MAX_BLOCK_DETAIL_BYTES;
+        let mut remaining = budget;
+        let mut prefix_before_gap = None;
         for (index, (at, rcpt)) in traces.into_iter().enumerate() {
-            if (at.act.account == SYSTEM_EOSIO_ACCOUNT && at.act.name == SYSTEM_ONBLOCK_ACTION)
-                || at.act.data.len().saturating_add(at.return_value.len())
-                    > MAX_CACHED_ACTION_DETAIL_BYTES
-            {
-                continue;
-            }
             let leaf_index = if aligned {
                 debug_assert_eq!(
                     rcpt.digest_savanna(at.act.account, at.act.name).ok(),
@@ -8159,14 +8155,25 @@ impl SideEffectDetailed {
                 else {
                     continue;
                 };
+                if rel != 0 {
+                    prefix_before_gap.get_or_insert(details.len());
+                }
                 next_search_start += rel + 1;
                 next_search_start - 1
             };
+            if at.act.account == SYSTEM_EOSIO_ACCOUNT && at.act.name == SYSTEM_ONBLOCK_ACTION {
+                continue;
+            }
+            if at.act.data.len().saturating_add(at.return_value.len())
+                > MAX_CACHED_ACTION_DETAIL_BYTES
+            {
+                prefix_before_gap.get_or_insert(details.len());
+                continue;
+            }
             let cost = CachedActionDetail::detail_bytes(&at.act, at.return_value.len(), rcpt);
             let Some(left) = remaining.checked_sub(cost) else {
-                // Avoid cloning an arbitrarily large expanded trace. Keep the digest
-                // proof, not a partial detail list with misleading filter occurrences.
-                return CachedActionDetails::omitted();
+                prefix_before_gap.get_or_insert(details.len());
+                break;
             };
             remaining = left;
             details.push(CachedActionDetail {
@@ -8176,10 +8183,13 @@ impl SideEffectDetailed {
                 receipt: rcpt.clone(),
             });
         }
+        if !aligned && next_search_start < action_receipt_digests.len() {
+            prefix_before_gap.get_or_insert(details.len());
+        }
         CachedActionDetails {
             entries: details.into_boxed_slice(),
-            bytes: MAX_BLOCK_DETAIL_BYTES - remaining,
-            omitted: false,
+            bytes: budget - remaining,
+            prefix_before_gap,
         }
     }
 
@@ -8237,6 +8247,10 @@ impl SideEffectDetailed {
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
             &detailed.action_receipt_digests,
+            BlockActionProofRecord::base_bytes(
+                detailed.action_receipt_digests.capacity(),
+                detailed.pre_validation_tree.trees.capacity(),
+            ),
         );
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
             onblock_trace: if need_traces {
@@ -8300,6 +8314,11 @@ impl SideEffectDetailed {
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
             &detailed.action_receipt_digests,
+            // Cloning the borrowed vectors below retains only initialized elements.
+            BlockActionProofRecord::base_bytes(
+                detailed.action_receipt_digests.len(),
+                detailed.pre_validation_tree.trees.len(),
+            ),
         );
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
             onblock_trace: if need_traces {
@@ -17950,6 +17969,10 @@ mod tests {
             None,
             &[trace],
             &proof.action_receipt_digests,
+            BlockActionProofRecord::base_bytes(
+                proof.action_receipt_digests.capacity(),
+                proof.pre_validation_tree.trees.capacity(),
+            ),
         );
         proof
     }
@@ -18163,6 +18186,12 @@ mod tests {
             small.action_details.entries.len(),
             MAX_BLOCK_DETAIL_BYTES / leaf - 1
         );
+        assert_eq!(small.action_details.prefix_before_gap, None);
+        // The return value alone tips this leaf over the per-action limit.
+        let oversized = expanded_proof(1, 1, leaf + 1);
+        assert_eq!(oversized.action_details.prefix_before_gap, Some(0));
+        assert_eq!(oversized.action_details.bytes, 0);
+        assert!(oversized.action_details.entries.is_empty());
         provider.record_light_proof(synthetic_head(1, 1), synthetic_bootstrap(1, 1), small);
         for n in 2..=3 {
             let count = if n == 2 {
@@ -18171,18 +18200,32 @@ mod tests {
                 MAX_ACTION_PROOF_CACHE_BYTES / leaf
             };
             let proof = expanded_proof(n, count, leaf);
-            assert!(proof.action_details.entries.is_empty());
+            let first_missing = MAX_BLOCK_DETAIL_BYTES / leaf - 1;
+            assert_eq!(proof.action_details.entries.len(), first_missing);
+            assert_eq!(proof.action_details.prefix_before_gap, Some(first_missing));
+            assert!(proof.action_details.bytes <= MAX_BLOCK_DETAIL_BYTES);
             let digest = proof.action_receipt_digests[count - 1];
             provider.record_light_proof(synthetic_head(n, 1), synthetic_bootstrap(n, 1), proof);
-            let err = provider
-                .get_action_proof(
+            let by_occurrence = |occurrence| {
+                provider.get_action_proof(
                     BlockLookup::Num(n),
-                    ActionProofSelector::Filter(Default::default()),
+                    ActionProofSelector::Filter(ActionProofFilter {
+                        data_prefix: Some(vec![0x41]),
+                        occurrence,
+                        ..Default::default()
+                    }),
                 )
-                .unwrap_err();
-            assert!(
-                matches!(err, ApiError::BadRequest(message) if message.contains("details omitted"))
-            );
+            };
+            let last_known = by_occurrence(first_missing - 1).unwrap();
+            assert_eq!(last_known.leaf_index, first_missing - 1);
+            assert!(last_known.action.is_some());
+            assert!(last_known.details_omitted);
+            assert!(matches!(
+                by_occurrence(first_missing),
+                Err(ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(
+                    _
+                )))
+            ));
             let by_digest = provider
                 .get_action_proof(
                     BlockLookup::Num(n),
@@ -18191,6 +18234,13 @@ mod tests {
                 .unwrap();
             assert_eq!(by_digest.leaf_index, count - 1);
             assert!(by_digest.action.is_none());
+            assert!(by_digest.details_omitted);
+            assert_eq!(
+                by_digest,
+                provider
+                    .get_action_proof(BlockLookup::Num(n), ActionProofSelector::Index(count - 1))
+                    .unwrap()
+            );
         }
         assert!(
             provider

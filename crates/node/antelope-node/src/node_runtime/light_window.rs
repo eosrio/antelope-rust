@@ -37,15 +37,23 @@ impl CachedActionDetail {
     }
 }
 
+impl BlockActionProofRecord {
+    // Reserve the digests and tree first, before copying any optional details.
+    pub(super) fn base_bytes(digest_capacity: usize, tree_capacity: usize) -> usize {
+        size_of::<Self>() + (digest_capacity + tree_capacity) * size_of::<Checksum256>()
+    }
+}
+
 impl Record for BlockActionProofRecord {
     fn id(&self) -> Checksum256 {
         self.block_id
     }
 
     fn charge(&self, _: Option<&Self>) -> usize {
-        let digests =
-            self.action_receipt_digests.capacity() + self.pre_validation_tree.trees.capacity();
-        size_of::<Self>() + digests * size_of::<Checksum256>() + self.action_details.bytes
+        Self::base_bytes(
+            self.action_receipt_digests.capacity(),
+            self.pre_validation_tree.trees.capacity(),
+        ) + self.action_details.bytes
     }
 }
 

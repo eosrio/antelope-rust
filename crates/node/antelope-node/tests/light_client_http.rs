@@ -571,6 +571,35 @@ fn mk_newaccount_tx(
     new_pk: WirePublicKey,
     signer: &PrivateKey,
 ) -> PackedTransaction {
+    let mut w = FcWriter::new();
+    creator.fc_encode(&mut w).unwrap();
+    new_account.fc_encode(&mut w).unwrap();
+    single_key_auth(new_pk.clone()).fc_encode(&mut w).unwrap();
+    single_key_auth(new_pk).fc_encode(&mut w).unwrap();
+    mk_signed_tx(
+        spec,
+        ref_block_id,
+        ref_slot,
+        vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("newaccount"),
+            authorization: vec![PermissionLevel {
+                actor: creator,
+                permission: well_known_name("active"),
+            }],
+            data: w.into_bytes(),
+        }],
+        signer,
+    )
+}
+
+fn mk_signed_tx(
+    spec: &ChainSpec,
+    ref_block_id: Checksum256,
+    ref_slot: BlockSlot,
+    actions: Vec<Action>,
+    signer: &PrivateKey,
+) -> PackedTransaction {
     let head_sec =
         u32::try_from(spec.timing.slot_to_timestamp_ms(ref_slot).unwrap() / 1000).unwrap();
     let mut header = TransactionHeader {
@@ -582,23 +611,10 @@ fn mk_newaccount_tx(
         delay_sec: VarUint32(0),
     };
     header.set_reference_block(&ref_block_id);
-    let mut w = FcWriter::new();
-    creator.fc_encode(&mut w).unwrap();
-    new_account.fc_encode(&mut w).unwrap();
-    single_key_auth(new_pk.clone()).fc_encode(&mut w).unwrap();
-    single_key_auth(new_pk).fc_encode(&mut w).unwrap();
     let trx = Transaction {
         header,
         context_free_actions: vec![],
-        actions: vec![Action {
-            account: EOSIO_ACCOUNT,
-            name: well_known_name("newaccount"),
-            authorization: vec![PermissionLevel {
-                actor: creator,
-                permission: well_known_name("active"),
-            }],
-            data: w.into_bytes(),
-        }],
+        actions,
         transaction_extensions: vec![],
     };
     let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
@@ -1842,6 +1858,7 @@ async fn enriched_action_proof_lookup_filters_and_onblock_preservation_over_http
     assert_eq!(onblock_resp.leaf_index, 0);
     assert_eq!(onblock_resp.leaf_count, 4);
     assert_eq!(onblock_resp.chain_id, Some(spec.network.chain_id));
+    assert!(!onblock_resp.details_omitted);
     assert!(onblock_resp.action.is_none());
     assert!(onblock_resp.return_value.is_none());
     assert!(onblock_resp.receipt.is_none());
@@ -1926,6 +1943,15 @@ async fn enriched_action_proof_lookup_filters_and_onblock_preservation_over_http
     let raw_savanna_proof: SavannaActionProof =
         serde_json::from_str(&filter_occ0_raw).expect("SavannaActionProof backwards-compatible");
     assert_eq!(raw_savanna_proof.receipt_digest, filter_occ0.receipt_digest);
+    let mut legacy: Value = serde_json::from_str(&filter_occ0_raw).unwrap();
+    assert_eq!(
+        legacy.as_object_mut().unwrap().remove("details_omitted"),
+        Some(json!(false))
+    );
+    assert_eq!(
+        serde_json::from_value::<ActionProofResponse>(legacy).unwrap(),
+        filter_occ0
+    );
 
     // 4. `data_contains_hex` (case-insensitive + optional `0x`) deterministically pinpoints
     //    `bob2` at leaf 2 even with 3 `newaccount` actions in the same block!
@@ -1993,6 +2019,109 @@ async fn enriched_action_proof_lookup_filters_and_onblock_preservation_over_http
             StatusCode::BAD_REQUEST,
             "expected 400 for body {bad_body}"
         );
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"]["code"],
+            3_010_000
+        );
+    }
+
+    // 7. A real oversized action between two matches must not renumber the third leaf.
+    let actions = [vec![0xaa], vec![0xaa; 64 * 1024 + 1], vec![0xaa, 0xbb]]
+        .into_iter()
+        .map(|data| Action {
+            account: n("proda"),
+            name: n("noop"),
+            authorization: vec![PermissionLevel {
+                actor: n("proda"),
+                permission: well_known_name("active"),
+            }],
+            data,
+        })
+        .collect();
+    let tx = mk_signed_tx(
+        &spec,
+        produced.detailed.outcome.block_id,
+        BlockSlot::new(genesis_slot.as_u32() + 1),
+        actions,
+        &prod_sk,
+    );
+    handle
+        .push_transaction(tx, false)
+        .await
+        .expect("queue noops");
+    let block = handle
+        .produce_block_for_slot(Some(BlockSlot::new(genesis_slot.as_u32() + 2)))
+        .await
+        .expect("produce #102")
+        .expect("block #102");
+    let digests = &block.detailed.action_receipt_digests;
+    assert_eq!(digests.len(), 4);
+    let request = |params: Value| {
+        http.post(format!("{base_url}/v1/chain/get_action_proof"))
+            .json(&params)
+            .send()
+    };
+    let proof = async |params: Value| {
+        request(params)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<ActionProofResponse>()
+            .await
+            .unwrap()
+    };
+    let known = proof(json!({"block_num": 102, "action_name": "noop", "occurrence": 0})).await;
+    assert_eq!(known.leaf_index, 1);
+    assert_eq!(known.receipt_digest, digests[1]);
+    assert!(known.details_omitted);
+    assert_eq!(known.action.unwrap().data, "aa");
+
+    for params in [
+        json!({"block_num": 102, "action_name": "noop", "occurrence": 1}),
+        json!({"block_num": 102, "data_contains_hex": "bb"}),
+        json!({"block_num": 102, "account": "alice1"}),
+    ] {
+        let response = request(params).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], 3_990_001);
+        assert_eq!(body["error"]["name"], "action_proof_details_omitted");
+    }
+
+    // Exact selectors retain a verifiable proof for the gap and enrichment after it.
+    for idx in [2, 3] {
+        let by_index = proof(json!({"block_num": 102, "action_index": idx})).await;
+        let response = request(json!({"block_num": 102, "receipt_digest": digests[idx]}))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<ActionProofResponse>(&response).unwrap(),
+            by_index
+        );
+        let raw: SavannaActionProof = serde_json::from_str(&response).unwrap();
+        assert_eq!(raw.receipt_digest, digests[idx]);
+        assert!(antelope_crypto::SavannaMerkle::verify_inclusion(
+            &block.detailed.finality_leaf.action_mroot,
+            &digests[idx],
+            &raw.action_proof,
+        ));
+        assert_eq!(by_index.leaf_index, idx);
+        assert!(by_index.details_omitted);
+        if idx == 2 {
+            assert!(by_index.action.is_none());
+            assert!(by_index.receipt.is_none());
+            assert!(by_index.return_value.is_none());
+        } else {
+            assert_eq!(by_index.action.unwrap().data, "aabb");
+            assert!(by_index.receipt.is_some());
+            assert_eq!(by_index.return_value.as_deref(), Some(""));
+        }
     }
 
     handle.wait_stopped().await.expect("clean shutdown");

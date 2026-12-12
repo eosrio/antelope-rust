@@ -222,6 +222,13 @@ The deterministic three-region simulation assigns every within-region RTT 6 ms a
 | `read_view_concurrency` | Integer (`u32`) | `8` | TOML-only (`1..=31`). Maximum concurrent HTTP reads holding a pinned finalized MVCC snapshot in `read_mode = "irreversible"` (caps pinned MDBX reader slots so page reuse is not starved). |
 | `light_proof_cache_blocks` | Integer (`usize`) | `18000` | CLI `--light-proof-cache-blocks <BLOCKS>` (`1..=100000`). Maximum history for `/v1/chain/get_light_bootstrap` and `/v1/chain/get_action_proof` (~1 hour at 200 ms or ~2.5 hours at 500 ms). Each cache also has an independent 32 MiB payload budget. Heavy traffic shortens the available history, oldest first. |
 
+The 32 MiB proof window holds roughly eight consecutive blocks with close to
+4 MiB of [action details](./apis-and-monitoring.md#action-proof-coverage) each.
+Receipt digests and Merkle data count too: at a full 4 MiB of details, at most
+seven blocks fit, and large receipt sets can reduce coverage further. Increasing
+`light_proof_cache_blocks` does not raise this byte limit or extend proof history
+under that load. The bootstrap window is unaffected.
+
 Recent signed blocks have a separate 32 MiB in-memory payload budget. Finalized
 blocks remain available from the block log. Additional reversible blocks are
 read from the existing fork database without copying them into the cache or

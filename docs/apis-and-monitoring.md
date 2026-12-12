@@ -36,6 +36,12 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | `/v1/chain/abi_json_to_bin` / `abi_bin_to_json` | Off-thread ABI action packing and unpacking bounded by `[chain].abi_serializer_max_time_ms`. |
 | `/v1/node/get_supported_apis` | Enumerates enabled HTTP API paths on this instance. |
 
+#### Action proof coverage
+
+`get_action_proof` reports `details_omitted: true` if **any** non-`onblock` details are missing in that block. Older nodes omit this field. The node skips leaves with more than 64 KiB of combined action data and return value, and stops caching details when the next entry would exceed 4 MiB per block, including metadata. `eosio::onblock` is always excluded from filters and does not by itself set the flag.
+
+Filters count matches from zero in execution order. Matches before the first gap still work. If the requested occurrence cannot be established before that gap, HTTP `400` returns `error.code` **`3990001`** (`action_proof_details_omitted`), not a definitive miss. Retry by `action_index` or `receipt_digest`: the proof remains verifiable even when `action`, `return_value` and `receipt` are absent. These exact lookups also return any cached details after a skipped leaf.
+
 ### Transaction Submission Endpoints
 
 | Endpoint | Description |
@@ -115,7 +121,7 @@ Zero-dependency, single-binary read-only operator dashboard served directly from
 - **Chain, Finality & Health:**
   `antelope_head_block_num`, `antelope_lib_block_num`, `antelope_committed_lib_block_num`, `antelope_finality_lag_blocks`, `antelope_block_age_seconds`, `antelope_blocks_applied_total`, `antelope_blocks_per_sec`, `antelope_transactions_applied_total`, `antelope_actions_executed_total`, `antelope_fork_switches_total`, `antelope_strong_qcs_total`, `antelope_weak_qcs_total`, `antelope_critical_failure`, `antelope_tls_hybrid_pq_enabled`
 - **Recent-block and light-client caches:**
-  `antelope_cache_payload_bytes{cache}` and `antelope_cache_payload_cap_bytes{cache}` report the accounted resident payload and its limit for each [independent window](./configuration.md#http). `antelope_recent_block_borrowed_bytes` measures reversible payload served from the fork database without a second copy. A bootstrap can outlive the action proof at the same height. Evicted proofs return `unknown_block`. Individual leaves over 64 KiB omit their details. If eligible details exceed 4 MiB in one block, filters return `action details omitted`; select by index or receipt digest instead.
+  `antelope_cache_payload_bytes{cache}` and `antelope_cache_payload_cap_bytes{cache}` report the accounted resident payload and its limit for each [independent window](./configuration.md#http). `antelope_recent_block_borrowed_bytes` measures reversible payload served from the fork database without a second copy. A bootstrap can outlive the action proof at the same height. Evicted proofs return `unknown_block_exception`; see [action proof coverage](#action-proof-coverage) for blocks with partial details.
 - **Reversible State & Fork Tree:**
   `antelope_reversible_overlay_bytes`, `antelope_reversible_blocks`, `antelope_reversible_blocks_spilled_to_wal`, `antelope_reversible_depth_alert`, `antelope_fork_tree_canonical_blocks`, `antelope_fork_tree_noncanonical_blocks`, `antelope_fork_tree_noncanonical_bytes`, `antelope_fork_tree_evicted_total`, `antelope_fork_tree_rejected_total`
 - **Block Production & Watermarks:**

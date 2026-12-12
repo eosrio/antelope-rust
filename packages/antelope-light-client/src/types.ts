@@ -462,6 +462,9 @@ export interface ActionProofResponse extends SavannaActionProof {
   leaf_index: number;
   /** Total action receipts committed in `block_num`. */
   leaf_count: number;
+  /** Some non-onblock details in this block were not cached. Absent on older nodes.
+   * This is a coverage hint, not part of the verified proof. */
+  details_omitted?: boolean;
 }
 
 /** Subset of `/v1/chain/get_info` fields used by `AntelopeRpcLightSync`. */
