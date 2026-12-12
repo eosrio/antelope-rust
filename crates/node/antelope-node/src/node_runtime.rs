@@ -13,6 +13,7 @@
 mod bootstrap_weight;
 #[cfg(test)]
 mod cold_read_tests;
+mod cold_reads;
 mod legacy_follower;
 #[cfg(test)]
 mod legacy_tests;
@@ -810,6 +811,7 @@ pub(crate) struct RuntimeBlockProvider {
     light_cache: RwLock<LightProofCache>,
     finalized_tip: watch::Sender<u32>,
     block_log: RwLock<BlockLog>,
+    cold_reads: cold_reads::ColdReads,
     /// Block number the first append into an EMPTY block log must carry (`0` = not pinned).
     /// Set at startup to the committed state block + 1 (Spring `blog.reset(chain_id, head + 1)`).
     block_log_empty_next: AtomicU32,
@@ -868,6 +870,7 @@ impl RuntimeBlockProvider {
             light_cache: RwLock::new(light_cache),
             finalized_tip: watch::channel(initial_head.lib_block_num).0,
             block_log: RwLock::new(block_log),
+            cold_reads: cold_reads::ColdReads::default(),
             block_log_empty_next: AtomicU32::new(0),
             block_log_durable_tip: AtomicU32::new(durable_tip),
             committed_lib: AtomicU32::new(0),
@@ -1342,17 +1345,6 @@ impl RuntimeBlockProvider {
         Ok(())
     }
 
-    // Do not chain the payload read onto the RwLock expression: its temporary guard
-    // would live through disk I/O and decompression, stalling finalized appends.
-    fn pin_logged_block(&self, block_num: u32) -> Option<crate::block_log::PinnedBlock> {
-        self.block_log
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pin_block(block_num)
-            .ok()
-            .flatten()
-    }
-
     fn block_log_bounds(&self) -> (u32, u32) {
         let log = self
             .block_log
@@ -1437,7 +1429,8 @@ impl BlockProvider for RuntimeBlockProvider {
         if let Some(raw) = cached {
             return Some(raw.bytes().to_vec());
         }
-        self.pin_logged_block(block_num)?.read(None).ok().flatten()
+        self.cold_reads
+            .lookup(&self.block_log, block_num, |block| block.read(None))
     }
 
     fn get_raw_block_by_id(&self, block_id: &Checksum256) -> Option<Vec<u8>> {
@@ -1451,10 +1444,11 @@ impl BlockProvider for RuntimeBlockProvider {
         if let Some(raw) = cached {
             return Some(raw.bytes().to_vec());
         }
-        self.pin_logged_block(BlockHeader::num_from_id(block_id))?
-            .read(Some(*block_id))
-            .ok()
-            .flatten()
+        self.cold_reads.lookup(
+            &self.block_log,
+            BlockHeader::num_from_id(block_id),
+            |block| block.read(Some(*block_id)),
+        )
     }
 
     fn block_id_for_num(&self, block_num: u32) -> Option<Checksum256> {
@@ -1467,7 +1461,8 @@ impl BlockProvider for RuntimeBlockProvider {
                 return Some(*id);
             }
         }
-        self.pin_logged_block(block_num)?.id().ok()
+        self.cold_reads
+            .lookup(&self.block_log, block_num, |block| block.id().map(Some))
     }
 
     fn earliest_available_block_num(&self) -> u32 {

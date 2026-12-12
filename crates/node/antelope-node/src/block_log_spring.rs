@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use antelope_primitives::{
@@ -447,12 +448,12 @@ impl RecordBounds {
 }
 
 enum PinnedSpan {
-    Disk(File, RecordBounds),
+    Disk(Arc<File>, RecordBounds),
     Memory(u64, u64),
 }
 
 pub(crate) struct PinnedSpringBlock {
-    log: File,
+    log: Arc<File>,
     span: PinnedSpan,
 }
 
@@ -1071,10 +1072,13 @@ impl SpringBlockLog {
             return Ok(None);
         };
         let log = match record.location {
-            SpringLocation::Active(active) => {
-                pin_active_file(&active.log_file, || self.dir.join("blocks.log"))?
-            }
-            SpringLocation::Sealed(seg) => File::open(&seg.log_path)?,
+            SpringLocation::Active(active) => Arc::new(pin_active_file(&active.log_file, || {
+                self.dir.join("blocks.log")
+            })?),
+            SpringLocation::Sealed(seg) => self
+                .catalog
+                .open_segment_log(seg)
+                .map_err(map_catalog_error)?,
         };
         let span = if record.offsets.is_some() {
             // A read-only mount may have rebuilt the whole index in RAM. Copy only this span.
@@ -1088,9 +1092,17 @@ impl SpringBlockLog {
                             "missing index handle for block {block_num}"
                         ))
                     })?;
-                    pin_active_file(index, || self.dir.join("blocks.index"))?
+                    Arc::new(pin_active_file(index, || self.dir.join("blocks.index"))?)
                 }
-                SpringLocation::Sealed(seg) => File::open(&seg.index_path)?,
+                SpringLocation::Sealed(seg) => self
+                    .catalog
+                    .open_segment_index(seg)
+                    .map_err(map_catalog_error)?
+                    .ok_or_else(|| {
+                        BlockLogError::Corrupt(format!(
+                            "missing sealed index for block {block_num}"
+                        ))
+                    })?,
             };
             PinnedSpan::Disk(index, record.bounds)
         };

@@ -2242,8 +2242,8 @@ enum PinnedSource {
     },
     Chunk {
         reader: Arc<ChunkReader>,
-        data: File,
-        index: File,
+        data: Arc<File>,
+        index: Arc<File>,
         key: ChunkCacheKey,
         slot: usize,
     },
@@ -3022,6 +3022,12 @@ impl ZstdSegmentStore {
         &self,
         block_num: u32,
     ) -> Result<Option<PinnedZstdBlock>, ZstdSegmentError> {
+        // SHiP can rewind in place, invalidating detached offsets and cached chunks.
+        if self.config.kind != SegmentKind::Blocks {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "pin_block requires SegmentKind::Blocks".into(),
+            ));
+        }
         if !self.is_visible_block(block_num) {
             return Ok(None);
         }
@@ -3041,23 +3047,11 @@ impl ZstdSegmentStore {
             let Some((loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
                 return Ok(None);
             };
-            let (data, index) = match loc {
-                SegmentLocation::Active(_) => {
-                    let (data, index) = self.open_segment_files(loc)?;
-                    (
-                        pin_active_file(&data, || &self.active_data_path)?,
-                        pin_active_file(&index, || &self.active_zidx_path)?,
-                    )
-                }
-                SegmentLocation::Sealed { index, .. } => {
-                    let seg = &self.sealed_segments[index];
-                    (File::open(&seg.data_path)?, File::open(&seg.zidx_path)?)
-                }
-            };
+            let (data, index) = self.open_segment_files(loc)?;
             PinnedSource::Chunk {
                 reader: Arc::clone(&self.reader),
-                data,
-                index,
+                data: data.pin(&self.active_data_path)?,
+                index: index.pin(&self.active_zidx_path)?,
                 key: ChunkCacheKey {
                     segment_first_bn: loc.first_bn(),
                     chunk_idx,
@@ -4648,6 +4642,17 @@ impl SegmentLocation {
 enum SegmentFileRef<'a> {
     Borrowed(&'a File),
     Owned(Arc<File>),
+}
+
+impl SegmentFileRef<'_> {
+    // Active names can be reused after rotation. Sealed files already have
+    // independent read-only handles in the catalog's bounded descriptor cache.
+    fn pin(self, active_path: &Path) -> io::Result<Arc<File>> {
+        match self {
+            Self::Borrowed(file) => pin_active_file(file, || active_path).map(Arc::new),
+            Self::Owned(file) => Ok(file),
+        }
+    }
 }
 
 impl std::ops::Deref for SegmentFileRef<'_> {
