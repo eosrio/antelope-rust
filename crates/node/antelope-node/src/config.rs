@@ -269,6 +269,17 @@ pub struct P2pConfigSection {
     /// (Spring `p2p-keepalive-interval-ms`, default 10000). A peer that sends nothing for twice
     /// this long is disconnected, as Spring's heartbeat timeout does.
     pub keepalive_interval_ms: Option<u64>,
+    /// Simultaneous inbound connections allowed from one host (an IPv4 address or an IPv6
+    /// `/64`; default 8, `0` = no cap). Loopback is exempt. Raise it, or set `0`, when inbound
+    /// peers reach this node through a proxy or NAT on another host.
+    pub max_peers_per_host: Option<usize>,
+    /// Seconds a host is refused new inbound connections after one of its connections is
+    /// closed for misbehavior (default 10, `0` = no cooldown). Doubles with each further
+    /// strike up to `misbehavior_cooldown_max_secs`.
+    pub misbehavior_cooldown_secs: Option<u64>,
+    /// Upper bound of the doubling cooldown in seconds (default 600). A host's strikes are
+    /// forgotten once it has gone twice this long without a new one.
+    pub misbehavior_cooldown_max_secs: Option<u64>,
     /// Enable opt-in hybrid PQ TLS 1.3 (`X25519MLKEM768`) transport for P2P mesh links (default: `false`).
     pub pq_tls: bool,
     /// Optional PEM certificate chain path for P2P TLS listener/peer identity.
@@ -1405,6 +1416,9 @@ pub struct ResolvedRunOptions {
     pub p2p_tx_isolated_peers: Vec<String>,
     /// Spring `p2p-keepalive-interval-ms` (always > 0).
     pub p2p_keepalive_interval_ms: u64,
+    /// Per-host limits on inbound P2P connections (`[p2p].max_peers_per_host`,
+    /// `misbehavior_cooldown_secs`, `misbehavior_cooldown_max_secs`).
+    pub p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig,
     /// Spring `vote-threads` (`0` = peer votes are neither accepted nor relayed).
     pub vote_threads: u16,
     pub http_listen: Option<SocketAddr>,
@@ -1855,6 +1869,26 @@ pub fn resolve_run_options(
         .vote_threads
         .or(cfg.node.vote_threads)
         .unwrap_or(default_vote_threads);
+    let admission_defaults = crate::p2p_admission::InboundAdmissionConfig::default();
+    let p2p_inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+        max_peers_per_host: cfg
+            .p2p
+            .max_peers_per_host
+            .unwrap_or(admission_defaults.max_peers_per_host),
+        cooldown: cfg
+            .p2p
+            .misbehavior_cooldown_secs
+            .map_or(admission_defaults.cooldown, Duration::from_secs),
+        cooldown_max: cfg
+            .p2p
+            .misbehavior_cooldown_max_secs
+            .map_or(admission_defaults.cooldown_max, Duration::from_secs),
+        ..admission_defaults
+    };
+    anyhow::ensure!(
+        p2p_inbound_admission.cooldown_max >= p2p_inbound_admission.cooldown,
+        "p2p misbehavior_cooldown_max_secs must not be less than misbehavior_cooldown_secs"
+    );
     // Spring: "p2p-keepalive_interval-ms must be greater than 0".
     anyhow::ensure!(
         p2p_keepalive_interval_ms > 0,
@@ -2178,6 +2212,7 @@ pub fn resolve_run_options(
         p2p_suppress_tx_gossip,
         p2p_tx_isolated_peers,
         p2p_keepalive_interval_ms,
+        p2p_inbound_admission,
         vote_threads,
         http_listen,
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
@@ -3173,6 +3208,63 @@ finality_data_history = false
         )
         .expect_err("0 is rejected, as in Spring");
         assert!(format!("{zero:#}").contains("keepalive"), "{zero:#}");
+    }
+
+    /// The per-host inbound limits default to the listener's own defaults, are read from
+    /// `[p2p]`, accept `0` to switch either limit off, and reject a maximum below the base.
+    #[test]
+    fn p2p_inbound_admission_resolves_from_config() {
+        use crate::p2p_admission::InboundAdmissionConfig;
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            ..RunCliOverrides::default()
+        };
+        let default = resolve_run_options(None, base()).expect("defaults");
+        assert_eq!(
+            default.p2p_inbound_admission,
+            InboundAdmissionConfig::default()
+        );
+        assert_eq!(
+            crate::p2p_server::P2pServerConfig::for_chain(
+                "127.0.0.1:0".parse().unwrap(),
+                Checksum256::default()
+            )
+            .inbound_admission,
+            InboundAdmissionConfig::default()
+        );
+
+        let file = NodeConfigFile::from_toml_str(
+            "[p2p]\nmax_peers_per_host = 32\nmisbehavior_cooldown_secs = 5\nmisbehavior_cooldown_max_secs = 60\n",
+        )
+        .expect("valid config");
+        let from_file = resolve_run_options(Some(file), base()).expect("file values");
+        assert_eq!(
+            from_file.p2p_inbound_admission,
+            InboundAdmissionConfig {
+                max_peers_per_host: 32,
+                cooldown: Duration::from_secs(5),
+                cooldown_max: Duration::from_secs(60),
+                limit_loopback: false,
+            }
+        );
+
+        let off = NodeConfigFile::from_toml_str(
+            "[p2p]\nmax_peers_per_host = 0\nmisbehavior_cooldown_secs = 0\n",
+        )
+        .expect("valid config");
+        let off = resolve_run_options(Some(off), base()).expect("zero switches a limit off");
+        assert_eq!(off.p2p_inbound_admission.max_peers_per_host, 0);
+        assert!(off.p2p_inbound_admission.cooldown.is_zero());
+
+        let inverted = NodeConfigFile::from_toml_str(
+            "[p2p]\nmisbehavior_cooldown_secs = 120\nmisbehavior_cooldown_max_secs = 60\n",
+        )
+        .expect("valid config");
+        let err = resolve_run_options(Some(inverted), base()).expect_err("max below base");
+        assert!(
+            format!("{err:#}").contains("misbehavior_cooldown"),
+            "{err:#}"
+        );
     }
 
     /// PRR-046 / Issue #1: Spring's `vote-threads` is configurable from `[node]` and the CLI

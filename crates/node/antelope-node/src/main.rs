@@ -2239,6 +2239,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         sync_batch_size: opts.sync_batch_size,
         contracts_console: opts.contracts_console,
         p2p_keepalive_interval: Duration::from_millis(opts.p2p_keepalive_interval_ms),
+        p2p_inbound_admission: opts.p2p_inbound_admission,
         vote_threads: usize::from(opts.vote_threads),
     };
 

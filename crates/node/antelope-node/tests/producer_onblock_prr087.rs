@@ -633,6 +633,7 @@ fn runtime_cfg(fx: &Fixture, data_dir: PathBuf, monitor: bool) -> NodeRuntimeCon
         sync_batch_size: 32,
         contracts_console: false,
         p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        p2p_inbound_admission: antelope_node::p2p_admission::InboundAdmissionConfig::default(),
         vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     }
 }
