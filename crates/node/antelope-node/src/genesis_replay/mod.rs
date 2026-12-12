@@ -536,7 +536,7 @@ mod tests {
                 live_segments.join(format!("ship-1-90.{ext}")),
             )?;
         }
-        let ship = ShipDiskStore::open_with_options(&live, options)?;
+        let ship = ShipDiskStore::open_with_options(&live, options.clone())?;
         assert!(ship.initial_state().is_none());
         assert!(manifest.is_file() && sidecar.is_file());
         assert_eq!(ship.trace_block_range(), (1, 101));
@@ -556,6 +556,22 @@ mod tests {
             assert_eq!(actual.deltas, want.deltas);
             assert_eq!(actual.finality_data, want.finality_data);
         }
+        drop(ship);
+
+        // The window starts inside the swapped segment, before the old checkpoint.
+        let ship = ShipDiskStore::open_with_options(
+            &live,
+            ShipDiskStoreOptions {
+                retain_blocks: Some(60),
+                ..options
+            },
+        )?;
+        assert_eq!(ship.first_block_num(), Some(1));
+        assert_eq!(ship.begin_block(), 41);
+        assert_eq!(ship.delta_block_range(), (41, 101));
+        assert!(ship.initial_state().is_none());
+        assert!(manifest.is_file() && sidecar.is_file());
+        assert_eq!(ship.get_block(85)?, expected.get_block(85)?);
         Ok(())
     }
 

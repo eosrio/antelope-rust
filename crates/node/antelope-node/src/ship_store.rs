@@ -3279,6 +3279,29 @@ impl NativeV2ShipStore {
         f(&guard)
     }
 
+    fn genesis_deltas_cover(&self, state: &ShipInitialState) -> Result<bool, ShipStoreError> {
+        self.with_read(|store| {
+            // The physical segment proves the genesis start. Only blocks inside the
+            // retention window are readable, and stream ranges can hide gaps.
+            if store.first_block_num() != Some(1) || state.block_num <= 1 {
+                return Ok(false);
+            }
+            for n in store.begin_block()..=state.block_num {
+                let Some(record) = store.get_ship_block_streams(n, StreamMask::DELTAS)? else {
+                    return Ok(false);
+                };
+                if record.deltas.is_none() {
+                    return Ok(false);
+                }
+                if n == state.block_num {
+                    return Ok(record.block_id == state.block_id
+                        && record.prev_block_id == Some(state.prev_block_id));
+                }
+            }
+            Ok(false)
+        })
+    }
+
     fn refresh_sealed_zidx_cache(&mut self, force: bool) {
         let cur_key = self.with_read(|z| {
             let zs = z.stats();
@@ -5557,20 +5580,8 @@ impl ShipDiskStore {
                     // Replacing the first native-v2 stride can extend history back to
                     // genesis. Serve the regular delta at the old checkpoint, never
                     // the full-state sidecar. Leave both files intact for rollback.
-                    if first == 1
-                        && state.block_num > 1
-                        && matches!(self.backend, ShipBackend::NativeV2(_))
-                        && self.backend().delta_block_range().0 == 1
-                        && let Some(record) = self.backend().get_block_filtered(
-                            state.block_num,
-                            ShipStreamMask {
-                                deltas: true,
-                                ..ShipStreamMask::NONE
-                            },
-                        )?
-                        && record.deltas.is_some()
-                        && record.block_id == state.block_id
-                        && record.prev_block_id == Some(state.prev_block_id)
+                    if let ShipBackend::NativeV2(native) = &self.backend
+                        && native.genesis_deltas_cover(&state)?
                     {
                         tracing::info!(
                             block_num = state.block_num,
@@ -9667,14 +9678,20 @@ mod initial_state_tests {
     }
 
     #[test]
-    fn native_v2_genesis_must_cover_the_same_sidecar_checkpoint() {
-        for (salt, missing_delta) in [(9, None), (7, Some(1)), (7, Some(2))] {
+    fn native_v2_genesis_requires_contiguous_deltas_through_the_sidecar_checkpoint() {
+        const CHECKPOINT: u32 = 85;
+        for (salt, missing_delta) in [
+            (9, None),
+            (7, Some(1)),
+            (7, Some(42)),
+            (7, Some(CHECKPOINT)),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let options = opts(ShipStorageFormat::NativeV2);
             {
                 let mut store =
                     ShipDiskStore::open_with_options(tmp.path(), options.clone()).unwrap();
-                for n in 1..=3 {
+                for n in 1..=CHECKPOINT + 1 {
                     let mut rec = record(n);
                     if missing_delta == Some(n) {
                         rec.deltas = None;
@@ -9684,12 +9701,20 @@ mod initial_state_tests {
                         .unwrap();
                 }
                 store.sync_all().unwrap();
+                if missing_delta == Some(42) {
+                    assert_eq!(store.get_block(1).unwrap(), Some(record(1)));
+                    assert!(store.get_block(42).unwrap().unwrap().deltas.is_none());
+                    assert_eq!(
+                        store.get_block(CHECKPOINT).unwrap(),
+                        Some(record(CHECKPOINT))
+                    );
+                }
             }
             initial_state::write_sidecar(
                 tmp.path(),
-                2,
-                id(2, salt),
-                id(1, 7),
+                CHECKPOINT,
+                id(CHECKPOINT, salt),
+                id(CHECKPOINT - 1, 7),
                 options.chain_id,
                 options.zlib_level,
                 &mut |out| out.write_all(&[0]),
