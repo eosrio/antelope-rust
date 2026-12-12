@@ -2082,13 +2082,24 @@ fn modern_crypto_v2_contract() -> Vec<u8> {
     }
     body.push(0x0b);
     push_section(&mut wasm, 2, &imports);
-    push_section(&mut wasm, 3, &[1, 3]); // apply type
+    finish_crypto_contract(wasm, 3, calls.len() as u8, body, data)
+}
+
+// One apply function immediately after the imports, with a single page of memory.
+fn finish_crypto_contract(
+    mut wasm: Vec<u8>,
+    apply_type: u8,
+    apply_index: u8,
+    body: Vec<u8>,
+    data: Vec<u8>,
+) -> Vec<u8> {
+    push_section(&mut wasm, 3, &[1, apply_type]);
     push_section(&mut wasm, 5, &[1, 1, 1, 1]); // one page
     let mut exports = vec![2];
     push_str(&mut exports, "memory");
     exports.extend([2, 0]);
     push_str(&mut exports, "apply");
-    exports.extend([0, calls.len() as u8]);
+    exports.extend([0, apply_index]);
     push_section(&mut wasm, 7, &exports);
     let mut code = vec![1];
     push_leb_u32(&mut code, body.len() as u32);
@@ -2219,5 +2230,264 @@ fn modern_crypto_v2_requires_activation_and_replays_all_seven_imports() {
                 1
             );
         }
+    }
+}
+
+const RSA_INTRINSIC: &str = "verify_rsa_sha256_sig";
+
+/// Mirror the return-value cases in eosrio/spring v1.2.3-alpha1-wax1-experimental.2
+/// unittests/wax_rsa_tests.cpp. Check results inside Wasm on both production and replay.
+fn rsa_sha256_contract() -> Vec<u8> {
+    // Public-only 1024-bit PKCS#1 v1.5 SHA-256 vectors with the same messages
+    // and exponent 3 as the reference tests. Generated independently with OpenSSL.
+    const MODULUS: &str = concat!(
+        "bb363fe69c83fc9e68b2d16e8f5cf80741ccb86a31226d9a9ffad5c24b15c1f6957842b0f1e0133ea2678942e9ddfa07",
+        "466f738b731f56cc77106b18a39a01ebd5bf594c94c0e822fde70f3a3d7dac10de635e625d314be67d5cfdd5444b6d81",
+        "e1a6e94eea6087b76ac33c36d6961609e53b3bea732f9b0c4efe760fa8452c33",
+    );
+    const SIGNATURE: &str = concat!(
+        "5199eb890a929031ceff4b1094b2aa1dc6efb84a29f89837b6355f08bbe5eaca3777e08ebcf3b5408277090ee927024b",
+        "234030f81cfc392fca22482ea4bfa19633f4af89dd39769226d4c17c3272366ab00c476eed0d86cf201924db3713cac9",
+        "623961cca64a01b66a69def5103bd651ec2e53897d2cdce0cac526b17a10f497",
+    );
+    const MINIMAL_SIGNATURE: &str = concat!(
+        "9463ce303b9e3b1c25261e49df4f49deb92085f889a4f752e45af85b4a836a87dd2bdf6ba0ebbf24b4aa4941dad5feda",
+        "d9ce3c723bdd1d7192ed0fab60b3634b78e007259dbbb7d37ede12fe01f262680d761161047d38dd20236f9b07effa69",
+        "014437e9640c0500f9023b9f581a23adf8061b61121041300aa20f5eaea15d53",
+    );
+
+    // The exact WAX Testnet ORNG invocation in block 419439156. The message is
+    // binary, whereas the signature, exponent and modulus are ASCII hex.
+    const ORNG_MESSAGE_HEX: &str =
+        "89130c5c32819b35f1710fbc0b3362fe153b9c6ad90aaf7bae1c02cb32d71c03";
+    const ORNG_SIGNATURE: &str = concat!(
+        "a3f08ea5d86e65b6db72eed2a69a3c2dab241a7a88fb392ee85327b3644c2e2ff0c4e75a03613790336f420f30e60609",
+        "374270567f85bb17d119061b885ac153fc339c02fe148bf61d93503bb7bbdd44749658cbd39e5a4a6188678b5095c438",
+        "be892676b3617d431787ced290d4985b118a4014a644d9fe89fe41bb6d8e4fedef940105a8082fa7e2de211382cd0f68",
+        "5d34b85d19a92d5e361e4b1a8ad790b7be7c11a06377dd81746be7238b2afde139afc3c36aac26550af97b2f92bfb435",
+        "0a9ab4bd69e5e9f52aef9d7b330d1c700d67d52e60dff617264451cc0b2ba2aee443db61e4dddcf0d19a2bd4a83c2cc2",
+        "cbe64df46d826491315297bd246b9c5e1a3b9b07b50de54f37608722631f3e5693c218767201d02ef4e40e982d8cec89",
+        "8b4d6951f68cacb50b791c9a49aedd20e7f10b3701e14d4f885a0f9b6332e50c9b6451c314352664088e83d191210c2a",
+        "c53989c1ed09f6b9f10b31d1a473042744e665ddef4f58b60703d991d3590a2ce93425a53c38d4d20bfd0dcbb60cebf8",
+        "5a7a079db91ef31b52ee97bfef6f9364bd0ad0afe1152e60224160ab59e8f47146f73aca5675c733e79cb5fa37e0187f",
+        "4393b1ab416245993a6dfed0f8d2ecc60d15b4c858f375762b6bd099824ca2b2513f3a168784f3365e7155a5086e252f",
+        "ef04a7e6fce5a489e90e1746150fd0bb76926343e0defd094d87ecf6176c706c",
+    );
+    const ORNG_MODULUS: &str = concat!(
+        "ae8f5e266dccc5f8809e9c68a0271e7e2199db8159389aa8016dcb47495e5919d348d31dca6acc0238480d8a600286ba",
+        "09028161bf519061a95e0f26ccadb4fab8ecf4fbf8ac7c64b34729dcc217a280184981dd59c0040c47db82b232a4516a",
+        "fbdcb3cc360893e4a8ce03c21282eff12fbc9b34906975041bd984815b17d8dfb0aef5170bf62f16ac2412423af95e55",
+        "7ed598164b65636ec15389be32b348851bdd8810e12c7ec9cc517ef515ddc22d5dceaf026402a6b632f24b392a6e0b04",
+        "7675ca3d2a844deaf7bd8a2a1c7233e5d7d20582e1c3afe8744cbbd32b7db8121a44c4345d1e457446c1662984d018ca",
+        "6c2b0112ab7cfe0356edcc8bb88014ec7cc3e747b90d7ffd44b3e9f8ae9214f62335dd09542f9eefbb6a0e2543f72384",
+        "4733ac1d38690947e4ca808b4e9612b569a1119d0e0aec409baacf2a6636cc1e6ae976c15d5f826eb8ce1d1dfa18e55c",
+        "5bc9942cbc50c45412cd12bf1050707d3580413bdce902063a2fb3ca04500820b22a37c0237853d566efda5c24ffc9eb",
+        "b8e5b1e9e54f42a92fd51785f35c8fee7dfadbe770d36c74b32806f32868b4abe85feeed0e8fcfc662b432e760e1bfc8",
+        "991fd1d54afa8018bbeb5ceed2c22cc765a9b1ba209178168d74aa7c214e6eeb79186a94828409731dff8af4a61a69ff",
+        "0eee2a9044e375afa278858dff38bd55ff32badc3e6b944c6d91b3a8949e943d",
+    );
+
+    // WAX Testnet block 419806003, setrand request 3642.
+    // Transaction 4c0b3d4d987e5e696f9f9efaf035886216264e61a8fad5b25c4b5df679871207.
+    const SETRAND_MESSAGE_HEX: &str =
+        "fc3764d48ba66aac4ac605233453bb9f1dece70d116ef3161fa668168e116abf";
+    const SETRAND_SIGNATURE: &str = concat!(
+        "a0f084a843bf0b7ce20c97b1f968d115661290fc20bbef39d518db680b0861f128da4c86b9f96775d4c22a8d6e309301",
+        "eb21405ff21f515d61493a77467bee5c31869b91b7a8a9c95359390701dfda7f93594ac95453402226b1638cb445aed0",
+        "f86d9dc020c50bb710d009bbbec653f7fc3242ec4711157874979eced603fa1a355af730c14bf32fc52f858cb09045dd",
+        "4f9922f5746bd2c0ec1a26e782a597680dd36070e10a96dae1fedb1e63888df07e2103905ecd02d509b5a70f4bce6d43",
+        "8d02d8a52d53349607e935d960dfcd8dee5a57ef65a884feaef3267b5b4fe3201a2d2ddf8920e51132f8bea65bcc0d20",
+        "8021978ff813a46c3b57d1eec9254090d3a2ac0ab71dfd925bc6d7446e5099a88c9f8b387fecaa802193917a0b843285",
+        "bb0c2d5a6a5e216f76f9d963e68826d77736df7ce2a55e721f903c126ab4bf1e219b4a7308853d8136d5d440bbd638fa",
+        "f42e38050a3ae299a250d978dddc2716a9901e6b9b90c5bddd12f8a1bf44ed03606e615c14b84edc6f2b79e0ab2d93bf",
+        "5d1a84055e049fedc1f651ed252feab7a9fcb9a60b994f132b0a4ca96d2ae888d0949a3cf53e002407255eb046d2994d",
+        "6debcf0d7afff91082cd64a9a732d1d4ff2b7481071c6dde6302542b71dc0c20ebe63d5e74dcbd69faf6826a49e29585",
+        "ba341c4f0bf691ec4dcc7197bae2344fd3972901d72431587596de5cde78988c",
+    );
+
+    let mut wasm = WASM_HEADER.to_vec();
+    let mut types = vec![2];
+    push_func_type(&mut types, &[TY_I32; 8], &[TY_I32]);
+    push_func_type(&mut types, &[TY_I64; 3], &[]);
+    push_section(&mut wasm, 1, &types);
+    let mut imports = vec![1];
+    push_import_func(&mut imports, "env", RSA_INTRINSIC, 0);
+    push_section(&mut wasm, 2, &imports);
+
+    let mut body = vec![0]; // no locals
+    let mut data = vec![0; 64];
+    let mut check =
+        |message: &[u8], signature: &str, exponent: &str, modulus: &str, expected: bool| {
+            for field in [
+                message,
+                signature.as_bytes(),
+                exponent.as_bytes(),
+                modulus.as_bytes(),
+            ] {
+                for arg in [data.len(), field.len()] {
+                    body.push(0x41); // i32.const
+                    push_leb_i32(&mut body, arg as i32);
+                }
+                data.extend_from_slice(field);
+            }
+            // call 0; i32.const expected; i32.ne; if mismatch then unreachable.
+            body.extend([
+                0x10,
+                0,
+                0x41,
+                u8::from(expected),
+                0x47,
+                0x04,
+                0x40,
+                0x00,
+                0x0b,
+            ]);
+        };
+
+    check(b"", "abcd", "abcd", "abcd", false);
+    check(b"abcd", "", "abcd", "abcd", false);
+    check(b"abcd", "abcd", "", "abcd", false);
+    check(b"abcd", "abcd", "abcd", "", false);
+    check(b"foo", "XXXX", "abcd", "abcd", false);
+    check(b"foo", "abcd", "XXXX", "abcd", false);
+    check(b"foo", "abcd", "abcd", "XXXX", false);
+    check(b"message to sign", SIGNATURE, "3", MODULUS, true);
+    check(b"1", MINIMAL_SIGNATURE, "3", MODULUS, true);
+    // Only the three integers go through Boost's NUL-terminated parser.
+    check(b"message to sign", SIGNATURE, "3\0X", MODULUS, true);
+    check(b"message to sign\0X", SIGNATURE, "3", MODULUS, false);
+    check(b"message to sign", SIGNATURE, "0", MODULUS, false);
+    check(
+        b"message to sign",
+        SIGNATURE,
+        "3",
+        &format!("{:0>256}", "1"),
+        false,
+    );
+    for (message, signature) in [
+        (ORNG_MESSAGE_HEX, ORNG_SIGNATURE),
+        (SETRAND_MESSAGE_HEX, SETRAND_SIGNATURE),
+    ] {
+        let mut bytes = hex::decode(message).unwrap();
+        check(&bytes, signature, "10001", ORNG_MODULUS, true);
+        bytes[0] ^= 1;
+        check(&bytes, signature, "10001", ORNG_MODULUS, false);
+    }
+    check(b"message to sign", "A", "A", "B", false);
+    let mut corrupt = SIGNATURE.to_owned();
+    let last = corrupt.pop().unwrap();
+    corrupt.push(if last == '0' { '1' } else { '0' });
+    check(b"message to sign", &corrupt, "3", MODULUS, false);
+
+    // Reach the hex parser with an otherwise valid encoding length as well.
+    check(b"message to sign", SIGNATURE, "X", MODULUS, false);
+    check(
+        b"message to sign",
+        &"X".repeat(SIGNATURE.len()),
+        "3",
+        MODULUS,
+        false,
+    );
+    check(
+        b"message to sign",
+        SIGNATURE,
+        "3",
+        &"X".repeat(MODULUS.len()),
+        false,
+    );
+    body.push(0x0b);
+    finish_crypto_contract(wasm, 1, 1, body, data)
+}
+
+#[test]
+fn rsa_sha256_requires_exact_opt_in_and_replays_spring_and_orng_cases() {
+    let account = n("wax.rsa");
+    let accounts = &[(EOSIO_ACCOUNT, true), (account, false)];
+    let (sk, pk) = deterministic_k1(34);
+    let mut keys = LocalKeyStore::new();
+    keys.insert_block_key(PrivateKey::K1(sk));
+    let deploy = encode_setcode_action(account, 0, 0, &rsa_sha256_contract());
+    // Deploying the same contract must fail without the symbol,
+    // even on a chain that has other custom imports (Alcor).
+    for toml in [
+        VAULTA_TOML,
+        ALCOR_TOML,
+        include_str!("../../../../specs/telos.toml"),
+        include_str!("../../../../specs/telos-testnet.toml"),
+        include_str!("../../../../specs/jungle4.toml"),
+        include_str!("../../../../specs/pq-devnet.toml"),
+    ] {
+        let spec = ChainSpec::from_toml_str(toml).unwrap();
+        let (mut chain, id, slot) = build_controller_with_tier(
+            spec.clone(),
+            ExecutionTier::Wasmi,
+            false,
+            pk.clone(),
+            accounts,
+        );
+        let slot = BlockSlot::new(slot.as_u32() + 1);
+        let tx = make_signed_tx(&spec, slot, 100, id, vec![deploy.clone()], &sk);
+        let err = chain.push_transaction_speculative(&tx, false).unwrap_err();
+        assert!(
+            err.to_string().contains(RSA_INTRINSIC),
+            "unexpected rejection: {err}"
+        );
+    }
+
+    // Add only the import to an otherwise unchanged local chain. Activation
+    // must not depend on the network name, chain ID, or a build flag.
+    let mut spec = ChainSpec::from_toml_str(VAULTA_TOML).unwrap();
+    spec.extensions.custom_intrinsics = vec![RSA_INTRINSIC.to_owned()];
+    for spec in [
+        spec,
+        ChainSpec::from_toml_str(include_str!("../../../../specs/wax.toml")).unwrap(),
+        ChainSpec::from_toml_str(include_str!("../../../../specs/wax-testnet.toml")).unwrap(),
+    ] {
+        assert_eq!(spec.extensions.custom_intrinsics, [RSA_INTRINSIC]);
+        let (mut producer, id, slot) = build_controller_with_tier(
+            spec.clone(),
+            ExecutionTier::Winch,
+            false,
+            pk.clone(),
+            accounts,
+        );
+        let (mut peer, _, _) = build_controller_with_tier(
+            spec.clone(),
+            ExecutionTier::Wasmi,
+            false,
+            pk.clone(),
+            accounts,
+        );
+        let invoke = Action {
+            account,
+            name: n("run"),
+            authorization: vec![PermissionLevel {
+                actor: account,
+                permission: n("active"),
+            }],
+            data: vec![],
+        };
+        let slot = BlockSlot::new(slot.as_u32() + 1);
+        let tx = make_signed_tx(&spec, slot, 100, id, vec![deploy.clone(), invoke], &sk);
+        let request = ProduceBlockRequest {
+            slot,
+            expected_producer: Some(EOSIO_ACCOUNT),
+            qc: None,
+            qc_proof: None,
+            candidate_transactions: vec![tx],
+            additional_protocol_feature_activations: vec![],
+            max_block_cpu_budget_us: None,
+            max_transaction_time_us: Some(200_000),
+            production_deadline: None,
+        };
+        let block = producer.produce_block(request, &keys, None).unwrap();
+        assert!(
+            block.rejected_transactions.is_empty(),
+            "{:?}",
+            block.rejected_transactions
+        );
+        assert_eq!(block.included_trx_ids.len(), 1);
+        let replay = peer.apply_block_detailed(&block.raw_signed_block).unwrap();
+        assert_eq!(replay.outcome.block_id, block.detailed.outcome.block_id);
     }
 }

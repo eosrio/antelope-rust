@@ -52,6 +52,8 @@ pub enum ActivationGate {
     ModernCryptoV1,
     /// Explicit per-chain curve operations, Ed25519 batch verification and BIP-340 alias.
     ModernCryptoV2,
+    /// Legacy RSA PKCS#1 v1.5 extension enabled by ChainSpec custom_intrinsics.
+    RsaSha256Verify,
 }
 
 impl ActivationGate {
@@ -1652,6 +1654,15 @@ pub fn lookup_modern_crypto_v2_intrinsic(name: &str) -> Option<&'static HostIntr
         .find(|meta| meta.name == name)
 }
 
+/// Separate from the fixed Spring table and the two modern crypto profiles.
+pub const RSA_SHA256_VERIFY_INTRINSIC: HostIntrinsic = entry(
+    "verify_rsa_sha256_sig",
+    ActivationGate::RsaSha256Verify,
+    IntrinsicCategory::Crypto,
+    true,
+    false,
+);
+
 pub use antelope_wasm_engine::{
     ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
 };
@@ -1753,13 +1764,21 @@ pub fn lookup_modern_crypto_intrinsic(name: &str) -> Option<&'static HostIntrins
 }
 
 /// Looks up an `env.*` host intrinsic by exact symbol name across the 197 Spring intrinsics,
-/// the post-quantum registry, and both modern crypto registries.
+/// the post-quantum registry, and the runtime-selected crypto extensions.
 #[inline]
 pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
     lookup_intrinsic_id(name)
         .map(lookup_intrinsic_by_id)
-        .or_else(|| lookup_modern_crypto_intrinsic(name))
+        .or_else(|| lookup_crypto_extension(name))
+}
+
+/// Lookup for extensions with no link-time Spring intrinsic ID.
+pub(crate) fn lookup_crypto_extension(name: &str) -> Option<&'static HostIntrinsic> {
+    lookup_modern_crypto_intrinsic(name)
         .or_else(|| lookup_modern_crypto_v2_intrinsic(name))
+        .or_else(|| {
+            (name == RSA_SHA256_VERIFY_INTRINSIC.name).then_some(&RSA_SHA256_VERIFY_INTRINSIC)
+        })
 }
 
 /// Iterates over all `env.*` intrinsics activated by `gate`.
@@ -1769,6 +1788,7 @@ pub fn intrinsics_for_gate(gate: ActivationGate) -> impl Iterator<Item = &'stati
         .chain(PQ_HOST_INTRINSICS.iter())
         .chain(MODERN_CRYPTO_HOST_INTRINSICS.iter())
         .chain(MODERN_CRYPTO_V2_HOST_INTRINSICS.iter())
+        .chain(std::iter::once(&RSA_SHA256_VERIFY_INTRINSIC))
         .filter(move |item| item.gate == gate)
 }
 

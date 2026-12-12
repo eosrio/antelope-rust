@@ -778,6 +778,12 @@ pub const MODERN_CRYPTO_ENV_HOST_SIGNATURES: [HostFnSignature; 3] = [
     ),
 ];
 
+/// Four pointer/length pairs (message, hex signature, hex exponent, hex modulus).
+/// This genesis extension requires its own explicit `custom_intrinsics` entry.
+/// It belongs to neither the Spring table nor the modern profile defaults.
+pub const RSA_SHA256_VERIFY_HOST_SIGNATURE: HostFnSignature =
+    env_sig("verify_rsa_sha256_sig", &[I32; 8], &[I32], FEAT_GENESIS);
+
 /// Host signatures enabled by explicit chain policy on either execution profile.
 /// The point operations write through their final pointer/length pair.
 pub const MODERN_CRYPTO_V2_HOST_SIGNATURES: [HostFnSignature; 7] = [

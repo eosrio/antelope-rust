@@ -16,6 +16,7 @@ pub mod dispatch;
 pub mod memory;
 mod modern_crypto_v2;
 pub mod registry;
+mod rsa_sha256;
 
 use antelope_crypto::CryptoBackend;
 use antelope_primitives::Name;
@@ -33,9 +34,9 @@ pub use registry::{
     ALL_INTRINSIC_IDS, ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT,
     HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT, IntrinsicCategory, IntrinsicId,
     MODERN_CRYPTO_HOST_INTRINSICS, MODERN_CRYPTO_INTRINSIC_COUNT, MODERN_CRYPTO_V2_HOST_INTRINSICS,
-    PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID,
-    feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic,
-    lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
+    PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT, RSA_SHA256_VERIFY_INTRINSIC, TOTAL_INTRINSIC_COUNT,
+    UNKNOWN_INTRINSIC_ID, feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate,
+    lookup_intrinsic, lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
     lookup_modern_crypto_v2_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
 };
 

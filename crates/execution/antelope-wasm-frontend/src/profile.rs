@@ -14,8 +14,9 @@ use crate::rewriter::{
     AntelopeModuleRewriter, CallDepthPolicy, ModuleRewriter, RewrittenModule, SoftFloatPlacement,
 };
 use crate::signatures::{
-    FEAT_GENESIS, HostFnSignature, WasmValType, is_modern_crypto_intrinsic,
-    lookup_modern_crypto_host_signature, lookup_modern_crypto_v2_host_signature,
+    FEAT_GENESIS, HostFnSignature, RSA_SHA256_VERIFY_HOST_SIGNATURE, WasmValType,
+    is_modern_crypto_intrinsic, lookup_modern_crypto_host_signature,
+    lookup_modern_crypto_v2_host_signature,
 };
 use crate::validator::{
     decode_mvp_module_unchecked_host, encode_mvp_module, validate_legacy_module,
@@ -310,6 +311,7 @@ impl ExecutionProfile for ModernProfile {
 
 fn is_allowed_extension_for_profile(profile_id: ProfileId, name: &str) -> bool {
     is_pq_intrinsic(name)
+        || name == RSA_SHA256_VERIFY_HOST_SIGNATURE.name
         || lookup_modern_crypto_v2_host_signature("env", name).is_some()
         || name == "ed25519_verify"
         || (profile_id.is_modern() && is_modern_crypto_intrinsic(name))
@@ -320,6 +322,11 @@ fn lookup_extension_signature_for_profile(
     module: &str,
     name: &str,
 ) -> Option<&'static HostFnSignature> {
+    if module == RSA_SHA256_VERIFY_HOST_SIGNATURE.module
+        && name == RSA_SHA256_VERIFY_HOST_SIGNATURE.name
+    {
+        return Some(&RSA_SHA256_VERIFY_HOST_SIGNATURE);
+    }
     if let Some(sig) = lookup_pq_host_signature(module, name)
         .or_else(|| lookup_modern_crypto_v2_host_signature(module, name))
     {
@@ -567,6 +574,7 @@ impl WasmFrontend {
     /// - Modern Profile `(0, 1)` OR explicit `custom_intrinsics` entries (`"mldsa_verify"`,
     ///   `"lms_verify"`) permit those post-quantum intrinsics with strict `(i32*6) -> i32`
     ///   signature validation.
+    /// - `verify_rsa_sha256_sig` requires explicit per-symbol opt-in for either VM version.
     /// - Modern Crypto V2 always requires an exact entry in `custom_intrinsics`, supplied
     ///   by the chain upon activation or by explicit per-symbol configuration.
     #[allow(clippy::too_many_arguments)]
@@ -1028,6 +1036,65 @@ mod tests {
             ..MvpModule::default()
         };
         encode_mvp_module(&m)
+    }
+
+    #[test]
+    fn rsa_sha256_requires_its_own_chain_opt_in_on_both_profiles() {
+        use crate::signatures::{
+            whitelisted_intrinsics_for_mask, whitelisted_intrinsics_for_modern_mask,
+        };
+
+        let name = "verify_rsa_sha256_sig";
+        let i32s = |n| vec![WasmValType::I32; n];
+        let rsa = (name, i32s(8), i32s(1));
+        let wasm = make_contract(std::slice::from_ref(&rsa));
+        let wrong_arity = make_contract(&[(name, i32s(7), i32s(1))]);
+        let wrong_result = make_contract(&[(name, i32s(8), vec![WasmValType::I64])]);
+        let mixed = make_contract(&[rsa, ("mod_exp", i32s(8), i32s(1))]);
+        let legacy = whitelisted_intrinsics_for_mask(u32::MAX);
+        let modern = whitelisted_intrinsics_for_modern_mask(u32::MAX);
+        assert_eq!(legacy.len(), 197);
+        assert!(!legacy.contains(&name));
+        assert!(!modern.contains(&name));
+
+        let frontend = WasmFrontend::for_wasmi();
+        for profile in [ProfileId::LEGACY, ProfileId::MODERN] {
+            assert!(lookup_extension_signature_for_profile(profile, "other", name).is_none());
+            for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
+                let validate = |bytes: &[u8], wl: &[&str], enabled: &[&str]| {
+                    frontend.validate_and_rewrite_for_profile(
+                        profile,
+                        Checksum256::ZERO,
+                        bytes,
+                        mode,
+                        &WasmConfig::SPRING_DEFAULT,
+                        wl,
+                        enabled,
+                    )
+                };
+                // A stored whitelist, an unrelated chain extension and the entire
+                // modern table must all fail to enable RSA on their own.
+                assert!(validate(&wasm, &[name], &[]).is_err());
+                assert!(validate(&wasm, &[name], &["ed25519_verify", "*"]).is_err());
+                assert!(validate(&wasm, &[name], &modern).is_err());
+                assert!(validate(&wrong_arity, &[name], &[name]).is_err());
+                assert!(validate(&wrong_result, &[name], &[name]).is_err());
+                if mode == ValidationMode::Setcode {
+                    assert!(validate(&wasm, &legacy, &[name]).is_err());
+                    // The surrogate used for validation cannot authorize a real mod_exp.
+                    let err = validate(&mixed, &[name], &[name]).unwrap_err();
+                    assert!(err.to_string().contains("env.mod_exp"));
+                }
+                let rewritten = validate(&wasm, &[name], &[name]).unwrap();
+                let module = decode_mvp_module_unchecked_host(&rewritten.wasm_bytes).unwrap();
+                assert!(
+                    module
+                        .imports
+                        .iter()
+                        .any(|imp| imp.module == "env" && imp.field == name)
+                );
+            }
+        }
     }
 
     #[test]

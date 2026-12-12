@@ -1,0 +1,20 @@
+# WAX Testnet — public consensus chain specification
+
+[network]
+name = "wax-testnet"
+chain_id = "f16b1833c747c43682f4386fca9cbb327929334a762755ebec17f6f23c9b8a12"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+key_types = ["K1", "R1", "WA", "BLS"]
+custom_intrinsics = ["verify_rsa_sha256_sig"]
+custom_features = []

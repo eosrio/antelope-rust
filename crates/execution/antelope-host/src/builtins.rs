@@ -435,7 +435,10 @@ pub fn sha1_bytes<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20], 
 }
 
 #[inline]
-fn sha256_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 32], HostError> {
+pub(crate) fn sha256_checked<B: HostBackend>(
+    data: &[u8],
+    backend: &B,
+) -> Result<[u8; 32], HostError> {
     if data.len() <= HASH_CHECKTIME_CHUNK {
         return Ok(Sha256::digest(data).into());
     }
@@ -1674,7 +1677,7 @@ fn modpow_window4_with_deadline<B: HostBackend>(
 /// for small fast-path inputs and polling `backend.check_deadline()` periodically on large
 /// inputs so a single `mod_exp` host call can never stall a block producer or validator past
 /// its transaction deadline.
-fn modpow_with_deadline<B: HostBackend>(
+pub(crate) fn modpow_with_deadline<B: HostBackend>(
     base: &BigUint,
     exp: &BigUint,
     modulus: &BigUint,

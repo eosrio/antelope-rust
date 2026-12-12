@@ -27,8 +27,8 @@ pub use signatures::{
     FEAT_GET_BLOCK_NUM, FEAT_GET_CODE_HASH, FEAT_GET_SENDER, FEAT_MODERN_CRYPTO_V1,
     FEAT_MODERN_CRYPTO_V2, FEAT_PREACTIVATE, FEAT_SAVANNA, FEAT_WTMSIG_BLOCK_SIGNATURES,
     HostFnSignature, INJECTED_HOST_SIGNATURES, MODERN_CRYPTO_ENV_HOST_SIGNATURES,
-    MODERN_CRYPTO_V2_HOST_SIGNATURES, WasmValType, is_modern_crypto_intrinsic,
-    lookup_host_signature, lookup_modern_crypto_host_signature,
+    MODERN_CRYPTO_V2_HOST_SIGNATURES, RSA_SHA256_VERIFY_HOST_SIGNATURE, WasmValType,
+    is_modern_crypto_intrinsic, lookup_host_signature, lookup_modern_crypto_host_signature,
     lookup_modern_crypto_v2_host_signature, whitelisted_intrinsics_for_mask,
     whitelisted_intrinsics_for_modern_mask,
 };
