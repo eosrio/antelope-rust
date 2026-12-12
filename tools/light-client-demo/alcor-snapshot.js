@@ -36,7 +36,7 @@ async function snapshotJson(fetcher, url, options, limit) {
 }
 
 export async function selectAlcorCheckpoint(startMode, pin, fetcher = fetch) {
-  if (startMode !== "snapshot") return pin;
+  if (startMode !== "snapshot") return { checkpoint: pin };
   const signal = AbortSignal.timeout(10000);
   const [operator, independent] = await Promise.all(
     [SNAPSHOT_RPC, ALCOR_SPRING_RPC].map((base) =>
@@ -64,7 +64,7 @@ export async function selectAlcorCheckpoint(startMode, pin, fetcher = fetch) {
     method: "POST",
     body: JSON.stringify({ block_num_or_id: height }),
   };
-  const [snapshot, block] = await Promise.all([
+  const [snapshot, block, reference] = await Promise.all([
     snapshotJson(
       fetcher,
       SNAPSHOT_RPC + "/get_light_bootstrap",
@@ -77,6 +77,16 @@ export async function selectAlcorCheckpoint(startMode, pin, fetcher = fetch) {
       request,
       4 * 1024 * 1024,
     ),
+    snapshotJson(
+      fetcher,
+      ALCOR_SPRING_RPC + "/get_finalizer_info",
+      { signal },
+      256 * 1024,
+    ).catch(() => {
+      throw new Error(
+        "Could not check finalizer keys with Alcor. Retry or use verified replay.",
+      );
+    }),
   ]);
   if (
     snapshot.chain_id !== pin.chain_id ||
@@ -108,5 +118,67 @@ export async function selectAlcorCheckpoint(startMode, pin, fetcher = fetch) {
       );
     }
   }
-  return snapshot;
+  return {
+    checkpoint: snapshot,
+    reference: reference?.active_finalizer_policy,
+  };
+}
+
+// Compare the policy the WASM verifier actually imported. Its status already
+// formats each binary key as Spring PUB_BLS_ text, including the checksum.
+// Signer bitmaps address members by position, so order matters.
+export function checkSnapshotFinalizers(imported, reference) {
+  const members = imported?.finalizers;
+  if (
+    !Array.isArray(members) ||
+    !members.length ||
+    !Array.isArray(reference?.finalizers) ||
+    !reference.finalizers.length
+  ) {
+    throw new Error("Missing active finalizer keys. Use verified replay.");
+  }
+  if (
+    !Number.isSafeInteger(imported.generation) ||
+    imported.generation !== reference.generation
+  ) {
+    // get_finalizer_info reports the current policy, not one at a requested height.
+    throw new Error(
+      "Finalizer policy generations differ. A rotation may be in progress. Retry or use verified replay.",
+    );
+  }
+  if (
+    members.length !== reference.finalizers.length ||
+    !Number.isSafeInteger(imported.threshold) ||
+    imported.threshold !== reference.threshold
+  ) {
+    throw new Error(
+      "Finalizer count or threshold mismatch with Alcor. Use verified replay.",
+    );
+  }
+  const seen = new Set();
+  for (const [i, member] of members.entries()) {
+    const other = reference.finalizers[i];
+    if (
+      !member?.public_key ||
+      member.public_key !== other?.public_key ||
+      seen.has(member.public_key)
+    ) {
+      throw new Error(
+        "Finalizer key mismatch with Alcor at position " +
+          (i + 1) +
+          ". Use verified replay.",
+      );
+    }
+    seen.add(member.public_key);
+    if (
+      !Number.isSafeInteger(member.weight) ||
+      member.weight !== other.weight ||
+      member.description !== other.description
+    ) {
+      throw new Error(
+        "Finalizer weight or description mismatch with Alcor. Use verified replay.",
+      );
+    }
+  }
+  return { count: members.length, generation: imported.generation };
 }

@@ -93,6 +93,7 @@
             </div>
           </div>
           <small id="pace" hidden></small>
+          <small id="snapshot-check" role="status" hidden></small>
           <div class="sample">
             <button id="change-start" class="text-button">
               Start near live
@@ -229,9 +230,10 @@
       <form method="dialog">
         <h2 id="dialog-title">Start from a recent EOS Rio snapshot?</h2>
         <p id="dialog-text">
-          The browser will trust EOS Rio’s snapshot, check its block ID against
-          Alcor’s public RPC, and verify new headers from there. Blocks between
-          the bundled checkpoint and the snapshot are skipped.
+          The browser checks the block ID and active finalizer keys with Alcor’s
+          public RPC. You still trust EOS Rio for the snapshot state and skip the
+          history before it. If the checks pass, verification starts with the
+          next header.
         </p>
         <div class="settings-actions">
           <button value="cancel" autofocus>Keep verified replay</button

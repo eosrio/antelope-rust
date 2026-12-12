@@ -81,7 +81,7 @@ function phase(now) {
       "loading",
       "Starting verifier",
       snapshotMode
-        ? "Checking EOS Rio’s snapshot against Alcor’s public chain…"
+        ? "Checking the snapshot block and finalizer keys with Alcor…"
         : "Checking the bundled checkpoint…",
     ];
   if (desired === "pause")
@@ -387,6 +387,10 @@ function fail(reason) {
   desired = "pause";
   connected = 0;
   write("remote", "Disconnected");
+  if (snapshotMode && !anchor) {
+    write("remaining", "Snapshot not accepted");
+    document.querySelector(".sample-info").hidden = true;
+  }
   renderPhase();
 }
 
@@ -402,6 +406,14 @@ function receive(data) {
     write("anchor", fmt(anchor.block_num));
     write("anchor-id", anchor.block_id);
     write("start-height", fmt(anchor.block_num));
+    if (anchor.finalizers) {
+      const { count, generation } = anchor.finalizers;
+      write(
+        "snapshot-check",
+        `${count} of ${count} finalizer keys match Alcor · Policy ${generation}`,
+      );
+      el("snapshot-check").hidden = false;
+    }
     renderState(data.status);
     if (snapshotMode && !rpcMode) void refreshSample();
     sendMode();
@@ -650,7 +662,7 @@ if (snapshotMode) {
   write("change-start", "Use verified replay");
   write(
     "trust-description",
-    "You chose to trust the recent EOS Rio snapshot. Its finalized block ID is cross-checked against Alcor. This browser verifies headers after the snapshot.",
+    "The browser checks the finalized block ID and active policy against api.acc.alcor.exchange. EOS Rio supplies the remaining snapshot state. Only headers after the snapshot are verified here.",
   );
   const input = document.createElement("input");
   input.type = "hidden";
