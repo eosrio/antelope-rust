@@ -2915,6 +2915,48 @@ fn prr088_scheduled_transaction_receipt_id_full_state_machine() {
             );
             assert!(env.ctrl.apply_block_detailed(&bad_raw).is_err());
         }
+        // HardFail charges the original authorizer, even after a trapping onerror.
+        // A weight of 1 permits 172800 * 200000 / 1000000 = 34560 us.
+        let state = env.ctrl.state();
+        let limits = state.get_resource_limits(alice.as_u64()).unwrap().unwrap();
+        let before_usage = state.get_resource_usage(alice.as_u64()).unwrap();
+        let before_block = state.get_resource_limits_state().unwrap();
+        let before_gto = state.get_generated_transaction(trx_id.as_bytes()).unwrap();
+        for (cpu_usage_us, cpu_weight, expected) in [
+            (34_561, 1, "account alice CPU"),
+            (200_001, limits.cpu_weight, "block CPU"),
+        ] {
+            env.ctrl
+                .state_mut()
+                .put_resource_limits(&ResourceLimitsRow {
+                    cpu_weight,
+                    ..limits
+                })
+                .unwrap();
+            let forged = build_signed_block_with_scheduled_receipt(
+                &env,
+                slot,
+                trx_id,
+                TransactionReceiptHeader {
+                    status: TransactionStatus::HardFail,
+                    cpu_usage_us,
+                    net_usage_words: VarUint32(0),
+                },
+            );
+            let err = env.ctrl.apply_block_detailed(&forged).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            let state = env.ctrl.state();
+            assert_eq!(
+                state.get_resource_usage(alice.as_u64()).unwrap(),
+                before_usage
+            );
+            assert_eq!(state.get_resource_limits_state().unwrap(), before_block);
+            assert_eq!(
+                state.get_generated_transaction(trx_id.as_bytes()).unwrap(),
+                before_gto
+            );
+        }
+
         let ok_raw = build_signed_block_with_scheduled_receipt(
             &env,
             slot,

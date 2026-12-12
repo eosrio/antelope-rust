@@ -35,6 +35,9 @@ use crate::state_adapter::{
     validate_chain_config_v1,
 };
 
+#[path = "deferred_host.rs"]
+mod deferred_host;
+
 type PermCacheMap = HashMap<(u64, u64), Option<Arc<PermissionRecord>>>;
 type PermLinkCacheMap = HashMap<(u64, u64, u64), Option<Name>>;
 
@@ -526,6 +529,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     pending_block_time_us: i64,
     publication_time_us: i64,
     trx: &'a Transaction,
+    enclosing_transaction_id: Option<Checksum256>,
     context_free_data: &'a [Vec<u8>],
     max_action_return_value_size: u32,
     max_inline_action_size: u32,
@@ -551,6 +555,9 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     inline_actions: Vec<Action>,
     cfa_inline_actions: Vec<Action>,
     scheduled_events: Vec<ScheduledHostEvent>,
+    remaining_net: u64,
+    deferred_net_usage: u64,
+    rejected_deferred_net_usage: Option<u64>,
     ram_deltas: RamDeltaList,
     validate_ram_usage: BTreeSet<Name>,
     proposed_schedule: Option<Vec<ProducerAuthority>>,
@@ -629,6 +636,11 @@ pub struct ApplyHostOutputs {
     /// Chronological interleaved schedule of notifications, CFA inlines, and regular inlines
     /// matching Spring `apply_context::schedule_action` call order (PRR-020).
     pub scheduled_events: Vec<ScheduledHostEvent>,
+    /// Unrounded NET bytes prepaid for retiring transactions created by `send_deferred`.
+    pub deferred_net_usage: u64,
+    /// Attempted cumulative bytes if `send_deferred` hit the transaction's remaining NET.
+    /// Keep this separate from the WASM trap text so block exhaustion cannot be forged.
+    pub rejected_deferred_net_usage: Option<u64>,
     /// Signed RAM deltas emitted by DB mutations in this action.
     pub ram_deltas: RamDeltaList,
     /// Accounts whose RAM quota must be verified at transaction finalize.
@@ -664,6 +676,20 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     #[must_use]
     pub const fn with_speculative_block(mut self, speculative: bool) -> Self {
         self.is_speculative_block = speculative;
+        self
+    }
+
+    /// Supplies the enclosing packed transaction ID for deferred generation contexts.
+    #[must_use]
+    pub const fn with_enclosing_transaction_id(mut self, id: Checksum256) -> Self {
+        self.enclosing_transaction_id = Some(id);
+        self
+    }
+
+    /// Eager NET allowance remaining at entry to this receiver, in unrounded bytes.
+    #[must_use]
+    pub const fn with_remaining_net(mut self, bytes: u64) -> Self {
+        self.remaining_net = bytes;
         self
     }
 
@@ -771,6 +797,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             pending_block_time_us: params.pending_block_time_us,
             publication_time_us: params.publication_time_us,
             trx: params.trx,
+            enclosing_transaction_id: None,
             context_free_data: params.context_free_data,
             max_action_return_value_size: params.max_action_return_value_size,
             max_inline_action_size: params.max_inline_action_size,
@@ -794,6 +821,9 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             inline_actions: Vec::new(),
             cfa_inline_actions: Vec::new(),
             scheduled_events: Vec::new(),
+            remaining_net: u64::MAX,
+            deferred_net_usage: 0,
+            rejected_deferred_net_usage: None,
             ram_deltas: RamDeltaList::new(),
             validate_ram_usage: BTreeSet::new(),
             proposed_schedule: None,
@@ -815,6 +845,8 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             inline_actions: self.inline_actions,
             cfa_inline_actions: self.cfa_inline_actions,
             scheduled_events: self.scheduled_events,
+            deferred_net_usage: self.deferred_net_usage,
+            rejected_deferred_net_usage: self.rejected_deferred_net_usage,
             ram_deltas: self.ram_deltas,
             validate_ram_usage: self.validate_ram_usage,
             proposed_schedule: self.proposed_schedule,
@@ -1480,31 +1512,34 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn send_deferred(
         &mut self,
-        _sender_id: u128,
-        _payer: Name,
-        _serialized_trx: &[u8],
-        _replace_existing: bool,
+        sender_id: u128,
+        payer: Name,
+        serialized_trx: &[u8],
+        replace_existing: bool,
     ) -> Result<(), HostError> {
-        self.require_writable("send_deferred")?;
+        let trx = Transaction::fc_decode(&mut FcReader::new(serialized_trx)).map_err(|e| {
+            HostError::Execution {
+                reason: format!("send_deferred failed to unpack transaction: {e}"),
+            }
+        })?;
         if self
             .features
             .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
         {
             return Ok(());
         }
-        Err(HostError::Execution {
-            reason: "pre-Savanna deferred transaction creation is not supported".into(),
-        })
+        self.require_writable("send_deferred")?;
+        self.schedule_deferred_transaction(sender_id, payer, trx, replace_existing)
     }
 
     fn cancel_deferred(&mut self, sender_id: u128) -> Result<bool, HostError> {
-        self.require_writable("cancel_deferred")?;
         if self
             .features
             .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
         {
             return Ok(false);
         }
+        self.require_writable("cancel_deferred")?;
         let Some(gto) = self
             .state
             .get_generated_transaction_by_sender_id(self.receiver.as_u64(), sender_id)
@@ -1512,11 +1547,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         else {
             return Ok(false);
         };
-        let removed = self
-            .state
+        let mut deltas = StackRamDeltas::new();
+        deltas.push(
+            gto.payer,
+            -(antelope_state::generated_trx_billable_size(gto.packed_trx.len()) as i64),
+        );
+        self.record_stack_ram_deltas(deltas)?;
+        self.state
             .delete_generated_transaction(&gto.trx_id)
-            .map_err(state_err)?;
-        Ok(removed)
+            .map_err(state_err)
     }
 
     fn packed_transaction_bytes(&self) -> Result<Vec<u8>, HostError> {
@@ -3347,7 +3386,7 @@ mod tests {
         }
     }
 
-    fn dummy_params<'a>(
+    pub(super) fn dummy_params<'a>(
         features: &'a FeatureSet,
         act: &'a Action,
         trx: &'a Transaction,
