@@ -42,6 +42,19 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo test --workspace
+      - name: Rotate the block log under a low file descriptor limit
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -eo pipefail
+          testbin=$(cargo test --locked -p antelope-node --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "antelope_node" and .profile.test and .executable != null) | .executable')
+          test -x "$testbin"
+          # Only constrain the test process. Cargo and the linker need more files.
+          (ulimit -Sn 48
+           "$testbin" --test-threads=1 --exact node_runtime::cold_read_tests::saturated_cold_reads_leave_descriptors_and_locks_available_for_rotation
+          ) | tee "$RUNNER_TEMP/cold-reads.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/cold-reads.log"
       - name: Run the documented contract through the local MCP server
         timeout-minutes: 3
         run: |

@@ -1,12 +1,13 @@
 //! Bound descriptor lifetimes across cache misses, rotation and retention.
 
 use crate::block_log::{BlockLog, BlockLogError, PinnedBlock};
+use crate::http_api::{RequestContext, current_request_context};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 // Each lookup pins at most a data/index pair, including handles that have
 // already left the bounded sealed-file caches. Leave headroom for writers.
-pub(super) const MAX_READERS: usize = 8;
+pub(crate) const MAX_READERS: usize = 8;
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -52,28 +53,45 @@ impl Drop for Permit<'_> {
 }
 
 impl ColdReads {
-    fn acquire(&self) -> Permit<'_> {
-        let count = self
+    fn acquire(&self, ctx: Option<&RequestContext>) -> Option<Permit<'_>> {
+        let mut count = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut count = self
-            .available
-            .wait_while(count, |n| {
-                let full = *n >= MAX_READERS;
-                #[cfg(test)]
-                if full && let Some(observer) = self.on_wait.get() {
-                    let _ = observer.send(());
+        loop {
+            if ctx.is_some_and(RequestContext::expired) {
+                // A release may have selected this waiter just as it timed out.
+                if *count < MAX_READERS {
+                    self.available.notify_one();
                 }
-                full
-            })
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count += 1;
-        Permit(self)
+                return None;
+            }
+            if *count < MAX_READERS {
+                *count += 1;
+                return Some(Permit(self));
+            }
+            #[cfg(test)]
+            if let Some(observer) = self.on_wait.get() {
+                let _ = observer.send(());
+            }
+            count = if let Some(ctx) = ctx {
+                // Use the original HTTP deadline even after spurious wakeups.
+                let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+                self.available
+                    .wait_timeout(count, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+            } else {
+                self.available
+                    .wait(count)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+        }
     }
 
-    /// Synchronous callers wait *before* taking the log lock. Writers and
-    /// reversible hits never acquire a permit. No slot spans an async yield.
+    /// Wait before taking the log lock. Appends and reversible hits bypass this
+    /// limit. Startup replay and a writer's fork-switch fallback can still read
+    /// finalized blocks here. No slot spans an async yield.
     pub(super) fn lookup<T>(
         &self,
         log: &RwLock<BlockLog>,
@@ -81,13 +99,18 @@ impl ColdReads {
         read: impl FnOnce(PinnedBlock) -> Result<Option<T>, BlockLogError>,
     ) -> Option<T> {
         let (operation, error) = {
-            let _permit = self.acquire();
+            let ctx = current_request_context();
+            let _permit = self.acquire(ctx.as_ref())?;
             // End the guard before reading, decoding, or logging. In particular,
             // matching on log.read() directly would extend it across the match.
-            let pinned = log
+            let guard = log
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pin_block(block_num);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ctx.as_ref().is_some_and(RequestContext::expired) {
+                return None;
+            }
+            let pinned = guard.pin_block(block_num);
+            drop(guard);
             match pinned {
                 Ok(None) => return None,
                 Ok(Some(block)) => match read(block) {
@@ -108,6 +131,18 @@ impl ColdReads {
             tracing::warn!(block_num, operation, suppressed, %error, "finalized block log lookup failed");
         }
         None
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_all(&self) -> impl Drop + '_ {
+        (0..MAX_READERS)
+            .map(|_| self.acquire(None).unwrap())
+            .collect::<Vec<_>>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_count(&self) -> usize {
+        *self.active.lock().unwrap()
     }
 
     #[cfg(test)]

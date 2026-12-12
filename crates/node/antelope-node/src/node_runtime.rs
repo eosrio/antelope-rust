@@ -21,6 +21,7 @@ mod legacy_writer;
 mod light_window;
 mod reversible_cache;
 
+pub(crate) use cold_reads::MAX_READERS as MAX_COLD_READERS;
 use reversible_cache::ReversibleBlockCache;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1385,6 +1386,26 @@ impl RuntimeBlockProvider {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         log.last_block_num().unwrap_or(0)
+    }
+
+    fn signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+        let raw = match lookup {
+            BlockLookup::Num(n) => self.get_raw_block_by_num(n),
+            BlockLookup::Id(id) => self.get_raw_block_by_id(&id),
+        };
+        // The provider trait represents both an expired wait and a miss as None.
+        // Preserve the HTTP deadline error and avoid decoding a late result.
+        if crate::http_api::current_request_context().is_some_and(|ctx| ctx.expired()) {
+            return Err(ApiError::Spring(SpringRpcError::DeadlineException(
+                "block lookup reached the request deadline".into(),
+            )));
+        }
+        let raw = raw.ok_or_else(|| match lookup {
+            BlockLookup::Num(n) => ApiError::UnknownBlock(format!("block #{n} not found")),
+            BlockLookup::Id(id) => ApiError::UnknownBlock(format!("block {id} not found")),
+        })?;
+        SignedBlock::from_fc_bytes(&raw)
+            .map_err(|e| ApiError::Internal(format!("failed decoding stored block: {e}")))
     }
 
     fn block_log_format(&self) -> BlockLogFormat {
@@ -3479,20 +3500,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
-        let raw = match lookup {
-            BlockLookup::Num(n) => self
-                .writer
-                .provider
-                .get_raw_block_by_num(n)
-                .ok_or_else(|| ApiError::UnknownBlock(format!("block #{n} not found")))?,
-            BlockLookup::Id(id) => self
-                .writer
-                .provider
-                .get_raw_block_by_id(&id)
-                .ok_or_else(|| ApiError::UnknownBlock(format!("block {id} not found")))?,
-        };
-        SignedBlock::from_fc_bytes(&raw)
-            .map_err(|e| ApiError::Internal(format!("failed decoding stored block: {e}")))
+        self.writer.provider.signed_block(lookup)
     }
 
     fn get_light_bootstrap(
@@ -15718,8 +15726,9 @@ async fn run_outbound_p2p_session(
             min_blocks_distance(keepalive_interval),
             last_handshake_sent,
             Instant::now(),
-            || sync_server.block_on_fork(&peer_hs.fork_db_head_id).0,
-        );
+            async { sync_server.block_on_fork(&peer_hs.fork_db_head_id).await.0 },
+        )
+        .await;
         for msg in reply.into_sync_messages() {
             // The control queue is empty and far larger than the two messages.
             let _ = ctrl_tx.try_send(OutboundControlMsg::Message(msg));
@@ -16849,8 +16858,9 @@ async fn run_outbound_p2p_session(
                         min_blocks_distance(keepalive_interval),
                         last_handshake_sent,
                         Instant::now(),
-                        || sync_server.block_on_fork(&hs.fork_db_head_id).0,
-                    );
+                        async { sync_server.block_on_fork(&hs.fork_db_head_id).await.0 },
+                    )
+                    .await;
                     let controls = match reply {
                         RehandshakeReply::Nothing => Vec::new(),
                         RehandshakeReply::Handshake => {
@@ -16959,7 +16969,7 @@ async fn run_outbound_p2p_session(
             // routine as the listener. Spring closes a sync source that answers nothing within
             // `resp_expected_period`, so ignoring them would make it drop us every few seconds.
             NetMessage::SyncRequest(sr) => sync_server.sync_request(sr),
-            NetMessage::Request(req) => sync_server.request(&req),
+            NetMessage::Request(req) => sync_server.request(&req).await,
             NetMessage::Notice(notice) => {
                 // Spring announces its head with a catch-up notice: sync from it if it is ahead.
                 if let Some(head) = notice_peer_head(&notice) {
