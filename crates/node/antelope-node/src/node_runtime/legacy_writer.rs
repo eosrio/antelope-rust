@@ -169,7 +169,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             );
         } else {
             self.provider
-                .replace_reversible_branch(head, |height, _| self.follower.canonical(height))?;
+                .replace_reversible_branch(head, |height, _| self.follower.canonical(height));
         }
         self.provider.publish_committed_lib(lib_block_num);
         self.telemetry.record_committed_lib(lib_block_num);
@@ -260,13 +260,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         let provider = &self.provider;
         // Selection can prune losing entries before publish(). Keep the old read
         // view complete until the swap, even while fork_db is being persisted.
-        let _pins = (!known && !linear).then(|| {
-            provider
-                .cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pin_borrowed()
-        });
+        let _pins = (!known && !linear).then(|| provider.pin_reversible_branch());
         let telemetry = &self.telemetry;
         let changed = !known
             && self.follower.push(&block, &raw, &mut |entry, sync| {

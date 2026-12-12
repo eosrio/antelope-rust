@@ -848,10 +848,6 @@ impl TelemetryHub {
         self.record_borrowed_bytes(borrowed);
     }
 
-    pub(crate) fn has_borrowed_blocks(&self) -> bool {
-        self.recent_block_borrowed_bytes.load(Ordering::Relaxed) != 0
-    }
-
     pub(crate) fn record_borrowed_bytes(&self, borrowed: usize) {
         self.recent_block_borrowed_bytes
             .store(borrowed, Ordering::Relaxed);
@@ -4839,6 +4835,11 @@ fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+pub(crate) fn test_hub() -> Arc<TelemetryHub> {
+    TelemetryHub::new(tests::test_init())
 }
 
 #[cfg(test)]

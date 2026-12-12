@@ -267,6 +267,24 @@ mod tests {
     }
 
     #[test]
+    fn log_handoff_retires_the_borrow_even_before_the_next_publication() {
+        let (_dir, provider, mut forks) = provider(1);
+        let hub = crate::monitor::test_hub();
+        record(&provider, &mut forks, head(1, 0), &[1, 2]);
+        provider.record_cache_bytes(&hub);
+        assert_eq!(hub.snapshot(0, 0, 0).recent_block_borrowed_bytes, 2);
+        provider.retire_logged(1, id(2), &hub);
+        assert_eq!(hub.snapshot(0, 0, 0).recent_block_borrowed_bytes, 2);
+        provider
+            .append_finalized_to_log_with_sync(1, id(1), &[1, 2], false)
+            .unwrap();
+        provider.retire_logged(1, id(1), &hub);
+        assert_eq!(hub.snapshot(0, 1, 1).recent_block_borrowed_bytes, 0);
+        assert_eq!(provider.cache.read().unwrap().borrowed_bytes, 0);
+        assert_eq!(provider.get_raw_block_by_num(1), Some(vec![1, 2]));
+    }
+
+    #[test]
     fn four_eight_mib_blocks_fit_then_one_byte_borrows_without_scratch() {
         let (dir, provider, mut forks) = provider(MAX_RECENT_BLOCK_CACHE_BYTES);
         for n in 1..=4 {
@@ -325,17 +343,20 @@ mod tests {
             head_block_id: parent,
             ..head(3, 0)
         };
-        assert!(
+        provider.replace_reversible_branch(next, |n, id| {
+            if n == 2 { None } else { forks.shared_entry(id) }
+        });
+        assert_eq!(provider.head_info().head_block_id, parent);
+        assert_eq!(provider.get_raw_block_by_num(3), Some(vec![13; 2]));
+        assert_eq!(provider.get_raw_block_by_num(2), None);
+        assert_eq!(provider.get_raw_block_by_id(&id(1)), None);
+        assert_eq!(
             provider
-                .replace_reversible_branch(next, |n, id| {
-                    if n == 2 { None } else { forks.shared_entry(id) }
-                })
-                .is_err()
+                .missing_reversible_backing
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
-        assert_eq!(provider.get_raw_block_by_num(2), Some(vec![2; 2]));
-        provider
-            .replace_reversible_branch(next, |_, id| forks.shared_entry(id))
-            .unwrap();
+        provider.replace_reversible_branch(next, |_, id| forks.shared_entry(id));
         for num in 1..=3 {
             assert_eq!(
                 provider.get_raw_block_by_num(num),

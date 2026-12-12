@@ -815,6 +815,7 @@ pub(crate) struct RuntimeBlockProvider {
     topology_arrivals: std::sync::OnceLock<crate::p2p_server::TopologyArrivals>,
     chain_id: Checksum256,
     cache: RwLock<ReversibleBlockCache>,
+    has_borrowed_blocks: AtomicBool,
     missing_reversible_backing: AtomicUsize,
     light_cache: RwLock<LightProofCache>,
     finalized_tip: watch::Sender<u32>,
@@ -872,6 +873,7 @@ impl RuntimeBlockProvider {
             chain_id,
             topology_arrivals: std::sync::OnceLock::new(),
             cache: RwLock::new(ReversibleBlockCache::new(initial_head)),
+            has_borrowed_blocks: AtomicBool::new(false),
             missing_reversible_backing: AtomicUsize::new(0),
             light_cache: RwLock::new(light_cache),
             finalized_tip: watch::channel(initial_head.lib_block_num).0,
@@ -976,11 +978,14 @@ impl RuntimeBlockProvider {
         raw_signed_block: Arc<[u8]>,
         backing: Option<&Arc<ForkDbEntry>>,
     ) {
-        let indexed = self
+        let mut cache = self
             .cache
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(head, raw_signed_block, backing);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let indexed = cache.record(head, raw_signed_block, backing);
+        self.has_borrowed_blocks
+            .store(cache.borrowed_bytes != 0, Ordering::Relaxed);
+        drop(cache);
         if !indexed {
             self.missing_reversible_backing
                 .fetch_add(1, Ordering::Relaxed);
@@ -991,40 +996,53 @@ impl RuntimeBlockProvider {
         self.block_gate.record_accepted(head.head_block_id);
     }
 
-    /// Publish a complete branch, never a temporarily shortened chain between
-    /// two blocks of a switch. Validate the parent walk before taking the lock.
+    fn pin_reversible_branch(&self) -> Vec<reversible_cache::PinnedBlock> {
+        self.cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin_borrowed()
+    }
+
+    /// Walk only the reachable suffix. Snapshot anchors and their ancestors
+    /// need not have payloads in fork_db. A cache miss must neither keep the
+    /// abandoned branch visible nor abort consensus side effects.
     fn replace_reversible_branch<'a>(
         &self,
         head: ChainHeadInfo,
         mut lookup: impl FnMut(u32, &Checksum256) -> Option<&'a Arc<ForkDbEntry>>,
-    ) -> Result<()> {
+    ) {
         let mut rebuilt = ReversibleBlockCache::new(head);
         let mut id = head.head_block_id;
         for n in (head.lib_block_num..head.head_block_num).rev() {
             let height = n + 1;
-            let entry = lookup(height, &id)
+            let Some(entry) = lookup(height, &id)
                 .filter(|entry| entry.block_num == height && entry.block_id == id)
-                .with_context(|| format!("missing canonical fork_db block #{height} {id}"))?;
+            else {
+                self.missing_reversible_backing
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(height, %id, "missing fork_db ancestor; publishing only the reachable reversible suffix");
+                break;
+            };
             rebuilt.borrow_entry(entry);
             id = entry.previous_id;
         }
-        anyhow::ensure!(
-            id == head.lib_block_id,
-            "replacement branch does not connect to published LIB"
-        );
         let mut cache = self
             .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rebuilt.byte_limit = cache.byte_limit;
+        self.has_borrowed_blocks
+            .store(rebuilt.borrowed_bytes != 0, Ordering::Relaxed);
         std::mem::swap(&mut *cache, &mut rebuilt);
         drop(cache);
-        Ok(())
     }
 
     /// Release a borrowed height before its owner is pruned, but only once the
     /// identical canonical block is readable from the log.
     fn retire_logged(&self, height: u32, id: Checksum256, telemetry: &TelemetryHub) {
-        if !telemetry.has_borrowed_blocks() {
+        // All cache mutations run on the same writer. Avoid acquiring the
+        // write lock on every append when there is nothing to retire.
+        if !self.has_borrowed_blocks.load(Ordering::Relaxed) {
             return;
         }
         let mut cache = self
@@ -1032,6 +1050,8 @@ impl RuntimeBlockProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.retire_logged(height, id) {
+            self.has_borrowed_blocks
+                .store(cache.borrowed_bytes != 0, Ordering::Relaxed);
             telemetry.record_borrowed_bytes(cache.borrowed_bytes);
         }
     }
@@ -11954,7 +11974,7 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     } else {
         if at_head {
             ctx.provider
-                .replace_reversible_branch(new_head_info, |_, id| ctx.fork_db.shared_entry(id))?;
+                .replace_reversible_branch(new_head_info, |_, id| ctx.fork_db.shared_entry(id));
         }
         ctx.provider.block_gate.record_accepted(block_id);
     }
@@ -11972,6 +11992,9 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             action_details: detailed.action_details,
         },
     );
+    // The stream watches a high-water mark, not individual events. Readers
+    // drain consecutive headers up to that height. Wake them only after the
+    // winning raw index and all its proof records have been published.
     if at_head {
         ctx.provider.notify_finalized_tip(new_head_info);
     }

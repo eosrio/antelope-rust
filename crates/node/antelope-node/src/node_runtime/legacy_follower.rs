@@ -797,15 +797,23 @@ mod tests {
             };
             provider.replace_reversible_branch(head, |height, _| branch.canonical(height))
         };
-        publish(&follower)?;
-        let pins = provider.cache.read().unwrap().pin_borrowed();
+        publish(&follower);
+        let pins = provider.pin_reversible_branch();
+        let previous_raw = follower.canonical(11).unwrap().raw_signed_block.clone();
         assert_eq!(provider.block_id_for_num(11), Some(old));
         // Height 7 with DPoS LIB 4 beats height 11 with DPoS LIB 3, even though
         // *both* are at or below the trusted database floor.
         assert!(reversible(&mut follower, &voting.next(3 * round, 3)?)?);
         assert_eq!(follower.id(), third.block_id()?);
         assert_eq!(follower.canonical(5).unwrap().block_id, first.block_id()?);
-        publish(&follower)?;
+        // The losing head can still be requested until the new view is
+        // published. Its fork_db owner and the live switch pin both exist.
+        assert_eq!(
+            Arc::strong_count(follower.fork_db.shared_entry(&old).unwrap()),
+            2
+        );
+        assert_eq!(provider.get_raw_block_by_num(11), Some(previous_raw));
+        publish(&follower);
         assert_eq!(provider.get_raw_block_by_num(5), Some(first.to_fc_bytes()?));
         assert_eq!(
             provider.get_raw_block_by_id(&third.block_id()?),
