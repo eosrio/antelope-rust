@@ -1065,6 +1065,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .any(|name| name == "ed25519_verify")
     }
 
+    fn is_rsa_sha256_verify_active(&self) -> bool {
+        self.custom_intrinsics
+            .iter()
+            .any(|allowed| allowed == antelope_wasm_frontend::RSA_SHA256_VERIFY_HOST_SIGNATURE.name)
+    }
+
     fn is_modern_crypto_v2_active(&self, name: &str) -> bool {
         self.features.is_modern_crypto_v2_activated()
             || self.custom_intrinsics.iter().any(|allowed| allowed == name)

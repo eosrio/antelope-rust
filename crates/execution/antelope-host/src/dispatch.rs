@@ -16,7 +16,7 @@ use crate::builtins::{
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
 use crate::registry::{
     FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
-    lookup_intrinsic_id, lookup_modern_crypto_intrinsic, lookup_modern_crypto_v2_intrinsic,
+    lookup_crypto_extension, lookup_intrinsic_id,
 };
 
 /// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
@@ -85,10 +85,8 @@ impl<B: HostBackend> HostRuntime<B> {
         if let Some(id) = lookup_intrinsic_id(symbol) {
             return self.dispatch_id(id, args, linear_memory);
         }
-        if let Some(meta) = lookup_modern_crypto_intrinsic(symbol)
-            .or_else(|| lookup_modern_crypto_v2_intrinsic(symbol))
-        {
-            return self.dispatch_modern_crypto(meta, args, linear_memory);
+        if let Some(meta) = lookup_crypto_extension(symbol) {
+            return self.dispatch_crypto_extension(meta, args, linear_memory);
         }
         Err(HostError::UnknownIntrinsic {
             symbol: symbol.to_owned(),
@@ -96,7 +94,7 @@ impl<B: HostBackend> HostRuntime<B> {
     }
 
     #[inline(never)]
-    fn dispatch_modern_crypto(
+    fn dispatch_crypto_extension(
         &mut self,
         meta: &'static HostIntrinsic,
         args: &[u64],
@@ -110,14 +108,15 @@ impl<B: HostBackend> HostRuntime<B> {
         // Precondition 2: enforce activation gate (`ed25519_verify` may be enabled standalone
         // via chain-spec genesis `custom_intrinsics`, e.g. Alcor Testnet, without exposing
         // `schnorr_bip340_verify` or `p256_verify`).
-        let v2 = meta.gate == crate::ActivationGate::ModernCryptoV2;
-        let gate_active = if v2 {
-            self.backend.is_modern_crypto_v2_active(meta.name)
-        } else if meta.name == "ed25519_verify" {
-            self.modern_crypto_v1_override
-                .unwrap_or_else(|| self.backend.is_ed25519_verify_active())
-        } else {
-            self.is_modern_crypto_v1_active()
+        use crate::ActivationGate;
+        let gate_active = match meta.gate {
+            ActivationGate::RsaSha256Verify => self.backend.is_rsa_sha256_verify_active(),
+            ActivationGate::ModernCryptoV2 => self.backend.is_modern_crypto_v2_active(meta.name),
+            ActivationGate::ModernCryptoV1 if meta.name == "ed25519_verify" => self
+                .modern_crypto_v1_override
+                .unwrap_or_else(|| self.backend.is_ed25519_verify_active()),
+            ActivationGate::ModernCryptoV1 => self.is_modern_crypto_v1_active(),
+            _ => false,
         };
         if !gate_active {
             return Err(HostError::FeatureGateInactive {
@@ -147,7 +146,10 @@ impl<B: HostBackend> HostRuntime<B> {
             ),
             None => (LinearMemoryView::no_memory(), &mut []),
         };
-        if v2 {
+        if meta.gate == ActivationGate::RsaSha256Verify {
+            return crate::rsa_sha256::dispatch(args, mem, view, &mut self.backend).map(Some);
+        }
+        if meta.gate == ActivationGate::ModernCryptoV2 {
             return crate::modern_crypto_v2::dispatch(meta.name, args, mem, view, &self.backend)
                 .map(Some);
         }

@@ -39,3 +39,5 @@ custom_features = []
 | `telos.toml` | Telos Mainnet | 500 ms | 12 | `2000-01-01` | Savanna active (`teloszero-core`) |
 | `jungle4.toml` | Jungle4 Public Testnet | 500 ms | 12 | `2000-01-01` | Public Savanna testing & upgrade drills |
 | `alcor-testnet.toml` | Alcor Testnet | 200 ms | 30 | `2025-01-01` | Non-500 ms fork: `EM`/`ED` keys, priority actions |
+| `wax.toml` | WAX Mainnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
+| `wax-testnet.toml` | WAX Testnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |

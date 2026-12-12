@@ -237,6 +237,11 @@ pub trait HostBackend {
         false
     }
 
+    /// RSA verification is available only through an exact per-chain opt-in.
+    fn is_rsa_sha256_verify_active(&self) -> bool {
+        false
+    }
+
     /// V2 is an independent, exact symbol allowlist. A v1 opt-in never grants v2.
     fn is_modern_crypto_v2_active(&self, _name: &str) -> bool {
         false
@@ -752,6 +757,7 @@ pub struct InMemoryHostBackend {
     pub is_speculative_block: bool,
     pub modern_crypto_v1_active: bool,
     pub modern_crypto_v2_active: bool,
+    pub rsa_sha256_verify_active: bool,
     pub privileged_receiver: bool,
     pub capture_console: bool,
     pub console: String,
@@ -795,6 +801,7 @@ impl InMemoryHostBackend {
             is_speculative_block: false,
             modern_crypto_v1_active: false,
             modern_crypto_v2_active: false,
+            rsa_sha256_verify_active: false,
             privileged_receiver: false,
             capture_console: true,
             console: String::new(),
@@ -878,6 +885,10 @@ impl HostBackend for InMemoryHostBackend {
 
     fn is_modern_crypto_v2_active(&self, _name: &str) -> bool {
         self.modern_crypto_v2_active
+    }
+
+    fn is_rsa_sha256_verify_active(&self) -> bool {
+        self.rsa_sha256_verify_active
     }
 
     fn is_privileged_receiver(&self) -> bool {

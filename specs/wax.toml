@@ -1,0 +1,20 @@
+# WAX Mainnet — public consensus chain specification
+
+[network]
+name = "wax"
+chain_id = "1064487b3cd1a897ce03ae5b6a865651747e2e152090f99c1d19d44e01aea5a4"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+key_types = ["K1", "R1", "WA", "BLS"]
+custom_intrinsics = ["verify_rsa_sha256_sig"]
+custom_features = []
