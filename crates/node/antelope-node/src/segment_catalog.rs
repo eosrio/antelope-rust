@@ -448,6 +448,34 @@ pub(crate) fn retire_moved_file(src: &Path) -> io::Result<()> {
     fs::remove_file(src)
 }
 
+/// Only call under the store's writer lock. A crash between rename and
+/// unlink can leave files in either the active or retained directory.
+#[cfg(windows)]
+pub(crate) fn cleanup_retired_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, seq)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(".tmp.retired."))
+            .and_then(|s| s.split_once('.'))
+        else {
+            continue;
+        };
+        if !pid.is_empty()
+            && pid.bytes().all(|b| b.is_ascii_digit())
+            && !seq.is_empty()
+            && seq.bytes().all(|b| b.is_ascii_digit())
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            tracing::warn!(path = %entry.path().display(), %error, "could not remove retired segment");
+        }
+    }
+}
+
 /// Resolves a relative or absolute catalog subdirectory against `base_dir`.
 ///
 /// An empty path (`""`) resolves to `base_dir` (matching Spring `blocks-dir` default

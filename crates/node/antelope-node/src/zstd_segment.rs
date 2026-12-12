@@ -4753,8 +4753,24 @@ fn install_tip_wal(synced: &Path, wal: &Path) -> io::Result<()> {
 fn replace_pinned_block_wal(synced: &Path, wal: &Path) -> io::Result<()> {
     let previous = wal.with_extension("wal.previous");
     fs::rename(wal, &previous)?;
-    fs::rename(synced, wal)?;
-    crate::segment_catalog::retire_moved_file(&previous)
+    if let Err(install_error) = fs::rename(synced, wal) {
+        // Preserve the canonical name for read-only tools and older builds.
+        // If rollback also fails, startup can still restore the marker.
+        if let Err(restore_error) = fs::rename(&previous, wal) {
+            tracing::error!(path = %previous.display(), %restore_error, "failed restoring the previous block WAL");
+        }
+        return Err(install_error);
+    }
+    retire_previous_wal(&previous);
+    Ok(())
+}
+
+// The synced replacement is already authoritative. A backup tool can hold
+// the old generation without delete sharing; retry cleanup on writable open.
+fn retire_previous_wal(previous: &Path) {
+    if let Err(error) = crate::segment_catalog::retire_moved_file(previous) {
+        tracing::warn!(path = %previous.display(), %error, "could not retire superseded block WAL");
+    }
 }
 
 /// A restored generation goes through normal committed-prefix reconciliation.
@@ -4772,7 +4788,7 @@ fn recover_block_wal_handoff(wal: &Path, read_only: bool) -> Result<(), ZstdSegm
         }
         fs::rename(previous, wal)?;
     } else if !read_only {
-        crate::segment_catalog::retire_moved_file(&previous)?;
+        retire_previous_wal(&previous);
     }
     Ok(())
 }
@@ -7388,6 +7404,51 @@ mod tests {
                 Some(vec![9])
             );
         }
+    }
+
+    #[test]
+    fn failed_wal_handoff_restores_the_original_name() {
+        let tmp = TempDir::new().unwrap();
+        let wal = tmp.path().join("blocks_tip.wal");
+        fs::write(&wal, b"live tail").unwrap();
+        let error = replace_pinned_block_wal(&tmp.path().join("missing"), &wal).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read(&wal).unwrap(), b"live tail");
+        assert!(!wal.with_extension("wal.previous").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wal_handoff_keeps_installed_tail_when_previous_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempDir::new().unwrap();
+        let cfg = ZstdSegmentConfig::blocks_default();
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        store
+            .append_block(1, fake_block_id(1, 7), &[1], true)
+            .unwrap();
+        let previous = store.tip_wal_path.with_extension("wal.previous");
+        fs::copy(&store.tip_wal_path, &previous).unwrap();
+        store
+            .append_block(2, fake_block_id(2, 7), &[2], true)
+            .unwrap();
+        drop(store);
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&previous)
+            .unwrap();
+        retire_previous_wal(&previous);
+        let mut live = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        assert!(previous.exists());
+        assert_eq!(live.get_raw_block_by_num(2).unwrap(), Some(vec![2]));
+        live.append_block(3, fake_block_id(3, 7), &[3], true)
+            .unwrap();
+        drop(live);
+        drop(held);
+        let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert!(!previous.exists());
+        assert_eq!(reopened.get_raw_block_by_num(3).unwrap(), Some(vec![3]));
     }
 
     #[test]

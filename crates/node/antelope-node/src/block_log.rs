@@ -2689,7 +2689,10 @@ fn has_rotated_segments(dir: &Path, ext: &str) -> Result<bool, BlockLogError> {
 }
 
 fn has_native_v2_files(dir: &Path, retained_dir: Option<&Path>) -> Result<bool, BlockLogError> {
-    if dir.join("blocks_active.zblk").is_file() || dir.join("blocks_tip.wal").is_file() {
+    if dir.join("blocks_active.zblk").is_file()
+        || dir.join("blocks_tip.wal").is_file()
+        || dir.join("blocks_tip.wal.previous").is_file()
+    {
         return Ok(true);
     }
     if has_rotated_segments(dir, "zblk")? {
@@ -2947,9 +2950,12 @@ pub fn repair_block_log(
 
     let candidates: &[&str] = match detected {
         BlockLogFormat::NativeV1 | BlockLogFormat::Spring => &["blocks.log", "blocks.index"],
-        BlockLogFormat::NativeV2 | BlockLogFormat::Hybrid => {
-            &["blocks_active.zblk", "blocks_active.zidx", "blocks_tip.wal"]
-        }
+        BlockLogFormat::NativeV2 | BlockLogFormat::Hybrid => &[
+            "blocks_active.zblk",
+            "blocks_active.zidx",
+            "blocks_tip.wal",
+            "blocks_tip.wal.previous",
+        ],
         BlockLogFormat::Auto => unreachable!("detect_on_disk_format never returns Auto"),
     };
 
@@ -4692,6 +4698,28 @@ mod prr057_tests {
         assert_eq!(log.last_block_num(), Some(2));
         assert_eq!(log.get_raw_block_by_num(2).unwrap(), Some(payload(2, LEN)));
         log.append_raw(3, id(3), &payload(3, 64)).unwrap();
+    }
+
+    #[test]
+    fn repair_backs_up_previous_wal_before_restoring_the_only_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("blocks");
+        let mut log = BlockLog::open_with_config(&dir, BlockLogConfig::native_v2()).unwrap();
+        log.append_raw(1, id(1), &[42]).unwrap();
+        drop(log);
+        let previous = "blocks_tip.wal.previous";
+        fs::rename(dir.join("blocks_tip.wal"), dir.join(previous)).unwrap();
+        let before = fs::read(dir.join(previous)).unwrap();
+        let report = repair_block_log(&BlockLogRepairOptions::new(&dir)).unwrap();
+        assert_eq!(fs::read(report.backup_dir.join(previous)).unwrap(), before);
+        assert_eq!(report.last_block_num, Some(1));
+        assert_eq!(
+            BlockLog::open(&dir)
+                .unwrap()
+                .get_raw_block_by_num(1)
+                .unwrap(),
+            Some(vec![42])
+        );
     }
 
     #[test]
