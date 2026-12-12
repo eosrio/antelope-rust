@@ -537,6 +537,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     cached_num_supported_key_types: Option<u32>,
     ed25519_verify_enabled: bool,
+    custom_intrinsics: &'a [String],
     // Pending `set_resource_limits` overrides (deferred to `finish_block` totals, PRR-002):
     tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
     block_pending_limits: Option<&'a BTreeMap<u64, ResourceLimitsRow>>,
@@ -733,6 +734,13 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Borrow the chain's explicit per-symbol allowlist for runtime dispatch, including
+    /// previously cached modules. No V2 symbol is enabled by the VM version alone.
+    pub(crate) const fn with_custom_intrinsics(mut self, names: &'a [String]) -> Self {
+        self.custom_intrinsics = names;
+        self
+    }
+
     /// Returns `true` iff executing inside a speculative block.
     #[must_use]
     pub const fn is_speculative_block(&self) -> bool {
@@ -774,6 +782,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             cancel_flag: None,
             cached_num_supported_key_types: None,
             ed25519_verify_enabled: false,
+            custom_intrinsics: &[],
             tx_pending_limits: None,
             block_pending_limits: None,
             local_pending_limits: BTreeMap::new(),
@@ -1048,7 +1057,17 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn is_ed25519_verify_active(&self) -> bool {
-        self.ed25519_verify_enabled || self.is_modern_crypto_v1_active()
+        self.ed25519_verify_enabled
+            || self.is_modern_crypto_v1_active()
+            || self
+                .custom_intrinsics
+                .iter()
+                .any(|name| name == "ed25519_verify")
+    }
+
+    fn is_modern_crypto_v2_active(&self, name: &str) -> bool {
+        self.features.is_modern_crypto_v2_activated()
+            || self.custom_intrinsics.iter().any(|allowed| allowed == name)
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {

@@ -1509,6 +1509,13 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
             if let Some(feature) = ProtocolFeature::from_default_digest(digest) {
                 wasm_mask |= feature.wasm_mask_bit();
                 match feature {
+                    ProtocolFeature::ModernCryptoV2
+                        if features.has_custom_feature(
+                            crate::features::MODERN_CRYPTO_V2_CUSTOM_FEATURE,
+                        ) =>
+                    {
+                        add_modern_crypto_v2_intrinsics(&mut ps.whitelisted_intrinsics);
+                    }
                     ProtocolFeature::WebauthnKey => {
                         ps.num_supported_key_types = ps.num_supported_key_types.max(3);
                     }
@@ -1591,6 +1598,12 @@ fn remove_all_deferred_transactions<B: FinalizedBackend>(
     Ok(())
 }
 
+fn add_modern_crypto_v2_intrinsics(whitelisted: &mut Vec<String>) {
+    for sig in &antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
+        add_whitelisted_intrinsic_preserving_defaults(whitelisted, sig.name);
+    }
+}
+
 fn add_whitelisted_intrinsic_preserving_defaults(whitelisted: &mut Vec<String>, intrinsic: &str) {
     if whitelisted.is_empty() {
         whitelisted.extend(
@@ -1634,6 +1647,9 @@ pub fn apply_protocol_feature_activations<B: FinalizedBackend>(
                     feature_digest: raw,
                     activation_block_num: block_num,
                 });
+        }
+        if *digest == crate::features::ProtocolFeature::ModernCryptoV2.default_digest() {
+            add_modern_crypto_v2_intrinsics(&mut ps.whitelisted_intrinsics);
         }
         if *digest == alcor_mldsa_digest {
             add_whitelisted_intrinsic_preserving_defaults(

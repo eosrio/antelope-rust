@@ -237,6 +237,11 @@ pub trait HostBackend {
         false
     }
 
+    /// V2 is an independent, exact symbol allowlist. A v1 opt-in never grants v2.
+    fn is_modern_crypto_v2_active(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Returns `true` when `env.ed25519_verify` is active for the current action (either via
     /// [`Self::is_modern_crypto_v1_active`] OR via chain-spec genesis `custom_intrinsics`, e.g.
     /// Alcor Testnet). Defaults to [`Self::is_modern_crypto_v1_active`] so non-Alcor chains remain
@@ -746,6 +751,7 @@ pub struct InMemoryHostBackend {
     pub context_free: bool,
     pub is_speculative_block: bool,
     pub modern_crypto_v1_active: bool,
+    pub modern_crypto_v2_active: bool,
     pub privileged_receiver: bool,
     pub capture_console: bool,
     pub console: String,
@@ -788,6 +794,7 @@ impl InMemoryHostBackend {
             context_free: false,
             is_speculative_block: false,
             modern_crypto_v1_active: false,
+            modern_crypto_v2_active: false,
             privileged_receiver: false,
             capture_console: true,
             console: String::new(),
@@ -867,6 +874,10 @@ impl HostBackend for InMemoryHostBackend {
 
     fn is_modern_crypto_v1_active(&self) -> bool {
         self.modern_crypto_v1_active
+    }
+
+    fn is_modern_crypto_v2_active(&self, _name: &str) -> bool {
+        self.modern_crypto_v2_active
     }
 
     fn is_privileged_receiver(&self) -> bool {

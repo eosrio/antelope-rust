@@ -1250,6 +1250,14 @@ fn resolve_activated_features(
             whitelisted.push(custom.clone());
         }
     }
+    // Named and raw genesis digests have already passed the chain-spec gate above.
+    if digests.contains(&ProtocolFeature::ModernCryptoV2.default_digest()) {
+        for sig in &antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
+            if !whitelisted.iter().any(|name| name == sig.name) {
+                whitelisted.push(sig.name.to_owned());
+            }
+        }
+    }
     if alcor_mldsa_enabled
         && digests.contains(&alcor_mldsa_digest)
         && !whitelisted.iter().any(|e| e == "mldsa_verify")
@@ -2022,6 +2030,64 @@ mod tests {
                 default_key_prefix: "EOS".to_owned(),
             },
             extensions: ForkExtensions::default(),
+        }
+    }
+
+    #[test]
+    fn modern_crypto_v2_is_absent_from_shipped_specs_and_requires_explicit_genesis_opt_in() {
+        let v2 = ProtocolFeature::ModernCryptoV2;
+        for (toml, expected) in [
+            (include_str!("../../../../specs/vaulta.toml"), 197),
+            (include_str!("../../../../specs/telos.toml"), 197),
+            (include_str!("../../../../specs/telos-testnet.toml"), 197),
+            (include_str!("../../../../specs/jungle4.toml"), 197),
+            (include_str!("../../../../specs/alcor-testnet.toml"), 198),
+        ] {
+            let spec = ChainSpec::from_toml_str(toml).unwrap();
+            let (features, names, _) = resolve_activated_features(None, &spec).unwrap();
+            assert_eq!(names.len(), expected);
+            assert!(!features.contains(&v2.default_digest()));
+            assert!(
+                names
+                    .iter()
+                    .all(|name| antelope_host::lookup_modern_crypto_v2_intrinsic(name).is_none())
+            );
+        }
+        let mut spec = test_spec();
+        spec.extensions
+            .custom_intrinsics
+            .push("ed25519_point_add".to_owned());
+        let (_, names, _) = resolve_activated_features(None, &spec).unwrap();
+        assert!(names.iter().any(|s| s == "ed25519_point_add"));
+        assert_eq!(names.len(), 198);
+
+        for name in [v2.codename().to_owned(), v2.default_digest().to_string()] {
+            let mut features: Vec<_> = ProtocolFeature::ALL
+                .iter()
+                .map(|f| f.codename().to_owned())
+                .collect();
+            features.push(name);
+            let request = GenesisActivatedFeatures::Explicit(features);
+            assert!(resolve_activated_features(Some(&request), &spec).is_err());
+            let mut registered = spec.clone();
+            registered
+                .extensions
+                .custom_features
+                .push(antelope_chain::MODERN_CRYPTO_V2_CUSTOM_FEATURE.to_owned());
+            assert_eq!(
+                resolve_activated_features(None, &registered)
+                    .unwrap()
+                    .1
+                    .len(),
+                198
+            );
+            let (active, names, _) =
+                resolve_activated_features(Some(&request), &registered).unwrap();
+            assert!(active.contains(&v2.default_digest()));
+            assert_eq!(names.len(), 204);
+            for sig in &antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
+                assert_eq!(names.iter().filter(|n| n.as_str() == sig.name).count(), 1);
+            }
         }
     }
 
