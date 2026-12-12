@@ -3731,7 +3731,7 @@ impl ZstdSegmentStore {
             trace_durability("sync wal tmp");
         }
 
-        match fs::rename(&tmp_path, &self.tip_wal_path) {
+        match install_tip_wal(&tmp_path, &self.tip_wal_path) {
             Ok(()) => {}
             #[cfg(windows)]
             Err(err)
@@ -4728,6 +4728,21 @@ fn open_rw_file(path: &Path) -> Result<File, ZstdSegmentError> {
         .create(true)
         .truncate(false)
         .open(path)?)
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    // One writer thread, one rename. The real fallback and every subsequent
+    // operation still use the filesystem, including on NTFS CI runners.
+    pub(crate) static DENY_NEXT_WAL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn install_tip_wal(synced: &Path, wal: &Path) -> io::Result<()> {
+    #[cfg(all(windows, test))]
+    if DENY_NEXT_WAL_REPLACE.take() {
+        return Err(io::Error::from_raw_os_error(5));
+    }
+    fs::rename(synced, wal)
 }
 
 /// The old generation still contains every record, including any suffix
