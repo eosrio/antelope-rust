@@ -220,6 +220,139 @@ fn cold_reads_reject_corrupt_record_trailers() {
 }
 
 #[test]
+fn sealed_offset_readers_finish_after_spring_unlinks_their_shared_pair() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = make_valid_chain(101, 9, 19);
+    let retained = dir.path().join("retained");
+    let config = BlockLogConfig::spring()
+        .with_chain_id(Checksum256([3; 32]))
+        .with_retained_dir(Some(retained.clone()))
+        .with_stride(4)
+        .with_max_retained_files(Some(1));
+    let provider = &provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+    append(provider, &blocks[..5]);
+    let old = ["blocks-101-104.log", "blocks-101-104.index"].map(|name| retained.join(name));
+    assert!(old.iter().all(|p| p.exists()));
+
+    std::thread::scope(|scope| {
+        let (paused, ready) = mpsc::channel();
+        let mut readers = Vec::new();
+        let mut resumes = Vec::new();
+        for (num, id, _) in &blocks[..4] {
+            let (resume, go) = mpsc::channel();
+            resumes.push(resume);
+            let paused = paused.clone();
+            readers.push(scope.spawn(move || {
+                BEFORE_BLOCK_READ.with(|hook| {
+                    hook.set(Some(Box::new(move || {
+                        paused.send(()).unwrap();
+                        let _ = go.recv();
+                    })));
+                });
+                if num % 2 == 0 {
+                    provider.get_raw_block_by_id(id)
+                } else {
+                    provider.get_raw_block_by_num(*num)
+                }
+            }));
+        }
+        for _ in &readers {
+            ready
+                .recv_timeout(Duration::from_secs(10))
+                .expect("pin old segment");
+        }
+        append(provider, &blocks[5..]);
+        assert!(old.iter().all(|p| !p.exists()));
+        assert_eq!(provider.get_raw_block_by_num(101), None);
+        assert_eq!(provider.get_raw_block_by_id(&blocks[3].1), None);
+        for resume in resumes {
+            resume.send(()).unwrap();
+        }
+        for (reader, (_, _, raw)) in readers.into_iter().zip(&blocks) {
+            assert_eq!(reader.join().unwrap().as_ref(), Some(raw));
+        }
+    });
+    check_block(provider, &blocks[4]);
+    assert_eq!(provider.cold_reads.failures(), (false, 0));
+}
+
+#[test]
+fn unwinding_during_a_pinned_read_returns_the_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider =
+        provider(BlockLog::open_with_config(dir.path(), BlockLogConfig::native_v1()).unwrap());
+    let blocks = make_valid_chain(101, 1, 23);
+    append(&provider, &blocks);
+    BEFORE_BLOCK_READ.with(|hook| hook.set(Some(Box::new(|| panic!("injected read panic")))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        provider.get_raw_block_by_num(101)
+    }));
+    assert!(result.is_err());
+    assert_eq!(provider.cold_reads.active_count(), 0);
+    check_block(&provider, &blocks[0]);
+}
+
+#[test]
+fn http_permit_wait_observes_request_deadline_and_cancellation() {
+    use crate::http_api::{
+        ApiError, BlockLookup, RequestContext, SpringRpcError, enter_request_context,
+    };
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider =
+        &provider(BlockLog::open_with_config(dir.path(), BlockLogConfig::native_v1()).unwrap());
+    let blocks = make_valid_chain(101, 1, 21);
+    append(provider, &blocks);
+    std::thread::scope(|scope| {
+        let holds = provider.cold_reads.hold_all();
+        let (waiting, queued) = mpsc::channel();
+        provider.cold_reads.on_wait.set(waiting).unwrap();
+        let (finished, done) = mpsc::channel();
+        let id = blocks[0].1;
+        scope.spawn(move || {
+            for lookup in [BlockLookup::Num(101), BlockLookup::Id(id)] {
+                let deadline = Instant::now() + Duration::from_millis(50);
+                let _ctx = enter_request_context(RequestContext {
+                    deadline,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                });
+                assert!(matches!(
+                    provider.signed_block(lookup),
+                    Err(ApiError::Spring(SpringRpcError::DeadlineException(_)))
+                ));
+                assert!(Instant::now() >= deadline);
+            }
+            finished.send(()).unwrap();
+        });
+        // Bound the test even if a regression makes acquisition wait forever.
+        queued
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HTTP lookup didn't queue");
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("waiter outlived its deadlines");
+        drop(holds);
+    });
+    {
+        let _ctx = enter_request_context(RequestContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert_eq!(provider.get_raw_block_by_num(101), None);
+        assert_eq!(provider.block_id_for_num(101), None);
+    }
+    assert!(provider.signed_block(BlockLookup::Num(101)).is_ok());
+    assert!(matches!(
+        provider.signed_block(BlockLookup::Num(102)),
+        Err(ApiError::UnknownBlock(_))
+    ));
+    assert_eq!(provider.cold_reads.failures(), (false, 0));
+}
+
+#[test]
 fn saturated_cold_reads_leave_descriptors_and_locks_available_for_rotation() {
     use super::cold_reads::MAX_READERS;
     use std::time::Duration;

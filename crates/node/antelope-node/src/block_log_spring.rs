@@ -276,7 +276,7 @@ pub struct SpringBlockLogConfig {
     pub stride: u32,
     /// Maximum number of retained rotated segments (`None` = unlimited).
     pub max_retained_files: Option<usize>,
-    /// Maximum open read-only segment OS file handles cached simultaneously (default `8`).
+    /// Maximum open read-only segment OS file handles cached simultaneously (default `16`).
     pub fd_cache_cap: usize,
     /// Chain ID used when creating new v3 `blocks.log` files (`first_block_num > 1`) and
     /// verified against existing files when non-zero.
@@ -291,7 +291,7 @@ pub struct SpringBlockLogConfig {
 
 impl SpringBlockLogConfig {
     /// Creates a configuration targeting `dir` with Spring defaults (`retained_dir = ""`,
-    /// `archive_dir = None`, `stride = 1_000_000`, unlimited retained files, `fd_cache_cap = 8`).
+    /// `archive_dir = None`, `stride = 1_000_000`, unlimited retained files, `fd_cache_cap = 16`).
     #[must_use]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -3275,7 +3275,7 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 2. Unlink pruning (`archive_dir = None`) + 110 segments with `stride = 1` proving FD cap <= 8!
+        // 2. Unlink pruning (`archive_dir = None`) + 110 segments with `stride = 1` exercise the default handle limit.
         let tmp_many = tempfile::tempdir().unwrap();
         let many_chain = make_chain(100, 110);
         let mut cfg_many = SpringBlockLogConfig::new(tmp_many.path()).with_chain_id(cid);

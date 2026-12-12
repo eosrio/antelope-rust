@@ -294,6 +294,12 @@ pub struct RequestContext {
     pub cancel: Arc<AtomicBool>,
 }
 
+impl RequestContext {
+    pub(crate) fn expired(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+}
+
 thread_local! {
     static REQUEST_CONTEXT: std::cell::RefCell<Option<RequestContext>> =
         const { std::cell::RefCell::new(None) };

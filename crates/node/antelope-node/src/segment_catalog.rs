@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// Default maximum number of open read-only segment OS file handles cached simultaneously.
-pub const DEFAULT_FD_CACHE_CAP: usize = 8;
+pub const DEFAULT_FD_CACHE_CAP: usize = 16;
 
 /// Exclusive single-writer lock file name created inside writable storage directories.
 pub const ANTELOPE_LOCK_FILE_NAME: &str = ".antelope.lock";
@@ -557,14 +557,14 @@ pub struct SegmentCatalogConfig {
     pub stride: u32,
     /// Maximum number of retained rotated segments (`None` = unlimited).
     pub max_retained_files: Option<usize>,
-    /// Maximum number of open segment OS file handles cached simultaneously (default `8`).
+    /// Maximum number of open segment OS file handles cached simultaneously (default `16`).
     pub fd_cache_cap: usize,
 }
 
 impl SegmentCatalogConfig {
     /// Builds a catalog configuration using Spring `blocks/` defaults (`prefix = "blocks"`,
     /// `log_ext = "log"`, `idx_ext = "index"`, `retained_dir = base_dir`, `archive_dir = None`,
-    /// `stride = 1_000_000`, `max_retained_files = None`, `fd_cache_cap = 8`).
+    /// `stride = 1_000_000`, `max_retained_files = None`, `fd_cache_cap = 16`).
     #[must_use]
     pub fn spring_blocks(base_dir: impl Into<PathBuf>) -> Self {
         let base_dir = base_dir.into();
@@ -1168,9 +1168,10 @@ mod tests {
         }
 
         let cache = LruFdCache::new(DEFAULT_FD_CACHE_CAP);
-        assert_eq!(cache.capacity(), 8);
+        let cap = DEFAULT_FD_CACHE_CAP;
+        assert_eq!(cache.capacity(), cap);
 
-        // Open all 120 files sequentially: cached_handles must NEVER exceed 8!
+        // Open all 120 files sequentially: stay within the configured limit.
         for (i, p) in paths.iter().enumerate() {
             let fh = cache.get_or_open(p).unwrap();
             let mut buf = [0u8; 4];
@@ -1180,20 +1181,20 @@ mod tests {
         }
 
         let st = cache.stats();
-        assert_eq!(st.cached_handles, 8);
+        assert_eq!(st.cached_handles, cap);
         assert_eq!(st.misses, 120);
-        assert_eq!(st.evictions, 112);
+        assert_eq!(st.evictions, (paths.len() - cap) as u64);
 
-        // The 8 most recent paths (112..120) must be warm cache hits.
-        for p in &paths[112..120] {
+        // The most recent paths must be warm cache hits.
+        for p in &paths[paths.len() - cap..] {
             let _ = cache.get_or_open(p).unwrap();
         }
-        assert_eq!(cache.stats().hits, 8);
-        assert_eq!(cache.stats().cached_handles, 8);
+        assert_eq!(cache.stats().hits, cap as u64);
+        assert_eq!(cache.stats().cached_handles, cap);
 
         // Evicting a cached path allows immediate deletion even on Windows.
         assert!(cache.evict_path(&paths[119]));
-        assert_eq!(cache.len(), 7);
+        assert_eq!(cache.len(), cap - 1);
         fs::remove_file(&paths[119]).unwrap();
     }
 

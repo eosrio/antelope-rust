@@ -3460,14 +3460,14 @@ pub(crate) fn handshake_gets_sync_notices(peer: &HandshakeMessage) -> bool {
 ///
 /// The notices go out only when [`handshake_gets_sync_notices`]; the earliest available block
 /// (`known_blocks.ids[1]`) only to a peer at `proto_version_t::block_range` or later.
-pub(crate) fn rehandshake_reply(
+pub(crate) async fn rehandshake_reply(
     ours: ChainHeadInfo,
     peer: &HandshakeMessage,
     earliest_available: u32,
     min_blocks_distance: u32,
     last_handshake_sent: Option<(Checksum256, Instant)>,
     now: Instant,
-    peer_head_on_fork: impl FnOnce() -> bool,
+    peer_head_on_fork: impl std::future::Future<Output = bool>,
 ) -> RehandshakeReply {
     if ours.head_block_id == peer.fork_db_head_id {
         return RehandshakeReply::Nothing;
@@ -3509,7 +3509,7 @@ pub(crate) fn rehandshake_reply(
         );
     }
     if ours.head_block_num >= peer.fork_db_head_num {
-        let request = peer_head_on_fork().then(|| RequestMessage {
+        let request = peer_head_on_fork.await.then(|| RequestMessage {
             req_trx: SelectIds::default(),
             req_blocks: SelectIds {
                 mode: IdListMode::CatchUp,
@@ -3971,6 +3971,27 @@ pub(crate) struct PeerSyncServer {
     task: JoinHandle<()>,
 }
 
+// Queue peers asynchronously *before* submitting synchronous provider work.
+// A dropped connection may leave a blocking job running. Keep its slot in the
+// job until the provider has actually released its files, not in the caller.
+async fn peer_block_lookup<T: Send + 'static>(
+    provider: &Arc<dyn BlockProvider>,
+    read: impl FnOnce(&dyn BlockProvider) -> Option<T> + Send + 'static,
+) -> Option<T> {
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let permit = JOBS.acquire().await.expect("static semaphore never closes");
+    let provider = Arc::clone(provider);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read(provider.as_ref())
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "P2P block lookup worker failed");
+        None
+    })
+}
+
 impl PeerSyncServer {
     /// Spawns the serving task, which sends block (and control) frames into `out`. When a
     /// requested `peer_sync` range cannot be completed, or a `catch_up` request names a block we
@@ -4057,9 +4078,12 @@ impl PeerSyncServer {
                         frame
                     }
                     Some(SyncServeJob::Num(num, gen_seen)) => {
-                        let frame = provider
-                            .get_raw_block_by_num(num)
-                            .and_then(|raw| encode_raw_variant_frame(7, &raw, max_frame_bytes));
+                        let frame = peer_block_lookup(&provider, move |provider| {
+                            provider
+                                .get_raw_block_by_num(num)
+                                .and_then(|raw| encode_raw_variant_frame(7, &raw, max_frame_bytes))
+                        })
+                        .await;
                         let missing = {
                             let mut state = task_shared.state();
                             if state.range_gen != gen_seen {
@@ -4158,14 +4182,14 @@ impl PeerSyncServer {
 
     /// Spring `block_on_fork`: `(on_fork, unknown)` for block `id` against the block we hold at
     /// its number. An unknown block also counts as on a fork, as in Spring.
-    pub(crate) fn block_on_fork(&self, id: &Checksum256) -> (bool, bool) {
+    pub(crate) async fn block_on_fork(&self, id: &Checksum256) -> (bool, bool) {
         let num = antelope_primitives::BlockHeader::num_from_id(id);
-        let mine = self.provider.block_id_for_num(num);
+        let mine = peer_block_lookup(&self.provider, move |p| p.block_id_for_num(num)).await;
         (mine != Some(*id), mine.is_none())
     }
 
     /// Spring `handle_message(request_message)`; see the type docs.
-    pub(crate) fn request(&self, req: &RequestMessage) {
+    pub(crate) async fn request(&self, req: &RequestMessage) {
         if req.req_blocks.ids.len() > 2 {
             tracing::warn!(
                 "P2P    invalid request_message with {} block ids; closing",
@@ -4184,7 +4208,7 @@ impl PeerSyncServer {
                         .last()
                         .copied()
                         .unwrap_or(Checksum256::ZERO);
-                    self.blk_send_branch(&id);
+                    self.blk_send_branch(&id).await;
                 }
                 return;
             }
@@ -4196,7 +4220,8 @@ impl PeerSyncServer {
                         self.blk_send_branch_from_nack_request(
                             &req.req_blocks.ids[0],
                             &req.req_blocks.ids[1],
-                        );
+                        )
+                        .await;
                     }
                 } else {
                     tracing::warn!(
@@ -4225,36 +4250,35 @@ impl PeerSyncServer {
     }
 
     /// Spring `connection::blk_send_branch(msg_head_id)` (`request_message` `catch_up`).
-    fn blk_send_branch(&self, msg_head_id: &Checksum256) {
+    async fn blk_send_branch(&self, msg_head_id: &Checksum256) {
         let head_num = self.provider.head_info().head_block_num;
-        let notify = {
-            let mut state = self.shared.state();
-            if head_num == 0 {
-                state.empty_notice = true;
-                true
-            } else if state.peer_root == 0 {
-                // No handshake yet (Spring: `fork_db_root_id` is null).
-                false
+        let root = self.shared.state().peer_root;
+        let notify = if head_num == 0 {
+            self.shared.state().empty_notice = true;
+            true
+        } else if root == 0 {
+            // No handshake yet (Spring: `fork_db_root_id` is null).
+            false
+        } else {
+            let num = antelope_primitives::BlockHeader::num_from_id(msg_head_id);
+            // Never retain the range mutex while waiting for a disk lookup.
+            let (on_fork, unknown) = if num == 0 {
+                (false, false)
             } else {
-                let root = state.peer_root;
-                let mut msg_head_num = antelope_primitives::BlockHeader::num_from_id(msg_head_id);
-                if msg_head_num == 0 {
-                    state.send_branch(0, root, head_num, PeerSyncType::PeerCatchup)
-                } else {
-                    drop(state);
-                    let (on_fork, unknown) = self.block_on_fork(msg_head_id);
-                    let mut state = self.shared.state();
-                    if unknown {
-                        state.unknown_block = true;
-                        true
-                    } else {
-                        // On a fork: start at the peer's LIB, otherwise after its head.
-                        if on_fork {
-                            msg_head_num = 0;
-                        }
-                        state.send_branch(msg_head_num, root, head_num, PeerSyncType::PeerCatchup)
-                    }
-                }
+                self.block_on_fork(msg_head_id).await
+            };
+            let mut state = self.shared.state();
+            if unknown {
+                state.unknown_block = true;
+                true
+            } else {
+                // On a fork: start at the peer's LIB, otherwise after its head.
+                state.send_branch(
+                    if on_fork { 0 } else { num },
+                    root,
+                    head_num,
+                    PeerSyncType::PeerCatchup,
+                )
             }
         };
         if notify {
@@ -4264,8 +4288,12 @@ impl PeerSyncServer {
 
     /// Spring `connection::blk_send_branch_from_nack_request(msg_head_id, req_id)`
     /// (`request_message` `normal`).
-    fn blk_send_branch_from_nack_request(&self, msg_head_id: &Checksum256, req_id: &Checksum256) {
-        let (on_fork, _) = self.block_on_fork(msg_head_id);
+    async fn blk_send_branch_from_nack_request(
+        &self,
+        msg_head_id: &Checksum256,
+        req_id: &Checksum256,
+    ) {
+        let (on_fork, _) = self.block_on_fork(msg_head_id).await;
         let head = self.provider.head_info();
         // Spring passes the block before the first one to send (`--n`, unsigned).
         let last = if on_fork {
@@ -5082,8 +5110,9 @@ async fn handle_peer_connection(
                             min_blocks_distance(config.keepalive_interval),
                             last_handshake_sent,
                             Instant::now(),
-                            || sync_server.block_on_fork(&hs.fork_db_head_id).0,
+                            async { sync_server.block_on_fork(&hs.fork_db_head_id).await.0 },
                         )
+                        .await
                     } else {
                         RehandshakeReply::Nothing
                     };
@@ -5270,8 +5299,9 @@ async fn handle_peer_connection(
                             min_blocks_distance(config.keepalive_interval),
                             last_handshake_sent,
                             Instant::now(),
-                            || sync_server.block_on_fork(&hs.fork_db_head_id).0,
+                            async { sync_server.block_on_fork(&hs.fork_db_head_id).await.0 },
                         )
+                        .await
                         .into_sync_messages();
                         let mut send_failed = false;
                         for msg in &messages {
@@ -5339,7 +5369,7 @@ async fn handle_peer_connection(
                 break;
             }
             NetMessage::SyncRequest(sr) => sync_server.sync_request(sr),
-            NetMessage::Request(req) => sync_server.request(&req),
+            NetMessage::Request(req) => sync_server.request(&req).await,
             NetMessage::Notice(notice) => {
                 if let Some(head) = notice_peer_head(&notice) {
                     peer_control.note_peer_ahead(head);
@@ -7820,6 +7850,42 @@ mod prr048_prr049_tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn range_and_fork_lookups_run_off_the_peer_event_loop() {
+        let event_loop = std::thread::current().id();
+        for fork in [false, true] {
+            let (send, called) = tokio::sync::oneshot::channel();
+            let provider = Arc::new(HookedProvider {
+                inner: InMemoryBlockProvider::new(Checksum256::ZERO),
+                on_miss: std::sync::Mutex::new(Some(Box::new(move || {
+                    send.send(std::thread::current().id()).unwrap();
+                }))),
+            });
+            let (out_tx, _out_rx) = PeerQueue::channel(1, DEFAULT_PEER_SYNC_QUEUE_BYTES);
+            let (control, _close_rx) = InboundPeerControl::with_close_receiver();
+            let server = PeerSyncServer::spawn(
+                provider,
+                out_tx,
+                DEFAULT_MAX_FRAME_BYTES,
+                control,
+                Checksum256::ZERO,
+            );
+            if fork {
+                assert_eq!(server.block_on_fork(&numbered_id(1)).await, (true, true));
+            } else {
+                server.sync_request(SyncRequestMessage {
+                    start_block: 1,
+                    end_block: 1,
+                });
+            }
+            let worker = tokio::time::timeout(std::time::Duration::from_secs(5), called)
+                .await
+                .expect("lookup never started")
+                .unwrap();
+            assert_ne!(worker, event_loop);
+        }
+    }
+
     /// PRR-049: the serving task fetches a block without holding the range lock. A peer that
     /// raises the end of the range while the fetch of a missing block is in flight does not
     /// revive the range past that block (Spring serves strictly in order and stops there); a
@@ -7930,8 +7996,10 @@ mod prr048_prr049_tests {
             start_block: 1,
             end_block: 2,
         });
-        server.request(&catch_up(Some(numbered_id(3))));
-        server.request(&nack_request(numbered_id(3), numbered_id(5)));
+        server.request(&catch_up(Some(numbered_id(3)))).await;
+        server
+            .request(&nack_request(numbered_id(3), numbered_id(5)))
+            .await;
         assert!(
             tokio::time::timeout(Duration::from_millis(300), out_rx.recv())
                 .await
@@ -8385,15 +8453,15 @@ mod prr048_prr049_tests {
         // (a) catch_up for the peer's head #5 while ours is #10: #6..=#10, in order.
         let (server, mut out_rx, control, _close) = request_server(chain_id);
         server.set_peer_fork_db_root(3);
-        server.request(&catch_up(Some(numbered_id(5))));
+        server.request(&catch_up(Some(numbered_id(5)))).await;
         assert_served_then_quiet(&mut out_rx, &[6, 7, 8, 9, 10]).await;
         // A catch_up with no id starts after the peer's LIB.
-        server.request(&catch_up(None));
+        server.request(&catch_up(None)).await;
         assert_served_then_quiet(&mut out_rx, &[4, 5, 6, 7, 8, 9, 10]).await;
         // A peer head on another fork (different id at #5): from the peer's LIB too.
         let mut forked = numbered_id(5);
         forked.0[31] = 0xF0;
-        server.request(&catch_up(Some(forked)));
+        server.request(&catch_up(Some(forked))).await;
         assert_served_then_quiet(&mut out_rx, &[4, 5, 6, 7, 8, 9, 10]).await;
         assert!(!control.is_closing());
 
@@ -8401,18 +8469,22 @@ mod prr048_prr049_tests {
         // `blk_send_branch_from_nack_request(ids[0], ids[1])`, whose parameters are
         // `(msg_head_id, req_id)`: the fork check runs on `ids[0]` and the range starts at the
         // number of `ids[1]`. [#7 on our branch, #9]: #9..=#10.
-        server.request(&nack_request(numbered_id(7), numbered_id(9)));
+        server
+            .request(&nack_request(numbered_id(7), numbered_id(9)))
+            .await;
         assert_served_then_quiet(&mut out_rx, &[9, 10]).await;
         // [#7 not on our branch, #9]: from our LIB #2 (Spring treats an unknown or forked
         // `msg_head_id` as on a fork).
         let mut forked7 = numbered_id(7);
         forked7.0[31] = 0xF0;
-        server.request(&nack_request(forked7, numbered_id(9)));
+        server.request(&nack_request(forked7, numbered_id(9))).await;
         assert_served_then_quiet(&mut out_rx, &[2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
-        server.request(&nack_request(
-            Checksum256::from_bytes([0xEE; 32]),
-            numbered_id(9),
-        ));
+        server
+            .request(&nack_request(
+                Checksum256::from_bytes([0xEE; 32]),
+                numbered_id(9),
+            ))
+            .await;
         assert_served_then_quiet(&mut out_rx, &[2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
         assert!(!control.is_closing());
 
@@ -8421,12 +8493,12 @@ mod prr048_prr049_tests {
             start_block: 1,
             end_block: 10,
         });
-        server.request(&catch_up(Some(numbered_id(1))));
+        server.request(&catch_up(Some(numbered_id(1)))).await;
         assert_served_then_quiet(&mut out_rx, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
 
         // Without a handshake root (0), Spring ignores a catch_up.
         let (server, mut out_rx, control, _close) = request_server(chain_id);
-        server.request(&catch_up(Some(numbered_id(5))));
+        server.request(&catch_up(Some(numbered_id(5)))).await;
         assert_served_then_quiet(&mut out_rx, &[]).await;
         assert!(!control.is_closing());
 
@@ -8434,7 +8506,9 @@ mod prr048_prr049_tests {
         let mut unknown = [0u8; 32];
         unknown[..4].copy_from_slice(&15u32.to_be_bytes());
         server.set_peer_fork_db_root(3);
-        server.request(&catch_up(Some(Checksum256::from_bytes(unknown))));
+        server
+            .request(&catch_up(Some(Checksum256::from_bytes(unknown))))
+            .await;
         let msg = NetMessage::decode_payload(&next_served(&mut out_rx).await).unwrap();
         assert!(
             matches!(
@@ -8475,11 +8549,13 @@ mod prr048_prr049_tests {
             Checksum256::ZERO,
         );
         server.set_peer_fork_db_root(1);
-        server.request(&catch_up(Some(numbered_id(3))));
+        server.request(&catch_up(Some(numbered_id(3)))).await;
         assert_served_then_quiet(&mut out_rx, &[4, 5]).await;
         assert!(!control.is_closing(), "a catch-up gap is not a go_away");
         // The connection keeps serving later requests.
-        server.request(&nack_request(numbered_id(8), numbered_id(8)));
+        server
+            .request(&nack_request(numbered_id(8), numbered_id(8)))
+            .await;
         assert_served_then_quiet(&mut out_rx, &[8, 9, 10]).await;
         assert!(!control.is_closing());
 
@@ -8495,7 +8571,7 @@ mod prr048_prr049_tests {
             Checksum256::ZERO,
         );
         server.set_peer_fork_db_root(1);
-        server.request(&catch_up(Some(numbered_id(3))));
+        server.request(&catch_up(Some(numbered_id(3)))).await;
         match NetMessage::decode_payload(&next_served(&mut out_rx).await).unwrap() {
             NetMessage::Notice(notice) => {
                 assert_eq!(notice.known_blocks.mode, IdListMode::Normal);
@@ -8582,7 +8658,7 @@ mod prr048_prr049_tests {
         ] {
             let (server, mut out_rx, control, _close) = request_server(chain_id);
             server.set_peer_fork_db_root(3);
-            server.request(&req);
+            server.request(&req).await;
             assert!(control.is_closing(), "{what}: closed");
             assert_eq!(
                 control.close_cause(),
@@ -8593,7 +8669,9 @@ mod prr048_prr049_tests {
         }
         // Mode none for both, without ids: valid, nothing to do.
         let (server, mut out_rx, control, _close) = request_server(chain_id);
-        server.request(&request_blocks(IdListMode::None, Vec::new()));
+        server
+            .request(&request_blocks(IdListMode::None, Vec::new()))
+            .await;
         assert!(!control.is_closing());
         assert_served_then_quiet(&mut out_rx, &[]).await;
 
@@ -9128,8 +9206,8 @@ mod prr048_prr049_tests {
     }
 
     /// Spring `recv_handshake` cases 0 to 4, on the decision alone.
-    #[test]
-    fn prr048_rehandshake_reply_covers_spring_cases_two_and_four() {
+    #[tokio::test]
+    async fn prr048_rehandshake_reply_covers_spring_cases_two_and_four() {
         let ours = ChainHeadInfo {
             lib_block_num: 100,
             lib_block_id: numbered_id(100),
@@ -9148,8 +9226,8 @@ mod prr048_prr049_tests {
             )
         };
         let now = Instant::now();
-        let reply = |hs: &HandshakeMessage, on_fork: bool| {
-            rehandshake_reply(ours, hs, 7, 10, None, now, || on_fork)
+        let reply = async |hs: &HandshakeMessage, on_fork: bool| {
+            rehandshake_reply(ours, hs, 7, 10, None, now, std::future::ready(on_fork)).await
         };
         let mode = |r: &RehandshakeReply| match r {
             RehandshakeReply::Notice(n, req) => Some((n.known_blocks.mode, req.is_some())),
@@ -9157,23 +9235,24 @@ mod prr048_prr049_tests {
         };
         // Case 2 needs our LIB above the peer's head by more than min_blocks_distance (10).
         assert_eq!(
-            mode(&reply(&peer(0, 89, Checksum256::ZERO), false)),
+            mode(&reply(&peer(0, 89, Checksum256::ZERO), false).await),
             Some((IdListMode::LastIrrCatchUp, false))
         );
         assert_eq!(
-            mode(&reply(&peer(0, 90, Checksum256::ZERO), false)),
+            mode(&reply(&peer(0, 90, Checksum256::ZERO), false).await),
             Some((IdListMode::CatchUp, false))
         );
         // Case 4 with the peer's head on our branch: no request; on a fork: a request.
         assert_eq!(
-            mode(&reply(&peer(100, 110, numbered_id(1110)), false)),
+            mode(&reply(&peer(100, 110, numbered_id(1110)), false).await),
             Some((IdListMode::CatchUp, false))
         );
         assert_eq!(
-            mode(&reply(&peer(100, 105, Checksum256::ZERO), true)),
+            mode(&reply(&peer(100, 105, Checksum256::ZERO), true).await),
             Some((IdListMode::CatchUp, true))
         );
-        let RehandshakeReply::Notice(notice, _) = reply(&peer(0, 5, Checksum256::ZERO), false)
+        let RehandshakeReply::Notice(notice, _) =
+            reply(&peer(0, 5, Checksum256::ZERO), false).await
         else {
             panic!("case 2 sends a notice");
         };
@@ -9184,15 +9263,15 @@ mod prr048_prr049_tests {
         );
         // Case 3 and case 0: nothing; case 1: our handshake.
         assert_eq!(
-            reply(&peer(100, 111, Checksum256::ZERO), true),
+            reply(&peer(100, 111, Checksum256::ZERO), true).await,
             RehandshakeReply::Nothing
         );
         assert_eq!(
-            reply(&peer(100, 110, numbered_id(110)), true),
+            reply(&peer(100, 110, numbered_id(110)), true).await,
             RehandshakeReply::Nothing
         );
         assert_eq!(
-            reply(&peer(111, 120, Checksum256::ZERO), true),
+            reply(&peer(111, 120, Checksum256::ZERO), true).await,
             RehandshakeReply::Handshake
         );
         assert_eq!(min_blocks_distance(DEFAULT_KEEPALIVE_INTERVAL), 10);
@@ -9200,7 +9279,7 @@ mod prr048_prr049_tests {
         // A peer below `block_range` gets no earliest-block id.
         let mut old = peer(0, 5, Checksum256::ZERO);
         old.network_version = crate::p2p::NET_VERSION_BASE + 7;
-        let RehandshakeReply::Notice(notice, _) = reply(&old, false) else {
+        let RehandshakeReply::Notice(notice, _) = reply(&old, false).await else {
             panic!("case 2 sends a notice");
         };
         assert_eq!(notice.known_blocks.ids, vec![numbered_id(110)]);
@@ -9213,12 +9292,15 @@ mod prr048_prr049_tests {
             hs.generation = 1;
             hs
         };
-        assert_eq!(reply(&base_gen1(0, 5), true), RehandshakeReply::Nothing);
         assert_eq!(
-            reply(&base_gen1(100, 105), false),
+            reply(&base_gen1(0, 5), true).await,
             RehandshakeReply::Nothing
         );
-        let RehandshakeReply::Request(request) = reply(&base_gen1(100, 105), true) else {
+        assert_eq!(
+            reply(&base_gen1(100, 105), false).await,
+            RehandshakeReply::Nothing
+        );
+        let RehandshakeReply::Request(request) = reply(&base_gen1(100, 105), true).await else {
             panic!("case 4.1 sends the request alone");
         };
         assert_eq!(request.req_blocks.mode, IdListMode::CatchUp);
@@ -9226,7 +9308,7 @@ mod prr048_prr049_tests {
         let mut base_gen2 = base_gen1(0, 5);
         base_gen2.generation = 2;
         assert!(matches!(
-            reply(&base_gen2, false),
+            reply(&base_gen2, false).await,
             RehandshakeReply::Notice(n, None) if n.known_blocks.ids.len() == 1
         ));
     }
