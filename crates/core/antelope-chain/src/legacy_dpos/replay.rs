@@ -10,7 +10,11 @@ use antelope_primitives::{
 };
 use antelope_state::{ChainState, FinalizedBackend, FinalizedCheckpointV2, types as storage};
 
-use crate::{ChainError, FeatureSet, ProtocolFeature, exec::LegacyBlockExecutor};
+use crate::{
+    ChainError, FeatureSet, ProtocolFeature,
+    exec::{LegacyBlockExecutor, LegacyBlockTraces},
+    ship::{ShipBlockDeltas, build_ship_block_deltas_ordered},
+};
 
 use super::{LegacyDposState, LegacyExecutionContext, LegacyScheduleProposal};
 
@@ -230,6 +234,18 @@ impl LegacyReplayState {
         executor: &mut LegacyBlockExecutor,
         block: &SignedBlock,
     ) -> Result<Self, ChainError> {
+        self.apply_block_with_history(state, executor, block, false)
+            .map(|(next, _, _)| next)
+    }
+
+    /// Return execution traces and optionally collect SHiP deltas before committing the session.
+    pub fn apply_block_with_history<B: FinalizedBackend>(
+        &self,
+        state: &mut ChainState<B>,
+        executor: &mut LegacyBlockExecutor,
+        block: &SignedBlock,
+        emit_deltas: bool,
+    ) -> Result<(Self, LegacyBlockTraces, Option<ShipBlockDeltas>), ChainError> {
         let height = block.block_num();
         if self.is_ready_for_savanna() || block.is_proper_svnn_block() {
             return Err(invalid(
@@ -386,15 +402,26 @@ impl LegacyReplayState {
                 .slot_to_timestamp_us(header.timestamp)
                 .map_err(|err| invalid(height, err))?,
         })?;
+        let deltas = if emit_deltas {
+            let diffs = session.uncommitted_table_diffs_ordered()?;
+            Some(build_ship_block_deltas_ordered(
+                height,
+                legacy.block_id(),
+                &diffs,
+            )?)
+        } else {
+            None
+        };
         session.commit_block_without_write_set(height, legacy.block_id())?;
-        Ok(Self {
+        let next = Self {
             spec: Arc::clone(&self.spec),
             legacy: Arc::new(legacy),
             header: header.clone(),
             actions_executed: body.actions_executed,
             features,
             transition,
-        })
+        };
+        Ok((next, body.traces, deltas))
     }
 }
 

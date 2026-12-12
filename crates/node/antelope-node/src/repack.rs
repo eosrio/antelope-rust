@@ -962,22 +962,38 @@ pub(crate) fn normalize_path_for_comparison(path: &Path) -> Result<PathBuf> {
 
     let abs = std::path::absolute(path)?;
     let mut resolved = PathBuf::new();
+    let mut inaccessible: Option<io::Error> = None;
     for component in abs.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
+                if let Some(err) = inaccessible.take() {
+                    return Err(err.into());
+                }
                 resolved.pop();
             }
             Component::Normal(name) => {
                 resolved.push(name);
                 match fs::canonicalize(&resolved) {
-                    Ok(existing) => resolved = existing,
+                    Ok(existing) => {
+                        resolved = existing;
+                        inaccessible = None;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // An AppContainer can open a granted directory without being able to
+                    // canonicalize every ancestor. Require a later successful resolution
+                    // before trusting the path.
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        inaccessible = Some(e);
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
             root_or_prefix => resolved.push(root_or_prefix.as_os_str()),
         }
+    }
+    if let Some(err) = inaccessible {
+        return Err(err.into());
     }
     Ok(resolved)
 }

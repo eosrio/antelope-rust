@@ -19,6 +19,7 @@ pub mod exec_stack;
 mod finalizer_worker;
 pub mod genesis;
 mod genesis_replay;
+pub use genesis_replay::{ShipBackfillOptions, backfill_ship};
 pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;

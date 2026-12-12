@@ -3279,6 +3279,29 @@ impl NativeV2ShipStore {
         f(&guard)
     }
 
+    fn genesis_deltas_cover(&self, state: &ShipInitialState) -> Result<bool, ShipStoreError> {
+        self.with_read(|store| {
+            // The physical segment proves the genesis start. Only blocks inside the
+            // retention window are readable, and stream ranges can hide gaps.
+            if store.first_block_num() != Some(1) || state.block_num <= 1 {
+                return Ok(false);
+            }
+            for n in store.begin_block()..=state.block_num {
+                let Some(record) = store.get_ship_block_streams(n, StreamMask::DELTAS)? else {
+                    return Ok(false);
+                };
+                if record.deltas.is_none() {
+                    return Ok(false);
+                }
+                if n == state.block_num {
+                    return Ok(record.block_id == state.block_id
+                        && record.prev_block_id == Some(state.prev_block_id));
+                }
+            }
+            Ok(false)
+        })
+    }
+
     fn refresh_sealed_zidx_cache(&mut self, force: bool) {
         let cur_key = self.with_read(|z| {
             let zs = z.stats();
@@ -4919,27 +4942,8 @@ impl ShipDiskStore {
             return Ok(false);
         };
         let block_num = record.block_num;
-        if block_num <= last {
-            let streams = self.dedupe_streams(record, block_num);
-            let holds = match &self.backend {
-                ShipBackend::NativeV1(v1) => v1.holds_block(block_num, record.block_id, streams)?,
-                ShipBackend::NativeV2(v2) => {
-                    backend_holds_block(v2.as_ref(), block_num, record.block_id, streams)?
-                }
-                ShipBackend::Spring(b) => {
-                    spring_store_holds_block(b.inner_ref()?, block_num, record.block_id, streams)?
-                }
-                ShipBackend::Hybrid(h) => {
-                    if block_num <= h.cutoff_block {
-                        spring_store_holds_block(&h.spring, block_num, record.block_id, streams)?
-                    } else {
-                        backend_holds_block(&h.native, block_num, record.block_id, streams)?
-                    }
-                }
-            };
-            if holds {
-                return Ok(true);
-            }
+        if block_num <= last && self.holds_record(record)? {
+            return Ok(true);
         }
         // The facade lookup also resolves the initial-state block, so a rewind record right
         // above it is checked against the entry's id (PRR-061).
@@ -4956,6 +4960,27 @@ impl ShipDiskStore {
             });
         }
         Ok(false)
+    }
+
+    /// Check an overlapping replay record's ID and required streams without changing the store.
+    pub(crate) fn holds_record(&self, record: &ShipBlockRecord) -> Result<bool, ShipStoreError> {
+        let block_num = record.block_num;
+        let streams = self.dedupe_streams(record, block_num);
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.holds_block(block_num, record.block_id, streams),
+            ShipBackend::NativeV2(v2) => {
+                backend_holds_block(v2.as_ref(), block_num, record.block_id, streams)
+            }
+            ShipBackend::Spring(b) => {
+                spring_store_holds_block(b.inner_ref()?, block_num, record.block_id, streams)
+            }
+            ShipBackend::Hybrid(h) if block_num <= h.cutoff_block => {
+                spring_store_holds_block(&h.spring, block_num, record.block_id, streams)
+            }
+            ShipBackend::Hybrid(h) => {
+                backend_holds_block(&h.native, block_num, record.block_id, streams)
+            }
+        }
     }
 
     /// Streams the dedupe check requires: those `record` carries that this store keeps.
@@ -5520,7 +5545,8 @@ impl ShipDiskStore {
     }
 
     /// Validates the manifest on open: a sidecar must exist with its recorded length and sit
-    /// below every stored record; a Spring-format marker must name the catalog's entry, and a
+    /// below every stored record unless superseded by native-v2 history from genesis.
+    /// A Spring-format marker must name the catalog's entry, and a
     /// pending one whose entry was written completely is completed. Unreferenced sidecars and
     /// temp files are removed.
     fn load_initial_state(&mut self) -> Result<(), ShipStoreError> {
@@ -5551,6 +5577,18 @@ impl ShipDiskStore {
                 if let Some(first) = self.backend().first_block_num()
                     && first <= state.block_num
                 {
+                    // Replacing the first native-v2 stride can extend history back to
+                    // genesis. Serve the regular delta at the old checkpoint, never
+                    // the full-state sidecar. Leave both files intact for rollback.
+                    if let ShipBackend::NativeV2(native) = &self.backend
+                        && native.genesis_deltas_cover(&state)?
+                    {
+                        tracing::info!(
+                            block_num = state.block_num,
+                            "SHiP history from genesis supersedes the initial full-state sidecar"
+                        );
+                        return Ok(());
+                    }
                     return Err(ShipStoreError::Corrupt(format!(
                         "the SHiP history at {} holds block {first}, at or below its initial full-state entry at block {}",
                         dir.display(),
@@ -9637,6 +9675,56 @@ mod initial_state_tests {
             .decode()
             .unwrap();
         assert_eq!(raw, rec);
+    }
+
+    #[test]
+    fn native_v2_genesis_requires_contiguous_deltas_through_the_sidecar_checkpoint() {
+        const CHECKPOINT: u32 = 85;
+        for (salt, missing_delta) in [
+            (9, None),
+            (7, Some(1)),
+            (7, Some(42)),
+            (7, Some(CHECKPOINT)),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let options = opts(ShipStorageFormat::NativeV2);
+            {
+                let mut store =
+                    ShipDiskStore::open_with_options(tmp.path(), options.clone()).unwrap();
+                for n in 1..=CHECKPOINT + 1 {
+                    let mut rec = record(n);
+                    if missing_delta == Some(n) {
+                        rec.deltas = None;
+                    }
+                    store
+                        .replace_or_append_with_lib(&rec, BlockPosition::default())
+                        .unwrap();
+                }
+                store.sync_all().unwrap();
+                if missing_delta == Some(42) {
+                    assert_eq!(store.get_block(1).unwrap(), Some(record(1)));
+                    assert!(store.get_block(42).unwrap().unwrap().deltas.is_none());
+                    assert_eq!(
+                        store.get_block(CHECKPOINT).unwrap(),
+                        Some(record(CHECKPOINT))
+                    );
+                }
+            }
+            initial_state::write_sidecar(
+                tmp.path(),
+                CHECKPOINT,
+                id(CHECKPOINT, salt),
+                id(CHECKPOINT - 1, 7),
+                options.chain_id,
+                options.zlib_level,
+                &mut |out| out.write_all(&[0]),
+            )
+            .unwrap();
+            assert!(matches!(
+                ShipDiskStore::open_with_options(tmp.path(), options),
+                Err(ShipStoreError::Corrupt(message)) if message.contains("at or below")
+            ));
+        }
     }
 
     #[test]

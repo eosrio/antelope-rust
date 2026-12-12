@@ -36,7 +36,7 @@ pub(crate) fn ensure_archive_separate(
         let input = normalize_path_for_comparison(path)?;
         ensure!(
             !output.starts_with(&input) && !input.starts_with(&output),
-            "writable block storage {} overlaps read-only Spring archive {}",
+            "writable storage {} overlaps read-only block archive {}",
             output.display(),
             input.display()
         );

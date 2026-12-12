@@ -645,6 +645,7 @@ impl Service {
                 .context("missing sentry key path")?,
         )
     }
+    #[cfg(unix)]
     pub(crate) fn reload(&self, cfg: &super::PeeringConfig) -> Result<()> {
         let new = Arc::new(Self::load_identity(cfg)?);
         let endpoints = cfg.local_endpoints()?;

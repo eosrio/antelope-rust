@@ -54,7 +54,9 @@ use antelope_node::ship_diff::{
     DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES, DEFAULT_SHIP_DIFF_MAX_REPORTED, ShipDiffConfig,
     run_ship_diff,
 };
-use antelope_node::ship_store::{ShipRepairOptions, ShipStorageFormat, repair_ship_store};
+use antelope_node::ship_store::{
+    ShipRepairOptions, ShipStorageFormat, ShipStreamMask, repair_ship_store,
+};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -331,6 +333,8 @@ pub struct ShipArgs {
 /// Subcommands under `antelope-node ship`.
 #[derive(Debug, Subcommand)]
 pub enum ShipCommands {
+    /// Replay a finalized block log from plain Spring genesis into a fresh native-v2 SHiP segment.
+    Backfill(ShipBackfillArgs),
     /// Streamingly convert and optionally verify a SHiP archive directory across storage formats.
     Repack(ShipRepackArgs),
     /// Live dual-client Spring vs. Rust SHiP v1 shadow comparator (exit 0 = identical, 1 = divergence, 2 = error).
@@ -339,6 +343,55 @@ pub enum ShipCommands {
     /// deeper than a torn tail (truncates at the first unreadable record; the node must be
     /// stopped).
     Repair(ShipRepairArgs),
+}
+
+/// CLI arguments for `antelope-node ship backfill`.
+#[derive(Debug, Args)]
+pub struct ShipBackfillArgs {
+    /// Chain specification TOML.
+    #[arg(long)]
+    pub chain_spec: PathBuf,
+    /// Original plain Spring genesis.json.
+    #[arg(long)]
+    pub genesis_json: PathBuf,
+    /// Read-only finalized block log directory, with history from block #1.
+    #[arg(long)]
+    pub blocks_dir: PathBuf,
+    /// Override the block log's retained segment directory.
+    #[arg(long)]
+    pub blocks_retained_dir: Option<PathBuf>,
+    /// SHiP output directory. Its parent must exist and this directory must be new.
+    #[arg(long)]
+    pub ship_dir: PathBuf,
+    /// Inclusive last block to replay. Also sets the SHiP segment stride.
+    #[arg(long)]
+    pub stop_block: u32,
+    /// WASM execution tier.
+    #[arg(long, value_enum, default_value = "wasmi")]
+    pub engine: ReplayEngineArg,
+    /// Omit transaction and action traces, matching run --no-ship-trace-history.
+    #[arg(long)]
+    pub no_ship_trace_history: bool,
+    /// Omit table deltas, matching run --no-ship-chain-state-history.
+    #[arg(long)]
+    pub no_ship_chain_state_history: bool,
+    /// Include Savanna finality data (default: true).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub finality_data_history: Option<bool>,
+    /// Include detailed action trace fields. Match the existing SHiP archive setting.
+    #[arg(long)]
+    pub trace_history_debug_mode: bool,
+}
+
+impl ShipBackfillArgs {
+    fn streams(&self) -> ShipStreamMask {
+        ShipStreamMask {
+            raw_block: true,
+            traces: !self.no_ship_trace_history,
+            deltas: !self.no_ship_chain_state_history,
+            finality_data: self.finality_data_history.unwrap_or(true),
+        }
+    }
 }
 
 /// CLI arguments for `antelope-node ship repair`.
@@ -3001,6 +3054,31 @@ async fn run_ship_diff_cmd(args: ShipDiffArgs) -> Result<()> {
 
 async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
     match args.command {
+        ShipCommands::Backfill(args) => {
+            let spec = ChainSpec::from_toml_file(&args.chain_spec)?;
+            let json = std::fs::read_to_string(&args.genesis_json)
+                .with_context(|| format!("reading {}", args.genesis_json.display()))?;
+            let genesis =
+                antelope_node::genesis::resolve_legacy_spring_genesis(&json, &spec, None)?;
+            let dir = args.ship_dir.clone();
+            let stop = args.stop_block;
+            antelope_node::backfill_ship(antelope_node::ShipBackfillOptions {
+                spec,
+                genesis,
+                streams: args.streams(),
+                blocks_dir: args.blocks_dir,
+                blocks_retained_dir: args.blocks_retained_dir,
+                ship_dir: args.ship_dir,
+                stop_block: stop,
+                engine: args.engine.into(),
+                trace_debug_mode: args.trace_history_debug_mode,
+            })?;
+            println!(
+                "Wrote SHiP blocks #1 through #{stop} to {}",
+                dir.join("retained").display()
+            );
+            Ok(())
+        }
         ShipCommands::Diff(diff_args) => run_ship_diff_cmd(diff_args).await,
         ShipCommands::Repair(repair_args) => run_ship_repair_cmd(&repair_args),
         ShipCommands::Repack(repack_args) => {
@@ -3683,6 +3761,51 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from("node-data")));
         assert_eq!(cli.mode, NodeMode::Replay);
         assert!(cli.validate_only);
+    }
+
+    #[test]
+    fn ship_backfill_streams_match_run_flags() {
+        let parse = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(
+                [
+                    "antelope-node",
+                    "ship",
+                    "backfill",
+                    "--chain-spec",
+                    "chain.toml",
+                    "--genesis-json",
+                    "genesis.json",
+                    "--blocks-dir",
+                    "blocks",
+                    "--ship-dir",
+                    "out",
+                    "--stop-block",
+                    "1000000",
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Some(Commands::Ship(ShipArgs {
+                command: ShipCommands::Backfill(args),
+            })) = cli.command
+            else {
+                panic!("expected ship backfill");
+            };
+            args.streams()
+        };
+        assert_eq!(parse(&[]), ShipStreamMask::ALL);
+        assert_eq!(
+            parse(&["--no-ship-trace-history"]),
+            ShipStreamMask::from_flags(true, false, true, true)
+        );
+        assert_eq!(
+            parse(&[
+                "--no-ship-chain-state-history",
+                "--finality-data-history=false"
+            ]),
+            ShipStreamMask::from_flags(true, true, false, false)
+        );
     }
 
     #[test]
