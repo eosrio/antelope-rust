@@ -1,0 +1,27 @@
+{
+  "account": "dev",
+  "table": {"code": "dev", "scope": "dev", "table": "totals"},
+  "steps": [
+    {"action": "add", "actor": "alice", "args_json": {"owner": "alice", "units": 7}},
+    {"action": "add", "actor": "alice", "args_json": {"owner": "alice", "units": 5}}
+  ],
+  "expected_rows": [{"owner": "alice", "total": "12"}],
+  "expected_payers": ["alice"],
+  "reject": [
+    {"action": "add", "actor": "bob", "args_json": {"owner": "alice", "units": 1}, "error_contains": "missing authority of alice"},
+    {"action": "add", "actor": "alice", "args_json": {"owner": "alice", "units": 0}, "error_contains": "units must be positive"},
+    {"action": "add", "actor": "alice", "args_json": {"owner": "alice", "units": "18446744073709551615"}, "error_contains": "total overflow"}
+  ],
+  "fuzz": {
+    "seed": 42, "iterations": 20, "max_seq_len": 4, "actors": ["alice", "bob"],
+    "actions": [{
+      "account": "dev", "action": "add", "weight": 1,
+      "params": {"owner": {"kind": "actor"}, "units": {"kind": "int_range", "min": 1, "max": 10}}
+    }],
+    "invariants": [
+      {"kind": "action_must_reject", "account": "dev", "action": "add",
+       "forbidden_actor": "bob", "args_json": {"owner": "alice", "units": 1}},
+      {"kind": "no_unexpected_traps"}
+    ]
+  }
+}

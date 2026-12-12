@@ -42,6 +42,14 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo test --workspace
+      - name: Run the documented contract through the local MCP server
+        timeout-minutes: 3
+        run: |
+          cargo build --locked -p antelope-playground
+          python3 .agents/skills/antelope-contract-testing/scripts/check_contract.py \
+            --bin target/debug/antelope-playground \
+            .agents/skills/antelope-contracts/assets/tally.rs \
+            .agents/skills/antelope-contracts/assets/tally.json
 
   windows-storage:
     name: Windows Storage

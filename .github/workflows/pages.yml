@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "llms.txt"
+      - ".agents/skills/**"
       - "specs/**"
       - "README.md"
       - "tools/build-docs.py"
