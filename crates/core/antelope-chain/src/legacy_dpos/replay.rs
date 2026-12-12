@@ -45,8 +45,9 @@ impl VerifiedSavannaHandoff {
 /// the transition blocks that still carry DPoS signatures.
 pub struct LegacyReplayState {
     spec: Arc<ChainSpec>,
-    legacy: LegacyDposState,
+    legacy: Arc<LegacyDposState>,
     header: BlockHeader,
+    actions_executed: u32,
     features: Arc<FeatureSet>,
     transition: Option<TransitionHead>,
 }
@@ -78,8 +79,9 @@ impl LegacyReplayState {
         }
         Ok(Self {
             spec: Arc::new(spec),
-            legacy,
+            legacy: Arc::new(legacy),
             header,
+            actions_executed: 0,
             features: Arc::new(features),
             transition: None,
         })
@@ -158,15 +160,32 @@ impl LegacyReplayState {
         state.set_committed_lib_block_num(height);
         Ok(Self {
             spec: Arc::new(spec),
-            legacy,
+            legacy: Arc::new(legacy),
             header,
+            actions_executed: 0,
             features: Arc::new(features),
             transition: None,
         })
     }
 
+    /// Authenticated header at this branch's execution head.
+    pub fn header(&self) -> &BlockHeader {
+        &self.header
+    }
+
+    /// Number of action receipts executed at this head, or zero at the initial anchor.
+    pub fn actions_executed(&self) -> u32 {
+        self.actions_executed
+    }
+
     pub fn block_id(&self) -> Checksum256 {
         self.legacy.block_id()
+    }
+
+    /// Share this parent's authenticated DPoS inputs without retaining its execution
+    /// state, full header or feature registry when its branch is popped.
+    pub fn signing_context(&self) -> Arc<LegacyDposState> {
+        Arc::clone(&self.legacy)
     }
 
     /// DPoS LIB, capped at IF genesis during the handoff. Only Savanna can finalize beyond it.
@@ -370,8 +389,9 @@ impl LegacyReplayState {
         session.commit_block_without_write_set(height, legacy.block_id())?;
         Ok(Self {
             spec: Arc::clone(&self.spec),
-            legacy,
+            legacy: Arc::new(legacy),
             header: header.clone(),
+            actions_executed: body.actions_executed,
             features,
             transition,
         })

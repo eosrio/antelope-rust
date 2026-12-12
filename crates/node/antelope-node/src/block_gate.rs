@@ -112,6 +112,17 @@ impl BlockGate {
         }
     }
 
+    /// A pruned fork no longer supplies an execution parent. Remove its FIFO entry
+    /// too, or a subsequent re-admission could expire at the original position.
+    pub(crate) fn forget(&self, id: &Checksum256) {
+        let mut inner = self.lock();
+        if inner.known.remove(id)
+            && let Some(index) = inner.known_order.iter().position(|old| old == id)
+        {
+            inner.known_order.remove(index);
+        }
+    }
+
     /// `true` when the chain writer accepted `block_id` (as far as this bounded set remembers).
     pub(crate) fn is_known(&self, block_id: &Checksum256) -> bool {
         self.lock().known.contains(block_id)
@@ -417,6 +428,25 @@ mod tests {
             gate.admit(id(12, 2), id(11, 1), 12, 10, false, false),
             GateAdmission::Admit(_)
         ));
+    }
+
+    #[test]
+    fn pruned_parent_is_unlinkable_until_readmitted() {
+        let gate = Arc::new(BlockGate::new(2));
+        let parent = id(11, 1);
+        gate.record_accepted(parent);
+        gate.forget(&parent);
+        assert!(matches!(
+            gate.admit(id(12, 2), parent, 12, 10, false, false),
+            GateAdmission::Unlinkable
+        ));
+        assert!(matches!(
+            gate.admit(parent, id(10, 1), 11, 10, false, true),
+            GateAdmission::Admit(_)
+        ));
+        gate.record_accepted(parent);
+        gate.record_accepted(id(11, 2));
+        assert!(gate.is_known(&parent));
     }
 
     #[test]

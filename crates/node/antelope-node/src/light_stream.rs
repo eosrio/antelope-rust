@@ -68,6 +68,15 @@ pub fn error_frame(error: &ApiError) -> Value {
     json!({"type":"error","error":error.to_string()})
 }
 
+pub(crate) fn require_supported(service: &dyn ChainApiService) -> Result<(), ApiError> {
+    if !service.supports_light_stream() {
+        return Err(ApiError::NotFound(
+            "finalized light stream is unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// One ordered stream shared by WebSocket and WebTransport.
 pub struct LightStream {
     service: Arc<dyn ChainApiService>,
@@ -82,6 +91,7 @@ impl LightStream {
         service: Arc<dyn ChainApiService>,
         from: Option<u32>,
     ) -> Result<Self, ApiError> {
+        require_supported(service.as_ref())?;
         let finalized = service
             .subscribe_finalized()
             .ok_or_else(|| ApiError::BadRequest("finalized light stream is unavailable".into()))?;

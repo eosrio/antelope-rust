@@ -1,5 +1,5 @@
 //! Single-writer full-node runtime (`antelope-node run`) orchestrating:
-//! - Dedicated single-threaded OS chain writer owning [`SavannaChainController`]
+//! - Dedicated single-threaded OS chain writer owning a legacy DPoS follower or [`SavannaChainController`]
 //!   (`Mem` / `Redb` / `Mdbx`, `Wasmi` / `Winch` / `Cranelift` / `Tiered` / `Lockstep`),
 //!   [`ForkDbStore`], and durable append-only [`BlockLog`] progression,
 //! - Inbound binary P2P server ([`P2pServer`]) + outbound P2P sync peers ([`P2pClient`]),
@@ -9,6 +9,11 @@
 //! - Periodic and on-demand atomic 25-section Spring v8 portable snapshot export.
 //!
 //! Zero `unsafe` code throughout.
+
+mod legacy_follower;
+#[cfg(test)]
+mod legacy_tests;
+mod legacy_writer;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -930,7 +935,7 @@ impl RuntimeBlockProvider {
             chain_id,
             block_log,
             initial_head,
-            initial_bootstrap,
+            Some(initial_bootstrap),
             DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
         )
     }
@@ -939,13 +944,13 @@ impl RuntimeBlockProvider {
         chain_id: Checksum256,
         block_log: BlockLog,
         initial_head: ChainHeadInfo,
-        initial_bootstrap: SavannaBootstrapState,
+        initial_bootstrap: Option<SavannaBootstrapState>,
         light_proof_cache_blocks: usize,
     ) -> Self {
         let mut light_cache = LightProofCache::with_capacity(light_proof_cache_blocks);
-        let seed_num = initial_bootstrap.header.block_num();
-        let seed_id = initial_bootstrap.block_id;
-        light_cache.seed_bootstrap(initial_head, seed_num, seed_id, initial_bootstrap);
+        if let Some(seed) = initial_bootstrap {
+            light_cache.seed_bootstrap(initial_head, seed.header.block_num(), seed.block_id, seed);
+        }
         let durable_tip = block_log.last_block_num().unwrap_or(0);
         Self {
             chain_id,
@@ -1874,7 +1879,7 @@ struct WriterClient {
     chain_id: Checksum256,
     spec: Arc<ChainSpec>,
     fast_path_counters: Arc<FastPathCounters>,
-    latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
+    latest_header_state: Option<SharedSavannaHead>,
     /// `/v1/chain/get_info` snapshot published by the writer (PRR-045).
     published_chain_info: PublishedChainInfo,
     /// HTTP API work for the writer, served between its commands (PRR-012, PRR-045).
@@ -2327,6 +2332,18 @@ impl PreRecoverPending {
 
 impl WriterClient {
     async fn send_cmd_async(&self, cmd: WriterCommand) -> Result<()> {
+        if self.latest_header_state.is_none()
+            && !matches!(
+                &cmd,
+                WriterCommand::ApplyRawBlock { .. }
+                    | WriterCommand::HeadState { .. }
+                    | WriterCommand::MempoolLen { .. }
+                    | WriterCommand::ExportSnapshotAsync { .. }
+                    | WriterCommand::Shutdown
+            )
+        {
+            bail!("legacy DPoS is follower-only: this operation requires Savanna");
+        }
         match self.tx.try_send(cmd) {
             Ok(()) => Ok(()),
             Err(std_mpsc::TrySendError::Full(cmd)) => {
@@ -2349,6 +2366,13 @@ impl WriterClient {
     async fn apply_raw_block(&self, raw_signed_block: Vec<u8>) -> Result<WriterBlockApplyResult> {
         self.apply_raw_block_with_parsed(raw_signed_block, None)
             .await
+    }
+
+    /// Legacy branches have no Savanna QC or speculative header cursor. Their
+    /// schedule and signing frontier are authenticated together on the writer.
+    fn savanna_parent(&self, id: Checksum256) -> Option<Arc<SavannaBlockHeaderState>> {
+        let head = self.latest_header_state.as_ref()?.read().ok()?;
+        (head.block_id() == id).then(|| Arc::clone(&head))
     }
 
     /// Launches off-thread `PreRecoveryPool` signature recovery, `transaction_mroot`, and Savanna
@@ -2431,10 +2455,7 @@ impl WriterClient {
             GateAdmission::Admit(token) => {
                 // Only the authoritative head header state is used here, never the speculative
                 // cursor: a false rejection would drop an honest block.
-                let head_hs =
-                    self.latest_header_state.read().ok().and_then(|guard| {
-                        (guard.block_id() == prev_id).then(|| Arc::clone(&*guard))
-                    });
+                let head_hs = self.savanna_parent(prev_id);
                 match head_hs {
                     Some(parent) => {
                         if let Err(reason) = precheck_header_against_parent(
@@ -2644,11 +2665,7 @@ impl WriterClient {
         parsed_block: Box<SignedBlock>,
     ) -> Result<PreRecoverPending, String> {
         let prev_id = parsed_block.signed_header.header.previous;
-        let head_hs = self
-            .latest_header_state
-            .read()
-            .ok()
-            .and_then(|guard| (guard.block_id() == prev_id).then(|| Arc::clone(&*guard)));
+        let head_hs = self.savanna_parent(prev_id);
         if let Some(parent) = head_hs {
             let block_id = parsed_block
                 .signed_header
@@ -2679,11 +2696,7 @@ impl WriterClient {
         sb: SignedBlock,
     ) -> Result<PreRecoverPending, String> {
         let prev_id = sb.signed_header.header.previous;
-        let head_hs = self
-            .latest_header_state
-            .read()
-            .ok()
-            .and_then(|guard| (guard.block_id() == prev_id).then(|| Arc::clone(&*guard)));
+        let head_hs = self.savanna_parent(prev_id);
         let Some(parent) = head_hs else {
             return Ok(PreRecoverPending::Ready {
                 raw_signed_block,
@@ -2714,11 +2727,7 @@ impl WriterClient {
         let sb = SignedBlock::from_fc_bytes(raw_signed_block).ok()?;
         let block_id = sb.signed_header.header.block_id().ok()?;
         let prev_id = sb.signed_header.header.previous;
-        let parent = self
-            .latest_header_state
-            .read()
-            .ok()
-            .and_then(|guard| (guard.block_id() == prev_id).then(|| Arc::clone(&*guard)))?;
+        let parent = self.savanna_parent(prev_id)?;
         Some(
             match precheck_header_against_parent(
                 &parent,
@@ -2743,13 +2752,10 @@ impl WriterClient {
     ) {
         if let Some(cursor) = speculative_head {
             let prev_id = sb.signed_header.header.previous;
-            let parent =
-                match cursor.as_ref() {
-                    Some(hs) if hs.block_id() == prev_id => Some(Arc::clone(hs)),
-                    _ => self.latest_header_state.read().ok().and_then(|guard| {
-                        (guard.block_id() == prev_id).then(|| Arc::clone(&*guard))
-                    }),
-                };
+            let parent = match cursor.as_ref() {
+                Some(hs) if hs.block_id() == prev_id => Some(Arc::clone(hs)),
+                _ => self.savanna_parent(prev_id),
+            };
             *cursor = parent
                 .as_deref()
                 .and_then(|parent| speculative_advance_header_state(parent, sb, &self.spec.timing))
@@ -2772,9 +2778,7 @@ impl WriterClient {
                 let prev_id = sb.signed_header.header.previous;
                 let parent_header_state = match speculative_head.as_deref() {
                     Some(Some(hs)) if hs.block_id() == prev_id => Some(Arc::clone(hs)),
-                    _ => self.latest_header_state.read().ok().and_then(|guard| {
-                        (guard.block_id() == prev_id).then(|| Arc::clone(&*guard))
-                    }),
+                    _ => self.savanna_parent(prev_id),
                 };
                 if let Some(cursor) = speculative_head {
                     *cursor = parent_header_state
@@ -2885,6 +2889,13 @@ impl WriterClient {
         raw_signed_block: Vec<u8>,
         parsed: Option<SignedBlock>,
     ) -> Result<WriterBlockApplyResult> {
+        if self.latest_header_state.is_none() {
+            // Unlike network frames, direct submissions have not been canonicalized.
+            let block = SignedBlock::from_fc_bytes_exact(&raw_signed_block, "legacy signed block")?;
+            return self
+                .apply_pre_recovered_block(raw_signed_block, Some(block), None)
+                .await;
+        }
         let parsed = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
         // A block the writer already accepted needs no pre-recovery (PRR-047).
         let known = parsed.as_ref().is_some_and(|sb| {
@@ -3381,8 +3392,13 @@ fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
 }
 
 impl ChainApiService for RuntimeChainApiService {
+    fn supports_light_stream(&self) -> bool {
+        self.writer.latest_header_state.is_some()
+    }
+
     fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
-        Some(self.writer.provider.finalized_tip.subscribe())
+        self.supports_light_stream()
+            .then(|| self.writer.provider.finalized_tip.subscribe())
     }
 
     fn timing_spec(&self) -> TimingSpec {
@@ -5067,13 +5083,20 @@ async fn resolve_runtime_snapshot(
     Ok((tmp, Some(guard)))
 }
 
+type SharedSavannaHead = Arc<RwLock<Arc<SavannaBlockHeaderState>>>;
+
+enum ActiveWriter<B: FinalizedBackend> {
+    Savanna(Box<WriterContext<B>>),
+    Legacy(Box<legacy_writer::LegacyWriter<B>>),
+}
+
 struct WriterStartupState {
     provider: Arc<RuntimeBlockProvider>,
     ship_archive: Option<ShipArchive>,
     initial_head: HeadState,
     boot_mode: BootMode,
     active_chain_id: Checksum256,
-    latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
+    latest_header_state: Option<SharedSavannaHead>,
     published_chain_info: PublishedChainInfo,
     /// OS stack the writer thread runs on (PRR-075); `None` if not an execution thread.
     execution_stack_bytes: Option<usize>,
@@ -5201,6 +5224,15 @@ fn inspect_persisted_state<B: FinalizedBackend>(
     let ckpt = state.get_finalized_checkpoint()?;
     match (ckpt, raw_bs) {
         (Some(c), Some(bs_bytes)) => {
+            if bs_bytes.first() == Some(&1)
+                && state.get_block_state()?.is_some_and(|bs| {
+                    bs.savanna.is_none() && bs.legacy.is_some_and(|legacy| legacy.id == c.block_id)
+                })
+            {
+                // The writer still verifies the full checkpoint against ChainSpec,
+                // TAPOS, protocol state and the signed legacy header before startup.
+                return Ok(ResumeDecision::Resumed);
+            }
             let bootstrap = SavannaBootstrapState::from_snapshot_v8_section_bytes(&bs_bytes)
                 .map_err(|e| anyhow!("corrupt persisted block_state ({state_label}): {e}"))?;
             if bootstrap.header.block_num() == c.block_num
@@ -6022,7 +6054,7 @@ impl NodeRuntime {
             chain_id: startup.active_chain_id,
             spec: Arc::new(config.spec.clone()),
             fast_path_counters,
-            latest_header_state: Arc::clone(&startup.latest_header_state),
+            latest_header_state: startup.latest_header_state.clone(),
             published_chain_info: Arc::clone(&startup.published_chain_info),
             api_queue,
         };
@@ -6193,7 +6225,11 @@ impl NodeRuntime {
             });
             let (processor, mut vote_rx, workers) = VoteProcessor::start(
                 VoteProcessorConfig {
-                    threads: config.vote_threads,
+                    threads: if startup.latest_header_state.is_some() {
+                        config.vote_threads
+                    } else {
+                        0
+                    },
                     ..VoteProcessorConfig::default()
                 },
                 Arc::clone(&startup.provider.vote_targets),
@@ -6276,7 +6312,10 @@ impl NodeRuntime {
         if let (Some(ha_handle), Some(mut role_rx)) = (ha_mesh_handle.clone(), ha_role_rx) {
             let ha_writer = writer_client.clone();
             let ha_timing = config.spec.timing;
-            let ha_header_state = Arc::clone(&startup.latest_header_state);
+            let ha_header_state = startup
+                .latest_header_state
+                .clone()
+                .context("HA requires a Savanna head")?;
             let mut ha_shutdown = shutdown_rx.clone();
             let ha_bridge = tokio::spawn(async move {
                 let mut health_tick = tokio::time::interval(Duration::from_millis(250));
@@ -8790,10 +8829,21 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
 ) {
-    let init_res = (|| -> Result<(WriterContext<B>, WriterStartupState)> {
+    let init_res = (|| -> Result<(ActiveWriter<B>, WriterStartupState)> {
         let mut boot_is_genesis = false;
         let resumed_checkpoint = match bootstrap_source {
             BootstrapSource::Snapshot(snap_path) => {
+                // Missing or mismatched checkpoints can select this branch even without
+                // --reset-from-snapshot. Check the incoming consensus row before marking
+                // the store incomplete or allowing the importer to clear any tables.
+                if state
+                    .get_block_state()?
+                    .is_some_and(|bs| bs.savanna.is_some())
+                {
+                    crate::bootstrap::load_snapshot_bootstrap(&snap_path).context(
+                        "refusing to replace Savanna state without a valid Savanna snapshot; use a separate data directory for legacy DPoS",
+                    )?;
+                }
                 // PRR-058: the backend persists the finalized checkpoint early in the import, so a
                 // durable marker records that the import is in progress until it fully succeeded.
                 let import_marker = persistent_state_path(&config)
@@ -8946,6 +8996,100 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 )
             })?;
         }
+        let open_history = |initial_committed_lib: u32| -> Result<_> {
+            let block_log_cfg = runtime_block_log_config(
+                &blocks_dir,
+                &storage_cfg,
+                config.chain_id,
+                genesis_bytes,
+            )?;
+            verify_initial_hybrid_blocks_cutoff_le_lib(
+                &blocks_dir,
+                &block_log_cfg,
+                initial_committed_lib,
+            )?;
+            let block_log = BlockLog::open_with_config(&blocks_dir, block_log_cfg)
+                .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
+            let blocks_hybrid_cutoff = if block_log.format() == BlockLogFormat::Hybrid {
+                read_blocks_hybrid_cutoff(&blocks_dir)?
+            } else {
+                None
+            };
+            if resumed_checkpoint.is_none()
+                && let Some(cutoff) = blocks_hybrid_cutoff
+            {
+                anyhow::ensure!(
+                    cutoff <= initial_committed_lib,
+                    "Hybrid BlockLog cutoff block #{cutoff} is ahead of committed LIB #{initial_committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+                );
+            }
+            let (fork_db, fork_db_corrupt) = ForkDbStore::open_or_recover(&fork_db_path)
+                .with_context(|| {
+                    format!("failed opening ForkDbStore at {}", fork_db_path.display())
+                })?;
+            if let Some(reason) = fork_db_corrupt {
+                tracing::warn!(
+                    path = %fork_db_path.display(),
+                    reason = %reason,
+                    "corrupt fork_db.dat quarantined; resuming cleanly from finalized state + BlockLog + P2P"
+                );
+            }
+            Ok((block_log, fork_db, blocks_hybrid_cutoff))
+        };
+        // Only an exclusively legacy snapshot selects this writer. Never fall back
+        // to it on a Savanna decode or validation error, including dual-state rows.
+        if state
+            .get_block_state()?
+            .is_some_and(|bs| bs.legacy.is_some() && bs.savanna.is_none())
+        {
+            ensure!(
+                producer_cfg.producer_names.is_empty()
+                    && !producer_cfg.enable_producer_api
+                    && key_store.finalizer_key_count() == 0
+                    && producer_cfg.ha_mesh.is_none()
+                    && ha_threshold_signer.is_none(),
+                "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna"
+            );
+            ensure!(
+                config.http_listen.is_none() || producer_cfg.http_read_mode == HttpReadMode::Head,
+                "legacy DPoS HTTP publication requires head read mode"
+            );
+            ensure!(
+                config.ship_listen.is_none()
+                    && config.ship_dir.is_none()
+                    && config.deep_api.is_none()
+                    && config.wormdb.is_none()
+                    && !config.state_commitment_hook
+                    && !config.finality_data_history
+                    && !producer_cfg.enable_account_queries
+                    && producer_cfg.light_webtransport.is_none(),
+                "legacy DPoS follower cannot start Savanna history, indexing or light-proof services"
+            );
+            let anchor = state
+                .get_finalized_checkpoint()?
+                .context("missing legacy snapshot checkpoint")?;
+            let (log, forks, _) = open_history(anchor.block_num)?;
+            let base = BlockLogBase {
+                block_num: anchor.block_num,
+                block_id: Checksum256(anchor.block_id),
+                origin: if resumed_checkpoint.is_some() {
+                    StateOrigin::Resumed
+                } else {
+                    StateOrigin::Snapshot
+                },
+            };
+            let (writer, startup) = legacy_writer::LegacyWriter::start(
+                &config,
+                state,
+                cranelift_cache_dir,
+                log,
+                forks,
+                base,
+                snapshot_dir,
+                Arc::clone(&telemetry),
+            )?;
+            return Ok((ActiveWriter::Legacy(Box::new(writer)), startup));
+        }
         let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
             config.spec.clone(),
             state,
@@ -8992,37 +9136,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         }
 
         let initial_committed_lib = ctrl.state().committed_lib_block_num();
-        let block_log_cfg =
-            runtime_block_log_config(&blocks_dir, &storage_cfg, config.chain_id, genesis_bytes)?;
-        verify_initial_hybrid_blocks_cutoff_le_lib(
-            &blocks_dir,
-            &block_log_cfg,
-            initial_committed_lib,
-        )?;
-        let mut block_log = BlockLog::open_with_config(&blocks_dir, block_log_cfg)
-            .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
-        let blocks_hybrid_cutoff = if block_log.format() == BlockLogFormat::Hybrid {
-            read_blocks_hybrid_cutoff(&blocks_dir)?
-        } else {
-            None
-        };
-        if resumed_checkpoint.is_none()
-            && let Some(cutoff) = blocks_hybrid_cutoff
-        {
-            anyhow::ensure!(
-                cutoff <= initial_committed_lib,
-                "Hybrid BlockLog cutoff block #{cutoff} is ahead of committed LIB #{initial_committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
-            );
-        }
-        let (fork_db, fork_db_corrupt) = ForkDbStore::open_or_recover(&fork_db_path)
-            .with_context(|| format!("failed opening ForkDbStore at {}", fork_db_path.display()))?;
-        if let Some(reason) = fork_db_corrupt {
-            tracing::warn!(
-                path = %fork_db_path.display(),
-                reason = %reason,
-                "corrupt fork_db.dat quarantined; resuming cleanly from finalized state + BlockLog + P2P"
-            );
-        }
+        let (mut block_log, fork_db, blocks_hybrid_cutoff) = open_history(initial_committed_lib)?;
         // PRR-054: the block log must continue exactly where the committed state is, before
         // `fork_db` is pruned: repair a lost block log tail from `fork_db.dat`, or fail fast.
         let block_log_base = match resumed_checkpoint {
@@ -9129,7 +9243,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             config.chain_id,
             block_log,
             head_info,
-            ctrl.header_state().to_bootstrap(),
+            Some(ctrl.header_state().to_bootstrap()),
             storage_cfg.light_proof_cache_blocks,
         ));
         provider.set_block_log_base(block_log_base.block_num);
@@ -9724,16 +9838,27 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             initial_head,
             boot_mode,
             active_chain_id,
-            latest_header_state,
+            latest_header_state: Some(latest_header_state),
             published_chain_info,
             execution_stack_bytes: ctx.exec_stack_monitor.stack_bytes(),
             finalizer_worker: ctx.finalizer_worker.as_ref().map(FinalizerWorker::probe),
         };
-        Ok((ctx, startup))
+        Ok((ActiveWriter::Savanna(Box::new(ctx)), startup))
     })();
 
     let (mut ctx, startup) = match init_res {
-        Ok(tuple) => tuple,
+        Ok((ActiveWriter::Savanna(ctx), startup)) => (*ctx, startup),
+        Ok((ActiveWriter::Legacy(writer), startup)) => {
+            // Legacy serves published head and blocks directly. Never let a request
+            // for a Savanna-only controller operation wait behind an inactive queue.
+            api_queue.close();
+            if ready_tx.send(Ok(startup)).is_ok()
+                && let Err(err) = writer.run(cmd_rx)
+            {
+                critical_failure.record("antelope-chain-writer", format!("{err:#}"));
+            }
+            return;
+        }
         Err(e) => {
             let _ = ready_tx.send(Err(e));
             return;
@@ -17738,7 +17863,7 @@ mod tests {
             chain_id,
             block_log,
             seed_head,
-            synthetic_bootstrap(100, 0x0A),
+            Some(synthetic_bootstrap(100, 0x0A)),
             test_cap,
         );
 
@@ -21707,6 +21832,8 @@ mod prr047_p2p_tests {
         let policy = Arc::new(
             writer
                 .latest_header_state
+                .as_ref()
+                .expect("Savanna fixture")
                 .read()
                 .expect("head state")
                 .active_finalizer_policy()
@@ -21904,6 +22031,8 @@ mod prr046_vote_tests {
         let key = handle
             .writer
             .latest_header_state
+            .as_ref()
+            .expect("Savanna fixture")
             .read()
             .expect("head state")
             .active_finalizer_policy()
@@ -24924,6 +25053,8 @@ mod drain_handoff_wiring_tests {
             let hs = handle
                 .writer
                 .latest_header_state
+                .as_ref()
+                .expect("Savanna fixture")
                 .read()
                 .expect("header state");
             BlockSlot::new(hs.header().timestamp.as_u32() + 1)
@@ -25058,6 +25189,8 @@ mod drain_handoff_wiring_tests {
             let names = handle
                 .writer
                 .latest_header_state
+                .as_ref()
+                .expect("Savanna fixture")
                 .read()
                 .expect("header state")
                 .active_proposer_policy()
@@ -25187,6 +25320,8 @@ mod drain_handoff_wiring_tests {
             let hs = handle
                 .writer
                 .latest_header_state
+                .as_ref()
+                .expect("Savanna fixture")
                 .read()
                 .expect("header state");
             BlockSlot::new(hs.header().timestamp.as_u32() + 1)
@@ -25389,6 +25524,8 @@ mod drain_handoff_wiring_tests {
             &handle
                 .writer
                 .latest_header_state
+                .as_ref()
+                .expect("Savanna fixture")
                 .read()
                 .expect("header state"),
         );
