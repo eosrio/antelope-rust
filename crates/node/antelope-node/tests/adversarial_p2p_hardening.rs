@@ -539,7 +539,8 @@ async fn priority_queues_deliver_blocks_votes_and_control_promptly_under_tx_floo
 
     // 2. While `tx_out_tx` is 100% saturated, enqueue 24 distinct SignedBlocks + 24 distinct
     //    Savanna VoteMessages (interleaved) plus a control TimeMessage ping.
-    let blocks = make_block_chain(500, 24);
+    // The peer advertised head zero. Keep both bursts on the live path.
+    let blocks = make_block_chain(1, 24);
     let mut expected_block_ids = HashSet::with_capacity(blocks.len());
     let mut expected_vote_ids = HashSet::with_capacity(blocks.len());
 
@@ -646,7 +647,7 @@ async fn priority_queues_deliver_blocks_votes_and_control_promptly_under_tx_floo
 
     // 5. Live sustained concurrent flood: continuously blast packed transactions while
     //    interleaving 12 fresh blocks + 12 Savanna votes and actively draining on the peer.
-    let live_blocks = make_block_chain(600, 12);
+    let live_blocks = make_block_chain(25, 12);
     let mut live_expected_blocks = HashSet::with_capacity(live_blocks.len());
     let mut live_expected_votes = HashSet::with_capacity(live_blocks.len());
     for (idx, (_bn, bid, raw)) in live_blocks.iter().enumerate() {
@@ -701,7 +702,7 @@ async fn priority_queues_deliver_blocks_votes_and_control_promptly_under_tx_floo
 #[tokio::test]
 async fn bp_peer_gossip_isolation_suppresses_tx_while_delivering_blocks_and_votes() {
     let chain_id = Checksum256::from_bytes([0x77; 32]);
-    let blocks = make_block_chain(800, 6);
+    let blocks = make_block_chain(1, 6);
 
     // -------------------------------------------------------------------------
     // Case A: Listener-wide `suppress_tx_gossip = true` (private BP-only listener)

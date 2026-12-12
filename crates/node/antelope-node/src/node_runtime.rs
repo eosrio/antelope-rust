@@ -15541,6 +15541,8 @@ async fn run_outbound_p2p_session(
     // PRR-049: the gossip broadcaster closes it through the same handle when its consensus
     // queue is full.
     let (vote_control, mut vote_close_rx) = InboundPeerControl::with_close_receiver();
+    vote_control.set_peer_head(peer_head_initial);
+    vote_control.note_advertised_head(head.head_block_num);
     // PRR-049: per-peer bounded priority queues in the shared registry, as for inbound peers:
     // blocks and votes are never dropped in favour of transactions, and a full consensus queue
     // disconnects the session (it reconnects and resyncs) instead of silently skipping frames.
@@ -15631,6 +15633,8 @@ async fn run_outbound_p2p_session(
     let pending_ping_writer = Arc::clone(&pending_ping_org);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let (auth_closed, mut writer_auth_closed) = watch::channel(false);
+    let writer_control = vote_control.clone();
+    let handshake_provider = Arc::clone(&writer.provider);
     let mut writer_task = tokio::spawn(async move {
         // Spring `p2p-keepalive-interval-ms`: a `time_message` ping every keepalive interval keeps
         // the peer's heartbeat check (twice its own interval) satisfied, and the peer's replies
@@ -15669,13 +15673,22 @@ async fn run_outbound_p2p_session(
                     let ping = NetMessage::Time(TimeMessage { org: 0, rec: 0, xmt: org, dst: 0 });
                     if tx_half.send_message(&ping, timeout).await.is_err() { break; }
                 }
-                ctrl = ctrl_rx.recv() => match ctrl {
+                // Consume refreshes on the writer so they never cancel a partial TCP read.
+                ctrl = async {
+                    tokio::select! {
+                        msg = ctrl_rx.recv() => msg,
+                        () = writer_control.handshake_requested() => {
+                            Some(OutboundControlMsg::SendHandshake(handshake_provider.head_info()))
+                        }
+                    }
+                } => match ctrl {
                     Some(OutboundControlMsg::SyncRequest { start, end }) => {
                         if tx_half.request_sync_blocks(start, end, timeout).await.is_err() {
                             break;
                         }
                     }
                     Some(OutboundControlMsg::SendHandshake(info)) => {
+                        writer_control.note_advertised_head(info.head_block_num);
                         if tx_half
                             .send_handshake(
                                 chain_id,
@@ -15717,6 +15730,7 @@ async fn run_outbound_p2p_session(
                 },
                 frame = consensus_rx.recv(), if consensus_open => match frame {
                     Some(frame) => {
+                        if !writer_control.allows_consensus_frame(frame.as_bytes()) {continue;}
                         if !bp_output.allows_ordinary_frame(frame.as_bytes()) {continue;}
                         if tx_half.send_raw_frame(frame.as_bytes(), timeout).await.is_err() {
                             break;
@@ -15791,6 +15805,7 @@ async fn run_outbound_p2p_session(
     let apply_ctrl_tx = ctrl_tx.clone();
     let apply_peer_addr = peer_addr.to_owned();
     let apply_registry = Arc::clone(peer_registry);
+    let apply_peer_control = vote_control.clone();
     let apply_blocks_connection = Arc::clone(&blocks_connection);
     let mut apply_shutdown = shutdown_rx.clone();
     let apply_task = tokio::spawn(async move {
@@ -15954,6 +15969,7 @@ async fn run_outbound_p2p_session(
                     match apply_res {
                         None => {}
                         Some(Ok(res)) => {
+                            apply_peer_control.note_block_validated(bnum);
                             block_status.accepted();
                             cancelled_hi = 0;
                             if res.newly_applied {
@@ -15999,6 +16015,7 @@ async fn run_outbound_p2p_session(
                                         break;
                                     }
                                     BufferedBlockApply::Applied(Ok(r_res)) => {
+                                        apply_peer_control.note_block_validated(pnum);
                                         block_status.accepted();
                                         cancelled_hi = 0;
                                         if r_res.newly_applied {
@@ -16669,6 +16686,7 @@ async fn run_outbound_p2p_session(
                     break Err(anyhow!("BP session identity changed"));
                 }
                 peer_advertised_head = hs.fork_db_head_num;
+                vote_control.set_peer_head(hs.fork_db_head_num);
                 if !outbound_node_guard.rebind(hs.node_id) {
                     break Err(anyhow!(
                         "peer {peer_addr} re-handshake duplicate node_id {}",
@@ -16808,6 +16826,7 @@ async fn run_outbound_p2p_session(
             }
             NetMessage::ChainSize(cs) => {
                 peer_advertised_head = cs.head_num;
+                vote_control.note_peer_ahead(cs.head_num);
                 let _ = apply_tx
                     .send(OutboundApplyItem::PeerHeadUpdated {
                         peer_head: cs.last_irreversible_block_num,
@@ -16825,16 +16844,18 @@ async fn run_outbound_p2p_session(
             NetMessage::Request(req) => sync_server.request(&req),
             NetMessage::Notice(notice) => {
                 // Spring announces its head with a catch-up notice: sync from it if it is ahead.
-                if let Some(head) = notice_peer_head(&notice)
-                    && apply_tx
+                if let Some(head) = notice_peer_head(&notice) {
+                    vote_control.note_peer_ahead(head);
+                    if apply_tx
                         .send(OutboundApplyItem::PeerHeadUpdated {
                             peer_head: head,
                             trigger_sync: true,
                         })
                         .await
                         .is_err()
-                {
-                    break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
+                    {
+                        break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
+                    }
                 }
             }
             NetMessage::BlockNack { .. }
@@ -20713,6 +20734,71 @@ mod prr050_prr051_p2p_tests {
         }
     }
 
+    #[tokio::test]
+    async fn outbound_peer_refreshes_when_idle_and_again_on_draining_the_old_target() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let (mut peer, old) = accept_fake_peer(&listener, chain_id, 0).await;
+        replies_until_ping_reply(&mut peer).await;
+        let start = old.fork_db_head_num + 1;
+        // Populate the serving cache without relaying the intervening blocks.
+        let provider = &handle.writer.provider;
+        let advance = |n| {
+            let mut head = provider.head_info();
+            let raw = raw_block(head.head_block_id, n, 0);
+            head.head_block_num = n;
+            head.head_block_id = crate::p2p_server::make_block_id(n);
+            provider.record_applied_block(n, head.head_block_id, raw.clone().into(), head);
+            raw
+        };
+        for n in start..start + 10 {
+            advance(n);
+        }
+        handle
+            .gossip
+            .broadcast_raw_signed_block(advance(start + 10));
+        let mut target = old;
+        for end in [start + 10, start + 21] {
+            let Some(NetMessage::Handshake(fresh)) =
+                read_msg(&mut peer, Duration::from_secs(5)).await
+            else {
+                panic!("outbound peer missed the head refresh to #{end}");
+            };
+            assert_eq!(fresh.fork_db_head_num, end);
+            assert!(fresh.generation > target.generation);
+            if end == start + 10 {
+                // Suppress a burst without spamming handshakes. Draining this first
+                // target must still trigger the next refresh within the cooldown.
+                for n in start + 11..=start + 21 {
+                    handle.gossip.broadcast_raw_signed_block(advance(n));
+                }
+                assert!(replies_until_ping_reply(&mut peer).await.is_empty());
+            }
+            let start_block = target.fork_db_head_num + 1;
+            let request = NetMessage::SyncRequest(crate::p2p::SyncRequestMessage {
+                start_block,
+                end_block: fresh.fork_db_head_num,
+            })
+            .encode_payload()
+            .unwrap();
+            write_payload(&mut peer, &request).await.unwrap();
+            for n in start_block..=end {
+                assert!(matches!(read_msg(&mut peer, FAKE_IO).await,
+                    Some(NetMessage::SignedBlock(b)) if b.block_num() == n));
+            }
+            target = *fresh;
+        }
+        assert!(replies_until_ping_reply(&mut peer).await.is_empty());
+        handle
+            .gossip
+            .broadcast_raw_signed_block(advance(start + 22));
+        assert!(matches!(read_msg(&mut peer, FAKE_IO).await,
+            Some(NetMessage::SignedBlock(b)) if b.block_num() == start + 22));
+        drop(peer);
+        handle.wait_stopped().await.unwrap();
+    }
+
     /// Review (blocking): an outbound session answered no re-handshake at all. Like listener
     /// connections and Spring `sync_manager::recv_handshake`, a peer whose head is below our
     /// LIB now gets a `last_irr_catch_up` notice (case 2) and a peer at or behind our head a
@@ -20740,6 +20826,19 @@ mod prr050_prr051_p2p_tests {
             vec![node_hs.fork_db_head_id, earliest]
         );
         assert_eq!(request.req_blocks.mode, IdListMode::CatchUp);
+        let tip = encode_raw_variant_frame(
+            7,
+            &raw_block(node_hs.fork_db_head_id, 1, 0),
+            crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        let registry = handle.peer_registry();
+        assert_eq!(
+            registry.broadcast_consensus_frame_except(tip.clone(), None, None),
+            1
+        );
+        assert!(matches!(read_msg(&mut peer, FAKE_IO).await,
+            Some(NetMessage::SignedBlock(b)) if b.block_num() == head + 1));
         let rehandshake = |root: u32, head: u32, head_id: Checksum256, generation: i16| {
             NetMessage::Handshake(Box::new(HandshakeMessage::new_full_node(
                 chain_id,
@@ -20769,6 +20868,10 @@ mod prr050_prr051_p2p_tests {
         assert_eq!(notice.known_blocks.ids.len(), 2);
         assert_eq!(notice.known_blocks.ids[0], node_hs.fork_db_head_id);
         assert_eq!(notice.known_blocks.ids[1], earliest);
+        assert_eq!(
+            registry.broadcast_consensus_frame_except(tip.clone(), None, None),
+            0
+        );
 
         // Case 4.1: the peer is at our head number on another branch.
         write_payload(
@@ -20790,6 +20893,12 @@ mod prr050_prr051_p2p_tests {
         );
         assert_eq!(request.req_blocks.mode, IdListMode::CatchUp);
         assert!(request.req_blocks.ids.is_empty());
+        assert_eq!(
+            registry.broadcast_consensus_frame_except(tip, None, None),
+            1
+        );
+        assert!(matches!(read_msg(&mut peer, FAKE_IO).await,
+            Some(NetMessage::SignedBlock(b)) if b.block_num() == head + 1));
         drop(peer);
         drop(listener);
         handle.wait_stopped().await.expect("clean shutdown");
