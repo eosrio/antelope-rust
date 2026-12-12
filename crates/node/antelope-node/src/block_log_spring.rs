@@ -567,8 +567,15 @@ impl SpringBlockLog {
             }
         }
 
-        let mut catalog =
-            SegmentCatalog::open(config.to_catalog_config()).map_err(map_catalog_error)?;
+        let catalog_config = config.to_catalog_config();
+        #[cfg(windows)]
+        if !read_only {
+            crate::segment_catalog::cleanup_retired_files(&dir);
+            if catalog_config.retained_dir != dir {
+                crate::segment_catalog::cleanup_retired_files(&catalog_config.retained_dir);
+            }
+        }
+        let mut catalog = SegmentCatalog::open(catalog_config).map_err(map_catalog_error)?;
         let mut sealed_info: BTreeMap<u32, SealedSegmentInfo> = BTreeMap::new();
         let mut rebuilt_index_count = 0usize;
 
@@ -3449,6 +3456,13 @@ mod tests {
         writer1
             .append_raw(chain[0].0, chain[0].1, &chain[0].2)
             .unwrap();
+        #[cfg(windows)]
+        let retired = {
+            let path = tmp.path().join(".tmp.retired.100.25");
+            fs::write(&path, [1]).unwrap();
+            fs::write(tmp.path().join(".tmp.retired.100.25.extra"), [2]).unwrap();
+            path
+        };
 
         // Second concurrent RW open on the same directory MUST fail with WouldBlock.
         let err = SpringBlockLog::open_rw(rw_cfg.clone()).expect_err("second RW writer must fail");
@@ -3464,10 +3478,20 @@ mod tests {
             Some(chain[0].2.as_slice())
         );
         drop(ro);
+        #[cfg(windows)]
+        assert!(retired.exists(), "read-only open removed a retirement file");
 
         // Dropping writer1 releases `.antelope.lock` so a subsequent RW open succeeds.
         drop(writer1);
         let mut writer2 = SpringBlockLog::open_rw(rw_cfg).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(!retired.exists());
+            assert_eq!(
+                fs::read(tmp.path().join(".tmp.retired.100.25.extra")).unwrap(),
+                [2]
+            );
+        }
         writer2
             .append_raw(chain[1].0, chain[1].1, &chain[1].2)
             .unwrap();
