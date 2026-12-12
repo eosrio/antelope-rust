@@ -81,6 +81,9 @@ pub const FEAT_ALL: u32 = FEAT_PREACTIVATE
 ///
 /// Explicitly excluded from [`FEAT_ALL`] and from Legacy Profile `(0, 0)`.
 pub const FEAT_MODERN_CRYPTO_V1: u32 = 1 << 16;
+/// Opt-in curve operations, batch verification and BIP-340 alias. Neither a Spring
+/// feature nor implied by Modern Crypto V1 or the Modern execution profile.
+pub const FEAT_MODERN_CRYPTO_V2: u32 = 1 << 17;
 
 /// Static WebAssembly signature entry for a registered host function.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -775,6 +778,59 @@ pub const MODERN_CRYPTO_ENV_HOST_SIGNATURES: [HostFnSignature; 3] = [
     ),
 ];
 
+/// Host signatures enabled by explicit chain policy on either execution profile.
+/// The point operations write through their final pointer/length pair.
+pub const MODERN_CRYPTO_V2_HOST_SIGNATURES: [HostFnSignature; 7] = [
+    env_sig(
+        "ed25519_point_add",
+        &[I32; 6],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V2,
+    ),
+    env_sig(
+        "ed25519_scalar_mult_base",
+        &[I32; 4],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V2,
+    ),
+    env_sig(
+        "ed25519_weighted_sum",
+        &[I32; 6],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V2,
+    ),
+    env_sig(
+        "ed25519_verify_batch",
+        &[I32; 8],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V2,
+    ),
+    env_sig(
+        "secp256k1_point_add",
+        &[I32; 6],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V2,
+    ),
+    env_sig(
+        "secp256k1_weighted_sum",
+        &[I32; 6],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V2,
+    ),
+    env_sig("bip340_verify", &[I32; 6], &[I32], FEAT_MODERN_CRYPTO_V2),
+];
+
+/// Resolve a V2 signature without implying that the chain has activated it.
+#[must_use]
+pub fn lookup_modern_crypto_v2_host_signature(
+    module: &str,
+    name: &str,
+) -> Option<&'static HostFnSignature> {
+    MODERN_CRYPTO_V2_HOST_SIGNATURES
+        .iter()
+        .find(|s| s.module == module && s.name == name)
+}
+
 /// Looks up a registered Spring legacy `(0, 0)` host function signature by `(module, name)`.
 ///
 /// Strictly excludes Modern Profile `(0, 1)` extension intrinsics so Legacy Profile `(0, 0)`
@@ -828,11 +884,14 @@ pub fn whitelisted_intrinsics_for_mask(feature_mask: u32) -> Vec<&'static str> {
 }
 
 /// Returns the list of whitelisted `env.*` intrinsic names active for Modern Profile `(0, 1)`
-/// under `feature_mask`, appending [`MODERN_CRYPTO_ENV_HOST_SIGNATURES`] only when
-/// [`FEAT_MODERN_CRYPTO_V1`] is set in `feature_mask`.
+/// under `feature_mask`, appending only the requested crypto tables. V2 still
+/// requires explicit chain policy during validation and dispatch.
 pub fn whitelisted_intrinsics_for_modern_mask(feature_mask: u32) -> Vec<&'static str> {
     let mut out = whitelisted_intrinsics_for_mask(feature_mask);
-    for sig in &MODERN_CRYPTO_ENV_HOST_SIGNATURES {
+    for sig in MODERN_CRYPTO_ENV_HOST_SIGNATURES
+        .iter()
+        .chain(&MODERN_CRYPTO_V2_HOST_SIGNATURES)
+    {
         if (feature_mask & sig.feature_bit) != 0 {
             out.push(sig.name);
         }

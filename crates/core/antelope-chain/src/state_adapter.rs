@@ -1509,6 +1509,13 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
             if let Some(feature) = ProtocolFeature::from_default_digest(digest) {
                 wasm_mask |= feature.wasm_mask_bit();
                 match feature {
+                    ProtocolFeature::ModernCryptoV2
+                        if features.has_custom_feature(
+                            crate::features::MODERN_CRYPTO_V2_CUSTOM_FEATURE,
+                        ) =>
+                    {
+                        add_modern_crypto_v2_intrinsics(&mut ps.whitelisted_intrinsics);
+                    }
                     ProtocolFeature::WebauthnKey => {
                         ps.num_supported_key_types = ps.num_supported_key_types.max(3);
                     }
@@ -1589,6 +1596,12 @@ fn remove_all_deferred_transactions<B: FinalizedBackend>(
         state.delete_generated_transaction(&id)?;
     }
     Ok(())
+}
+
+fn add_modern_crypto_v2_intrinsics(whitelisted: &mut Vec<String>) {
+    for sig in &antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
+        add_whitelisted_intrinsic_preserving_defaults(whitelisted, sig.name);
+    }
 }
 
 fn add_whitelisted_intrinsic_preserving_defaults(whitelisted: &mut Vec<String>, intrinsic: &str) {
@@ -1843,6 +1856,26 @@ mod tests {
 
     use super::*;
     use crate::authority::{AuthCheckConfig, check_actions_authorization};
+
+    #[test]
+    fn recording_modern_crypto_v2_digest_alone_cannot_extend_the_whitelist() {
+        use antelope_state::types::ProtocolStateRow;
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let digest = crate::features::ProtocolFeature::ModernCryptoV2.default_digest();
+        let original = vec!["get_action".to_owned()];
+        state
+            .put_protocol_state(&ProtocolStateRow {
+                activated_protocol_features: vec![],
+                preactivated_protocol_features: vec![digest.0],
+                whitelisted_intrinsics: original.clone(),
+                num_supported_key_types: 2,
+            })
+            .unwrap();
+        apply_protocol_feature_activations(&mut state, &[digest], 2).unwrap();
+        let ps = state.get_protocol_state().unwrap().unwrap();
+        assert_eq!(ps.activated_protocol_features[0].feature_digest, digest.0);
+        assert_eq!(ps.whitelisted_intrinsics, original);
+    }
 
     #[test]
     fn activating_deferred_features_refunds_legacy_ram() {

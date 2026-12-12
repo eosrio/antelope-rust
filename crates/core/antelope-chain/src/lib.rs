@@ -43,7 +43,8 @@ pub use exec::{
 pub use features::{
     ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX,
     ALCOR_MLDSA_VERIFY_FEATURE_ID, FeatureError, FeatureRecognitionStatus, FeatureSet,
-    ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID, alcor_mldsa_verify_feature_digest,
+    MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID,
+    alcor_mldsa_verify_feature_digest,
 };
 pub use host_adapter::{
     ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, MAX_FINALIZER_DESCRIPTION_SIZE,

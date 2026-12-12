@@ -41,7 +41,8 @@ use antelope_state::{
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
 use antelope_wasm_frontend::profile::ProfileId;
 use antelope_wasm_frontend::{
-    FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
+    FEAT_ALL, MODERN_CRYPTO_V2_HOST_SIGNATURES, ValidationMode, WasmConfig, WasmFrontend,
+    whitelisted_intrinsics_for_mask,
 };
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
 use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedModule};
@@ -4873,8 +4874,10 @@ impl<'a> BlockExecEnv<'a> {
             .iter()
             .map(String::as_str)
             .collect();
-        if self.features.is_alcor_mldsa_verify_activated() && !refs.contains(&"mldsa_verify") {
-            refs.push("mldsa_verify");
+        for name in activated_extension_names(self.features) {
+            if !refs.contains(&name) {
+                refs.push(name);
+            }
         }
         refs
     }
@@ -5241,6 +5244,20 @@ fn load_whitelisted_intrinsics<B: FinalizedBackend>(
         .collect())
 }
 
+// Apply and setcode must recognize the same protocol-activated extensions even
+// when a restored protocol state carries an older whitelist.
+fn activated_extension_names(features: &FeatureSet) -> impl Iterator<Item = &'static str> {
+    let mldsa = features
+        .is_alcor_mldsa_verify_activated()
+        .then_some("mldsa_verify");
+    let crypto_v2 = features
+        .is_modern_crypto_v2_activated()
+        .then_some(&MODERN_CRYPTO_V2_HOST_SIGNATURES);
+    mldsa
+        .into_iter()
+        .chain(crypto_v2.into_iter().flatten().map(|sig| sig.name))
+}
+
 fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
     state: &ChainState<B>,
     spec: &ChainSpec,
@@ -5252,8 +5269,10 @@ fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
             wl.push(custom.clone());
         }
     }
-    if features.is_alcor_mldsa_verify_activated() && !wl.iter().any(|e| e == "mldsa_verify") {
-        wl.push("mldsa_verify".to_owned());
+    for name in activated_extension_names(features) {
+        if !wl.iter().any(|existing| existing == name) {
+            wl.push(name.to_owned());
+        }
     }
     Ok(wl)
 }
@@ -6448,13 +6467,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             .as_ref()
             .map(std::cell::Cell::get),
     )
-    .with_ed25519_verify_enabled(
-        env.spec
-            .extensions
-            .custom_intrinsics
-            .iter()
-            .any(|s| s == "ed25519_verify"),
-    )
+    .with_custom_intrinsics(&env.spec.extensions.custom_intrinsics)
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)
     .with_pending_limits(tx_pending_limits, block_pending_ref);

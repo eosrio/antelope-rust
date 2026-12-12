@@ -14,6 +14,7 @@ pub mod bn254_ops;
 pub mod builtins;
 pub mod dispatch;
 pub mod memory;
+mod modern_crypto_v2;
 pub mod registry;
 
 use antelope_crypto::CryptoBackend;
@@ -31,10 +32,11 @@ pub use memory::{GuardPageSemantics, LinearMemoryView, PointerError};
 pub use registry::{
     ALL_INTRINSIC_IDS, ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT,
     HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT, IntrinsicCategory, IntrinsicId,
-    MODERN_CRYPTO_HOST_INTRINSICS, MODERN_CRYPTO_INTRINSIC_COUNT, PQ_HOST_INTRINSICS,
-    PQ_INTRINSIC_COUNT, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID, feature_gated_intrinsics,
-    genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic, lookup_intrinsic_by_id,
-    lookup_intrinsic_id, lookup_modern_crypto_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
+    MODERN_CRYPTO_HOST_INTRINSICS, MODERN_CRYPTO_INTRINSIC_COUNT, MODERN_CRYPTO_V2_HOST_INTRINSICS,
+    PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID,
+    feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic,
+    lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
+    lookup_modern_crypto_v2_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
 };
 
 /// Legacy Phase 0 bridge exposing chain state and cryptography services to `env.*` host functions.

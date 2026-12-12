@@ -15,7 +15,9 @@
 pub mod base64url;
 pub mod bls;
 pub mod bls_threshold;
+pub mod curve_ops;
 pub mod ecdsa;
+pub mod ed25519_batch;
 pub mod fndsa;
 pub mod kem;
 pub mod keys;

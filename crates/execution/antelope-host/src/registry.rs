@@ -50,6 +50,8 @@ pub enum ActivationGate {
     /// `ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
     /// Never included in Legacy Profile `(0, 0)` or the 197-entry Spring table.
     ModernCryptoV1,
+    /// Explicit per-chain curve operations, Ed25519 batch verification and BIP-340 alias.
+    ModernCryptoV2,
 }
 
 impl ActivationGate {
@@ -1622,6 +1624,34 @@ pub const MODERN_CRYPTO_HOST_INTRINSICS: [HostIntrinsic; MODERN_CRYPTO_INTRINSIC
     ),
 ];
 
+/// Independent of the Spring and ModernCryptoV1 registries.
+pub const MODERN_CRYPTO_V2_HOST_INTRINSICS: [HostIntrinsic; 7] = [
+    modern_v2("ed25519_point_add"),
+    modern_v2("ed25519_scalar_mult_base"),
+    modern_v2("ed25519_weighted_sum"),
+    modern_v2("ed25519_verify_batch"),
+    modern_v2("secp256k1_point_add"),
+    modern_v2("secp256k1_weighted_sum"),
+    modern_v2("bip340_verify"),
+];
+
+const fn modern_v2(name: &'static str) -> HostIntrinsic {
+    entry(
+        name,
+        ActivationGate::ModernCryptoV2,
+        IntrinsicCategory::ModernCrypto,
+        true,
+        false,
+    )
+}
+
+/// Look up only those names gated by ModernCryptoV2.
+pub fn lookup_modern_crypto_v2_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
+    MODERN_CRYPTO_V2_HOST_INTRINSICS
+        .iter()
+        .find(|meta| meta.name == name)
+}
+
 pub use antelope_wasm_engine::{
     ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
 };
@@ -1723,12 +1753,13 @@ pub fn lookup_modern_crypto_intrinsic(name: &str) -> Option<&'static HostIntrins
 }
 
 /// Looks up an `env.*` host intrinsic by exact symbol name across the 197 Spring intrinsics,
-/// the post-quantum [`PQ_HOST_INTRINSICS`] table, and [`MODERN_CRYPTO_HOST_INTRINSICS`].
+/// the post-quantum registry, and both modern crypto registries.
 #[inline]
 pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
     lookup_intrinsic_id(name)
         .map(lookup_intrinsic_by_id)
         .or_else(|| lookup_modern_crypto_intrinsic(name))
+        .or_else(|| lookup_modern_crypto_v2_intrinsic(name))
 }
 
 /// Iterates over all `env.*` intrinsics activated by `gate`.
@@ -1737,6 +1768,7 @@ pub fn intrinsics_for_gate(gate: ActivationGate) -> impl Iterator<Item = &'stati
         .iter()
         .chain(PQ_HOST_INTRINSICS.iter())
         .chain(MODERN_CRYPTO_HOST_INTRINSICS.iter())
+        .chain(MODERN_CRYPTO_V2_HOST_INTRINSICS.iter())
         .filter(move |item| item.gate == gate)
 }
 

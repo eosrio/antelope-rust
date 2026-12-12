@@ -277,34 +277,8 @@ fn reverse_48(src: &[u8], dst: &mut [u8]) {
 pub fn bls_public_key_from_spring_le(
     bytes: &[u8; BLS_PUBLIC_KEY_LEN],
 ) -> Result<G1Affine, CryptoError> {
-    if bytes.iter().all(|&b| b == 0) {
-        return Ok(G1Affine::identity());
-    }
-    // BLS12-381 field modulus `p` is 381 bits, so the top 3 bits of byte 47 (LE MSB) must be 0;
-    // enforcing this prevents non-canonical inputs from accidentally triggering Zcash flag bits.
-    if (bytes[47] & 0xe0) != 0 || (bytes[95] & 0xe0) != 0 {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "BLS G1 coordinate exceeds field modulus",
-        });
-    }
-
-    let mut be = [0u8; 96];
-    reverse_48(&bytes[0..48], &mut be[0..48]);
-    reverse_48(&bytes[48..96], &mut be[48..96]);
-
-    // `from_uncompressed_unchecked` verifies canonical `< p` without subgroup check;
-    // explicitly enforce `is_on_curve()` (`y^2 = x^3 + 4`) to match `g1::fromAffineBytesLE`.
-    let point = Option::<G1Affine>::from(G1Affine::from_uncompressed_unchecked(&be)).ok_or(
-        CryptoError::InvalidPublicKey {
-            reason: "BLS G1 point has non-canonical coordinate",
-        },
-    )?;
-    if !bool::from(point.is_on_curve()) {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "BLS G1 point is not on curve",
-        });
-    }
-    Ok(point)
+    antelope_primitives::bls_wire::decode_g1_le(bytes)
+        .map_err(|reason| CryptoError::InvalidPublicKey { reason })
 }
 
 /// Encodes a [`G1Affine`] point into Spring's 96-byte uncompressed LE affine format.
@@ -330,38 +304,8 @@ pub fn bls_public_key_to_spring_le(point: &G1Affine) -> [u8; BLS_PUBLIC_KEY_LEN]
 pub fn bls_signature_from_spring_le(
     bytes: &[u8; BLS_SIGNATURE_LEN],
 ) -> Result<G2Affine, CryptoError> {
-    if bytes.iter().all(|&b| b == 0) {
-        return Ok(G2Affine::identity());
-    }
-    if (bytes[47] & 0xe0) != 0
-        || (bytes[95] & 0xe0) != 0
-        || (bytes[143] & 0xe0) != 0
-        || (bytes[191] & 0xe0) != 0
-    {
-        return Err(CryptoError::InvalidSignature {
-            reason: "BLS G2 coordinate exceeds field modulus",
-        });
-    }
-
-    // Spring LE layout: [x.c0_le (0..48), x.c1_le (48..96), y.c0_le (96..144), y.c1_le (144..192)]
-    // Zcash BE layout:  [x.c1_be (0..48), x.c0_be (48..96), y.c1_be (96..144), y.c0_be (144..192)]
-    let mut be = [0u8; 192];
-    reverse_48(&bytes[48..96], &mut be[0..48]);
-    reverse_48(&bytes[0..48], &mut be[48..96]);
-    reverse_48(&bytes[144..192], &mut be[96..144]);
-    reverse_48(&bytes[96..144], &mut be[144..192]);
-
-    let point = Option::<G2Affine>::from(G2Affine::from_uncompressed_unchecked(&be)).ok_or(
-        CryptoError::InvalidSignature {
-            reason: "BLS G2 point has non-canonical coordinate",
-        },
-    )?;
-    if !bool::from(point.is_on_curve()) {
-        return Err(CryptoError::InvalidSignature {
-            reason: "BLS G2 point is not on curve",
-        });
-    }
-    Ok(point)
+    antelope_primitives::bls_wire::decode_g2_le(bytes)
+        .map_err(|reason| CryptoError::InvalidSignature { reason })
 }
 
 /// Encodes a [`G2Affine`] point into Spring's 192-byte uncompressed LE affine format.
