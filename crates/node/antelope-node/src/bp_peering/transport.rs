@@ -112,21 +112,28 @@ fn payload(tag: u8, body: &impl FcEncode) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-/// Marks an authentication failure that only a misbehaving peer produces: a malformed
-/// handshake frame, or a proof that does not verify. A timeout, a peer without the
-/// capability and an authorization that went stale are not marked.
+/// Marks a malformed authentication frame, which only a misbehaving peer sends.
 #[derive(Debug)]
 pub(crate) struct AuthMisbehavior;
 
 impl std::fmt::Display for AuthMisbehavior {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid BP authentication frame or proof")
+        f.write_str("malformed BP authentication frame")
     }
 }
 
-/// Whether a failed [`BpLink::authenticate`] should count against the peer's host.
+/// Whether a failed [`BpLink::authenticate`] should count against the peer's host: a
+/// malformed or oversized frame, or a proof whose live signature is not over this session.
+///
+/// Everything else is left out on purpose, because it can happen to an honest peer or
+/// reflects this node's own state: a timeout, a peer without the capability, a clock outside
+/// the allowed skew, a certificate that expired or was revoked, an issuer no longer in the
+/// active schedule, and a local authority that is suspended or changing.
 pub(crate) fn is_auth_misbehavior(err: &anyhow::Error) -> bool {
     err.downcast_ref::<AuthMisbehavior>().is_some()
+        || err
+            .downcast_ref::<super::auth::InvalidLiveSignature>()
+            .is_some()
         || matches!(
             err.downcast_ref::<crate::p2p::P2pError>(),
             Some(crate::p2p::P2pError::FrameTooLarge { .. })
@@ -330,9 +337,7 @@ impl Link {
             let endpoint = endpoint.map(str::to_owned);
             let producer = received.producer;
             let mut ticket = blocking_auth(move || {
-                verifier
-                    .verify(&receiving, &received, now_ms(), allow_stale)
-                    .context(AuthMisbehavior)?;
+                verifier.verify(&receiving, &received, now_ms(), allow_stale)?;
                 let authorization =
                     verifier.verified(id, &received, outbound, endpoint.as_deref(), allow_stale)?;
                 Ok(AdmissionTicket {
@@ -977,6 +982,41 @@ mod tests {
         assert!(is_auth_misbehavior(&marked.context("outer context")));
         let oversized = anyhow::Error::from(crate::p2p::P2pError::FrameTooLarge { len: 9, max: 8 });
         assert!(is_auth_misbehavior(&oversized));
+        // A genuine proof checked against another session's transcript is marked. The same
+        // proof outside the allowed clock skew, or checked while the local authority is
+        // suspended, is not: neither says anything about the peer.
+        let (signer, verifier) = (Fixture::new(1), Fixture::new(2));
+        let transcript = |signer_role| AuthTranscript {
+            signer_role,
+            chain_id: CHAIN,
+            signer_node_id: Checksum256([3; 32]),
+            verifier_node_id: Checksum256([7; 32]),
+            verifier_challenge_nonce: [8; 32],
+            signer_challenge_nonce: [9; 32],
+        };
+        let now = now_ms();
+        let proof = signer
+            .prove(&transcript(AuthRole::Dialer), now, false)
+            .unwrap();
+        let other_session = verifier
+            .verify(&transcript(AuthRole::Listener), &proof, now, false)
+            .unwrap_err();
+        assert!(is_auth_misbehavior(&other_session), "{other_session:#}");
+        let skewed = verifier
+            .verify(
+                &transcript(AuthRole::Dialer),
+                &proof,
+                now + 3_600_000,
+                false,
+            )
+            .unwrap_err();
+        assert!(!is_auth_misbehavior(&skewed), "{skewed:#}");
+        verifier.stale.store(true, Ordering::Release);
+        let suspended = verifier
+            .verify(&transcript(AuthRole::Dialer), &proof, now, false)
+            .unwrap_err();
+        assert!(!is_auth_misbehavior(&suspended), "{suspended:#}");
+
         for honest in [
             anyhow::anyhow!("peer does not support required BP authentication"),
             anyhow::anyhow!("BP authentication deadline expired"),
