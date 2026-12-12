@@ -355,8 +355,7 @@ fn is_cross_device_error(err: &io::Error) -> bool {
 /// Moves `src` to `dst` using atomic `fs::rename`, automatically falling back to
 /// [`copy_sync_rename_unlink`] on cross-filesystem (`EXDEV` / `ERROR_NOT_SAME_DEVICE`) errors.
 ///
-/// Callers MUST close any open file handles referencing `src` or `dst` before invoking this
-/// function so Windows renames/unlinks never fail with sharing violations.
+/// Close writer handles before moving. Detached Windows readers must share delete access.
 pub fn move_file_atomic_or_cross_fs(
     src: &Path,
     dst: &Path,
@@ -427,11 +426,26 @@ pub fn copy_sync_rename_unlink(src: &Path, dst: &Path) -> Result<(), SegmentCata
         return Err(err);
     }
 
-    fs::remove_file(src)?;
+    retire_moved_file(src)?;
     if let Some(src_parent) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
         sync_dir(src_parent)?;
     }
     Ok(())
+}
+
+/// On exFAT, unlinking a file held by a delete-sharing reader reserves its
+/// name until the last handle closes. Free the reusable name *before* unlink.
+/// The caller has already installed the replacement or archive.
+pub(crate) fn retire_moved_file(src: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let seq = ARCHIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let retired = src.with_file_name(format!(".tmp.retired.{}.{seq}", std::process::id()));
+        fs::rename(src, &retired)?;
+        fs::remove_file(retired)
+    }
+    #[cfg(not(windows))]
+    fs::remove_file(src)
 }
 
 /// Resolves a relative or absolute catalog subdirectory against `base_dir`.
@@ -1274,9 +1288,14 @@ mod tests {
         let src_xdev = tmp.path().join("xdev_src.log");
         let dst_xdev = archive_dir.join("xdev_dst.log");
         fs::write(&src_xdev, b"cross-fs-durable-payload").unwrap();
+        let pinned = File::open(&src_xdev).unwrap();
         copy_sync_rename_unlink(&src_xdev, &dst_xdev).unwrap();
         assert!(!src_xdev.exists());
         assert_eq!(fs::read(&dst_xdev).unwrap(), b"cross-fs-durable-payload");
+        fs::write(&src_xdev, b"new segment").unwrap();
+        let mut prefix = [0; 5];
+        read_exact_at(&pinned, 0, &mut prefix).unwrap();
+        assert_eq!(&prefix, b"cross");
         // Confirm zero leftover `.tmp.*` files in archive_dir.
         for entry in fs::read_dir(&archive_dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();

@@ -84,7 +84,7 @@ fn cold_reads_allow_append_wal_replacement_rotation_and_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let segmented = config.format != super::BlockLogFormat::NativeV1;
         let config = config.with_stride(4).with_max_retained_files(Some(1));
-        let provider = provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+        let provider = provider(BlockLog::open_with_config(dir.path(), config.clone()).unwrap());
         assert_eq!(provider.block_log_bounds(), (0, 0));
         assert_eq!(provider.get_raw_block_by_num(101), None);
         append(&provider, &blocks[..1]);
@@ -110,6 +110,12 @@ fn cold_reads_allow_append_wal_replacement_rotation_and_eviction() {
         }
         check_block(&provider, &blocks[4]);
         check_block(&provider, &blocks[8]);
+        drop(provider);
+        let reopened = self::provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+        assert_eq!(reopened.block_log_bounds(), (first, 109));
+        for block in blocks.iter().filter(|(height, _, _)| *height >= first) {
+            check_block(&reopened, block);
+        }
     }
 }
 
