@@ -167,6 +167,35 @@ async fn sync_from_peer(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_snapshot_rejects_ship_even_without_finality_data() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let snapshot = tmp.path().join("legacy.bin");
+    let spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    snapshot_at_15(&spec, &snapshot)?;
+    for (mode, listen, dir) in [
+        ("listen", Some("127.0.0.1:0".parse()?), None),
+        ("archive", None, Some(tmp.path().join("history"))),
+    ] {
+        let mut cfg = test_config(tmp.path().join(mode), ReplayBackendKind::Mem);
+        cfg.chain_id = spec.network.chain_id;
+        cfg.spec = spec.clone();
+        cfg.snapshot = Some(snapshot.display().to_string());
+        cfg.finality_data_history = false;
+        cfg.ship_listen = listen;
+        cfg.ship_dir = dir;
+        let error = NodeRuntime::start(cfg)
+            .await
+            .err()
+            .context("legacy follower started a SHiP service")?;
+        assert!(
+            format!("{error:#}").contains("legacy DPoS follower cannot start Savanna history"),
+            "{mode}: {error:#}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_head() -> Result<()>
 {
     let tmp = tempfile::tempdir()?;
@@ -178,6 +207,16 @@ async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_
     cfg.spec = spec;
     cfg.snapshot = Some(snapshot.display().to_string());
     cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    // Use the actual CLI default for the SHiP stream selector on boot and resume.
+    let defaults = crate::config::resolve_run_options(
+        None,
+        crate::config::RunCliOverrides {
+            spec: Some("specs/alcor-testnet.toml".into()),
+            snapshot: cfg.snapshot.clone(),
+            ..Default::default()
+        },
+    )?;
+    cfg.finality_data_history = defaults.finality_data_history;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     cfg.p2p_peers = vec![listener.local_addr()?.to_string()];
     let node = NodeRuntime::start(cfg.clone()).await?;

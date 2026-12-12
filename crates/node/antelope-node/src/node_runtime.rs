@@ -9160,13 +9160,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 config.http_listen.is_none() || producer_cfg.http_read_mode == HttpReadMode::Head,
                 "legacy DPoS HTTP publication requires head read mode"
             );
+            // finality_data_history selects a stream on an active SHiP writer.
+            // It defaults to true even when neither SHiP endpoint nor archive is configured.
             ensure!(
                 config.ship_listen.is_none()
                     && config.ship_dir.is_none()
                     && config.deep_api.is_none()
                     && config.wormdb.is_none()
                     && !config.state_commitment_hook
-                    && !config.finality_data_history
                     && !producer_cfg.enable_account_queries
                     && producer_cfg.light_webtransport.is_none(),
                 "legacy DPoS follower cannot start Savanna history, indexing or light-proof services"
