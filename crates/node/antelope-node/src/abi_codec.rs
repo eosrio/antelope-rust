@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use antelope_crypto::sha256;
+use antelope_crypto::{alcor_strings, sha256};
 use antelope_primitives::{Checksum256, Name, TimingSpec};
 use rs_abieos::{
     AbiHandle, Abieos, BlockTimestampConfig, CodecLimits, CodecOptions, KeyFormatConfig,
@@ -181,6 +181,48 @@ struct RawAbiVariant {
     types: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum JsonTarget<'a> {
+    Spring,
+    Encoder(&'a AtomicBool),
+}
+
+// Only rewrite typed ABI fields. Memo text, map keys and variant tags can
+// legitimately contain exactly the same strings as public keys.
+fn prepare_key(ty: &str, value: &mut Value) -> Result<(), AbiCodecError> {
+    let Value::String(s) = value else {
+        return Ok(());
+    };
+    let invalid = |e: antelope_crypto::CryptoError| AbiCodecError::Other(e.to_string());
+    if ty == "public_key"
+        && let Some(body) = s.strip_prefix("PUB_EM_")
+    {
+        let digits = body
+            .strip_prefix("0x")
+            .or_else(|| body.strip_prefix("0X"))
+            .unwrap_or(body);
+        // Already compressed keys (including stored opaque bytes) are native
+        // rs_abieos input. Validate and compress only Spring's longer forms.
+        if matches!(digits.len(), 128 | 130) {
+            let key = alcor_strings::parse_em_public_key_body(digits).map_err(invalid)?;
+            *s = format!("PUB_EM_0x{}", hex::encode(key));
+        }
+    } else if ty == "public_key"
+        && let Some(body) = s.strip_prefix("PUB_ED_")
+    {
+        alcor_strings::check_ed_body_len::<32>(body, "ED public key").map_err(invalid)?;
+    } else if ty == "signature"
+        && let Some(body) = s.strip_prefix("SIG_ED_")
+    {
+        alcor_strings::check_ed_body_len::<96>(body, "ED signature").map_err(invalid)?;
+    } else if ty == "private_key"
+        && let Some(body) = s.strip_prefix("PVT_ED_")
+    {
+        alcor_strings::check_ed_body_len::<64>(body, "ED private key").map_err(invalid)?;
+    }
+    Ok(())
+}
+
 impl AbiSchema {
     /// Parses the lightweight schema from raw binary ABI bytes.
     #[must_use]
@@ -234,33 +276,49 @@ impl AbiSchema {
 
     /// Normalizes a decoded `rs_abieos` JSON value in-place to match Spring 1.2.2's
     /// `fc::json` (`stringify_large_ints_and_doubles` + lowercase hex).
-    pub(crate) fn normalize_spring_json(&self, type_name: &str, value: &mut Value) {
-        self.normalize_inner(type_name, value, 0);
+    ///
+    /// Fails where Spring's `abi_serializer` refuses to unpack: a struct with no fields
+    /// (`abi_serializer.cpp`, "Unable to unpack '…' from stream"), so callers fall back to hex
+    /// like Spring does.
+    pub(crate) fn normalize_spring_json(
+        &self,
+        type_name: &str,
+        value: &mut Value,
+    ) -> Result<(), AbiCodecError> {
+        self.normalize_inner(type_name, value, 0, JsonTarget::Spring)
     }
 
-    fn normalize_inner(&self, raw_type: &str, value: &mut Value, depth: usize) {
+    fn normalize_inner(
+        &self,
+        raw_type: &str,
+        value: &mut Value,
+        depth: usize,
+        target: JsonTarget<'_>,
+    ) -> Result<(), AbiCodecError> {
+        if let JsonTarget::Encoder(cancel) = target {
+            ensure_not_cancelled(cancel)?;
+        }
         if depth >= MAX_NORMALIZE_DEPTH {
-            return;
+            return Ok(());
         }
         // Strip binary extension suffix (`T$`) and resolve typedefs.
         let ty = self.resolve_typedef(raw_type.trim());
         if let Some(inner) = ty.strip_suffix('$') {
-            self.normalize_inner(inner, value, depth + 1);
-            return;
+            return self.normalize_inner(inner, value, depth + 1, target);
         }
         if let Some(inner) = ty.strip_suffix('?') {
             if !value.is_null() {
-                self.normalize_inner(inner, value, depth + 1);
+                self.normalize_inner(inner, value, depth + 1, target)?;
             }
-            return;
+            return Ok(());
         }
         if let Some(inner) = ty.strip_suffix("[]") {
             if let Some(arr) = value.as_array_mut() {
                 for item in arr {
-                    self.normalize_inner(inner, item, depth + 1);
+                    self.normalize_inner(inner, item, depth + 1, target)?;
                 }
             }
-            return;
+            return Ok(());
         }
         // Fixed-size arrays `T[N]`.
         if let Some(bracket) = ty.rfind('[')
@@ -273,19 +331,25 @@ impl AbiSchema {
             let inner = &ty[..bracket];
             if let Some(arr) = value.as_array_mut() {
                 for item in arr {
-                    self.normalize_inner(inner, item, depth + 1);
+                    self.normalize_inner(inner, item, depth + 1, target)?;
                 }
             }
-            return;
+            return Ok(());
         }
 
         match ty {
+            "public_key" | "signature" | "private_key"
+                if matches!(target, JsonTarget::Encoder(_)) =>
+            {
+                return prepare_key(ty, value);
+            }
+            _ if matches!(target, JsonTarget::Encoder(_)) => {}
             // Spring `fc::to_hex` always emits lowercase hex; `rs_abieos` emits uppercase.
             "bytes" | "checksum160" | "checksum256" | "checksum512" | "float128" => {
                 if let Value::String(s) = value {
                     s.make_ascii_lowercase();
                 }
-                return;
+                return Ok(());
             }
             // Spring `fc::json` `stringify_large_ints_and_doubles`: `|v| <= 0xffffffff` is a
             // JSON number; larger magnitudes stay quoted decimal strings.
@@ -298,7 +362,7 @@ impl AbiSchema {
                 if let Some(v) = parsed {
                     *value = spring_i64_json(v);
                 }
-                return;
+                return Ok(());
             }
             "uint64" => {
                 let parsed = match value {
@@ -309,7 +373,7 @@ impl AbiSchema {
                 if let Some(v) = parsed {
                     *value = spring_u64_json(v);
                 }
-                return;
+                return Ok(());
             }
             // Spring `fc::json` `stringify_large_ints_and_doubles` always emits `double_type`
             // (`float32`/`float64`) as a quoted fixed-17 string via `s_fc_to_string(double)`.
@@ -319,10 +383,30 @@ impl AbiSchema {
                 {
                     *value = spring_f64_json(d);
                 }
-                return;
+                return Ok(());
+            }
+            // `rs_abieos` prints `time_point_sec` with `.000`; Spring prints whole seconds.
+            "time_point_sec" => {
+                if let Value::String(t) = value
+                    && let Some(whole) = t.strip_suffix(".000")
+                {
+                    *t = whole.to_owned();
+                }
+                return Ok(());
+            }
+            // `rs_abieos` prints Alcor `EM` keys as `PUB_EM_0x` + the compressed point;
+            // alcor-chain's Spring prints the uncompressed point without `0x`.
+            "public_key" => {
+                if let Value::String(key) = value
+                    && let Some(body) = key.strip_prefix("PUB_EM_")
+                    && let Ok(compressed) = alcor_strings::parse_em_public_key_body(body)
+                {
+                    *key = format!("PUB_EM_{}", alcor_strings::em_public_key_body(&compressed));
+                }
+                return Ok(());
             }
             // Built-ins that need no post-normalization (`string`, `name`, `asset`,
-            // `public_key`, `signature`, `block_timestamp_type`, small ints, etc.).
+            // `signature`, `block_timestamp_type`, small ints, etc.).
             "bool"
             | "int8"
             | "uint8"
@@ -335,36 +419,41 @@ impl AbiSchema {
             | "varuint32"
             | "varint32"
             | "time_point"
-            | "time_point_sec"
             | "block_timestamp"
             | "block_timestamp_type"
             | "name"
             | "string"
-            | "public_key"
             | "private_key"
             | "signature"
             | "symbol"
             | "symbol_code"
             | "asset"
             | "bitset" => {
-                return;
+                return Ok(());
             }
             _ => {}
         }
 
         // Variants: `["alt_type_name", inner_value]`.
         if self.variants.contains_key(ty) {
-            if let Some(arr) = value.as_array_mut()
-                && arr.len() == 2
-                && let Some(alt_ty) = arr[0].as_str().map(str::to_owned)
+            if let Some([Value::String(alt_ty), inner]) =
+                value.as_array_mut().map(Vec::as_mut_slice)
             {
-                self.normalize_inner(&alt_ty, &mut arr[1], depth + 1);
+                self.normalize_inner(alt_ty, inner, depth + 1, target)?;
             }
-            return;
+            return Ok(());
         }
 
         // Structs (including base struct inheritance chain).
         if let Some(obj) = value.as_object_mut() {
+            if matches!(target, JsonTarget::Spring)
+                && obj.is_empty()
+                && self.structs.contains_key(ty)
+            {
+                return Err(AbiCodecError::Other(format!(
+                    "Unable to unpack '{ty}' from stream"
+                )));
+            }
             let mut visited = HashSet::new();
             let mut cur_name = ty;
             while visited.insert(cur_name) {
@@ -373,7 +462,7 @@ impl AbiSchema {
                 };
                 for (field_name, field_type) in &st.fields {
                     if let Some(field_val) = obj.get_mut(field_name) {
-                        self.normalize_inner(field_type, field_val, depth + 1);
+                        self.normalize_inner(field_type, field_val, depth + 1, target)?;
                     }
                 }
                 if st.base.is_empty() {
@@ -382,6 +471,7 @@ impl AbiSchema {
                 cur_name = self.resolve_typedef(&st.base);
             }
         }
+        Ok(())
     }
 }
 
@@ -476,7 +566,7 @@ pub(crate) fn bin_to_json_value(
         .map_err(|e| AbiCodecError::classify(e.to_string()))?;
     let mut val: Value = serde_json::from_str(&out)
         .map_err(|e| AbiCodecError::Other(format!("decoded '{type_name}' is not JSON: {e}")))?;
-    entry.schema.normalize_spring_json(type_name, &mut val);
+    entry.schema.normalize_spring_json(type_name, &mut val)?;
     Ok(val)
 }
 
@@ -488,6 +578,20 @@ pub(crate) fn json_to_bin(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, AbiCodecError> {
     ensure_not_cancelled(cancel)?;
+    // Avoid parsing ordinary requests twice. Escaped JSON can spell a key
+    // prefix using Unicode escapes even when its literal bytes aren't present.
+    let normalized;
+    let json = if json.contains("PUB_EM_") || json.contains("_ED_") || json.contains("\\u") {
+        let mut value =
+            serde_json::from_str(json).map_err(|e| AbiCodecError::Other(e.to_string()))?;
+        entry
+            .schema
+            .normalize_inner(type_name, &mut value, 0, JsonTarget::Encoder(cancel))?;
+        normalized = value.to_string();
+        normalized.as_str()
+    } else {
+        json
+    };
     let mut out = Vec::new();
     entry
         .handle
@@ -948,8 +1052,123 @@ mod tests {
         );
     }
 
+    /// `time_point_sec` and Alcor `EM` / `ED` keys print the way alcor-chain's Spring prints
+    /// them (values from Alcor Testnet: `tvpqauth1111::exec`, accounts `loademaaaaag` /
+    /// `loadedaaaaad`).
+    #[test]
+    fn time_point_sec_and_alcor_keys_match_spring() {
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "types": [],
+                "structs": [
+                    { "name": "row", "base": "", "fields": [
+                        { "name": "expiration", "type": "time_point_sec" },
+                        { "name": "em", "type": "public_key" },
+                        { "name": "ed", "type": "public_key" }
+                    ]}
+                ],
+                "actions": [],
+                "tables": [],
+                "ricardian_clauses": [],
+                "error_messages": [],
+                "abi_extensions": [],
+                "variants": []
+            }"#,
+        );
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&1_796_833_969_u32.to_le_bytes()); // 2026-12-09T16:32:49
+        bin.push(3); // EM
+        bin.extend_from_slice(
+            &hex::decode("02fc1c4b9cb3cb694770ab124ad378d61ece3c56d0e1945fb4d226950bedbc3d57")
+                .unwrap(),
+        );
+        bin.push(4); // ED
+        bin.extend_from_slice(
+            &hex::decode("093b617623949355f5399796e308add75c032c71fb448560d140801c471fbec3")
+                .unwrap(),
+        );
+
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("keys"), || Some(abi)).unwrap().unwrap();
+        let val = bin_to_json_value(entry, "row", &bin, &cancel).unwrap();
+
+        assert_eq!(val["expiration"], "2026-12-09T16:32:49");
+        assert_eq!(
+            val["em"],
+            "PUB_EM_04fc1c4b9cb3cb694770ab124ad378d61ece3c56d0e1945fb4d226950bedbc3d57c2aa5c3f14a6a2b8d1b8d9ab80b3fc6f11f65785281d3a3868568c2c5105f084"
+        );
+        assert_eq!(
+            val["ed"],
+            "PUB_ED_d3BnJPPEyCfyBakQ2tUYbZuxEAaut2mt2VBD3AHCtMx"
+        );
+        assert_eq!(
+            json_to_bin(entry, "row", &val.to_string(), &cancel).unwrap(),
+            bin
+        );
+    }
+
+    #[test]
+    fn alcor_typed_keys_round_trip_without_rewriting_memo_text() {
+        let abi = abi_bin(
+            r#"{
+            "version":"eosio::abi/1.1",
+            "types":[{"new_type_name":"key_alias","type":"public_key"}],
+            "structs":[
+                {"name":"base","base":"","fields":[{"name":"memo","type":"string"}]},
+                {"name":"row","base":"base","fields":[{"name":"keys","type":"key_alias[]"},{"name":"choice","type":"choice"}]}
+            ],
+            "variants":[{"name":"choice","types":["public_key","string"]}]
+        }"#,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("keys"), || Some(abi)).unwrap().unwrap();
+        let compressed = "02fc1c4b9cb3cb694770ab124ad378d61ece3c56d0e1945fb4d226950bedbc3d57";
+        let key = format!(
+            "PUB_EM_{}",
+            alcor_strings::em_public_key_body(
+                &hex::decode(compressed).unwrap().try_into().unwrap()
+            )
+        );
+        let input = serde_json::json!({"memo":key, "keys":[key], "choice":["public_key",key]});
+        let bin = json_to_bin(entry, "row", &input.to_string(), &cancel).unwrap();
+        assert_eq!(
+            bin_to_json_value(entry, "row", &bin, &cancel).unwrap(),
+            input
+        );
+        let invalid = format!("\"PUB_EM_04{}\"", "ff".repeat(64));
+        assert!(json_to_bin(entry, "public_key", &invalid, &cancel).is_err());
+        let oversized = format!("\"PUB_ED_{}\"", "1".repeat(45));
+        assert!(json_to_bin(entry, "public_key", &oversized, &cancel).is_err());
+    }
+
     /// Issue #7: Spring 1.2.2 value format parity for hex casing, int64/uint64 thresholds,
     /// float32/float64 fixed-17 strings, and legacy `EOS...` K1 public keys.
+    #[test]
+    fn empty_struct_does_not_decode_like_spring() {
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "structs": [
+                    { "name": "noargs", "base": "", "fields": [] },
+                    { "name": "wrapper", "base": "", "fields": [
+                        { "name": "inner", "type": "noargs" }
+                    ]}
+                ]
+            }"#,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis
+            .handle(name("app.qudo"), || Some(abi))
+            .unwrap()
+            .unwrap();
+        assert!(bin_to_json_value(entry, "noargs", &[], &cancel).is_err());
+        assert!(bin_to_json_value(entry, "wrapper", &[], &cancel).is_err());
+    }
+
     #[test]
     fn issue7_spring_value_format_parity() {
         let abi = abi_bin(
@@ -1002,7 +1221,9 @@ mod tests {
         bin.extend_from_slice(&4_294_967_295_u64.to_le_bytes()); // u_small (boundary)
         bin.extend_from_slice(&4_294_967_296_u64.to_le_bytes()); // u_large
         bin.extend_from_slice(&1.5_f32.to_le_bytes()); // f32_val
-        bin.extend_from_slice(&2.5_f64.to_le_bytes()); // f64_val
+        // f64_val: a Telos producer's `total_votes`, which a parser that is not correctly
+        // rounded reads back one ulp high.
+        bin.extend_from_slice(&f64::from_bits(0x421e_0f6c_ad92_2e01).to_le_bytes());
         // K1 public key: variant 0 + 33-byte compressed secp256k1 generator point G
         bin.push(0);
         bin.extend_from_slice(&[
@@ -1032,7 +1253,10 @@ mod tests {
         assert_eq!(val["u_small"], serde_json::json!(4_294_967_295_u64));
         assert_eq!(val["u_large"], serde_json::json!("4294967296"));
         assert_eq!(val["f32_val"], serde_json::json!("1.50000000000000000"));
-        assert_eq!(val["f64_val"], serde_json::json!("2.50000000000000000"));
+        assert_eq!(
+            val["f64_val"],
+            serde_json::json!("32276949860.54492568969726562")
+        );
 
         // 7c: K1 public_key emits legacy `EOS...` matching Spring 1.2.2 `public_key::to_string`.
         let pk = val["pk"].as_str().expect("pk string");

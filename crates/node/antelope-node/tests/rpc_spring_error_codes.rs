@@ -12,7 +12,7 @@
 //!    (`3040008` / `409`), `eosio_assert` (`3050003`), `eosio_assert_code` (`3050004`),
 //!    `abort_called` (`3050008`), unauthorized RAM increase (`3050010`), WASM trap/validation
 //!    (`3070000`), RAM exceeded (`3080001`), TX NET exceeded (`3080002`), TX CPU exceeded
-//!    (`3080004`), deadline exceeded (`3080006` / `408`), missing authority (`3090003` / `401`),
+//!    (`3080004`), deadline exceeded (`3080006`), missing authority (`3090003`),
 //!    duplicate/irrelevant sig & auth (`3090001`/`3090002`/`3090005`), action validation fallback
 //!    (`3050000`), disabled admin/producer endpoints (`403` / `3110000`), unknown route
 //!    (`404` / `3200006`), wrong method (`405` / `3200006`), and oversized payload (`413` / `3200006`).
@@ -751,8 +751,8 @@ async fn spring_rpc_error_codes_comprehensive_loopback_matrix() {
         ),
         (
             "WASM trap on asserttest <= asserttest::spin: DeadlineExceeded",
-            408,
-            "Request Timeout",
+            500,
+            "Internal Service Error",
             3_080_006,
             "deadline_exception",
             "Transaction took too long",
@@ -778,8 +778,8 @@ async fn spring_rpc_error_codes_comprehensive_loopback_matrix() {
         ),
         (
             "unsatisfied authorization alice@active",
-            401,
-            "UnAuthorized",
+            500,
+            "Internal Service Error",
             3_090_003,
             "unsatisfied_authorization",
             "Provided keys, permissions, and delays do not satisfy declared authorizations",
@@ -787,8 +787,8 @@ async fn spring_rpc_error_codes_comprehensive_loopback_matrix() {
         ),
         (
             "WASM trap on asserttest <= asserttest::needbob: HostAbort { message: \"missing authority of bob\" }",
-            401,
-            "UnAuthorized",
+            500,
+            "Internal Service Error",
             3_090_003,
             "unsatisfied_authorization",
             "Provided keys, permissions, and delays do not satisfy declared authorizations",
@@ -1936,7 +1936,7 @@ async fn real_savanna_controller_end_to_end_spring_error_codes() {
         },
     );
 
-    // 3. Real WASM `require_auth(bob)` without bob's auth -> `3090003` (`unsatisfied_authorization`, HTTP `401`).
+    // 3. Real WASM `require_auth(bob)` without bob's auth -> `3090003` (`unsatisfied_authorization`, HTTP `500`).
     let (_, body_need_bob) = sign_and_pack(
         &spec,
         mk_header(head_sec + 120, true),
@@ -1963,8 +1963,8 @@ async fn real_savanna_controller_end_to_end_spring_error_codes() {
         s,
         &e,
         ExpectedSpringError {
-            http_code: 401,
-            http_msg: "UnAuthorized",
+            http_code: 500,
+            http_msg: "Internal Service Error",
             fc_code: 3_090_003,
             name: "unsatisfied_authorization",
             what: "Provided keys, permissions, and delays do not satisfy declared authorizations",
@@ -2144,7 +2144,7 @@ async fn real_savanna_controller_end_to_end_spring_error_codes() {
         },
     );
 
-    // 9. Real unsigned transaction declaring `alice@active` -> `3090003` (`unsatisfied_authorization`, HTTP `401`).
+    // 9. Real unsigned transaction declaring `alice@active` -> `3090003` (`unsatisfied_authorization`, HTTP `500`).
     // Use a distinct expiration (`head_sec + 125`) so `trx_id` differs from the pre-seeded duplicate tx above.
     let (_, body_unsigned) = sign_and_pack(
         &spec,
@@ -2172,8 +2172,8 @@ async fn real_savanna_controller_end_to_end_spring_error_codes() {
         s,
         &e,
         ExpectedSpringError {
-            http_code: 401,
-            http_msg: "UnAuthorized",
+            http_code: 500,
+            http_msg: "Internal Service Error",
             fc_code: 3_090_003,
             name: "unsatisfied_authorization",
             what: "Provided keys, permissions, and delays do not satisfy declared authorizations",

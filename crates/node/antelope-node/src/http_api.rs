@@ -33,8 +33,8 @@ use antelope_chain::{
     parse_index_position, symbol_code_to_u64,
 };
 use antelope_crypto::{
-    BlsPublicKey, BlsSignature, SavannaMerkleProof, bls_public_key_to_str, bls_signature_to_str,
-    sha256,
+    BlsPublicKey, BlsSignature, SavannaMerkleProof, alcor_strings, bls_public_key_to_str,
+    bls_signature_to_str, sha256,
 };
 use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
@@ -872,8 +872,7 @@ fn extract_host_abort_message(s: &str) -> Option<&str> {
     Some(rest.strip_suffix("\" }").unwrap_or(rest))
 }
 
-/// Classifies a `ChainError::ValidationFailed` reason (or `ApiError::TransactionFailed` message)
-/// into its canonical Spring `fc::exception`.
+/// Classifies a `ChainError::ValidationFailed` reason into its canonical Spring `fc::exception`.
 ///
 /// Security ordering: contract-originated `HostAbort` messages are classified first by their
 /// exact host-intrinsic prefix so an adversarial contract calling `eosio_assert(false, "...")`
@@ -1098,9 +1097,12 @@ pub enum ApiError {
     /// ABI parse, lookup, or serialization/deserialization error (`HTTP 500`, `abi_exception`).
     #[error("{0}")]
     AbiError(String),
-    /// Speculative or pushed transaction execution failed (`HTTP 500`).
+    /// A pushed transaction failed while executing (`HTTP 500` whatever the exception).
+    ///
+    /// Spring stores the failure in the trace as a plain `fc::exception` and rethrows that, so
+    /// `http_plugin` answers 500 while keeping the exception's code and name.
     #[error("{0}")]
-    TransactionFailed(String),
+    TransactionFailed(SpringRpcError),
     /// Request or execution deadline expired (`HTTP 408`, `deadline_exception`).
     #[error("{0}")]
     Timeout(String),
@@ -1129,7 +1131,7 @@ impl ApiError {
             Self::UnknownAccount(msg) => SpringRpcError::AccountQueryException(msg.clone()),
             Self::Conflict(msg) => SpringRpcError::TxDuplicate(msg.clone()),
             Self::AbiError(msg) => SpringRpcError::AbiException(msg.clone()),
-            Self::TransactionFailed(msg) => classify_chain_validation_error(msg),
+            Self::TransactionFailed(err) => err.clone(),
             Self::Timeout(msg) => SpringRpcError::DeadlineException(msg.clone()),
             Self::Internal(msg) => SpringRpcError::ChainException(msg.clone()),
         }
@@ -1139,7 +1141,25 @@ impl ApiError {
     /// Spring `http_plugin::handle_exception` (`http_plugin.cpp:546-600`).
     #[must_use]
     pub fn to_spring_response(&self, method: &str) -> (u16, SpringErrorResponse) {
-        self.to_spring_rpc_error().to_spring_response(method)
+        let (status, mut response) = self.to_spring_rpc_error().to_spring_response(method);
+        if !matches!(self, Self::TransactionFailed(_)) {
+            return (status, response);
+        }
+        response.code = 500;
+        response.message = http_reason_phrase(500).to_owned();
+        (500, response)
+    }
+
+    /// Marks an error returned by executing a pushed transaction. Duplicates (`409`) and a full
+    /// queue (`503`) are answered before execution, so they keep their own status.
+    fn into_transaction_failure(self) -> Self {
+        match self {
+            Self::Spring(
+                err @ (SpringRpcError::TxDuplicate(_) | SpringRpcError::ServiceUnavailable(_)),
+            ) => Self::Spring(err),
+            Self::Spring(err) => Self::TransactionFailed(err),
+            other => other,
+        }
     }
 }
 
@@ -3867,17 +3887,15 @@ fn handle_get_raw_abi(
     };
 
     let raw = service.get_raw_code_and_abi(account)?;
-    let abi_hash = if raw.abi.is_empty() {
-        Checksum256::ZERO
-    } else {
-        sha256(&raw.abi)
-    };
+    // Spring hashes the ABI bytes even when there are none and sends them (as `""`) unless
+    // the caller already holds that hash.
+    let abi_hash = sha256(&raw.abi);
 
     let mut out = Map::new();
     out.insert("account_name".into(), json!(raw.account_name.to_string()));
     out.insert("code_hash".into(), json!(raw.code_hash.to_string()));
     out.insert("abi_hash".into(), json!(abi_hash.to_string()));
-    if expected_hash != Some(abi_hash) && !raw.abi.is_empty() {
+    if expected_hash != Some(abi_hash) {
         out.insert("abi".into(), json!(BASE64_STANDARD.encode(&raw.abi)));
     }
     Ok((200, Value::Object(out)))
@@ -4443,11 +4461,9 @@ fn handle_get_activated_protocol_features(
         .activated_protocol_features
         .iter()
         .map(|f| {
-            let deps: Vec<Value> = f
-                .dependencies
-                .iter()
-                .map(|d| Value::String(d.to_string()))
-                .collect();
+            // Spring keeps dependencies in a `flat_set`, so they print in ascending order.
+            let mut deps: Vec<String> = f.dependencies.iter().map(ToString::to_string).collect();
+            deps.sort_unstable();
             let specs: Vec<Value> = f
                 .specification
                 .iter()
@@ -4927,7 +4943,9 @@ fn push_transaction_result(
     let packed = parse_packed_transaction_params(params, read_only, &mut abi_cache)?;
     // Packed or hex-only input bypasses the ABI codec's cancellation checks.
     ensure_submission_active(cancel)?;
-    let trace = service.push_transaction(&packed, read_only)?;
+    let trace = service
+        .push_transaction(&packed, read_only)
+        .map_err(ApiError::into_transaction_failure)?;
     let timing = service.timing_spec();
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
     Ok(json!({
@@ -5574,6 +5592,9 @@ fn format_transaction_receipt(
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Value, ApiError> {
     let trx_val = match &receipt.trx {
+        // `get_raw_block` prints `signed_block` through `fc::variant`, which writes the
+        // receipt's `std::variant<transaction_id_type, packed_transaction>` as `[index, value]`.
+        TransactionReceiptTrx::Id(id) if raw => json!([0, id.to_string()]),
         TransactionReceiptTrx::Id(id) => Value::String(id.to_string()),
         TransactionReceiptTrx::Packed(pt) => {
             let mut sigs = Vec::with_capacity(pt.signatures.len());
@@ -5581,12 +5602,12 @@ fn format_transaction_receipt(
                 sigs.push(Value::String(format_wire_signature(s)?));
             }
             if raw {
-                json!({
+                json!([1, {
                     "signatures": sigs,
                     "compression": format_compression(pt.compression),
                     "packed_context_free_data": hex::encode(&pt.packed_context_free_data),
                     "packed_trx": hex::encode(&pt.packed_trx),
-                })
+                }])
             } else {
                 let id_str = pt
                     .id()
@@ -5643,7 +5664,7 @@ fn format_transaction_json(trx: &Transaction, abi_cache: &mut AbiCache<'_>) -> V
         .iter()
         .map(|a| format_action_json(a, abi_cache))
         .collect();
-    json!({
+    let mut out = json!({
         "expiration": format_time_point_sec(trx.header.expiration),
         "ref_block_num": trx.header.ref_block_num,
         "ref_block_prefix": trx.header.ref_block_prefix,
@@ -5652,8 +5673,26 @@ fn format_transaction_json(trx: &Transaction, abi_cache: &mut AbiCache<'_>) -> V
         "delay_sec": trx.header.delay_sec.0,
         "context_free_actions": cf_actions,
         "actions": actions,
-        "transaction_extensions": format_extensions_json(&trx.transaction_extensions),
-    })
+    });
+    if let Some(generation) = deferred_transaction_generation_json(&trx.transaction_extensions) {
+        out["deferred_transaction_generation"] = generation;
+    }
+    out
+}
+
+/// Spring's `abi_serializer` prints a transaction without its raw `transaction_extensions`;
+/// only `deferred_transaction_generation_context` (extension 0) is decoded and printed
+/// (`abi_serializer.hpp`, `add(..., const transaction&, ...)`).
+fn deferred_transaction_generation_json(exts: &[Extension]) -> Option<Value> {
+    let data = &exts.iter().find(|e| e.kind == 0)?.data;
+    let (trx_id, rest) = data.split_first_chunk::<32>()?;
+    let (sender_id, rest) = rest.split_first_chunk::<16>()?;
+    let (sender, _) = rest.split_first_chunk::<8>()?;
+    Some(json!({
+        "sender_trx_id": Checksum256::from(*trx_id).to_string(),
+        "sender_id": u128::from_le_bytes(*sender_id).to_string(),
+        "sender": Name::from_raw(u64::from_le_bytes(*sender)).to_string(),
+    }))
 }
 
 fn format_action_json(act: &Action, abi_cache: &mut AbiCache<'_>) -> Value {
@@ -6480,8 +6519,11 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
             serde_json::from_str::<String>(&json_str)
                 .map_err(|e| ApiError::Internal(format!("unquote public_key JSON failed: {e}")))
         }
-        WirePublicKey::Em(bytes) => Ok(format!("PUB_EM_{}", hex::encode(bytes))),
-        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", hex::encode(bytes))),
+        WirePublicKey::Em(bytes) => Ok(format!(
+            "PUB_EM_{}",
+            alcor_strings::em_public_key_body(bytes)
+        )),
+        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", alcor_strings::ed_body(bytes))),
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
         }
@@ -6505,27 +6547,16 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
 pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
     let key_err = |msg: String| ApiError::Spring(SpringRpcError::PublicKeyTypeException(msg));
     let trimmed = s.trim();
-    if let Some(hex_body) = trimmed.strip_prefix("PUB_EM_")
-        && hex_body.len() == 66
-        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        let raw = hex::decode(hex_body)
+    // Alcor `EM` / `ED` keys in alcor-chain's Spring form (see `antelope_crypto::alcor_strings`).
+    if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
+        let key = alcor_strings::parse_em_public_key_body(body)
             .map_err(|e| key_err(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
-        let arr: [u8; 33] = raw
-            .try_into()
-            .map_err(|_| key_err("PUB_EM key must be 33 bytes".into()))?;
-        return Ok(WirePublicKey::Em(arr));
+        return Ok(WirePublicKey::Em(key));
     }
-    if let Some(hex_body) = trimmed.strip_prefix("PUB_ED_")
-        && hex_body.len() == 64
-        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        let raw = hex::decode(hex_body)
+    if let Some(body) = trimmed.strip_prefix("PUB_ED_") {
+        let key = alcor_strings::parse_ed_body(body, "ED public key")
             .map_err(|e| key_err(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
-        let arr: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| key_err("PUB_ED key must be 32 bytes".into()))?;
-        return Ok(WirePublicKey::Ed(arr));
+        return Ok(WirePublicKey::Ed(key));
     }
 
     let quoted = serde_json::to_string(trimmed)
@@ -6556,8 +6587,11 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
             serde_json::from_str::<String>(&json_str)
                 .map_err(|e| ApiError::Internal(format!("unquote signature JSON failed: {e}")))
         }
-        WireSignature::Em(bytes) => Ok(format!("SIG_EM_{}", hex::encode(bytes))),
-        WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", hex::encode(bytes))),
+        WireSignature::Em(bytes) => Ok(format!(
+            "SIG_EM_{}",
+            alcor_strings::em_signature_body(bytes)
+        )),
+        WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", alcor_strings::ed_body(bytes))),
         WireSignature::MlDsa { sig, .. } => {
             Ok(antelope_crypto::MlDsaSignature::from_bytes(**sig).to_sig_string())
         }
@@ -6587,6 +6621,37 @@ mod tests {
 
     use antelope_chain::{Authority, RawTableRow};
     use antelope_primitives::{ActionReceipt, BlockHeader, KeyWeight, TransactionReceiptHeader};
+
+    #[test]
+    fn failed_pushed_transaction_answers_500_like_spring() {
+        let auth = ApiError::from(SpringRpcError::UnsatisfiedAuthorization("missing".into()))
+            .into_transaction_failure();
+        let (status, resp) = auth.to_spring_response("push_transaction");
+        assert_eq!((status, resp.code), (500, 500));
+        assert_eq!(resp.error.name, "unsatisfied_authorization");
+        assert_eq!(resp.error.code, 3_090_003);
+
+        let dup =
+            ApiError::from(SpringRpcError::TxDuplicate("dup".into())).into_transaction_failure();
+        assert_eq!(dup.to_spring_response("push_transaction").0, 409);
+    }
+
+    #[test]
+    fn deferred_transaction_generation_is_decoded_like_spring() {
+        let mut data = vec![0xab; 32];
+        data.extend_from_slice(&7_u128.to_le_bytes());
+        data.extend_from_slice(&Name::from_str("alice").unwrap().as_u64().to_le_bytes());
+        let exts = vec![Extension { kind: 0, data }];
+        assert_eq!(
+            deferred_transaction_generation_json(&exts).unwrap(),
+            json!({
+                "sender_trx_id": "ab".repeat(32),
+                "sender_id": "7",
+                "sender": "alice",
+            })
+        );
+        assert_eq!(deferred_transaction_generation_json(&[]), None);
+    }
 
     const EOSIO_TOKEN_ABI_JSON: &str = r#"{
         "version": "eosio::abi/1.1",
@@ -7417,6 +7482,46 @@ mod tests {
         let pub_k1_parsed =
             parse_wire_public_key(&pub_k1_str).expect("parse PUB_K1_ still accepted");
         assert_eq!(pub_k1_parsed, key);
+    }
+
+    #[test]
+    fn wax_raw_block_tags_packed_and_scheduled_receipts_without_changing_get_block() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../core/antelope-chain/tests/fixtures/wax_deferred_vectors.json"
+        ))
+        .unwrap();
+        let mut svc = MockChainService::new();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let cancel = AtomicBool::new(false);
+        for case in ["setrand", "onerror"] {
+            let bytes = hex::decode(vectors[case]["signed_block"].as_str().unwrap()).unwrap();
+            svc.sample_block = SignedBlock::from_fc_bytes_exact(&bytes, "WAX block").unwrap();
+            let body = json!({"block_num_or_id": vectors[case]["id"]}).to_string();
+            let get = |raw| {
+                handle_get_block(&cfg, &svc, body.as_bytes(), raw, &cancel)
+                    .unwrap()
+                    .1
+            };
+            let raw = get(true);
+            let decoded = get(false);
+            for (i, receipt) in svc.sample_block.transactions.iter().enumerate() {
+                let wire = &raw["transactions"][i]["trx"];
+                let expanded = &decoded["transactions"][i]["trx"];
+                match &receipt.trx {
+                    TransactionReceiptTrx::Packed(pt) => {
+                        assert_eq!(wire.as_array().unwrap().len(), 2);
+                        assert_eq!(wire[0], 1);
+                        assert_eq!(wire[1]["packed_trx"], hex::encode(&pt.packed_trx));
+                        assert!(wire[1].get("transaction").is_none());
+                        assert_eq!(expanded["id"], pt.id().unwrap().to_string());
+                    }
+                    TransactionReceiptTrx::Id(id) => {
+                        assert_eq!(*wire, json!([0, id.to_string()]));
+                        assert_eq!(expanded, &id.to_string());
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

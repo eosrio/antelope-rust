@@ -1165,8 +1165,45 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
     )
 }
 
-/// Decays and bills CPU/NET with the committed account weights and enforces both
-/// account and block limits (Spring `resource_limits.cpp:150-219`).
+/// Decays the CPU/NET usage of `accounts` to `time_slot` without billing anything, as Spring
+/// does when a transaction starts (`resource_limits.cpp:138-147`, called from
+/// `transaction_context::init`).
+///
+/// The values match billing in one step later, but the write must happen here: it puts the
+/// payer's `resource_usage` row into the undo log before the actions run, and SHiP emits
+/// modified rows in reverse order of their first modification.
+pub fn update_account_usage<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    cfg: &antelope_state::types::ResourceLimitsConfigRow,
+    accounts: &[Name],
+    time_slot: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    for &acct in accounts {
+        let Some(mut usage) = state.get_resource_usage(acct.as_u64())? else {
+            continue;
+        };
+        usage_accumulator_add(
+            &mut usage.net_usage,
+            0,
+            time_slot,
+            cfg.account_net_usage_average_window,
+            block_num,
+        )?;
+        usage_accumulator_add(
+            &mut usage.cpu_usage,
+            0,
+            time_slot,
+            cfg.account_cpu_usage_average_window,
+            block_num,
+        )?;
+        state.put_resource_usage(&usage)?;
+    }
+    Ok(())
+}
+
+/// Decays and bills CPU/NET usage for `billed_accounts` and accumulates block pending usage
+/// (`resource_limits.cpp:138-219`).
 pub fn add_transaction_resource_usage<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     billed_accounts: &[Name],
