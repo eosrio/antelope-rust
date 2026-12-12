@@ -73,6 +73,36 @@ fn append_during_read(provider: &RuntimeBlockProvider, block: &Block, by_id: boo
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn error_5_wal_handoff_survives_pinned_read_and_restart() {
+    use crate::zstd_segment::DENY_NEXT_WAL_REPLACE;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = BlockLogConfig::native_v2()
+        .with_frame_blocks(2)
+        .with_stride(4);
+    let blocks = make_valid_chain(101, 5, 17);
+    {
+        let live = provider(BlockLog::open_with_config(dir.path(), config.clone()).unwrap());
+        append(&live, &blocks[..1]);
+        DENY_NEXT_WAL_REPLACE.set(true);
+        append_during_read(&live, &blocks[0], true, &blocks[1..2]);
+        assert!(
+            !DENY_NEXT_WAL_REPLACE.get(),
+            "first chunk did not replace the WAL"
+        );
+        // Seal the segment and reuse the WAL for a still-unflushed tail.
+        append(&live, &blocks[2..]);
+        assert_eq!(live.block_log_bounds(), (101, 105));
+    }
+    let reopened = provider(BlockLog::open_with_config(dir.path(), config).unwrap());
+    assert_eq!(reopened.block_log_bounds(), (101, 105));
+    for block in &blocks {
+        check_block(&reopened, block);
+    }
+}
+
 #[test]
 fn cold_reads_allow_append_wal_replacement_rotation_and_eviction() {
     let blocks = make_valid_chain(101, 9, 11);

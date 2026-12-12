@@ -66,6 +66,17 @@ jobs:
               throw "No passing Windows storage test for $filter"
             }
           }
+          $required = @(
+            'node_runtime::cold_read_tests::error_5_wal_handoff_survives_pinned_read_and_restart'
+            'zstd_segment::tests::block_wal_handoff_recovers_committed_prefix_and_live_suffix'
+            'zstd_segment::tests::successive_wal_handoffs_do_not_wait_for_older_readers'
+            'zstd_segment::tests::denied_wal_move_requires_reopen_and_never_duplicates_the_chunk'
+          )
+          foreach ($test in $required) {
+            if ($results -cnotcontains "test $test ... ok") {
+              throw "Missing passing Windows regression: $test"
+            }
+          }
 
   native-blst:
     name: Native Savanna BLS Votes
