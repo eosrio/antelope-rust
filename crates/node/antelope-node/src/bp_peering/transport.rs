@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
-use super::auth::{AuthChallenge, AuthProof, AuthTranscript};
+use super::auth::{AuthChallenge, AuthProof, AuthRole, AuthTranscript};
 use super::envelope::{SignedBpPeeringKey, WireEncryptedBpEnvelope};
 use crate::p2p::HandshakeMessage;
 
@@ -87,7 +87,7 @@ pub(crate) fn supports(hs: &HandshakeMessage) -> bool {
                 .is_some_and(|tokens| {
                     tokens
                         .split(',')
-                        .any(|s| matches!(s, "bpauth1" | "+bpauth1"))
+                        .any(|s| matches!(s, "bpauth2" | "+bpauth2"))
                 })
         })
 }
@@ -231,6 +231,7 @@ impl Link {
         &mut self,
         io: &mut I,
         mode: Mode,
+        role: AuthRole,
         chain: Checksum256,
         local: Checksum256,
         peer: &HandshakeMessage,
@@ -269,6 +270,7 @@ impl Link {
             let theirs: AuthChallenge = decode(&raw, 0)?;
             theirs.validate(now_ms())?;
             let sending = AuthTranscript {
+                signer_role: role,
                 chain_id: chain,
                 signer_node_id: local,
                 verifier_node_id: peer.node_id,
@@ -291,6 +293,7 @@ impl Link {
             }
             let received: AuthProof = decode(&raw, 1)?;
             let receiving = AuthTranscript {
+                signer_role: role.opposite(),
                 chain_id: chain,
                 signer_node_id: peer.node_id,
                 verifier_node_id: local,
@@ -770,8 +773,18 @@ mod tests {
         }
     }
     async fn server(mode: Mode, fixture: Arc<Fixture>) -> crate::p2p_server::P2pServerHandle {
+        server_with_node_id(mode, fixture, None).await
+    }
+    async fn server_with_node_id(
+        mode: Mode,
+        fixture: Arc<Fixture>,
+        node_id: Option<Checksum256>,
+    ) -> crate::p2p_server::P2pServerHandle {
         let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), CHAIN);
         cfg.bp_auth_mode = mode;
+        if let Some(node_id) = node_id {
+            cfg.node_id = node_id;
+        }
         let registry = Arc::new(PeerRegistry::new());
         registry.set_bp_transport(fixture).unwrap();
         P2pServer::bind_with_registry(cfg, Arc::new(InMemoryBlockProvider::new(CHAIN)), registry)
@@ -783,6 +796,114 @@ mod tests {
         P2pClient::connect_full_node_with_node_id(&addr.to_string(), id, T, 8 * 1024 * 1024)
             .await
             .unwrap()
+    }
+
+    /// A party with no credential dials two listeners, claims each one's node ID to the
+    /// other, and passes each listener's challenge and proof to the other. The proofs are
+    /// genuine, so only the signer's role tells a listener that its peer did not make one.
+    #[tokio::test]
+    async fn proofs_relayed_between_two_listeners_admit_neither_session() {
+        let (producer_a, producer_b) = (Fixture::new(1), Fixture::new(2));
+        let (node_a, node_b) = (Checksum256([0xA1; 32]), Checksum256([0xB2; 32]));
+        let listener_a =
+            server_with_node_id(Mode::Required, producer_a.clone(), Some(node_a)).await;
+        let listener_b =
+            server_with_node_id(Mode::Required, producer_b.clone(), Some(node_b)).await;
+
+        let mut halves = Vec::new();
+        for (listener, claimed) in [(&listener_a, node_b), (&listener_b, node_a)] {
+            let mut relay = client(listener.local_addr(), claimed).await;
+            relay.enable_bp_auth();
+            relay
+                .handshake(
+                    CHAIN,
+                    0,
+                    Checksum256::default(),
+                    0,
+                    Checksum256::default(),
+                    T,
+                )
+                .await
+                .unwrap();
+            halves.push(relay.into_split());
+        }
+        let (mut from_b, mut to_b) = halves.pop().unwrap();
+        let (mut from_a, mut to_a) = halves.pop().unwrap();
+        let frame = |payload: &[u8]| {
+            let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(payload);
+            frame
+        };
+        // Tag 0 is the challenge, tag 1 the proof.
+        for tag in [0u8, 1] {
+            let a = from_a.recv_frame_payload(T).await.unwrap();
+            let b = from_b.recv_frame_payload(T).await.unwrap();
+            assert!(a.starts_with(&[16, tag]) && b.starts_with(&[16, tag]));
+            to_a.send_raw_frame(&frame(&b), T).await.unwrap();
+            to_b.send_raw_frame(&frame(&a), T).await.unwrap();
+        }
+        for reader in [&mut from_a, &mut from_b] {
+            // Either the refusal arrives or the socket is already closed.
+            if let Ok(bye) = reader.recv_frame_payload(T).await {
+                assert!(matches!(
+                    NetMessage::decode_payload(&bye).unwrap(),
+                    NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
+                ));
+            }
+        }
+        for (producer, listener) in [(&producer_a, &listener_a), (&producer_b, &listener_b)] {
+            assert_eq!(producer.registered.load(Ordering::Acquire), 0);
+            assert!(producer.received.lock().unwrap().is_empty());
+            assert_eq!(listener.peer_count(), 0);
+        }
+    }
+
+    #[test]
+    fn proof_verifies_only_for_the_role_that_signed_it() {
+        let (signer, verifier) = (Fixture::new(1), Fixture::new(2));
+        let transcript = |signer_role| AuthTranscript {
+            signer_role,
+            chain_id: CHAIN,
+            signer_node_id: Checksum256([3; 32]),
+            verifier_node_id: Checksum256([7; 32]),
+            verifier_challenge_nonce: [8; 32],
+            signer_challenge_nonce: [9; 32],
+        };
+        for role in [AuthRole::Dialer, AuthRole::Listener] {
+            let proof = signer.prove(&transcript(role), now_ms(), false).unwrap();
+            verifier
+                .verify(&transcript(role), &proof, now_ms(), false)
+                .unwrap();
+            assert!(
+                verifier
+                    .verify(&transcript(role.opposite()), &proof, now_ms(), false)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_current_capability_token_negotiates_the_prelude() {
+        let mut hs = HandshakeMessage::new_full_node(
+            CHAIN,
+            Checksum256([3; 32]),
+            0,
+            Checksum256::default(),
+            0,
+            Checksum256::default(),
+            1,
+        );
+        for (agent, expected) in [
+            ("node (+bpauth2)", true),
+            ("node (+topo1,bpauth2)", true),
+            // The retired prelude signed a transcript without the signer's role.
+            ("node (+bpauth1)", false),
+            ("node (+topo1,bpauth1)", false),
+            ("node", false),
+        ] {
+            hs.agent = agent.to_owned();
+            assert_eq!(supports(&hs), expected, "{agent}");
+        }
     }
 
     #[tokio::test]
@@ -809,6 +930,7 @@ mod tests {
         link.authenticate(
             &mut (&mut reader, &mut writer),
             Mode::Required,
+            AuthRole::Dialer,
             CHAIN,
             node,
             &hs,
@@ -870,6 +992,7 @@ mod tests {
         link.authenticate(
             &mut (&mut reader, &mut writer),
             Mode::Required,
+            AuthRole::Dialer,
             CHAIN,
             node,
             &hs,
@@ -948,6 +1071,7 @@ mod tests {
             link.authenticate(
                 &mut (&mut reader, &mut writer),
                 Mode::Required,
+                AuthRole::Dialer,
                 CHAIN,
                 node,
                 &hs,
@@ -1104,6 +1228,7 @@ mod tests {
             .authenticate(
                 &mut (&mut reader, &mut writer),
                 Mode::Required,
+                AuthRole::Dialer,
                 CHAIN,
                 node,
                 &hs,

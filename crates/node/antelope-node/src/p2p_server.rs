@@ -5167,6 +5167,7 @@ async fn handle_peer_connection(
                         let auth = bp_link.authenticate(
                             &mut io,
                             config.bp_auth_mode,
+                            crate::bp_peering::auth::AuthRole::Listener,
                             config.chain_id,
                             config.node_id,
                             &hs,

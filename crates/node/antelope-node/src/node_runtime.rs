@@ -15596,6 +15596,7 @@ async fn run_outbound_p2p_session(
     let auth = bp_link.authenticate(
         &mut io,
         mode,
+        crate::bp_peering::auth::AuthRole::Dialer,
         chain_id,
         local_node_id,
         &peer_hs,

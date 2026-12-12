@@ -16,7 +16,7 @@ const SKEW_MS: u64 = 30_000;
 pub(super) const DAY_MS: u64 = 86_400_000;
 const MAX_ISSUER_SIGNATURES: usize = 8;
 const CERT_DOMAIN: &[u8] = b"antelope-sentry-cert-v1\0";
-const AUTH_DOMAIN: &[u8] = b"antelope-bp-auth-v1\0";
+const AUTH_DOMAIN: &[u8] = b"antelope-bp-auth-v2\0";
 
 fn invalid(reason: &'static str) -> CodecError {
     CodecError::InvalidValue { reason }
@@ -335,10 +335,35 @@ impl FcDecode for AuthChallenge {
     }
 }
 
-/// Construct from the validated handshake IDs and this socket's two fresh challenges.
-/// The opposite endpoint verifies with the same signer/verifier ordering.
+/// Which end of the TCP connection a proof's signer is on.
+///
+/// Both ends run the same prelude and node IDs come from the unauthenticated handshake, so
+/// without this a proof made by one listener is exactly what a second listener expects from
+/// its own peer: someone holding no credential could dial two listeners, claim each one's
+/// node ID to the other, and pass each listener's proof to the other. A listener's proof
+/// says `Listener`, and a listener only accepts `Dialer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthRole {
+    /// Opened the connection.
+    Dialer = 1,
+    /// Accepted the connection.
+    Listener = 2,
+}
+impl AuthRole {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Dialer => Self::Listener,
+            Self::Listener => Self::Dialer,
+        }
+    }
+}
+
+/// Construct from the validated handshake IDs, this socket's two fresh challenges and the
+/// signer's end of the connection. The opposite endpoint verifies with the same
+/// signer/verifier ordering and the opposite of its own role.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthTranscript {
+    pub signer_role: AuthRole,
     pub chain_id: Checksum256,
     pub signer_node_id: Checksum256,
     pub verifier_node_id: Checksum256,
@@ -369,6 +394,7 @@ impl AuthTranscript {
         ensure!(*pk != [0; 32], "missing peering X25519 public key");
         let mut w = FcWriter::new();
         w.write_raw(AUTH_DOMAIN);
+        w.write_u8(self.signer_role as u8);
         w.write_raw(self.chain_id.as_bytes());
         w.write_raw(self.signer_node_id.as_bytes());
         w.write_raw(self.verifier_node_id.as_bytes());
@@ -574,6 +600,7 @@ mod tests {
 
     fn transcript() -> AuthTranscript {
         AuthTranscript {
+            signer_role: AuthRole::Dialer,
             chain_id: Checksum256([1; 32]),
             signer_node_id: Checksum256([2; 32]),
             verifier_node_id: Checksum256([3; 32]),
@@ -632,10 +659,11 @@ mod tests {
     fn proof_binds_roles_nonces_chain_and_envelope_key() {
         let (id, active) = fixture();
         let t = transcript();
-        // Independent SHA256 of the RFC transcript (integers packed as <QQ, <IQ).
+        // Independent SHA256 of the v2 transcript: domain, role byte 1 (dialer), then the RFC
+        // fields (integers packed as <QQ, <IQ).
         assert_eq!(
             t.digest(Name(7), 9, &[6; 32], 8, NOW).unwrap().to_string(),
-            "a4ca9f5f8f6f7ce2305cf8d935fcfa1a57bdc313ea3d377929876bd2d2137d54"
+            "5761abee70cd27ca55d9ffccc46a233a9df2c601d18f756eb543b481d0250374"
         );
         let proof = id.prove(&t, 8, [6; 32], NOW).unwrap();
         let proof =
@@ -648,6 +676,10 @@ mod tests {
             },
             AuthTranscript {
                 signer_challenge_nonce: [12; 32],
+                ..t.clone()
+            },
+            AuthTranscript {
+                signer_role: AuthRole::Listener,
                 ..t.clone()
             },
             AuthTranscript {

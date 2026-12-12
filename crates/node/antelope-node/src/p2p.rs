@@ -1042,9 +1042,9 @@ pub enum NetMessage {
 
 pub(crate) fn advertise_extensions(agent: &mut String, topology: bool, bp: bool) {
     agent.push_str(match (topology, bp) {
-        (true, true) => " (+topo1,bpauth1)",
+        (true, true) => " (+topo1,bpauth2)",
         (true, false) => " (+topo1)",
-        (false, true) => " (+bpauth1)",
+        (false, true) => " (+bpauth2)",
         (false, false) => "",
     });
 }

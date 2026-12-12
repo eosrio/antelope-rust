@@ -1626,6 +1626,7 @@ mod tests {
     }
     fn transcript() -> AuthTranscript {
         AuthTranscript {
+            signer_role: super::super::auth::AuthRole::Dialer,
             chain_id: CHAIN,
             signer_node_id: Checksum256([3; 32]),
             verifier_node_id: Checksum256([7; 32]),
