@@ -49,6 +49,39 @@ fn canonical_pair(mut left: Checksum256, mut right: Checksum256) -> Checksum256 
     sha256_pair(&left, &right)
 }
 
+/// A partial tree stores one complete subtree per set bit, followed by its padded root.
+/// Verify the frontier itself: the next append consumes these nodes, not the cached root.
+pub(super) fn checked_root(
+    count: u64,
+    nodes: &[Checksum256],
+) -> Result<Checksum256, LegacySigningError> {
+    let bad = LegacySigningError::InvalidFrontier(count);
+    if count == 0
+        || nodes.len() != count.count_ones() as usize + usize::from(!count.is_power_of_two())
+    {
+        return Err(bad);
+    }
+    let mut level = count.trailing_zeros();
+    let mut remaining = count & (count - 1);
+    let mut root = nodes[0];
+    let mut i = 1;
+    while remaining != 0 {
+        let next = remaining.trailing_zeros();
+        while level < next {
+            root = canonical_pair(root, root);
+            level += 1;
+        }
+        root = canonical_pair(nodes[i], root);
+        level += 1;
+        remaining &= remaining - 1;
+        i += 1;
+    }
+    if nodes.last() != Some(&root) {
+        return Err(bad);
+    }
+    Ok(root)
+}
+
 /// Append the parent block ID to Spring's `incremental_merkle_tree_legacy` and return its new root.
 /// Complete subtree roots are kept from smallest to largest, plus a padded root for a partial tree.
 pub fn append_blockroot(

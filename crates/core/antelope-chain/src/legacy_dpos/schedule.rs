@@ -69,7 +69,7 @@ pub(super) struct ParsedLegacyHeader {
 
 // Structural checks from Spring privileged.cpp::set_proposed_producers_common.
 // The account and activated key-type checks depend on execution state.
-fn validate_producers(producers: &[ProducerAuthority]) -> Result<(), ScheduleError> {
+pub(super) fn validate_producers(producers: &[ProducerAuthority]) -> Result<(), ScheduleError> {
     if producers.len() > MAX_LEGACY_PRODUCERS {
         return Err(ScheduleError::TooManyProducers(producers.len()));
     }
@@ -205,8 +205,15 @@ pub(super) fn additional_signatures(
             return Err(ScheduleError::DuplicateSignaturesExtension);
         }
         // Spring's reflector rejects empty vectors and repeated signatures.
-        signatures =
-            Some(AdditionalBlockSignaturesExtension::from_fc_bytes(&extension.data)?.signatures);
+        // The validated payload becomes an inline FC vector in the checkpoint. A
+        // prefix decode would let a suffix overwrite the following Savanna tag.
+        signatures = Some(
+            AdditionalBlockSignaturesExtension::from_fc_bytes_exact(
+                &extension.data,
+                "additional block signatures",
+            )?
+            .signatures,
+        );
     }
     Ok(signatures.unwrap_or_default())
 }

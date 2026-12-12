@@ -7,7 +7,7 @@ use thiserror::Error;
 
 // Spring config.hpp: the 125-producer legacy limit fits a 2/3+1 threshold in one byte.
 pub(super) const MAX_LEGACY_PRODUCERS: usize = 125;
-const MAX_TRACKED_CONFIRMATIONS: usize = 1024;
+pub(super) const MAX_TRACKED_CONFIRMATIONS: usize = 1024;
 
 /// The two DPoS irreversibility stages and the previous votes that determine them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

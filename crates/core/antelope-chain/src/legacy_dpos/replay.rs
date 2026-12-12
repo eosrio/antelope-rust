@@ -8,7 +8,7 @@ use antelope_primitives::{
     FinalityExtension, FinalityLeafNode, IncrementalMerkleTree, KeyWeight, Name, ProducerAuthority,
     ProducerAuthoritySchedule, QcClaim, SavannaValidState, SignedBlock, WirePublicKey,
 };
-use antelope_state::{ChainState, FinalizedBackend, types as storage};
+use antelope_state::{ChainState, FinalizedBackend, FinalizedCheckpointV2, types as storage};
 
 use crate::{ChainError, FeatureSet, ProtocolFeature, exec::LegacyBlockExecutor};
 
@@ -76,6 +76,86 @@ impl LegacyReplayState {
         for name in &spec.extensions.custom_features {
             features.enable_custom_feature(name.clone());
         }
+        Ok(Self {
+            spec: Arc::new(spec),
+            legacy,
+            header,
+            features: Arc::new(features),
+            transition: None,
+        })
+    }
+
+    /// Resume a trusted, legacy-only Spring v8 snapshot or the durable state of a follower.
+    /// The finalized database height is the anchor; the DPoS votes *at* that height normally
+    /// trail it. Never replace those votes with the anchor when validating successors.
+    pub fn from_chain_state<B: FinalizedBackend>(
+        spec: ChainSpec,
+        state: &mut ChainState<B>,
+    ) -> Result<Self, ChainError> {
+        spec.validate()?;
+        let anchor = state
+            .get_finalized_checkpoint()?
+            .ok_or_else(|| invalid(0, "missing finalized checkpoint"))?;
+        let height = anchor.block_num;
+        let committed = state.committed_lib_block_num();
+        if state.reversible_head_block_num().is_some()
+            || (committed != 0 && committed != height)
+            || state
+                .get_global_property()?
+                .is_none_or(|gp| gp.chain_id != spec.network.chain_id.0)
+        {
+            return Err(invalid(
+                height,
+                "legacy checkpoint requires a matching finalized database",
+            ));
+        }
+        let raw = state
+            .get_block_state_raw()?
+            .ok_or_else(|| invalid(height, "missing block_state"))?;
+        let (legacy, header) = LegacyDposState::decode_checkpoint(&raw, spec.timing)
+            .map_err(|err| invalid(height, err))?;
+        let time = spec
+            .timing
+            .slot_to_timestamp_us(header.timestamp)
+            .map_err(|err| invalid(height, err))?;
+        if legacy.block_num() != height
+            || legacy.id.0 != anchor.block_id
+            || state
+                .get_block_summary(height as u16)?
+                .is_none_or(|row| row.block_id != anchor.block_id)
+            || state.get_finalized_checkpoint_v2()?.is_some_and(|v2| {
+                v2.block_num != height || v2.block_id != anchor.block_id || v2.block_time_us != time
+            })
+        {
+            return Err(invalid(
+                height,
+                "legacy header and durable checkpoint disagree",
+            ));
+        }
+        let protocol = state
+            .get_protocol_state()?
+            .ok_or_else(|| invalid(height, "missing protocol state"))?;
+        let mut features = FeatureSet::empty();
+        for name in &spec.extensions.custom_features {
+            features.enable_custom_feature(name.clone());
+        }
+        let mut previous = 0;
+        if protocol.activated_protocol_features.len() != legacy.activated.len() {
+            return Err(invalid(height, "legacy protocol feature count mismatch"));
+        }
+        for entry in protocol.activated_protocol_features {
+            let digest = Checksum256(entry.feature_digest);
+            if entry.activation_block_num < previous
+                || entry.activation_block_num > height
+                || !legacy.activated.contains(&digest)
+            {
+                return Err(invalid(height, "inconsistent legacy feature activation"));
+            }
+            features.validate_header_activations(time, &Default::default(), &[digest])?;
+            features.activate_digest_at(digest, entry.activation_block_num);
+            previous = entry.activation_block_num;
+        }
+        state.set_committed_lib_block_num(height);
         Ok(Self {
             spec: Arc::new(spec),
             legacy,
@@ -261,6 +341,32 @@ impl LegacyReplayState {
             }
         }
         session.record_block_summary(height, legacy.block_id().0)?;
+        if transition.is_none() {
+            // Undo and LIB advancement must select the vote history belonging to the
+            // corresponding execution writes, not the history of the current tip.
+            let authority = &self.legacy.scheduled_producer(header.timestamp).authority;
+            let bytes = legacy
+                .encode_checkpoint(block, authority)
+                .map_err(|err| invalid(height, err))?;
+            session.put_block_state_raw_staged(bytes)?;
+        } else if self.transition.is_none() {
+            // IF genesis is no longer restorable as legacy-only state. Invalidate the
+            // image in this block's undo session: popping it restores the parent, while
+            // finalizing it cannot pair transition tables with a stale legacy header.
+            session.delete_slot(
+                antelope_state::StorageSlot::BlockState,
+                &antelope_state::SINGLETON_KEY,
+            )?;
+        }
+        session.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
+            block_num: height,
+            block_id: legacy.id.0,
+            block_time_us: self
+                .spec
+                .timing
+                .slot_to_timestamp_us(header.timestamp)
+                .map_err(|err| invalid(height, err))?,
+        })?;
         session.commit_block_without_write_set(height, legacy.block_id())?;
         Ok(Self {
             spec: Arc::clone(&self.spec),

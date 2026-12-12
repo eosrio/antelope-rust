@@ -2017,6 +2017,117 @@ mod tests {
 
     use crate::bootstrap::{SnapshotBootstrapOptions, load_snapshot_bootstrap_with_options};
 
+    #[test]
+    fn legacy_checkpoint_resumes_exact_finalized_state_and_replays_reversible_tail() -> Result<()> {
+        use antelope_state::{DurabilityMode, MdbxBackend, RedbBackend};
+        let dir = tempfile::tempdir()?;
+        check_legacy_restart(|| {
+            RedbBackend::open_or_create(dir.path().join("legacy.redb"), DurabilityMode::Durable)
+        })?;
+        check_legacy_restart(|| {
+            MdbxBackend::open_or_create(dir.path().join("legacy.mdbx"), DurabilityMode::Durable)
+        })
+    }
+
+    fn check_legacy_restart<B: FinalizedBackend>(
+        backend: impl Fn() -> std::result::Result<B, antelope_state::StateError>,
+    ) -> Result<()> {
+        use antelope_chain::{
+            exec::{ExecutionTier, LegacyBlockExecutor},
+            legacy_dpos::LegacyReplayState,
+        };
+        use antelope_primitives::{FcDecode, FcReader, SignedBlock};
+
+        // Different timing and genesis extensions from the public 500 ms checkpoint fixture.
+        let spec = ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml"))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let mut source = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut source, &spec, &genesis)?;
+        let mut replay = LegacyReplayState::from_genesis(
+            spec.clone(),
+            genesis.header.timestamp,
+            genesis.spring_genesis.initial_key.clone(),
+        )?;
+        let mut executor = LegacyBlockExecutor::new(
+            ExecutionTier::Wasmi,
+            &FrontendWasmConfig::SPRING_DEFAULT,
+            None,
+        )?;
+        let mut reader = FcReader::new(include_bytes!(
+            "../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+        ));
+        let mut blocks = Vec::new();
+        while reader.remaining() != 0 {
+            blocks.push(SignedBlock::fc_decode(&mut reader)?);
+        }
+        for block in &blocks[1..=15] {
+            replay = replay.apply_block(&mut source, &mut executor, block)?;
+        }
+        // Take a portable snapshot at the finalized parent, not the current reversible tip.
+        let anchor = replay.last_irreversible_block_num();
+        assert_eq!(anchor, 15);
+        source.commit_irreversible_with_sync(anchor, true)?;
+        source.pop_reversible_block()?;
+        let mut image = Vec::new();
+        source.export_to_v8_snapshot_writer(&mut image)?;
+        let open = || -> Result<_> {
+            Ok(ChainState::with_backend(
+                backend()?,
+                ReversibleLimits::default(),
+            ))
+        };
+        {
+            let mut db = open()?;
+            db.load_from_v8_snapshot(SnapshotInput::Bytes(&image))?;
+            let mut other = spec.clone();
+            other.network.chain_id.0[0] ^= 1;
+            assert!(LegacyReplayState::from_chain_state(other, &mut db).is_err());
+            let mut head = LegacyReplayState::from_chain_state(spec.clone(), &mut db)?;
+            assert_eq!(head.block_id(), blocks[14].block_id()?);
+            for block in &blocks[15..] {
+                head = head.apply_block(&mut db, &mut executor, block)?;
+            }
+            db.commit_irreversible_with_sync(head.last_irreversible_block_num(), true)?;
+            assert_eq!(db.get_checkpoint()?.unwrap().block_num, 33);
+            assert_eq!(db.get_finalized_checkpoint_v2()?.unwrap().block_num, 32);
+        }
+        let mut db = open()?;
+        let restored = LegacyReplayState::from_chain_state(spec.clone(), &mut db)?;
+        assert_eq!(restored.block_id(), blocks[31].block_id()?);
+        assert_eq!(db.committed_lib_block_num(), 32);
+        assert_eq!(restored.last_irreversible_block_num(), 31);
+        let mut forged = blocks[32].clone();
+        forged.signed_header.producer_signature =
+            blocks[31].signed_header.producer_signature.clone();
+        assert!(
+            restored
+                .apply_block(&mut db, &mut executor, &forged)
+                .is_err()
+        );
+        assert_eq!(db.get_checkpoint()?.unwrap().block_num, 32);
+        let head = restored.apply_block(&mut db, &mut executor, &blocks[32])?;
+        assert_eq!(head.block_id(), blocks[32].block_id()?);
+
+        // Keep finalizing through IF genesis. No older legacy checkpoint may be
+        // offered for restart over the newer transition database.
+        let mut reader = FcReader::new(include_bytes!(
+            "../../../core/antelope-chain/tests/fixtures/alcor_transition_blocks_34_to_86.fc"
+        ));
+        let mut transition = head;
+        while !transition.is_ready_for_savanna() {
+            let block = SignedBlock::fc_decode(&mut reader)?;
+            transition = transition.apply_block(&mut db, &mut executor, &block)?;
+        }
+        db.commit_irreversible_with_sync(transition.last_irreversible_block_num(), true)?;
+        drop(db);
+        let mut db = open()?;
+        assert_eq!(db.get_finalized_checkpoint_v2()?.unwrap().block_num, 83);
+        assert!(db.get_block_state_raw()?.is_none());
+        assert!(LegacyReplayState::from_chain_state(spec, &mut db).is_err());
+        Ok(())
+    }
+
     fn test_spec() -> ChainSpec {
         ChainSpec {
             network: NetworkSpec {
