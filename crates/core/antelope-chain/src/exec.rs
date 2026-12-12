@@ -1521,25 +1521,50 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                 }
 
                 // 7d. Execute deferred body inside nested Level-3 `Transaction` undo session.
-                let mut inner = sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
-                match execute_transaction_body_with_overrides(
-                    &mut inner,
-                    wasm_cache,
-                    exec_env,
+                //     Spring checks the receipt's CPU against the transaction's own cap
+                //     in `transaction_context::init`, before any action runs
+                //     (`transaction_context.cpp:167-181`). An over-cap bill fails the
+                //     transaction there, so the body must not execute.
+                let scheduled_cpu_us = u64::from(receipt.header.cpu_usage_us);
+                let cpu_cap_cfg = exec_env.chain_config(&sched)?;
+                let cpu_cap_rl_cfg = exec_env.rl_config(&sched)?;
+                let cpu_cap_rl_state = sched.get_resource_limits_state()?;
+                let body_over_cpu_cap = scheduled_cpu_bill_exceeds_transaction_cap(
+                    &cpu_cap_cfg,
+                    cpu_cap_rl_cfg.as_ref(),
+                    cpu_cap_rl_state.as_ref(),
                     &trx,
-                    &[],
-                    Some(*trx_id),
-                    false,
-                    true,
-                    false,
-                    0,
-                    TxDeadline::unbounded(),
-                    TxCpuBillingMode::ValidateScheduledBody {
-                        cpu_usage_us: receipt.header.cpu_usage_us,
-                    },
-                    Some(gto.published),
-                    None,
-                ) {
+                    scheduled_cpu_us,
+                );
+                let mut inner = sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
+                let body_result = if body_over_cpu_cap {
+                    Err(TxExecError::Permanent(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "billed CPU time ({scheduled_cpu_us} us) is greater than the maximum billable CPU time for the transaction"
+                        ),
+                    }))
+                } else {
+                    execute_transaction_body_with_overrides(
+                        &mut inner,
+                        wasm_cache,
+                        exec_env,
+                        &trx,
+                        &[],
+                        Some(*trx_id),
+                        false,
+                        true,
+                        false,
+                        0,
+                        TxDeadline::unbounded(),
+                        TxCpuBillingMode::ValidateScheduledBody {
+                            cpu_usage_us: receipt.header.cpu_usage_us,
+                        },
+                        Some(gto.published),
+                        None,
+                    )
+                };
+                match body_result {
                     Ok((trace, digests, proposals, tx_pending_limits, _)) => {
                         if receipt.header.status != TransactionStatus::Executed
                             || receipt.header.net_usage_words
@@ -1626,24 +1651,42 @@ fn execute_validated_block_body<B: FinalizedBackend>(
 
                             let mut onerror_sess =
                                 sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
-                            match execute_transaction_body_with_overrides(
-                                &mut onerror_sess,
-                                wasm_cache,
-                                exec_env,
+                            // The onerror transaction goes through the same `init`
+                            // check with its own header (`controller.cpp:2729`).
+                            let onerror_result = if scheduled_cpu_bill_exceeds_transaction_cap(
+                                &cpu_cap_cfg,
+                                cpu_cap_rl_cfg.as_ref(),
+                                cpu_cap_rl_state.as_ref(),
                                 &etrx,
-                                &[],
-                                Some(etrx_id),
-                                true,  // implicit
-                                false, // not scheduled
-                                false, // not read-only
-                                0,
-                                TxDeadline::unbounded(),
-                                TxCpuBillingMode::ValidateOnerror {
-                                    cpu_usage_us: receipt.header.cpu_usage_us,
-                                },
-                                Some(gto.published),
-                                Some(sender_name),
+                                scheduled_cpu_us,
                             ) {
+                                Err(TxExecError::Permanent(ChainError::ValidationFailed {
+                                    block_num,
+                                    reason: format!(
+                                        "billed CPU time ({scheduled_cpu_us} us) is greater than the maximum billable CPU time for eosio::onerror"
+                                    ),
+                                }))
+                            } else {
+                                execute_transaction_body_with_overrides(
+                                    &mut onerror_sess,
+                                    wasm_cache,
+                                    exec_env,
+                                    &etrx,
+                                    &[],
+                                    Some(etrx_id),
+                                    true,  // implicit
+                                    false, // not scheduled
+                                    false, // not read-only
+                                    0,
+                                    TxDeadline::unbounded(),
+                                    TxCpuBillingMode::ValidateOnerror {
+                                        cpu_usage_us: receipt.header.cpu_usage_us,
+                                    },
+                                    Some(gto.published),
+                                    Some(sender_name),
+                                )
+                            };
+                            match onerror_result {
                                 Ok((mut err_trace, digests, proposals, tx_pending_limits, _)) => {
                                     if receipt.header.status != TransactionStatus::SoftFail
                                         || receipt.header.net_usage_words
@@ -1715,11 +1758,22 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                 ),
                             });
                         }
-                        let billed_accounts = collect_billed_accounts(
-                            &trx,
-                            next_features_ref
-                                .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer),
-                        );
+                        // Spring validates the explicit CPU bill in
+                        // `transaction_context::init` before it records
+                        // `bill_to_accounts` (`transaction_context.cpp:167-181`). A
+                        // receipt above the transaction's own objective cap fails
+                        // there with `tx_cpu_usage_exceeded`, so the hard-fail
+                        // branch then bills an empty account set and only the
+                        // block usage grows (`controller.cpp:3008`).
+                        let billed_accounts = if body_over_cpu_cap {
+                            Vec::new()
+                        } else {
+                            collect_billed_accounts(
+                                &trx,
+                                next_features_ref
+                                    .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer),
+                            )
+                        };
                         add_transaction_resource_usage_with_limits(
                             &mut sched,
                             &billed_accounts,
@@ -6093,6 +6147,48 @@ fn ship_extras_for_success(
             .map(|a| i64::try_from(a.elapsed_us).unwrap_or(i64::MAX))
             .collect(),
     }
+}
+
+/// Whether Spring's `transaction_context::init` rejects an explicit CPU bill for a
+/// scheduled transaction with `tx_cpu_usage_exceeded`, which happens before the billed
+/// accounts are recorded (`transaction_context.cpp:118-170`, `583-620`).
+///
+/// The objective limit starts at the CPU left in the block. It becomes a transaction
+/// cap only when `max_transaction_cpu_usage` or the header's `max_cpu_usage_ms` is at
+/// or below it. A bill above a limit that is still the block's own is
+/// `block_cpu_usage_exceeded`, which Spring treats as subjective and which the block
+/// charge rejects, so it is not reported here.
+fn scheduled_cpu_bill_exceeds_transaction_cap(
+    cfg: &ChainConfig,
+    rl_cfg: Option<&antelope_state::types::ResourceLimitsConfigRow>,
+    rl_state: Option<&antelope_state::types::ResourceLimitsStateRow>,
+    trx: &Transaction,
+    billed_cpu_us: u64,
+) -> bool {
+    if billed_cpu_us == 0 {
+        return false;
+    }
+    let mut limit = match (rl_state, rl_cfg) {
+        (Some(rls), Some(rc)) => rc
+            .cpu_limit_parameters
+            .max
+            .saturating_sub(rls.pending_cpu_usage),
+        _ => u64::from(cfg.max_block_cpu_usage),
+    };
+    let mut limited_by_transaction = false;
+    let max_transaction_cpu = u64::from(cfg.max_transaction_cpu_usage);
+    if max_transaction_cpu <= limit {
+        limit = max_transaction_cpu;
+        limited_by_transaction = true;
+    }
+    if trx.header.max_cpu_usage_ms > 0 {
+        let header_cpu = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
+        if header_cpu <= limit {
+            limit = header_cpu;
+            limited_by_transaction = true;
+        }
+    }
+    limited_by_transaction && billed_cpu_us > limit
 }
 
 fn collect_billed_accounts(trx: &Transaction, only_bill_first_authorizer: bool) -> Vec<Name> {

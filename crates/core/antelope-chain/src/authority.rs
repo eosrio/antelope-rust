@@ -545,6 +545,48 @@ impl AuthCheckError {
     }
 }
 
+/// Spring `authorization_manager::get_permission` (`authorization_manager.cpp:273-277`):
+/// an empty actor or permission name raises `invalid_permission`, which is an
+/// `authorization_exception` and passes through `EOS_RETHROW_EXCEPTIONS` unchanged; a
+/// well-formed level with no row becomes `permission_query_exception`, which traps.
+fn require_permission(
+    lookup: &dyn PermissionLookup,
+    level: PermissionLevel,
+    block_num: u32,
+    role: &str,
+    context: &mut dyn FnMut() -> String,
+) -> Result<(), AuthCheckError> {
+    ensure_valid_permission_level(level, block_num)?;
+    if !lookup.has_permission(level) {
+        let ctx = context();
+        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "{ctx}: {role} permission {}@{} does not exist",
+                level.actor, level.permission
+            ),
+        }));
+    }
+    Ok(())
+}
+
+/// The `invalid_permission` assertion shared by Spring `find_permission` and
+/// `get_permission` (`authorization_manager.cpp:267-277`).
+fn ensure_valid_permission_level(
+    level: PermissionLevel,
+    block_num: u32,
+) -> Result<(), AuthCheckError> {
+    if level.actor.is_empty() || level.permission.is_empty() {
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: format!("Invalid permission {}@{}", level.actor, level.permission),
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn assert_permission_satisfies(
     lookup: &dyn PermissionLookup,
     declared: PermissionLevel,
@@ -562,31 +604,15 @@ fn assert_permission_satisfies_lazy(
     block_num: u32,
     context: impl FnOnce() -> String,
 ) -> Result<(), AuthCheckError> {
-    if !lookup.has_permission(declared) {
-        let ctx = context();
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: format!(
-                "{ctx}: declared permission {}@{} does not exist",
-                declared.actor, declared.permission
-            ),
-        }));
-    }
+    let mut context = Some(context);
+    let mut ctx = move || context.take().map(|f| f()).unwrap_or_default();
+    require_permission(lookup, declared, block_num, "declared", &mut ctx)?;
     if declared == minimum {
         return Ok(());
     }
-    if !lookup.has_permission(minimum) {
-        let ctx = context();
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: format!(
-                "{ctx}: minimum permission {}@{} does not exist",
-                minimum.actor, minimum.permission
-            ),
-        }));
-    }
+    require_permission(lookup, minimum, block_num, "minimum", &mut ctx)?;
     if !permission_satisfies(lookup, declared, minimum) {
-        let ctx = context();
+        let ctx = ctx();
         return Err(AuthCheckError::Authorization(
             ChainError::ValidationFailed {
                 block_num,
@@ -619,14 +645,16 @@ fn check_updateauth_authorization(
     let _auth = Authority::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "updateauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "updateauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the affected permission needs to be the actor of the declared authorization".into(),
         }));
@@ -635,6 +663,7 @@ fn check_updateauth_authorization(
         actor: account,
         permission,
     };
+    ensure_valid_permission_level(target, block_num)?;
     let min_level = if lookup.find_permission(target).is_some() {
         target
     } else {
@@ -643,6 +672,10 @@ fn check_updateauth_authorization(
             permission: parent,
         }
     };
+    // Spring fetches the minimum permission before the declared one here.
+    require_permission(lookup, min_level, block_num, "minimum", &mut || {
+        "updateauth action".to_owned()
+    })?;
     assert_permission_satisfies(lookup, declared, min_level, block_num, "updateauth action")
 }
 
@@ -663,14 +696,16 @@ fn check_deleteauth_authorization(
     let permission = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "deleteauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "deleteauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the permission to delete needs to be the actor of the declared authorization".into(),
         }));
@@ -679,6 +714,10 @@ fn check_deleteauth_authorization(
         actor: account,
         permission,
     };
+    // Spring fetches the minimum permission before the declared one here.
+    require_permission(lookup, min_level, block_num, "minimum", &mut || {
+        "deleteauth action".to_owned()
+    })?;
     assert_permission_satisfies(lookup, declared, min_level, block_num, "deleteauth action")
 }
 
@@ -702,14 +741,16 @@ fn check_linkauth_authorization(
     let _requirement = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "linkauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "linkauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
         }));
@@ -763,14 +804,16 @@ fn check_unlinkauth_authorization(
     let msg_type = Name::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "unlinkauth action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "unlinkauth action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     if declared.actor != account {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
+        return Err(AuthCheckError::Authorization(ChainError::ValidationFailed {
             block_num,
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
         }));
@@ -813,10 +856,12 @@ fn check_canceldelay_authorization(
     let trx_id = Checksum256::fc_decode(&mut r).map_err(err)?;
 
     if act.authorization.len() != 1 {
-        return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-            block_num,
-            reason: "canceldelay action should only have one declared authorization".into(),
-        }));
+        return Err(AuthCheckError::Authorization(
+            ChainError::ValidationFailed {
+                block_num,
+                reason: "canceldelay action should only have one declared authorization".into(),
+            },
+        ));
     }
     let declared = act.authorization[0];
     assert_permission_satisfies(
@@ -992,14 +1037,10 @@ fn check_actions_authorization_classified(
             assert_permission_satisfies_lazy(lookup, declared, min_level, cfg.block_num, || {
                 format!("action {}::{}", act.account, act.name)
             })?;
-        } else if !lookup.has_permission(declared) {
-            return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-                block_num: cfg.block_num,
-                reason: format!(
-                    "action {}::{}: declared permission {}@{} does not exist",
-                    act.account, act.name, declared.actor, declared.permission
-                ),
-            }));
+        } else {
+            require_permission(lookup, declared, cfg.block_num, "declared", &mut || {
+                format!("action {}::{}", act.account, act.name)
+            })?;
         }
 
         // Ultra-fast zero-allocation check for top-level signed transactions:
@@ -1171,14 +1212,10 @@ fn check_actions_authorization_classified(
                         cfg.block_num,
                         || format!("action {}::{}", act.account, act.name),
                     )?;
-                } else if !lookup.has_permission(declared) {
-                    return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
-                        block_num: cfg.block_num,
-                        reason: format!(
-                            "action {}::{}: declared permission {}@{} does not exist",
-                            act.account, act.name, declared.actor, declared.permission
-                        ),
-                    }));
+                } else {
+                    require_permission(lookup, declared, cfg.block_num, "declared", &mut || {
+                        format!("action {}::{}", act.account, act.name)
+                    })?;
                 }
             }
 
@@ -1227,9 +1264,12 @@ fn check_actions_authorization_classified(
 /// Checks single-permission satisfaction matching `authorization_manager::check_authorization(account, permission, ...)`
 /// (`authorization_manager.cpp:588-630`), used by `check_permission_authorization` host intrinsic.
 ///
-/// Mirrors Spring `webassembly/permission.cpp:58-77` (PRR-027): throws (`Err`) when
-/// `(account, permission)` does not exist (`permission_query_exception`), and returns `Ok(false)`
-/// only on authorization failure (`unsatisfied_authorization` / `tx_irrelevant_sig`).
+/// Mirrors Spring `webassembly/permission.cpp:49-77`, which answers `false` on any
+/// `authorization_exception`. That covers `unsatisfied_authorization` and `tx_irrelevant_sig`,
+/// an empty account or permission name (`invalid_permission` from `find_permission`), and a
+/// permission that does not exist: the checker's lookup uses `find_permission`, a missing row
+/// contributes no weight (`authority_checker.hpp:221-236`), and the check ends in
+/// `unsatisfied_authorization`.
 pub fn check_permission_authorization(
     lookup: &dyn PermissionLookup,
     account: Name,
@@ -1242,11 +1282,8 @@ pub fn check_permission_authorization(
         actor: account,
         permission,
     };
-    if !lookup.has_permission(target) {
-        return Err(ChainError::ValidationFailed {
-            block_num: cfg.block_num,
-            reason: format!("permission {account}@{permission} does not exist"),
-        });
+    if account.is_empty() || permission.is_empty() || !lookup.has_permission(target) {
+        return Ok(false);
     }
 
     let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
