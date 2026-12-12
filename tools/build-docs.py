@@ -61,6 +61,8 @@ class RenderedPage:
 CORE_PAGES: list[DocSpec] = [
     DocSpec("docs/getting-started.md", "getting-started.html", "Getting Started", "Start",
             "Build from source, bootstrap from a v8 snapshot, and run a persistent full node."),
+    DocSpec("docs/smart-contracts.md", "smart-contracts.html", "Build a Smart Contract", "Start",
+            "Build an owner-authorized Rust contract, test it with an agent and review the resulting table and RAM changes."),
     DocSpec("docs/configuration.md", "configuration.html", "Configuration & Specs", "Start",
             "Strict TOML reference, CLI override rules, and built-in chain specifications."),
     DocSpec("docs/block-production.md", "block-production.html", "Block Production & Finalizer", "Operations",
@@ -242,6 +244,9 @@ class MarkdownRenderer:
             return f"{rel_out}{frag_suffix}", False
 
         norm_src = posixpath.normpath(posixpath.join(self.src_dir, path_part))
+        if norm_src == "llms.txt":
+            self.internal_links.append(norm_src)
+            return posixpath.relpath(norm_src, self.out_dir or "."), False
         if norm_src in self.src_to_out:
             target_out = self.src_to_out[norm_src]
             rel_out = posixpath.relpath(target_out, self.out_dir or ".")
@@ -249,7 +254,8 @@ class MarkdownRenderer:
             return f"{rel_out}{frag_suffix}", False
 
         # Fallback: point to GitHub repository blob/tree so zero links 404 on GitHub Pages
-        clean_repo_path = norm_src.lstrip("./")
+        # Preserve dot directories such as .agents in repository links.
+        clean_repo_path = posixpath.normpath("/" + norm_src).lstrip("/")
         if clean_repo_path.endswith("/") or "." not in posixpath.basename(clean_repo_path):
             return f"{REPO_TREE_BASE}/{clean_repo_path}{frag_suffix}", True
         return f"{REPO_BLOB_BASE}/{clean_repo_path}{frag_suffix}", True
@@ -2761,7 +2767,8 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
                 shutil.copy2(asset, out_dir / "assets" / asset.name)
 
     # Copy interactive in-browser WASM light client demo (including compiled wasm/ when built)
-    static_site_files: set[str] = set()
+    shutil.copyfile(repo_root / "llms.txt", out_dir / "llms.txt")
+    static_site_files: set[str] = {"llms.txt"}
     demo_src = repo_root / "tools" / "light-client-demo"
     if demo_src.is_dir():
         demo_dst = out_dir / "light-client-demo"
@@ -2873,6 +2880,10 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
 
     if check_links:
         missing: list[str] = []
+        raw_base = "https://raw.githubusercontent.com/eosrio/antelope-rust/main/"
+        for link in re.findall(r"\]\(([^)]+)\)", (out_dir / "llms.txt").read_text(encoding="utf-8")):
+            if link.startswith(raw_base) and not (repo_root / link.removeprefix(raw_base)).is_file():
+                missing.append(f"llms.txt -> {link}")
         # Cover the hand-authored landing page and navigation as well as Markdown.
         for name, markup in (("index.html", landing), ("docs.html", home_html)):
             ids = set(re.findall(r'\bid="([^"]+)"', markup))

@@ -1,11 +1,8 @@
 //! Production Stdio JSON-RPC 2.0 Model Context Protocol (MCP `2024-11-05`) server for
 //! `antelope-playground`.
 //!
-//! Exposes 15 structured JSON-Schema tools and 4 readable MCP resources (`playground://status`,
-//! `playground://templates`, `playground://proposals`, `playground://sdk/rust`) wired directly
-//! into the shared [`PlaygroundHub`]. Every MCP tool invocation mutates the exact same live
-//! sandbox as the HTTP/SSE server and streams real-time [`crate::server::ActivityEvent`]s to
-//! the embedded Human Mission-Control WebUI.
+//! Local contract development tools, sandbox state and embedded skill resources.
+//! MCP and the optional HTTP/SSE interface share one [`PlaygroundHub`].
 
 use std::io::{self, BufRead, BufReader, Write};
 
@@ -529,6 +526,19 @@ impl McpServer {
             );
         };
 
+        if let Some(resource) = SKILL_FILES.iter().find(|file| file.uri == uri) {
+            return jsonrpc_result(
+                id,
+                json!({
+                    "contents": [{
+                        "uri": resource.uri,
+                        "mimeType": resource.mime,
+                        "text": resource.text
+                    }]
+                }),
+            );
+        }
+
         match uri {
             "playground://status" => match self.hub.status().await {
                 Ok(st) => {
@@ -606,7 +616,7 @@ fn handle_initialize() -> Value {
             "name": "antelope-playground",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "AI-native deterministic Antelope Savanna smart contract studio. Read `playground://sdk/rust` for the embedded `#![no_std]` `antelope_sdk` API. Compile contracts with `contract_compile`, deploy via `contract_deploy`, dry-run with `tx_simulate` (zero state mutation) before `tx_execute`, run property checks with `invariant_fuzz`, and queue audited bundles via `proposal_queue` for explicit human sign-off in the Mission-Control WebUI."
+        "instructions": "Local Antelope smart contract playground. Discover authoring and testing guides, example source and fixtures under `playground://skills/` via resources/list. Read `playground://sdk/rust` for the embedded `#![no_std]` `antelope_sdk` API. Compile contracts with `contract_compile`, deploy via `contract_deploy`, dry-run with `tx_simulate` (zero state mutation) before `tx_execute`, run property checks with `invariant_fuzz`, and queue audited bundles via `proposal_queue` for explicit human sign-off in the Mission-Control WebUI."
     })
 }
 
@@ -665,10 +675,60 @@ fn mcp_tool_err(message: &str, details: Option<Value>) -> Value {
     })
 }
 
+// Keep discovery and reads on the same list. Only the compiled text is
+// accessible, regardless of the current directory or client-supplied URI.
+struct SkillFile {
+    uri: &'static str,
+    name: &'static str,
+    description: &'static str,
+    mime: &'static str,
+    text: &'static str,
+}
+
+const SKILL_FILES: &[SkillFile] = &[
+    SkillFile {
+        uri: "playground://skills/antelope-contracts/SKILL.md",
+        name: "Antelope contract development",
+        description: "Design Rust actions, ABI layouts, authorization, storage and RAM billing.",
+        mime: "text/markdown",
+        text: include_str!("../../../../.agents/skills/antelope-contracts/SKILL.md"),
+    },
+    SkillFile {
+        uri: "playground://skills/antelope-contracts/assets/tally.rs",
+        name: "Tally contract",
+        description: "Owner-authorized Rust example for contract_compile.",
+        mime: "text/x-rust",
+        text: include_str!("../../../../.agents/skills/antelope-contracts/assets/tally.rs"),
+    },
+    SkillFile {
+        uri: "playground://skills/antelope-contracts/assets/tally.json",
+        name: "Tally test case",
+        description: "Test inputs, expected rows and payers, rejection reasons and seeded invariants.",
+        mime: "application/json",
+        text: include_str!("../../../../.agents/skills/antelope-contracts/assets/tally.json"),
+    },
+    SkillFile {
+        uri: "playground://skills/antelope-contract-testing/SKILL.md",
+        name: "Antelope contract testing",
+        description: "Verify sandbox results and prepare a proposal for human review.",
+        mime: "text/markdown",
+        text: include_str!("../../../../.agents/skills/antelope-contract-testing/SKILL.md"),
+    },
+    SkillFile {
+        uri: "playground://skills/antelope-contract-testing/scripts/check_contract.py",
+        name: "Local contract test runner",
+        description: "Python source for running a case in a disposable stdio MCP process.",
+        mime: "text/x-python",
+        text: include_str!(
+            "../../../../.agents/skills/antelope-contract-testing/scripts/check_contract.py"
+        ),
+    },
+];
+
 /// Returns the list of MCP readable resources advertised by `resources/list`.
 #[must_use]
 pub fn resource_definitions() -> Vec<Value> {
-    vec![
+    let mut resources = vec![
         json!({
             "uri": "playground://status",
             "name": "Playground Status",
@@ -693,7 +753,16 @@ pub fn resource_definitions() -> Vec<Value> {
             "description": "Complete embedded zero-dependency `#![no_std]` `antelope_sdk` Rust smart contract API source bundled automatically by `contract_compile` (frontend: rust).",
             "mimeType": "text/x-rust"
         }),
-    ]
+    ];
+    resources.extend(SKILL_FILES.iter().map(|file| {
+        json!({
+            "uri": file.uri,
+            "name": file.name,
+            "description": file.description,
+            "mimeType": file.mime,
+        })
+    }));
+    resources
 }
 
 /// Returns the 15 structured JSON-Schema MCP tool definitions advertised by `tools/list`.

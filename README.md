@@ -78,6 +78,7 @@ listen = "127.0.0.1:9090" # read-only operator WebUI (/), SSE (/api/stream), JSO
 
 | Guide | Topics Covered |
 | --- | --- |
+| [Build a smart contract](./docs/smart-contracts.md) | Rust example, [coding skills](./.agents/skills/), local MCP tests, RAM payers and [LLM index](./llms.txt) |
 | [Getting Started](./docs/getting-started.md) | Prerequisites, building from source, persistent restarts, CLI subcommands (`run`, `light-client`, `replay`, `shadow`, `keygen`), and local CI gates. |
 | [Configuration & Chain Specs](./docs/configuration.md) | Complete strict TOML reference (`[chain]`, `[node]`, `[p2p]`, `[http]`, `[ship]`, `[monitor]`, `[snapshots]`, `[producer]`), CLI precedence, and built-in `specs/*.toml`. |
 | [Block Production & Finalizer](./docs/block-production.md) | `antelope-node keygen` (`bls` / `k1` / `r1`), Spring-exact `produce_time_offset_us` / `last_block_time_offset_us`, zero-spike deferred LIB commit, `SB-04` `safety.dat`, live-only voting guard, and on-chain registration. |

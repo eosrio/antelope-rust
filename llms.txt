@@ -1,0 +1,19 @@
+# Antelope Rust
+
+> Antelope node and local smart contract playground. Start with the development guide for a complete Rust contract, its ABI, a disposable test environment and a proposal rehearsal. These links follow main. Use the matching revision for older binaries.
+
+## Smart contract development
+
+- [Build and test a contract](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/smart-contracts.md) — Prerequisites, walkthrough, expected outputs and chain-specific checks.
+- [Authoring skill](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contracts/SKILL.md) — Dispatch, permissions, ABI layout, storage and RAM.
+- [Testing skill](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contract-testing/SKILL.md) — Test design, two-engine execution, invariant checks and human review.
+- [Tally contract](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contracts/assets/tally.rs) — Owner-authorized Rust example.
+- [Tally case](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contracts/assets/tally.json) — Arguments, expected rows and payers, rejection reasons and seeded invariants.
+- [Local runner](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contract-testing/scripts/check_contract.py) — Python client for a fresh stdio MCP session. Review alongside the fixture before use.
+
+## Reference
+
+- [Playground and MCP](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/playground.md) — CLI, tool names and resources. Query tools/list and playground://sdk/rust on the installed server for exact signatures.
+- [WASM execution](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/vm-and-conformance.md) — Validation rules and execution engines.
+- [Chain configuration](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/configuration.md) — Network and node settings.
+- [Run a node](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/getting-started.md) — Build and bootstrap.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antelope Contract Testing"
+  short_description: "Test Antelope actions and review sandbox state changes"
+  default_prompt: "Use $antelope-contract-testing to check a contract in the local playground and report evidence for human review."

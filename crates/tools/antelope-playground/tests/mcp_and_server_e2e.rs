@@ -145,7 +145,53 @@ async fn mcp_json_rpc_session_full_lifecycle() {
         .handle_value(json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }))
         .await
         .expect("resources/list");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+    let resources = res_list["result"]["resources"].as_array().unwrap();
+    for (path, mime, source) in [
+        (
+            "antelope-contracts/SKILL.md",
+            "text/markdown",
+            include_str!("../../../../.agents/skills/antelope-contracts/SKILL.md"),
+        ),
+        (
+            "antelope-contracts/assets/tally.rs",
+            "text/x-rust",
+            include_str!("../../../../.agents/skills/antelope-contracts/assets/tally.rs"),
+        ),
+        (
+            "antelope-contracts/assets/tally.json",
+            "application/json",
+            include_str!("../../../../.agents/skills/antelope-contracts/assets/tally.json"),
+        ),
+        (
+            "antelope-contract-testing/SKILL.md",
+            "text/markdown",
+            include_str!("../../../../.agents/skills/antelope-contract-testing/SKILL.md"),
+        ),
+        (
+            "antelope-contract-testing/scripts/check_contract.py",
+            "text/x-python",
+            include_str!(
+                "../../../../.agents/skills/antelope-contract-testing/scripts/check_contract.py"
+            ),
+        ),
+    ] {
+        let uri = format!("playground://skills/{path}");
+        let entry = resources
+            .iter()
+            .find(|r| r["uri"] == uri)
+            .expect("listed skill file");
+        assert_eq!(entry["mimeType"], mime);
+        let response = mcp
+            .handle_value(json!({
+                "jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": { "uri": uri }
+            }))
+            .await
+            .expect("read skill file");
+        let item = &response["result"]["contents"][0];
+        assert_eq!(item["uri"], uri);
+        assert_eq!(item["mimeType"], mime);
+        assert_eq!(item["text"], source);
+    }
 
     let sdk_res = mcp
         .handle_value(json!({

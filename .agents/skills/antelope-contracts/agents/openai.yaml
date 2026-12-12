@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antelope Contracts"
+  short_description: "Build Rust smart contracts for Antelope chains"
+  default_prompt: "Use $antelope-contracts to build and locally simulate a Rust contract with an owner-controlled table."
