@@ -4,7 +4,7 @@
 
 use num_bigint::BigUint;
 
-use crate::builtins::{check_no_aliasing, modpow_with_deadline, sha256_checked};
+use crate::builtins::{modpow_with_deadline, sha256_checked};
 use crate::{GuardPageSemantics, HostBackend, HostError, LinearMemoryView};
 
 // RFC 8017 §9.2, DER DigestInfo prefix for SHA-256, including the NULL parameter.
@@ -48,7 +48,8 @@ pub(crate) fn dispatch(
     let span =
         |i: usize| GuardPageSemantics::validate_span(view, args[i] as u32, args[i + 1] as u32, 1);
     let (msg, sig, exp, modulus) = (span(0)?, span(2)?, span(4)?, span(6)?);
-    check_no_aliasing(&[&msg, &sig, &exp, &modulus])?;
+    // Spring registers only legacy_static_check_wl_args for these read-only
+    // spans. They may overlap, unlike calls that use core_precondition.
     if msg.is_empty()
         || sig.is_empty()
         || exp.is_empty()
@@ -165,11 +166,16 @@ mod tests {
                 "arg {i}"
             );
         }
-        let mut args = ARGS;
-        args[4] = args[2];
-        assert!(
-            matches!(rt.dispatch(SYMBOL,&args,Some(&mut mem)),Err(HostError::Execution {reason}) if reason.contains("alias"))
-        );
+    }
+
+    #[test]
+    fn overlapping_legacy_read_only_spans_return_a_result() {
+        let mut rt = runtime();
+        let mut mem = [b'f'; 124];
+        // Message and exponent are slices of the shared signature/modulus.
+        let args = [1, 2, 0, 124, 2, 1, 0, 124];
+        assert_eq!(rt.dispatch(SYMBOL, &args, Some(&mut mem)).unwrap(), Some(0));
+        assert_eq!(mem, [b'f'; 124]);
     }
 
     #[test]

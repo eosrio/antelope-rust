@@ -2318,17 +2318,27 @@ fn rsa_sha256_contract() -> Vec<u8> {
     let mut data = vec![0; 64];
     let mut check =
         |message: &[u8], signature: &str, exponent: &str, modulus: &str, expected: bool| {
-            for field in [
-                message,
-                signature.as_bytes(),
-                exponent.as_bytes(),
-                modulus.as_bytes(),
-            ] {
-                for arg in [data.len(), field.len()] {
+            let mut put = |field: &[u8]| {
+                let ptr = data.len();
+                data.extend_from_slice(field);
+                (ptr, field.len())
+            };
+            let msg = put(message);
+            let sig = put(signature.as_bytes());
+            let key = put(modulus.as_bytes());
+            // For one positive case reuse a single byte inside the modulus
+            // as the exponent. The four legacy spans are read-only.
+            let exp = if signature == MINIMAL_SIGNATURE {
+                let offset = modulus.find(exponent).unwrap();
+                (key.0 + offset, exponent.len())
+            } else {
+                put(exponent.as_bytes())
+            };
+            for (ptr, len) in [msg, sig, exp, key] {
+                for arg in [ptr, len] {
                     body.push(0x41); // i32.const
                     push_leb_i32(&mut body, arg as i32);
                 }
-                data.extend_from_slice(field);
             }
             // call 0; i32.const expected; i32.ne; if mismatch then unreachable.
             body.extend([

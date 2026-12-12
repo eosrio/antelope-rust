@@ -18,7 +18,7 @@ Chain IDs, network names, modern crypto features and the 197 Spring intrinsics r
 | Exponent | Nonempty ASCII hex, including odd lengths such as `10001` |
 | Modulus | Even-length ASCII hex, at least 62 encoded bytes |
 
-It returns i32 `1` on a match and `0` for an invalid signature or malformed value. Memory violations and deadline failures trap.
+It returns i32 `1` on a match and `0` for an invalid signature or malformed value. The four read-only input spans may overlap. Out-of-bounds access and deadline failures trap.
 The [Spring WAX module](https://github.com/eosrio/spring/blob/v1.2.3-alpha1-wax1-experimental.2/consensus_modules/wax/verify_rsa_sha256_sig.cpp)
 uses the supplied modulus width for [EMSA-PKCS1-v1_5 SHA-256](https://www.rfc-editor.org/rfc/rfc8017#section-9.2)
 and compares the encoded integer with the modular exponentiation result.
