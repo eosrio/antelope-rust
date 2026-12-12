@@ -56,7 +56,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         before_commit: &mut impl FnMut(&mut BlockLog, &ForkDbEntry, bool) -> Result<()>,
     ) -> Result<Self> {
         let mut anchor = LegacyReplayState::from_chain_state(spec, &mut state)?;
-        let gp = state.get_global_property()?.context("missing global properties")?;
+        let gp = state
+            .get_global_property()?
+            .context("missing global properties")?;
         let wasm_config = state_wasm_config_to_frontend(&gp.wasm_configuration);
         let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir)?;
 
@@ -73,7 +75,8 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             let block = SignedBlock::from_fc_bytes_exact(&raw, "finalized signed block")?;
             require_legacy(&block)?;
             ensure!(
-                block.block_num() == height && log.get_block_id_by_num(height)? == Some(block.block_id()?),
+                block.block_num() == height
+                    && log.get_block_id_by_num(height)? == Some(block.block_id()?),
                 "finalized block #{height} disagrees with block log index"
             );
             anchor = anchor
@@ -100,13 +103,19 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             );
         }
         follower.prune();
-        ensure!(!follower.over_budget(), "legacy fork_db exceeds reversible limits");
+        ensure!(
+            !follower.over_budget(),
+            "legacy fork_db exceeds reversible limits"
+        );
         // ForkDbStore is a BTreeMap keyed by ID; its big-endian height prefix puts
         // every parent before its children. No branch gets finality until all candidates
         // have been verified, including losing siblings of the recovered head.
         let ids: Vec<_> = follower.ids().collect();
         for id in ids {
-            let entry = follower.fork_db.get_by_id(&id).expect("retained during replay");
+            let entry = follower
+                .fork_db
+                .get_by_id(&id)
+                .expect("retained during replay");
             let block = SignedBlock::from_fc_bytes_exact(&entry.raw_signed_block, "fork_db block")?;
             require_legacy(&block)?;
             ensure!(
@@ -130,18 +139,27 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         raw: &[u8],
         before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
     ) -> Result<bool> {
-        ensure!(!self.failed, "legacy follower requires restart after storage failure");
+        ensure!(
+            !self.failed,
+            "legacy follower requires restart after storage failure"
+        );
         require_legacy(block)?;
         let id = block.block_id()?;
         if self.known(&id) {
             return Ok(false);
         }
         let height = block.block_num();
-        ensure!(height > self.lib().0, "legacy block #{height} conflicts with durable LIB");
+        ensure!(
+            height > self.lib().0,
+            "legacy block #{height} conflicts with durable LIB"
+        );
         // Keep exactly the bytes authenticated by apply_block. A mismatch must never
         // become the input to a later switch, startup replay, or irreversible log append.
         let packed = block.to_fc_bytes()?;
-        ensure!(packed == raw, "legacy block #{height} does not match wire bytes");
+        ensure!(
+            packed == raw,
+            "legacy block #{height} does not match wire bytes"
+        );
         self.fork_db.insert(ForkDbEntry {
             block_num: height,
             block_id: id,
@@ -196,7 +214,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.switch_to(old.2)?;
         self.failed = matches!(
             result,
-            Err(ChainError::State(StateError::Backend(_) | StateError::NoActiveUndoSession))
+            Err(ChainError::State(
+                StateError::Backend(_) | StateError::NoActiveUndoSession
+            ))
         );
         result?;
         Ok(false)
@@ -219,8 +239,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             return Ok(());
         }
         let mut suffix = Vec::new();
-        while self.at(BlockHeader::num_from_id(&id)).is_none_or(|h| h.block_id() != id) {
-            let entry = self.fork_db.get_by_id(&id).context("disconnected legacy branch")?;
+        while self
+            .at(BlockHeader::num_from_id(&id))
+            .is_none_or(|h| h.block_id() != id)
+        {
+            let entry = self
+                .fork_db
+                .get_by_id(&id)
+                .context("disconnected legacy branch")?;
             suffix.push(id);
             id = entry.previous_id;
         }
@@ -240,14 +266,19 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         Ok(())
     }
 
-    fn finalize(&mut self, before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>) -> Result<()> {
+    fn finalize(
+        &mut self,
+        before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
+    ) -> Result<()> {
         let old = self.lib().0;
         let lib = self.tip().last_irreversible_block_num();
         if lib <= old {
             return Ok(());
         }
         for height in old + 1..=lib {
-            let entry = self.canonical(height).context("missing legacy block at LIB advancement")?;
+            let entry = self
+                .canonical(height)
+                .context("missing legacy block at LIB advancement")?;
             before_commit(entry, height == lib)?;
         }
         self.state.commit_irreversible_with_sync(lib, true)?;
@@ -286,12 +317,20 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if self.over_budget() {
             // Evict from the leaves down so retained blocks can always be replayed.
             // Side-fork churn cannot crowd out a canonical extension.
-            let mut side: Vec<_> = self.fork_db.entries().filter_map(|entry| {
-                let selected = self.at(entry.block_num).is_some_and(|h| h.block_id() == entry.block_id);
-                (!selected).then_some((entry.block_id, entry.raw_signed_block.len()))
-            }).collect();
+            let mut side: Vec<_> = self
+                .fork_db
+                .entries()
+                .filter_map(|entry| {
+                    let selected = self
+                        .at(entry.block_num)
+                        .is_some_and(|h| h.block_id() == entry.block_id);
+                    (!selected).then_some((entry.block_id, entry.raw_signed_block.len()))
+                })
+                .collect();
             while self.over_budget() {
-                let (id, len) = side.pop().context("legacy canonical branch exceeds reversible limits")?;
+                let (id, len) = side
+                    .pop()
+                    .context("legacy canonical branch exceeds reversible limits")?;
                 self.payload_bytes -= len as u64;
                 self.fork_db.remove(&id);
             }
@@ -345,7 +384,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     }
 
     pub(super) fn flush(&mut self) -> Result<()> {
-        ensure!(!self.failed, "legacy follower requires restart after storage failure");
+        ensure!(
+            !self.failed,
+            "legacy follower requires restart after storage failure"
+        );
         self.failed = true;
         self.state.sync_backend()?;
         self.fork_db.persist()?;
@@ -432,7 +474,8 @@ mod tests {
                 self.pending = sha256(&self.schedule.to_fc_bytes()?);
             } else if header.block_num() > 4 {
                 header.schedule_version = 1;
-                header.producer = self.schedule.producers[(slot / self.round % 3) as usize].producer_name;
+                header.producer =
+                    self.schedule.producers[(slot / self.round % 3) as usize].producer_name;
             }
             let block = self.sign(header.clone())?;
             self.history.push(header.block_id()?);
@@ -452,7 +495,8 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self> {
             let key = Arc::new(PrivateKey::from_k1_bytes([7; 32])?);
-            let mut spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+            let mut spec =
+                ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
             let spring = SpringGenesisState {
                 initial_timestamp_us: 1_735_689_600_000_000,
                 initial_key: key.public_key(),
@@ -466,36 +510,45 @@ mod tests {
             });
             let genesis = resolve_legacy_spring_genesis(&json.to_string(), &spec, None)?;
             let backend = Arc::new(MemBackend::new());
-            let mut state = ChainState::with_backend(Arc::clone(&backend), ReversibleLimits::default());
+            let mut state =
+                ChainState::with_backend(Arc::clone(&backend), ReversibleLimits::default());
             seed_legacy_genesis_chain_state(&mut state, &spec, &genesis)?;
 
             // Seed a proposal, then let the normal replay path announce it in #3 and
             // promote it in #4. The trusted anchor (#4) is ahead of its own DPoS LIB (#3).
             let schedule = LegacyProducerSchedule {
                 version: 1,
-                producers: ["alice", "bob", "carol"].map(|name| LegacyProducerKey {
-                    producer_name: name.parse().unwrap(),
-                    block_signing_key: key.public_key(),
-                }).into(),
+                producers: ["alice", "bob", "carol"]
+                    .map(|name| LegacyProducerKey {
+                        producer_name: name.parse().unwrap(),
+                        block_signing_key: key.public_key(),
+                    })
+                    .into(),
             };
             let mut gp = state.get_global_property()?.unwrap();
             gp.proposed_schedule_block_num = Some(2);
             gp.proposed_schedule = storage::ProducerAuthoritySchedule {
                 version: 1,
-                producers: schedule.producers.iter().map(|p| storage::ProducerAuthority {
-                    producer_name: p.producer_name.as_u64(),
-                    authority: storage::BlockSigningAuthority::V0 {
-                        threshold: 1,
-                        keys: vec![storage::KeyWeight {
-                            key: wire_pubkey_to_state(&p.block_signing_key),
-                            weight: 1,
-                        }],
-                    },
-                }).collect(),
+                producers: schedule
+                    .producers
+                    .iter()
+                    .map(|p| storage::ProducerAuthority {
+                        producer_name: p.producer_name.as_u64(),
+                        authority: storage::BlockSigningAuthority::V0 {
+                            threshold: 1,
+                            keys: vec![storage::KeyWeight {
+                                key: wire_pubkey_to_state(&p.block_signing_key),
+                                weight: 1,
+                            }],
+                        },
+                    })
+                    .collect(),
             };
             state.put_global_property(&gp)?;
             let mut replay = LegacyReplayState::from_genesis(
-                spec.clone(), genesis.header.timestamp, key.public_key(),
+                spec.clone(),
+                genesis.header.timestamp,
+                key.public_key(),
             )?;
             let mut base = Branch {
                 key,
@@ -505,16 +558,21 @@ mod tests {
                 parent: genesis.header,
                 round: spec.timing.blocks_per_round,
             };
-            let mut executor = LegacyBlockExecutor::new(
-                ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None,
-            )?;
+            let mut executor =
+                LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)?;
             for slot in 1..=3 {
                 replay = replay.apply_block(&mut state, &mut executor, &base.next(slot, 0)?)?;
             }
             state.commit_irreversible_with_sync(4, true)?;
             let dir = tempfile::tempdir()?;
             let log = BlockLog::open(dir.path().join("blocks"))?;
-            Ok(Self { spec, backend, dir, log, base })
+            Ok(Self {
+                spec,
+                backend,
+                dir,
+                log,
+                base,
+            })
         }
 
         fn open(&mut self) -> Result<Follower> {
@@ -526,7 +584,12 @@ mod tests {
                 ForkDbStore::open(self.dir.path().join("fork_db.dat"))?,
                 &mut self.log,
                 &mut |log, entry, last| {
-                    log.append_raw_with_sync(entry.block_num, entry.block_id, &entry.raw_signed_block, last)?;
+                    log.append_raw_with_sync(
+                        entry.block_num,
+                        entry.block_id,
+                        &entry.raw_signed_block,
+                        last,
+                    )?;
                     Ok(())
                 },
             )
@@ -534,7 +597,9 @@ mod tests {
     }
 
     fn reversible(follower: &mut Follower, block: &SignedBlock) -> Result<bool> {
-        follower.push(block, &block.to_fc_bytes()?, &mut |_, _| panic!("unexpected LIB"))
+        follower.push(block, &block.to_fc_bytes()?, &mut |_, _| {
+            panic!("unexpected LIB")
+        })
     }
 
     #[test]
@@ -588,12 +653,21 @@ mod tests {
         assert!(follower.push(&tenth, &raw, &mut |entry, last| {
             assert!(last);
             assert_eq!(entry.block_id, first.block_id()?);
-            fixture.log.append_raw(entry.block_num, entry.block_id, &entry.raw_signed_block)?;
+            fixture
+                .log
+                .append_raw(entry.block_num, entry.block_id, &entry.raw_signed_block)?;
             Ok(())
         })?);
         assert_eq!(follower.lib(), (5, first.block_id()?));
         assert!(!follower.known(&old));
-        assert_eq!(follower.state().get_finalized_checkpoint()?.unwrap().block_id, first.block_id()?.0);
+        assert_eq!(
+            follower
+                .state()
+                .get_finalized_checkpoint()?
+                .unwrap()
+                .block_id,
+            first.block_id()?.0
+        );
         follower.flush()?;
         drop(follower);
         let recovered = fixture.open()?;
@@ -611,19 +685,33 @@ mod tests {
         let first = branch.next(round, 1)?;
         reversible(&mut follower, &first)?;
         for (producer_round, confirmed) in [(2, 2), (3, 3), (4, 2), (5, 2)] {
-            reversible(&mut follower, &branch.next(producer_round * round, confirmed)?)?;
+            reversible(
+                &mut follower,
+                &branch.next(producer_round * round, confirmed)?,
+            )?;
         }
         follower.flush()?;
         let old = follower.id();
         let tenth = branch.next(6 * round, 2)?;
-        let err = follower.push(&tenth, &tenth.to_fc_bytes()?, &mut |entry, _| {
-            fixture.log.append_raw(entry.block_num, entry.block_id, &entry.raw_signed_block)?;
-            anyhow::bail!("failure after log append")
-        }).unwrap_err();
+        let err = follower
+            .push(&tenth, &tenth.to_fc_bytes()?, &mut |entry, _| {
+                fixture
+                    .log
+                    .append_raw(entry.block_num, entry.block_id, &entry.raw_signed_block)?;
+                anyhow::bail!("failure after log append")
+            })
+            .unwrap_err();
         assert!(err.to_string().contains("failure after log append"));
         assert!(follower.failed());
         assert!(reversible(&mut follower, &tenth).is_err());
-        assert_eq!(follower.state().get_finalized_checkpoint()?.unwrap().block_num, 4);
+        assert_eq!(
+            follower
+                .state()
+                .get_finalized_checkpoint()?
+                .unwrap()
+                .block_num,
+            4
+        );
         drop(follower);
         // The persisted tree contains an abandoned #6 but not its losing #5 parent.
         // The log's #5 now fixes the branch independently of the replayed DPoS votes.
@@ -653,16 +741,24 @@ mod tests {
         let round = fixture.base.round;
         let a = fixture.base.clone().next(round, 1)?;
         let b = fixture.base.clone().next(round + 1, 1)?;
-        let (low, high) = if a.block_id()? < b.block_id()? { (a, b) } else { (b, a) };
+        let (low, high) = if a.block_id()? < b.block_id()? {
+            (a, b)
+        } else {
+            (b, a)
+        };
         assert!(reversible(&mut follower, &low)?);
         assert!(reversible(&mut follower, &high)?);
         assert_eq!(follower.id(), high.block_id()?);
         assert!(follower.known(&low.block_id()?));
         let mut transition = fixture.base.next(round + 2, 1)?;
-        transition.signed_header.header.header_extensions.push(Extension {
-            kind: FinalityExtension::EXTENSION_ID,
-            data: vec![],
-        });
+        transition
+            .signed_header
+            .header
+            .header_extensions
+            .push(Extension {
+                kind: FinalityExtension::EXTENSION_ID,
+                data: vec![],
+            });
         let err = reversible(&mut follower, &transition).unwrap_err();
         assert!(err.to_string().contains("transition or Savanna"));
         assert_eq!(follower.id(), high.block_id()?);
