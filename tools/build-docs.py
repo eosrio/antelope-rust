@@ -2876,7 +2876,7 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
         # Cover the hand-authored landing page and navigation as well as Markdown.
         for name, markup in (("index.html", landing), ("docs.html", home_html)):
             ids = set(re.findall(r'\bid="([^"]+)"', markup))
-            for href in re.findall(r'\b(?:href|src)="([^"]+)"', markup):
+            for href in re.findall(r'\s(?:href|src)="([^"]+)"', markup):
                 if href.startswith(("https:", "http:", "data:", "mailto:")):
                     continue
                 path, _, fragment = href.partition("#")

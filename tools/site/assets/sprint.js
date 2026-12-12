@@ -1,10 +1,14 @@
 (() => {
 'use strict';
 // Preserve links to the former documentation overview at the site root.
-if (['#architecture-layers','#quickstart','#guides','#milestones'].includes(location.hash)) {
+function forwardBookmark() {
+ if (!['#architecture-layers','#quickstart','#guides','#milestones'].includes(location.hash)) return false;
  location.replace('docs.html'+location.search+location.hash);
- return;
+ return true;
 }
+if (forwardBookmark()) return;
+addEventListener('hashchange',forwardBookmark);
+
 const $ = s => document.querySelector(s);
 const plate = $('.poster'), opening = $('.prelude'), print = $('.print img');
 const field = document.createElement('canvas');
@@ -353,28 +357,25 @@ function measure(){
  if(!active)return;
  const svh=parseFloat(getComputedStyle(opening,'::after').height)/2.42;
  const top=opening.getBoundingClientRect().top+scrollY;
- const area=plate.getBoundingClientRect(),img=print.getBoundingClientRect();
+ // Measure the resting pose, independent of the engraving's entrance transform.
+ const area=plate.getBoundingClientRect(),figure=print.parentElement.getBoundingClientRect();
  const W=area.width,H=area.height, ratio=min(2,devicePixelRatio||1,2600/W);
  const height=1.02*svh+68, extra=1.34*svh;
  layout={W,H,mono:getComputedStyle(root).getPropertyValue('--mono'),stageHeight:min(H,svh),ratio,top:top-68,height,extra,
-    ox:img.left-area.left,oy:img.top-area.top,os:img.width/900};
- if(active){
-   const dialBox=dial.getBoundingClientRect();
-   layout.dialX=dialBox.x-area.x+dialBox.width*.5;
-   layout.dialY=dialBox.y-area.y+dialBox.height*.5;
-   layout.dialR=min(dial.clientWidth/580,dial.clientHeight/540)*196;
-   const w=Math.ceil(W*ratio),h=Math.ceil(H*ratio);
-   if(field.width!==w || field.height!==h){field.width=w;field.height=h;}
- }
+    ox:figure.left-area.left+print.offsetLeft,oy:figure.top-area.top+print.offsetTop,os:print.offsetWidth/900};
+ const dialBox=dial.getBoundingClientRect();
+ layout.dialX=dialBox.x-area.x+dialBox.width*.5;
+ layout.dialY=dialBox.y-area.y+dialBox.height*.5;
+ layout.dialR=min(dial.clientWidth/580,dial.clientHeight/540)*196;
+ const w=Math.ceil(W*ratio),h=Math.ceil(H*ratio);
+ if(field.width!==w || field.height!==h){field.width=w;field.height=h;}
  previous=-1;draw();
 }
 function draw(){
  pending=false;
- if(!motion.matches || !layout)return;
+ if(!active || !layout)return;
  const {W,stageHeight:H,ratio,top,height,extra,ox,oy,os}=layout;
  const dist=scrollY-top, d=dist/height;
-
- if(!active)return;
  const lap=(dist-.205*height)/extra;
  const value=clamp((dist-.018*height)/(extra+.328*height));
  const dissolve=smooth(.018,.213,d);
