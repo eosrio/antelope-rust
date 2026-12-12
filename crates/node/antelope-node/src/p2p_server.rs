@@ -677,6 +677,9 @@ pub struct P2pServerConfig {
     /// inbound connection at a time is sent `sync_request_message`s, and another takes over if
     /// it stalls. Off by default for a bare listener; the node runtime turns it on.
     pub sync_from_inbound_peers: bool,
+    /// Per-host limits on inbound connections: a cap on simultaneous connections and a
+    /// cooldown after a connection is closed for misbehavior.
+    pub inbound_admission: crate::p2p_admission::InboundAdmissionConfig,
 }
 
 impl P2pServerConfig {
@@ -710,6 +713,7 @@ impl P2pServerConfig {
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             sync_from_inbound_peers: false,
+            inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
         }
     }
 
@@ -859,6 +863,9 @@ struct InboundPeerControlInner {
     /// Blocks inside it are solicited: they do not count against the per-peer message rate
     /// limit, as Spring has no such limit on a sync source.
     sync_requested_end: AtomicU32,
+    /// Starts the cooldown of the host this connection came from. Set once by the listener;
+    /// absent on a control built outside one.
+    host_penalty: std::sync::OnceLock<crate::p2p_admission::HostPenalty>,
 }
 
 /// Why a connection was asked to close (PRR-048, PRR-049).
@@ -981,6 +988,7 @@ impl InboundPeerControl {
                     sync_notify: Notify::new(),
                     handshake_notify: Notify::new(),
                     sync_requested_end: AtomicU32::new(0),
+                    host_penalty: std::sync::OnceLock::new(),
                 }),
             },
             close_rx,
@@ -1055,7 +1063,7 @@ impl InboundPeerControl {
     }
 
     fn close_with(&self, cause: PeerCloseCause, reason: GoAwayReason) -> bool {
-        self.inner.close_tx.send_if_modified(|cur| {
+        let first = self.inner.close_tx.send_if_modified(|cur| {
             if cur.is_none() {
                 // Stored before the receiver is woken, so it always sees the matching cause.
                 self.inner
@@ -1066,7 +1074,27 @@ impl InboundPeerControl {
             } else {
                 false
             }
-        })
+        });
+        // The strike is recorded here, by whoever reached the verdict, and not by the
+        // connection task. The peer chooses when its socket closes: a task that has already
+        // ended, or is ending for another reason, would let the verdict go unrecorded.
+        if first
+            && matches!(
+                cause,
+                PeerCloseCause::Misbehavior
+                    | PeerCloseCause::InvalidRequest
+                    | PeerCloseCause::SyncTimeout
+            )
+            && let Some(penalty) = self.inner.host_penalty.get()
+        {
+            penalty.penalize();
+        }
+        first
+    }
+
+    /// Lets a verdict on this connection start its host's cooldown. First call wins.
+    pub(crate) fn set_host_penalty(&self, penalty: crate::p2p_admission::HostPenalty) {
+        let _ = self.inner.host_penalty.set(penalty);
     }
 
     /// Evicts the connection in favour of a configured outbound session holding the same
@@ -1695,6 +1723,12 @@ pub struct P2pServerStats {
     /// handshake; each is rejected with `go_away(authentication)` without being decoded
     /// (PRR-050).
     pub unauthenticated_frames_rejected: u64,
+    /// Inbound connections refused at accept time because their host already held the
+    /// per-host maximum.
+    pub inbound_refused_host_limit: u64,
+    /// Inbound connections refused at accept time because their host was recently closed for
+    /// misbehavior.
+    pub inbound_refused_cooldown: u64,
     /// Inbound `signed_block` frames decoded by the listener. Every such decode runs only after
     /// the handshake, under a byte reservation and a listener-wide decode slot (PRR-050).
     pub inbound_block_decodes: u64,
@@ -2019,6 +2053,8 @@ pub struct PeerRegistry {
     outbound_stale_blocks_ignored: AtomicU64,
     peers_disconnected_misbehavior: AtomicU64,
     unauthenticated_frames_rejected: AtomicU64,
+    inbound_refused_host_limit: AtomicU64,
+    inbound_refused_cooldown: AtomicU64,
     inbound_block_decodes: AtomicU64,
     peer_blocks_duplicate_skipped: AtomicU64,
     peer_blocks_unlinkable_dropped: AtomicU64,
@@ -2118,6 +2154,8 @@ impl PeerRegistry {
             outbound_stale_blocks_ignored: AtomicU64::new(0),
             peers_disconnected_misbehavior: AtomicU64::new(0),
             unauthenticated_frames_rejected: AtomicU64::new(0),
+            inbound_refused_host_limit: AtomicU64::new(0),
+            inbound_refused_cooldown: AtomicU64::new(0),
             inbound_block_decodes: AtomicU64::new(0),
             peer_blocks_duplicate_skipped: AtomicU64::new(0),
             peer_blocks_unlinkable_dropped: AtomicU64::new(0),
@@ -2602,6 +2640,8 @@ impl PeerRegistry {
             unauthenticated_frames_rejected: self
                 .unauthenticated_frames_rejected
                 .load(Ordering::Relaxed),
+            inbound_refused_host_limit: self.inbound_refused_host_limit.load(Ordering::Relaxed),
+            inbound_refused_cooldown: self.inbound_refused_cooldown.load(Ordering::Relaxed),
             inbound_block_decodes: self.inbound_block_decodes.load(Ordering::Relaxed),
             peer_blocks_duplicate_skipped: self
                 .peer_blocks_duplicate_skipped
@@ -2684,6 +2724,15 @@ impl PeerRegistry {
     fn record_unauthenticated_frame_rejected(&self) {
         self.unauthenticated_frames_rejected
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one inbound connection refused at accept time by the per-host limits.
+    fn record_inbound_refused(&self, refusal: crate::p2p_admission::Refusal) {
+        match refusal {
+            crate::p2p_admission::Refusal::HostLimit => &self.inbound_refused_host_limit,
+            crate::p2p_admission::Refusal::CoolingDown => &self.inbound_refused_cooldown,
+        }
+        .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one inbound `signed_block` decode (PRR-050).
@@ -3172,6 +3221,7 @@ impl P2pServer {
             );
         }
         let preauth = Arc::new(bp::PreauthBudget::default());
+        let admission = crate::p2p_admission::InboundAdmission::new(config.inbound_admission);
         let max_frame_bytes = config.max_frame_bytes;
 
         let peer_slots = Arc::new(Semaphore::new(config.max_peers.max(1)));
@@ -3199,6 +3249,15 @@ impl P2pServer {
                         let Ok((stream, peer_addr)) = accepted else {
                             continue;
                         };
+                        // Refused hosts are dropped here, before a task, a buffer or a
+                        // peer slot is spent on them.
+                        let host_slot = match admission.admit(peer_addr.ip()) {
+                            Ok(slot) => slot,
+                            Err(refusal) => {
+                                registry_clone.record_inbound_refused(refusal);
+                                continue;
+                            }
+                        };
                         // A pending private proof never consumes an established peer's slot.
                         let established_slots = Arc::clone(&peer_slots);
                         let preauth = Arc::clone(&preauth);
@@ -3223,6 +3282,7 @@ impl P2pServer {
                             handle_peer_connection(
                                 stream,
                                 peer_addr,
+                                host_slot,
                                 cfg,
                                 prov,
                                 reg,
@@ -4519,6 +4579,8 @@ impl bp::PreludeIo for InboundPrelude<'_> {
 async fn handle_peer_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
+    // Held for the life of the connection; `penalize` starts the host's cooldown.
+    host_slot: crate::p2p_admission::HostSlot,
     config: Arc<P2pServerConfig>,
     provider: Arc<dyn BlockProvider>,
     registry: Arc<PeerRegistry>,
@@ -4559,6 +4621,7 @@ async fn handle_peer_connection(
     let mut pending_tx_out = Some(tx_out_tx);
     // The runtime's verdicts on this connection's blocks (PRR-047).
     let (peer_control, mut close_rx) = InboundPeerControl::with_close_receiver();
+    peer_control.set_host_penalty(host_slot.penalty());
     // Blocks served for the peer's `sync_request_message` / `request_message` (PRR-049).
     let sync_server = PeerSyncServer::spawn(
         Arc::clone(&provider),
@@ -4760,7 +4823,11 @@ async fn handle_peer_connection(
                             PeerCloseCause::SyncUnavailable => {}
                             // The sync driver already counted and logged the stall and queued the
                             // range cancel (Spring `sync_timeout` -> `close(true)`, no go_away).
+                            // It advertised blocks it did not serve. Closing alone would let
+                            // it reconnect at once and hold the sync slot again, so the verdict
+                            // also started its host's cooldown (`close_with`).
                             PeerCloseCause::SyncTimeout => {}
+                            // The verdict already started the host's cooldown (`close_with`).
                             PeerCloseCause::Misbehavior | PeerCloseCause::InvalidRequest => {
                                 registry.record_misbehavior_disconnect();
                                 tracing::debug!(
@@ -4794,6 +4861,7 @@ async fn handle_peer_connection(
                             // Spring ("incoming message length unexpected") closes without a
                             // `go_away_message`; `go_away(fatal_other)` would stop a Spring peer
                             // from ever redialing us.
+                            host_slot.penalize();
                             break;
                         }
                         Err(P2pError::Timeout(_)) if peer_id.is_some() => {
@@ -4854,6 +4922,7 @@ async fn handle_peer_connection(
         // a tag falls through and fails to decode at once.
         if peer_id.is_none() && tag.is_some_and(|t| !matches!(t, 0 | 2 | 3)) {
             registry.record_unauthenticated_frame_rejected();
+            host_slot.penalize();
             send_go_away_best_effort(
                 &consensus_tx,
                 GoAwayReason::Authentication,
@@ -4872,6 +4941,7 @@ async fn handle_peer_connection(
         }
         if tag == Some(16) {
             if bp_link.receive(&payload).is_err() {
+                host_slot.penalize();
                 registry.record_misbehavior_disconnect();
                 break;
             }
@@ -4879,6 +4949,9 @@ async fn handle_peer_connection(
         }
         if tag == Some(15) {
             if !topology.receive(&payload) {
+                // Unnegotiated, oversized or malformed. A report over the rate budget is
+                // dropped without closing and is not a strike.
+                host_slot.penalize();
                 registry.record_misbehavior_disconnect();
                 break;
             }
@@ -5186,10 +5259,14 @@ async fn handle_peer_connection(
                         } else {
                             auth.await
                         };
-                        drop(preauth_slot.take());
                         match result {
                             Ok(ordinary) => prefetched = ordinary,
-                            Err(_) => {
+                            Err(err) => {
+                                // The pre-authentication permit is kept until this task ends,
+                                // so the connection stays counted while it is torn down.
+                                if bp::is_auth_misbehavior(&err) {
+                                    host_slot.penalize();
+                                }
                                 send_go_away_best_effort(
                                     &consensus_tx,
                                     GoAwayReason::Authentication,
@@ -5229,6 +5306,9 @@ async fn handle_peer_connection(
                         };
                         established_slot = Some(slot);
                     }
+                    // Released only now that the connection holds an established permit: at
+                    // no point is it counted by neither budget.
+                    drop(preauth_slot.take());
                     reader.max_frame_bytes = config.max_frame_bytes;
                     // Optional prelude interruption keeps partial bytes in FrameReader.
                     reader.deadline = None;
@@ -6413,6 +6493,119 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(n, 0, "nothing may follow the go_away");
         NetMessage::decode_payload(&body).unwrap()
+    }
+
+    /// The runtime reaches its verdict on a block or vote some time after the frame arrived,
+    /// and the peer chooses when its socket closes. A verdict on a connection whose task has
+    /// already ended must still start the host's cooldown; the causes that are not the
+    /// peer's fault must not.
+    #[test]
+    fn a_verdict_after_the_connection_ended_still_cools_the_host() {
+        use crate::p2p_admission::{InboundAdmission, InboundAdmissionConfig, Refusal};
+        type Verdict = fn(&InboundPeerControl) -> bool;
+        let strikes: [Verdict; 3] = [
+            |c| c.disconnect(GoAwayReason::FatalOther),
+            InboundPeerControl::close_invalid_request,
+            InboundPeerControl::close_sync_timeout,
+        ];
+        let benign: [Verdict; 3] = [
+            InboundPeerControl::evict_duplicate,
+            InboundPeerControl::disconnect_lagging,
+            InboundPeerControl::close_sync_unavailable,
+        ];
+        let admission = InboundAdmission::new(InboundAdmissionConfig::default());
+        for (i, (verdict, expect_strike)) in strikes
+            .iter()
+            .map(|v| (v, true))
+            .chain(benign.iter().map(|v| (v, false)))
+            .enumerate()
+        {
+            let host = std::net::IpAddr::from([203, 0, 113, i as u8 + 1]);
+            let slot = admission.admit(host).expect("fresh host");
+            let (control, close_rx) = InboundPeerControl::with_close_receiver();
+            control.set_host_penalty(slot.penalty());
+            // The connection task is gone: its receiver and its slot are dropped.
+            drop(close_rx);
+            drop(slot);
+            assert!(verdict(&control), "first close request");
+            assert!(!verdict(&control), "second close request");
+            assert_eq!(
+                admission.admit(host).err(),
+                expect_strike.then_some(Refusal::CoolingDown),
+                "verdict {i}"
+            );
+        }
+    }
+
+    /// `true` when the listener closed a fresh connection without reading anything from it.
+    async fn refused_at_accept(addr: SocketAddr) -> bool {
+        let Ok(mut raw) = TcpStream::connect(addr).await else {
+            return true;
+        };
+        let mut byte = [0u8; 1];
+        // An admitted connection stays open waiting for the handshake.
+        tokio::time::timeout(Duration::from_millis(300), raw.read(&mut byte))
+            .await
+            .is_ok()
+    }
+
+    /// A host cannot hold more than its share of connections, and a host closed for
+    /// misbehavior cannot simply reconnect: it is refused at accept time until its cooldown
+    /// ends. Without the cooldown every disconnect penalty costs one TCP connect.
+    #[tokio::test]
+    async fn inbound_hosts_are_capped_and_cool_down_after_misbehavior() {
+        let chain_id = Checksum256::from_bytes([0x53; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        cfg.inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+            max_peers_per_host: 2,
+            cooldown: Duration::from_millis(1500),
+            cooldown_max: Duration::from_millis(1500),
+            // The test host is loopback, which is exempt by default.
+            limit_loopback: true,
+        };
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind");
+        let addr = handle.local_addr();
+
+        // Two connections are admitted; the third from the same host is not.
+        let first = TcpStream::connect(addr).await.unwrap();
+        let second = TcpStream::connect(addr).await.unwrap();
+        assert!(refused_at_accept(addr).await, "third connection admitted");
+        assert_eq!(handle.stats().inbound_refused_host_limit, 1);
+        assert_eq!(handle.stats().inbound_refused_cooldown, 0);
+
+        // Closing them frees the host's share.
+        drop((first, second));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while refused_at_accept(addr).await {
+            assert!(Instant::now() < deadline, "host slots were never released");
+        }
+
+        // A block frame before the handshake is misbehavior: refused, and the host cools down.
+        let reply = unauthenticated_frame_reply(addr, &[7, 0, 0, 0]).await;
+        assert!(matches!(
+            reply,
+            NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
+        ));
+        assert!(
+            refused_at_accept(addr).await,
+            "reconnect admitted during cooldown"
+        );
+        assert!(
+            refused_at_accept(addr).await,
+            "reconnect admitted during cooldown"
+        );
+        let stats = handle.stats();
+        assert_eq!(stats.inbound_refused_cooldown, 2, "{stats:?}");
+        assert_eq!(handle.peer_count(), 0);
+
+        // After the cooldown the host is admitted again.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(
+            !refused_at_accept(addr).await,
+            "host still refused after its cooldown"
+        );
+        handle.shutdown();
     }
 
     /// PRR-050: a connection that has not handshaked cannot make the listener decode a block.

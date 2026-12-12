@@ -326,6 +326,10 @@ pub struct NodeRuntimeConfig {
     /// [`crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL`]). A connection that sends nothing for
     /// twice this long is closed, as Spring's heartbeat timeout does.
     pub p2p_keepalive_interval: Duration,
+    /// Per-host limits on inbound P2P connections, applied by every listener of this node:
+    /// a cap on simultaneous connections and a cooldown after a connection is closed for
+    /// misbehavior.
+    pub p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig,
     /// Threads verifying peer Savanna votes off the chain writer (Spring `vote-threads`, default
     /// [`crate::config::DEFAULT_VOTE_THREADS`]). `0` disables vote processing: peer votes are
     /// dropped on arrival and never relayed, as Spring does.
@@ -6533,6 +6537,7 @@ impl NodeRuntime {
             p2p_cfg.max_sync_batch_blocks = config.sync_batch_size.max(1);
             p2p_cfg.keepalive_interval = p2p_keepalive_interval;
             p2p_cfg.idle_timeout = idle_timeout_for_keepalive(p2p_keepalive_interval);
+            p2p_cfg.inbound_admission = config.p2p_inbound_admission;
             p2p_cfg.suppress_tx_gossip = config.p2p_suppress_tx_gossip;
             p2p_cfg.tx_isolated_peers = p2p_isolated_ips.clone();
             p2p_cfg.tx_isolated_cidrs = p2p_isolated_cidrs.clone();
@@ -17110,6 +17115,7 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
 
@@ -17515,6 +17521,7 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
         let handle = NodeRuntime::start(boot_cfg.clone())
@@ -17655,6 +17662,7 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
 
@@ -17887,6 +17895,7 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
         let gap_err = match NodeRuntime::start(gapped_cfg.clone()).await {
@@ -18652,6 +18661,7 @@ mod tests {
                 sync_batch_size: 16,
                 contracts_console: false,
                 p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
                 vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
 
@@ -18809,6 +18819,7 @@ mod tests {
                 sync_batch_size: 16,
                 contracts_console: false,
                 p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
                 vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
 
@@ -19584,6 +19595,7 @@ mod prr052_prr078_runtime_tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         }
     }

@@ -134,15 +134,27 @@ impl Membership {
         permitted: impl Fn(&Self) -> bool,
     ) -> Result<BlockSigningAuthority> {
         ensure!(permitted(self), "canonical BP authority unavailable");
+        // A forged or malformed credential fails the same way under every schedule. Keep
+        // that error, so the caller can still tell it from a credential that merely does
+        // not match a current schedule.
+        let mut misbehavior = None;
         for schedule in self.schedules() {
-            if let Some(p) = schedule.producers.iter().find(|p| p.producer_name == name)
-                && check(schedule).is_ok()
-                && permitted(self)
-            {
-                return Ok(p.authority.clone());
+            if let Some(p) = schedule.producers.iter().find(|p| p.producer_name == name) {
+                match check(schedule) {
+                    Ok(()) if permitted(self) => return Ok(p.authority.clone()),
+                    Ok(()) => {}
+                    Err(err) if super::auth::is_forged_or_malformed(&err) => {
+                        misbehavior = Some(err);
+                    }
+                    Err(_) => {}
+                }
             }
         }
-        anyhow::bail!("BP credential does not satisfy a current producer authority")
+        const UNSATISFIED: &str = "BP credential does not satisfy a current producer authority";
+        match misbehavior {
+            Some(err) => Err(err.context(UNSATISFIED)),
+            None => anyhow::bail!(UNSATISFIED),
+        }
     }
 }
 #[derive(Clone)]
@@ -1711,6 +1723,44 @@ mod tests {
             drop(state);
             callbacks_completed.expect("network callbacks waited for the journal writer");
         });
+    }
+
+    /// The verifier tries every schedule the producer appears in and reports one summary
+    /// error. A genuine proof made for another session must still be recognisable as
+    /// misbehavior through that summary, or the listener never cools its host down. A
+    /// proof outside the clock skew, and one from a producer in no schedule, must not be.
+    #[test]
+    fn a_proof_for_another_session_is_recognised_through_the_service_verifier() {
+        use crate::bp_peering::transport::is_auth_misbehavior;
+        let dir = tempfile::tempdir().unwrap();
+        let (local, remote, absent) = (issuer(0x11), issuer(0x24), issuer(0x35));
+        let (_, cert, key) = identity(dir.path(), Name(1), &local, 1, 0);
+        let (sentry, _, _) = identity(dir.path(), Name(2), &remote, 1, 0);
+        let (stranger, _, _) = identity(dir.path(), Name(3), &absent, 1, 0);
+        let svc =
+            Service::start(opts(cert, key, true), CHAIN, dir.path(), &[], Weak::new()).unwrap();
+        let active = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![authority(Name(1), &local), authority(Name(2), &remote)],
+        };
+        svc.set_canonical_schedule(&active, None, now_ms());
+        let now = now_ms();
+        let x25519 = LocalPeeringKey::generate().unwrap().public_key();
+        let t = transcript();
+        let proof = sentry.prove(&t, 1, x25519, now).unwrap();
+        svc.verify(&t, &proof, now, false).unwrap();
+
+        let mut other_session = transcript();
+        other_session.signer_challenge_nonce[0] ^= 1;
+        let err = svc.verify(&other_session, &proof, now, false).unwrap_err();
+        assert!(is_auth_misbehavior(&err), "{err:#}");
+
+        let err = svc.verify(&t, &proof, now + 3_600_000, false).unwrap_err();
+        assert!(!is_auth_misbehavior(&err), "{err:#}");
+
+        let unlisted = stranger.prove(&t, 1, x25519, now).unwrap();
+        let err = svc.verify(&t, &unlisted, now, false).unwrap_err();
+        assert!(!is_auth_misbehavior(&err), "{err:#}");
     }
 
     #[test]

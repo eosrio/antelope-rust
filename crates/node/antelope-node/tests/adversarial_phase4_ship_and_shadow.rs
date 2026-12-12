@@ -751,6 +751,7 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
         sync_batch_size: 100,
         contracts_console: false,
         p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        p2p_inbound_admission: antelope_node::p2p_admission::InboundAdmissionConfig::default(),
         vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     };
 

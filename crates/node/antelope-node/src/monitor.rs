@@ -2281,7 +2281,7 @@ fn render_ship_durability_metrics(out: &mut String, p: &ShipWriterProgress) {
 /// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
 /// off-writer vote verification).
 fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
-    let series: [(&str, &str, &str, u64); 37] = [
+    let series: [(&str, &str, &str, u64); 39] = [
         (
             "antelope_p2p_inbound_queued_bytes",
             "gauge",
@@ -2335,6 +2335,18 @@ fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
             "counter",
             "Inbound P2P frames other than handshake, go_away or time rejected before a handshake, without decoding.",
             g.unauthenticated_frames_rejected,
+        ),
+        (
+            "antelope_p2p_inbound_refused_host_limit_total",
+            "counter",
+            "Inbound P2P connections refused at accept time because their host already held the per-host maximum.",
+            g.inbound_refused_host_limit,
+        ),
+        (
+            "antelope_p2p_inbound_refused_cooldown_total",
+            "counter",
+            "Inbound P2P connections refused at accept time because their host was recently closed for misbehavior.",
+            g.inbound_refused_cooldown,
         ),
         (
             "antelope_p2p_inbound_block_decodes_total",

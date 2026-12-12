@@ -131,8 +131,8 @@ impl SentryPeeringCert {
         now_ms: u64,
         floor: u64,
     ) -> Result<()> {
-        self.check_body()?;
-        self.check_count()?;
+        self.check_body().context(MalformedCredential)?;
+        self.check_count().context(MalformedCredential)?;
         ensure!(
             self.chain_id_prefix == chain.as_bytes()[..8],
             "sentry certificate chain mismatch"
@@ -157,11 +157,13 @@ impl SentryPeeringCert {
         let mut previous = None;
         let mut weight = 0u32;
         for sig in &self.signatures {
-            let key = recover(&digest, sig)?;
-            ensure!(
-                previous.as_ref().is_none_or(|p| p < &key),
-                "issuer signatures must be ordered by unique public key"
-            );
+            let key = recover(&digest, sig).context(MalformedCredential)?;
+            if previous.as_ref().is_some_and(|p| p >= &key) {
+                return Err(
+                    anyhow!("issuer signatures must be ordered by unique public key")
+                        .context(MalformedCredential),
+                );
+            }
             let entry = authority
                 .keys
                 .iter()
@@ -229,6 +231,41 @@ pub enum BpPeeringAuth {
     },
 }
 
+/// A certificate no honest issuer produces: invalid fields, a wrong number of issuer
+/// signatures, a signature that does not parse, or signatures out of order.
+///
+/// A certificate signed by a key that is not in the issuer's current authority is not
+/// marked. A made-up certificate looks the same as one whose issuer rotated its keys, and
+/// checking it stops at the first signature, so it costs one key recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalformedCredential;
+
+impl std::fmt::Display for MalformedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("malformed sentry certificate")
+    }
+}
+
+/// Whether a failed proof or certificate check says the peer misbehaved, as opposed to a
+/// clock, a schedule, a key or this node's own state having changed.
+#[must_use]
+pub fn is_forged_or_malformed(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<InvalidLiveSignature>().is_some()
+        || err.downcast_ref::<MalformedCredential>().is_some()
+}
+
+/// A proof whose certificate is valid but whose live signature is not by the certified key
+/// over this session's transcript. Unlike the other verification failures, an honest peer
+/// cannot produce it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidLiveSignature;
+
+impl std::fmt::Display for InvalidLiveSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid live sentry signature")
+    }
+}
+
 impl BpPeeringAuth {
     pub fn cert(&self) -> &SentryPeeringCert {
         let Self::DelegatedSentryCert { cert, .. } = self;
@@ -252,10 +289,15 @@ impl BpPeeringAuth {
             "sentry credential producer mismatch"
         );
         cert.verify(chain, active, now_ms, floor)?;
-        ensure!(
-            recover(digest, live_signature)? == cert.sentry_peering_pubkey,
-            "invalid live sentry signature"
-        );
+        // The certificate is valid at this point, so a live signature that does not match
+        // means its holder did not sign this session: the proof was replayed, relayed or
+        // made up. Every failure above can also happen to an honest peer (a clock, a
+        // schedule or a key that changed), so only this one is marked.
+        let signer = recover(digest, live_signature).context(InvalidLiveSignature)?;
+        if signer != cert.sentry_peering_pubkey {
+            return Err(anyhow!("live signature is not by the certified sentry key")
+                .context(InvalidLiveSignature));
+        }
         Ok(())
     }
 }
