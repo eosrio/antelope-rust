@@ -123,7 +123,8 @@ impl std::fmt::Display for AuthMisbehavior {
 }
 
 /// Whether a failed [`BpLink::authenticate`] should count against the peer's host: a
-/// malformed or oversized frame, or a proof whose live signature is not over this session.
+/// malformed or oversized frame, a certificate no honest issuer produces, or a proof whose
+/// live signature is not over this session.
 ///
 /// Everything else is left out on purpose, because it can happen to an honest peer or
 /// reflects this node's own state: a timeout, a peer without the capability, a clock outside
@@ -131,9 +132,7 @@ impl std::fmt::Display for AuthMisbehavior {
 /// active schedule, and a local authority that is suspended or changing.
 pub(crate) fn is_auth_misbehavior(err: &anyhow::Error) -> bool {
     err.downcast_ref::<AuthMisbehavior>().is_some()
-        || err
-            .downcast_ref::<super::auth::InvalidLiveSignature>()
-            .is_some()
+        || super::auth::is_forged_or_malformed(err)
         || matches!(
             err.downcast_ref::<crate::p2p::P2pError>(),
             Some(crate::p2p::P2pError::FrameTooLarge { .. })
