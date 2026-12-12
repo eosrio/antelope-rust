@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 // Each lookup pins at most a data/index pair, including handles that have
 // already left the bounded sealed-file caches. Leave headroom for writers.
-pub(super) const MAX_READERS: usize = 8;
+pub(crate) const MAX_READERS: usize = 8;
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]

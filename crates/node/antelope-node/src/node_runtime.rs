@@ -21,6 +21,7 @@ mod legacy_writer;
 mod light_window;
 mod reversible_cache;
 
+pub(crate) use cold_reads::MAX_READERS as MAX_COLD_READERS;
 use reversible_cache::ReversibleBlockCache;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

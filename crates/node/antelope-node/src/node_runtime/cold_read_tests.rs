@@ -353,6 +353,53 @@ fn http_permit_wait_observes_request_deadline_and_cancellation() {
 }
 
 #[test]
+fn a_full_peer_budget_leaves_room_for_a_writer_and_an_http_read() {
+    use crate::http_api::{BlockLookup, RequestContext, enter_request_context};
+    use crate::p2p_server::MAX_PEER_BLOCK_JOBS;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider =
+        &provider(BlockLog::open_with_config(dir.path(), BlockLogConfig::native_v1()).unwrap());
+    let blocks = make_valid_chain(101, 2, 27);
+    append(provider, &blocks);
+    std::thread::scope(|scope| {
+        // Pin a real read for every possible peer job, then one writer read.
+        // Keep them paused until the HTTP handler has returned.
+        let (paused, ready) = mpsc::channel();
+        let mut resumes = Vec::new();
+        for _ in 0..=MAX_PEER_BLOCK_JOBS {
+            let (resume, go) = mpsc::channel();
+            resumes.push(resume);
+            let paused = paused.clone();
+            scope.spawn(move || {
+                BEFORE_BLOCK_READ.with(|hook| {
+                    hook.set(Some(Box::new(move || {
+                        paused.send(()).unwrap();
+                        let _ = go.recv();
+                    })));
+                });
+                assert!(provider.get_raw_block_by_num(101).is_some());
+            });
+        }
+        for _ in &resumes {
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("peer or writer could not pin");
+        }
+        let _ctx = enter_request_context(RequestContext {
+            deadline: Instant::now() + Duration::from_secs(1),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(provider.signed_block(BlockLookup::Id(blocks[1].1)).is_ok());
+        for resume in resumes {
+            resume.send(()).unwrap();
+        }
+    });
+}
+
+#[test]
 fn saturated_cold_reads_leave_descriptors_and_locks_available_for_rotation() {
     use super::cold_reads::MAX_READERS;
     use std::time::Duration;

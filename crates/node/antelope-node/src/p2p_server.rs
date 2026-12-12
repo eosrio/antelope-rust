@@ -3971,6 +3971,10 @@ pub(crate) struct PeerSyncServer {
     task: JoinHandle<()>,
 }
 
+// Peers alone must never occupy every slot. Leave room for a concurrent
+// HTTP read and a writer fork-switch fallback, even during sustained catch-up.
+pub(crate) const MAX_PEER_BLOCK_JOBS: usize = crate::node_runtime::MAX_COLD_READERS - 2;
+
 // Queue peers asynchronously *before* submitting synchronous provider work.
 // A dropped connection may leave a blocking job running. Keep its slot in the
 // job until the provider has actually released its files, not in the caller.
@@ -3978,7 +3982,7 @@ async fn peer_block_lookup<T: Send + 'static>(
     provider: &Arc<dyn BlockProvider>,
     read: impl FnOnce(&dyn BlockProvider) -> Option<T> + Send + 'static,
 ) -> Option<T> {
-    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_PEER_BLOCK_JOBS);
     let permit = JOBS.acquire().await.expect("static semaphore never closes");
     let provider = Arc::clone(provider);
     tokio::task::spawn_blocking(move || {
