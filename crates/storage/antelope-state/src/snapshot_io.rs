@@ -52,7 +52,9 @@ use crate::tables::StorageSlot;
 const IO_BUF_LEN: usize = 256 * 1024;
 const INCREMENTAL_READ_CHUNK_LEN: usize = 64 * 1024;
 const TABLE_ID_PREALLOC_CAP: usize = 4_096;
-const BULK_BATCH_OPS: usize = 32_768;
+/// Rows per import commit. Larger commits rewrite each touched B+tree page once
+/// instead of once per small batch.
+const BULK_BATCH_OPS: usize = 1_048_576;
 const EXPORT_CHUNK_MAX_ROWS: usize = 4_096;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
@@ -150,6 +152,15 @@ pub struct SnapshotExportSummary {
     pub sections_written: usize,
     /// Total logical rows written across all standard sections.
     pub total_rows_written: u64,
+}
+
+/// `(slot, key)` of a write, the order MDBX keeps rows in.
+fn op_slot_key(op: &StorageWriteOp) -> (StorageSlot, &[u8]) {
+    match op {
+        StorageWriteOp::Put { slot, key, .. } | StorageWriteOp::Delete { slot, key } => {
+            (*slot, key.as_slice())
+        }
+    }
 }
 
 impl<B: FinalizedBackend> ChainState<B> {
@@ -258,6 +269,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         let flush_batch =
             |backend: &B, batch: &mut Vec<StorageWriteOp>| -> Result<(), StateError> {
                 if !batch.is_empty() {
+                    // Snapshot rows arrive in chainbase id order, which is random in key
+                    // order. Writing them in key order keeps each commit on neighbouring
+                    // pages. The sort is stable, so repeated keys keep their write order.
+                    batch.sort_by(|a, b| op_slot_key(a).cmp(&op_slot_key(b)));
                     backend.apply_batch(batch, Some(DurabilityMode::Deferred))?;
                     batch.clear();
                 }

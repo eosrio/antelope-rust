@@ -35,12 +35,14 @@ const RO_POOL_SHARDS: usize = 32;
 /// Default minimum initial MDBX map size (`1 MiB` — light for tests, auto-grows cleanly).
 const DEFAULT_MIN_SIZE_BYTES: usize = 1024 * 1024;
 
-/// Default growth increment (`16 MiB` balanced incremental growth step).
-const DEFAULT_GROWTH_STEP_BYTES: usize = 16 * 1024 * 1024;
+/// Default growth increment (`512 MiB`): a mainnet-sized state grows by hundreds of
+/// steps instead of thousands of remaps.
+const DEFAULT_GROWTH_STEP_BYTES: usize = 512 * 1024 * 1024;
 
-/// Default maximum MDBX memory-map ceiling (`64 GiB` on 64-bit platforms, `1 GiB` on 32-bit).
+/// Default maximum MDBX memory-map ceiling (`1 TiB` on 64-bit platforms, `1 GiB` on 32-bit).
+/// The map is virtual address space only; Vaulta mainnet state alone exceeds 64 GiB.
 #[cfg(target_pointer_width = "64")]
-const DEFAULT_MAX_SIZE_BYTES: usize = 64 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024;
 
@@ -55,9 +57,9 @@ const DEFAULT_MAX_TABLES: u64 = 64;
 pub struct MdbxOptions {
     /// Initial minimum database size in bytes (default: `1 MiB`).
     pub min_size_bytes: usize,
-    /// Upper virtual memory-map ceiling in bytes (default: `64 GiB` on 64-bit).
+    /// Upper virtual memory-map ceiling in bytes (default: `1 TiB` on 64-bit).
     pub max_size_bytes: usize,
-    /// Incremental file growth step in bytes (default: `16 MiB`).
+    /// Incremental file growth step in bytes (default: `512 MiB`).
     pub growth_step_bytes: usize,
     /// Maximum concurrent MVCC readers (default: `126`).
     pub max_readers: u32,
