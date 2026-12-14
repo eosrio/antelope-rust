@@ -1859,10 +1859,12 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
                     wasm_mask |= ultra_feature.wasm_mask_bit();
                     match ultra_feature {
                         UltraProtocolFeature::AssertCodeNameWhatMessage => {
-                            let _ = crate::ultra::add_whitelisted_intrinsic_idempotent(
-                                &mut ps.whitelisted_intrinsics,
-                                "eosio_assert_code_name_what_message",
-                            );
+                            if !ps.whitelisted_intrinsics.is_empty() {
+                                let _ = crate::ultra::add_whitelisted_intrinsic_idempotent(
+                                    &mut ps.whitelisted_intrinsics,
+                                    "eosio_assert_code_name_what_message",
+                                );
+                            }
                         }
                         UltraProtocolFeature::WebauthnKey => {
                             ps.num_supported_key_types = ps.num_supported_key_types.max(3);

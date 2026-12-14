@@ -1923,6 +1923,7 @@ pub fn seed_legacy_genesis_checkpoint_state<B: FinalizedBackend>(
     let block_state_bytes = replay.encode_genesis_checkpoint()?;
     let block_time_us = spec.timing.slot_to_timestamp_us(genesis.header.timestamp)?;
     seed_legacy_genesis_chain_state(state, spec, genesis)?;
+    state.put_protocol_profile(spec.extensions.profile)?;
     state.put_block_state_raw_staged(block_state_bytes)?;
     state.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
         block_num: GENESIS_BLOCK_NUM,

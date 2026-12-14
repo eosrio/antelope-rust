@@ -2251,7 +2251,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 }
                 fs
             } else {
-                FeatureSet::all_ultra_active(header_state.block_num())
+                let mut fs = FeatureSet::all_ultra_active(header_state.block_num());
+                if let Some(ps) = &ps_opt {
+                    for raw in &ps.preactivated_protocol_features {
+                        if let Some(builtin) =
+                            crate::features::UltraProtocolFeature::from_default_digest(
+                                &Checksum256::from_bytes(*raw),
+                            )
+                        {
+                            fs.deactivate_ultra(builtin);
+                        }
+                    }
+                }
+                fs
             }
         } else if has_explicit_activations || !allow_implicit_snapshot_features {
             let mut fs = FeatureSet::empty();

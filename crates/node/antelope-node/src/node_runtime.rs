@@ -5631,15 +5631,12 @@ pub fn ensure_ultra_follower_config(
     finalizer_key_count: usize,
     has_ha_signer: bool,
 ) -> Result<()> {
-    let has_finalizer_provider = producer_cfg
-        .signature_providers
-        .iter()
-        .any(|p| p.contains("PUB_BLS_") || p.contains("PVT_BLS_"));
     ensure!(
         producer_cfg.producer_names.is_empty()
             && !producer_cfg.enable_producer_api
             && finalizer_key_count == 0
-            && !has_finalizer_provider
+            && producer_cfg.signature_providers.is_empty()
+            && producer_cfg.signature_provider_file.is_none()
             && producer_cfg.ha_mesh.is_none()
             && !has_ha_signer,
         "{}",
@@ -5670,15 +5667,12 @@ fn inspect_persisted_state<B: FinalizedBackend>(
     reset_from_snapshot: bool,
     state_label: &str,
 ) -> Result<ResumeDecision> {
-    if !reset_from_snapshot
-        && let Some(existing_profile) = state.get_protocol_profile()?
-        && existing_profile != expected_profile
-    {
-        bail!(
-            "existing persistent state ({state_label}) belongs to protocol profile '{}', refusing to reopen under '{}' (use a separate --data-dir or pass --reset-from-snapshot)",
-            existing_profile.as_tag(),
-            expected_profile.as_tag()
-        );
+    if !reset_from_snapshot {
+        state.verify_protocol_profile(expected_profile).map_err(|e| {
+            anyhow!(
+                "existing persistent state ({state_label}) failed protocol profile verification: {e} (use a separate --data-dir or pass --reset-from-snapshot)"
+            )
+        })?;
     }
     if let Some(gp) = state.get_global_property()? {
         let existing_cid = Checksum256::from_bytes(gp.chain_id);

@@ -901,6 +901,42 @@ fn ultra_genesis_whitelist_and_idempotent_assert_feature_activation() {
         .count();
     assert_eq!(count, 1);
     assert_eq!(ps.whitelisted_intrinsics.len(), genesis_wl.len());
+
+    // Regression check: activating `ASSERT_CODE_NAME_WHAT_MESSAGE` when `ps.whitelisted_intrinsics`
+    // is the empty snapshot-fallback sentinel MUST preserve the empty sentinel rather than turning
+    // it into a 1-element whitelist that locks out all other intrinsics.
+    let mut empty_wl_state = ChainState::new_in_memory(ReversibleLimits::default());
+    let assert_digest = UltraProtocolFeature::AssertCodeNameWhatMessage.default_digest();
+    empty_wl_state
+        .put_protocol_state(&ProtocolStateRow {
+            activated_protocol_features: vec![],
+            preactivated_protocol_features: vec![*assert_digest.as_bytes()],
+            whitelisted_intrinsics: vec![],
+            num_supported_key_types: 2,
+        })
+        .unwrap();
+    let empty_fs = FeatureSet::ultra_empty();
+    apply_protocol_feature_activations_checked(
+        &mut empty_wl_state,
+        &empty_fs,
+        &[assert_digest],
+        11,
+    )
+    .expect("activating ASSERT_CODE_NAME_WHAT_MESSAGE on empty sentinel must succeed");
+    let ps_empty = empty_wl_state.get_protocol_state().unwrap().unwrap();
+    assert!(
+        ps_empty.whitelisted_intrinsics.is_empty(),
+        "empty snapshot-fallback sentinel must stay empty after activation"
+    );
+
+    // Regression check: `FeatureSet::deactivate_ultra` removes preactivated Ultra features from
+    // `all_ultra_active`, mirroring Spring's implicit-snapshot fallback behavior.
+    let mut implicit_fs = FeatureSet::all_ultra_active(100);
+    assert!(implicit_fs.ultra_disable_deferred_enabled());
+    assert!(implicit_fs.ultra_assert_code_name_what_message_enabled());
+    implicit_fs.deactivate_ultra(UltraProtocolFeature::DisableDeferred);
+    assert!(!implicit_fs.ultra_disable_deferred_enabled());
+    assert!(implicit_fs.ultra_assert_code_name_what_message_enabled());
 }
 
 // ============================================================================

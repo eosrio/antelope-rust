@@ -1391,6 +1391,15 @@ impl FeatureSet {
         self.activated_digest_blocks.remove(&digest);
     }
 
+    /// Removes Ultra `feature` (and its default digest) from the active set (useful when
+    /// configuring pre-activation Ultra snapshots).
+    pub fn deactivate_ultra(&mut self, feature: UltraProtocolFeature) {
+        let digest = feature.default_digest();
+        self.ultra_activated.remove(&feature);
+        self.activated_digests.remove(&digest);
+        self.activated_digest_blocks.remove(&digest);
+    }
+
     /// Mirrors Spring `controller_impl::check_protocol_features` (`controller.cpp:3692-3742`):
     /// validates every digest in a block header's `protocol_feature_activation` extension at
     /// `now_us`:

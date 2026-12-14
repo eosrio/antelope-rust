@@ -3826,22 +3826,16 @@ impl<B: FinalizedBackend> ChainState<B> {
         )
     }
 
-    /// Binds an empty persistent state store to `expected`, or verifies that an existing store
-    /// matches `expected` — refusing to reopen a state DB created under a different
-    /// [`ProtocolProfile`].
+    /// Read-only verification that a persistent state store matches `expected`, refusing to reopen
+    /// a store created under a different [`ProtocolProfile`].
     ///
-    /// - If `META_PROTOCOL_PROFILE_KEY` is already persisted and differs from `expected`, returns
-    ///   an explicit error without modifying the store.
-    /// - If `META_PROTOCOL_PROFILE_KEY` is absent on a populated legacy store (has
-    ///   `META_CHECKPOINT_KEY` or `GlobalProperty`), only `ProtocolProfile::Spring` (without
-    ///   `META_WIRE_KV_LIMITS_KEY`) is permitted to backfill the tag; opening an unlabeled
-    ///   populated DB under `WireSysioV1` or `UltraV1` fails closed.
-    /// - If the store is empty (or backfilling a legacy Spring store), durably persists
-    ///   `META_PROTOCOL_PROFILE_KEY` to the finalized backend.
-    pub fn bind_or_verify_protocol_profile(
-        &mut self,
-        expected: ProtocolProfile,
-    ) -> Result<(), StateError> {
+    /// - If `META_PROTOCOL_PROFILE_KEY` is persisted and differs from `expected`, fails closed.
+    /// - If `META_PROTOCOL_PROFILE_KEY` is absent on a populated store (has `META_CHECKPOINT_KEY`,
+    ///   `GlobalProperty`, `META_WIRE_KV_LIMITS_KEY`, or `wire_block_state:v1`), infers
+    ///   `WireSysioV1` when Wire metadata is present and `Spring` otherwise, failing closed on any
+    ///   mismatch with `expected`.
+    /// - Empty stores always pass.
+    pub fn verify_protocol_profile(&self, expected: ProtocolProfile) -> Result<(), StateError> {
         if let Some(existing) = self.get_protocol_profile()? {
             if existing != expected {
                 return Err(StateError::InvalidOperation(format!(
@@ -3853,30 +3847,48 @@ impl<B: FinalizedBackend> ChainState<B> {
             return Ok(());
         }
 
-        let has_wire_kv_meta = self
+        let has_wire_meta = self
             .get_slot(StorageSlot::SnapshotMeta, META_WIRE_KV_LIMITS_KEY)?
-            .is_some();
-        let has_existing_state = self
-            .get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?
             .is_some()
+            || self
+                .get_slot(StorageSlot::SnapshotMeta, b"wire_block_state:v1")?
+                .is_some();
+        let has_existing_state = has_wire_meta
+            || self
+                .get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?
+                .is_some()
             || self
                 .get_slot(StorageSlot::GlobalProperty, &SINGLETON_KEY)?
                 .is_some();
 
         if has_existing_state {
-            if has_wire_kv_meta && expected != ProtocolProfile::WireSysioV1 {
+            if has_wire_meta && expected != ProtocolProfile::WireSysioV1 {
                 return Err(StateError::InvalidOperation(format!(
                     "state DB protocol profile mismatch: store contains wire_sysio_v1 metadata, refusing to reopen under '{}' ({expected:?})",
                     expected.as_tag()
                 )));
             }
-            if !has_wire_kv_meta && expected != ProtocolProfile::Spring {
+            if !has_wire_meta && expected != ProtocolProfile::Spring {
                 return Err(StateError::InvalidOperation(format!(
                     "state DB protocol profile mismatch: existing store has no '{}' profile identity tag, refusing to reopen under '{}' ({expected:?})",
                     expected.as_tag(),
                     expected.as_tag()
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Binds an empty persistent state store to `expected`, or verifies that an existing store
+    /// matches `expected` — refusing to reopen a state DB created under a different
+    /// [`ProtocolProfile`].
+    pub fn bind_or_verify_protocol_profile(
+        &mut self,
+        expected: ProtocolProfile,
+    ) -> Result<(), StateError> {
+        self.verify_protocol_profile(expected)?;
+        if self.get_protocol_profile()?.is_some() {
+            return Ok(());
         }
 
         self.backend.apply_batch(

@@ -138,6 +138,76 @@ fn persistent_redb_and_mdbx_refuse_reopen_under_mismatched_protocol_profile() {
             .bind_or_verify_protocol_profile(ProtocolProfile::UltraV1)
             .expect("reopening UltraV1 MDBX store under UltraV1 must succeed");
     }
+
+    // 3. Unlabeled populated stores (legacy Spring DB & unlabeled Wire `wire_block_state:v1` DB)
+    //    must refuse reopening under mismatched profiles via both `verify_protocol_profile` and
+    //    `bind_or_verify_protocol_profile`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unlabeled-wire.redb");
+        {
+            let backend =
+                Arc::new(RedbBackend::open_or_create(&path, DurabilityMode::Durable).unwrap());
+            let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+            state
+                .put_slot_slice(
+                    StorageSlot::SnapshotMeta,
+                    b"wire_block_state:v1",
+                    vec![1, 2, 3],
+                )
+                .unwrap();
+            state.flush_uncommitted_to_finalized().unwrap();
+        }
+        let backend =
+            Arc::new(RedbBackend::open_or_create(&path, DurabilityMode::Durable).unwrap());
+        let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+        assert!(
+            state
+                .verify_protocol_profile(ProtocolProfile::Spring)
+                .is_err(),
+            "unlabeled wire_block_state:v1 DB must fail under Spring"
+        );
+        assert!(
+            state
+                .verify_protocol_profile(ProtocolProfile::UltraV1)
+                .is_err(),
+            "unlabeled wire_block_state:v1 DB must fail under UltraV1"
+        );
+        state
+            .bind_or_verify_protocol_profile(ProtocolProfile::WireSysioV1)
+            .expect("unlabeled wire_block_state:v1 DB must succeed under WireSysioV1");
+    }
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unlabeled-spring.redb");
+        {
+            let backend =
+                Arc::new(RedbBackend::open_or_create(&path, DurabilityMode::Durable).unwrap());
+            let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+            state
+                .put_global_property(&sample_global_property())
+                .unwrap();
+            state.flush_uncommitted_to_finalized().unwrap();
+        }
+        let backend =
+            Arc::new(RedbBackend::open_or_create(&path, DurabilityMode::Durable).unwrap());
+        let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+        assert!(
+            state
+                .verify_protocol_profile(ProtocolProfile::UltraV1)
+                .is_err(),
+            "unlabeled populated Spring DB must fail under UltraV1"
+        );
+        assert!(
+            state
+                .verify_protocol_profile(ProtocolProfile::WireSysioV1)
+                .is_err(),
+            "unlabeled populated Spring DB must fail under WireSysioV1"
+        );
+        state
+            .bind_or_verify_protocol_profile(ProtocolProfile::Spring)
+            .expect("unlabeled populated Spring DB must succeed under Spring");
+    }
 }
 
 #[test]

@@ -48,8 +48,9 @@ use antelope_state::types::{
 };
 use antelope_state::{
     ChainState, DurabilityMode, FinalizedBackend, FinalizedCheckpoint, FinalizedCheckpointV2,
-    KvLimits, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY, META_SNAPSHOT_LOADING_KEY, MdbxBackend,
-    MdbxOptions, ReversibleLimits, StorageSlot, StorageWriteOp, WireKvIndexRow, WireKvRow,
+    KvLimits, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY, META_PROTOCOL_PROFILE_KEY,
+    META_SNAPSHOT_LOADING_KEY, MdbxBackend, MdbxOptions, ReversibleLimits, StorageSlot,
+    StorageWriteOp, WireKvIndexRow, WireKvRow,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -936,6 +937,11 @@ fn import_wire_v1_snapshot_with_chunk_budget(
                     slot: StorageSlot::SnapshotMeta,
                     key: META_CHECKPOINT_V2_KEY.to_vec(),
                     value: ckpt_v2.encode().to_vec(),
+                },
+                StorageWriteOp::Put {
+                    slot: StorageSlot::SnapshotMeta,
+                    key: META_PROTOCOL_PROFILE_KEY.to_vec(),
+                    value: ProtocolProfile::WireSysioV1.as_tag().as_bytes().to_vec(),
                 },
             ],
             Some(DurabilityMode::Durable),

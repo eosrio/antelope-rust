@@ -214,6 +214,32 @@ fn ultra_follower_config_gate_refuses_producer_finalizer_ha_and_producer_api() {
         .push("PUB_BLS_abc=KEY:PVT_BLS_def".into());
     assert!(ensure_ultra_follower_config(&with_bls, 0, false).is_err());
 
+    // Non-BLS (K1) signature provider string -> rejected.
+    let mut with_k1 = base.clone();
+    with_k1
+        .signature_providers
+        .push("EOS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV=KEY:5KQwrPbwdL6PhXujxW37FSSQZ1JiwsST4cqQzDeyXtP79zkvFD3".into());
+    assert!(ensure_ultra_follower_config(&with_k1, 0, false).is_err());
+
+    // External signature provider file -> rejected (could load K1 or BLS keys).
+    let mut with_file = base.clone();
+    with_file.signature_provider_file = Some(PathBuf::from("providers.conf"));
+    assert!(ensure_ultra_follower_config(&with_file, 0, false).is_err());
+
+    // HA mesh configuration -> rejected.
+    let mut with_ha_mesh = base.clone();
+    with_ha_mesh.ha_mesh = Some(
+        serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "node_id": "node-1",
+            "listen": "127.0.0.1:19443",
+            "identity_key_file": "id.key",
+            "state_file": "ha_state.dat"
+        }))
+        .expect("valid HaMeshConfig"),
+    );
+    assert!(ensure_ultra_follower_config(&with_ha_mesh, 0, false).is_err());
+
     // HA threshold signer -> rejected.
     assert!(ensure_ultra_follower_config(&base, 0, true).is_err());
 }
@@ -392,6 +418,61 @@ async fn ultra_pr1_stateful_run_replay_and_shadow_fail_closed_at_startup() {
     assert!(
         shadow_err.contains(ULTRA_PR1_STATEFUL_DISABLED_ERROR),
         "unexpected shadow error: {shadow_err}"
+    );
+}
+
+#[tokio::test]
+async fn node_runtime_refuses_reopening_wire_persisted_state_under_spring_profile() {
+    use antelope_state::{DurabilityMode, RedbBackend, StorageSlot};
+    use std::sync::Arc;
+
+    let spring_spec = ChainSpec::from_toml_str(
+        r#"
+[network]
+name = "spring-profile-guard-test"
+chain_id = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+"#,
+    )
+    .expect("valid spring spec");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let redb_path = dir.path().join("state.redb");
+    {
+        let backend =
+            Arc::new(RedbBackend::open_or_create(&redb_path, DurabilityMode::Durable).unwrap());
+        let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+        // Simulate an unlabeled Wire-imported store (`wire_block_state:v1` present without explicit tag).
+        state
+            .put_slot_slice(
+                StorageSlot::SnapshotMeta,
+                b"wire_block_state:v1",
+                vec![1, 2, 3],
+            )
+            .unwrap();
+        state.flush_uncommitted_to_finalized().unwrap();
+    }
+
+    let mut cfg = minimal_runtime_config(spring_spec, dir.path().to_path_buf());
+    cfg.backend = ReplayBackendKind::Redb;
+    cfg.redb_path = Some(redb_path);
+
+    let err = match NodeRuntime::start(cfg).await {
+        Ok(_) => panic!("Spring NodeRuntime must refuse opening a Wire-populated persistent DB"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("protocol profile verification") && err.contains("wire_sysio_v1"),
+        "unexpected mismatch error: {err}"
     );
 }
 
