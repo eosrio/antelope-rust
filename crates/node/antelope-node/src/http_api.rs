@@ -120,6 +120,22 @@ const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 const LIGHT_STREAM_INFO_PATH: &str = "/v1/chain/get_light_stream_info";
 
+/// Mandatory follower-only error returned when a transaction submission endpoint is called
+/// under [`antelope_primitives::ProtocolProfile::UltraV1`].
+pub const ULTRA_FOLLOWER_ONLY_TRX_ERROR: &str = "ultra_v1 profile is follower-only until speculative negative-power rate limiting is implemented";
+
+/// Returns an error if `profile` refuses speculative/HTTP transaction submission.
+pub fn check_http_trx_submission_allowed(
+    profile: antelope_primitives::ProtocolProfile,
+) -> Result<(), ApiError> {
+    if profile.is_ultra() {
+        return Err(ApiError::Forbidden(
+            ULTRA_FOLLOWER_ONLY_TRX_ERROR.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Configuration for [`HttpApiServer`].
 #[derive(Clone)]
 pub struct HttpApiConfig {
@@ -181,6 +197,9 @@ pub struct HttpApiConfig {
     pub server_version: String,
     /// Human-readable version emitted in `/v1/chain/get_info` (`server_version_string`).
     pub server_version_string: String,
+    /// Active runtime protocol profile (`Spring` default; `UltraV1` enforces follower-only
+    /// transaction admission refusal on all HTTP transaction endpoints).
+    pub protocol_profile: antelope_primitives::ProtocolProfile,
     /// Full version banner emitted in `/v1/chain/get_info` (`server_full_version_string`).
     pub server_full_version_string: String,
 }
@@ -226,6 +245,7 @@ impl HttpApiConfig {
             light_stream_allowed_origin: None,
             light_webtransport_url: None,
             light_webtransport_certificate_sha256: None,
+            protocol_profile: antelope_primitives::ProtocolProfile::Spring,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
             server_full_version_string: format!("antelope-rust-v{ver}"),
@@ -326,6 +346,7 @@ impl fmt::Debug for HttpApiConfig {
                 &self.light_stream_allowed_origin,
             )
             .field("light_webtransport_url", &self.light_webtransport_url)
+            .field("protocol_profile", &self.protocol_profile)
             .field("server_version", &self.server_version)
             .field("server_version_string", &self.server_version_string)
             .field(
@@ -3311,21 +3332,25 @@ fn dispatch_http_request_with_context(
             .and_then(|()| handle_get_required_keys(config, service, body, cancel)),
         "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
             require_post(is_post, method, method_tag)
+                .and_then(|()| check_http_trx_submission_allowed(config.protocol_profile))
                 .and_then(|()| handle_push_transaction(config, service, body, false, 202, cancel))
         }
         "/v1/chain/push_transactions" => require_post(is_post, method, method_tag)
+            .and_then(|()| check_http_trx_submission_allowed(config.protocol_profile))
             .and_then(|()| handle_push_transactions(config, service, body, cancel)),
         "/v1/chain/send_transaction2" => require_post(is_post, method, method_tag)
+            .and_then(|()| check_http_trx_submission_allowed(config.protocol_profile))
             .and_then(|()| handle_send_transaction2(config, service, body, cancel)),
         // Spring registers it unconditionally and runs it as a `dry_run` transaction
         // (`chain_plugin.cpp:2602`, PRR-012).
-        "/v1/chain/compute_transaction" => {
-            require_post(is_post, method, method_tag).and_then(|()| {
+        "/v1/chain/compute_transaction" => require_post(is_post, method, method_tag)
+            .and_then(|()| check_http_trx_submission_allowed(config.protocol_profile))
+            .and_then(|()| {
                 require_params_body(body)?;
                 handle_compute_transaction(config, service, body, cancel)
-            })
-        }
+            }),
         "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
+            .and_then(|()| check_http_trx_submission_allowed(config.protocol_profile))
             .and_then(|()| {
                 // Spring `CALL_ASYNC` parses the (required) params before the handler checks
                 // the read-only gate, so body errors win over `unsupported_feature`.

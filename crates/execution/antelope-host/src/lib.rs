@@ -17,6 +17,7 @@ pub mod memory;
 mod modern_crypto_v2;
 pub mod registry;
 mod rsa_sha256;
+pub mod ultra_abi;
 pub mod wire_abi;
 
 use antelope_crypto::CryptoBackend;
@@ -39,6 +40,13 @@ pub use registry::{
     UNKNOWN_INTRINSIC_ID, feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate,
     lookup_intrinsic, lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
     lookup_modern_crypto_v2_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
+};
+pub use ultra_abi::{
+    MAX_PUBLIC_KEY_STRING_BYTES, MAX_ULTRA_ASSERT_MESSAGE_BYTES,
+    ULTRA_CONTRACT_RESTRICTED_ERROR_CODE, ULTRA_ONLY_HOST_INTRINSICS, ULTRA_ONLY_INTRINSIC_COUNT,
+    ULTRA_ONLY_SIGNATURES, ULTRA_SYSTEM_ERROR_CODE_MIN,
+    dispatch_ultra_assert_code_name_what_message, dispatch_ultra_string_to_public_key,
+    format_ultra_assert_what, lookup_ultra_only_intrinsic, lookup_ultra_only_signature,
 };
 pub use wire_abi::{
     AbiImportError, HostAbiProfile, HostFnSig, SPRING_HOST_SIGNATURES, WIRE_ALLOWED_SPRING_IDS,

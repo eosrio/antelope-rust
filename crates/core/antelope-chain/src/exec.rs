@@ -700,6 +700,19 @@ fn validate_and_rewrite_for_abi(
                 block_num,
                 reason: format!("{err_prefix} for {code_hash}: {e}"),
             }),
+        HostAbiProfile::UltraV1 => frontend
+            .validate_and_rewrite_ultra(
+                profile,
+                code_hash,
+                raw_wasm,
+                ValidationMode::Apply,
+                wasm_cfg,
+                whitelisted,
+            )
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("{err_prefix} for {code_hash}: {e}"),
+            }),
         HostAbiProfile::WireSysioV1 => {
             validate_wire_wasm_setcode_imports(raw_wasm, u32::MAX).map_err(|e| {
                 ChainError::ValidationFailed {
@@ -1671,6 +1684,17 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                 ship_trace_extras.push(extras);
             }
             TransactionReceiptTrx::Id(trx_id) => {
+                // Ultra `DISABLE_DEFERRED` (ord 14): `init_for_deferred_trx` immediately rejects
+                // with `ultra_disable_deferred_transactions_exception` (4050001).
+                if next_features_ref.ultra_disable_deferred_enabled() {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "ultra_disable_deferred_transactions_exception ({}): Deferred transactions are disabled.",
+                            crate::ultra::ULTRA_DISABLE_DEFERRED_TRANSACTIONS_EXCEPTION
+                        ),
+                    });
+                }
                 // Exact Spring `push_scheduled_transaction` (`controller.cpp:2685-3029`,
                 // `apply_block` `controller.cpp:3883-3910`, PRR-088).
                 let sched_t0 = Instant::now();
@@ -2211,6 +2235,24 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 fs.activate_digest_at(digest, header_state.block_num());
             }
             fs
+        } else if spec.extensions.profile == ProtocolProfile::UltraV1 {
+            if has_explicit_activations || !allow_implicit_snapshot_features {
+                let mut fs = FeatureSet::for_profile(ProtocolProfile::UltraV1);
+                if let Some(ps) = &ps_opt {
+                    for f in &ps.activated_protocol_features {
+                        fs.activate_digest_at(
+                            Checksum256::from_bytes(f.feature_digest),
+                            f.activation_block_num,
+                        );
+                    }
+                }
+                for &digest in header_state.activated_protocol_features() {
+                    fs.activate_digest_at(digest, header_state.block_num());
+                }
+                fs
+            } else {
+                FeatureSet::all_ultra_active(header_state.block_num())
+            }
         } else if has_explicit_activations || !allow_implicit_snapshot_features {
             let mut fs = FeatureSet::empty();
             if let Some(ps) = &ps_opt {
@@ -3310,6 +3352,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         block_num,
                         reason: e.to_string(),
                     })?;
+            }
+            if self.features.ultra_disable_deferred_enabled() && trx.header.delay_sec.0 != 0 {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "ultra_disable_deferred_transactions_exception ({}): Transaction cannot have a delay, deferred transactions are disabled",
+                        crate::ultra::ULTRA_DISABLE_DEFERRED_TRANSACTIONS_EXCEPTION
+                    ),
+                });
             }
             if self.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
                 return Err(ChainError::ValidationFailed {
@@ -6156,6 +6207,13 @@ fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
     features: &FeatureSet,
 ) -> Result<Vec<String>, ChainError> {
     let mut wl = load_whitelisted_intrinsics(state)?;
+    if spec.extensions.profile == ProtocolProfile::UltraV1
+        && state
+            .get_protocol_state()?
+            .is_none_or(|ps| ps.whitelisted_intrinsics.is_empty())
+    {
+        crate::ultra::add_ultra_genesis_whitelisted_intrinsics(&mut wl);
+    }
     for custom in &spec.extensions.custom_intrinsics {
         if !wl.iter().any(|existing| existing == custom) {
             wl.push(custom.clone());
@@ -6840,6 +6898,15 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         (None, None) => unreachable!("sync_unpacked populated whenever matched_pre is None"),
     };
 
+    if env.features.ultra_disable_deferred_enabled() && trx.header.delay_sec.0 != 0 {
+        return Err(ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!(
+                "ultra_disable_deferred_transactions_exception ({}): Transaction cannot have a delay, deferred transactions are disabled",
+                crate::ultra::ULTRA_DISABLE_DEFERRED_TRANSACTIONS_EXCEPTION
+            ),
+        });
+    }
     if env.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
         return Err(ChainError::ValidationFailed {
             block_num: env.block_num,
@@ -7002,6 +7069,19 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         (None, Some(cfd)) => cfd.as_slice(),
         (None, None) => unreachable!("sync_cfd populated whenever verified_pre is None"),
     };
+    if env.features.ultra_disable_deferred_enabled() && trx.header.delay_sec.0 != 0 {
+        return Err(make_fail(
+            TxExecError::Permanent(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!(
+                    "ultra_disable_deferred_transactions_exception ({}): Transaction cannot have a delay, deferred transactions are disabled",
+                    crate::ultra::ULTRA_DISABLE_DEFERRED_TRANSACTIONS_EXCEPTION
+                ),
+            }),
+            authorization_verified,
+            min_cpu_us,
+        ));
+    }
     if env.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
         return Err(make_fail(
             TxExecError::Permanent(ChainError::ValidationFailed {
@@ -7629,6 +7709,15 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     }
 
     let input_ram_delta = if delayed {
+        if env.features.ultra_disable_deferred_enabled() {
+            return Err(TxExecError::Permanent(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!(
+                    "ultra_disallowed_transaction_delay ({}): deferred transactions are disabled",
+                    crate::ultra::ULTRA_DISALLOWED_TRANSACTION_DELAY
+                ),
+            }));
+        }
         let (payer, delta) = schedule_delayed_input(state, env, trx, &trx_id)?;
         validate_ram_usage.insert(payer);
         Some((payer, delta))
@@ -8326,6 +8415,20 @@ fn execute_action_tree<B: FinalizedBackend>(
                                     &wasm_cfg_for_setcode,
                                     wl_refs,
                                     &custom_intrinsics_refs,
+                                )
+                                .map(|_| ())
+                                .map_err(|e| ChainError::ValidationFailed {
+                                    block_num: env.block_num,
+                                    reason: format!("setcode WASM validation failed: {e}"),
+                                }),
+                            HostAbiProfile::UltraV1 => WasmFrontend::for_wasmi()
+                                .validate_ultra(
+                                    setcode_profile,
+                                    hash,
+                                    code,
+                                    ValidationMode::Setcode,
+                                    &wasm_cfg_for_setcode,
+                                    wl_refs,
                                 )
                                 .map(|_| ())
                                 .map_err(|e| ChainError::ValidationFailed {
@@ -9198,10 +9301,20 @@ mod tests {
                     )"#,
                 )
                 .expect("parse wire-only wasm");
+                let ultra_only_wasm = wat::parse_str(
+                    r#"(module
+                        (import "env" "string_to_public_key" (func $s2pk (param i32 i32 i32 i32) (result i32)))
+                        (memory (export "memory") 1)
+                        (func (export "apply") (param i64 i64 i64)
+                            (drop (call $s2pk (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))
+                    )"#,
+                )
+                .expect("parse ultra-only wasm");
 
                 let shared_hash = antelope_crypto::sha256(&shared_wasm);
                 let spring_hash = antelope_crypto::sha256(&spring_only_wasm);
                 let wire_hash = antelope_crypto::sha256(&wire_only_wasm);
+                let ultra_hash = antelope_crypto::sha256(&ultra_only_wasm);
 
                 for tier in [
                     ExecutionTier::Wasmi,
@@ -9259,7 +9372,35 @@ mod tests {
                         )
                         .expect("prepare shared under Wire");
                     assert_ne!(spring_slot, wire_slot);
-                    assert_eq!(cache.stats().cached_modules, 2);
+                    assert!(
+                        cache
+                            .lookup_cached_slot(
+                                shared_hash,
+                                0,
+                                0,
+                                HostAbiProfile::UltraV1,
+                                &cfg
+                            )
+                            .is_none(),
+                        "{tier:?}: Ultra lookup must NOT reuse Spring or Wire cache entry"
+                    );
+                    let (ultra_slot, _) = cache
+                        .prepare_on_miss(
+                            shared_hash,
+                            0,
+                            0,
+                            HostAbiProfile::UltraV1,
+                            &shared_wasm,
+                            &cfg,
+                            &[],
+                            &[],
+                            false,
+                            1,
+                        )
+                        .expect("prepare shared under Ultra");
+                    assert_ne!(spring_slot, ultra_slot);
+                    assert_ne!(wire_slot, ultra_slot);
+                    assert_eq!(cache.stats().cached_modules, 3);
 
                     // 2. Spring-only module cached under Spring MUST miss & fail under Wire.
                     cache
@@ -9342,6 +9483,47 @@ mod tests {
                             .is_err(),
                         "{tier:?}: Spring must reject sysio_assert even when cached under Wire"
                     );
+
+                    // 4. Ultra-only module cached under UltraV1 MUST miss & fail under Spring and Wire.
+                    cache
+                        .prepare_on_miss(
+                            ultra_hash,
+                            0,
+                            0,
+                            HostAbiProfile::UltraV1,
+                            &ultra_only_wasm,
+                            &cfg,
+                            &[],
+                            &[],
+                            false,
+                            1,
+                        )
+                        .expect("prepare ultra-only under UltraV1");
+                    for other_profile in [HostAbiProfile::Spring, HostAbiProfile::WireSysioV1] {
+                        assert!(
+                            cache
+                                .lookup_cached_slot(ultra_hash, 0, 0, other_profile, &cfg)
+                                .is_none(),
+                            "{tier:?}: {other_profile:?} must NOT reuse UltraV1 cache entry"
+                        );
+                        assert!(
+                            cache
+                                .prepare_on_miss(
+                                    ultra_hash,
+                                    0,
+                                    0,
+                                    other_profile,
+                                    &ultra_only_wasm,
+                                    &cfg,
+                                    &[],
+                                    &[],
+                                    false,
+                                    1,
+                                )
+                                .is_err(),
+                            "{tier:?}: {other_profile:?} must reject string_to_public_key even when cached under UltraV1"
+                        );
+                    }
                 }
             })
             .expect("spawn thread")

@@ -199,6 +199,28 @@ impl<W: Write> SnapshotWriter<W> {
         )
     }
 
+    /// Writes an Ultra v8 `eosio::chain::global_property_object` section with inline
+    /// `ultra_veto_enabled` at offset 48 inside `configuration`.
+    pub fn write_ultra_global_property(
+        &mut self,
+        row: &GlobalPropertyRow,
+        ultra_veto_enabled: u8,
+        trailing_bytes: &[u8],
+    ) -> Result<[u8; 32], SnapshotError> {
+        let mut w = BinWriter::new();
+        antelope_state::encode_ultra_global_property_row(row, ultra_veto_enabled, &mut w).map_err(
+            |e| SnapshotError::MalformedSection {
+                section: SnapshotSection::GlobalProperty.section_name().to_owned(),
+                detail: e.to_string(),
+            },
+        )?;
+        self.write_singleton_bytes(
+            SnapshotSection::GlobalProperty,
+            w.as_slice(),
+            trailing_bytes,
+        )
+    }
+
     /// Writes a typed `eosio::chain::protocol_state_object` section.
     pub fn write_protocol_state(
         &mut self,

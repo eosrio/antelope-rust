@@ -91,7 +91,7 @@ impl SnapshotFormat {
     #[must_use]
     pub const fn for_spec(spec: &ChainSpec) -> Self {
         match spec.extensions.profile {
-            ProtocolProfile::Spring => Self::SpringV8,
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => Self::SpringV8,
             ProtocolProfile::WireSysioV1 => Self::WireV1,
         }
     }

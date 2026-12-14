@@ -18,6 +18,10 @@ use crate::registry::{
     FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
     lookup_crypto_extension, lookup_intrinsic_id,
 };
+use crate::ultra_abi::{
+    dispatch_ultra_assert_code_name_what_message, dispatch_ultra_string_to_public_key,
+    lookup_ultra_only_intrinsic,
+};
 use crate::wire_abi::{
     HostAbiProfile, WIRE_ALLOWED_SPRING_IDS, dispatch_wire_blake2b_256, lookup_wire_only_intrinsic,
     validate_wire_byte_span, validate_wire_kv_read_buffers, write_wire_u32_le,
@@ -114,6 +118,17 @@ impl<B: HostBackend> HostRuntime<B> {
                 symbol: symbol.to_owned(),
             });
         }
+        if self.abi_profile == HostAbiProfile::UltraV1 {
+            if let Some(meta) = lookup_ultra_only_intrinsic(symbol) {
+                return self.dispatch_ultra_only(meta, args, linear_memory);
+            }
+            if let Some(id) = lookup_intrinsic_id(symbol) {
+                return self.dispatch_id(id, args, linear_memory);
+            }
+            return Err(HostError::UnknownIntrinsic {
+                symbol: symbol.to_owned(),
+            });
+        }
         if let Some(id) = lookup_intrinsic_id(symbol) {
             return self.dispatch_id(id, args, linear_memory);
         }
@@ -123,6 +138,91 @@ impl<B: HostBackend> HostRuntime<B> {
         Err(HostError::UnknownIntrinsic {
             symbol: symbol.to_owned(),
         })
+    }
+
+    #[inline(never)]
+    fn dispatch_ultra_only(
+        &mut self,
+        meta: &'static HostIntrinsic,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
+        // Precondition 1: check wall-clock transaction deadline.
+        self.backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+
+        // Precondition 2: context-free / privileged guards.
+        if self.backend.is_context_free() && !meta.context_free_allowed {
+            return Err(HostError::ContextFreeViolation { name: meta.name });
+        }
+        if meta.context_free_only && !self.backend.is_context_free() {
+            return Err(HostError::ContextFreeViolation { name: meta.name });
+        }
+        if meta.privileged_only && !self.backend.is_privileged_receiver() {
+            return Err(HostError::PrivilegedRequired {
+                receiver: self.backend.receiver(),
+                name: meta.name,
+            });
+        }
+
+        let mut empty = [];
+        let (view, mem): (LinearMemoryView, &mut [u8]) = match linear_memory {
+            Some(slice) => (
+                LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
+                slice,
+            ),
+            None => (LinearMemoryView::no_memory(), &mut empty),
+        };
+
+        match meta.name {
+            "get_account_ram_usage" => {
+                let account = Name::from_raw(args[0]);
+                let out_range = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let ram_usage = self.backend.get_account_ram_usage(account)?;
+                mem[out_range].copy_from_slice(&ram_usage.to_le_bytes());
+                Ok(None)
+            }
+            "get_account_power_usage" => {
+                let account = Name::from_raw(args[0]);
+                let out_range = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let power_usage = self.backend.get_account_power_usage(account)?;
+                mem[out_range].copy_from_slice(&power_usage.to_le_bytes());
+                Ok(None)
+            }
+            "set_tx_ranking_algorithm" => {
+                let algo_range = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 4)?;
+                let algo = u32::from_le_bytes(mem[algo_range].try_into().expect("4 bytes"));
+                self.backend.set_tx_ranking_algorithm(algo)?;
+                Ok(None)
+            }
+            "string_to_public_key" => {
+                let ret = dispatch_ultra_string_to_public_key(
+                    mem,
+                    view,
+                    args[0] as u32,
+                    args[1] as u32,
+                    args[2] as u32,
+                    args[3] as u32,
+                )?;
+                Ok(Some(ret as u32 as u64))
+            }
+            "eosio_assert_code_name_what_message" => {
+                dispatch_ultra_assert_code_name_what_message(
+                    mem,
+                    view,
+                    args[0] as u32,
+                    args[1],
+                    args[2] as u32,
+                    args[3] as u32,
+                    args[4] as u32,
+                )?;
+                Ok(None)
+            }
+            other => Err(HostError::UnknownIntrinsic {
+                symbol: other.to_owned(),
+            }),
+        }
     }
 
     #[inline(never)]
@@ -1211,24 +1311,37 @@ impl<B: HostBackend> HostRuntime<B> {
             IntrinsicId::SendDeferred => {
                 // Spring transaction.cpp:26-30 & apply_context.cpp:419-423:
                 // 1) Validate legacy_ptr<uint128_t> sender_id & legacy_span<const char> data.
-                // 2) Unpack Transaction via fc::raw BEFORE checking DISABLE_DEFERRED_TRXS_STAGE_1.
-                // 3) If DISABLE_DEFERRED_TRXS_STAGE_1 is active, return cleanly as a no-op
+                // 2) Under UltraV1 with DISABLE_DEFERRED active, fail immediately with 4050000
+                //    BEFORE unpacking Transaction.
+                // 3) Unpack Transaction via fc::raw BEFORE checking DISABLE_DEFERRED_TRXS_STAGE_1.
+                // 4) If DISABLE_DEFERRED_TRXS_STAGE_1 is active, return cleanly as a no-op
                 //    (even inside a read-only transaction, matching Spring exact order).
                 let sid_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
                 let payer = Name::from_raw(args[1]);
                 let data_r =
                     GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
                 let replace_existing = (args[4] as u32) != 0;
+                if self.abi_profile == HostAbiProfile::UltraV1
+                    && self
+                        .backend
+                        .is_feature_activated(&crate::ultra_abi::ULTRA_DISABLE_DEFERRED_DIGEST)
+                {
+                    return Err(HostError::UltraDisallowedDeferredIntrinsic {
+                        reason: "send_deferred is disabled".to_owned(),
+                    });
+                }
                 let sender_id = u128::from_le_bytes(mem[sid_r].try_into().expect("16 bytes"));
                 let mut reader = FcReader::new(&mem[data_r.clone()]);
                 let _trx =
                     Transaction::fc_decode(&mut reader).map_err(|e| HostError::Execution {
                         reason: format!("send_deferred failed to unpack transaction: {e}"),
                     })?;
-                if self
-                    .backend
-                    .is_feature_activated(&DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST)
-                {
+                let stage1_digest = if self.abi_profile == HostAbiProfile::UltraV1 {
+                    &crate::ultra_abi::ULTRA_DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST
+                } else {
+                    &DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST
+                };
+                if self.backend.is_feature_activated(stage1_digest) {
                     return Ok(None);
                 }
                 if self.backend.is_read_only() {
@@ -1242,14 +1355,26 @@ impl<B: HostBackend> HostRuntime<B> {
             }
             IntrinsicId::CancelDeferred => {
                 // Spring transaction.cpp:32-34 & apply_context.cpp:625-629:
-                // Validate legacy_ptr<uint128_t>, return 0 (false) as no-op when
+                // Validate legacy_ptr<uint128_t>; under UltraV1 with DISABLE_DEFERRED active,
+                // fail immediately with 4050000; otherwise return 0 (false) as no-op when
                 // DISABLE_DEFERRED_TRXS_STAGE_1 is activated.
                 let sid_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                let sender_id = u128::from_le_bytes(mem[sid_r].try_into().expect("16 bytes"));
-                if self
-                    .backend
-                    .is_feature_activated(&DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST)
+                if self.abi_profile == HostAbiProfile::UltraV1
+                    && self
+                        .backend
+                        .is_feature_activated(&crate::ultra_abi::ULTRA_DISABLE_DEFERRED_DIGEST)
                 {
+                    return Err(HostError::UltraDisallowedDeferredIntrinsic {
+                        reason: "cancel_deferred is disabled".to_owned(),
+                    });
+                }
+                let sender_id = u128::from_le_bytes(mem[sid_r].try_into().expect("16 bytes"));
+                let stage1_digest = if self.abi_profile == HostAbiProfile::UltraV1 {
+                    &crate::ultra_abi::ULTRA_DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST
+                } else {
+                    &DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST
+                };
+                if self.backend.is_feature_activated(stage1_digest) {
                     return Ok(Some(0));
                 }
                 if self.backend.is_read_only() {

@@ -45,7 +45,7 @@ pub enum SpecError {
         reason: String,
     },
     /// The profile fixes the FC variant order and protocol registry.
-    #[error("wire_sysio_v1 requires K1,R1,WA,EM,ED,BLS in order and cannot mix Spring extensions")]
+    #[error("profile extensions conflict with selected protocol profile")]
     ConflictingProfile,
     /// A Spring-only operation was requested for a different protocol.
     #[error("this operation requires the Spring profile")]
@@ -53,7 +53,7 @@ pub enum SpecError {
 }
 
 /// Selects a coherent wire protocol. Never infer it from a network name or a peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolProfile {
     /// Existing Spring and compatible fork codecs.
@@ -61,6 +61,8 @@ pub enum ProtocolProfile {
     Spring,
     /// Native Savanna headers, per-action receipts and inline QCs.
     WireSysioV1,
+    /// Ultra consensus dialect (`profile = "ultra_v1"`).
+    UltraV1,
 }
 
 /// Public network identity metadata (`[network]`).
@@ -145,9 +147,44 @@ pub struct ForkExtensions {
 }
 
 impl ProtocolProfile {
+    /// Returns `true` iff this profile is [`ProtocolProfile::Spring`].
     #[must_use]
     pub const fn is_spring(&self) -> bool {
         matches!(self, Self::Spring)
+    }
+
+    /// Returns `true` iff this profile is [`ProtocolProfile::UltraV1`].
+    #[must_use]
+    pub const fn is_ultra(&self) -> bool {
+        matches!(self, Self::UltraV1)
+    }
+
+    /// Returns `true` iff this profile uses the standard Spring `BlockHeader` / `SignedBlock`
+    /// binary wire layout (`Spring` and `UltraV1` return `true`; `WireSysioV1` returns `false`).
+    #[must_use]
+    pub const fn uses_spring_block_wire(&self) -> bool {
+        matches!(self, Self::Spring | Self::UltraV1)
+    }
+
+    /// Canonical snake_case identifier for persistent DB identity tagging.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::Spring => "spring",
+            Self::WireSysioV1 => "wire_sysio_v1",
+            Self::UltraV1 => "ultra_v1",
+        }
+    }
+
+    /// Parses a persistent DB identity tag written by [`Self::as_tag`].
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "spring" => Some(Self::Spring),
+            "wire_sysio_v1" => Some(Self::WireSysioV1),
+            "ultra_v1" => Some(Self::UltraV1),
+            _ => None,
+        }
     }
 }
 
@@ -265,7 +302,7 @@ impl ChainSpec {
             });
         }
         let (profile_account, profile_prefix) = match self.extensions.profile {
-            ProtocolProfile::Spring => ("eosio", "eosio."),
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => ("eosio", "eosio."),
             ProtocolProfile::WireSysioV1 => ("sysio", "sysio."),
         };
         if self.identity.system_account.to_string() != profile_account
@@ -288,8 +325,26 @@ impl ChainSpec {
                 field: "identity.default_key_prefix",
             });
         }
+        if self.extensions.profile == ProtocolProfile::UltraV1
+            && self.identity.default_key_prefix != "EOS"
+        {
+            return Err(SpecError::ConflictingIdentity {
+                reason: format!(
+                    "profile UltraV1 requires default_key_prefix='EOS', got '{}'",
+                    self.identity.default_key_prefix
+                ),
+            });
+        }
         if self.extensions.profile == ProtocolProfile::WireSysioV1
             && (self.extensions.key_types != ["K1", "R1", "WA", "EM", "ED", "BLS"]
+                || !self.extensions.custom_features.is_empty()
+                || !self.extensions.custom_intrinsics.is_empty())
+        {
+            return Err(SpecError::ConflictingProfile);
+        }
+        if self.extensions.profile == ProtocolProfile::UltraV1
+            && ((!self.extensions.key_types.is_empty()
+                && self.extensions.key_types != ["K1", "R1", "WA", "BLS"])
                 || !self.extensions.custom_features.is_empty()
                 || !self.extensions.custom_intrinsics.is_empty())
         {
@@ -378,5 +433,104 @@ mod tests {
         assert!(alias_ext.supports_key_type("LMS"));
         assert!(alias_ext.supports_key_type("HSS"));
         assert!(!alias_ext.supports_key_type("K1"));
+    }
+
+    #[test]
+    fn ultra_mainnet_and_testnet_specs_parse_and_validate() {
+        let mainnet = ChainSpec::from_toml_str(include_str!("../../../../specs/ultra.toml"))
+            .expect("specs/ultra.toml must parse and validate");
+        assert_eq!(mainnet.network.name, "ultra");
+        assert_eq!(
+            mainnet.network.chain_id.to_string(),
+            "a9c481dfbc7d9506dc7e87e9a137c931b0a9303f64fd7a1d08b8230133920097"
+        );
+        assert_eq!(mainnet.timing.block_interval_ms, 500);
+        assert_eq!(mainnet.timing.epoch_ms, 946_684_800_000);
+        assert_eq!(mainnet.timing.blocks_per_round, 12);
+        assert_eq!(mainnet.identity.system_account.to_string(), "eosio");
+        assert_eq!(mainnet.identity.system_account_prefix, "eosio.");
+        assert_eq!(mainnet.identity.default_key_prefix, "EOS");
+        assert_eq!(mainnet.extensions.profile, ProtocolProfile::UltraV1);
+        assert!(mainnet.extensions.profile.is_ultra());
+        assert!(!mainnet.extensions.profile.is_spring());
+        assert!(mainnet.extensions.profile.uses_spring_block_wire());
+        assert!(!ProtocolProfile::WireSysioV1.uses_spring_block_wire());
+        assert_eq!(mainnet.extensions.key_types, ["K1", "R1", "WA", "BLS"]);
+        assert!(mainnet.extensions.custom_intrinsics.is_empty());
+        assert!(mainnet.extensions.custom_features.is_empty());
+
+        let testnet =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/ultra-testnet.toml"))
+                .expect("specs/ultra-testnet.toml must parse and validate");
+        assert_eq!(testnet.network.name, "ultra-testnet");
+        assert_eq!(
+            testnet.network.chain_id.to_string(),
+            "7fc56be645bb76ab9d747b53089f132dcb7681db06f0852cfa03eaf6f7ac80e9"
+        );
+        assert_eq!(testnet.extensions.profile, ProtocolProfile::UltraV1);
+        assert_eq!(
+            ProtocolProfile::from_tag(ProtocolProfile::UltraV1.as_tag()),
+            Some(ProtocolProfile::UltraV1)
+        );
+    }
+
+    #[test]
+    fn ultra_profile_rejects_invalid_identity_key_types_and_mixed_extensions() {
+        let base = ChainSpec::from_toml_str(include_str!("../../../../specs/ultra-testnet.toml"))
+            .expect("valid ultra-testnet spec");
+
+        // Empty key_types defaults to core Antelope key types -> valid.
+        let mut empty_keys = base.clone();
+        empty_keys.extensions.key_types.clear();
+        empty_keys
+            .validate()
+            .expect("empty key_types defaults to core 4 key types");
+
+        // Non-eosio system account rejected.
+        let mut bad_sys = base.clone();
+        bad_sys.identity.system_account = "sysio".parse().unwrap();
+        bad_sys.identity.system_account_prefix = "sysio.".into();
+        assert!(matches!(
+            bad_sys.validate(),
+            Err(SpecError::ConflictingIdentity { .. })
+        ));
+
+        // Non-EOS key prefix rejected.
+        let mut bad_prefix = base.clone();
+        bad_prefix.identity.default_key_prefix = "UOS".into();
+        assert!(matches!(
+            bad_prefix.validate(),
+            Err(SpecError::ConflictingIdentity { .. })
+        ));
+
+        // Unsupported key types (EM/ED/MLDSA/LMS) rejected.
+        let mut bad_keys = base.clone();
+        bad_keys.extensions.key_types.push("EM".into());
+        assert!(matches!(
+            bad_keys.validate(),
+            Err(SpecError::ConflictingProfile)
+        ));
+
+        // Mixed custom_intrinsics rejected.
+        let mut bad_intrinsics = base.clone();
+        bad_intrinsics
+            .extensions
+            .custom_intrinsics
+            .push("string_to_public_key".into());
+        assert!(matches!(
+            bad_intrinsics.validate(),
+            Err(SpecError::ConflictingProfile)
+        ));
+
+        // Mixed custom_features rejected.
+        let mut bad_features = base;
+        bad_features
+            .extensions
+            .custom_features
+            .push("em_ed_keys".into());
+        assert!(matches!(
+            bad_features.validate(),
+            Err(SpecError::ConflictingProfile)
+        ));
     }
 }

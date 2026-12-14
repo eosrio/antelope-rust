@@ -3184,6 +3184,12 @@ impl WriterClient {
         lane: SubjectiveBillingLane,
         sender_left: Option<Duration>,
     ) -> PushTrxReply {
+        if let Err(err) = check_ultra_p2p_speculative_tx_admission(self.spec.extensions.profile) {
+            return PushTrxReply {
+                result: Err(err),
+                exec: Duration::ZERO,
+            };
+        }
         let (packed_trx, pre_recovered) = if !read_only && !packed_trx.signatures.is_empty() {
             let chain_id = self.chain_id;
             let spec = Arc::clone(&self.spec);
@@ -3957,6 +3963,7 @@ impl ChainApiService for RuntimeChainApiService {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError> {
+        crate::http_api::check_http_trx_submission_allowed(self.writer.spec.extensions.profile)?;
         let mode = if read_only {
             ApiTrxMode::ReadOnly
         } else {
@@ -3969,6 +3976,7 @@ impl ChainApiService for RuntimeChainApiService {
         &self,
         packed_trx: &PackedTransaction,
     ) -> Result<TransactionTrace, ApiError> {
+        crate::http_api::check_http_trx_submission_allowed(self.writer.spec.extensions.profile)?;
         self.call_api_trx(packed_trx, ApiTrxMode::DryRun)
     }
 
@@ -5612,13 +5620,66 @@ enum BootstrapSource {
     Genesis(GenesisBootstrap),
 }
 
+/// PR 1 fail-closed error returned by `antelope-node run`, `replay`, and `shadow` under
+/// `ProtocolProfile::UltraV1` until Ultra execution parity (PR 2) lands.
+pub const ULTRA_PR1_STATEFUL_DISABLED_ERROR: &str = "ultra_v1 stateful node runtime, replay, and snapshot export are disabled until Ultra execution parity (PR 2) lands";
+
+/// Validates that producer, finalizer, HA producer, and `enable_producer_api` block production
+/// settings are all disabled under [`antelope_primitives::ProtocolProfile::UltraV1`].
+pub fn ensure_ultra_follower_config(
+    producer_cfg: &ProducerNodeConfig,
+    finalizer_key_count: usize,
+    has_ha_signer: bool,
+) -> Result<()> {
+    let has_finalizer_provider = producer_cfg
+        .signature_providers
+        .iter()
+        .any(|p| p.contains("PUB_BLS_") || p.contains("PVT_BLS_"));
+    ensure!(
+        producer_cfg.producer_names.is_empty()
+            && !producer_cfg.enable_producer_api
+            && finalizer_key_count == 0
+            && !has_finalizer_provider
+            && producer_cfg.ha_mesh.is_none()
+            && !has_ha_signer,
+        "{}",
+        crate::http_api::ULTRA_FOLLOWER_ONLY_TRX_ERROR
+    );
+    Ok(())
+}
+
+/// Refuses P2P / speculative transaction admission under
+/// [`antelope_primitives::ProtocolProfile::UltraV1`].
+pub fn check_ultra_p2p_speculative_tx_admission(
+    profile: antelope_primitives::ProtocolProfile,
+) -> Result<(), ChainError> {
+    if profile.is_ultra() {
+        return Err(ChainError::ValidationFailed {
+            block_num: 0,
+            reason: crate::http_api::ULTRA_FOLLOWER_ONLY_TRX_ERROR.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn inspect_persisted_state<B: FinalizedBackend>(
     state: &ChainState<B>,
     expected_chain_id: Checksum256,
+    expected_profile: antelope_primitives::ProtocolProfile,
     backend_is_persistent: bool,
     reset_from_snapshot: bool,
     state_label: &str,
 ) -> Result<ResumeDecision> {
+    if !reset_from_snapshot
+        && let Some(existing_profile) = state.get_protocol_profile()?
+        && existing_profile != expected_profile
+    {
+        bail!(
+            "existing persistent state ({state_label}) belongs to protocol profile '{}', refusing to reopen under '{}' (use a separate --data-dir or pass --reset-from-snapshot)",
+            existing_profile.as_tag(),
+            expected_profile.as_tag()
+        );
+    }
     if let Some(gp) = state.get_global_property()? {
         let existing_cid = Checksum256::from_bytes(gp.chain_id);
         if !reset_from_snapshot
@@ -5755,6 +5816,7 @@ fn open_and_probe_state_with_limits(
             let decision = inspect_persisted_state(
                 &state,
                 config.chain_id,
+                config.spec.extensions.profile,
                 true,
                 config.reset_from_snapshot,
                 &path.display().to_string(),
@@ -5793,6 +5855,7 @@ fn open_and_probe_state_with_limits(
             let decision = inspect_persisted_state(
                 &state,
                 config.chain_id,
+                config.spec.extensions.profile,
                 true,
                 config.reset_from_snapshot,
                 &path.display().to_string(),
@@ -5858,6 +5921,10 @@ impl NodeRuntime {
             .spec
             .validate()
             .context("invalid chain specification")?;
+        if config.spec.extensions.profile.is_ultra() {
+            ensure_ultra_follower_config(&producer_cfg, 0, false)?;
+            bail!("{ULTRA_PR1_STATEFUL_DISABLED_ERROR}");
+        }
         if !config.spec.extensions.profile.is_spring() {
             bail!("Wire block codec selected; cannot open Spring state or peer sessions");
         }
@@ -7349,6 +7416,7 @@ impl NodeRuntime {
             http_cfg.light_webtransport_certificate_sha256 = webtransport
                 .as_ref()
                 .and_then(crate::light_webtransport::Listener::certificate_sha256);
+            http_cfg.protocol_profile = config.spec.extensions.profile;
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
             http_cfg.enable_producer_api = allow_producer_api;
             http_cfg.allow_remote_producer_api = producer_cfg.allow_remote_producer_api;

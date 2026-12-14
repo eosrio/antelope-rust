@@ -43,6 +43,8 @@ custom_features = []
 | `wax.toml` | WAX Mainnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
 | `wax-testnet.toml` | WAX Testnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
 | `wire-testnet.toml` | Wire Testnet | 500 ms | 12 | `2025-01-01` | [Native sysio v1](wire-sysio-parity.md) inspection and P2P capture, not execution |
+| `ultra.toml` | Ultra Mainnet | 500 ms | 12 | `2000-01-01` | Experimental (`ultra_v1` profile, in-progress until Stage 3 live testnet replay verification) |
+| `ultra-testnet.toml` | Ultra Testnet | 500 ms | 12 | `2000-01-01` | Experimental (`ultra_v1` profile, in-progress until Stage 3 live testnet replay verification) |
 
 ## Inspecting signed blocks
 

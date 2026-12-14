@@ -24,7 +24,7 @@ impl ChainSpec {
     /// Read exactly an unsigned header, not a signed block prefix.
     pub fn decode_header(&self, bytes: &[u8]) -> Result<DecodedHeader, CodecError> {
         match self.extensions.profile {
-            ProtocolProfile::Spring => {
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => {
                 BlockHeader::from_fc_bytes_exact(bytes, "Spring header").map(DecodedHeader::Spring)
             }
             ProtocolProfile::WireSysioV1 => {
@@ -37,7 +37,7 @@ impl ChainSpec {
     /// verify the receipt root and validate finality against trusted parent state.
     pub fn decode_signed_block(&self, bytes: &[u8]) -> Result<DecodedBlock, CodecError> {
         match self.extensions.profile {
-            ProtocolProfile::Spring => {
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => {
                 SignedBlock::from_fc_bytes_exact(bytes, "Spring signed block")
                     .map(DecodedBlock::Spring)
             }

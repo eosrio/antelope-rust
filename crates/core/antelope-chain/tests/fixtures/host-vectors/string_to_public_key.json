@@ -1,0 +1,695 @@
+{
+  "$schema": "host-vectors.schema.json",
+  "schema_version": 1,
+  "function": "string_to_public_key",
+  "module": "env",
+  "signature": {
+    "params": [
+      "i32",
+      "i32",
+      "i32",
+      "i32"
+    ],
+    "result": "i32"
+  },
+  "activation": {
+    "kind": "genesis",
+    "note": "Whitelisted at Ultra genesis under ProtocolProfile::UltraV1 (specs/ultra.toml, specs/ultra-testnet.toml)"
+  },
+  "args": [
+    {
+      "name": "pubkey_str",
+      "kind": "span",
+      "note": "NUL-bounded Antelope public key string (EOS / PUB_K1_ / PUB_R1_ / PUB_WA_)"
+    },
+    {
+      "name": "pub",
+      "kind": "out_span",
+      "note": "Destination buffer for FC-packed public_key"
+    }
+  ],
+  "memory": {
+    "pages": 1
+  },
+  "limits": {
+    "max_public_key_string_bytes": 1024
+  },
+  "blobs": {
+    "eos_legacy_str": "454f53357037386b48624c3333526e334a576b54575245324239757a3667793472314b6266414b4c4e514745336f764d4253356275",
+    "eos_nul_padded_64": "454f53357037386b48624c3333526e334a576b54575245324239757a3667793472314b6266414b4c4e514745336f764d42533562750047415242414745313233",
+    "pub_k1_str": "5055425f4b315f357037386b48624c3333526e334a576b54575245324239757a3667793472314b6266414b4c4e514745336f764c593845394d",
+    "pub_r1_str": "5055425f52315f37655135564d6279756b335476715333386e675647486271657548794b394153584577356b6d44627572566345674a43385a",
+    "pub_wa_str": "5055425f57415f3265613139314b3672365133324e57783479715a6d76694e63564c6832624d6a54514a6a665879576a35746e324866715a6a696b6f614a716f76653531626a78",
+    "packed_k1": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    "packed_r1": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "packed_wa": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2960108756c7472612e696f"
+  },
+  "sources": {
+    "observed": {
+      "kind": "observed",
+      "ref": "Ultra clean-room specification \u00a73.5 (antelope-rust UltraV1 host boundary; to be confirmed against live Ultra Testnet in Stage 3)"
+    }
+  },
+  "cases": [
+    {
+      "id": "accept/eos-legacy-exact-53",
+      "description": "Exact 53-byte legacy EOS public key string packs into 34-byte K1 variant",
+      "tags": [
+        "accept",
+        "k1",
+        "legacy"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "eos_legacy_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 34
+        }
+      },
+      "expect": {
+        "return": 34,
+        "outputs": {
+          "pub": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/eos-legacy-nul-padded-64",
+      "description": "64-byte buffer with NUL terminator and trailing garbage stops at NUL",
+      "tags": [
+        "accept",
+        "k1",
+        "strnlen"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "eos_nul_padded_64"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 34
+        }
+      },
+      "expect": {
+        "return": 34,
+        "outputs": {
+          "pub": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/eos-legacy-oversized-span-with-early-nul",
+      "description": "2048-byte span containing NUL-terminated 53-byte EOS key succeeds without reading past 1024B cap",
+      "tags": [
+        "accept",
+        "k1",
+        "strnlen"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "ptr": 256,
+          "len": 2048,
+          "data": {
+            "concat": [
+              {
+                "blob": "eos_legacy_str"
+              },
+              {
+                "hex": "00"
+              }
+            ]
+          }
+        },
+        "pub": {
+          "ptr": 4096,
+          "len": 34
+        }
+      },
+      "expect": {
+        "return": 34,
+        "outputs": {
+          "pub": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/pub-k1",
+      "description": "Modern PUB_K1_ public key packs into 34-byte K1 variant",
+      "tags": [
+        "accept",
+        "k1"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_k1_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 34
+        }
+      },
+      "expect": {
+        "return": 34,
+        "outputs": {
+          "pub": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/pub-r1",
+      "description": "Modern PUB_R1_ public key packs into 34-byte R1 variant",
+      "tags": [
+        "accept",
+        "r1"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_r1_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 34
+        }
+      },
+      "expect": {
+        "return": 34,
+        "outputs": {
+          "pub": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/pub-wa-full",
+      "description": "Modern PUB_WA_ public key packs into full 44-byte WA variant",
+      "tags": [
+        "accept",
+        "wa"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_wa_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "return": 44,
+        "outputs": {
+          "pub": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2960108756c7472612e696f0000000000000000000000000000000000000000"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/pub-wa-truncated-33",
+      "description": "PUB_WA_ with pub_len == 33 truncates output to 33 bytes and returns full 44-byte length",
+      "tags": [
+        "accept",
+        "wa",
+        "truncation"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_wa_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 33
+        }
+      },
+      "expect": {
+        "return": 44,
+        "outputs": {
+          "pub": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "accept/overlapping-spans",
+      "description": "Overlapping pubkey_str and pub legacy spans read input completely before writing output",
+      "tags": [
+        "accept",
+        "k1",
+        "overlap"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "ptr": 256,
+          "data": {
+            "blob": "eos_legacy_str"
+          }
+        },
+        "pub": {
+          "ptr": 256,
+          "len": 34
+        }
+      },
+      "expect": {
+        "return": 34,
+        "outputs": {
+          "pub": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        }
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/k1-dest-33-no-truncation",
+      "description": "K1 (which < 2) with pub_len == 33 aborts instead of silently truncating",
+      "tags": [
+        "reject",
+        "k1",
+        "buffer-size"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_k1_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 33
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "destination buffer too small for 34-byte K1 key"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/r1-dest-33-no-truncation",
+      "description": "R1 (which < 2) with pub_len == 33 aborts instead of silently truncating",
+      "tags": [
+        "reject",
+        "r1",
+        "buffer-size"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_r1_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 33
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "destination buffer too small for 34-byte R1 key"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/wa-dest-32-too-small",
+      "description": "WA (which >= 2) with pub_len == 32 aborts because buffer < 33 bytes",
+      "tags": [
+        "reject",
+        "wa",
+        "buffer-size"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "pub_wa_str"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 32
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "destination buffer must be at least 33 bytes for WA key"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/empty-string",
+      "description": "Empty input string aborts with wasm_execution_error",
+      "tags": [
+        "reject",
+        "parse"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": ""
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "empty public key string"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/oversized-non-nul-1025",
+      "description": "1025-byte non-NUL input span is rejected before heap allocation",
+      "tags": [
+        "reject",
+        "limit"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "repeat": {
+              "byte": "41",
+              "count": 1025
+            }
+          }
+        },
+        "pub": {
+          "ptr": 4096,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "exceeds MAX_PUBLIC_KEY_STRING_BYTES (1024) without NUL"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/bad-prefix",
+      "description": "Unknown key prefix PUB_XX_ aborts",
+      "tags": [
+        "reject",
+        "parse"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "5055425f58585f3131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "unsupported public key prefix"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/leading-whitespace",
+      "description": "Leading space before EOS key is not trimmed and aborts",
+      "tags": [
+        "reject",
+        "parse"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "concat": [
+              {
+                "hex": "20"
+              },
+              {
+                "blob": "eos_legacy_str"
+              }
+            ]
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "leading whitespace is invalid"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/bad-base58",
+      "description": "Invalid Base58 characters (0, O, I, l) abort",
+      "tags": [
+        "reject",
+        "parse"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "454f53304f496c304f496c304f496c304f496c304f496c304f496c304f496c304f496c304f496c304f496c304f496c304f496c3132"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "invalid Base58 characters"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/bad-checksum-eos",
+      "description": "Corrupted RIPEMD-160 checksum on legacy EOS key aborts",
+      "tags": [
+        "reject",
+        "checksum"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "454f53357037386b48624c3333526e334a576b54575245324239757a3667793472314b6266414b4c4e514745336f764d4253356231"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "RIPEMD-160 checksum mismatch"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/bad-checksum-k1",
+      "description": "Corrupted RIPEMD-160 checksum on PUB_K1_ key aborts",
+      "tags": [
+        "reject",
+        "checksum"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "5055425f4b315f357037386b48624c3333526e334a576b54575245324239757a3667793472314b6266414b4c4e514745336f764c5938453931"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "RIPEMD-160 checksum mismatch"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/bad-checksum-r1",
+      "description": "Corrupted RIPEMD-160 checksum on PUB_R1_ key aborts",
+      "tags": [
+        "reject",
+        "checksum"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "5055425f52315f37655135564d6279756b335476715333386e675647486271657548794b394153584577356b6d44627572566345674a433831"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "RIPEMD-160 checksum mismatch"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/bad-checksum-wa",
+      "description": "Corrupted RIPEMD-160 checksum on PUB_WA_ key aborts",
+      "tags": [
+        "reject",
+        "checksum"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "5055425f57415f3265613139314b3672365133324e57783479715a6d76694e63564c6832624d6a54514a6a665879576a35746e324866715a6a696b6f614a716f76653531626a31"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "RIPEMD-160 checksum mismatch"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/invalid-curve-point-k1",
+      "description": "Valid checksum but invalid compressed secp256k1 point aborts",
+      "tags": [
+        "reject",
+        "curve"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "5055425f4b315f4169697441464147385038673675585875367a6d627a73616135624658444e77434d59446b535579483277553871614e6e41"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "invalid compressed curve point"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "reject/wa-empty-rpid",
+      "description": "PUB_WA_ with empty rpid fails WebAuthn validation",
+      "tags": [
+        "reject",
+        "wa"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "hex": "5055425f57415f3345544132733854374c647833547a73537261544176734e635735433278596e4d61514d68754854554a4b63756643446a74697975"
+          }
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 64
+        }
+      },
+      "expect": {
+        "trap": "other",
+        "note": "WebAuthn rpid must be non-empty"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "trap/oob-input-ptr",
+      "description": "Input span extending past 1-page linear memory traps access_violation",
+      "tags": [
+        "trap",
+        "bounds"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "ptr": 65530,
+          "len": 16
+        },
+        "pub": {
+          "ptr": 1024,
+          "len": 34
+        }
+      },
+      "expect": {
+        "trap": "access_violation"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "trap/oob-output-ptr",
+      "description": "Output span extending past 1-page linear memory traps access_violation",
+      "tags": [
+        "trap",
+        "bounds"
+      ],
+      "inputs": {
+        "pubkey_str": {
+          "data": {
+            "blob": "eos_legacy_str"
+          }
+        },
+        "pub": {
+          "ptr": 65520,
+          "len": 34
+        }
+      },
+      "expect": {
+        "trap": "access_violation"
+      },
+      "source": "observed"
+    },
+    {
+      "id": "trap/no-memory",
+      "description": "Module with no memory section traps access_violation",
+      "tags": [
+        "trap",
+        "bounds"
+      ],
+      "memory": "none",
+      "inputs": {
+        "pubkey_str": {
+          "ptr": 0,
+          "len": 53
+        },
+        "pub": {
+          "ptr": 64,
+          "len": 34
+        }
+      },
+      "expect": {
+        "trap": "access_violation"
+      },
+      "source": "observed"
+    }
+  ]
+}

@@ -256,11 +256,11 @@ impl ExecHarness {
         let chain_id = Checksum256([0x66; 32]);
         let spec = match profile {
             ProtocolProfile::WireSysioV1 => wire_test_spec(chain_id),
-            ProtocolProfile::Spring => spring_test_spec(chain_id),
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => spring_test_spec(chain_id),
         };
         let system_account = match profile {
             ProtocolProfile::WireSysioV1 => n("sysio"),
-            ProtocolProfile::Spring => n("eosio"),
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => n("eosio"),
         };
         let producer_name = n("proda");
         let (producer_sk, producer_pk) = make_k1(0x11);
@@ -472,7 +472,7 @@ impl ExecHarness {
 
         let prods_account = match profile {
             ProtocolProfile::WireSysioV1 => n("sysio.prods"),
-            ProtocolProfile::Spring => n("eosio.prods"),
+            ProtocolProfile::Spring | ProtocolProfile::UltraV1 => n("eosio.prods"),
         };
         seed_account(&mut blk, system_account, &producer_pk, true, 100);
         seed_account(&mut blk, prods_account, &producer_pk, false, 100);

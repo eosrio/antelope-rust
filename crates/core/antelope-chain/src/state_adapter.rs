@@ -1837,11 +1837,13 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
     }
 
     if !activations.is_empty() {
-        use crate::features::ProtocolFeature;
+        use crate::features::{ProtocolFeature, UltraProtocolFeature};
         use antelope_primitives::ProtocolProfile;
 
         ps.preactivated_protocol_features.clear();
-        let is_spring = features.profile() == ProtocolProfile::Spring;
+        let profile = features.profile();
+        let is_spring = profile == ProtocolProfile::Spring;
+        let is_ultra = profile == ProtocolProfile::UltraV1;
         let alcor_mldsa_digest = crate::features::alcor_mldsa_verify_feature_digest();
         let alcor_mldsa_enabled = is_spring
             && features.has_custom_feature(crate::features::ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
@@ -1852,6 +1854,30 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
                     feature_digest: *digest.as_bytes(),
                     activation_block_num: block_num,
                 });
+            if is_ultra {
+                if let Some(ultra_feature) = UltraProtocolFeature::from_default_digest(digest) {
+                    wasm_mask |= ultra_feature.wasm_mask_bit();
+                    match ultra_feature {
+                        UltraProtocolFeature::AssertCodeNameWhatMessage => {
+                            let _ = crate::ultra::add_whitelisted_intrinsic_idempotent(
+                                &mut ps.whitelisted_intrinsics,
+                                "eosio_assert_code_name_what_message",
+                            );
+                        }
+                        UltraProtocolFeature::WebauthnKey => {
+                            ps.num_supported_key_types = ps.num_supported_key_types.max(3);
+                        }
+                        UltraProtocolFeature::ReplaceDeferred => {
+                            apply_deferred_ram_corrections(state, block_num)?;
+                        }
+                        UltraProtocolFeature::DisableDeferredTrxsStage2 => {
+                            remove_all_deferred_transactions(state, block_num)?;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             if !is_spring {
                 // Wire protocol feature activation records activation height and clears the
                 // preactivation queue without altering the host allowlist or running Spring hooks.
@@ -1888,7 +1914,7 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
         }
         // An empty list is the existing snapshot fallback; legacy genesis supplies
         // the explicit genesis whitelist. Add newly enabled imports without removing old ones.
-        if is_spring && wasm_mask != 0 && !ps.whitelisted_intrinsics.is_empty() {
+        if (is_spring || is_ultra) && wasm_mask != 0 && !ps.whitelisted_intrinsics.is_empty() {
             for intrinsic in antelope_wasm_frontend::whitelisted_intrinsics_for_mask(wasm_mask) {
                 if !ps
                     .whitelisted_intrinsics
@@ -2118,6 +2144,15 @@ pub fn validate_chain_config_v0(cfg: &ChainConfig, block_num: u32) -> Result<(),
     validate_config_limits(cfg, block_num, antelope_primitives::ProtocolProfile::Spring)
 }
 
+/// Validates `chain_config_v0` invariants for the given [`ProtocolProfile`].
+pub fn validate_chain_config_v0_for_profile(
+    cfg: &ChainConfig,
+    block_num: u32,
+    profile: antelope_primitives::ProtocolProfile,
+) -> Result<(), ChainError> {
+    validate_config_limits(cfg, block_num, profile)
+}
+
 fn validate_config_limits(
     cfg: &ChainConfig,
     block_num: u32,
@@ -2154,7 +2189,8 @@ fn validate_config_limits(
         ));
     }
     match profile {
-        antelope_primitives::ProtocolProfile::Spring => {
+        antelope_primitives::ProtocolProfile::Spring
+        | antelope_primitives::ProtocolProfile::UltraV1 => {
             if cfg.base_per_transaction_net_usage >= cfg.max_transaction_net_usage {
                 return Err(fail(
                     "base net usage per transaction must be less than the max transaction net usage",
@@ -2205,6 +2241,9 @@ fn validate_config_limits(
     }
     if cfg.max_authority_depth < 1 {
         return Err(fail("max authority depth should be at least 1"));
+    }
+    if profile == antelope_primitives::ProtocolProfile::UltraV1 {
+        crate::ultra::validate_ultra_proportional_ratios(cfg, block_num)?;
     }
     Ok(())
 }

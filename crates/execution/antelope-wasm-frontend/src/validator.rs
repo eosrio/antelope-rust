@@ -17,7 +17,7 @@ use antelope_softfloat::SoftFloatOp;
 
 use crate::config::{ParserRelaxations, ValidationMode, WasmConfig};
 use crate::profile::{FrontendError, ProfileId, ValidatedModule};
-use crate::signatures::{WasmValType, lookup_host_signature};
+use crate::signatures::{WasmValType, lookup_host_signature, lookup_ultra_host_signature};
 
 const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
 const WASM_VERSION_1: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
@@ -469,6 +469,56 @@ pub fn validate_legacy_module(
             relaxations,
             config,
             Some(whitelisted_intrinsics),
+            false,
+        )?;
+
+    let canonical_wasm = if needs_canonical_reencode {
+        encode_mvp_module(&decoded)
+    } else {
+        wasm.to_vec()
+    };
+
+    Ok(ValidatedModule {
+        profile: ProfileId::LEGACY,
+        code_hash,
+        mode,
+        raw_wasm: canonical_wasm,
+        uses_memory_grow,
+        used_softfloat_ops,
+    })
+}
+
+/// Validates a WebAssembly 1.0 MVP contract module under the Ultra (`ProtocolProfile::UltraV1`)
+/// host ABI: permits Spring's 197 intrinsics PLUS Ultra's 5 intrinsics (`get_account_ram_usage`,
+/// `get_account_power_usage`, `set_tx_ranking_algorithm`, `string_to_public_key`,
+/// `eosio_assert_code_name_what_message`) with exact WASM signature verification and `Setcode`
+/// whitelist gating, without altering [`validate_legacy_module`] (`LegacyProfile` `(0, 0)`).
+pub fn validate_ultra_module(
+    code_hash: Checksum256,
+    wasm: &[u8],
+    mode: ValidationMode,
+    config: &WasmConfig,
+    whitelisted_intrinsics: &[&str],
+) -> Result<ValidatedModule, FrontendError> {
+    config.validate()?;
+    let relaxations = ParserRelaxations::for_mode(mode);
+    let enforce_deploy_caps = mode == ValidationMode::Setcode;
+
+    if enforce_deploy_caps && wasm.len() > config.max_module_bytes as usize {
+        return Err(FrontendError::ModuleTooLarge {
+            actual: wasm.len(),
+            limit: config.max_module_bytes,
+        });
+    }
+
+    let (decoded, uses_memory_grow, needs_canonical_reencode, used_softfloat_ops) =
+        decode_and_validate_mvp(
+            wasm,
+            enforce_deploy_caps,
+            relaxations,
+            config,
+            Some(whitelisted_intrinsics),
+            true,
         )?;
 
     let canonical_wasm = if needs_canonical_reencode {
@@ -510,7 +560,7 @@ pub fn validate_module_with_external_import_check(
     }
 
     let (decoded, uses_memory_grow, needs_canonical_reencode, used_softfloat_ops) =
-        decode_and_validate_mvp(wasm, enforce_deploy_caps, relaxations, config, None)?;
+        decode_and_validate_mvp(wasm, enforce_deploy_caps, relaxations, config, None, false)?;
 
     let canonical_wasm = if needs_canonical_reencode {
         encode_mvp_module(&decoded)
@@ -541,6 +591,7 @@ pub(crate) fn decode_mvp_module_unchecked_host(wasm: &[u8]) -> Result<MvpModule,
             ..WasmConfig::SPRING_DEFAULT
         },
         None,
+        false,
     )?;
     Ok(module)
 }
@@ -632,6 +683,7 @@ fn decode_and_validate_mvp(
     relaxations: ParserRelaxations,
     config: &WasmConfig,
     whitelisted_intrinsics: Option<&[&str]>,
+    allow_ultra_signatures: bool,
 ) -> Result<(MvpModule, bool, bool, Vec<SoftFloatOp>), FrontendError> {
     if wasm.len() < 8 {
         return Err(FrontendError::InvalidWasmHeader);
@@ -749,8 +801,13 @@ fn decode_and_validate_mvp(
                                 "import from forbidden module `{mod_name}.{field_name}`"
                             )));
                         }
-                        let expected =
-                            lookup_host_signature(&mod_name, &field_name).ok_or_else(|| {
+                        let expected = lookup_host_signature(&mod_name, &field_name)
+                            .or_else(|| {
+                                allow_ultra_signatures
+                                    .then(|| lookup_ultra_host_signature(&mod_name, &field_name))
+                                    .flatten()
+                            })
+                            .ok_or_else(|| {
                                 val_err(format!(
                                     "missing host signature for {mod_name}.{field_name}"
                                 ))

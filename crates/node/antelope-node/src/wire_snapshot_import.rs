@@ -160,7 +160,7 @@ pub fn parse_expected_snapshot_root(raw: Option<&str>) -> Result<[u8; 32]> {
 pub fn mdbx_options_for_profile(profile: ProtocolProfile) -> MdbxOptions {
     match profile {
         ProtocolProfile::WireSysioV1 => MdbxOptions::for_wire_profile(),
-        ProtocolProfile::Spring => MdbxOptions::default(),
+        ProtocolProfile::Spring | ProtocolProfile::UltraV1 => MdbxOptions::default(),
     }
 }
 

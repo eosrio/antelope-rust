@@ -20,13 +20,13 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, ProtocolProfile};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use hyperion_snapshot::types::{
     BlockStateDataV8, ChainSnapshotHeader, DynamicGlobalPropertyRow, GlobalPropertyRow,
-    ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsStateRow,
+    ProducerAuthoritySchedule, ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsStateRow,
 };
 use hyperion_snapshot::{
     BinReader, BinWriter, FILE_FORMAT_VERSION, MAGIC, MAX_SIZE_OF_BYTE_ARRAYS,
@@ -45,8 +45,8 @@ use crate::keys::{
     encode_table_key, encode_tx_expiration_key, encode_u64_key,
 };
 use crate::state::{
-    ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, META_SNAPSHOT_LOADING_KEY,
-    decode_kv_value,
+    ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, META_PROTOCOL_PROFILE_KEY,
+    META_SNAPSHOT_LOADING_KEY, META_ULTRA_VETO_ENABLED_KEY, decode_kv_value,
 };
 use crate::store::StateError;
 use crate::tables::StorageSlot;
@@ -185,6 +185,116 @@ pub struct SnapshotExportSummary {
     pub total_rows_written: u64,
 }
 
+/// Fixed byte length of `chain_config_v1` prefix through `min_transaction_cpu_usage` (fields 0..=10).
+const ULTRA_CHAIN_CONFIG_PREFIX_LEN: usize = 48;
+/// Fixed byte length after `min_transaction_cpu_usage` in Spring `GlobalPropertyRow`:
+/// 24B `chain_config` tail (`max_transaction_lifetime`..`max_action_return_value_size`)
+/// + 32B `chain_id` + 44B `wasm_configuration` = 100 bytes.
+const SPRING_GLOBAL_PROP_POST_PREFIX_TAIL_LEN: usize = 24 + 32 + 44;
+
+/// Decodes an Ultra v8 `eosio::chain::global_property_object` payload, extracting the inline
+/// `ultra_veto_enabled: u8` byte at offset 48 inside `configuration` so `max_transaction_lifetime`,
+/// `chain_id`, and `wasm_configuration` are decoded with zero 1-byte shift.
+///
+/// Advances `r` to the exact end of the Ultra `global_property_object` (leaving any trailing
+/// extension bytes unread on `r`).
+pub fn decode_ultra_global_property_row(
+    r: &mut BinReader<'_>,
+) -> Result<(GlobalPropertyRow, u8), StateError> {
+    let has_proposed_bn = r
+        .read_u8("ultra proposed_schedule_block_num flag")
+        .map_err(|e| {
+            StateError::Snapshot(format!(
+                "decode ultra proposed_schedule_block_num flag: {e}"
+            ))
+        })?;
+    if has_proposed_bn > 1 {
+        return Err(StateError::Snapshot(format!(
+            "invalid optional flag {has_proposed_bn} in ultra global_property_object"
+        )));
+    }
+    let proposed_schedule_block_num = if has_proposed_bn == 1 {
+        Some(
+            r.read_u32("ultra proposed_schedule_block_num")
+                .map_err(|e| {
+                    StateError::Snapshot(format!("decode ultra proposed_schedule_block_num: {e}"))
+                })?,
+        )
+    } else {
+        None
+    };
+    let proposed_schedule = ProducerAuthoritySchedule::decode(r)
+        .map_err(|e| StateError::Snapshot(format!("decode ultra proposed_schedule: {e}")))?;
+
+    let cfg_prefix = r
+        .read_slice(ULTRA_CHAIN_CONFIG_PREFIX_LEN, "ultra chain_config prefix")
+        .map_err(|e| StateError::Snapshot(format!("decode ultra chain_config prefix: {e}")))?;
+    let ultra_veto_enabled = r
+        .read_u8("ultra_veto_enabled")
+        .map_err(|e| StateError::Snapshot(format!("decode ultra_veto_enabled: {e}")))?;
+    let tail = r
+        .read_slice(
+            SPRING_GLOBAL_PROP_POST_PREFIX_TAIL_LEN,
+            "ultra global_property tail",
+        )
+        .map_err(|e| StateError::Snapshot(format!("decode ultra global_property tail: {e}")))?;
+
+    // Reconstruct the exact Spring-aligned GlobalPropertyRow bytes by splicing out the 1-byte
+    // inline `ultra_veto_enabled` field and decoding with `GlobalPropertyRow::decode`.
+    let mut header_w = BinWriter::new();
+    match proposed_schedule_block_num {
+        Some(bn) => {
+            header_w.write_u8(1);
+            header_w.write_u32(bn);
+        }
+        None => header_w.write_u8(0),
+    }
+    proposed_schedule.encode(&mut header_w);
+    let mut spring_buf = header_w.into_bytes();
+    spring_buf.reserve(ULTRA_CHAIN_CONFIG_PREFIX_LEN + SPRING_GLOBAL_PROP_POST_PREFIX_TAIL_LEN);
+    spring_buf.extend_from_slice(cfg_prefix);
+    spring_buf.extend_from_slice(tail);
+
+    let mut sr = BinReader::new(&spring_buf);
+    let row = GlobalPropertyRow::decode(&mut sr).map_err(|e| {
+        StateError::Snapshot(format!(
+            "decode normalized ultra global_property_object: {e}"
+        ))
+    })?;
+    if !sr.is_empty() {
+        return Err(StateError::Snapshot(format!(
+            "unexpected {} leftover bytes decoding normalized ultra global_property_object",
+            sr.remaining()
+        )));
+    }
+    Ok((row, ultra_veto_enabled))
+}
+
+/// Encodes an Ultra v8 `eosio::chain::global_property_object` payload, inserting
+/// `ultra_veto_enabled: u8` inline at offset 48 inside `configuration` (immediately after
+/// `min_transaction_cpu_usage` and before `max_transaction_lifetime`).
+pub fn encode_ultra_global_property_row(
+    row: &GlobalPropertyRow,
+    ultra_veto_enabled: u8,
+    w: &mut BinWriter,
+) -> Result<(), StateError> {
+    let mut spring_w = BinWriter::new();
+    row.encode(&mut spring_w);
+    let spring_bytes = spring_w.into_bytes();
+    let min_len = ULTRA_CHAIN_CONFIG_PREFIX_LEN + SPRING_GLOBAL_PROP_POST_PREFIX_TAIL_LEN;
+    if spring_bytes.len() < min_len {
+        return Err(StateError::Snapshot(format!(
+            "encoded GlobalPropertyRow too short ({} < {min_len})",
+            spring_bytes.len()
+        )));
+    }
+    let insert_at = spring_bytes.len() - SPRING_GLOBAL_PROP_POST_PREFIX_TAIL_LEN;
+    w.write_raw(&spring_bytes[..insert_at]);
+    w.write_u8(ultra_veto_enabled);
+    w.write_raw(&spring_bytes[insert_at..]);
+    Ok(())
+}
+
 impl<B: FinalizedBackend> ChainState<B> {
     /// Record the first real permission in chainbase insertion order. Spring aliases its
     /// usage object from reserved permission ID zero when loading snapshots.
@@ -222,6 +332,26 @@ impl<B: FinalizedBackend> ChainState<B> {
         source: impl Into<SnapshotInput<'a>>,
         options: SnapshotLoadOptions,
     ) -> Result<SnapshotLoadSummary, StateError> {
+        self.load_from_v8_snapshot_for_profile(source, options, ProtocolProfile::Spring)
+    }
+
+    /// Loads a v8 portable snapshot under an explicit [`ProtocolProfile`] (`Spring` or `UltraV1`).
+    ///
+    /// Under [`ProtocolProfile::UltraV1`], `eosio::chain::global_property_object` is decoded using
+    /// Ultra's 73-byte `chain_config` layout (`ultra_veto_enabled` at offset 48), preserving
+    /// `max_transaction_lifetime`, `chain_id`, and `wasm_configuration` with zero 1-byte shift.
+    /// Persists `META_PROTOCOL_PROFILE_KEY` atomically alongside the snapshot checkpoint.
+    pub fn load_from_v8_snapshot_for_profile<'a>(
+        &mut self,
+        source: impl Into<SnapshotInput<'a>>,
+        options: SnapshotLoadOptions,
+        profile: ProtocolProfile,
+    ) -> Result<SnapshotLoadSummary, StateError> {
+        if profile == ProtocolProfile::WireSysioV1 {
+            return Err(StateError::Snapshot(
+                "wire_sysio_v1 uses WIRE v1 snapshots, not Spring/Ultra v8 snapshots".to_owned(),
+            ));
+        }
         let input = source.into();
         let (mut reader, progress_counters, seekable_raw_bin) = open_snapshot_stream(input)?;
 
@@ -372,23 +502,49 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     let raw = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
                     let mut r = BinReader::new(&raw);
-                    let _ = GlobalPropertyRow::decode(&mut r).map_err(|e| {
-                        StateError::Snapshot(format!("decode {SEC_GLOBAL_PROP}: {e}"))
-                    })?;
-                    let encoded_len = raw.len() - r.remaining();
-                    let trailing = &raw[encoded_len..];
-                    bulk.append_sorted(
-                        StorageSlot::GlobalProperty,
-                        &SINGLETON_KEY,
-                        &raw[..encoded_len],
-                    )?;
-                    if !trailing.is_empty() {
-                        trailing_extensions_preserved += 1;
+                    if profile == ProtocolProfile::UltraV1 {
+                        let (row, ultra_veto_enabled) = decode_ultra_global_property_row(&mut r)?;
+                        let encoded_len = raw.len() - r.remaining();
+                        let trailing = &raw[encoded_len..];
+                        let mut norm_w = BinWriter::new();
+                        row.encode(&mut norm_w);
+                        bulk.append_sorted(
+                            StorageSlot::GlobalProperty,
+                            &SINGLETON_KEY,
+                            norm_w.as_slice(),
+                        )?;
                         bulk.put_unsorted(
                             StorageSlot::SnapshotMeta,
-                            &trail_meta_key(SEC_GLOBAL_PROP),
-                            trailing,
+                            META_ULTRA_VETO_ENABLED_KEY,
+                            &[ultra_veto_enabled],
                         )?;
+                        if !trailing.is_empty() {
+                            trailing_extensions_preserved += 1;
+                            bulk.put_unsorted(
+                                StorageSlot::SnapshotMeta,
+                                &trail_meta_key(SEC_GLOBAL_PROP),
+                                trailing,
+                            )?;
+                        }
+                    } else {
+                        let _ = GlobalPropertyRow::decode(&mut r).map_err(|e| {
+                            StateError::Snapshot(format!("decode {SEC_GLOBAL_PROP}: {e}"))
+                        })?;
+                        let encoded_len = raw.len() - r.remaining();
+                        let trailing = &raw[encoded_len..];
+                        bulk.append_sorted(
+                            StorageSlot::GlobalProperty,
+                            &SINGLETON_KEY,
+                            &raw[..encoded_len],
+                        )?;
+                        if !trailing.is_empty() {
+                            trailing_extensions_preserved += 1;
+                            bulk.put_unsorted(
+                                StorageSlot::SnapshotMeta,
+                                &trail_meta_key(SEC_GLOBAL_PROP),
+                                trailing,
+                            )?;
+                        }
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
@@ -1231,10 +1387,15 @@ impl<B: FinalizedBackend> ChainState<B> {
         // final durable checkpoint commit (`PRR-058`).
         bulk.finish()?;
 
-        let mut final_ops = Vec::with_capacity(2);
+        let mut final_ops = Vec::with_capacity(3);
         final_ops.push(StorageWriteOp::Delete {
             slot: StorageSlot::SnapshotMeta,
             key: META_SNAPSHOT_LOADING_KEY.to_vec(),
+        });
+        final_ops.push(StorageWriteOp::Put {
+            slot: StorageSlot::SnapshotMeta,
+            key: META_PROTOCOL_PROFILE_KEY.to_vec(),
+            value: profile.as_tag().as_bytes().to_vec(),
         });
         if let Some(ckpt) = finalized_ckpt {
             final_ops.push(StorageWriteOp::Put {
@@ -1297,13 +1458,32 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
     }
 
-    /// Exports the current full state as a valid 25-section Spring v8 portable snapshot
-    /// into any streaming [`Write`] sink (`Vec<u8>`, gzip encoder, pipe, etc.).
+    /// Exports the current full state as a valid 25-section v8 portable snapshot into any
+    /// streaming [`Write`] sink (`Vec<u8>`, gzip encoder, pipe, etc.), using the persisted
+    /// [`ProtocolProfile`] (defaulting to [`ProtocolProfile::Spring`]).
     pub fn export_to_v8_snapshot_writer<W: Write>(
         &self,
         writer: W,
     ) -> Result<SnapshotExportSummary, StateError> {
-        let (summary, _) = self.export_to_v8_snapshot_writer_inner(writer)?;
+        let profile = self
+            .get_protocol_profile()?
+            .unwrap_or(ProtocolProfile::Spring);
+        self.export_to_v8_snapshot_writer_for_profile(writer, profile)
+    }
+
+    /// Exports the current full state as a valid 25-section v8 portable snapshot into any
+    /// streaming [`Write`] sink under an explicit [`ProtocolProfile`] (`Spring` or `UltraV1`).
+    pub fn export_to_v8_snapshot_writer_for_profile<W: Write>(
+        &self,
+        writer: W,
+        profile: ProtocolProfile,
+    ) -> Result<SnapshotExportSummary, StateError> {
+        if profile == ProtocolProfile::WireSysioV1 {
+            return Err(StateError::Snapshot(
+                "wire_sysio_v1 uses WIRE v1 snapshots, not Spring/Ultra v8 snapshots".to_owned(),
+            ));
+        }
+        let (summary, _) = self.export_to_v8_snapshot_writer_inner_for_profile(writer, profile)?;
         Ok(summary)
     }
 
@@ -1311,8 +1491,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         writer: W,
     ) -> Result<SnapshotExportSummary, StateError> {
+        let profile = self
+            .get_protocol_profile()?
+            .unwrap_or(ProtocolProfile::Spring);
         let mut sink = SeekableV8Sink::new(writer)?;
-        let (head_block_num, total_rows) = self.write_all_sections_seekable(&mut sink)?;
+        let (head_block_num, total_rows) = self.write_all_sections_seekable(&mut sink, profile)?;
         let (bytes, sha, sections_written) = sink.finish()?;
         Ok(SnapshotExportSummary {
             version: 8,
@@ -1328,10 +1511,21 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         writer: W,
     ) -> Result<(SnapshotExportSummary, W), StateError> {
+        let profile = self
+            .get_protocol_profile()?
+            .unwrap_or(ProtocolProfile::Spring);
+        self.export_to_v8_snapshot_writer_inner_for_profile(writer, profile)
+    }
+
+    fn export_to_v8_snapshot_writer_inner_for_profile<W: Write>(
+        &self,
+        writer: W,
+        profile: ProtocolProfile,
+    ) -> Result<(SnapshotExportSummary, W), StateError> {
         // Use a temporary seekable buffer? No: stream directly using two-pass count-then-write
         // per section so RAM stays strictly O(1) even for >1 GiB snapshots into .bin.gz!
         let mut sink = StreamingV8Sink::new(writer)?;
-        let (head_block_num, total_rows) = self.write_all_sections_streaming(&mut sink)?;
+        let (head_block_num, total_rows) = self.write_all_sections_streaming(&mut sink, profile)?;
         let (inner, bytes, sha, sections_written) = sink.finish()?;
         Ok((
             SnapshotExportSummary {
@@ -1369,6 +1563,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     fn write_all_sections_seekable<W: Write + Seek>(
         &self,
         sink: &mut SeekableV8Sink<W>,
+        profile: ProtocolProfile,
     ) -> Result<(Option<u32>, u64), StateError> {
         let mut total_rows = 1u64; // chain_snapshot_header written by SeekableV8Sink::new
 
@@ -1397,8 +1592,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         )?;
 
         // 5-7. global_property, protocol_state, dynamic_global_property
-        total_rows +=
-            self.write_singleton_slot_seekable(sink, SEC_GLOBAL_PROP, StorageSlot::GlobalProperty)?;
+        total_rows += self.write_global_property_seekable(sink, profile)?;
         total_rows += self.write_singleton_slot_seekable(
             sink,
             SEC_PROTOCOL_STATE,
@@ -1490,6 +1684,40 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.write_unknown_sections_seekable(sink)?;
 
         Ok((head_block_num, total_rows))
+    }
+
+    fn encode_global_property_for_export(
+        &self,
+        profile: ProtocolProfile,
+    ) -> Result<Vec<u8>, StateError> {
+        let Some(val) = self.get_slot(StorageSlot::GlobalProperty, &SINGLETON_KEY)? else {
+            return Err(StateError::Snapshot(format!(
+                "missing required singleton section '{SEC_GLOBAL_PROP}' for export"
+            )));
+        };
+        if profile == ProtocolProfile::UltraV1 {
+            let mut r = BinReader::new(&val);
+            let row = GlobalPropertyRow::decode(&mut r).map_err(|e| {
+                StateError::Snapshot(format!("decode stored {SEC_GLOBAL_PROP}: {e}"))
+            })?;
+            let ultra_veto_enabled = self.get_ultra_veto_enabled()?;
+            let mut w = BinWriter::new();
+            encode_ultra_global_property_row(&row, ultra_veto_enabled, &mut w)?;
+            Ok(w.into_bytes())
+        } else {
+            Ok(val)
+        }
+    }
+
+    fn write_global_property_seekable<W: Write + Seek>(
+        &self,
+        sink: &mut SeekableV8Sink<W>,
+        profile: ProtocolProfile,
+    ) -> Result<u64, StateError> {
+        let val = self.encode_global_property_for_export(profile)?;
+        let trail = self.trailing_for(SEC_GLOBAL_PROP)?;
+        sink.write_singleton(SEC_GLOBAL_PROP, &val, &trail)?;
+        Ok(1)
     }
 
     fn write_singleton_slot_seekable<W: Write + Seek>(
@@ -1851,6 +2079,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     fn write_all_sections_streaming<W: Write>(
         &self,
         sink: &mut StreamingV8Sink<W>,
+        profile: ProtocolProfile,
     ) -> Result<(Option<u32>, u64), StateError> {
         let mut total_rows = 1u64;
 
@@ -1876,11 +2105,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             StorageSlot::AccountRamCorrection,
         )?;
 
-        total_rows += self.write_singleton_slot_streaming(
-            sink,
-            SEC_GLOBAL_PROP,
-            StorageSlot::GlobalProperty,
-        )?;
+        total_rows += self.write_global_property_streaming(sink, profile)?;
         total_rows += self.write_singleton_slot_streaming(
             sink,
             SEC_PROTOCOL_STATE,
@@ -1972,6 +2197,17 @@ impl<B: FinalizedBackend> ChainState<B> {
         })?;
 
         Ok((head_block_num, total_rows))
+    }
+
+    fn write_global_property_streaming<W: Write>(
+        &self,
+        sink: &mut StreamingV8Sink<W>,
+        profile: ProtocolProfile,
+    ) -> Result<u64, StateError> {
+        let val = self.encode_global_property_for_export(profile)?;
+        let trail = self.trailing_for(SEC_GLOBAL_PROP)?;
+        sink.write_singleton(SEC_GLOBAL_PROP, &val, &trail)?;
+        Ok(1)
     }
 
     fn write_singleton_slot_streaming<W: Write>(

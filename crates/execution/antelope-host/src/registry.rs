@@ -57,6 +57,9 @@ pub enum ActivationGate {
     /// Wire `sysio` v1 runtime profile (`Wire-Network/wire-sysio@6508c9e8`).
     /// Never included in Spring's 197-entry table [`HOST_INTRINSICS`].
     WireSysioV1,
+    /// Ultra (`ProtocolProfile::UltraV1`) runtime profile.
+    /// Never included in Spring's 197-entry table [`HOST_INTRINSICS`].
+    UltraV1,
 }
 
 impl ActivationGate {

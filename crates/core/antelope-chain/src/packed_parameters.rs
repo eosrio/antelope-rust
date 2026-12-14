@@ -11,10 +11,12 @@ use antelope_state::types::ChainConfig;
 use super::{FeatureSet, state_err};
 
 const WIRE_PARAMS_COUNT: u32 = 19;
+const ULTRA_PARAMS_COUNT: u32 = 19;
 
 // Bind the field and its width together, for both reads and writes. These are
 // references into the local configuration, never into live consensus state.
 enum Field<'a> {
+    U8(&'a mut u8),
     U16(&'a mut u16),
     U32(&'a mut u32),
     U64(&'a mut u64),
@@ -23,6 +25,7 @@ enum Field<'a> {
 impl Field<'_> {
     fn encode(self, writer: &mut FcWriter) {
         match self {
+            Self::U8(v) => writer.write_u8(*v),
             Self::U16(v) => writer.write_u16(*v),
             Self::U32(v) => writer.write_u32(*v),
             Self::U64(v) => writer.write_u64(*v),
@@ -31,6 +34,7 @@ impl Field<'_> {
 
     fn decode(self, reader: &mut FcReader<'_>) -> Result<(), CodecError> {
         match self {
+            Self::U8(v) => *v = u8::fc_decode(reader)?,
             Self::U16(v) => *v = u16::fc_decode(reader)?,
             Self::U32(v) => *v = u32::fc_decode(reader)?,
             Self::U64(v) => *v = u64::fc_decode(reader)?,
@@ -44,7 +48,8 @@ struct Selection<'a, B: FinalizedBackend> {
     features: &'a FeatureSet,
     cfg: &'a mut ChainConfig,
     kv: Option<KvLimits>,
-    seen: [bool; WIRE_PARAMS_COUNT as usize],
+    ultra_veto_enabled: Option<u8>,
+    seen: [bool; ULTRA_PARAMS_COUNT as usize],
 }
 
 impl<'a, B: FinalizedBackend> Selection<'a, B> {
@@ -54,13 +59,14 @@ impl<'a, B: FinalizedBackend> Selection<'a, B> {
             features,
             cfg,
             kv: None,
-            seen: [false; WIRE_PARAMS_COUNT as usize],
+            ultra_veto_enabled: None,
+            seen: [false; ULTRA_PARAMS_COUNT as usize],
         }
     }
 
     fn select(&mut self, id: u32) -> Result<Field<'_>, HostError> {
-        use Field::{U16, U32, U64};
-        use ProtocolProfile::{Spring, WireSysioV1 as Wire};
+        use Field::{U8, U16, U32, U64};
+        use ProtocolProfile::{Spring, UltraV1 as Ultra, WireSysioV1 as Wire};
 
         let unknown = || HostError::Execution {
             reason: format!("unknown chain_config parameter id {id}"),
@@ -77,26 +83,40 @@ impl<'a, B: FinalizedBackend> Selection<'a, B> {
             (_, 0) => U64(&mut cfg.max_block_net_usage),
             (_, 1) => U32(&mut cfg.target_block_net_usage_pct),
             (_, 2) => U32(&mut cfg.max_transaction_net_usage),
-            (Spring, 3) => U32(&mut cfg.base_per_transaction_net_usage),
-            (Spring, 4) | (Wire, 3) => U32(&mut cfg.net_usage_leeway),
-            (Spring, 5) | (Wire, 4) => U32(&mut cfg.context_free_discount_net_usage_num),
-            (Spring, 6) | (Wire, 5) => U32(&mut cfg.context_free_discount_net_usage_den),
-            (Spring, 7) | (Wire, 6) => U32(&mut cfg.max_block_cpu_usage),
-            (Spring, 8) | (Wire, 7) => U32(&mut cfg.target_block_cpu_usage_pct),
-            (Spring, 9) | (Wire, 8) => U32(&mut cfg.max_transaction_cpu_usage),
-            (Spring, 10) | (Wire, 9) => U32(&mut cfg.min_transaction_cpu_usage),
-            (Spring, 11) | (Wire, 10) => U32(&mut cfg.max_transaction_lifetime),
-            (Spring, 12) => U32(&mut cfg.deferred_trx_expiration_window),
-            (Spring, 13) | (Wire, 11) => U32(&mut cfg.max_transaction_delay),
-            (Spring, 14) | (Wire, 12) => U32(&mut cfg.max_inline_action_size),
-            (Spring, 15) | (Wire, 13) => U16(&mut cfg.max_inline_action_depth),
-            (Spring, 16) | (Wire, 14) => U16(&mut cfg.max_authority_depth),
+            (Spring | Ultra, 3) => U32(&mut cfg.base_per_transaction_net_usage),
+            (Spring | Ultra, 4) | (Wire, 3) => U32(&mut cfg.net_usage_leeway),
+            (Spring | Ultra, 5) | (Wire, 4) => U32(&mut cfg.context_free_discount_net_usage_num),
+            (Spring | Ultra, 6) | (Wire, 5) => U32(&mut cfg.context_free_discount_net_usage_den),
+            (Spring | Ultra, 7) | (Wire, 6) => U32(&mut cfg.max_block_cpu_usage),
+            (Spring | Ultra, 8) | (Wire, 7) => U32(&mut cfg.target_block_cpu_usage_pct),
+            (Spring | Ultra, 9) | (Wire, 8) => U32(&mut cfg.max_transaction_cpu_usage),
+            (Spring | Ultra, 10) | (Wire, 9) => U32(&mut cfg.min_transaction_cpu_usage),
+            (Ultra, 11) => {
+                let veto = match &mut self.ultra_veto_enabled {
+                    Some(v) => v,
+                    slot @ None => {
+                        slot.insert(self.state.get_ultra_veto_enabled().map_err(state_err)?)
+                    }
+                };
+                U8(veto)
+            }
+            (Spring, 11) | (Wire, 10) | (Ultra, 12) => U32(&mut cfg.max_transaction_lifetime),
+            (Spring, 12) | (Ultra, 13) => U32(&mut cfg.deferred_trx_expiration_window),
+            (Spring, 13) | (Wire, 11) | (Ultra, 14) => U32(&mut cfg.max_transaction_delay),
+            (Spring, 14) | (Wire, 12) | (Ultra, 15) => U32(&mut cfg.max_inline_action_size),
+            (Spring, 15) | (Wire, 13) | (Ultra, 16) => U16(&mut cfg.max_inline_action_depth),
+            (Spring, 16) | (Wire, 14) | (Ultra, 17) => U16(&mut cfg.max_authority_depth),
             (Spring, 17) if !self.features.action_return_value_enabled() => {
                 return Err(HostError::Execution {
                     reason: "config id 17 requires ACTION_RETURN_VALUE protocol feature".into(),
                 });
             }
-            (Spring, 17) | (Wire, 15) => U32(&mut cfg.max_action_return_value_size),
+            (Ultra, 18) if !self.features.action_return_value_enabled() => {
+                return Err(HostError::Execution {
+                    reason: "unsupported_feature: config id 18 requires ACTION_RETURN_VALUE protocol feature".into(),
+                });
+            }
+            (Spring, 17) | (Wire, 15) | (Ultra, 18) => U32(&mut cfg.max_action_return_value_size),
             (Wire, 16..=18) => {
                 let kv = match &mut self.kv {
                     Some(kv) => kv,
@@ -155,13 +175,18 @@ pub(super) enum Layout {
     WireV0,
 }
 
+pub(super) struct AppliedParameters {
+    pub(super) wire_kv_limits: Option<KvLimits>,
+    pub(super) ultra_veto_enabled: Option<u8>,
+}
+
 pub(super) fn apply<B: FinalizedBackend>(
     state: &ChainState<B>,
     features: &FeatureSet,
     cfg: &mut ChainConfig,
     packed: &[u8],
     layout: Layout,
-) -> Result<Option<KvLimits>, HostError> {
+) -> Result<AppliedParameters, HostError> {
     let err = |e: CodecError| HostError::Execution {
         reason: format!("unpack chain_config parameter: {e}"),
     };
@@ -178,5 +203,8 @@ pub(super) fn apply<B: FinalizedBackend>(
         };
         selection.select(id)?.decode(&mut reader).map_err(err)?;
     }
-    Ok(selection.kv)
+    Ok(AppliedParameters {
+        wire_kv_limits: selection.kv,
+        ultra_veto_enabled: selection.ultra_veto_enabled,
+    })
 }

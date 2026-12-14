@@ -25,6 +25,7 @@ use crate::registry::{
     ALL_INTRINSIC_IDS, ActivationGate, HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT,
     IntrinsicCategory,
 };
+use crate::ultra_abi::{lookup_ultra_only_intrinsic, lookup_ultra_only_signature};
 
 // ============================================================================
 // Constants & Profile Selection
@@ -72,6 +73,8 @@ pub enum HostAbiProfile {
     Spring,
     /// Wire `sysio` v1 (`Wire-Network/wire-sysio@6508c9e8`, exact 115 genesis intrinsics).
     WireSysioV1,
+    /// Ultra (`ProtocolProfile::UltraV1`, 197 Spring intrinsics + 5 Ultra intrinsics).
+    UltraV1,
 }
 
 impl HostAbiProfile {
@@ -89,17 +92,19 @@ impl HostAbiProfile {
         match profile {
             ProtocolProfile::Spring => Self::Spring,
             ProtocolProfile::WireSysioV1 => Self::WireSysioV1,
+            ProtocolProfile::UltraV1 => Self::UltraV1,
         }
     }
 
     /// Returns a distinct single-byte namespace tag for compiled-module cache keys so
-    /// identical WASM bytecode can never alias across Spring and Wire ABI profiles.
+    /// identical WASM bytecode can never alias across Spring, Wire, and Ultra ABI profiles.
     #[inline]
     #[must_use]
     pub const fn cache_namespace_tag(self) -> u8 {
         match self {
             Self::Spring => 0,
             Self::WireSysioV1 => 1,
+            Self::UltraV1 => 2,
         }
     }
 
@@ -115,6 +120,13 @@ impl HostAbiProfile {
     #[must_use]
     pub const fn is_spring(self) -> bool {
         matches!(self, Self::Spring)
+    }
+
+    /// Returns `true` if this profile is [`HostAbiProfile::UltraV1`].
+    #[inline]
+    #[must_use]
+    pub const fn is_ultra_v1(self) -> bool {
+        matches!(self, Self::UltraV1)
     }
 }
 
@@ -1904,6 +1916,10 @@ pub fn lookup_profile_signature(profile: HostAbiProfile, name: &str) -> Option<&
             .iter()
             .find(|entry| entry.name == name),
         HostAbiProfile::WireSysioV1 => lookup_wire_genesis_intrinsic(name).map(|spec| &spec.sig),
+        HostAbiProfile::UltraV1 => SPRING_HOST_SIGNATURES
+            .iter()
+            .find(|entry| entry.name == name)
+            .or_else(|| lookup_ultra_only_signature(name)),
     }
 }
 
@@ -1911,8 +1927,8 @@ pub fn lookup_profile_signature(profile: HostAbiProfile, name: &str) -> Option<&
 ///
 /// Under [`HostAbiProfile::Spring`], only genesis intrinsics and intrinsics whose
 /// [`ActivationGate`] is explicitly listed in `active_spring_gates` are allowed (never
-/// defaulting to all 197 gates). Wire-only intrinsics are always rejected under Spring,
-/// and Spring-only intrinsics are always rejected under Wire.
+/// defaulting to all 197 gates). Wire-only and Ultra-only intrinsics are always rejected under
+/// Spring, and Spring-only/Ultra-only intrinsics are always rejected under Wire.
 #[must_use]
 pub fn is_profile_intrinsic_allowed(
     profile: HostAbiProfile,
@@ -1922,6 +1938,15 @@ pub fn is_profile_intrinsic_allowed(
     match profile {
         HostAbiProfile::WireSysioV1 => lookup_wire_genesis_intrinsic(name).is_some(),
         HostAbiProfile::Spring => {
+            let Some(meta) = HOST_INTRINSICS.iter().find(|h| h.name == name) else {
+                return false;
+            };
+            meta.gate == ActivationGate::Genesis || active_spring_gates.contains(&meta.gate)
+        }
+        HostAbiProfile::UltraV1 => {
+            if lookup_ultra_only_intrinsic(name).is_some() {
+                return true;
+            }
             let Some(meta) = HOST_INTRINSICS.iter().find(|h| h.name == name) else {
                 return false;
             };
@@ -2259,7 +2284,9 @@ pub fn validate_wasm_setcode_imports(
         HostAbiProfile::WireSysioV1 => {
             validate_wire_wasm_setcode_imports(wasm, max_section_elements)
         }
-        HostAbiProfile::Spring => Err(AbiImportError::SpringValidatorRequired),
+        HostAbiProfile::Spring | HostAbiProfile::UltraV1 => {
+            Err(AbiImportError::SpringValidatorRequired)
+        }
     }
 }
 

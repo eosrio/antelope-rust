@@ -2034,16 +2034,22 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         replace_existing: bool,
     ) -> Result<(), HostError> {
         let _ = self.action_ctx("send_deferred")?;
-        let trx = Transaction::fc_decode(&mut FcReader::new(serialized_trx)).map_err(|e| {
-            HostError::Execution {
-                reason: format!("send_deferred failed to unpack transaction: {e}"),
-            }
-        })?;
         if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
             return Err(HostError::UnknownIntrinsic {
                 symbol: "send_deferred".to_owned(),
             });
         }
+        // Ultra `DISABLE_DEFERRED` (ord 14): immediately abort with `4050000` BEFORE unpacking `data`.
+        if self.tx.features.ultra_disable_deferred_enabled() {
+            return Err(HostError::UltraDisallowedDeferredIntrinsic {
+                reason: "send_deferred is disabled".to_owned(),
+            });
+        }
+        let trx = Transaction::fc_decode(&mut FcReader::new(serialized_trx)).map_err(|e| {
+            HostError::Execution {
+                reason: format!("send_deferred failed to unpack transaction: {e}"),
+            }
+        })?;
         if self.tx.features.disable_deferred_trxs_stage1_enabled() {
             return Ok(());
         }
@@ -2056,6 +2062,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
             return Err(HostError::UnknownIntrinsic {
                 symbol: "cancel_deferred".to_owned(),
+            });
+        }
+        // Ultra `DISABLE_DEFERRED` (ord 14): immediately abort with `4050000`.
+        if self.tx.features.ultra_disable_deferred_enabled() {
+            return Err(HostError::UltraDisallowedDeferredIntrinsic {
+                reason: "cancel_deferred is disabled".to_owned(),
             });
         }
         if self.tx.features.disable_deferred_trxs_stage1_enabled() {
@@ -2261,21 +2273,31 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
-            return packed_parameters::get_wire_v0(
-                self.state,
-                self.tx.features,
-                &mut gp.configuration,
-            );
+        match self.tx.features.profile() {
+            antelope_primitives::ProtocolProfile::WireSysioV1 => {
+                packed_parameters::get_wire_v0(self.state, self.tx.features, &mut gp.configuration)
+            }
+            antelope_primitives::ProtocolProfile::UltraV1 => {
+                let veto = self.state.get_ultra_veto_enabled().map_err(state_err)?;
+                crate::ultra::encode_ultra_blockchain_parameters_v0(&gp.configuration, veto)
+                    .map_err(|e| HostError::Execution {
+                        reason: e.to_string(),
+                    })
+            }
+            antelope_primitives::ProtocolProfile::Spring => {
+                encode_blockchain_parameters_v0(&gp.configuration).map_err(|e| {
+                    HostError::Execution {
+                        reason: e.to_string(),
+                    }
+                })
+            }
         }
-        encode_blockchain_parameters_v0(&gp.configuration).map_err(|e| HostError::Execution {
-            reason: e.to_string(),
-        })
     }
 
     fn set_blockchain_parameters_packed(&mut self, packed: &[u8]) -> Result<(), HostError> {
         self.require_writable("set_blockchain_parameters_packed")?;
-        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
+        let profile = self.tx.features.profile();
+        if profile == antelope_primitives::ProtocolProfile::WireSysioV1 {
             return self.apply_packed_parameters(packed, packed_parameters::Layout::WireV0);
         }
         let mut gp = self
@@ -2286,6 +2308,36 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "global_property_object missing".into(),
             })?;
         let mut next_cfg = gp.configuration;
+        if profile == antelope_primitives::ProtocolProfile::UltraV1 {
+            let mut next_veto = self.state.get_ultra_veto_enabled().map_err(state_err)?;
+            crate::ultra::apply_ultra_blockchain_parameters_v0(
+                &mut next_cfg,
+                &mut next_veto,
+                packed,
+                self.tx.block_num,
+            )
+            .map_err(|e| HostError::Execution {
+                reason: e.to_string(),
+            })?;
+            // Whole-struct setter auto-adjusts CPU/NET ratios before `validate()`.
+            crate::ultra::make_proportional_block_resources(&mut next_cfg, self.tx.block_num)
+                .map_err(|e| HostError::Execution {
+                    reason: e.to_string(),
+                })?;
+            crate::state_adapter::validate_chain_config_v0_for_profile(
+                &next_cfg,
+                self.tx.block_num,
+                profile,
+            )
+            .map_err(|e| HostError::Execution {
+                reason: e.to_string(),
+            })?;
+            gp.configuration = next_cfg;
+            self.state
+                .put_ultra_veto_enabled(next_veto)
+                .map_err(state_err)?;
+            return self.state.put_global_property(&gp).map_err(state_err);
+        }
         apply_blockchain_parameters_v0(&mut next_cfg, packed, self.tx.block_num).map_err(|e| {
             HostError::Execution {
                 reason: e.to_string(),
@@ -2315,6 +2367,46 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             &mut gp.configuration,
             packed_parameter_ids,
         )
+    }
+
+    fn get_account_ram_usage(&self, account: Name) -> Result<i64, HostError> {
+        let usage = self
+            .state
+            .get_resource_usage(account.as_u64())
+            .map_err(state_err)?
+            .ok_or_else(|| HostError::Database {
+                reason: format!("resource_usage_object not found for {account}"),
+            })?;
+        i64::try_from(usage.ram_usage).map_err(|_| HostError::Execution {
+            reason: format!("ram_usage overflow for account {account}"),
+        })
+    }
+
+    fn get_account_power_usage(&self, account: Name) -> Result<i64, HostError> {
+        crate::ultra::compute_ultra_account_power_usage(self.state, account)
+    }
+
+    fn set_tx_ranking_algorithm(&mut self, algo: u32) -> Result<(), HostError> {
+        if self.frame.read_only {
+            return Err(HostError::Execution {
+                reason: "set_tx_ranking_algorithm not allowed in a readonly transaction".to_owned(),
+            });
+        }
+        let current = self
+            .state
+            .get_ultra_tx_ranking_algorithm()
+            .map_err(state_err)?;
+        if current == algo {
+            return Ok(());
+        }
+        if algo >= 2 {
+            return Err(HostError::UltraTxQueueRanking {
+                reason: "Unknown ranking algorithm specified".to_owned(),
+            });
+        }
+        self.state
+            .put_ultra_tx_ranking_algorithm(algo)
+            .map_err(state_err)
     }
 
     fn set_parameters_packed(&mut self, packed_parameters: &[u8]) -> Result<(), HostError> {
@@ -3973,7 +4065,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        let wire_kv_limits = packed_parameters::apply(
+        let applied = packed_parameters::apply(
             self.state,
             self.tx.features,
             &mut gp.configuration,
@@ -3988,12 +4080,15 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         .map_err(|e| HostError::Execution {
             reason: e.to_string(),
         })?;
-        if let Some(limits) = wire_kv_limits {
+        if let Some(limits) = applied.wire_kv_limits {
             limits.validate().map_err(kv_err)?;
             self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
             if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
                 ctx.update_limits(limits).map_err(kv_err)?;
             }
+        }
+        if let Some(veto) = applied.ultra_veto_enabled {
+            self.state.put_ultra_veto_enabled(veto).map_err(state_err)?;
         }
         self.state.put_global_property(&gp).map_err(state_err)
     }

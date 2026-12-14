@@ -1,0 +1,21 @@
+# Ultra Testnet — public consensus chain specification
+
+[network]
+name = "ultra-testnet"
+chain_id = "7fc56be645bb76ab9d747b53089f132dcb7681db06f0852cfa03eaf6f7ac80e9"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+profile = "ultra_v1"
+key_types = ["K1", "R1", "WA", "BLS"]
+custom_intrinsics = []
+custom_features = []

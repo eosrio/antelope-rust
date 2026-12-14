@@ -1747,6 +1747,9 @@ fn print_shadow_summary(report: &ShadowReport) {
 /// see [`crate::exec_stack`]); the `antelope-node` binary provides one, and a smaller
 /// thread is reported with a warning once the snapshot's `wasm_config` is known.
 pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
+    if cfg.spec.extensions.profile.is_ultra() {
+        bail!("{}", crate::node_runtime::ULTRA_PR1_STATEFUL_DISABLED_ERROR);
+    }
     cfg.spec.require_spring_profile()?;
     let (_tx, rx, sig_handle) = spawn_shutdown_signal_listener();
     let res = run_shadow_tuned(cfg, ShadowRuntimeTuning::default(), rx).await;
@@ -1759,6 +1762,9 @@ pub(crate) async fn run_shadow_tuned(
     tuning: ShadowRuntimeTuning,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ShadowReport> {
+    if cfg.spec.extensions.profile.is_ultra() {
+        bail!("{}", crate::node_runtime::ULTRA_PR1_STATEFUL_DISABLED_ERROR);
+    }
     cfg.spec.require_spring_profile()?;
     cfg.spec.validate().context("invalid chain specification")?;
     anyhow::ensure!(

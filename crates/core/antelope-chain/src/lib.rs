@@ -19,6 +19,7 @@ pub mod ship;
 pub mod state_adapter;
 pub mod subjective_billing;
 pub mod trx;
+pub mod ultra;
 
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
@@ -48,7 +49,7 @@ pub use features::{
     ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX,
     ALCOR_MLDSA_VERIFY_FEATURE_ID, FeatureError, FeatureRecognitionStatus, FeatureSet,
     MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID,
-    WireProtocolFeature, alcor_mldsa_verify_feature_digest,
+    UltraProtocolFeature, WireProtocolFeature, alcor_mldsa_verify_feature_digest,
 };
 pub use filter_lists::{
     DEFAULT_GREYLIST_LIMIT, FilterListError, FilterListViolation, MAX_GREYLIST_LIMIT,
@@ -102,9 +103,10 @@ pub use state_adapter::{
     state_pubkey_to_wire, sync_resource_limits_block_parameters, try_wire_pubkey_to_state,
     update_elastic_limit, update_producers_authority, update_producers_authority_for,
     usage_accumulator_add, usage_accumulator_average, validate_chain_config_v0,
-    validate_chain_config_v1, validate_referenced_accounts, validate_transaction_cpu_net_limits,
-    validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
-    verify_account_ram_usage_with_pending, wire_pubkey_to_state,
+    validate_chain_config_v0_for_profile, validate_chain_config_v1, validate_referenced_accounts,
+    validate_transaction_cpu_net_limits, validate_transaction_expiration,
+    validate_transaction_tapos, verify_account_ram_usage, verify_account_ram_usage_with_pending,
+    wire_pubkey_to_state,
 };
 pub use subjective_billing::{
     DEFAULT_DISABLE_SUBJECTIVE_API_BILLING, DEFAULT_DISABLE_SUBJECTIVE_BILLING,

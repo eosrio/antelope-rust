@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{
     ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX, ChainInfoSnapshot, ProtocolFeature,
-    WireProtocolFeature, alcor_mldsa_verify_feature_digest, state_pubkey_to_wire,
+    UltraProtocolFeature, WireProtocolFeature, alcor_mldsa_verify_feature_digest,
+    state_pubkey_to_wire,
 };
 use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
@@ -1040,6 +1041,16 @@ pub fn query_consensus_parameters_for_profile<B: FinalizedBackend>(
                 .collect()
         })
         .unwrap_or_default();
+    if profile == ProtocolProfile::UltraV1 {
+        let is_ultra_active =
+            |feature: UltraProtocolFeature| activated.contains(&feature.default_digest());
+        return Ok(ConsensusParameters {
+            chain_config: gp.configuration,
+            action_return_value_active: is_ultra_active(UltraProtocolFeature::ActionReturnValue),
+            wasm_config: is_ultra_active(UltraProtocolFeature::ConfigurableWasmLimits)
+                .then_some(gp.wasm_configuration),
+        });
+    }
     let is_active = |feature: ProtocolFeature| activated.contains(&feature.default_digest());
     Ok(ConsensusParameters {
         chain_config: gp.configuration,
@@ -1099,6 +1110,25 @@ pub fn query_activated_protocol_features_for_profile<B: FinalizedBackend>(
             let (description_digest, dependencies, specification) = match profile {
                 ProtocolProfile::WireSysioV1 => {
                     if let Some(builtin) = WireProtocolFeature::from_default_digest(&digest) {
+                        let deps = builtin
+                            .dependencies()
+                            .iter()
+                            .map(|d| d.default_digest())
+                            .collect();
+                        (
+                            builtin.description_digest(),
+                            deps,
+                            vec![(
+                                "builtin_feature_codename".to_owned(),
+                                builtin.codename().to_owned(),
+                            )],
+                        )
+                    } else {
+                        (Checksum256::ZERO, Vec::new(), Vec::new())
+                    }
+                }
+                ProtocolProfile::UltraV1 => {
+                    if let Some(builtin) = UltraProtocolFeature::from_default_digest(&digest) {
                         let deps = builtin
                             .dependencies()
                             .iter()

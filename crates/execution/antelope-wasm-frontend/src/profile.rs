@@ -20,7 +20,7 @@ use crate::signatures::{
 };
 use crate::validator::{
     decode_mvp_module_unchecked_host, encode_mvp_module, validate_legacy_module,
-    validate_module_with_external_import_check,
+    validate_module_with_external_import_check, validate_ultra_module,
 };
 
 /// Consensus execution profile identifier carried on `setcode` and `code_object`.
@@ -657,6 +657,45 @@ impl WasmFrontend {
             config,
             whitelisted_intrinsics,
             custom_intrinsics,
+        )?;
+        self.rewrite(&validated)
+    }
+
+    /// Validates raw contract WASM under the Ultra (`ProtocolProfile::UltraV1`) host ABI
+    /// (197 Spring intrinsics + 5 Ultra intrinsics, exact signature & whitelist enforcement).
+    pub fn validate_ultra(
+        &self,
+        profile_id: ProfileId,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+    ) -> Result<ValidatedModule, FrontendError> {
+        if !profile_id.is_legacy() {
+            return Err(FrontendError::UnsupportedProfile(profile_id));
+        }
+        validate_ultra_module(code_hash, wasm, mode, config, whitelisted_intrinsics)
+    }
+
+    /// Validates and rewrites a raw contract WASM binary under the Ultra (`ProtocolProfile::UltraV1`)
+    /// host ABI into engine-ready MVP WebAssembly.
+    pub fn validate_and_rewrite_ultra(
+        &self,
+        profile_id: ProfileId,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+    ) -> Result<RewrittenModule, FrontendError> {
+        let validated = self.validate_ultra(
+            profile_id,
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
         )?;
         self.rewrite(&validated)
     }

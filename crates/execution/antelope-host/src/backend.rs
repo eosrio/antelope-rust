@@ -52,6 +52,24 @@ pub enum HostError {
     /// Contract failed `eosio_assert_code`.
     #[error("assertion failure with error code: {code}")]
     AssertionCode { code: u64 },
+    /// Contract called `eosio_assert_code` / `eosio_assert_code_name_what_message` with a
+    /// reserved system error code (`>= 10^19`, exception code `3050011`).
+    #[error("eosio_assert_code called with reserved error code: {code}")]
+    RestrictedErrorCode { code: u64 },
+    /// Contract failed Ultra `eosio_assert_code_name_what_message` (exception type `3050015`).
+    #[error("assertion failure with message: {message}")]
+    AssertionCodeNameWhatMessage {
+        error_code: u64,
+        name: String,
+        what: String,
+        message: String,
+    },
+    /// Ultra `set_tx_ranking_algorithm` rejected an unknown algorithm (`>= 2`, code `4010000`).
+    #[error("{reason}")]
+    UltraTxQueueRanking { reason: String },
+    /// Ultra `send_deferred` / `cancel_deferred` blocked by `DISABLE_DEFERRED` (code `4050000`).
+    #[error("{reason}")]
+    UltraDisallowedDeferredIntrinsic { reason: String },
     /// Contract called `env.abort()`.
     #[error("abort() called")]
     AbortCalled,
@@ -528,6 +546,32 @@ pub trait HostBackend {
     fn set_finalizers(&mut self, _format: u64, _packed: &[u8]) -> Result<(), HostError> {
         Err(HostError::UnimplementedIntrinsic {
             name: "set_finalizers",
+        })
+    }
+
+    // =========================================================================
+    // Ultra (`ProtocolProfile::UltraV1`) Privileged Resource & Ranking API
+    // =========================================================================
+
+    /// Reads `resource_usage_object.ram_usage` for `account` (`env.get_account_ram_usage`).
+    fn get_account_ram_usage(&self, _account: Name) -> Result<i64, HostError> {
+        Err(HostError::UnimplementedIntrinsic {
+            name: "get_account_ram_usage",
+        })
+    }
+
+    /// Computes account CPU/power `used` (or `-1` when unlimited) (`env.get_account_power_usage`).
+    fn get_account_power_usage(&self, _account: Name) -> Result<i64, HostError> {
+        Err(HostError::UnimplementedIntrinsic {
+            name: "get_account_power_usage",
+        })
+    }
+
+    /// Updates Ultra's `resource_limits_config_object.tx_ranking_algorithm` (`0` or `1`)
+    /// inside the active transaction undo session (`env.set_tx_ranking_algorithm`).
+    fn set_tx_ranking_algorithm(&mut self, _algo: u32) -> Result<(), HostError> {
+        Err(HostError::UnimplementedIntrinsic {
+            name: "set_tx_ranking_algorithm",
         })
     }
 

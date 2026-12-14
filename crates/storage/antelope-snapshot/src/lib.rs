@@ -18,7 +18,7 @@ pub mod stream;
 pub mod wire_v1;
 pub mod writer;
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, ProtocolProfile};
 use antelope_state::ChainbaseTable;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -26,7 +26,8 @@ use thiserror::Error;
 pub use comparator::{
     CanonicalSnapshotSummary, CompareOptions, RowDiff, RowDiffKind, SectionDiff, SectionSummary,
     SnapshotDiffReport, TrailingBytesNotice, UnknownSectionDiff, UnknownSectionSummary,
-    V8SnapshotComparator, compare_snapshots, summarize_snapshot,
+    V8SnapshotComparator, compare_snapshots, compare_snapshots_for_profile, summarize_snapshot,
+    summarize_snapshot_for_profile,
 };
 pub use stream::{
     OwnedSnapshotSource, SnapshotAuthority, SnapshotKeyWeight, SnapshotPermissionRow,
@@ -321,13 +322,32 @@ impl Default for LogicalNormalizationOptions {
 /// Decodes the consensus `chain_id` from a Spring v8 `eosio::chain::global_property_object`
 /// section payload.
 pub fn decode_global_property_chain_id(payload: &[u8]) -> Result<Checksum256, SnapshotError> {
+    decode_global_property_chain_id_for_profile(ProtocolProfile::Spring, payload)
+}
+
+/// Decodes the consensus `chain_id` from a v8 `eosio::chain::global_property_object`
+/// section payload using the profile-specific `chain_config` layout (`Spring` = 72B,
+/// `UltraV1` = 73B with inline `ultra_veto_enabled`).
+pub fn decode_global_property_chain_id_for_profile(
+    profile: ProtocolProfile,
+    payload: &[u8],
+) -> Result<Checksum256, SnapshotError> {
     let mut r = hyperion_snapshot::BinReader::new(payload);
-    let gp = hyperion_snapshot::types::GlobalPropertyRow::decode(&mut r).map_err(|e| {
-        SnapshotError::MalformedSection {
-            section: SnapshotSection::GlobalProperty.section_name().to_owned(),
-            detail: e.to_string(),
-        }
-    })?;
+    let gp = if profile == ProtocolProfile::UltraV1 {
+        antelope_state::decode_ultra_global_property_row(&mut r)
+            .map(|(row, _)| row)
+            .map_err(|e| SnapshotError::MalformedSection {
+                section: SnapshotSection::GlobalProperty.section_name().to_owned(),
+                detail: e.to_string(),
+            })?
+    } else {
+        hyperion_snapshot::types::GlobalPropertyRow::decode(&mut r).map_err(|e| {
+            SnapshotError::MalformedSection {
+                section: SnapshotSection::GlobalProperty.section_name().to_owned(),
+                detail: e.to_string(),
+            }
+        })?
+    };
     Ok(Checksum256::from_bytes(gp.chain_id))
 }
 

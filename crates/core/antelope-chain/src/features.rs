@@ -584,6 +584,302 @@ impl WireProtocolFeature {
     }
 }
 
+/// Exhaustive enumeration of all 27 builtin protocol features in Ultra (`ProtocolProfile::UltraV1`).
+///
+/// - Ordinals `0..=12` match Spring verbatim.
+/// - Ordinals `13..=15` and `26` are the 4 Ultra-specific protocol features.
+/// - Ordinal `18` is skipped/reserved.
+/// - Ordinals `16..=17`, `19..=25`, `27` are the 10 post-ordinal-12 standard Antelope features
+///   shifted to Ultra ordinals (producing Ultra-specific consensus feature digests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum UltraProtocolFeature {
+    PreactivateFeature = 0,
+    OnlyLinkToExistingPermission = 1,
+    ReplaceDeferred = 2,
+    NoDuplicateDeferredId = 3,
+    FixLinkauthRestriction = 4,
+    DisallowEmptyProducerSchedule = 5,
+    RestrictActionToSelf = 6,
+    OnlyBillFirstAuthorizer = 7,
+    ForwardSetcode = 8,
+    GetSender = 9,
+    RamRestrictions = 10,
+    WebauthnKey = 11,
+    WtmsigBlockSignatures = 12,
+    /// Ultra-specific (ordinal 13): idempotently whitelists `eosio_assert_code_name_what_message`.
+    AssertCodeNameWhatMessage = 13,
+    /// Ultra-specific (ordinal 14): single-stage deferred transaction disabling (`4050000`/`4050001`/`4050002`).
+    DisableDeferred = 14,
+    /// Ultra-specific (ordinal 15): enables failed-transaction billing (`eosio::billing.cfg`).
+    BillFailedTransactions = 15,
+    ActionReturnValue = 16,
+    BlockchainParameters = 17,
+    // Ordinal 18 is reserved/unused on Ultra.
+    GetCodeHash = 19,
+    ConfigurableWasmLimits = 20,
+    CryptoPrimitives = 21,
+    GetBlockNum = 22,
+    BlsPrimitives = 23,
+    DisableDeferredTrxsStage1 = 24,
+    DisableDeferredTrxsStage2 = 25,
+    /// Ultra-specific (ordinal 26): separates receipt raw CPU/NET from unified power billing.
+    SeparateUsageBilling = 26,
+    Savanna = 27,
+}
+
+/// The 21 standard Antelope prerequisite features required by Ultra's `SAVANNA` (ordinal 27)
+/// — excludes the 4 Ultra-specific features (`13`, `14`, `15`, `26`).
+const ULTRA_SAVANNA_DEPS: [UltraProtocolFeature; 21] = [
+    UltraProtocolFeature::OnlyLinkToExistingPermission,
+    UltraProtocolFeature::ReplaceDeferred,
+    UltraProtocolFeature::NoDuplicateDeferredId,
+    UltraProtocolFeature::FixLinkauthRestriction,
+    UltraProtocolFeature::DisallowEmptyProducerSchedule,
+    UltraProtocolFeature::RestrictActionToSelf,
+    UltraProtocolFeature::OnlyBillFirstAuthorizer,
+    UltraProtocolFeature::ForwardSetcode,
+    UltraProtocolFeature::GetSender,
+    UltraProtocolFeature::RamRestrictions,
+    UltraProtocolFeature::WebauthnKey,
+    UltraProtocolFeature::WtmsigBlockSignatures,
+    UltraProtocolFeature::ActionReturnValue,
+    UltraProtocolFeature::BlockchainParameters,
+    UltraProtocolFeature::GetCodeHash,
+    UltraProtocolFeature::ConfigurableWasmLimits,
+    UltraProtocolFeature::CryptoPrimitives,
+    UltraProtocolFeature::GetBlockNum,
+    UltraProtocolFeature::BlsPrimitives,
+    UltraProtocolFeature::DisableDeferredTrxsStage1,
+    UltraProtocolFeature::DisableDeferredTrxsStage2,
+];
+
+impl UltraProtocolFeature {
+    /// All 27 Ultra builtin protocol features in ascending numeric ordinal order.
+    pub const ALL: [Self; 27] = [
+        Self::PreactivateFeature,
+        Self::OnlyLinkToExistingPermission,
+        Self::ReplaceDeferred,
+        Self::NoDuplicateDeferredId,
+        Self::FixLinkauthRestriction,
+        Self::DisallowEmptyProducerSchedule,
+        Self::RestrictActionToSelf,
+        Self::OnlyBillFirstAuthorizer,
+        Self::ForwardSetcode,
+        Self::GetSender,
+        Self::RamRestrictions,
+        Self::WebauthnKey,
+        Self::WtmsigBlockSignatures,
+        Self::AssertCodeNameWhatMessage,
+        Self::DisableDeferred,
+        Self::BillFailedTransactions,
+        Self::ActionReturnValue,
+        Self::BlockchainParameters,
+        Self::GetCodeHash,
+        Self::ConfigurableWasmLimits,
+        Self::CryptoPrimitives,
+        Self::GetBlockNum,
+        Self::BlsPrimitives,
+        Self::DisableDeferredTrxsStage1,
+        Self::DisableDeferredTrxsStage2,
+        Self::SeparateUsageBilling,
+        Self::Savanna,
+    ];
+
+    /// Returns the Ultra consensus numeric ordinal (`0..=17`, `19..=27`; `18` is reserved).
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        self as u32
+    }
+
+    /// Returns the exact uppercase codename string for this Ultra protocol feature.
+    #[must_use]
+    pub const fn codename(self) -> &'static str {
+        match self {
+            Self::PreactivateFeature => "PREACTIVATE_FEATURE",
+            Self::OnlyLinkToExistingPermission => "ONLY_LINK_TO_EXISTING_PERMISSION",
+            Self::ReplaceDeferred => "REPLACE_DEFERRED",
+            Self::NoDuplicateDeferredId => "NO_DUPLICATE_DEFERRED_ID",
+            Self::FixLinkauthRestriction => "FIX_LINKAUTH_RESTRICTION",
+            Self::DisallowEmptyProducerSchedule => "DISALLOW_EMPTY_PRODUCER_SCHEDULE",
+            Self::RestrictActionToSelf => "RESTRICT_ACTION_TO_SELF",
+            Self::OnlyBillFirstAuthorizer => "ONLY_BILL_FIRST_AUTHORIZER",
+            Self::ForwardSetcode => "FORWARD_SETCODE",
+            Self::GetSender => "GET_SENDER",
+            Self::RamRestrictions => "RAM_RESTRICTIONS",
+            Self::WebauthnKey => "WEBAUTHN_KEY",
+            Self::WtmsigBlockSignatures => "WTMSIG_BLOCK_SIGNATURES",
+            Self::AssertCodeNameWhatMessage => "ASSERT_CODE_NAME_WHAT_MESSAGE",
+            Self::DisableDeferred => "DISABLE_DEFERRED",
+            Self::BillFailedTransactions => "BILL_FAILED_TRANSACTIONS",
+            Self::ActionReturnValue => "ACTION_RETURN_VALUE",
+            Self::BlockchainParameters => "BLOCKCHAIN_PARAMETERS",
+            Self::GetCodeHash => "GET_CODE_HASH",
+            Self::ConfigurableWasmLimits => "CONFIGURABLE_WASM_LIMITS2",
+            Self::CryptoPrimitives => "CRYPTO_PRIMITIVES",
+            Self::GetBlockNum => "GET_BLOCK_NUM",
+            Self::BlsPrimitives => "BLS_PRIMITIVES2",
+            Self::DisableDeferredTrxsStage1 => "DISABLE_DEFERRED_TRXS_STAGE_1",
+            Self::DisableDeferredTrxsStage2 => "DISABLE_DEFERRED_TRXS_STAGE_2",
+            Self::SeparateUsageBilling => "SEPARATE_USAGE_BILLING",
+            Self::Savanna => "SAVANNA",
+        }
+    }
+
+    /// Parses an Ultra protocol-feature codename into an [`UltraProtocolFeature`].
+    #[must_use]
+    pub fn from_codename(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.codename() == name)
+    }
+
+    /// Looks up an Ultra builtin feature by numeric ordinal (`18` returns `None`).
+    #[must_use]
+    pub fn from_id(id: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// Returns the direct builtin dependencies enforced before activating `self`.
+    #[must_use]
+    pub const fn dependencies(self) -> &'static [Self] {
+        match self {
+            Self::NoDuplicateDeferredId => &[Self::ReplaceDeferred],
+            Self::DisableDeferredTrxsStage2 => &[Self::DisableDeferredTrxsStage1],
+            Self::Savanna => &ULTRA_SAVANNA_DEPS,
+            _ => &[],
+        }
+    }
+
+    /// Spring WASM intrinsic mask bits added when this Ultra builtin activates (zero if none;
+    /// note `AssertCodeNameWhatMessage` adds `eosio_assert_code_name_what_message` idempotently).
+    #[must_use]
+    pub const fn wasm_mask_bit(self) -> u32 {
+        use antelope_wasm_frontend::{
+            FEAT_ACTION_RETURN_VALUE, FEAT_BLOCKCHAIN_PARAMETERS, FEAT_BLS_PRIMITIVES,
+            FEAT_CONFIGURABLE_WASM_LIMITS, FEAT_CRYPTO_PRIMITIVES, FEAT_GET_BLOCK_NUM,
+            FEAT_GET_CODE_HASH, FEAT_GET_SENDER, FEAT_PREACTIVATE, FEAT_SAVANNA,
+            FEAT_WTMSIG_BLOCK_SIGNATURES,
+        };
+        match self {
+            Self::PreactivateFeature => FEAT_PREACTIVATE,
+            Self::GetSender => FEAT_GET_SENDER,
+            Self::WtmsigBlockSignatures => FEAT_WTMSIG_BLOCK_SIGNATURES,
+            Self::ActionReturnValue => FEAT_ACTION_RETURN_VALUE,
+            Self::ConfigurableWasmLimits => FEAT_CONFIGURABLE_WASM_LIMITS,
+            Self::BlockchainParameters => FEAT_BLOCKCHAIN_PARAMETERS,
+            Self::GetCodeHash => FEAT_GET_CODE_HASH,
+            Self::GetBlockNum => FEAT_GET_BLOCK_NUM,
+            Self::CryptoPrimitives => FEAT_CRYPTO_PRIMITIVES,
+            Self::BlsPrimitives => FEAT_BLS_PRIMITIVES,
+            Self::Savanna => FEAT_SAVANNA,
+            _ => 0,
+        }
+    }
+
+    /// Returns the exact 32-byte Ultra `description_digest` for this protocol feature.
+    #[must_use]
+    pub fn description_digest(self) -> Checksum256 {
+        let hex = match self {
+            Self::PreactivateFeature => {
+                "64fe7df32e9b86be2b296b3f81dfd527f84e82b98e363bc97e40bc7a83733310"
+            }
+            Self::OnlyLinkToExistingPermission => {
+                "f3c3d91c4603cde2397268bfed4e662465293aab10cd9416db0d442b8cec2949"
+            }
+            Self::ReplaceDeferred => {
+                "9908b3f8413c8474ab2a6be149d3f4f6d0421d37886033f27d4759c47a26d944"
+            }
+            Self::NoDuplicateDeferredId => {
+                "45967387ee92da70171efd9fefd1ca8061b5efe6f124d269cd2468b47f1575a0"
+            }
+            Self::FixLinkauthRestriction => {
+                "a98241c83511dc86c857221b9372b4aa7cea3aaebc567a48604e1d3db3557050"
+            }
+            Self::DisallowEmptyProducerSchedule => {
+                "2853617cec3eabd41881eb48882e6fc5e81a0db917d375057864b3befbe29acd"
+            }
+            Self::RestrictActionToSelf => {
+                "e71b6712188391994c78d8c722c1d42c477cf091e5601b5cf1befd05721a57f3"
+            }
+            Self::OnlyBillFirstAuthorizer => {
+                "2f1f13e291c79da5a2bbad259ed7c1f2d34f697ea460b14b565ac33b063b73e2"
+            }
+            Self::ForwardSetcode => {
+                "898082c59f921d0042e581f00a59d5ceb8be6f1d9c7a45b6f07c0e26eaee0222"
+            }
+            Self::GetSender => "1eab748b95a2e6f4d7cb42065bdee5566af8efddf01a55a0a8d831b823f8828a",
+            Self::RamRestrictions => {
+                "1812fdb5096fd854a4958eb9d53b43219d114de0e858ce00255bd46569ad2c68"
+            }
+            Self::WebauthnKey => "927fdf78c51e77a899f2db938249fb1f8bb38f4e43d9c1f75b190492080cbc34",
+            Self::WtmsigBlockSignatures => {
+                "ab76031cad7a457f4fd5f5fca97a3f03b8a635278e0416f77dcc91eb99a48e10"
+            }
+            Self::AssertCodeNameWhatMessage => {
+                "86f62fe597c7ddb18e14477bb2429eb1ee6c296a47bf8f7240aff6944166ff6c"
+            }
+            Self::DisableDeferred => {
+                "086466d278efe08d9be42a547a2bb8e93b9f3092befbd2042683cad6d17805dd"
+            }
+            Self::BillFailedTransactions => {
+                "f0053bba76d93f1e5434c1cf87fa45f9e3f2e0dd0074f9183a5ac8a33b601dde"
+            }
+            Self::ActionReturnValue => {
+                "69b064c5178e2738e144ed6caa9349a3995370d78db29e494b3126ebd9111966"
+            }
+            Self::BlockchainParameters => {
+                "70787548dcea1a2c52c913a37f74ce99e6caae79110d7ca7b859936a0075b314"
+            }
+            Self::GetCodeHash => "d2596697fed14a0840013647b99045022ae6a885089f35a7e78da7a43ad76ed4",
+            Self::ConfigurableWasmLimits => {
+                "8139e99247b87f18ef7eae99f07f00ea3adf39ed53f4d2da3f44e6aa0bfd7c62"
+            }
+            Self::CryptoPrimitives => {
+                "68d6405cb8df3de95bd834ebb408196578500a9f818ff62ccc68f60b932f7d82"
+            }
+            Self::GetBlockNum => "e5d7992006e628a38c5e6c28dd55ff5e57ea682079bf41fef9b3cced0f46b491",
+            Self::BlsPrimitives => {
+                "c0cce5bcd8ea19a28d9e12eafda65ebe6d0e0177e280d4f20c7ad66dcd9e011b"
+            }
+            Self::DisableDeferredTrxsStage1 => {
+                "440c3efaaab212c387ce967c574dc813851cf8332d041beb418dfaf55facd5a9"
+            }
+            Self::DisableDeferredTrxsStage2 => {
+                "a857eeb932774c511a40efb30346ec01bfb7796916b54c3c69fe7e5fb70d5cba"
+            }
+            Self::SeparateUsageBilling => {
+                "7b3fd53e675e5bb9b73a9249ac63d93011ed9cfa83100f455b577423c33bd04d"
+            }
+            Self::Savanna => "01a8bebb4922c38293a8909668f7d00ba4a21a455c69719ad7dcc33ea1e631c0",
+        };
+        hex.parse()
+            .expect("hardcoded Ultra description_digest is valid hex")
+    }
+
+    /// Computes the exact Ultra consensus feature digest using the Ultra ordinal.
+    #[must_use]
+    pub fn default_digest(self) -> Checksum256 {
+        let mut dep_digests = BTreeSet::new();
+        for &dep in self.dependencies() {
+            dep_digests.insert(dep.default_digest());
+        }
+        compute_builtin_feature_digest(&self.description_digest(), &dep_digests, self.id())
+    }
+
+    /// Looks up an Ultra builtin protocol feature by its default `feature_digest`.
+    #[must_use]
+    pub fn from_default_digest(digest: &Checksum256) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|f| f.default_digest() == *digest)
+    }
+
+    /// Returns `true` iff Ultra requires prior `preactivate_feature` before header activation.
+    #[must_use]
+    pub const fn preactivation_required(self) -> bool {
+        !matches!(self, Self::PreactivateFeature)
+    }
+}
+
 /// Custom (non-builtin) protocol feature specification registered on a [`FeatureSet`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CustomFeatureSpec {
@@ -610,6 +906,8 @@ pub struct FeatureSet {
     activated: BTreeMap<ProtocolFeature, u32>,
     #[serde(default)]
     wire_activated: BTreeMap<WireProtocolFeature, u32>,
+    #[serde(default)]
+    ultra_activated: BTreeMap<UltraProtocolFeature, u32>,
     activated_digests: BTreeSet<Checksum256>,
     #[serde(default)]
     activated_digest_blocks: BTreeMap<Checksum256, u32>,
@@ -642,6 +940,26 @@ impl FeatureSet {
     #[must_use]
     pub fn wire_empty() -> Self {
         Self::for_profile(ProtocolProfile::WireSysioV1)
+    }
+
+    /// Creates an empty Ultra (`ultra_v1`) feature set with zero activated features.
+    #[must_use]
+    pub fn ultra_empty() -> Self {
+        Self::for_profile(ProtocolProfile::UltraV1)
+    }
+
+    /// Creates an Ultra (`ultra_v1`) feature set with all 27 builtin Ultra features active as of
+    /// `activation_block`.
+    #[must_use]
+    pub fn all_ultra_active(activation_block: u32) -> Self {
+        let mut set = Self::ultra_empty();
+        for feature in UltraProtocolFeature::ALL {
+            let digest = feature.default_digest();
+            set.ultra_activated.insert(feature, activation_block);
+            set.activated_digests.insert(digest);
+            set.activated_digest_blocks.insert(digest, activation_block);
+        }
+        set
     }
 
     /// Creates a feature set configured from `spec.extensions.profile` and (on Spring)
@@ -741,6 +1059,33 @@ impl FeatureSet {
         Ok(())
     }
 
+    /// Activates an Ultra builtin `feature` at `block_num` under the `UltraV1` profile.
+    pub fn activate_ultra(
+        &mut self,
+        feature: UltraProtocolFeature,
+        block_num: u32,
+    ) -> Result<(), FeatureError> {
+        let digest = feature.default_digest();
+        if self.profile != ProtocolProfile::UltraV1 {
+            return Err(FeatureError::Unrecognized(digest));
+        }
+        if self.ultra_activated.contains_key(&feature) || self.activated_digests.contains(&digest) {
+            return Err(FeatureError::DigestAlreadyActivated(digest));
+        }
+        for &dep in feature.dependencies() {
+            if !self.is_ultra_activated(dep) {
+                return Err(FeatureError::MissingDigestDependency {
+                    digest,
+                    dependency: dep.default_digest(),
+                });
+            }
+        }
+        self.ultra_activated.insert(feature, block_num);
+        self.activated_digests.insert(digest);
+        self.activated_digest_blocks.insert(digest, block_num);
+        Ok(())
+    }
+
     /// Registers a chain-specific fork feature (from `ChainSpec::extensions.custom_features`).
     ///
     /// When [`ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE`] (`"alcor_mldsa_verify"`) is enabled on a
@@ -829,6 +1174,7 @@ impl FeatureSet {
             ProtocolProfile::WireSysioV1 => {
                 WireProtocolFeature::from_default_digest(digest).is_some()
             }
+            ProtocolProfile::UltraV1 => UltraProtocolFeature::from_default_digest(digest).is_some(),
         }
     }
 
@@ -855,6 +1201,15 @@ impl FeatureSet {
                         .collect()
                 })
                 .unwrap_or_default(),
+            ProtocolProfile::UltraV1 => UltraProtocolFeature::from_default_digest(digest)
+                .map(|builtin| {
+                    builtin
+                        .dependencies()
+                        .iter()
+                        .map(|dep| dep.default_digest())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -870,6 +1225,8 @@ impl FeatureSet {
                 .is_none_or(ProtocolFeature::preactivation_required),
             ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
                 .is_none_or(WireProtocolFeature::preactivation_required),
+            ProtocolProfile::UltraV1 => UltraProtocolFeature::from_default_digest(digest)
+                .is_none_or(UltraProtocolFeature::preactivation_required),
         }
     }
 
@@ -881,6 +1238,7 @@ impl FeatureSet {
     pub fn fix_linkauth_restriction_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::FixLinkauthRestriction)
+            || self.is_ultra_activated(UltraProtocolFeature::FixLinkauthRestriction)
     }
 
     /// Returns `true` iff delayed/deferred transactions are disallowed (Spring's
@@ -891,6 +1249,31 @@ impl FeatureSet {
     pub fn disable_deferred_trxs_stage1_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
+            || self.is_ultra_activated(UltraProtocolFeature::DisableDeferredTrxsStage1)
+    }
+
+    /// Returns `true` iff Ultra's single-stage `DISABLE_DEFERRED` feature (ordinal 14) is active.
+    #[must_use]
+    pub fn ultra_disable_deferred_enabled(&self) -> bool {
+        self.is_ultra_activated(UltraProtocolFeature::DisableDeferred)
+    }
+
+    /// Returns `true` iff Ultra's `ASSERT_CODE_NAME_WHAT_MESSAGE` feature (ordinal 13) is active.
+    #[must_use]
+    pub fn ultra_assert_code_name_what_message_enabled(&self) -> bool {
+        self.is_ultra_activated(UltraProtocolFeature::AssertCodeNameWhatMessage)
+    }
+
+    /// Returns `true` iff Ultra's `BILL_FAILED_TRANSACTIONS` feature (ordinal 15) is active.
+    #[must_use]
+    pub fn ultra_bill_failed_transactions_enabled(&self) -> bool {
+        self.is_ultra_activated(UltraProtocolFeature::BillFailedTransactions)
+    }
+
+    /// Returns `true` iff Ultra's `SEPARATE_USAGE_BILLING` feature (ordinal 26) is active.
+    #[must_use]
+    pub fn ultra_separate_usage_billing_enabled(&self) -> bool {
+        self.is_ultra_activated(UltraProtocolFeature::SeparateUsageBilling)
     }
 
     /// Returns `true` iff implicit `onblock` (and deferred generation contexts) use zeroed
@@ -901,6 +1284,7 @@ impl FeatureSet {
     pub fn no_duplicate_deferred_id_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::NoDuplicateDeferredId)
+            || self.is_ultra_activated(UltraProtocolFeature::NoDuplicateDeferredId)
     }
 
     /// Returns `true` iff transaction resource billing bills only the first authorizer rather
@@ -910,15 +1294,17 @@ impl FeatureSet {
     pub fn only_bill_first_authorizer_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::OnlyBillFirstAuthorizer)
+            || self.is_ultra_activated(UltraProtocolFeature::OnlyBillFirstAuthorizer)
     }
 
     /// Returns `true` iff `act_digest` includes `action_return_value` and the return-size
-    /// parameter is enabled (Spring id 17 behind `ACTION_RETURN_VALUE`; Wire id 15 from
-    /// genesis: `apply_context.cpp:131`, `action.hpp:111-114`, `chain_config.cpp:50-52`).
+    /// parameter is enabled (Spring id 17 behind `ACTION_RETURN_VALUE`; Ultra id 18 behind Ultra
+    /// `ACTION_RETURN_VALUE`; Wire id 15 from genesis).
     #[must_use]
     pub fn action_return_value_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::ActionReturnValue)
+            || self.is_ultra_activated(UltraProtocolFeature::ActionReturnValue)
     }
 
     /// Returns `true` iff post-action `RAM_RESTRICTIONS` are enforced (unprivileged contracts
@@ -928,13 +1314,16 @@ impl FeatureSet {
     pub fn ram_restrictions_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::RamRestrictions)
+            || self.is_ultra_activated(UltraProtocolFeature::RamRestrictions)
     }
 
-    /// Returns `true` iff Savanna finality is active (Spring's `SAVANNA` protocol feature,
-    /// baked in from block 1 on `WireSysioV1`: `block_state.cpp:110-140`).
+    /// Returns `true` iff Savanna finality is active (Spring's `SAVANNA`, Ultra's shifted
+    /// `SAVANNA`, or baked in from block 1 on `WireSysioV1`).
     #[must_use]
     pub fn savanna_enabled(&self) -> bool {
-        self.profile == ProtocolProfile::WireSysioV1 || self.is_activated(ProtocolFeature::Savanna)
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::Savanna)
+            || self.is_ultra_activated(UltraProtocolFeature::Savanna)
     }
 
     /// Returns `true` iff all-self deferred/inline action authorization checks are strictly
@@ -943,6 +1332,7 @@ impl FeatureSet {
     pub fn restrict_action_to_self_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::RestrictActionToSelf)
+            || self.is_ultra_activated(UltraProtocolFeature::RestrictActionToSelf)
     }
 
     /// Returns `true` iff pre-`REPLACE_DEFERRED` legacy RAM-correction bug workarounds are
@@ -951,6 +1341,7 @@ impl FeatureSet {
     pub fn replace_deferred_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::ReplaceDeferred)
+            || self.is_ultra_activated(UltraProtocolFeature::ReplaceDeferred)
     }
 
     /// Returns `true` iff `<system>::setcode` forwards execution to the system contract's WASM
@@ -960,6 +1351,7 @@ impl FeatureSet {
     pub fn forward_setcode_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::ForwardSetcode)
+            || self.is_ultra_activated(UltraProtocolFeature::ForwardSetcode)
     }
 
     /// Returns `true` iff `set_proposed_producers*` rejects empty producer schedules (Spring's
@@ -969,6 +1361,7 @@ impl FeatureSet {
     pub fn disallow_empty_producer_schedule_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::DisallowEmptyProducerSchedule)
+            || self.is_ultra_activated(UltraProtocolFeature::DisallowEmptyProducerSchedule)
     }
 
     /// Returns `true` iff configurable WASM limits (`global_property_object::wasm_configuration`)
@@ -978,6 +1371,7 @@ impl FeatureSet {
     pub fn configurable_wasm_limits_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::ConfigurableWasmLimits)
+            || self.is_ultra_activated(UltraProtocolFeature::ConfigurableWasmLimits)
     }
 
     /// Returns `true` iff `EM` and `ED` public key types are allowed in authority storage
@@ -1120,6 +1514,12 @@ impl FeatureSet {
                         // Wire `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
                         (true, 0)
                     }
+                    ProtocolProfile::UltraV1 => {
+                        if UltraProtocolFeature::from_default_digest(digest).is_none() {
+                            return FeatureRecognitionStatus::Unrecognized;
+                        }
+                        (true, 0)
+                    }
                 }
             };
 
@@ -1230,6 +1630,20 @@ impl FeatureSet {
             .flatten()
     }
 
+    /// Returns `true` if Ultra builtin `feature` is currently activated (always `false` under Spring/Wire).
+    #[must_use]
+    pub fn is_ultra_activated(&self, feature: UltraProtocolFeature) -> bool {
+        self.profile == ProtocolProfile::UltraV1 && self.ultra_activated.contains_key(&feature)
+    }
+
+    /// Returns the block height at which Ultra builtin `feature` was activated, if any.
+    #[must_use]
+    pub fn ultra_activation_block(&self, feature: UltraProtocolFeature) -> Option<u32> {
+        (self.profile == ProtocolProfile::UltraV1)
+            .then(|| self.ultra_activated.get(&feature).copied())
+            .flatten()
+    }
+
     /// Returns the recorded activation block height for `digest`, if known.
     #[must_use]
     pub fn digest_activation_block(&self, digest: &Checksum256) -> Option<u32> {
@@ -1241,6 +1655,8 @@ impl FeatureSet {
                 .and_then(|builtin| self.activated.get(&builtin).copied()),
             ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
                 .and_then(|builtin| self.wire_activated.get(&builtin).copied()),
+            ProtocolProfile::UltraV1 => UltraProtocolFeature::from_default_digest(digest)
+                .and_then(|builtin| self.ultra_activated.get(&builtin).copied()),
         }
     }
 
@@ -1307,6 +1723,11 @@ impl FeatureSet {
                     self.wire_activated.entry(builtin).or_insert(block_num);
                 }
             }
+            ProtocolProfile::UltraV1 => {
+                if let Some(builtin) = UltraProtocolFeature::from_default_digest(&digest) {
+                    self.ultra_activated.entry(builtin).or_insert(block_num);
+                }
+            }
         }
     }
 
@@ -1321,6 +1742,8 @@ impl FeatureSet {
                 .is_some_and(|builtin| self.activated.contains_key(&builtin)),
             ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
                 .is_some_and(|builtin| self.wire_activated.contains_key(&builtin)),
+            ProtocolProfile::UltraV1 => UltraProtocolFeature::from_default_digest(digest)
+                .is_some_and(|builtin| self.ultra_activated.contains_key(&builtin)),
         }
     }
 
@@ -1330,6 +1753,7 @@ impl FeatureSet {
         match self.profile {
             ProtocolProfile::Spring => self.activated.len(),
             ProtocolProfile::WireSysioV1 => self.wire_activated.len(),
+            ProtocolProfile::UltraV1 => self.ultra_activated.len(),
         }
     }
 }

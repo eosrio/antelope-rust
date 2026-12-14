@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, ProtocolProfile};
 use hyperion_snapshot::types::{
     BlockStateDataV8, DynamicGlobalPropertyRow, GlobalPropertyRow, ProtocolStateRow,
     ResourceLimitsConfigRow, ResourceLimitsStateRow,
@@ -314,7 +314,16 @@ pub fn summarize_snapshot<'a>(
     source: impl Into<SnapshotSource<'a>>,
     options: CompareOptions,
 ) -> Result<CanonicalSnapshotSummary, SnapshotError> {
-    let pass1 = run_pass1(source.into(), options)?;
+    summarize_snapshot_for_profile(source, options, ProtocolProfile::Spring)
+}
+
+/// Summarizes a single v8 snapshot under an explicit [`ProtocolProfile`] (`Spring` or `UltraV1`).
+pub fn summarize_snapshot_for_profile<'a>(
+    source: impl Into<SnapshotSource<'a>>,
+    options: CompareOptions,
+    profile: ProtocolProfile,
+) -> Result<CanonicalSnapshotSummary, SnapshotError> {
+    let pass1 = run_pass1(source.into(), options, profile)?;
     Ok(pass1.summary)
 }
 
@@ -326,13 +335,23 @@ pub fn compare_snapshots<'a, 'b>(
     rhs: impl Into<SnapshotSource<'b>>,
     options: CompareOptions,
 ) -> Result<SnapshotDiffReport, SnapshotError> {
+    compare_snapshots_for_profile(lhs, rhs, options, ProtocolProfile::Spring)
+}
+
+/// Compares two v8 snapshots under an explicit [`ProtocolProfile`] (`Spring` or `UltraV1`).
+pub fn compare_snapshots_for_profile<'a, 'b>(
+    lhs: impl Into<SnapshotSource<'a>>,
+    rhs: impl Into<SnapshotSource<'b>>,
+    options: CompareOptions,
+    profile: ProtocolProfile,
+) -> Result<SnapshotDiffReport, SnapshotError> {
     let lhs_src = lhs.into();
     let rhs_src = rhs.into();
 
     // Pass 1: Stream LHS completely and drop its reader/buffers before streaming RHS,
     // keeping peak memory strictly 1x instead of 2x.
-    let lhs_p1 = run_pass1(lhs_src, options)?;
-    let rhs_p1 = run_pass1(rhs_src, options)?;
+    let lhs_p1 = run_pass1(lhs_src, options, profile)?;
+    let rhs_p1 = run_pass1(rhs_src, options, profile)?;
 
     let mut sections_matched = 1usize; // ChainSnapshotHeader matched (both validated as V8)
     let mut diffs = Vec::new();
@@ -559,7 +578,7 @@ fn is_singleton_section(section: SnapshotSection) -> bool {
 #[derive(Default)]
 struct SingletonPayloads {
     block_state: Option<(BlockStateDataV8, Vec<u8>)>,
-    global_property: Option<(GlobalPropertyRow, Vec<u8>)>,
+    global_property: Option<(GlobalPropertyRow, Option<u8>, Vec<u8>)>,
     protocol_state: Option<(ProtocolStateRow, Vec<u8>)>,
     dynamic_global_property: Option<(DynamicGlobalPropertyRow, Vec<u8>)>,
     resource_limits_state: Option<(ResourceLimitsStateRow, Vec<u8>)>,
@@ -576,6 +595,7 @@ struct Pass1State {
 fn run_pass1(
     source: SnapshotSource<'_>,
     options: CompareOptions,
+    profile: ProtocolProfile,
 ) -> Result<Pass1State, SnapshotError> {
     let mut reader = SnapshotFrameReader::open(source, options.compute_raw_sha256)?;
     let version = reader.version();
@@ -658,6 +678,7 @@ fn run_pass1(
                     &mut block_num,
                     &mut block_id,
                     options,
+                    profile,
                 )?;
                 if let Some((t_len, t_hash)) = trailing_opt {
                     acc.record_trailing_bytes(t_len, t_hash);
@@ -762,6 +783,7 @@ fn run_pass1(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_singleton_into(
     section: SnapshotSection,
     payload: &[u8],
@@ -770,6 +792,7 @@ fn decode_singleton_into(
     block_num: &mut u32,
     block_id: &mut Option<Checksum256>,
     options: CompareOptions,
+    profile: ProtocolProfile,
 ) -> Result<Option<(u64, [u8; 32])>, SnapshotError> {
     let mut r = BinReader::new(payload);
     let mut w = BinWriter::new();
@@ -800,15 +823,32 @@ fn decode_singleton_into(
             Ok(trailing_meta)
         }
         SnapshotSection::GlobalProperty => {
-            let v =
-                GlobalPropertyRow::decode(&mut r).map_err(|e| SnapshotError::MalformedSection {
-                    section: section.section_name().to_owned(),
-                    detail: e.to_string(),
+            let (v, ultra_veto) = if profile == ProtocolProfile::UltraV1 {
+                let (row, veto) = antelope_state::decode_ultra_global_property_row(&mut r)
+                    .map_err(|e| SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: e.to_string(),
+                    })?;
+                antelope_state::encode_ultra_global_property_row(&row, veto, &mut w).map_err(
+                    |e| SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: e.to_string(),
+                    },
+                )?;
+                (row, Some(veto))
+            } else {
+                let row = GlobalPropertyRow::decode(&mut r).map_err(|e| {
+                    SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: e.to_string(),
+                    }
                 })?;
-            v.encode(&mut w);
+                row.encode(&mut w);
+                (row, None)
+            };
             let trailing = capture_trailing_slice(section, payload, r.position(), options)?;
             let trailing_meta = trailing_digest(&trailing);
-            out.global_property = Some((v, trailing));
+            out.global_property = Some((v, ultra_veto, trailing));
             acc.record_row(section, b"singleton", w.as_slice());
             Ok(trailing_meta)
         }
@@ -1769,11 +1809,14 @@ fn diff_singleton_section(
             }
         }
         SnapshotSection::GlobalProperty => {
-            if let (Some((l, lt)), Some((r, rt))) = (&lhs.global_property, &rhs.global_property) {
-                (
-                    diff_global_property_field(l, r),
-                    Some((lt.as_slice(), rt.as_slice())),
-                )
+            if let (Some((l, lv, lt)), Some((r, rv, rt))) =
+                (&lhs.global_property, &rhs.global_property)
+            {
+                let field_diff = diff_global_property_field(l, r).or_else(|| {
+                    (lv != rv)
+                        .then(|| format!("ultra_veto_enabled differs: lhs={lv:?} vs rhs={rv:?}"))
+                });
+                (field_diff, Some((lt.as_slice(), rt.as_slice())))
             } else {
                 (Some("global_property missing".to_owned()), None)
             }

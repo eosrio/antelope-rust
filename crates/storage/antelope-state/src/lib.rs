@@ -95,12 +95,13 @@ pub use reversible::{
 };
 pub use snapshot_io::{
     DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES, SnapshotExportSummary, SnapshotInput, SnapshotLoadOptions,
-    SnapshotLoadSummary,
+    SnapshotLoadSummary, decode_ultra_global_property_row, encode_ultra_global_property_row,
 };
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
     KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY,
-    META_SNAPSHOT_LOADING_KEY, META_WIRE_KV_LIMITS_KEY, OrderedTableDiff, SecondaryIndexRecord,
+    META_PROTOCOL_PROFILE_KEY, META_SNAPSHOT_LOADING_KEY, META_ULTRA_TX_RANKING_ALGORITHM_KEY,
+    META_ULTRA_VETO_ENABLED_KEY, META_WIRE_KV_LIMITS_KEY, OrderedTableDiff, SecondaryIndexRecord,
     StackRamDeltas, StateUndoSession,
 };
 pub use store::{

@@ -837,6 +837,53 @@ pub fn lookup_modern_crypto_v2_host_signature(
         .find(|s| s.module == module && s.name == name)
 }
 
+/// Exact WebAssembly MVP type signatures for Ultra (`ProtocolProfile::UltraV1`) `env.*`
+/// host intrinsics.
+///
+/// Strictly excluded from [`ENV_HOST_SIGNATURES`] (exact 197 Spring intrinsics) and
+/// [`lookup_host_signature`] so [`crate::LegacyProfile`] `(0, 0)` stays untouched.
+pub const ULTRA_ENV_HOST_SIGNATURES: [HostFnSignature; 5] = [
+    env_sig("get_account_ram_usage", &[I64, I32], &[], FEAT_GENESIS),
+    env_sig("get_account_power_usage", &[I64, I32], &[], FEAT_GENESIS),
+    env_sig("set_tx_ranking_algorithm", &[I32], &[], FEAT_GENESIS),
+    env_sig(
+        "string_to_public_key",
+        &[I32, I32, I32, I32],
+        &[I32],
+        FEAT_GENESIS,
+    ),
+    env_sig(
+        "eosio_assert_code_name_what_message",
+        &[I32, I64, I32, I32, I32],
+        &[],
+        FEAT_GENESIS,
+    ),
+];
+
+/// Exact names of the 5 Ultra host intrinsics whitelisted at Ultra genesis.
+pub const ULTRA_GENESIS_INTRINSIC_NAMES: [&str; 5] = [
+    "get_account_ram_usage",
+    "get_account_power_usage",
+    "set_tx_ranking_algorithm",
+    "string_to_public_key",
+    "eosio_assert_code_name_what_message",
+];
+
+/// Looks up one of the 5 Ultra (`ProtocolProfile::UltraV1`) host function signatures.
+#[must_use]
+pub fn lookup_ultra_host_signature(module: &str, name: &str) -> Option<&'static HostFnSignature> {
+    if module != "env" {
+        return None;
+    }
+    ULTRA_ENV_HOST_SIGNATURES.iter().find(|s| s.name == name)
+}
+
+/// Returns `true` iff `name` is one of the 5 Ultra-only host intrinsics.
+#[must_use]
+pub fn is_ultra_intrinsic(name: &str) -> bool {
+    ULTRA_ENV_HOST_SIGNATURES.iter().any(|s| s.name == name)
+}
+
 /// Looks up a registered Spring legacy `(0, 0)` host function signature by `(module, name)`.
 ///
 /// Strictly excludes Modern Profile `(0, 1)` extension intrinsics so Legacy Profile `(0, 0)`

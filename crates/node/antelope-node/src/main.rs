@@ -2216,6 +2216,12 @@ async fn run_light_client(args: LightClientArgs) -> Result<()> {
 fn load_spring_spec(path: &std::path::Path) -> Result<ChainSpec> {
     let spec = ChainSpec::from_toml_file(path)
         .with_context(|| format!("failed to load chain spec from {}", path.display()))?;
+    if spec.extensions.profile.is_ultra() {
+        anyhow::bail!(
+            "{}",
+            antelope_node::node_runtime::ULTRA_PR1_STATEFUL_DISABLED_ERROR
+        );
+    }
     spec.require_spring_profile()?;
     Ok(spec)
 }
@@ -2230,9 +2236,14 @@ fn run_scaffold(cli: Cli) -> Result<()> {
         .with_context(|| format!("failed to load chain spec from {}", chain_spec.display()))?;
 
     if !spec.extensions.profile.is_spring() {
+        let msg = if spec.extensions.profile.is_ultra() {
+            antelope_node::node_runtime::ULTRA_PR1_STATEFUL_DISABLED_ERROR
+        } else {
+            "Wire supports only --validate-only here; use blocks inspect or blocks sync"
+        };
         anyhow::ensure!(
             cli.validate_only && cli.snapshot.is_none() && cli.mode == NodeMode::Validate,
-            "Wire supports only --validate-only here; use blocks inspect or blocks sync"
+            "{msg}"
         );
         println!(
             "antelope-node: network={} chain_id={} profile={:?} system_account={} (spec only)",

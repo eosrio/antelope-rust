@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Bound, Deref, DerefMut};
 use std::path::Path;
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, ProtocolProfile};
 use hyperion_snapshot::types::{
     AccountMetadataRow, AccountRamCorrectionRow, AccountRow, BlockStateDataV8, BlockSummaryRow,
     CodeRow, DynamicGlobalPropertyRow, GeneratedTransactionRow, GlobalPropertyRow,
@@ -67,6 +67,28 @@ pub const META_SNAPSHOT_LOADING_KEY: &[u8] = b"snap_loading:v1";
 ///
 /// Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
 pub const META_WIRE_KV_LIMITS_KEY: &[u8] = b"wire_kv_limits:v1";
+
+/// Persisted [`ProtocolProfile`] identity tag (`"spring"`, `"wire_sysio_v1"`, `"ultra_v1"`)
+/// stored in [`StorageSlot::SnapshotMeta`].
+///
+/// Refuses reopening a persistent state DB under a mismatched protocol profile instead of
+/// inferring profile from parameter counts or schema coincidences. Outside `trail:` / `unk:`
+/// so Spring v8 snapshot exports ignore it completely.
+pub const META_PROTOCOL_PROFILE_KEY: &[u8] = b"protocol_profile:v1";
+
+/// Ultra `chain_config_v0::ultra_veto_enabled` (`u8`, default `1`) stored in
+/// [`StorageSlot::SnapshotMeta`] inside the active undo/transaction session so transactional
+/// rollbacks and snapshot exports preserve it alongside `global_property_object`.
+///
+/// Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
+pub const META_ULTRA_VETO_ENABLED_KEY: &[u8] = b"ultra_veto_enabled:v1";
+
+/// Ultra `resource_limits_config_object::tx_ranking_algorithm` (`u32` LE, default `0`) stored
+/// in [`StorageSlot::SnapshotMeta`] inside the active undo/transaction session so aborted
+/// `set_tx_ranking_algorithm` calls roll back cleanly.
+///
+/// Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
+pub const META_ULTRA_TX_RANKING_ALGORITHM_KEY: &[u8] = b"ultra_tx_ranking_algo:v1";
 
 /// Atomic finalized state checkpoint committed in the same backend transaction as
 /// `StorageSlot::BlockState` and all 25 chainbase tables.
@@ -3762,6 +3784,161 @@ impl<B: FinalizedBackend> ChainState<B> {
             StorageSlot::SnapshotMeta,
             META_WIRE_KV_LIMITS_KEY.to_vec(),
             raw,
+        )
+    }
+
+    /// Reads the persisted [`ProtocolProfile`] identity tag from the finalized backend directly.
+    pub fn backend_protocol_profile(&self) -> Result<Option<ProtocolProfile>, StateError> {
+        let Some(raw) = self
+            .backend
+            .get(StorageSlot::SnapshotMeta, META_PROTOCOL_PROFILE_KEY)?
+        else {
+            return Ok(None);
+        };
+        let tag = std::str::from_utf8(&raw).map_err(|_| {
+            StateError::InvalidOperation("corrupt protocol_profile metadata: non-UTF-8".to_owned())
+        })?;
+        ProtocolProfile::from_tag(tag).map(Some).ok_or_else(|| {
+            StateError::InvalidOperation(format!("unknown protocol_profile metadata tag '{tag}'"))
+        })
+    }
+
+    /// Reads the merged (`live_overlay ∪ backend`) [`ProtocolProfile`] identity tag, if set.
+    pub fn get_protocol_profile(&self) -> Result<Option<ProtocolProfile>, StateError> {
+        let Some(raw) = self.get_slot(StorageSlot::SnapshotMeta, META_PROTOCOL_PROFILE_KEY)? else {
+            return Ok(None);
+        };
+        let tag = std::str::from_utf8(&raw).map_err(|_| {
+            StateError::InvalidOperation("corrupt protocol_profile metadata: non-UTF-8".to_owned())
+        })?;
+        ProtocolProfile::from_tag(tag).map(Some).ok_or_else(|| {
+            StateError::InvalidOperation(format!("unknown protocol_profile metadata tag '{tag}'"))
+        })
+    }
+
+    /// Writes the [`ProtocolProfile`] identity tag into [`StorageSlot::SnapshotMeta`] inside the
+    /// active overlay/undo session.
+    pub fn put_protocol_profile(&mut self, profile: ProtocolProfile) -> Result<(), StateError> {
+        self.put_slot(
+            StorageSlot::SnapshotMeta,
+            META_PROTOCOL_PROFILE_KEY.to_vec(),
+            profile.as_tag().as_bytes().to_vec(),
+        )
+    }
+
+    /// Binds an empty persistent state store to `expected`, or verifies that an existing store
+    /// matches `expected` — refusing to reopen a state DB created under a different
+    /// [`ProtocolProfile`].
+    ///
+    /// - If `META_PROTOCOL_PROFILE_KEY` is already persisted and differs from `expected`, returns
+    ///   an explicit error without modifying the store.
+    /// - If `META_PROTOCOL_PROFILE_KEY` is absent on a populated legacy store (has
+    ///   `META_CHECKPOINT_KEY` or `GlobalProperty`), only `ProtocolProfile::Spring` (without
+    ///   `META_WIRE_KV_LIMITS_KEY`) is permitted to backfill the tag; opening an unlabeled
+    ///   populated DB under `WireSysioV1` or `UltraV1` fails closed.
+    /// - If the store is empty (or backfilling a legacy Spring store), durably persists
+    ///   `META_PROTOCOL_PROFILE_KEY` to the finalized backend.
+    pub fn bind_or_verify_protocol_profile(
+        &mut self,
+        expected: ProtocolProfile,
+    ) -> Result<(), StateError> {
+        if let Some(existing) = self.get_protocol_profile()? {
+            if existing != expected {
+                return Err(StateError::InvalidOperation(format!(
+                    "state DB protocol profile mismatch: store was created with '{}' ({existing:?}), refusing to reopen under '{}' ({expected:?})",
+                    existing.as_tag(),
+                    expected.as_tag()
+                )));
+            }
+            return Ok(());
+        }
+
+        let has_wire_kv_meta = self
+            .get_slot(StorageSlot::SnapshotMeta, META_WIRE_KV_LIMITS_KEY)?
+            .is_some();
+        let has_existing_state = self
+            .get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?
+            .is_some()
+            || self
+                .get_slot(StorageSlot::GlobalProperty, &SINGLETON_KEY)?
+                .is_some();
+
+        if has_existing_state {
+            if has_wire_kv_meta && expected != ProtocolProfile::WireSysioV1 {
+                return Err(StateError::InvalidOperation(format!(
+                    "state DB protocol profile mismatch: store contains wire_sysio_v1 metadata, refusing to reopen under '{}' ({expected:?})",
+                    expected.as_tag()
+                )));
+            }
+            if !has_wire_kv_meta && expected != ProtocolProfile::Spring {
+                return Err(StateError::InvalidOperation(format!(
+                    "state DB protocol profile mismatch: existing store has no '{}' profile identity tag, refusing to reopen under '{}' ({expected:?})",
+                    expected.as_tag(),
+                    expected.as_tag()
+                )));
+            }
+        }
+
+        self.backend.apply_batch(
+            &[StorageWriteOp::Put {
+                slot: StorageSlot::SnapshotMeta,
+                key: META_PROTOCOL_PROFILE_KEY.to_vec(),
+                value: expected.as_tag().as_bytes().to_vec(),
+            }],
+            Some(DurabilityMode::Durable),
+        )
+    }
+
+    /// Reads Ultra's `chain_config_v0::ultra_veto_enabled` (`u8`, default `1`).
+    pub fn get_ultra_veto_enabled(&self) -> Result<u8, StateError> {
+        let Some(raw) = self.get_slot(StorageSlot::SnapshotMeta, META_ULTRA_VETO_ENABLED_KEY)?
+        else {
+            return Ok(1);
+        };
+        if raw.len() != 1 {
+            return Err(StateError::InvalidOperation(format!(
+                "corrupt ultra_veto_enabled metadata: expected 1 byte, got {}",
+                raw.len()
+            )));
+        }
+        Ok(raw[0])
+    }
+
+    /// Writes Ultra's `chain_config_v0::ultra_veto_enabled` inside the active undo/transaction
+    /// session.
+    pub fn put_ultra_veto_enabled(&mut self, value: u8) -> Result<(), StateError> {
+        self.put_slot(
+            StorageSlot::SnapshotMeta,
+            META_ULTRA_VETO_ENABLED_KEY.to_vec(),
+            vec![value],
+        )
+    }
+
+    /// Reads Ultra's `resource_limits_config_object::tx_ranking_algorithm` (`u32`, default `0`).
+    pub fn get_ultra_tx_ranking_algorithm(&self) -> Result<u32, StateError> {
+        let Some(raw) = self.get_slot(
+            StorageSlot::SnapshotMeta,
+            META_ULTRA_TX_RANKING_ALGORITHM_KEY,
+        )?
+        else {
+            return Ok(0);
+        };
+        if raw.len() != 4 {
+            return Err(StateError::InvalidOperation(format!(
+                "corrupt ultra_tx_ranking_algo metadata: expected 4 bytes, got {}",
+                raw.len()
+            )));
+        }
+        Ok(u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes")))
+    }
+
+    /// Writes Ultra's `resource_limits_config_object::tx_ranking_algorithm` inside the active
+    /// undo/transaction session so aborted transactions roll back cleanly.
+    pub fn put_ultra_tx_ranking_algorithm(&mut self, algo: u32) -> Result<(), StateError> {
+        self.put_slot(
+            StorageSlot::SnapshotMeta,
+            META_ULTRA_TX_RANKING_ALGORITHM_KEY.to_vec(),
+            algo.to_le_bytes().to_vec(),
         )
     }
 
