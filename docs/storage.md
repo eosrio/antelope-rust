@@ -337,7 +337,9 @@ antelope-node blocks repack \
 - **Strictly read-only source:** `--src` is opened read-only and never mutated or locked.
 - **No accidental overwrites:** Refuses `--src == --dst` (after canonicalization), overlapping nested directories (including `--archive-dir`), and any non-empty `--dst` directory.
 - **Cryptographic `--verify` read-back:** Flushes and closes destination handles (Windows-safe), reopens `--dst` strictly read-only, and compares every retained block's `block_id` and per-stream SHA-256 payload digest against `--src`.
+- **Offline sync policy:** `native-v2` repack sinks skip per-chunk `fsync`s during conversion (`ZstdChunkSyncMode::None`), while segment-rotation syncs and the final `sync_all()` stay enabled; the command prints `syncing ... destination to disk` before that final barrier, which can take time on spinning disks. Until the final sync succeeds (and `--verify` passes, if requested), the destination carries a `.antelope.repack.incomplete` marker written before the first block; a completed destination has no marker, and a later repack refuses to write into a directory that still carries one.
 - **Structured summary output:** Prints `blocks_processed`, `src_bytes -> dst_bytes`, `compression_ratio`, `verified_blocks`, and `elapsed_ms`.
+- **Periodic progress on `stderr`:** Every 5 seconds (plus an immediate first line per pass), `blocks repack`, `ship repack`, and `ship backfill` print the block range completion (`block/total`, percentage), throughput (`blocks/s`), ETA, destination bytes written, and current compression ratio (for repack; the `--verify` read-back pass is reported separately). ETA assumes a constant throughput for the rest of the pass, so early empty blocks can make it optimistic. `stdout` stays clean for `--json` summaries and final output.
 
 ---
 

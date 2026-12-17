@@ -81,6 +81,12 @@ class DisasmFunction:
         return self.start_addr % line_bytes
 
 
+@dataclass
+class NormCounts:
+    got_refs: int = 0
+    anon_refs: int = 0
+
+
 @dataclass(frozen=True)
 class CompareResult:
     query: str
@@ -93,6 +99,10 @@ class CompareResult:
     identical: bool
     diff_lines: Tuple[str, ...]
     line_bytes: int
+    base_got_refs: int = 0
+    pr_got_refs: int = 0
+    base_anon_refs: int = 0
+    pr_anon_refs: int = 0
 
     @property
     def base_mod(self) -> int:
@@ -200,6 +210,7 @@ def _replace_addr_symbol_annotations(
     func: DisasmFunction,
     func_base: str,
     addr_to_sym: Optional[Dict[int, str]],
+    counts: Optional[NormCounts] = None,
 ) -> str:
     """Replace `0xADDR <sym>` spans using balanced `<...>` matching for nested Rust trait paths."""
     out: List[str] = []
@@ -218,7 +229,9 @@ def _replace_addr_symbol_annotations(
         out.append(text[pos : m.start()])
         target_addr = int(m.group(1), 16)
         raw_sym = text[open_idx + 1 : close_idx]
-        sym = _normalize_target_symbol(raw_sym, target_addr, func, func_base, addr_to_sym)
+        sym = _normalize_target_symbol(
+            raw_sym, target_addr, func, func_base, addr_to_sym, counts=counts
+        )
         out.append(f"<ADDR> {sym}")
         pos = close_idx + 1
     return "".join(out)
@@ -229,6 +242,7 @@ def _replace_trailing_hex_comment(
     func: DisasmFunction,
     func_base: str,
     addr_to_sym: Optional[Dict[int, str]],
+    counts: Optional[NormCounts] = None,
 ) -> str:
     """Strip bare trailing `# 0x<hex>` address comments while keeping normalized `# <sym>` notes."""
     m = TRAILING_HEX_COMMENT_PREFIX_RE.search(text)
@@ -242,9 +256,15 @@ def _replace_trailing_hex_comment(
         close_idx = _find_balanced_angle_end(tail_stripped, 0)
         if close_idx is not None and close_idx == len(tail_stripped) - 1:
             raw_sym = tail_stripped[1:close_idx]
-            clean = _normalize_target_symbol(raw_sym, -1, func, func_base, addr_to_sym)
+            clean = _normalize_target_symbol(
+                raw_sym, -1, func, func_base, addr_to_sym, counts=counts
+            )
             return f"{text[: m.start()].rstrip()} # {clean}"
     return text
+
+
+# Linker-generated anonymous rustc `.rodata` symbol (`anon.<32-hex-hash>.<cgu-index>`).
+RUSTC_ANON_SYM_RE = re.compile(r"^anon\.[0-9a-fA-F]{32}\.\d+$")
 
 
 def _normalize_target_symbol(
@@ -253,6 +273,7 @@ def _normalize_target_symbol(
     func: DisasmFunction,
     func_base: str,
     addr_to_sym: Optional[Dict[int, str]] = None,
+    counts: Optional[NormCounts] = None,
 ) -> str:
     """Normalize `<sym+0xOFF>` annotations while preserving callee identity & local offsets."""
     # Intra-function branch targets (covers both `<func+0x20>` and COFF `<.text+0xd4b6>`).
@@ -272,26 +293,40 @@ def _normalize_target_symbol(
         return f"<SELF{off_part}>"
     if sym_part.startswith("."):
         return f"<{sym_part}+REL>"
+    # GNU objdump ELF GOT/PLT slot offsets (`_DYNAMIC+0x...`) and anonymous rustc `.rodata`
+    # pool entries (`anon.<32-hex-hash>.<n>+0x...`) shift whenever unrelated symbols or strings
+    # are added to the binary; normalize only those two shapes while keeping named targets exact.
+    if off_part and sym_clean == "_DYNAMIC":
+        if counts is not None:
+            counts.got_refs += 1
+        return "<_DYNAMIC+REL>"
+    if off_part and RUSTC_ANON_SYM_RE.fullmatch(sym_clean):
+        if counts is not None:
+            counts.anon_refs += 1
+        return "<anon+REL>"
     return f"<{sym_clean}{off_part}>"
 
 
-def normalize_function(
+def normalize_function_with_counts(
     func: DisasmFunction,
     *,
     keep_nops: bool = False,
     addr_to_sym: Optional[Dict[int, str]] = None,
-) -> List[str]:
-    """Normalize a disassembled function's instruction sequence for layout-independent diffing."""
+) -> Tuple[List[str], NormCounts]:
+    """Normalize a function's instructions and return `(insns, normalized_ref_counts)`."""
     func_base = _strip_llvm_local_suffix(_strip_rust_hash_suffix(func.name))
     start = func.start_addr
     end = func.end_addr
 
-    normalized: List[str] = []
+    normalized_pairs: List[Tuple[str, NormCounts]] = []
     for insn in func.insns:
+        insn_counts = NormCounts()
         text = re.sub(r"\s+", " ", insn.raw_text.strip())
 
         # 1. Normalize `0xADDR <symbol>` call/jump targets (preserving callee name or SELF+offset).
-        text = _replace_addr_symbol_annotations(text, func, func_base, addr_to_sym)
+        text = _replace_addr_symbol_annotations(
+            text, func, func_base, addr_to_sym, counts=insn_counts
+        )
 
         # 2. Normalize RIP-relative data displacements (AT&T and Intel syntax).
         text = ATT_RIP_REL_RE.sub("<RIP_REL>(%rip)", text)
@@ -308,13 +343,32 @@ def normalize_function(
                 text = f"{bm.group(1)}<SELF+0x{target_addr - start:x}>"
 
         # 5. Strip bare trailing `# 0x<hex>` address comments (keeping any `# <sym>` note).
-        text = _replace_trailing_hex_comment(text, func, func_base, addr_to_sym).strip()
-        normalized.append(text)
+        text = _replace_trailing_hex_comment(
+            text, func, func_base, addr_to_sym, counts=insn_counts
+        ).strip()
+        normalized_pairs.append((text, insn_counts))
 
     if not keep_nops:
-        while normalized and TRAILING_PADDING_RE.match(normalized[-1]):
-            normalized.pop()
+        while normalized_pairs and TRAILING_PADDING_RE.match(normalized_pairs[-1][0]):
+            normalized_pairs.pop()
 
+    total_counts = NormCounts(
+        got_refs=sum(c.got_refs for _, c in normalized_pairs),
+        anon_refs=sum(c.anon_refs for _, c in normalized_pairs),
+    )
+    return [t for t, _ in normalized_pairs], total_counts
+
+
+def normalize_function(
+    func: DisasmFunction,
+    *,
+    keep_nops: bool = False,
+    addr_to_sym: Optional[Dict[int, str]] = None,
+) -> List[str]:
+    """Normalize a disassembled function's instruction sequence for layout-independent diffing."""
+    normalized, _ = normalize_function_with_counts(
+        func, keep_nops=keep_nops, addr_to_sym=addr_to_sym
+    )
     return normalized
 
 
@@ -329,10 +383,10 @@ def compare_functions(
     pr_addr_to_sym: Optional[Dict[int, str]] = None,
 ) -> CompareResult:
     """Compare two disassembled functions after normalization."""
-    base_norm = normalize_function(
+    base_norm, base_counts = normalize_function_with_counts(
         base_func, keep_nops=keep_nops, addr_to_sym=base_addr_to_sym
     )
-    pr_norm = normalize_function(
+    pr_norm, pr_counts = normalize_function_with_counts(
         pr_func, keep_nops=keep_nops, addr_to_sym=pr_addr_to_sym
     )
     identical = base_norm == pr_norm
@@ -358,6 +412,10 @@ def compare_functions(
         identical=identical,
         diff_lines=diff_lines,
         line_bytes=line_bytes,
+        base_got_refs=base_counts.got_refs,
+        pr_got_refs=pr_counts.got_refs,
+        base_anon_refs=base_counts.anon_refs,
+        pr_anon_refs=pr_counts.anon_refs,
     )
 
 
@@ -918,6 +976,17 @@ def format_report(results: Sequence[CompareResult], *, max_diff_lines: int = 80)
             f"align_mod_{res.line_bytes}=0x{res.pr_mod:02x}) <{res.pr_name}>"
         )
         out.append(f"  alignment: {align_note}")
+        if res.base_got_refs == res.pr_got_refs and res.base_anon_refs == res.pr_anon_refs:
+            out.append(
+                f"  normalized refs: {res.base_got_refs} _DYNAMIC (GOT), "
+                f"{res.base_anon_refs} anon (not compared)"
+            )
+        else:
+            out.append(
+                f"  normalized refs: _DYNAMIC (GOT) base={res.base_got_refs} "
+                f"pr={res.pr_got_refs}, anon base={res.base_anon_refs} "
+                f"pr={res.pr_anon_refs} (not compared)"
+            )
         if not res.identical:
             shown = res.diff_lines[:max_diff_lines]
             out.append(f"  diff ({len(res.diff_lines)} lines):")
@@ -926,6 +995,34 @@ def format_report(results: Sequence[CompareResult], *, max_diff_lines: int = 80)
             if len(res.diff_lines) > max_diff_lines:
                 out.append(
                     f"    ... ({len(res.diff_lines) - max_diff_lines} more diff lines truncated)"
+                )
+    if results:
+        total_count = len(results)
+        ident_count = sum(1 for r in results if r.identical)
+        if ident_count == total_count:
+            total_got = sum(r.base_got_refs for r in results)
+            total_anon = sum(r.base_anon_refs for r in results)
+            out.append(
+                f"Summary: {ident_count}/{total_count} identical instructions and named targets; "
+                f"{total_got} GOT and {total_anon} anonymous-data references not compared"
+            )
+        else:
+            base_got = sum(r.base_got_refs for r in results)
+            pr_got = sum(r.pr_got_refs for r in results)
+            base_anon = sum(r.base_anon_refs for r in results)
+            pr_anon = sum(r.pr_anon_refs for r in results)
+            if base_got == pr_got and base_anon == pr_anon:
+                out.append(
+                    f"Summary: {ident_count}/{total_count} identical instructions and named targets "
+                    f"({total_count - ident_count} diff); {base_got} GOT and {base_anon} "
+                    "anonymous-data references not compared"
+                )
+            else:
+                out.append(
+                    f"Summary: {ident_count}/{total_count} identical instructions and named targets "
+                    f"({total_count - ident_count} diff); GOT references not compared "
+                    f"(base={base_got}, pr={pr_got}), anonymous-data references not compared "
+                    f"(base={base_anon}, pr={pr_anon})"
                 )
     return "\n".join(out)
 
@@ -1113,29 +1210,34 @@ def run_self_test() -> None:
     assert pdb_addr_to_sym[0x140001000 + 24576] == "antelope_host::backend::local_helper_id"
     assert pdb_addr_to_sym[0x140001000 + 25000] == "memcpy"
 
-    # 7. GNU objdump ELF normalization: trailing `.llvm.<digits>` suffixes on `anon.<hash>.<idx>`
-    #    labels and balanced nested `<...>` Rust trait/generic paths, plus negative DIFF checks.
+    # 7. GNU objdump ELF normalization: `_DYNAMIC+0x...` GOT offsets, anonymous rustc
+    #    `anon.<32-hex>.<n>[.llvm.<digits>]+0x...` `.rodata` labels, and balanced nested `<...>`
+    #    Rust trait/generic paths, while keeping named targets strictly compared.
     elf_base_disasm = """
 0000000000733b60 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns>:
   733b60:	push   %rbp
   733b61:	lea    0x1a010(%rip),%rdi        # 74db78 <anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.16888788522136170486+0x19e2>
-  733b68:	test   %rdi,%rdi
-  733b6b:	je     733b78 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x18>
-  733b6d:	call   1410000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
-  733b78:	pop    %rbp
-  733b79:	ret
-  733b7a:	nopl   0x0(%rax)
+  733b68:	lea    0x1a020(%rip),%rsi        # 74db90 <named_const_table+0x10>
+  733b6f:	call   *0x1200(%rip)             # 734d75 <_DYNAMIC+0x380>
+  733b75:	test   %rdi,%rdi
+  733b78:	je     733b85 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x25>
+  733b7a:	call   1410000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
+  733b85:	pop    %rbp
+  733b86:	ret
+  733b87:	nopl   0x0(%rax)
 """
     elf_pr_same_disasm = """
 0000000000733cb0 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns>:
   733cb0:	push   %rbp
-  733cb1:	lea    0x2b120(%rip),%rdi        # 75edd8 <anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.9858047787445617060+0x19e2>
-  733cb8:	test   %rdi,%rdi
-  733cbb:	je     733cc8 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x18>
-  733cbd:	call   1420000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
-  733cc8:	pop    %rbp
-  733cc9:	ret
-  733cca:	xchg   %ax,%ax
+  733cb1:	lea    0x2b120(%rip),%rdi        # 75edd8 <anon.163a614ebc7ac09090d9bfd5ee6bfc53.46.llvm.9858047787445617060+0x28d2>
+  733cb8:	lea    0x2b130(%rip),%rsi        # 75edf0 <named_const_table+0x10>
+  733cbf:	call   *0x1400(%rip)             # 7350c5 <_DYNAMIC+0x398>
+  733cc5:	test   %rdi,%rdi
+  733cc8:	je     733cd5 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x25>
+  733cca:	call   1420000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
+  733cd5:	pop    %rbp
+  733cd6:	ret
+  733cd7:	xchg   %ax,%ax
 """
     elf_base_fn = _select_matching_function(
         parse_objdump_functions(elf_base_disasm), "HostCurrentTimeWorkload", "elf_base"
@@ -1144,14 +1246,34 @@ def run_self_test() -> None:
         parse_objdump_functions(elf_pr_same_disasm), "HostCurrentTimeWorkload", "elf_same"
     )
     elf_same_norm = normalize_function(elf_base_fn)
-    assert "je <ADDR> <SELF+0x18>" in elf_same_norm, f"nested SELF branch malformed: {elf_same_norm}"
-    assert any(
-        "<anon.f9135d1f20fda632d1cc286862a5b1a7.92+0x19e2>" in line for line in elf_same_norm
-    ), f"anon label not normalized cleanly: {elf_same_norm}"
+    assert "je <ADDR> <SELF+0x25>" in elf_same_norm, f"nested SELF branch malformed: {elf_same_norm}"
+    assert any("# <ADDR> <anon+REL>" in line for line in elf_same_norm), (
+        f"anon label not normalized cleanly: {elf_same_norm}"
+    )
+    assert any("# <ADDR> <_DYNAMIC+REL>" in line for line in elf_same_norm), (
+        f"_DYNAMIC offset not normalized cleanly: {elf_same_norm}"
+    )
+    assert any("# <ADDR> <named_const_table+0x10>" in line for line in elf_same_norm), (
+        f"named target must be preserved verbatim: {elf_same_norm}"
+    )
     elf_same_res = compare_functions("HostCurrentTimeWorkload", elf_base_fn, elf_same_fn)
     assert elf_same_res.identical, f"expected ELF IDENTICAL, got {elf_same_res.diff_lines}"
     assert elf_same_res.alignment_shifted
     assert elf_same_res.base_mod == 0x20 and elf_same_res.pr_mod == 0x30
+    assert elf_same_res.base_got_refs == 1 and elf_same_res.pr_got_refs == 1
+    assert elf_same_res.base_anon_refs == 1 and elf_same_res.pr_anon_refs == 1
+    elf_report = format_report([elf_same_res])
+    assert "normalized refs: 1 _DYNAMIC (GOT), 1 anon (not compared)" in elf_report, elf_report
+    assert (
+        "Summary: 1/1 identical instructions and named targets; "
+        "1 GOT and 1 anonymous-data references not compared" in elf_report
+    ), elf_report
+    # Multi-function report sums GOT and anonymous-data counts across all compared functions.
+    elf_multi_report = format_report([elf_same_res, res_same])
+    assert (
+        "Summary: 2/2 identical instructions and named targets; "
+        "1 GOT and 1 anonymous-data references not compared" in elf_multi_report
+    ), elf_multi_report
 
     # 7a. Negative ELF test: one changed instruction must report DIFF.
     elf_diff_insn_fn = _select_matching_function(
@@ -1161,32 +1283,63 @@ def run_self_test() -> None:
     )
     assert not compare_functions("HostCurrentTimeWorkload", elf_base_fn, elf_diff_insn_fn).identical
 
-    # 7b. Negative ELF test: same instruction pointing at a different `anon` index must report DIFF.
-    elf_diff_anon_idx_fn = _select_matching_function(
+    # 7b. Negative ELF test: different named target in comment must report DIFF.
+    elf_diff_named_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("<named_const_table+0x10>", "<other_const_table+0x10>")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_named",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_named_fn
+    ).identical
+
+    # 7c. Negative ELF test: same named target with a different offset must report DIFF.
+    elf_diff_named_off_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("<named_const_table+0x10>", "<named_const_table+0x20>")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_named_off",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_named_off_fn
+    ).identical
+
+    # 7d. Negative ELF test: `_DYNAMIC+0x...` replaced by a named symbol must report DIFF.
+    elf_diff_dyn_vs_named_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("<_DYNAMIC+0x398>", "<custom_got_sym+0x398>")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_dyn_vs_named",
+    )
+    elf_diff_dyn_res = compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_dyn_vs_named_fn
+    )
+    assert not elf_diff_dyn_res.identical
+    assert elf_diff_dyn_res.base_got_refs == 1 and elf_diff_dyn_res.pr_got_refs == 0
+    elf_diff_dyn_report = format_report([elf_diff_dyn_res])
+    assert "_DYNAMIC (GOT) base=1 pr=0" in elf_diff_dyn_report, elf_diff_dyn_report
+    assert "GOT references not compared (base=1, pr=0)" in elf_diff_dyn_report, elf_diff_dyn_report
+
+    # 7e. Negative ELF test: non-32-hex `anon.*` label must NOT be collapsed into `<anon+REL>`.
+    elf_diff_fake_anon_fn = _select_matching_function(
         parse_objdump_functions(
             elf_pr_same_disasm.replace(
-                "anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.",
-                "anon.f9135d1f20fda632d1cc286862a5b1a7.93.llvm.",
+                "anon.163a614ebc7ac09090d9bfd5ee6bfc53.46.llvm.9858047787445617060+0x28d2",
+                "anon.not32hex.46+0x28d2",
             )
         ),
         "HostCurrentTimeWorkload",
-        "elf_diff_anon_idx",
+        "elf_diff_fake_anon",
     )
     assert not compare_functions(
-        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_anon_idx_fn
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_fake_anon_fn
     ).identical
 
-    # 7c. Negative ELF test: same `anon` label with a different offset must report DIFF.
-    elf_diff_offset_fn = _select_matching_function(
-        parse_objdump_functions(elf_pr_same_disasm.replace("+0x19e2>", "+0x19e4>")),
-        "HostCurrentTimeWorkload",
-        "elf_diff_offset",
-    )
-    assert not compare_functions(
-        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_offset_fn
-    ).identical
-
-    # 7d. Negative ELF test: call to a different function whose names differ only inside `<...>` must report DIFF.
+    # 7f. Negative ELF test: call to a different function whose names differ only inside `<...>` must report DIFF.
     elf_diff_nested_callee_fn = _select_matching_function(
         parse_objdump_functions(
             elf_pr_same_disasm.replace("InMemoryHostBackend", "AltHostBackend")

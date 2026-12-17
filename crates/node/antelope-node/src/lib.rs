@@ -24,6 +24,7 @@ pub mod genesis;
 mod genesis_replay;
 pub use genesis_replay::{
     ShipBackfillOptions, backfill_ship, backfill_ship_with_prober, backfill_ship_with_profile,
+    backfill_ship_with_profile_and_progress,
 };
 pub mod ha_mesh;
 pub mod http_api;
@@ -41,6 +42,7 @@ pub mod p2p_server;
 pub mod pq_tls;
 pub mod producer;
 pub mod profile_registry;
+pub mod progress;
 pub mod read_view;
 pub mod repack;
 pub mod replay;

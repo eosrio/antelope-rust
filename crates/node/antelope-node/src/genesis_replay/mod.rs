@@ -5,7 +5,7 @@ mod engine;
 mod history;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     block_log::{BlockLog, BlockLogConfig},
@@ -16,6 +16,7 @@ use crate::{
     },
     genesis::{LegacySpringGenesisState, legacy_genesis_signed_block},
     profile_registry::{ProfileRegistry, ResolvedProfile},
+    progress::{ProgressBytes, ProgressKind, ProgressReporter},
     ship_server::BlockPosition,
     ship_store::ShipStreamMask,
 };
@@ -60,6 +61,21 @@ pub fn backfill_ship_with_profile(
     prober: Arc<dyn DiskSpaceProber>,
     resolved_profile: ResolvedProfile,
 ) -> Result<()> {
+    backfill_ship_with_profile_and_progress(
+        options,
+        prober,
+        resolved_profile,
+        ProgressReporter::disabled(),
+    )
+}
+
+/// Same as [`backfill_ship_with_profile`], emitting periodic progress lines through `progress`.
+pub fn backfill_ship_with_profile_and_progress(
+    options: ShipBackfillOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    resolved_profile: ResolvedProfile,
+    progress: ProgressReporter,
+) -> Result<()> {
     resolved_profile.verify_matches_spec(&options.spec)?;
     let check_interval = options.disk_guard.check_interval();
     let probe_timeout = options.disk_guard.probe_timeout();
@@ -70,6 +86,7 @@ pub fn backfill_ship_with_profile(
         check_interval,
         probe_timeout,
         |_| {},
+        progress,
     )
 }
 
@@ -92,6 +109,7 @@ where
         check_interval,
         probe_timeout,
         after_block,
+        ProgressReporter::disabled(),
     )
 }
 
@@ -102,6 +120,7 @@ fn backfill_ship_inner_with_profile<F>(
     check_interval: Duration,
     probe_timeout: Duration,
     after_block: F,
+    progress: ProgressReporter,
 ) -> Result<()>
 where
     F: FnMut(&PeriodicDiskGuard) + Send + 'static,
@@ -117,6 +136,7 @@ where
                 check_interval,
                 probe_timeout,
                 after_block,
+                progress,
             )
         })
         .context("starting SHiP backfill execution thread")?
@@ -138,6 +158,7 @@ fn run_ship_backfill<F>(
     check_interval: Duration,
     probe_timeout: Duration,
     mut after_block: F,
+    mut progress: ProgressReporter,
 ) -> Result<()>
 where
     F: FnMut(&PeriodicDiskGuard),
@@ -239,6 +260,7 @@ where
         .check()
         .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
     ship.write_genesis(&engine, &raw, parent)?;
+    let backfill_started = Instant::now();
     for height in 2..=stop_block {
         disk_guard
             .check()
@@ -257,6 +279,22 @@ where
         })?;
         parent = id;
         after_block(&disk_guard);
+        // Backfill always replays from genesis block #1, so the range starts at 1 even though
+        // the timed loop starts at height 2.
+        progress.record(
+            ProgressKind::ShipBackfill,
+            height,
+            (1, stop_block),
+            backfill_started.elapsed(),
+            || {
+                crate::repack::measure_storage_bytes(&ship_dir)
+                    .ok()
+                    .map(|written| ProgressBytes {
+                        written,
+                        ratio: None,
+                    })
+            },
+        );
         if height.is_multiple_of(1000) {
             tracing::info!(height, stop_block, "backfilling SHiP");
         }
@@ -358,6 +396,73 @@ mod tests {
             disk_guard: DiskGuardConfig::disabled(),
         })?;
         Ok(ship_dir)
+    }
+
+    #[test]
+    fn ship_backfill_reports_periodic_progress() -> Result<()> {
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
+        use std::sync::{Arc, Mutex};
+
+        let root = tempfile::tempdir()?;
+        let spec = antelope_primitives::ChainSpec::from_toml_str(include_str!(
+            "../../../../../specs/alcor-testnet.toml"
+        ))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let spring = root.path().join("spring");
+        std::fs::create_dir(&spring)?;
+        archive::write_alcor_fixture_archive(&spring, &genesis, 10)?;
+        let source = GenesisReplayArchive::open(&spring, None, &genesis)?;
+        let native = root.path().join("blocks");
+        {
+            let mut log =
+                BlockLog::open_with_config(&native, BlockLogConfig::native_v2().with_stride(100))?;
+            for height in source.range() {
+                let raw = source.read_raw(height)?;
+                let id = SignedBlock::from_fc_bytes_exact(&raw, "Alcor fixture")?.block_id()?;
+                log.append_raw_with_sync(height, id, &raw, false)?;
+            }
+            log.sync_all()?;
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let resolved_profile = ProfileRegistry::builtin_spring_only().resolve_spec(&spec)?;
+        let ship_dir = root.path().join("ship");
+        backfill_ship_with_profile_and_progress(
+            ShipBackfillOptions {
+                spec,
+                genesis,
+                blocks_dir: native,
+                blocks_retained_dir: None,
+                ship_dir,
+                stop_block: 10,
+                engine: antelope_chain::exec::ExecutionTier::Wasmi,
+                streams: ShipStreamMask::ALL,
+                trace_debug_mode: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            },
+            Arc::new(OsDiskSpaceProber),
+            resolved_profile,
+            ProgressReporter::with_sink(Duration::ZERO, move |line| {
+                sink.lock().expect("lock").push(line.to_owned());
+            }),
+        )?;
+
+        let lines = lines.lock().unwrap();
+        assert!(lines.len() >= 2, "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("ship backfill:") && line.contains("/10 blocks")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("blocks/s") && line.contains("ETA")),
+            "{lines:#?}"
+        );
+        Ok(())
     }
 
     #[test]

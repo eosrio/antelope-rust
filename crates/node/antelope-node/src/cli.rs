@@ -45,8 +45,10 @@ use crate::producer::{
     ProducerNodeConfig, ProducerRuntimeOptions, current_unix_us,
 };
 use crate::profile_registry::{NodeProfileConfigView, ProfileModule, ProfileRegistry};
+use crate::progress::{DEFAULT_PROGRESS_INTERVAL, ProgressReporter};
 use crate::repack::{
-    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions, repack_blocks, repack_ship,
+    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions,
+    repack_blocks_with_progress, repack_ship_with_progress,
 };
 use crate::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use crate::shadow::{self, ShadowConfig, ShadowTableCheck};
@@ -3536,7 +3538,11 @@ async fn run_blocks_cmd(args: BlocksArgs, registry: &ProfileRegistry<'_>) -> Res
                 verify_after: repack_args.verify,
                 disk_guard,
             };
-            let report = repack_blocks(&opts).context("blocks repack failed")?;
+            let report = repack_blocks_with_progress(
+                &opts,
+                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+            )
+            .context("blocks repack failed")?;
             if repack_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -3617,7 +3623,7 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
             let genesis = crate::genesis::resolve_legacy_spring_genesis(&json, &spec, None)?;
             let dir = args.ship_dir.clone();
             let stop = args.stop_block;
-            crate::backfill_ship_with_profile(
+            crate::backfill_ship_with_profile_and_progress(
                 crate::ShipBackfillOptions {
                     spec,
                     genesis,
@@ -3632,6 +3638,7 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 },
                 Arc::new(OsDiskSpaceProber),
                 resolved_profile,
+                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
             )?;
             println!(
                 "Wrote SHiP blocks #1 through #{stop} to {}",
@@ -3660,7 +3667,11 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 verify_after: repack_args.verify,
                 disk_guard,
             };
-            let report = repack_ship(&opts).context("ship repack failed")?;
+            let report = repack_ship_with_progress(
+                &opts,
+                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+            )
+            .context("ship repack failed")?;
             if repack_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

@@ -1186,6 +1186,9 @@ impl TipWalHeader {
     }
 }
 
+/// Stored block id together with its optional raw signed-block payload.
+type BlockIdAndRaw = (Checksum256, Option<Vec<u8>>);
+
 /// Unified internal block/SHiP record stored in `tip.wal` and packed into columnar chunks.
 #[derive(Debug, Clone)]
 struct StoredRecord {
@@ -1608,6 +1611,27 @@ mod durability_trace {
 #[cfg(test)]
 fn trace_durability(event: &'static str) {
     durability_trace::record(event);
+}
+
+/// Test-only access to the durability trace for crate-level integration tests.
+#[cfg(test)]
+pub(crate) fn take_durability_trace_for_test() -> Vec<&'static str> {
+    durability_trace::take()
+}
+
+/// Test-only count of `sync_data`/`sync_all` calls made through [`ZstdSegmentStore::sync_all`],
+/// used to verify offline repack entry points still reach the final barrier.
+#[cfg(test)]
+static SYNC_ALL_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_sync_all_calls_for_test() {
+    SYNC_ALL_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn sync_all_calls_for_test() -> u64 {
+    SYNC_ALL_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(not(test))]
@@ -3073,6 +3097,8 @@ impl ZstdSegmentStore {
         if self.config.read_only {
             return Ok(());
         }
+        #[cfg(test)]
+        SYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.ensure_not_sync_poisoned()?;
         if let Some(f) = &self.active_data_file {
             f.sync_all()?;
@@ -3117,6 +3143,13 @@ impl ZstdSegmentStore {
     #[cfg(test)]
     pub fn reset_fsync_count(&self) {
         self.fsync_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Test-only helper that marks the store as sync-poisoned so subsequent `sync_all()` calls
+    /// fail through the existing `ensure_not_sync_poisoned()` guard.
+    #[cfg(test)]
+    pub(crate) fn poison_sync_for_test(&mut self) {
+        self.sync_poisoned = true;
     }
 
     /// Test-only failpoint that causes the next batched chunk `sync_data()` barrier to fail.
@@ -3229,6 +3262,37 @@ impl ZstdSegmentStore {
         let prev = entry.extract_prev_block_id(slot)?;
         self.reader.put_cached_chunk(entry);
         Ok(prev)
+    }
+
+    /// Returns `(stored_block_id, raw_signed_block)` for `block_num` in a single chunk lookup.
+    ///
+    /// `raw_signed_block` is `None` when the block exists but was stored without the `RAW_BLOCK`
+    /// stream. Unlike [`Self::get_block_id`] followed by [`Self::get_raw_block_by_num`], a
+    /// committed block is located and decoded once, and the stored block id comes from the same
+    /// chunk metadata that decoded the raw payload.
+    pub fn get_block_id_and_raw_by_num(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<BlockIdAndRaw>, ZstdSegmentError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if let Some(entry) = self.find_tip_entry(block_num) {
+            let raw = if entry.has_flag(REC_FLAG_HAS_RAW_BLOCK) {
+                self.read_tip_record(entry)?.raw_block
+            } else {
+                None
+            };
+            return Ok(Some((entry.block_id, raw)));
+        }
+        let Some((seg_loc, chunk_idx, slot)) = self.locate_committed_block(block_num) else {
+            return Ok(None);
+        };
+        let entry = self.load_chunk_with_streams(seg_loc, chunk_idx, StreamMask::RAW_BLOCK)?;
+        let block_id = entry.extract_block_id(slot)?;
+        let raw = entry.extract_raw_block(slot)?;
+        self.reader.put_cached_chunk(entry);
+        Ok(Some((block_id, raw)))
     }
 
     /// Returns the raw signed-block bytes for `block_num`, or `None` if absent/outside retention.
