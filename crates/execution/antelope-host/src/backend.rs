@@ -26,6 +26,16 @@ pub const DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST: Checksum256 = Checksum256([
     0x85, 0x1c, 0xf8, 0x33, 0x2d, 0x04, 0x1b, 0xeb, 0x41, 0x8d, 0xfa, 0xf5, 0x5f, 0xac, 0xd5, 0xa9,
 ]);
 
+/// Payload for [`HostError::ProtocolFeatureInactive`], boxed so [`HostError`]
+/// (and `Result<Option<u64>, HostError>` on the hot host-dispatch return path) stays `<= 32` bytes.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ProtocolFeatureInactiveError {
+    /// Inactive protocol feature digest required by the host function.
+    pub digest: Checksum256,
+    /// Host function symbol name invoked by the contract.
+    pub name: String,
+}
+
 /// Structured errors returned by [`HostBackend`] and [`crate::HostRuntime`] dispatch.
 #[derive(Debug, Clone, Eq, PartialEq, Error)]
 pub enum HostError {
@@ -45,8 +55,8 @@ pub enum HostError {
     },
     /// Contract called a protocol-feature-gated module host function while its feature digest
     /// is inactive.
-    #[error("host function `{name}` requires inactive protocol feature {digest}")]
-    ProtocolFeatureInactive { digest: Checksum256, name: String },
+    #[error("host function `{}` requires inactive protocol feature {}", .0.name, .0.digest)]
+    ProtocolFeatureInactive(Box<ProtocolFeatureInactiveError>),
     /// Linear memory pointer validation failed (`eos-vm` guard-page rules).
     #[error("pointer validation error: {0}")]
     Pointer(#[from] PointerError),
@@ -66,10 +76,7 @@ pub enum HostError {
     },
     /// Privileged intrinsic invoked by a non-privileged account.
     #[error("account `{receiver}` does not have privilege to call `{name}`")]
-    PrivilegedRequired {
-        receiver: Name,
-        name: std::borrow::Cow<'static, str>,
-    },
+    PrivilegedRequired { receiver: Name, name: Box<str> },
     /// Contract attempted to mutate state during a read-only transaction.
     #[error("read-only transaction cannot execute `{op}`")]
     ReadOnlyViolation { op: &'static str },
@@ -92,6 +99,15 @@ pub enum HostError {
     #[error("{reason}")]
     Execution { reason: String },
 }
+
+/// Compile-time guard keeping `HostError` and the hot `HostRuntime::dispatch_id` return value
+/// compact (`<= 32` bytes on 64-bit targets, matching the Step 3 PR 0 layout) so cold error
+/// variants cannot silently widen every host call's return slot.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<HostError>() <= 32);
+    assert!(std::mem::size_of::<Result<Option<u64>, HostError>>() <= 32);
+};
 
 impl From<HostError> for TrapKind {
     fn from(err: HostError) -> Self {
@@ -1581,5 +1597,35 @@ impl HostBackend for InMemoryHostBackend {
                 name: "in_memory_sec_previous",
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod host_error_layout_tests {
+    use super::*;
+
+    #[test]
+    fn host_error_display_text_is_preserved_verbatim() {
+        let digest = Checksum256([0xab; 32]);
+        let inactive = HostError::ProtocolFeatureInactive(Box::new(ProtocolFeatureInactiveError {
+            digest,
+            name: "test_v0_gated_xor".to_owned(),
+        }));
+        assert_eq!(
+            inactive.to_string(),
+            format!(
+                "host function `test_v0_gated_xor` requires inactive protocol feature {digest}"
+            )
+        );
+
+        let receiver = Name::from_raw(0x3444_4444_0000_0000);
+        let priv_err = HostError::PrivilegedRequired {
+            receiver,
+            name: Box::from("set_privileged"),
+        };
+        assert_eq!(
+            priv_err.to_string(),
+            format!("account `{receiver}` does not have privilege to call `set_privileged`")
+        );
     }
 }

@@ -551,8 +551,8 @@ fn inactive_protocol_feature_host_functions_stay_unlinkable_at_both_setcode_and_
         let mut rt = HostRuntime::new(backend).with_dispatch_table(Arc::clone(&dispatch_table));
         assert!(matches!(
             rt.dispatch_host_id(xor_id.as_u16(), TEST_V0_GATED_XOR_NAME, &[0xAA, 0x55], None),
-            Err(HostError::ProtocolFeatureInactive { digest, ref name })
-                if digest == TEST_V0_GATED_FEATURE_DIGEST && name == TEST_V0_GATED_XOR_NAME
+            Err(HostError::ProtocolFeatureInactive(ref err))
+                if err.digest == TEST_V0_GATED_FEATURE_DIGEST && err.name == TEST_V0_GATED_XOR_NAME
         ));
     }
 
@@ -1061,7 +1061,7 @@ fn custom_host_function_enforces_structured_preconditions_and_deadline_checkpoin
     rt.backend_mut().privileged_receiver = false;
     assert!(matches!(
         rt.dispatch("test_v0_priv_op", &[], None),
-        Err(HostError::PrivilegedRequired { ref name, .. }) if name == "test_v0_priv_op"
+        Err(HostError::PrivilegedRequired { ref name, .. }) if name.as_ref() == "test_v0_priv_op"
     ));
 
     rt.backend_mut().privileged_receiver = true;
