@@ -17,11 +17,53 @@ import type {
   WasmInitSource,
 } from "./types.js";
 
+/** Typed Antelope FC error carried inside a failed RPC HTTP body, when present. */
+export interface RpcFcError {
+  /** FC error code (`error.code`, e.g. `3100002` for `unknown_block_exception`). */
+  code: number;
+  /** FC error name (`error.name`, e.g. `"unknown_block_exception"`). */
+  name: string;
+  /** FC error summary (`error.what`), when the body includes one. */
+  what?: string;
+}
+
+function parseRpcFcError(responseBody: string): RpcFcError | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(responseBody);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || !("error" in parsed)) {
+    return null;
+  }
+  const inner = parsed.error;
+  if (typeof inner !== "object" || inner === null) {
+    return null;
+  }
+  if (!("code" in inner) || !("name" in inner)) {
+    return null;
+  }
+  const code = inner.code;
+  const name = inner.name;
+  if (typeof code !== "number" || !Number.isFinite(code) || typeof name !== "string") {
+    return null;
+  }
+  const what = "what" in inner && typeof inner.what === "string" ? inner.what : undefined;
+  return { code, name, ...(what !== undefined ? { what } : {}) };
+}
+
 /** Error raised when an Antelope RPC HTTP endpoint returns a non-2xx response or invalid payload. */
 export class RpcHttpError extends LightClientError {
   readonly status: number;
   readonly url: string;
   readonly responseBody: string;
+  /** Parsed Antelope FC `error.code`, or `null` for non-JSON/unstructured bodies. */
+  readonly errorCode: number | null;
+  /** Parsed Antelope FC `error.name`, or `null` for non-JSON/unstructured bodies. */
+  readonly errorName: string | null;
+  /** Parsed Antelope FC `error.what`, or `null` when absent or unstructured. */
+  readonly errorWhat: string | null;
 
   constructor(url: string, status: number, responseBody: string) {
     super(`RPC ${url} failed with HTTP ${status}: ${responseBody.slice(0, 512)}`);
@@ -29,6 +71,10 @@ export class RpcHttpError extends LightClientError {
     this.status = status;
     this.url = url;
     this.responseBody = responseBody;
+    const fc = parseRpcFcError(responseBody);
+    this.errorCode = fc?.code ?? null;
+    this.errorName = fc?.name ?? null;
+    this.errorWhat = fc?.what ?? null;
   }
 }
 
