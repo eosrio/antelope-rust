@@ -20757,6 +20757,264 @@ mod tests {
         proof
     }
 
+    /// Builds a trace from `(account, name, payload)` with a matching receipt whose digest is
+    /// included in `proof.action_receipt_digests` at the returned index.
+    fn traced_action(
+        height: u32,
+        global_sequence: u64,
+        account: &str,
+        name: &str,
+        data: Vec<u8>,
+    ) -> (ActionTrace, Checksum256) {
+        let mut receipt = ActionReceipt {
+            receiver: Name::from_raw(Name::encode_unchecked(account)),
+            global_sequence,
+            recv_sequence: global_sequence,
+            ..Default::default()
+        };
+        receipt.auth_sequence.insert(Name::EMPTY, global_sequence);
+        let at = ActionTrace {
+            action_ordinal: 1,
+            creator_action_ordinal: 0,
+            closest_unnotified_ancestor_action_ordinal: 0,
+            receipt: Some(receipt),
+            receipt_extension: None,
+            receiver: Name::from_raw(Name::encode_unchecked(account)),
+            act: Action {
+                account: Name::from_raw(Name::encode_unchecked(account)),
+                name: Name::from_raw(Name::encode_unchecked(name)),
+                authorization: Vec::new(),
+                data,
+            },
+            context_free: false,
+            console: String::new(),
+            trx_id: Checksum256::ZERO,
+            block_num: height,
+            block_time: BlockSlot::new(height),
+            account_ram_deltas: BTreeMap::new(),
+            return_value: Vec::new(),
+            elapsed_us: 0,
+            executed_wasm: false,
+        };
+        let digest = at.digest_savanna().unwrap();
+        (at, digest)
+    }
+
+    fn proof_from_traces(
+        height: u32,
+        branch: u8,
+        traces: Vec<ActionTrace>,
+        digests: Vec<Checksum256>,
+        proof_base_bytes: usize,
+    ) -> BlockActionProofRecord {
+        let mut proof = synthetic_record(height, branch);
+        proof.action_receipt_digests = digests;
+        proof.action_mroot = SavannaMerkle.root(&proof.action_receipt_digests);
+        let leaf = FinalityLeafNode::new(
+            height,
+            BlockSlot::new(height),
+            BlockSlot::new(height.saturating_sub(1)),
+            sha256(&[b"fd", &height.to_le_bytes()[..], &[branch]].concat()),
+            proof.action_mroot,
+        );
+        let mut tree = IncrementalMerkleTree::default();
+        proof.pre_validation_tree = tree.clone();
+        tree.append(leaf.digest().expect("leaf digest"));
+        proof.finality_leaf = leaf;
+        proof.finality_mroot = tree.root();
+        if traces.is_empty() {
+            proof.action_details = CachedActionDetails::default();
+        } else {
+            let trace = TransactionTrace {
+                id: Checksum256::ZERO,
+                block_num: height,
+                block_time: BlockSlot::new(height),
+                receipt: None,
+                net_usage: 0,
+                scheduled: false,
+                action_traces: traces,
+            };
+            proof.action_details = SideEffectDetailed::collect_action_details(
+                None,
+                &[trace],
+                &proof.action_receipt_digests,
+                proof_base_bytes,
+            );
+        }
+        proof
+    }
+
+    fn assert_exact_proofs_verify(provider: &RuntimeBlockProvider, height: u32) {
+        let rec = provider
+            .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(0))
+            .expect("first leaf proof");
+        let leaf_count = rec.leaf_count;
+        assert_eq!(leaf_count, 3);
+        for idx in 0..leaf_count {
+            let by_index = provider
+                .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(idx))
+                .expect("index proof");
+            assert_eq!(by_index.leaf_index, idx);
+            assert!(SavannaMerkle::verify_inclusion(
+                &by_index.action_mroot,
+                &by_index.receipt_digest,
+                &by_index.action_proof
+            ));
+            let by_digest = provider
+                .get_action_proof(
+                    BlockLookup::Num(height),
+                    ActionProofSelector::ReceiptDigest(by_index.receipt_digest),
+                )
+                .expect("digest proof");
+            assert_eq!(by_digest, by_index);
+        }
+    }
+
+    #[test]
+    fn light_proof_cache_unaligned_traces_stop_at_first_gap_but_exact_lookups_still_verify() {
+        let tmp = TempDir::new().unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            Checksum256::ZERO,
+            BlockLog::open(tmp.path().join("blocks")).unwrap(),
+            synthetic_head(1, 1),
+            None,
+            DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+        );
+        let base = BlockActionProofRecord::base_bytes(3, 0);
+
+        // Case A: traces skip leaf 1 (trace list has leaves 0 and 2).
+        let (a0, d0) = traced_action(10, 1, "alice", "transfer", vec![1]);
+        let (a2, d2) = traced_action(10, 3, "bob", "transfer", vec![3]);
+        // Leaf 1 has no trace; compute a digest from another trace and keep it in the leaf list.
+        let (_, d1) = traced_action(10, 2, "charlie", "transfer", vec![2]);
+        let first = proof_from_traces(10, 1, vec![a0, a2], vec![d0, d1, d2], base);
+        assert_eq!(first.action_details.prefix_before_gap, Some(1));
+        assert_eq!(first.action_details.entries.len(), 2);
+        assert_eq!(first.action_details.entries[0].leaf_index, 0);
+        assert_eq!(first.action_details.entries[1].leaf_index, 2);
+        provider.record_light_proof(synthetic_head(10, 1), synthetic_bootstrap(10, 1), first);
+
+        let p10 = provider
+            .get_action_proof(BlockLookup::Num(10), ActionProofSelector::Index(2))
+            .expect("leaf past skipped trace");
+        assert!(p10.details_omitted);
+        assert_eq!(
+            p10.action.as_ref().map(|a| a.account.to_string()),
+            Some("bob".into())
+        );
+        assert_exact_proofs_verify(&provider, 10);
+        let by_index_0 = provider
+            .get_action_proof(BlockLookup::Num(10), ActionProofSelector::Index(0))
+            .expect("leaf 0 proof");
+        assert!(by_index_0.details_omitted);
+        let missing = provider
+            .get_action_proof(
+                BlockLookup::Num(10),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    action_name: Some(Name::from_raw(Name::encode_unchecked("transfer"))),
+                    occurrence: 1,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("filter occurrence at/beyond gap is indeterminate");
+        assert!(matches!(
+            missing,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
+        let resolved_before_gap = provider
+            .get_action_proof(
+                BlockLookup::Num(10),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    account: Some(Name::from_raw(Name::encode_unchecked("alice"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect("match before gap");
+        assert_eq!(resolved_before_gap.leaf_index, 0);
+
+        // Case B: a trace whose digest is not in the leaf list, then a valid trace.
+        let (u0, _) = traced_action(11, 1, "ghost", "noop", vec![9]);
+        let (v2, d2b) = traced_action(11, 3, "bob", "transfer", vec![7]);
+        let second = proof_from_traces(11, 1, vec![u0, v2], vec![d0, d1, d2b], base);
+        assert_eq!(second.action_details.prefix_before_gap, Some(0));
+        assert_eq!(second.action_details.entries.len(), 1);
+        assert_eq!(second.action_details.entries[0].leaf_index, 2);
+        provider.record_light_proof(synthetic_head(11, 1), synthetic_bootstrap(11, 1), second);
+        let p11 = provider
+            .get_action_proof(BlockLookup::Num(11), ActionProofSelector::Index(2))
+            .expect("unfound-leaf case, valid leaf 2");
+        assert!(p11.details_omitted);
+        assert_exact_proofs_verify(&provider, 11);
+        let missing11 = provider
+            .get_action_proof(
+                BlockLookup::Num(11),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    data_contains: Some(vec![9]),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("unfound trace makes filter indeterminate");
+        assert!(matches!(
+            missing11,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
+    }
+
+    #[test]
+    fn light_proof_cache_zero_detail_budget_still_serves_exact_proofs() {
+        let height = 12;
+        let (t0, d0) = traced_action(height, 1, "alice", "transfer", vec![1]);
+        let (t1, d1) = traced_action(height, 2, "bob", "transfer", vec![2]);
+        let (t2, d2) = traced_action(height, 3, "charlie", "transfer", vec![3]);
+        let proof = proof_from_traces(
+            height,
+            1,
+            vec![t0, t1, t2],
+            vec![d0, d1, d2],
+            MAX_ACTION_PROOF_CACHE_BYTES,
+        );
+        assert_eq!(proof.action_details.prefix_before_gap, Some(0));
+        assert!(proof.action_details.entries.is_empty());
+        assert_eq!(proof.action_details.bytes, 0);
+
+        let tmp = TempDir::new().unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            Checksum256::ZERO,
+            BlockLog::open(tmp.path().join("blocks")).unwrap(),
+            synthetic_head(1, 1),
+            None,
+            DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+        );
+        provider.record_light_proof(
+            synthetic_head(height, 1),
+            synthetic_bootstrap(height, 1),
+            proof,
+        );
+        let p = provider
+            .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(1))
+            .expect("exact lookup with zero budget");
+        assert_eq!(p.leaf_index, 1);
+        assert!(p.details_omitted);
+        assert!(p.action.is_none() && p.return_value.is_none() && p.receipt.is_none());
+        assert_exact_proofs_verify(&provider, height);
+        let filtered = provider
+            .get_action_proof(
+                BlockLookup::Num(height),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    action_name: Some(Name::from_raw(Name::encode_unchecked("transfer"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("zero budget makes filters indeterminate");
+        assert!(matches!(
+            filtered,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
+    }
+
     #[test]
     fn light_proof_cache_receipt_and_return_bytes_count_toward_eviction() {
         let proof = expanded_proof(1, 1, 1024);
