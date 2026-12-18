@@ -204,7 +204,10 @@ export interface VerifyActionProofOptions {
    * pass `receiptDigest` computed from the action receipt you expect.
    */
   actionIndex?: number;
-  /** Exact 64-char hex action receipt digest (`SHA-256(fc::raw::pack(action_receipt))`). */
+  /**
+   * Exact 64-char hex Savanna action leaf digest (Spring `action_trace::digest_savanna`),
+   * the value `get_action_proof` returns as `receipt_digest`.
+   */
   receiptDigest?: Checksum256Hex;
   /** Require `block_num <= last_irreversible_block_num` during WASM verification (default `true`). */
   requireFinalized?: boolean;

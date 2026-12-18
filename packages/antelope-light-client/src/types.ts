@@ -226,7 +226,10 @@ export interface SavannaActionProof {
   finality_leaf: FinalityLeafNode;
   /** Cumulative `validation_tree` frontier immediately prior to appending `finality_leaf`. */
   pre_validation_tree: IncrementalMerkleTree;
-  /** `SHA-256(fc::raw::pack(action_receipt))` proven to be in `finality_leaf.action_mroot`. */
+  /**
+   * Savanna action leaf digest (Spring `action_trace::digest_savanna`) proven to be in
+   * `finality_leaf.action_mroot`.
+   */
   receipt_digest: Checksum256Hex;
   /** Savanna `bit_floor` Merkle inclusion proof inside `finality_leaf.action_mroot`. */
   action_proof: SavannaMerkleProof;

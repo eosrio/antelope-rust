@@ -42,7 +42,7 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 
 Filters count matches from zero in execution order. Matches before the first gap still work. If the requested occurrence cannot be established before that gap, HTTP `400` returns `error.code` **`3990001`** (`action_proof_details_omitted`), not a definitive miss. Retry by `action_index` or `receipt_digest`: the proof remains verifiable even when `action`, `return_value` and `receipt` are absent. These exact lookups also return any cached details after a skipped leaf.
 
-Only `receipt_digest` is proven. `details_omitted`, which occurrence a filter matched, and the returned `action`, `return_value` and `receipt` are the node's claims; see the light client [trust model](./light-client.md#trust-model) for how to check them.
+The proof covers `receipt_digest` and the block it is in. `details_omitted`, which occurrence a filter matched, and the returned `action`, `return_value` and `receipt` are the node's claims; see the light client [trust model](./light-client.md#trust-model) for how to check them.
 
 ### Transaction Submission Endpoints
 
