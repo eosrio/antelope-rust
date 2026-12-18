@@ -12,8 +12,10 @@ use wasmtime::{
     Strategy, WasmFeatures,
 };
 
-/// Exact pinned Wasmtime version compiled into this workspace.
-pub const WASMTIME_VERSION: &str = "51.0.0";
+/// Exact pinned Wasmtime version compiled into this workspace and written into `.cwasm` envelopes.
+///
+/// Must match the `wasmtime` package version in the workspace `Cargo.lock`. A unit test enforces that.
+pub const WASMTIME_VERSION: &str = "51.0.2";
 
 /// Default number of concurrent pooled instance/memory/table slots per primary runtime Wasmtime
 /// [`Engine`] (`WinchBaseline`, and the `cranelift_engine` of `CraneliftOptimizing` / `Tiered`).
@@ -304,4 +306,56 @@ pub fn compute_config_fingerprint(
         .precompile_compatibility_hash()
         .hash(&mut hasher);
     hasher.0.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WASMTIME_VERSION;
+
+    /// `name = "wasmtime"` package version from the workspace lockfile.
+    ///
+    /// Ignores `wasmtime-*` crates. Fails if the package is missing or locked at more than one version.
+    fn locked_wasmtime_version(lockfile: &str) -> String {
+        let mut versions = Vec::new();
+        let mut in_package = false;
+        let mut name = None;
+        for line in lockfile.lines() {
+            let line = line.trim();
+            if line == "[[package]]" {
+                in_package = true;
+                name = None;
+                continue;
+            }
+            if !in_package || line.starts_with('[') {
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("name = ") {
+                name = Some(value.trim_matches('"'));
+            } else if let Some(value) = line.strip_prefix("version = ")
+                && name == Some("wasmtime")
+            {
+                versions.push(value.trim_matches('"').to_owned());
+                in_package = false;
+            }
+        }
+        assert!(
+            !versions.is_empty(),
+            "Cargo.lock has no package named wasmtime"
+        );
+        assert_eq!(
+            versions.len(),
+            1,
+            "Cargo.lock pins wasmtime at more than one version: {versions:?}"
+        );
+        versions.remove(0)
+    }
+
+    #[test]
+    fn wasmtime_envelope_version_matches_cargo_lock() {
+        let locked = locked_wasmtime_version(include_str!("../../../../Cargo.lock"));
+        assert_eq!(
+            WASMTIME_VERSION, locked,
+            "WASMTIME_VERSION is written into .cwasm envelopes and must match Cargo.lock"
+        );
+    }
 }

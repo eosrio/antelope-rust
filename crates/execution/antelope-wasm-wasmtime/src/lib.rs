@@ -1147,7 +1147,7 @@ struct PendingWinchPromotion {
     holder: Weak<TieredWinchHolder>,
 }
 
-/// Real Wasmtime `51.0.0` [`WasmEngine`] supporting Winch single-pass baseline compilation,
+/// Real Wasmtime `51.0.2` [`WasmEngine`] supporting Winch single-pass baseline compilation,
 /// synchronous out-of-process Cranelift optimization, and live non-blocking Winch -> background
 /// out-of-process Cranelift hot-contract tiering.
 #[derive(Clone)]
