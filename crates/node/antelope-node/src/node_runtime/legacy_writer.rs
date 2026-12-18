@@ -226,6 +226,16 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 verify_or_append_block_log(log, entry, sync)
             },
         )?;
+        if matches!(
+            config.engine,
+            ExecutionTier::Cranelift | ExecutionTier::Tiered
+        ) && let Err(reason) = follower.check_oop_compiler()
+        {
+            tracing::warn!(
+                reason = %reason,
+                "Cranelift compiler startup self-check failed; contracts will run on Winch until antelope-cranelift-compiler matches this node"
+            );
+        }
         if let Some(archive) = replay_archive
             && !follower.ready()
         {
@@ -612,7 +622,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     total_us: start.elapsed().as_micros() as u64,
                     ..Default::default()
                 },
-                wasm_cache: Default::default(),
+                wasm_cache: self.follower.wasm_cache_stats(),
                 live_overlay_bytes: spill.live_overlay_bytes,
                 peak_live_overlay_bytes: spill.peak_live_overlay_bytes,
                 spilled_blocks: spill.blocks_spilled_to_wal,

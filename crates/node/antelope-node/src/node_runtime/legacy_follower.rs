@@ -1350,6 +1350,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         &self.state
     }
 
+    pub(super) fn check_oop_compiler(&self) -> Result<(), String> {
+        self.executor.check_oop_compiler()
+    }
+
+    pub(super) fn wasm_cache_stats(&self) -> antelope_chain::WasmCacheStats {
+        self.executor.wasm_cache_stats()
+    }
+
     pub(super) fn known(&self, id: &Checksum256) -> bool {
         self.at(BlockHeader::num_from_id(id))
             .is_some_and(|head| head.block_id() == *id)

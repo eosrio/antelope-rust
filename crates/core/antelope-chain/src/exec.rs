@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use antelope_crypto::BlockSigner;
@@ -49,6 +49,40 @@ use antelope_wasm_wasmtime::{
     CodeCacheBinding, LockstepEngine, WasmtimeEngine, WasmtimePreparedModule,
 };
 use serde::{Deserialize, Serialize};
+
+const WINCH_FALLBACK_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Monotonic so a wall-clock jump backwards cannot silence fallback warnings.
+fn winch_fallback_warn_due(now: Instant) -> bool {
+    static LAST_WARN: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+    let mut last = LAST_WARN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !winch_fallback_interval_elapsed(*last, now) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+fn winch_fallback_interval_elapsed(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= WINCH_FALLBACK_WARN_INTERVAL)
+}
+
+fn note_winch_fallback(
+    winch_fallbacks: &mut u64,
+    last_winch_fallback: &mut Option<String>,
+    code_hash: Checksum256,
+    reason: Option<&str>,
+) {
+    *winch_fallbacks = winch_fallbacks.saturating_add(1);
+    *last_winch_fallback = reason.map(str::to_owned);
+    if winch_fallback_warn_due(Instant::now()) {
+        tracing::warn!(
+            code_hash = %code_hash,
+            reason = reason.unwrap_or("unspecified"),
+            "Winch fallback: out-of-process Cranelift artifact was rejected or unavailable; contract will run on Winch"
+        );
+    }
+}
 
 use crate::access_log::{TxAccessCollector, TxAccessRecord};
 use crate::action_admission::{ActionAdmissionRegistry, ActionEntryKind};
@@ -400,6 +434,10 @@ pub struct WasmCacheStats {
     /// primary's deterministic outcome was accepted unverified.
     #[serde(default)]
     pub lockstep_unverified_total: u64,
+    /// Cumulative modules prepared on Winch because the out-of-process Cranelift compiler
+    /// was missing, mismatched, or failed.
+    #[serde(default)]
+    pub winch_fallbacks: u64,
 }
 
 /// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`]
@@ -1109,6 +1147,22 @@ impl PreparedCache {
             stack_fallbacks,
             pool_fallbacks,
             lockstep_unverified_total: self.lockstep_unverified_total,
+            winch_fallbacks: self.winch_fallbacks,
+        }
+    }
+
+    /// Compiles a tiny module through the out-of-process Cranelift compiler.
+    ///
+    /// `Ok` means the compiler binary matches this process. A missing binary or an envelope
+    /// version mismatch is `Err`. Winch-only and wasmi tiers return `Ok`.
+    pub fn check_oop_compiler(&self) -> Result<(), String> {
+        match &self.backend {
+            EngineBackend::Wasmtime { engine, .. }
+                if matches!(self.tier, ExecutionTier::Cranelift | ExecutionTier::Tiered) =>
+            {
+                engine.check_oop_compiler()
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1319,8 +1373,12 @@ impl PreparedCache {
                     }
                 };
                 if prepared.fell_back_to_winch() {
-                    self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
-                    self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
+                    note_winch_fallback(
+                        &mut self.winch_fallbacks,
+                        &mut self.last_winch_fallback,
+                        code_hash,
+                        prepared.fallback_reason(),
+                    );
                 }
                 self.misses = self.misses.saturating_add(1);
                 self.compile_us_total = self
@@ -1454,8 +1512,12 @@ impl PreparedCache {
                 }
             };
             if prepared.fell_back_to_winch() {
-                self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
-                self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
+                note_winch_fallback(
+                    &mut self.winch_fallbacks,
+                    &mut self.last_winch_fallback,
+                    code_hash,
+                    prepared.fallback_reason(),
+                );
             }
             let (slot, _evicted) = modules.insert(key, (Arc::new(prepared), false));
             return Ok(slot);
@@ -1804,6 +1866,11 @@ impl LegacyBlockExecutor {
     #[must_use]
     pub fn wasm_cache_stats(&self) -> WasmCacheStats {
         self.wasm_cache.stats()
+    }
+
+    /// Compiles a tiny module through the out-of-process Cranelift compiler.
+    pub fn check_oop_compiler(&self) -> Result<(), String> {
+        self.wasm_cache.check_oop_compiler()
     }
 
     #[cfg(test)]
@@ -4440,6 +4507,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.wasm_cache.stats()
     }
 
+    /// Compiles a tiny module through the out-of-process Cranelift compiler.
+    ///
+    /// `Ok` means the compiler binary matches this process. A missing binary or an envelope
+    /// version mismatch is `Err`. Winch-only and wasmi tiers return `Ok`.
+    pub fn check_oop_compiler(&self) -> Result<(), String> {
+        self.wasm_cache.check_oop_compiler()
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_lockstep_secondary_timeouts(&mut self, count: usize) {
         self.wasm_cache.force_lockstep_secondary_timeouts = count;
@@ -4448,10 +4523,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Returns how many contract modules were prepared on the Winch baseline because the
     /// out-of-process Cranelift compiler was unavailable or failed, and the latest reason.
     ///
-    /// The fallback is silent by design: both engines produce the same results. A caller
-    /// that must know the optimizing tier really ran (a test comparing tiers, an operator
-    /// checking a deployment) reads this instead of the configured [`ExecutionTier`].
-    /// Always `(0, None)` on tiers that never use Cranelift.
+    /// Both engines produce the same results. A fallback is still an operator signal: the
+    /// optimizing compiler was missing or rejected the artifact, so the contract ran on Winch.
+    /// A rate-limited warning is emitted when a fallback is recorded. Always `(0, None)` on tiers
+    /// that never use Cranelift.
     #[must_use]
     pub fn winch_fallbacks(&self) -> (u64, Option<&str>) {
         (
@@ -10383,6 +10458,20 @@ mod tests {
             &producing(10_000, Some(10_000), 1_000_000, None),
             &deadline
         )));
+    }
+
+    #[test]
+    fn winch_fallback_warning_is_rate_limited() {
+        let t0 = Instant::now();
+        assert!(winch_fallback_interval_elapsed(None, t0));
+        assert!(!winch_fallback_interval_elapsed(
+            Some(t0),
+            t0 + Duration::from_millis(29_999)
+        ));
+        assert!(winch_fallback_interval_elapsed(
+            Some(t0),
+            t0 + Duration::from_secs(30)
+        ));
     }
 
     #[test]
