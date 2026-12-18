@@ -33,6 +33,21 @@ pub use replay::{LegacyReplayState, VerifiedSavannaHandoff};
 pub use schedule::ScheduleError;
 pub use signing::LegacySigningError;
 
+/// Active and pending producer schedules of a legacy DPoS block-state checkpoint, the bytes a
+/// chain stores in `StorageSlot::BlockState` before its Savanna switch. The pending schedule is
+/// `None` when no nonempty schedule awaits promotion. Used by chain API reads of finalized
+/// state, which cannot decode this checkpoint as a Savanna block state.
+pub fn checkpoint_producer_schedules(
+    bytes: &[u8],
+    timing: TimingSpec,
+) -> Result<(ProducerAuthoritySchedule, Option<ProducerAuthoritySchedule>), LegacyDposError> {
+    let (state, _) = LegacyDposState::decode_checkpoint(bytes, timing)?;
+    let pending = state
+        .pending_schedule()
+        .map(|(_, schedule)| schedule.clone());
+    Ok((state.active_schedule().clone(), pending))
+}
+
 /// A legacy header failed consensus validation.
 #[derive(Debug, Error)]
 pub enum LegacyDposError {

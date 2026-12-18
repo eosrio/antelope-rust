@@ -1804,3 +1804,197 @@ async fn legacy_genesis_archive_replay_batches_commits_and_reports_throughput() 
     }
     Ok(())
 }
+
+/// POSTs `body` to `/v1/chain/{path}` and returns the status and the JSON body.
+async fn post_chain_api(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<(u16, serde_json::Value)> {
+    let resp = client
+        .post(format!("{base}/{path}"))
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await?;
+    Ok((status, serde_json::from_str(&text).unwrap_or_default()))
+}
+
+/// Before the Savanna switch the chain writer serves no chain-state reads, so a `head` mode
+/// node reads them from the last irreversible block instead of answering 503. `get_info`
+/// keeps reporting the writer's head, `get_producer_schedule` reports the legacy schedule and
+/// `get_finalizer_info` is empty, as in Spring before Savanna. Transactions and
+/// `get_required_keys` stay on the writer (503). After the switch, reads come from head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let node = NodeRuntime::start_with_producer_and_storage(
+        cfg,
+        ProducerNodeConfig::default(),
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let eosio = || serde_json::json!({ "account_name": "eosio" });
+
+    for block in &blocks[1..60] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let head = node.head_state().await?.block_num;
+    let lib = node.committed_lib_block_num();
+    assert!(lib < head, "LIB {lib} must trail head {head}");
+
+    let (status, info) = post_chain_api(&client, &base, "get_info", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(
+        info["head_block_num"], head,
+        "get_info reports the writer's head"
+    );
+
+    let (status, account) = post_chain_api(&client, &base, "get_account", eosio()).await?;
+    assert_eq!(status, 200, "{account}");
+    assert_eq!(
+        account["head_block_num"], lib,
+        "state reads come from the last irreversible block"
+    );
+    let (status, abi) = post_chain_api(&client, &base, "get_abi", eosio()).await?;
+    assert_eq!(status, 200, "{abi}");
+    assert!(
+        abi["abi"]["actions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "{abi}"
+    );
+    let (status, rows) = post_chain_api(
+        &client,
+        &base,
+        "get_table_rows",
+        serde_json::json!({ "code": "eosio", "scope": "eosio", "table": "abihash", "json": true, "limit": -1 }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{rows}");
+
+    let (status, schedule) = post_chain_api(
+        &client,
+        &base,
+        "get_producer_schedule",
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(status, 200, "{schedule}");
+    assert_eq!(
+        schedule["active"]["producers"][0]["producer_name"], "eosio",
+        "{schedule}"
+    );
+    let (status, finalizers) =
+        post_chain_api(&client, &base, "get_finalizer_info", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{finalizers}");
+    assert_eq!(
+        finalizers,
+        serde_json::json!({
+            "active_finalizer_policy": null,
+            "pending_finalizer_policy": null,
+            "last_tracked_votes": []
+        })
+    );
+    let (status, keys) = post_chain_api(
+        &client,
+        &base,
+        "get_required_keys",
+        serde_json::json!({ "transaction": {}, "available_keys": [] }),
+    )
+    .await?;
+    assert_eq!(status, 503, "{keys}");
+
+    for block in &blocks[60..] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(
+        node.writer.savanna_head().is_some(),
+        "crossed the Savanna switch"
+    );
+    let head = node.head_state().await?.block_num;
+    let (status, account) = post_chain_api(&client, &base, "get_account", eosio()).await?;
+    assert_eq!(status, 200, "{account}");
+    assert_eq!(
+        account["head_block_num"], head,
+        "after the switch reads come from head"
+    );
+    let (status, keys) = post_chain_api(
+        &client,
+        &base,
+        "get_required_keys",
+        serde_json::json!({ "transaction": {}, "available_keys": [] }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{keys}");
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// `[http] read_mode = "irreversible"` starts on a legacy DPoS chain and serves chain reads,
+/// including `get_info`, from the last irreversible block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_irreversible_mode_starts_and_reads_finalized_state() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let prod_cfg = ProducerNodeConfig {
+        http_read_mode: HttpReadMode::Irreversible,
+        ..Default::default()
+    };
+    let node =
+        NodeRuntime::start_with_producer_and_storage(cfg, prod_cfg, NodeStorageConfig::default())
+            .await?;
+    for block in &blocks[1..60] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let lib = node.committed_lib_block_num();
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    let (status, info) = post_chain_api(&client, &base, "get_info", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(
+        info["head_block_num"], lib,
+        "irreversible get_info reports LIB as head"
+    );
+    let (status, account) = post_chain_api(
+        &client,
+        &base,
+        "get_account",
+        serde_json::json!({ "account_name": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{account}");
+    assert_eq!(account["head_block_num"], lib);
+    let (status, schedule) = post_chain_api(
+        &client,
+        &base,
+        "get_producer_schedule",
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(status, 200, "{schedule}");
+    assert_eq!(schedule["active"]["producers"][0]["producer_name"], "eosio");
+    let (status, finalizers) =
+        post_chain_api(&client, &base, "get_finalizer_info", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{finalizers}");
+    assert!(
+        finalizers["active_finalizer_policy"].is_null(),
+        "{finalizers}"
+    );
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}

@@ -590,6 +590,12 @@ impl ReadViewScope<'_> {
             .map(|facts| (facts.slot, facts.time_us))
     }
 
+    /// The chain's block timing.
+    #[must_use]
+    pub fn timing(&self) -> TimingSpec {
+        self.view.timing
+    }
+
     /// Header facts of the watermark block (`None` if the node does not have the block).
     #[must_use]
     pub fn head_header(&self) -> Option<HeaderFacts> {
@@ -928,14 +934,25 @@ pub fn query_producer_schedule_from_bootstrap<B: FinalizedBackend>(
     boot: &SavannaBootstrapState,
     state: &ChainState<B>,
 ) -> Result<ProducerScheduleInfo, ApiError> {
-    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
     let active = Some(boot.active_proposer_policy.proposer_schedule.clone());
     let pending = boot
         .latest_pending_proposer_policy
         .as_ref()
         .map(|p| p.proposer_schedule.clone());
-    // Mirrors Spring v1.2.2 `read_only::get_producer_schedule`: `proposed` reflects
-    // `proposed_producers_legacy()` (empty for Savanna unless `proposed_schedule_block_num` is set).
+    Ok(ProducerScheduleInfo {
+        active,
+        pending,
+        proposed: proposed_legacy_schedule(state)?,
+    })
+}
+
+/// Spring v1.2.2 `proposed_producers_legacy()` from `global_property_object`: the proposed
+/// schedule while `proposed_schedule_block_num` is set and the schedule is nonempty (always
+/// `None` once Savanna is active, as `read_only::get_producer_schedule` reports it).
+fn proposed_legacy_schedule<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<Option<ProducerAuthoritySchedule>, ApiError> {
+    let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
     let proposed = match state.get_global_property().map_err(state_err)? {
         Some(gpo)
             if gpo.proposed_schedule_block_num.is_some()
@@ -971,25 +988,39 @@ pub fn query_producer_schedule_from_bootstrap<B: FinalizedBackend>(
         }
         _ => None,
     };
-    Ok(ProducerScheduleInfo {
-        active,
-        pending,
-        proposed,
-    })
+    Ok(proposed)
 }
 
-/// Decodes [`SavannaBootstrapState`] from `StorageSlot::BlockState` inside `state` (used by
-/// `read_mode = "irreversible"`).
+/// Decodes the finalized `StorageSlot::BlockState` inside `state` for
+/// `POST /v1/chain/get_producer_schedule` (used by finalized-state reads). A chain before its
+/// Savanna switch stores a legacy DPoS checkpoint there instead of a [`SavannaBootstrapState`]:
+/// its active and pending schedules are reported as Spring's `active_producers()` and
+/// `pending_producers()` report them on such a chain.
 pub fn query_producer_schedule_from_state<B: FinalizedBackend>(
     state: &ChainState<B>,
+    timing: TimingSpec,
 ) -> Result<ProducerScheduleInfo, ApiError> {
     let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
     let Some(raw_bs) = state.get_block_state_raw().map_err(state_err)? else {
         return Ok(ProducerScheduleInfo::default());
     };
-    let boot = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)
-        .map_err(|e| ApiError::Internal(format!("decode finalized block_state failed: {e}")))?;
-    query_producer_schedule_from_bootstrap(&boot, state)
+    match SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs) {
+        Ok(boot) => query_producer_schedule_from_bootstrap(&boot, state),
+        Err(savanna_err) => {
+            let (active, pending) =
+                antelope_chain::legacy_dpos::checkpoint_producer_schedules(&raw_bs, timing)
+                    .map_err(|legacy_err| {
+                        ApiError::Internal(format!(
+                            "decode finalized block_state failed: {savanna_err} (as legacy DPoS: {legacy_err})"
+                        ))
+                    })?;
+            Ok(ProducerScheduleInfo {
+                active: Some(active),
+                pending,
+                proposed: proposed_legacy_schedule(state)?,
+            })
+        }
+    }
 }
 
 /// Upper bound on cached finalizer public keys in [`TrackedFinalizerVotes`] before pruning keys
@@ -1140,17 +1171,30 @@ pub fn query_finalizer_info_from_bootstrap(boot: &SavannaBootstrapState) -> Fina
 }
 
 /// Decodes [`SavannaBootstrapState`] from `StorageSlot::BlockState` inside `state` for
-/// `POST /v1/chain/get_finalizer_info` (used by `read_mode = "irreversible"`).
+/// `POST /v1/chain/get_finalizer_info` (used by finalized-state reads). A chain before its
+/// Savanna switch has no finalizer policy, so a legacy DPoS checkpoint there gives the empty
+/// result Spring returns while `head_active_finalizer_policy()` is null.
 pub fn query_finalizer_info_from_state<B: FinalizedBackend>(
     state: &ChainState<B>,
+    timing: TimingSpec,
 ) -> Result<FinalizerInfoResult, ApiError> {
     let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
     let Some(raw_bs) = state.get_block_state_raw().map_err(state_err)? else {
         return Ok(FinalizerInfoResult::default());
     };
-    let boot = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)
-        .map_err(|e| ApiError::Internal(format!("decode finalized block_state failed: {e}")))?;
-    Ok(query_finalizer_info_from_bootstrap(&boot))
+    match SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs) {
+        Ok(boot) => Ok(query_finalizer_info_from_bootstrap(&boot)),
+        Err(savanna_err) => {
+            antelope_chain::legacy_dpos::checkpoint_producer_schedules(&raw_bs, timing).map_err(
+                |legacy_err| {
+                    ApiError::Internal(format!(
+                        "decode finalized block_state failed: {savanna_err} (as legacy DPoS: {legacy_err})"
+                    ))
+                },
+            )?;
+            Ok(FinalizerInfoResult::default())
+        }
+    }
 }
 
 /// Reads [`ConsensusParameters`] from `global_property_object`, with the activation of
