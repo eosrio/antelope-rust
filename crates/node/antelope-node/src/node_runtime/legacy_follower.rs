@@ -3076,12 +3076,17 @@ mod tests {
             Ok(())
         });
         assert!(crashed.is_err());
-        let first = winners[0].block_id()?;
-        assert_eq!(fixture.log.get_block_id_by_num(5)?, Some(first));
         assert_eq!(archive.get_block_id(5), Some(losing));
         archive.sync_disk()?;
         drop(follower);
         drop(archive);
+        // Reopen the block log from disk, as a restarted process would: the synced append
+        // must have reached it.
+        let blocks = fixture.dir.path().join("blocks");
+        fixture.log = BlockLog::open(fixture.dir.path().join("released-log"))?;
+        fixture.log = BlockLog::open(&blocks)?;
+        let first = winners[0].block_id()?;
+        assert_eq!(fixture.log.get_block_id_by_num(5)?, Some(first));
 
         let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
         let recorder = fixture.resume_ship_recorder(&archive)?;
