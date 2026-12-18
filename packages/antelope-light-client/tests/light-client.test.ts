@@ -7,6 +7,7 @@ import {
   AntelopeRpcLightSync,
   LightClientBindingError,
   LightClientError,
+  RpcHttpError,
   PqSavannaLightClient,
   SavannaLightClient,
   computeActionMroot,
@@ -1167,6 +1168,117 @@ describe("PRR-084 verifyActionProof binds the proof to the request", () => {
       } finally {
         sync.free();
       }
+    }
+  });
+
+  test("RpcHttpError parses Antelope FC error code, name and what", () => {
+    const unknownBody = JSON.stringify({
+      code: 400,
+      message: "Bad Request",
+      error: {
+        code: 3100002,
+        name: "unknown_block_exception",
+        what: "Unknown block",
+        details: [
+          {
+            message: "action proof record for block #999 not found in cache",
+            file: "antelope_node",
+            line_number: 0,
+            method: "/v1/chain/get_action_proof",
+          },
+        ],
+      },
+    });
+    const unknown = new RpcHttpError(
+      "https://node.invalid/v1/chain/get_action_proof",
+      400,
+      unknownBody,
+    );
+    expect(unknown).toBeInstanceOf(RpcHttpError);
+    expect(unknown).toBeInstanceOf(LightClientError);
+    expect(unknown.status).toBe(400);
+    expect(unknown.errorCode).toBe(3_100_002);
+    expect(unknown.errorName).toBe("unknown_block_exception");
+    expect(unknown.errorWhat).toBe("Unknown block");
+    expect(unknown.responseBody).toBe(unknownBody);
+
+    const deadlineBody = JSON.stringify({
+      code: 408,
+      message: "Request Timeout",
+      error: {
+        code: 3080004,
+        name: "tx_cpu_usage_exceeded",
+        what: "Transaction exceeded the current CPU usage limit",
+        details: [],
+      },
+    });
+    const deadline = new RpcHttpError(
+      "https://node.invalid/v1/chain/get_action_proof",
+      408,
+      deadlineBody,
+    );
+    expect(deadline.status).toBe(408);
+    expect(deadline.errorCode).toBe(3_080_004);
+    expect(deadline.errorName).toBe("tx_cpu_usage_exceeded");
+    expect(deadline.errorWhat).toBe("Transaction exceeded the current CPU usage limit");
+
+    for (const body of [
+      "not json",
+      "{}",
+      JSON.stringify({ error: { name: "x" } }),
+      JSON.stringify({ error: { code: "3100002", name: "unknown_block_exception" } }),
+      JSON.stringify({ error: { code: 3100002 } }),
+    ]) {
+      const err = new RpcHttpError("https://node.invalid/x", 500, body);
+      expect(err.errorCode).toBe(null);
+      expect(err.errorName).toBe(null);
+      expect(err.errorWhat).toBe(null);
+    }
+  });
+
+  test("verifyActionProof surfaces the parsed RpcHttpError for an unknown block", async () => {
+    const mock = makeFastModeMock();
+    const unknownBody = JSON.stringify({
+      code: 400,
+      message: "Bad Request",
+      error: {
+        code: 3100002,
+        name: "unknown_block_exception",
+        what: "Unknown block",
+        details: [],
+      },
+    });
+    const fetch: FetchLike = async (input, init) => {
+      if (new URL(String(input)).pathname === "/v1/chain/get_action_proof") {
+        return new Response(unknownBody, {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return mock.fetch(input, init);
+    };
+    const sync = await AntelopeRpcLightSync.bootstrapFromNode({
+      rpcUrl: "https://mock-antelope.invalid",
+      trustedAnchor: await pinnedAnchor(),
+      fetch,
+    });
+    await sync.syncToHead();
+    try {
+      let caught: unknown;
+      try {
+        await sync.verifyActionProof({ blockNumOrId: 102, actionIndex: 2 });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(RpcHttpError);
+      if (caught instanceof RpcHttpError) {
+        expect(caught.status).toBe(400);
+        expect(caught.errorCode).toBe(3_100_002);
+        expect(caught.errorName).toBe("unknown_block_exception");
+        expect(caught.errorWhat).toBe("Unknown block");
+      }
+    } finally {
+      sync.free();
     }
   });
 
