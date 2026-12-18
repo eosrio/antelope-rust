@@ -1896,7 +1896,7 @@ where
             // unlocked handoff window between `dst` drop and `DirLock::acquire` below; offline
             // repack assumes single-operator control of `dst_dir`, and re-acquiring here guards
             // identity stamping, `phase1_complete` checkpointing, verification, and marker removal.
-            held_lock = Some(DirLock::acquire(&opts.dst_dir).map_err(map_dir_lock_error)?);
+            held_lock = Some(acquire_handoff_dir_lock(&opts.dst_dir)?);
             if let Some(ref identity) = src_identity {
                 BlockLog::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
             }
@@ -2495,7 +2495,7 @@ where
             // unlocked handoff window between `dst` drop and `DirLock::acquire` below; offline
             // repack assumes single-operator control of `dst_dir`, and re-acquiring here guards
             // identity stamping, `phase1_complete` checkpointing, verification, and marker removal.
-            held_lock = Some(DirLock::acquire(&opts.dst_dir).map_err(map_dir_lock_error)?);
+            held_lock = Some(acquire_handoff_dir_lock(&opts.dst_dir)?);
             if let Some(ref identity) = src_identity {
                 ShipDiskStore::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
             }
@@ -3092,6 +3092,42 @@ fn map_dir_lock_error(err: SegmentCatalogError) -> RepackError {
             format!("exclusive directory lock already held: {}", path.display()),
         )),
         other => RepackError::Corrupt(other.to_string()),
+    }
+}
+
+/// Re-acquires `dst_dir` after the destination writer was dropped at the phase-1 handoff.
+///
+/// Offline repack spawns no child processes, so the lock is free as soon as `dst` drops.
+/// Unit tests in this binary also spawn the out-of-process Cranelift compiler on other
+/// threads; on Unix a forked child briefly shares this process's open file descriptions
+/// until it execs, so a writer lock fd inherited before exec keeps `flock(2)` held for a few
+/// milliseconds past our drop. Tests retry `LockHeld` for a bounded time; production fails
+/// immediately.
+fn acquire_handoff_dir_lock(dir: &Path) -> Result<DirLock> {
+    #[cfg(test)]
+    {
+        acquire_handoff_dir_lock_until(dir, HANDOFF_LOCK_RETRY_WINDOW)
+    }
+    #[cfg(not(test))]
+    {
+        DirLock::acquire(dir).map_err(map_dir_lock_error)
+    }
+}
+
+#[cfg(test)]
+const HANDOFF_LOCK_RETRY_WINDOW: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+fn acquire_handoff_dir_lock_until(dir: &Path, window: Duration) -> Result<DirLock> {
+    let started = Instant::now();
+    loop {
+        match DirLock::acquire(dir) {
+            Ok(lock) => return Ok(lock),
+            Err(SegmentCatalogError::LockHeld { .. }) if started.elapsed() < window => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => return Err(map_dir_lock_error(err)),
+        }
     }
 }
 
@@ -10569,6 +10605,32 @@ mod tests {
         store.sync_all().unwrap();
         let identity = antelope_primitives::PersistedIdentity::spring(chain_id);
         ShipDiskStore::write_persisted_identity_atomic(dir, &identity).unwrap();
+    }
+
+    #[test]
+    fn handoff_dir_lock_waits_for_a_holder_to_release_and_gives_up_bounded() {
+        let tmp = TempDir::new().unwrap();
+        let held = DirLock::acquire(tmp.path()).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(held);
+        });
+        let lock = acquire_handoff_dir_lock_until(tmp.path(), Duration::from_secs(2))
+            .expect("handoff lock waits for a short-lived holder");
+        release.join().unwrap();
+        drop(lock);
+
+        // A holder that never releases must still fail within the bounded window, not hang.
+        let held = DirLock::acquire(tmp.path()).unwrap();
+        let started = Instant::now();
+        let err = acquire_handoff_dir_lock_until(tmp.path(), Duration::from_millis(30))
+            .expect_err("bounded retry gives up on a persistent holder");
+        assert!(
+            matches!(&err, RepackError::Io(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(held);
     }
 
     #[test]
