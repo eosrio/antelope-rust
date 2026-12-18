@@ -1338,6 +1338,10 @@ fn resolve_activated_features(
     {
         whitelisted.push("mldsa_verify".to_owned());
     }
+    // Spring snapshots encode `protocol_state_object.whitelisted_intrinsics` as
+    // `std::set<std::string>`.
+    whitelisted.sort_unstable();
+    whitelisted.dedup();
 
     // Must exceed the highest enabled `WirePublicKey::key_type_tag()` (`0=K1..9=FNDSA1024`) so
     // `host_adapter` accepts all key types enabled by `spec`.
@@ -1701,6 +1705,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     let mut seeded = HashSet::new();
 
     let system_account = sys.system_account;
+    seed_reserved_permission(state, system_account, permission_times.1)?;
     let sys_auth = single_key_authority(genesis.spring_genesis.initial_key.clone());
     seed_account(
         state,
@@ -2797,10 +2802,11 @@ mod tests {
         for fname in ["genesis.bin", "genesis.bin.gz"] {
             let out_path = tmp.path().join(fname);
             let report = write_genesis_v8_snapshot_atomic(&resolved, &out_path).unwrap();
-            // Golden uncompressed v8 bytes from the direct Savanna genesis writer at 455b86d.
+            // Golden uncompressed v8 bytes (includes Spring reserved permission ID 0 and
+            // canonical sorted `whitelisted_intrinsics`; Issue #203).
             assert_eq!(
                 report.uncompressed_sha256,
-                "ed06b54b8ec4bfaebfb6d8aa0e7619834a7f560af9c96476f9daf3ef56dcae58"
+                "d8dfe877f3b7fcd4f9f1b278d557dbfe094b2905c28d33841631bad607ed3134"
             );
             assert_eq!(report.genesis_block_num, 1);
             assert_eq!(report.chain_id, resolved.chain_id.to_string());
@@ -3287,5 +3293,210 @@ mod tests {
             format!("{err:#}").contains("unknown field `typo_field`"),
             "unexpected error: {err:#}"
         );
+    }
+
+    /// Issue #203: Savanna genesis v8 snapshots must emit Spring's reserved permission ID 0 first,
+    /// followed by `<system_account>@owner` (ID 1, owning usage ID 0) and parent-before-child
+    /// topological order for all remaining permissions (`authorization_manager.cpp:66-81`), and
+    /// canonical sorted `std::set<std::string>` `whitelisted_intrinsics` in
+    /// `protocol_state_object`.
+    #[test]
+    fn savanna_genesis_snapshot_matches_spring_v8_invariants() {
+        use antelope_snapshot::stream::SnapshotFrameReader;
+        use antelope_snapshot::{SnapshotSource, SnapshotVersion};
+        use antelope_state::SnapshotInput;
+
+        let alcor_spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
+        let vaulta_spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/vaulta.toml")).unwrap();
+
+        let (_, init_k1) = det_k1(0x90);
+        let (_, p1_k1) = det_k1(0x91);
+        let (_, p2_k1) = det_k1(0x92);
+        let (_, p3_k1) = det_k1(0x93);
+        let (_, p4_k1) = det_k1(0x94);
+        let fin_keys = [det_bls(0xA1), det_bls(0xA2), det_bls(0xA3), det_bls(0xA4)];
+
+        let genesis_json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{init_k1}",
+                "savanna": {{
+                    "activated_features": "all_spring",
+                    "initial_producers": [
+                        {{ "producer_name": "proda", "block_signing_key": "{p1_k1}" }},
+                        {{ "producer_name": "prodb", "block_signing_key": "{p2_k1}" }},
+                        {{ "producer_name": "prodc", "block_signing_key": "{p3_k1}" }},
+                        {{ "producer_name": "prodd", "block_signing_key": "{p4_k1}" }}
+                    ],
+                    "initial_finalizers": [
+                        {{ "description": "fin-1", "weight": 1, "public_key": "{f0}" }},
+                        {{ "description": "fin-2", "weight": 1, "public_key": "{f1}" }},
+                        {{ "description": "fin-3", "weight": 1, "public_key": "{f2}" }},
+                        {{ "description": "fin-4", "weight": 1, "public_key": "{f3}" }}
+                    ]
+                }}
+            }}"#,
+            f0 = fin_keys[0],
+            f1 = fin_keys[1],
+            f2 = fin_keys[2],
+            f3 = fin_keys[3],
+        );
+
+        for (label, spec) in [("alcor-testnet", alcor_spec), ("vaulta", vaulta_spec)] {
+            let resolved = parse_and_resolve_genesis_str(&genesis_json, &spec, &[]).unwrap();
+            let (raw_bytes, summary) = build_genesis_v8_snapshot_bytes(&resolved).unwrap();
+            assert_eq!(summary.head_block_num, Some(1), "{label}");
+
+            let mut frame_reader =
+                SnapshotFrameReader::open(SnapshotSource::Bytes(&raw_bytes), false).unwrap();
+            assert_eq!(frame_reader.version(), SnapshotVersion::V8, "{label}");
+
+            let sys_acct = spec.identity.system_account.as_u64();
+            let owner_name = well_known_name("owner").as_u64();
+
+            let mut perm_rows = Vec::new();
+            let mut saw_protocol_state = false;
+            let mut section_count = 0usize;
+
+            while let Some(frame) = frame_reader.next_section().unwrap() {
+                section_count += 1;
+                let mut stream = frame_reader.section_stream(&frame);
+                match frame.name.as_str() {
+                    "eosio::chain::permission_object" => {
+                        for _ in 0..frame.rows {
+                            perm_rows.push(stream.read_permission_row().unwrap());
+                        }
+                        assert_eq!(stream.remaining(), 0, "{label}: trailing permission bytes");
+                    }
+                    "eosio::chain::protocol_state_object" => {
+                        saw_protocol_state = true;
+                        let raw = stream.read_singleton_payload().unwrap();
+                        let mut r = antelope_primitives::FcReader::new(&raw);
+                        let activated: Vec<(Checksum256, u32)> =
+                            antelope_primitives::FcDecode::fc_decode(&mut r).unwrap();
+                        let _preactivated: Vec<Checksum256> =
+                            antelope_primitives::FcDecode::fc_decode(&mut r).unwrap();
+                        let whitelisted: Vec<String> =
+                            antelope_primitives::FcDecode::fc_decode(&mut r).unwrap();
+                        let _num_keys: u32 =
+                            antelope_primitives::FcDecode::fc_decode(&mut r).unwrap();
+                        assert_eq!(r.remaining(), 0, "{label}: trailing protocol_state bytes");
+                        assert_eq!(
+                            activated.len(),
+                            ProtocolFeature::ALL.len(),
+                            "{label}: expected all 23 standard Spring features"
+                        );
+                        assert!(
+                            activated.iter().all(|(_, bn)| *bn == GENESIS_BLOCK_NUM),
+                            "{label}: all genesis features activate at block #1"
+                        );
+                        assert!(
+                            whitelisted.windows(2).all(|pair| pair[0] < pair[1]),
+                            "{label}: whitelisted_intrinsics must be strictly sorted (std::set<std::string>)"
+                        );
+                    }
+                    _ => {
+                        stream.skip_remaining().unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                section_count, 24,
+                "{label}: expected 24 sections after header"
+            );
+            assert!(saw_protocol_state, "{label}: missing protocol_state_object");
+
+            // 1 reserved permission + 2 permissions (owner, active) for each of the 7 accounts
+            // (system_account, <prefix>prods, <prefix>null, proda..prodd).
+            assert_eq!(perm_rows.len(), 1 + 7 * 2, "{label}: permission row count");
+
+            // Spring `authorization_manager.cpp:66-75` reserved permission 0 invariants.
+            let p0 = &perm_rows[0];
+            assert_eq!(p0.parent, 0, "{label}: reserved perm 0 parent");
+            assert_eq!(p0.name, 0, "{label}: reserved perm 0 name");
+            assert_eq!(p0.owner, 0, "{label}: reserved perm 0 owner");
+            assert_eq!(p0.last_updated, 0, "{label}: reserved perm 0 last_updated");
+            assert_eq!(
+                p0.auth.threshold, 0,
+                "{label}: reserved perm 0 auth threshold"
+            );
+            assert!(
+                p0.auth.keys.is_empty(),
+                "{label}: reserved perm 0 auth keys"
+            );
+            assert!(
+                p0.auth.accounts.is_empty(),
+                "{label}: reserved perm 0 auth accounts"
+            );
+            assert!(
+                p0.auth.waits.is_empty(),
+                "{label}: reserved perm 0 auth waits"
+            );
+
+            // Row 1 must be `<system_account>@owner` (Spring ID 1 -> permission_usage ID 0).
+            let p1 = &perm_rows[1];
+            assert_eq!(p1.owner, sys_acct, "{label}: row 1 owner");
+            assert_eq!(p1.name, owner_name, "{label}: row 1 name");
+            assert_eq!(p1.parent, 0, "{label}: row 1 parent");
+            assert_eq!(p0.last_used, p1.last_used, "{label}: perm 0 usage alias");
+
+            // Spring `authorization_manager.cpp:76-81`: every non-root parent must already exist
+            // at id >= 1 (never id 0), with no duplicate `(owner, name)` pairs.
+            let mut seen_ids = std::collections::HashMap::new();
+            seen_ids.insert((p0.owner, p0.name), 0usize);
+            for (idx, row) in perm_rows.iter().enumerate().skip(1) {
+                if row.parent != 0 {
+                    let parent_id = seen_ids.get(&(row.owner, row.parent)).copied().unwrap_or_else(
+                        || {
+                            panic!(
+                                "{label}: permission ({}, {}) at id {idx} references parent {} not yet emitted",
+                                Name::from_raw(row.owner),
+                                Name::from_raw(row.name),
+                                Name::from_raw(row.parent),
+                            )
+                        },
+                    );
+                    assert_ne!(
+                        parent_id, 0,
+                        "{label}: unexpected mapping to reserved permission 0"
+                    );
+                }
+                assert!(
+                    seen_ids.insert((row.owner, row.name), idx).is_none(),
+                    "{label}: duplicate permission ({}, {})",
+                    Name::from_raw(row.owner),
+                    Name::from_raw(row.name),
+                );
+            }
+
+            // Round-trip back into `ChainState` + `SavannaChainController` and verify re-export
+            // stays byte-for-byte identical.
+            let mut imported = ChainState::new_in_memory(ReversibleLimits::default());
+            imported
+                .load_from_v8_snapshot(SnapshotInput::Bytes(&raw_bytes))
+                .unwrap();
+            let mut reexported = Vec::new();
+            imported
+                .export_to_v8_snapshot_writer(&mut reexported)
+                .unwrap();
+            assert_eq!(
+                reexported, raw_bytes,
+                "{label}: round-trip re-export must stay byte-identical"
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let seekable_path = tmp.path().join("seekable.bin");
+            imported.export_to_v8_snapshot_file(&seekable_path).unwrap();
+            assert_eq!(
+                std::fs::read(&seekable_path).unwrap(),
+                raw_bytes,
+                "{label}: seekable and streaming v8 genesis exports must match byte-for-byte"
+            );
+            let mut spec_with_cid = spec.clone();
+            spec_with_cid.network.chain_id = resolved.chain_id;
+            let ctrl = SavannaChainController::from_chain_state(spec_with_cid, imported).unwrap();
+            assert_eq!(ctrl.head().block_num, 1, "{label}");
+        }
     }
 }
