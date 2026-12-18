@@ -4746,15 +4746,14 @@ fn handle_get_table_rows(
         Some(Value::Number(n)) => n
             .as_u64()
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+            .or_else(|| spring_wrapped_negative_u32(n))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be an integer".into()))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'limit' must be a non-negative integer".into(),
-            ));
+            return Err(ApiError::BadRequest("'limit' must be an integer".into()));
         }
     };
     let effective_cap = config.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
@@ -4871,15 +4870,14 @@ fn handle_get_table_by_scope(
         Some(Value::Number(n)) => n
             .as_u64()
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+            .or_else(|| spring_wrapped_negative_u32(n))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be an integer".into()))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'limit' must be a non-negative integer".into(),
-            ));
+            return Err(ApiError::BadRequest("'limit' must be an integer".into()));
         }
     };
     let effective_cap = config.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
@@ -4994,6 +4992,15 @@ fn handle_get_finalizer_info(service: &dyn ChainApiService) -> Result<(u16, Valu
     ))
 }
 
+/// Spring reads `uint32_t` request fields with fc's `static_cast<uint32_t>(variant.as_uint64())`,
+/// and `as_uint64` casts a negative JSON integer to `uint64_t` instead of rejecting it
+/// (`libfc/src/variant.cpp`). So `"limit": -1` reaches Spring as `0xFFFFFFFF`, "no client limit"
+/// (the server cap still applies), and clients send it. Returns that value for a negative JSON
+/// integer and `None` for anything else.
+fn spring_wrapped_negative_u32(n: &serde_json::Number) -> Option<u32> {
+    n.as_i64().filter(|v| *v < 0).map(|v| v as u64 as u32)
+}
+
 fn parse_optional_u32_param(
     params: &Map<String, Value>,
     field: &str,
@@ -5003,6 +5010,7 @@ fn parse_optional_u32_param(
         Some(Value::Number(n)) => n
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| spring_wrapped_negative_u32(n))
             .map(Some)
             .ok_or_else(|| {
                 ApiError::BadRequest(format!("'{field}' must be an unsigned 32-bit integer"))
@@ -5081,23 +5089,29 @@ fn row_walk_time_limit(
     config: &HttpApiConfig,
     params: &Map<String, Value>,
 ) -> Result<Option<Duration>, ApiError> {
-    let requested = match params.get("time_limit_ms") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(
-            || ApiError::BadRequest("'time_limit_ms' must be an unsigned 32-bit integer".into()),
-        )?),
-        Some(Value::String(s)) => {
-            Some(s.trim().parse::<u32>().map_err(|_| {
+    let requested =
+        match params.get("time_limit_ms") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(
+                n.as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| spring_wrapped_negative_u32(n))
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+                        )
+                    })?,
+            ),
+            Some(Value::String(s)) => Some(s.trim().parse::<u32>().map_err(|_| {
                 ApiError::BadRequest(format!("invalid integer 'time_limit_ms' '{s}'"))
-            })?)
+            })?),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+                ));
+            }
         }
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'time_limit_ms' must be an unsigned 32-bit integer".into(),
-            ));
-        }
-    }
-    .map(|ms| Duration::from_millis(u64::from(ms)));
+        .map(|ms| Duration::from_millis(u64::from(ms)));
     Ok(match (config.max_response_time, requested) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -5168,15 +5182,14 @@ fn handle_get_producers(
         Some(Value::Number(n)) => n
             .as_u64()
             .map(|v| u32::try_from(v).unwrap_or(MAX_PRODUCERS_LIMIT))
-            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+            .or_else(|| spring_wrapped_negative_u32(n))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be an integer".into()))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'limit' must be a non-negative integer".into(),
-            ));
+            return Err(ApiError::BadRequest("'limit' must be an integer".into()));
         }
     }
     .min(MAX_PRODUCERS_LIMIT);
@@ -10244,6 +10257,10 @@ mod prr012_prr045_request_context_tests {
         wait_for_cancel: bool,
         saw_cancel: Mutex<Option<bool>>,
         saw_context: Mutex<Option<Duration>>,
+        /// `(endpoint, limit)` as each row walk received it.
+        limits: Mutex<Vec<(&'static str, u32)>>,
+        /// `(lower_bound, upper_bound)` `get_activated_protocol_features` received.
+        feature_bounds: Mutex<Vec<(Option<u32>, Option<u32>)>>,
     }
 
     fn unsupported<T>() -> Result<T, ApiError> {
@@ -10296,10 +10313,14 @@ mod prr012_prr045_request_context_tests {
         }
         fn get_table_rows_raw_with_time_limit(
             &self,
-            _req: &TableRowsRequest,
+            req: &TableRowsRequest,
             time_limit: Option<Duration>,
         ) -> Result<TableRowsRawResult, ApiError> {
             self.time_limits.lock().unwrap().push(time_limit);
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_table_rows", req.limit));
             if self.wait_for_cancel {
                 let ctx = current_request_context().expect("request context installed");
                 *self.saw_context.lock().unwrap() =
@@ -10335,15 +10356,45 @@ mod prr012_prr045_request_context_tests {
         }
         fn get_producers_raw_with_time_limit(
             &self,
-            _req: &ProducersQueryRequest,
+            req: &ProducersQueryRequest,
             time_limit: Option<Duration>,
         ) -> Result<ProducersQueryResult, ApiError> {
             self.time_limits.lock().unwrap().push(time_limit);
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_producers", req.limit));
             Ok(ProducersQueryResult {
                 rows: Vec::new(),
                 more: None,
                 global_row_bytes: None,
             })
+        }
+        fn get_table_by_scope_with_time_limit(
+            &self,
+            req: &TableByScopeRequest,
+            time_limit: Option<Duration>,
+        ) -> Result<TableByScopeResult, ApiError> {
+            self.time_limits.lock().unwrap().push(time_limit);
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_table_by_scope", req.limit));
+            Ok(TableByScopeResult::default())
+        }
+        fn get_activated_protocol_features(
+            &self,
+            req: &ActivatedProtocolFeaturesRequest,
+        ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_activated_protocol_features", req.limit));
+            self.feature_bounds
+                .lock()
+                .unwrap()
+                .push((req.lower_bound, req.upper_bound));
+            Ok(ActivatedProtocolFeaturesResult::default())
         }
         fn get_required_keys(
             &self,
@@ -10379,6 +10430,71 @@ mod prr012_prr045_request_context_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// Spring reads these `uint32_t` fields with `static_cast<uint32_t>(variant.as_uint64())`, so
+    /// a negative JSON integer wraps instead of failing: `"limit": -1` means no client limit.
+    /// Block explorers send exactly that (`code: eosio, table: global, limit: -1`), and this node
+    /// answered 400. The server caps still apply to the wrapped value.
+    #[test]
+    fn negative_uint32_request_fields_wrap_like_spring() {
+        let svc = RecordingService::default();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let table_cap = cfg.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
+
+        let explorer_global = json!({
+            "code": "eosio", "scope": "eosio", "table": "global",
+            "lower_bound": "", "upper_bound": "", "index_position": 1, "key_type": "i64",
+            "limit": -1, "reverse": false, "json": true, "show_payer": false
+        });
+        let (status, body) = post(&cfg, &svc, "/v1/chain/get_table_rows", &explorer_global);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_by_scope",
+            &json!({ "code": "eosio", "limit": -1 }),
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_producers",
+            &json!({ "json": false, "limit": -1 }),
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_activated_protocol_features",
+            &json!({ "lower_bound": -1, "upper_bound": -2, "limit": -1 }),
+        );
+        assert_eq!(status, 200, "{body}");
+
+        assert_eq!(
+            *svc.limits.lock().unwrap(),
+            vec![
+                ("get_table_rows", table_cap),
+                ("get_table_by_scope", table_cap),
+                ("get_producers", MAX_PRODUCERS_LIMIT),
+                ("get_activated_protocol_features", u32::MAX),
+            ]
+        );
+        assert_eq!(
+            *svc.feature_bounds.lock().unwrap(),
+            vec![(Some(u32::MAX), Some(u32::MAX - 1))]
+        );
+
+        // Fractions and other types are still refused.
+        for bad in [json!(-1.5), json!(2.5), json!(true), json!([1])] {
+            let (status, _) = post(
+                &cfg,
+                &svc,
+                "/v1/chain/get_table_rows",
+                &json!({ "code": "eosio", "scope": "eosio", "table": "global", "limit": bad }),
+            );
+            assert_eq!(status, 400, "limit {bad} should be refused");
+        }
     }
 
     /// Spring `http-max-response-time-ms` (default 15 ms) bounds the table and producer row
@@ -10436,14 +10552,28 @@ mod prr012_prr045_request_context_tests {
             vec![ms(15), ms(5), ms(15), ms(0), None, ms(40)]
         );
 
+        // `optional<uint32_t>` in Spring: `-1` wraps to `0xFFFFFFFF` ms and Spring takes
+        // `min(now + time_limit_ms, deadline)`, so with no server limit the walk gets ~49.7 days.
         let (status, body) = post(
             &cfg,
             &svc,
             "/v1/chain/get_table_rows",
             &rows(json!({ "time_limit_ms": -1 })),
         );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            svc.time_limits.lock().unwrap().last().copied().flatten(),
+            ms(u64::from(u32::MAX))
+        );
+        // Fractions are still refused.
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": 1.5 })),
+        );
         assert_eq!(status, 400, "{body}");
-        assert_eq!(svc.time_limits.lock().unwrap().len(), 6);
+        assert_eq!(svc.time_limits.lock().unwrap().len(), 7);
     }
 
     #[test]
