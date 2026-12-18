@@ -56,6 +56,12 @@ The light client verifies everything *after* its starting checkpoint: block head
 
 Action proofs are bound to the action the caller asked about: `verifyActionProof` requires exactly one of `receiptDigest` or `actionIndex`, and checks the verified result against it. The Savanna `bit_floor` action Merkle proof does not authenticate the leaf count, so callers that act on value should bind by `receiptDigest`.
 
+An action proof proves that `receipt_digest` is a leaf of the `action_mroot` committed by the proof's finality leaf, and that this finality leaf is in the BLS-certified `finality_mroot`. With `requireFinalized` (the default), the block is also final. `verifyActionProof` also checks that the response's envelope fields (`block_num`, `block_id`, `action_mroot`, `finality_mroot`, `receipt_digest`, `leaf_index`, `leaf_count`) equal what it verified. Everything else in a `get_action_proof` response is the node's word:
+
+- **Action details.** The `action`, `return_value` and `receipt` fields are not part of `SavannaActionProof`, and neither verifier checks them. On Savanna, `receipt_digest` is Spring's `action_trace::digest_savanna`: a SHA-256 over the receipt's `receiver` and `recv_sequence`, the action's `account` and `name`, the receipt's `act_digest`, and a hash of the receipt's sequence fields. To trust the details, recompute that digest from the returned `receipt` and `action` and compare it with the verified `receipt_digest`. Then check that `act_digest` is the digest of the returned action and return value. When the chain adds a receipt extension, the leaf also commits to that extension, which the response does not include, so the details cannot be checked from the response alone.
+- **Filters and `details_omitted`.** Which occurrence a filter returned, and whether the block's details were complete, are not proven. A node can return a different matching action, leave one out, or report `details_omitted: false` for a block it did not fully cache. No match, error `3990001`, or a missing `details_omitted` field (older nodes, including antelope-node builds from before the field existed) is not evidence that the action does not exist. To prove a specific action, request it by `receiptDigest`.
+- **Large actions.** An action whose data and return value together exceed 64 KiB, such as a `setcode` that uploads a large contract, keeps its leaf in the proof, but the node never caches its details. Prove it by `receiptDigest` or `actionIndex`, fetch the action body elsewhere, and check it against the leaf as above.
+
 See the package [README](../packages/antelope-light-client/README.md#trust-model) for code examples.
 
 ---
@@ -66,7 +72,7 @@ In Antelope Spring's Savanna consensus, `block_header.action_mroot` is **not** t
 
 ```mermaid
 flowchart LR
-  R["1. Action Receipt Digest<br/>SHA-256(fc::raw(receipt))"] --> M["2. Savanna bit_floor<br/>Merkle Inclusion Proof"]
+  R["1. Savanna action leaf digest<br/>(action_trace::digest_savanna)"] --> M["2. Savanna bit_floor<br/>Merkle Inclusion Proof"]
   M --> AM["3. Per-Block action_mroot<br/>(authenticated)"]
   AM --> FL["4. FinalityLeafNode<br/>(block_num, timestamps,<br/>strong_digest, action_mroot)"]
   PV["pre_validation_tree<br/>(frontier before block N)"] --> VT["IncrementalMerkleTree<br/>.append(leaf_digest)"]

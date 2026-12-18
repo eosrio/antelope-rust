@@ -38,9 +38,11 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 
 #### Action proof coverage
 
-`get_action_proof` reports `details_omitted: true` if **any** non-`onblock` details are missing in that block. Older nodes omit this field. The node skips leaves with more than 64 KiB of combined action data and return value, and stops caching details when the next entry would exceed 4 MiB per block, including metadata. `eosio::onblock` is always excluded from filters and does not by itself set the flag.
+`get_action_proof` reports `details_omitted: true` if **any** non-`onblock` details are missing in that block. Older nodes omit this field. The node skips leaves with more than 64 KiB of combined action data and return value (for example a `setcode` that uploads a large contract), and stops caching details when the next entry would exceed 4 MiB per block, including metadata. `eosio::onblock` is always excluded from filters and does not by itself set the flag.
 
 Filters count matches from zero in execution order. Matches before the first gap still work. If the requested occurrence cannot be established before that gap, HTTP `400` returns `error.code` **`3990001`** (`action_proof_details_omitted`), not a definitive miss. Retry by `action_index` or `receipt_digest`: the proof remains verifiable even when `action`, `return_value` and `receipt` are absent. These exact lookups also return any cached details after a skipped leaf.
+
+The proof covers `receipt_digest` and the block it is in. `details_omitted`, which occurrence a filter matched, and the returned `action`, `return_value` and `receipt` are the node's claims; see the light client [trust model](./light-client.md#trust-model) for how to check them.
 
 ### Transaction Submission Endpoints
 
