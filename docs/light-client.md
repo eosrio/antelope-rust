@@ -56,6 +56,12 @@ The light client verifies everything *after* its starting checkpoint: block head
 
 Action proofs are bound to the action the caller asked about: `verifyActionProof` requires exactly one of `receiptDigest` or `actionIndex`, and checks the verified result against it. The Savanna `bit_floor` action Merkle proof does not authenticate the leaf count, so callers that act on value should bind by `receiptDigest`.
 
+An action proof proves one thing: that `receipt_digest` is in a finalized block. The rest of a `get_action_proof` response is the node's word:
+
+- **Action details.** The `action`, `return_value` and `receipt` fields are not part of `SavannaActionProof`, and `verifyActionProof` does not check them. Before acting on them, hash the returned `receipt` (`SHA-256(fc::raw::pack(action_receipt))`) and compare it with the verified `receipt_digest`. Then check that the receipt's `act_digest` matches the returned action and return value.
+- **Filters and `details_omitted`.** Which occurrence a filter returned, and whether the block's details were complete, are not proven. A node can return a different matching action, leave one out, or report `details_omitted: false` for a block it did not fully cache. No match, error `3990001`, or a missing `details_omitted` field (older nodes, including antelope-node builds from before the field existed) only means this node did not answer. None of them is evidence that the action does not exist. To prove a specific action, request it by `receiptDigest`.
+- **Large actions.** An action whose data and return value together exceed 64 KiB, such as a `setcode` that uploads a large contract, keeps its receipt digest in the proof, but the node never caches its details. Prove it by `receiptDigest` or `actionIndex`, fetch the action body elsewhere, and check it against the receipt as above.
+
 See the package [README](../packages/antelope-light-client/README.md#trust-model) for code examples.
 
 ---
