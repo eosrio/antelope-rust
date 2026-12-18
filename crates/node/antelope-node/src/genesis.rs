@@ -1527,6 +1527,9 @@ fn seed_account<B: FinalizedBackend>(
         vm_type: 0,
         vm_version: 0,
     })?;
+    // Spring `create_native_account` charges the account and its two authorities.
+    let ram_usage =
+        antelope_chain::chain_newaccount_ram_delta(&owner_auth, &active_auth).unsigned_abs();
     let owner_perm = well_known_name("owner").as_u64();
     let active_perm = well_known_name("active").as_u64();
     for (perm, parent, auth) in [
@@ -1564,7 +1567,7 @@ fn seed_account<B: FinalizedBackend>(
             value_ex: 0,
             consumed: 0,
         },
-        ram_usage: 0,
+        ram_usage,
     })?;
     Ok(())
 }
@@ -1747,9 +1750,32 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
             creation_slot,
             permission_times,
             unsatisfiable_authority(),
-            prods_active_auth,
+            prods_active_auth.clone(),
             false,
         )?;
+        // Spring updates these two on every block (`update_producers_authority`) and cannot
+        // apply a block without them.
+        let majority = well_known_name("prod.major");
+        let minority = well_known_name("prod.minor");
+        for (name, parent, threshold) in [
+            (majority, active_perm_name, n / 2 + 1),
+            (minority, majority, n / 3 + 1),
+        ] {
+            put_chain_permission(
+                state,
+                &ChainPermissionRow {
+                    owner: prods_name.as_u64(),
+                    name: name.as_u64(),
+                    parent: parent.as_u64(),
+                    last_updated: permission_times.0,
+                    last_used: permission_times.1,
+                    auth: Authority {
+                        threshold,
+                        ..prods_active_auth.clone()
+                    },
+                },
+            )?;
+        }
     }
 
     let null_name = sys.null_account;
@@ -1850,17 +1876,10 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             active.authority.clone(),
             account.privileged,
         )?;
-        // Spring create_native_account charges the two authorities and the account
-        // overhead. The historical system ABI itself is installed free of RAM charges.
-        antelope_chain::add_pending_ram_usage(
-            state,
-            account.name,
-            antelope_chain::chain_newaccount_ram_delta(&owner.authority, &active.authority),
-            GENESIS_BLOCK_NUM,
-        )?;
         if account.name == sys.system_account {
             // libraries/chain/eosio_contract_abi_bin.cpp, the fixed genesis ABI
-            // retained by Spring for consensus with EOSIO 1.7 and 1.8.
+            // retained by Spring for consensus with EOSIO 1.7 and 1.8. It is
+            // installed free of RAM charges.
             state.put_account(&AccountRow {
                 name: account.name.as_u64(),
                 creation_date: slot,
@@ -2802,11 +2821,12 @@ mod tests {
         for fname in ["genesis.bin", "genesis.bin.gz"] {
             let out_path = tmp.path().join(fname);
             let report = write_genesis_v8_snapshot_atomic(&resolved, &out_path).unwrap();
-            // Golden uncompressed v8 bytes (includes Spring reserved permission ID 0 and
-            // canonical sorted `whitelisted_intrinsics`; Issue #203).
+            // Golden uncompressed v8 bytes (includes Spring reserved permission ID 0,
+            // `prod.major` / `prod.minor`, RAM of the genesis accounts and canonical sorted
+            // `whitelisted_intrinsics`; Issue #203).
             assert_eq!(
                 report.uncompressed_sha256,
-                "d8dfe877f3b7fcd4f9f1b278d557dbfe094b2905c28d33841631bad607ed3134"
+                "8493f8872eb61ee7f954a46acf324513fddfefef970ab27da6c94dde41543611"
             );
             assert_eq!(report.genesis_block_num, 1);
             assert_eq!(report.chain_id, resolved.chain_id.to_string());
@@ -2876,6 +2896,112 @@ mod tests {
             assert_eq!(ctrl.head().block_id, resolved.genesis_block_id());
             assert_eq!(ctrl.chain_id(), resolved.chain_id);
         }
+    }
+
+    /// A Savanna genesis with `producer1` to `producer4`, and the legacy genesis of the same file.
+    fn savanna_and_legacy_genesis() -> (ResolvedGenesis, LegacySpringGenesisState) {
+        let producers = (1..=4u8)
+            .map(|i| {
+                format!(
+                    r#"{{ "producer_name": "producer{i}", "block_signing_key": "{}" }}"#,
+                    det_k1(i).1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{}",
+                "savanna": {{
+                    "initial_finalizers": [
+                        {{ "description": "fin-0", "weight": 1, "public_key": "{}" }}
+                    ],
+                    "initial_producers": [{producers}]
+                }}
+            }}"#,
+            det_k1(0x77).1,
+            det_bls(0x88)
+        );
+        let resolved = parse_and_resolve_genesis_str(&json, &test_spec(), &[]).unwrap();
+        let legacy = build_legacy_spring_genesis_state(
+            resolved.spring_genesis.clone(),
+            resolved.chain_id,
+            resolved.genesis_slot,
+            &resolved.spec.identity,
+        )
+        .unwrap();
+        (resolved, legacy)
+    }
+
+    /// Spring's `update_producers_authority` looks up `active`, `prod.major` and `prod.minor` of
+    /// `eosio.prods` on every block and fails if one is missing.
+    #[test]
+    fn savanna_genesis_has_every_permission_of_the_legacy_genesis() {
+        let (resolved, legacy) = savanna_and_legacy_genesis();
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_genesis_chain_state(&mut state, &resolved).unwrap();
+        for account in &legacy.accounts {
+            for permission in &account.permissions {
+                let row = antelope_chain::get_chain_permission(
+                    &state,
+                    account.name.as_u64(),
+                    permission.name.as_u64(),
+                )
+                .unwrap()
+                .unwrap_or_else(|| panic!("{}@{} is missing", account.name, permission.name));
+                assert_eq!(row.parent, permission.parent.map_or(0, Name::as_u64));
+            }
+        }
+
+        // The authorities are already those of the first block after genesis: thresholds 3, 3, 2.
+        let prods = well_known_name("eosio.prods");
+        let rows = |state: &ChainState<_>| {
+            ["active", "prod.major", "prod.minor"].map(|name| {
+                antelope_chain::get_chain_permission(
+                    state,
+                    prods.as_u64(),
+                    well_known_name(name).as_u64(),
+                )
+                .unwrap()
+                .unwrap()
+            })
+        };
+        let seeded = rows(&state);
+        assert_eq!(seeded.each_ref().map(|row| row.auth.threshold), [3, 3, 2]);
+        antelope_chain::update_producers_authority_for(
+            &mut state,
+            prods,
+            &resolved.initial_producers,
+        )
+        .unwrap();
+        assert_eq!(rows(&state), seeded);
+    }
+
+    /// With no RAM in use, an account could not replace an authority by one that needs less.
+    #[test]
+    fn savanna_genesis_charges_ram_like_the_legacy_genesis() {
+        let (resolved, legacy) = savanna_and_legacy_genesis();
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_genesis_chain_state(&mut state, &resolved).unwrap();
+        let mut spec = resolved.spec.clone();
+        spec.network.chain_id = resolved.chain_id;
+        let mut legacy_state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut legacy_state, &spec, &legacy).unwrap();
+
+        let ram = |state: &ChainState<_>, name: &str| {
+            state
+                .get_resource_usage(well_known_name(name).as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage
+        };
+        // 2048 for the account, 288 for each permission and 50 for each K1 key.
+        assert_eq!(ram(&legacy_state, "eosio"), 2_724);
+        assert_eq!(ram(&state, "eosio"), 2_724);
+        assert_eq!(ram(&state, "producer1"), 2_724);
+        assert_eq!(ram(&legacy_state, "eosio.null"), 2_624);
+        assert_eq!(ram(&state, "eosio.null"), 2_624);
     }
 
     #[test]
@@ -3409,8 +3535,13 @@ mod tests {
             assert!(saw_protocol_state, "{label}: missing protocol_state_object");
 
             // 1 reserved permission + 2 permissions (owner, active) for each of the 7 accounts
-            // (system_account, <prefix>prods, <prefix>null, proda..prodd).
-            assert_eq!(perm_rows.len(), 1 + 7 * 2, "{label}: permission row count");
+            // (system_account, <prefix>prods, <prefix>null, proda..prodd) + `prod.major` and
+            // `prod.minor` of <prefix>prods.
+            assert_eq!(
+                perm_rows.len(),
+                1 + 7 * 2 + 2,
+                "{label}: permission row count"
+            );
 
             // Spring `authorization_manager.cpp:66-75` reserved permission 0 invariants.
             let p0 = &perm_rows[0];
