@@ -161,7 +161,7 @@ use crate::producer::{
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
-    query_activated_protocol_features, query_consensus_parameters,
+    TrackedFinalizerVotes, query_activated_protocol_features, query_consensus_parameters,
     query_finalizer_info_from_bootstrap, query_finalizer_info_from_state,
     query_producer_schedule_from_bootstrap, query_producer_schedule_from_state,
     query_table_by_scope,
@@ -851,6 +851,9 @@ pub(crate) struct RuntimeBlockProvider {
     /// Blocks peer votes can be verified against off the chain writer, published by the
     /// writer's Savanna fork tree (PRR-046).
     vote_targets: Arc<VoteTargetRegistry>,
+    /// Last observed QC vote per finalizer BLS public key (`POST /v1/chain/get_finalizer_info`,
+    /// matching Spring `eosio::chain_apis::tracked_votes`).
+    tracked_votes: RwLock<TrackedFinalizerVotes>,
 }
 
 impl RuntimeBlockProvider {
@@ -899,7 +902,29 @@ impl RuntimeBlockProvider {
             injected_append_failures: AtomicU32::new(0),
             block_gate: Arc::new(BlockGate::default()),
             vote_targets: Arc::new(VoteTargetRegistry::default()),
+            tracked_votes: RwLock::new(TrackedFinalizerVotes::default()),
         }
+    }
+
+    /// Records every finalizer vote carried in `qc` on an accepted proper Savanna block
+    /// (`POST /v1/chain/get_finalizer_info`, matching Spring `tracked_votes::on_accepted_block`).
+    fn record_tracked_qc_votes(
+        &self,
+        header_state: &SavannaBlockHeaderState,
+        qc: &antelope_primitives::Qc,
+    ) {
+        self.tracked_votes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_qc(header_state, qc);
+    }
+
+    /// Populates `info.last_tracked_votes` for every finalizer in `info`'s active/pending policies.
+    fn populate_tracked_votes(&self, info: &mut FinalizerInfoResult) {
+        self.tracked_votes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .populate_finalizer_info(info);
     }
 
     /// `true` when `block_id` is our head, our LIB, a canonical reversible block, or any block
@@ -3833,9 +3858,11 @@ impl ChainApiService for RuntimeChainApiService {
 
     fn get_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
         if let Some(view) = &self.read_view {
-            return self.in_view(view, |scope, _| {
+            let mut info = self.in_view(view, |scope, _| {
                 query_finalizer_info_from_state(scope.state)
-            });
+            })?;
+            self.writer.provider.populate_tracked_votes(&mut info);
+            return Ok(info);
         }
         self.call_api(|reply| WriterApiJob::GetFinalizerInfo { reply })?
     }
@@ -13284,7 +13311,9 @@ fn run_api_job<B: FinalizedBackend>(
         }
         WriterApiJob::GetFinalizerInfo { reply } => {
             let boot = ctx.ctrl.header_state().to_bootstrap();
-            let _ = reply.send(Ok(Ok(query_finalizer_info_from_bootstrap(&boot))));
+            let mut info = query_finalizer_info_from_bootstrap(&boot);
+            ctx.provider.populate_tracked_votes(&mut info);
+            let _ = reply.send(Ok(Ok(info)));
         }
         WriterApiJob::GetConsensusParameters { reply } => {
             let _ = reply.send(Ok(query_consensus_parameters(ctx.ctrl.state())));
@@ -14174,6 +14203,12 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             &raw_signed_block,
             current_unix_us(),
         );
+    }
+
+    if header_state.header().is_proper_svnn_block()
+        && let Some(qc) = received_qc
+    {
+        ctx.provider.record_tracked_qc_votes(&header_state, qc);
     }
 
     // Spring `on_accepted_block_header` for a proper Savanna block (PRR-043 F1): follow the

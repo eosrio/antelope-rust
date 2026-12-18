@@ -20,6 +20,7 @@
 //! request deadline and cancel flag through [`BudgetedBackend`], so a read that runs past its
 //! request's 408 stops at once and releases its snapshot.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,10 +31,12 @@ use antelope_chain::{
     ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX, ChainInfoSnapshot, ProtocolFeature,
     alcor_mldsa_verify_feature_digest, state_pubkey_to_wire,
 };
-use antelope_finality::SavannaBootstrapState;
+use antelope_finality::{
+    BlockRef, FinalizerPolicy, SavannaBlockHeaderState, SavannaBootstrapState,
+};
 use antelope_primitives::{
     BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, KeyWeight, Name,
-    ProducerAuthority, ProducerAuthoritySchedule, TimingSpec,
+    ProducerAuthority, ProducerAuthoritySchedule, Qc, QcSig, TimingSpec, WireBlsPublicKey,
 };
 use antelope_state::backend::SlotScanVisitor;
 use antelope_state::keys::encode_table_key;
@@ -46,7 +49,8 @@ use serde::Deserialize;
 use crate::http_api::{
     ActivatedProtocolFeatureInfo, ActivatedProtocolFeaturesRequest,
     ActivatedProtocolFeaturesResult, ApiError, ConsensusParameters, FinalizerInfoResult,
-    ProducerScheduleInfo, SpringRpcError, TableByScopeRequest, TableByScopeResult, TableByScopeRow,
+    FinalizerVoteInfo, ProducerScheduleInfo, SpringRpcError, TableByScopeRequest,
+    TableByScopeResult, TableByScopeRow,
 };
 
 /// Default `[http] read_view_concurrency`.
@@ -988,6 +992,131 @@ pub fn query_producer_schedule_from_state<B: FinalizedBackend>(
     query_producer_schedule_from_bootstrap(&boot, state)
 }
 
+/// Upper bound on cached finalizer public keys in [`TrackedFinalizerVotes`] before pruning keys
+/// retired from the current active/pending policies (well above Spring `MAX_FINALIZERS = 21` so
+/// `read_mode = "irreversible"` readers behind head still see recently rotated finalizers).
+const MAX_TRACKED_FINALIZER_KEYS: usize = 256;
+
+/// Ephemeral cache of the last QC vote observed for each finalizer BLS public key, matching
+/// Spring `eosio::chain_apis::tracked_votes` (`tracked_votes.cpp` / `qc.cpp:vote_metrics`).
+///
+/// Updated on every accepted proper Savanna block carrying a [`Qc`], and queried by
+/// `POST /v1/chain/get_finalizer_info` for every finalizer key present in the active or pending
+/// finalizer policy.
+#[derive(Debug, Default, Clone)]
+pub struct TrackedFinalizerVotes {
+    last_votes: HashMap<WireBlsPublicKey, FinalizerVoteInfo>,
+}
+
+impl TrackedFinalizerVotes {
+    /// Records every strong and weak vote contained in `qc` carried by an accepted block whose
+    /// post-apply header state is `header_state`.
+    pub fn record_qc(&mut self, header_state: &SavannaBlockHeaderState, qc: &Qc) {
+        if !header_state.header().is_proper_svnn_block() {
+            return;
+        }
+        let Ok(target_ref) = header_state.core().get_block_reference(qc.block_num) else {
+            return;
+        };
+        let Ok(policies) = header_state.get_finalizer_policies(qc.block_num) else {
+            return;
+        };
+        Self::record_policy_sig(
+            &mut self.last_votes,
+            &policies.active_policy,
+            &qc.active_policy_sig,
+            target_ref,
+        );
+        // Process pending policy second so a finalizer voting under both active and pending
+        // policies reports the pending policy's generation (Spring `qc.hpp:223-225`, `qc.cpp:545`).
+        if let (Some(pending_pol), Some(pending_sig)) =
+            (&policies.pending_policy, &qc.pending_policy_sig)
+        {
+            Self::record_policy_sig(&mut self.last_votes, pending_pol, pending_sig, target_ref);
+        }
+        if self.last_votes.len() > MAX_TRACKED_FINALIZER_KEYS {
+            let mut keep = HashSet::new();
+            for f in &header_state.active_finalizer_policy().finalizers {
+                keep.insert(WireBlsPublicKey::from(f.public_key));
+            }
+            if let Some((_, pending)) = header_state.pending_finalizer_policy() {
+                for f in &pending.finalizers {
+                    keep.insert(WireBlsPublicKey::from(f.public_key));
+                }
+            }
+            for f in &policies.active_policy.finalizers {
+                keep.insert(WireBlsPublicKey::from(f.public_key));
+            }
+            if let Some(pending) = &policies.pending_policy {
+                for f in &pending.finalizers {
+                    keep.insert(WireBlsPublicKey::from(f.public_key));
+                }
+            }
+            self.last_votes.retain(|k, _| keep.contains(k));
+        }
+    }
+
+    fn record_policy_sig(
+        last_votes: &mut HashMap<WireBlsPublicKey, FinalizerVoteInfo>,
+        policy: &FinalizerPolicy,
+        qc_sig: &QcSig,
+        target_ref: &BlockRef,
+    ) {
+        let mut record_bitset = |bits: &antelope_primitives::DynamicBitset,
+                                 is_vote_strong: bool| {
+            for (idx, fin) in policy.finalizers.iter().enumerate() {
+                if bits.get(idx) == Some(true) {
+                    let public_key = WireBlsPublicKey::from(fin.public_key);
+                    last_votes.insert(
+                        public_key,
+                        FinalizerVoteInfo {
+                            description: fin.description.clone(),
+                            public_key,
+                            is_vote_strong,
+                            finalizer_policy_generation: policy.generation,
+                            voted_for_block_id: target_ref.block_id,
+                            voted_for_block_num: target_ref.block_num,
+                            voted_for_block_timestamp: target_ref.timestamp,
+                        },
+                    );
+                }
+            }
+        };
+        if let Some(strong) = &qc_sig.strong_votes {
+            record_bitset(strong, true);
+        }
+        if let Some(weak) = &qc_sig.weak_votes {
+            record_bitset(weak, false);
+        }
+    }
+
+    /// Populates `info.last_tracked_votes` for every distinct finalizer public key present in
+    /// `info.active_finalizer_policy` and `info.pending_finalizer_policy`, sorted by description
+    /// (Spring `chain_plugin.cpp:1738-1770`).
+    pub fn populate_finalizer_info(&self, info: &mut FinalizerInfoResult) {
+        let mut keys = HashSet::new();
+        if let Some(active) = &info.active_finalizer_policy {
+            for f in &active.finalizers {
+                keys.insert(f.public_key);
+            }
+        }
+        if let Some(pending) = &info.pending_finalizer_policy {
+            for f in &pending.finalizers {
+                keys.insert(f.public_key);
+            }
+        }
+        info.last_tracked_votes.clear();
+        for key in keys {
+            if let Some(vote) = self.last_votes.get(&key) {
+                info.last_tracked_votes.push(vote.clone());
+            }
+        }
+        info.last_tracked_votes.sort_by(|a, b| {
+            (&a.description, &a.public_key.0).cmp(&(&b.description, &b.public_key.0))
+        });
+    }
+}
+
 /// Builds a Spring v1.2.2 [`FinalizerInfoResult`] from a decoded [`SavannaBootstrapState`].
 #[must_use]
 pub fn query_finalizer_info_from_bootstrap(boot: &SavannaBootstrapState) -> FinalizerInfoResult {
@@ -1636,5 +1765,328 @@ mod tests {
         assert_eq!(wm_num, 11);
         assert_eq!(val, b"block11");
         assert!(stats_handle.stats().bypass_mvcc_stale >= 1);
+    }
+
+    #[test]
+    fn tracked_finalizer_votes_tracks_strong_weak_missed_and_policy_transitions() {
+        use antelope_finality::{
+            BlockRef, FinalityCore, FinalizerAuthority, FinalizerPolicy, QcLink,
+            SavannaBlockHeaderState, SavannaBootstrapState,
+        };
+        use antelope_primitives::{
+            BlockHeader, DynamicBitset, ProposerPolicy, QcSig, WireBlsSignature, WirePublicKey,
+        };
+        use std::collections::BTreeSet;
+
+        let pk_a = WireBlsPublicKey([0x11; 96]);
+        let pk_b = WireBlsPublicKey([0x22; 96]);
+        let pk_c = WireBlsPublicKey([0x33; 96]);
+        let pk_d = WireBlsPublicKey([0x44; 96]);
+        let pk_e = WireBlsPublicKey([0x55; 96]);
+
+        let active_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![
+                FinalizerAuthority {
+                    description: "zeta".to_owned(),
+                    weight: 1,
+                    public_key: pk_a.into(),
+                },
+                FinalizerAuthority {
+                    description: "alpha".to_owned(),
+                    weight: 1,
+                    public_key: pk_b.into(),
+                },
+                FinalizerAuthority {
+                    description: "mid".to_owned(),
+                    weight: 1,
+                    public_key: pk_c.into(),
+                },
+            ],
+        };
+        let pending_pol = FinalizerPolicy {
+            generation: 2,
+            threshold: 2,
+            finalizers: vec![
+                FinalizerAuthority {
+                    description: "alpha-new".to_owned(),
+                    weight: 1,
+                    public_key: pk_b.into(),
+                },
+                FinalizerAuthority {
+                    description: "beta".to_owned(),
+                    weight: 1,
+                    public_key: pk_d.into(),
+                },
+                FinalizerAuthority {
+                    description: "never-voted".to_owned(),
+                    weight: 1,
+                    public_key: pk_e.into(),
+                },
+            ],
+        };
+
+        let make_header_state = |block_num: u32,
+                                 slot: u32,
+                                 voted_bn: u32,
+                                 voted_slot: u32,
+                                 active: &FinalizerPolicy,
+                                 pending: Option<(u32, &FinalizerPolicy)>,
+                                 proper: bool| {
+            let mut refs = Vec::new();
+            for n in 10..block_num {
+                let s = if n == voted_bn { voted_slot } else { n * 2 };
+                refs.push(BlockRef {
+                    block_id: block_id(n),
+                    block_num: n,
+                    timestamp: BlockSlot::new(s),
+                    finality_digest: Checksum256::from_bytes([n as u8; 32]),
+                    active_policy_generation: active.generation,
+                    pending_policy_generation: pending.map_or(0, |(_, p)| p.generation),
+                });
+            }
+            let mut links = Vec::new();
+            for src in 11..=block_num {
+                let target = if src == block_num {
+                    voted_bn
+                } else {
+                    (src - 1).min(voted_bn)
+                };
+                links.push(QcLink {
+                    source_block_num: src,
+                    target_block_num: target,
+                    is_strong: true,
+                });
+            }
+            let core = FinalityCore::from_parts(links, refs, BlockSlot::ZERO).expect("core");
+            let header = BlockHeader {
+                timestamp: BlockSlot::new(slot),
+                producer: Name::from_str("eosio").unwrap(),
+                confirmed: 0,
+                previous: block_id(block_num - 1),
+                transaction_mroot: Checksum256::ZERO,
+                action_mroot: Checksum256::ZERO,
+                schedule_version: if proper {
+                    BlockHeader::PROPER_SVNN_SCHEDULE_VERSION
+                } else {
+                    1
+                },
+                new_producers: None,
+                header_extensions: Vec::new(),
+            };
+            let computed_block_id = header.block_id().expect("header block_id");
+            let dummy_producer = ProducerAuthority {
+                producer_name: Name::from_str("eosio").unwrap(),
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: WirePublicKey::K1([0x02; 33]),
+                        weight: 1,
+                    }],
+                }),
+            };
+            let boot = SavannaBootstrapState {
+                block_id: computed_block_id,
+                header,
+                activated_protocol_features: BTreeSet::new(),
+                core,
+                active_finalizer_policy: active.clone(),
+                active_proposer_policy: ProposerPolicy {
+                    proposal_time: BlockSlot::ZERO,
+                    proposer_schedule: ProducerAuthoritySchedule {
+                        version: 1,
+                        producers: vec![dummy_producer],
+                    },
+                },
+                latest_proposed_proposer_policy: None,
+                latest_pending_proposer_policy: None,
+                proposed_finalizer_policies: Vec::new(),
+                pending_finalizer_policy: pending.map(|(bn, p)| (bn, p.clone())),
+                latest_qc_claim_block_active_finalizer_policy: None,
+                finalizer_policy_generation: pending
+                    .map_or(active.generation, |(_, p)| p.generation),
+                last_pending_finalizer_policy_digest: Checksum256::ZERO,
+                last_pending_finalizer_policy_start_timestamp: BlockSlot::ZERO,
+            };
+            SavannaBlockHeaderState::from_bootstrap(boot).expect("bootstrap")
+        };
+
+        let make_bits = |len: usize, ones: &[usize]| {
+            let mut bs = DynamicBitset::new(len);
+            for &i in ones {
+                assert!(bs.set(i, true));
+            }
+            bs
+        };
+
+        let mut tracker = TrackedFinalizerVotes::default();
+
+        // Non-proper Savanna blocks are ignored.
+        let non_proper = make_header_state(12, 24, 11, 22, &active_pol, None, false);
+        let qc_ignored = Qc {
+            block_num: 11,
+            active_policy_sig: QcSig {
+                strong_votes: Some(make_bits(3, &[0, 1, 2])),
+                weak_votes: None,
+                sig: WireBlsSignature([0; 192]),
+            },
+            pending_policy_sig: None,
+        };
+        tracker.record_qc(&non_proper, &qc_ignored);
+        let mut info = query_finalizer_info_from_bootstrap(&non_proper.to_bootstrap());
+        tracker.populate_finalizer_info(&mut info);
+        assert!(info.last_tracked_votes.is_empty());
+
+        // Block #12 carries a QC for block #11: A strong, B strong, C weak.
+        let hs12 = make_header_state(12, 24, 11, 22, &active_pol, None, true);
+        let qc11 = Qc {
+            block_num: 11,
+            active_policy_sig: QcSig {
+                strong_votes: Some(make_bits(3, &[0, 1])),
+                weak_votes: Some(make_bits(3, &[2])),
+                sig: WireBlsSignature([0; 192]),
+            },
+            pending_policy_sig: None,
+        };
+        tracker.record_qc(&hs12, &qc11);
+
+        let mut info12 = query_finalizer_info_from_bootstrap(&hs12.to_bootstrap());
+        tracker.populate_finalizer_info(&mut info12);
+        assert_eq!(info12.last_tracked_votes.len(), 3);
+        // Sorted by description: alpha (B), mid (C), zeta (A).
+        assert_eq!(info12.last_tracked_votes[0].description, "alpha");
+        assert!(info12.last_tracked_votes[0].is_vote_strong);
+        assert_eq!(info12.last_tracked_votes[0].voted_for_block_num, 11);
+        assert_eq!(
+            info12.last_tracked_votes[0].voted_for_block_id,
+            block_id(11)
+        );
+        assert_eq!(
+            info12.last_tracked_votes[0].voted_for_block_timestamp,
+            BlockSlot::new(22)
+        );
+        assert_eq!(info12.last_tracked_votes[1].description, "mid");
+        assert!(!info12.last_tracked_votes[1].is_vote_strong);
+        assert_eq!(info12.last_tracked_votes[1].voted_for_block_num, 11);
+        assert_eq!(info12.last_tracked_votes[2].description, "zeta");
+        assert!(info12.last_tracked_votes[2].is_vote_strong);
+
+        // Block #13 carries a QC for block #12 with pending_pol active too:
+        // - In active_pol (gen 1): A strong, B strong, C MISSED (must retain block #11 weak!).
+        // - In pending_pol (gen 2): B strong (overlapping key -> gen 2 & "alpha-new" wins!),
+        //   D weak (new finalizer -> gen 2), E never voted (must be omitted).
+        let hs13 = make_header_state(13, 26, 12, 24, &active_pol, Some((12, &pending_pol)), true);
+        let qc12 = Qc {
+            block_num: 12,
+            active_policy_sig: QcSig {
+                strong_votes: Some(make_bits(3, &[0, 1])),
+                weak_votes: None,
+                sig: WireBlsSignature([0; 192]),
+            },
+            pending_policy_sig: Some(QcSig {
+                strong_votes: Some(make_bits(3, &[0])),
+                weak_votes: Some(make_bits(3, &[1])),
+                sig: WireBlsSignature([0; 192]),
+            }),
+        };
+        tracker.record_qc(&hs13, &qc12);
+
+        let mut info13 = query_finalizer_info_from_bootstrap(&hs13.to_bootstrap());
+        tracker.populate_finalizer_info(&mut info13);
+        // 4 voted keys across active (A, B, C) U pending (B, D, E): B deduplicated, E omitted!
+        assert_eq!(info13.last_tracked_votes.len(), 4);
+        assert_eq!(info13.last_tracked_votes[0].description, "alpha-new");
+        assert_eq!(info13.last_tracked_votes[0].public_key, pk_b);
+        assert_eq!(info13.last_tracked_votes[0].finalizer_policy_generation, 2);
+        assert!(info13.last_tracked_votes[0].is_vote_strong);
+        assert_eq!(info13.last_tracked_votes[0].voted_for_block_num, 12);
+
+        assert_eq!(info13.last_tracked_votes[1].description, "beta");
+        assert_eq!(info13.last_tracked_votes[1].public_key, pk_d);
+        assert_eq!(info13.last_tracked_votes[1].finalizer_policy_generation, 2);
+        assert!(!info13.last_tracked_votes[1].is_vote_strong);
+        assert_eq!(info13.last_tracked_votes[1].voted_for_block_num, 12);
+
+        // C missed block #12, so it retains its prior block #11 weak vote.
+        assert_eq!(info13.last_tracked_votes[2].description, "mid");
+        assert_eq!(info13.last_tracked_votes[2].public_key, pk_c);
+        assert_eq!(info13.last_tracked_votes[2].finalizer_policy_generation, 1);
+        assert!(!info13.last_tracked_votes[2].is_vote_strong);
+        assert_eq!(info13.last_tracked_votes[2].voted_for_block_num, 11);
+
+        assert_eq!(info13.last_tracked_votes[3].description, "zeta");
+        assert_eq!(info13.last_tracked_votes[3].public_key, pk_a);
+        assert_eq!(info13.last_tracked_votes[3].finalizer_policy_generation, 1);
+        assert!(info13.last_tracked_votes[3].is_vote_strong);
+        assert_eq!(info13.last_tracked_votes[3].voted_for_block_num, 12);
+
+        // Once pending_pol becomes sole active policy (retiring A and C), only B and D appear
+        // (E still has never voted).
+        let hs14 = make_header_state(14, 28, 12, 24, &pending_pol, None, true);
+        let mut info14 = query_finalizer_info_from_bootstrap(&hs14.to_bootstrap());
+        tracker.populate_finalizer_info(&mut info14);
+        assert_eq!(info14.last_tracked_votes.len(), 2);
+        assert_eq!(info14.last_tracked_votes[0].public_key, pk_b);
+        assert_eq!(info14.last_tracked_votes[1].public_key, pk_d);
+
+        // Duplicate descriptions tie-break deterministically by public_key bytes.
+        let tie_pol = FinalizerPolicy {
+            generation: 3,
+            threshold: 2,
+            finalizers: vec![
+                FinalizerAuthority {
+                    description: "same".to_owned(),
+                    weight: 1,
+                    public_key: pk_d.into(),
+                },
+                FinalizerAuthority {
+                    description: "same".to_owned(),
+                    weight: 1,
+                    public_key: pk_b.into(),
+                },
+            ],
+        };
+        let hs15 = make_header_state(15, 30, 14, 28, &tie_pol, None, true);
+        let qc14 = Qc {
+            block_num: 14,
+            active_policy_sig: QcSig {
+                strong_votes: Some(make_bits(2, &[0, 1])),
+                weak_votes: None,
+                sig: WireBlsSignature([0; 192]),
+            },
+            pending_policy_sig: None,
+        };
+        tracker.record_qc(&hs15, &qc14);
+        let mut info15 = query_finalizer_info_from_bootstrap(&hs15.to_bootstrap());
+        tracker.populate_finalizer_info(&mut info15);
+        assert_eq!(info15.last_tracked_votes.len(), 2);
+        assert_eq!(info15.last_tracked_votes[0].public_key, pk_b);
+        assert_eq!(info15.last_tracked_votes[1].public_key, pk_d);
+
+        // Exceeding MAX_TRACKED_FINALIZER_KEYS prunes retired keys while keeping current policy keys.
+        for i in 0..(MAX_TRACKED_FINALIZER_KEYS + 10) {
+            let mut raw = [0u8; 96];
+            raw[0] = 0xfe;
+            raw[1..5].copy_from_slice(&(i as u32).to_be_bytes());
+            let retired_pk = WireBlsPublicKey(raw);
+            tracker.last_votes.insert(
+                retired_pk,
+                FinalizerVoteInfo {
+                    description: format!("retired-{i}"),
+                    public_key: retired_pk,
+                    is_vote_strong: true,
+                    finalizer_policy_generation: 0,
+                    voted_for_block_id: block_id(1),
+                    voted_for_block_num: 1,
+                    voted_for_block_timestamp: BlockSlot::new(2),
+                },
+            );
+        }
+        assert!(tracker.last_votes.len() > MAX_TRACKED_FINALIZER_KEYS);
+        tracker.record_qc(&hs15, &qc14);
+        assert_eq!(tracker.last_votes.len(), 2);
+        assert!(tracker.last_votes.contains_key(&pk_b));
+        assert!(tracker.last_votes.contains_key(&pk_d));
     }
 }
