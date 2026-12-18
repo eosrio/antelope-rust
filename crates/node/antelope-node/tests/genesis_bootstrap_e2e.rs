@@ -940,3 +940,145 @@ async fn genesis_custom_initial_producer_and_wrong_genesis_restart_fails_closed(
         "expected chain_id mismatch error, got: {msg}"
     );
 }
+
+/// 6. Issue #202: `POST /v1/chain/get_finalizer_info` reports populated `last_tracked_votes` on
+/// producing nodes, pure followers (`vote_threads = 0`), and `read_mode = "irreversible"`
+/// followers once blocks carrying Savanna QCs have been accepted.
+#[tokio::test]
+async fn get_finalizer_info_reports_last_tracked_votes_on_producer_and_followers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let spec = load_spec("specs/alcor-testnet.toml");
+    let keys = TestKeys::new(11);
+
+    let mut genesis_doc = base_genesis_json(&keys.prod_pub, None);
+    genesis_doc["savanna"] = json!({
+        "initial_finalizers": [
+            { "description": "fin-live", "weight": 1, "public_key": keys.fin_pub }
+        ]
+    });
+    let genesis_path = write_genesis_file(tmp.path(), "genesis-tracked-votes.json", &genesis_doc);
+
+    // 1. Producer node with P2P listener and HTTP API (`read_mode = "head"`).
+    let mut prod_cfg = make_runtime_cfg(
+        spec.clone(),
+        tmp.path().join("producer-mdbx"),
+        ReplayBackendKind::Mdbx,
+        Some(loopback_ephemeral()),
+    );
+    prod_cfg.genesis_json = Some(genesis_path.clone());
+    prod_cfg.p2p_listen = Some(loopback_ephemeral());
+    let producer = NodeRuntime::start_with_producer(prod_cfg, make_producer_cfg(&keys, true))
+        .await
+        .expect("start producer");
+    let prod_p2p = producer.p2p_local_addr().expect("producer p2p addr");
+    let prod_http = producer.http_local_addr().expect("producer http addr");
+
+    // 2. Pure follower (`vote_threads = 0`, `read_mode = "head"`) peering to producer.
+    let mut head_follower_cfg = make_runtime_cfg(
+        spec.clone(),
+        tmp.path().join("follower-head-mdbx"),
+        ReplayBackendKind::Mdbx,
+        Some(loopback_ephemeral()),
+    );
+    head_follower_cfg.genesis_json = Some(genesis_path.clone());
+    head_follower_cfg.p2p_peers = vec![prod_p2p.to_string()];
+    head_follower_cfg.vote_threads = 0;
+    let head_follower = NodeRuntime::start(head_follower_cfg)
+        .await
+        .expect("start head follower");
+    let head_follower_http = head_follower.http_local_addr().expect("follower http addr");
+
+    // 3. Irreversible-mode follower (`vote_threads = 0`, `read_mode = "irreversible"`).
+    let mut irr_follower_cfg = make_runtime_cfg(
+        spec,
+        tmp.path().join("follower-irr-mdbx"),
+        ReplayBackendKind::Mdbx,
+        Some(loopback_ephemeral()),
+    );
+    irr_follower_cfg.genesis_json = Some(genesis_path);
+    irr_follower_cfg.p2p_peers = vec![prod_p2p.to_string()];
+    irr_follower_cfg.vote_threads = 0;
+    let irr_follower = NodeRuntime::start_with_producer(
+        irr_follower_cfg,
+        ProducerNodeConfig {
+            http_read_mode: antelope_node::read_view::HttpReadMode::Irreversible,
+            ..ProducerNodeConfig::default()
+        },
+    )
+    .await
+    .expect("start irreversible follower");
+    let irr_follower_http = irr_follower.http_local_addr().expect("irr http addr");
+
+    // Wait until producer and both followers advance past block #6 / LIB >= 3 (multiple QCs).
+    wait_for_head_and_lib(&producer, 6, 3, Duration::from_secs(20)).await;
+    wait_for_head_and_lib(&head_follower, 6, 3, Duration::from_secs(20)).await;
+    wait_for_head_and_lib(&irr_follower, 6, 3, Duration::from_secs(20)).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+
+    for (label, addr) in [
+        ("producer-head", prod_http),
+        ("follower-head", head_follower_http),
+        ("follower-irreversible", irr_follower_http),
+    ] {
+        let fin = http_post_json(&client, addr, "/v1/chain/get_finalizer_info", &json!({})).await;
+        let votes = fin["last_tracked_votes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: missing last_tracked_votes array: {fin}"));
+        assert_eq!(
+            votes.len(),
+            1,
+            "{label}: expected 1 tracked vote for active finalizer, got: {fin}"
+        );
+        let vote = &votes[0];
+        assert_eq!(vote["description"], "fin-live", "{label}: {vote}");
+        assert_eq!(vote["public_key"], keys.fin_pub, "{label}: {vote}");
+        assert_eq!(vote["is_vote_strong"], true, "{label}: {vote}");
+        assert_eq!(vote["finalizer_policy_generation"], 1, "{label}: {vote}");
+        let voted_bn = vote["voted_for_block_num"]
+            .as_u64()
+            .expect("voted_for_block_num");
+        assert!(
+            voted_bn >= 2,
+            "{label}: voted_for_block_num must be >= 2, got {voted_bn}: {vote}"
+        );
+        let voted_id = vote["voted_for_block_id"]
+            .as_str()
+            .expect("voted_for_block_id");
+        let voted_ts = vote["voted_for_block_timestamp"]
+            .as_str()
+            .expect("voted_for_block_timestamp");
+
+        // Cross-check the reported block ID and timestamp against `get_block`.
+        let blk = http_post_json(
+            &client,
+            prod_http,
+            "/v1/chain/get_block",
+            &json!({ "block_num_or_id": voted_bn }),
+        )
+        .await;
+        assert_eq!(
+            voted_id,
+            blk["id"].as_str().expect("block id"),
+            "{label}: voted_for_block_id mismatch"
+        );
+        assert_eq!(
+            voted_ts,
+            blk["timestamp"].as_str().expect("block timestamp"),
+            "{label}: voted_for_block_timestamp mismatch"
+        );
+    }
+
+    irr_follower
+        .wait_stopped()
+        .await
+        .expect("stop irr follower");
+    head_follower
+        .wait_stopped()
+        .await
+        .expect("stop head follower");
+    producer.wait_stopped().await.expect("stop producer");
+}
