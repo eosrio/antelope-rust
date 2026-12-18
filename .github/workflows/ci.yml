@@ -127,6 +127,7 @@ jobs:
             'ship_store::tests::ship_store_physical_compaction_reclaims_disk_preserves_ranges_and_reopens'
             'ship_store::tests::ship_store_open_cleans_stale_compact_tmp_files_and_recovers_mid_swap_crash'
             'ship_store::initial_state_tests::spring_pending_initial_entry_is_untouched_while_another_writer_holds_the_lock'
+            'repack::tests::handoff_dir_lock_waits_for_a_holder_to_release_and_gives_up_bounded'
           )
           foreach ($test in $required) {
             if ($results -cnotcontains "test $test ... ok") {
@@ -165,6 +166,48 @@ jobs:
         run: cargo check -p antelope-primitives -p antelope-crypto -p antelope-finality -p antelope-light-wasm --target wasm32-unknown-unknown --features antelope-finality/native-blst
       - name: Build antelope-light-wasm wasm-release artifact
         run: cargo build -p antelope-light-wasm --target wasm32-unknown-unknown --profile wasm-release
+
+  light-client-package:
+    name: Light Client Package
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install wasm-bindgen-cli matching Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          WBG_VER="$(python3 -c 'import re; m=re.search(r"\[\[package\]\]\s+name\s*=\s*\"wasm-bindgen\"\s+version\s*=\s*\"([^\"]+)\"", open("Cargo.lock", encoding="utf-8").read()); print(m.group(1) if m else "0.2.130")')"
+          echo "Target wasm-bindgen-cli version: ${WBG_VER}"
+          mkdir -p "${HOME}/.cargo/bin"
+          ARCHIVE_URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          TMP_DIR="${RUNNER_TEMP}/wasm-bindgen-cli"
+          mkdir -p "${TMP_DIR}"
+          if curl -fsSL "${ARCHIVE_URL}" -o "${TMP_DIR}/wbg.tar.gz"; then
+            tar -xzf "${TMP_DIR}/wbg.tar.gz" -C "${TMP_DIR}"
+            install -m 0755 "${TMP_DIR}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "${HOME}/.cargo/bin/wasm-bindgen"
+          else
+            echo "Prebuilt tarball unavailable; falling back to cargo install --locked..."
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+          fi
+          wasm-bindgen --version
+      - name: Build light-client WASM into the workspace target dir
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/light-client-wasm
+        run: node packages/antelope-light-client/scripts/build-wasm.mjs
+      - name: Run package tests
+        working-directory: packages/antelope-light-client
+        run: bun test ./tests
+      - name: Type-check the package
+        working-directory: packages/antelope-light-client
+        run: bun x --package typescript@7.0.2 tsc --noEmit
 
   softfloat-c-oracle:
     name: SoftFloat C Oracle & Berkeley TestFloat
