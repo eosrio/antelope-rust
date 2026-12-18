@@ -9,9 +9,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use antelope_crypto::BlockSigner;
 use antelope_finality::{
@@ -50,28 +50,21 @@ use antelope_wasm_wasmtime::{
 };
 use serde::{Deserialize, Serialize};
 
-const WINCH_FALLBACK_WARN_INTERVAL_MS: u64 = 30_000;
+const WINCH_FALLBACK_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-fn winch_fallback_warn_due(now_ms: u64) -> bool {
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    let last = LAST_MS.load(Ordering::Relaxed);
-    if !winch_fallback_interval_elapsed(last, now_ms) {
+/// Monotonic so a wall-clock jump backwards cannot silence fallback warnings.
+fn winch_fallback_warn_due(now: Instant) -> bool {
+    static LAST_WARN: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+    let mut last = LAST_WARN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !winch_fallback_interval_elapsed(*last, now) {
         return false;
     }
-    LAST_MS
-        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
+    *last = Some(now);
+    true
 }
 
-fn winch_fallback_interval_elapsed(last_ms: u64, now_ms: u64) -> bool {
-    last_ms == 0 || now_ms.saturating_sub(last_ms) >= WINCH_FALLBACK_WARN_INTERVAL_MS
+fn winch_fallback_interval_elapsed(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= WINCH_FALLBACK_WARN_INTERVAL)
 }
 
 fn note_winch_fallback(
@@ -82,7 +75,7 @@ fn note_winch_fallback(
 ) {
     *winch_fallbacks = winch_fallbacks.saturating_add(1);
     *last_winch_fallback = reason.map(str::to_owned);
-    if winch_fallback_warn_due(unix_ms()) {
+    if winch_fallback_warn_due(Instant::now()) {
         tracing::warn!(
             code_hash = %code_hash,
             reason = reason.unwrap_or("unspecified"),
@@ -1158,6 +1151,21 @@ impl PreparedCache {
         }
     }
 
+    /// Compiles a tiny module through the out-of-process Cranelift compiler.
+    ///
+    /// `Ok` means the compiler binary matches this process. A missing binary or an envelope
+    /// version mismatch is `Err`. Winch-only and wasmi tiers return `Ok`.
+    pub fn check_oop_compiler(&self) -> Result<(), String> {
+        match &self.backend {
+            EngineBackend::Wasmtime { engine, .. }
+                if matches!(self.tier, ExecutionTier::Cranelift | ExecutionTier::Tiered) =>
+            {
+                engine.check_oop_compiler()
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn ensure_wasm_config(&mut self, wasm_cfg: &WasmConfig) -> Result<(), ChainError> {
         if *wasm_cfg != self.active_wasm_cfg {
             // Dynamically resize Wasmtime/wasmi stack limits (e.g. Vaulta max_call_depth = 1,024 ->
@@ -1858,6 +1866,11 @@ impl LegacyBlockExecutor {
     #[must_use]
     pub fn wasm_cache_stats(&self) -> WasmCacheStats {
         self.wasm_cache.stats()
+    }
+
+    /// Compiles a tiny module through the out-of-process Cranelift compiler.
+    pub fn check_oop_compiler(&self) -> Result<(), String> {
+        self.wasm_cache.check_oop_compiler()
     }
 
     #[cfg(test)]
@@ -4499,17 +4512,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// `Ok` means the compiler binary matches this process. A missing binary or an envelope
     /// version mismatch is `Err`. Winch-only and wasmi tiers return `Ok`.
     pub fn check_oop_compiler(&self) -> Result<(), String> {
-        match &self.wasm_cache.backend {
-            EngineBackend::Wasmtime { engine, .. }
-                if matches!(
-                    self.wasm_cache.tier,
-                    ExecutionTier::Cranelift | ExecutionTier::Tiered
-                ) =>
-            {
-                engine.check_oop_compiler()
-            }
-            _ => Ok(()),
-        }
+        self.wasm_cache.check_oop_compiler()
     }
 
     #[cfg(test)]
@@ -10459,9 +10462,16 @@ mod tests {
 
     #[test]
     fn winch_fallback_warning_is_rate_limited() {
-        assert!(winch_fallback_interval_elapsed(0, 1));
-        assert!(!winch_fallback_interval_elapsed(1_000, 1_000 + 29_999));
-        assert!(winch_fallback_interval_elapsed(1_000, 1_000 + 30_000));
+        let t0 = Instant::now();
+        assert!(winch_fallback_interval_elapsed(None, t0));
+        assert!(!winch_fallback_interval_elapsed(
+            Some(t0),
+            t0 + Duration::from_millis(29_999)
+        ));
+        assert!(winch_fallback_interval_elapsed(
+            Some(t0),
+            t0 + Duration::from_secs(30)
+        ));
     }
 
     #[test]
