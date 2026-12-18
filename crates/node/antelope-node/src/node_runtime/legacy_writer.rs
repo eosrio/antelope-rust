@@ -38,15 +38,15 @@ fn reached_savanna(log: &BlockLog, forks: &ForkDbStore) -> Result<bool> {
     Ok(false)
 }
 
-// `final_floor` is the highest height known to be final: the committed checkpoint or
-// the end of the block log, which only ever receives final blocks.
+// `resume_from` is the committed checkpoint and the block log of a resumed boot, or `None`
+// when the archive must be left as it is.
 fn build_legacy_ship_recorder(
     config: &NodeRuntimeConfig,
     storage: &NodeStorageConfig,
     prepared_ship: &PreparedShip,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
     origin: StateOrigin,
-    final_floor: Option<u32>,
+    resume_from: Option<(u32, &BlockLog)>,
 ) -> Result<Option<LegacyShipRecorder>> {
     let Some((archive, _)) = prepared_ship.archive.as_ref() else {
         return Ok(None);
@@ -67,14 +67,15 @@ fn build_legacy_ship_recorder(
             || storage.ship_max_retained_files.is_some(),
     };
     if origin == StateOrigin::Resumed
-        && let Some(final_floor) = final_floor
+        && let Some((committed, log)) = resume_from
     {
         return LegacyShipRecorder::resume(
             archive.clone(),
             ship_cfg,
             config.spec.clone(),
             ship_table_registry,
-            final_floor,
+            committed,
+            log,
         )
         .map(Some);
     }
@@ -179,15 +180,14 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 base.block_num
             );
         }
-        let final_floor = (!reached_savanna(&log, &forks)?)
-            .then(|| base.block_num.max(log.last_block_num().unwrap_or(0)));
+        let resume_from = (!reached_savanna(&log, &forks)?).then_some((base.block_num, &log));
         let ship_recorder = build_legacy_ship_recorder(
             config,
             storage,
             &prepared_ship,
             Arc::clone(&ship_table_registry),
             base.origin,
-            final_floor,
+            resume_from,
         )?;
         if base.origin != StateOrigin::Resumed
             && let Some((archive, _)) = &prepared_ship.archive

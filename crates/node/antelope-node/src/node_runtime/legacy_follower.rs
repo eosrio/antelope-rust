@@ -82,25 +82,39 @@ impl LegacyShipRecorder {
     /// the head and may belong to a branch that the replay will not select. They are dropped
     /// before anything is served, and the replay writes the selected branch again.
     ///
-    /// `final_floor` is the highest height this node knows to be final (committed state,
-    /// block log). The archive's own stored LIB also counts: a repack stores every record
-    /// as final, so history the archive was given is never dropped here.
+    /// `committed` is the state checkpoint. The archive's own stored LIB also counts: a
+    /// repack stores every record as final, so history the archive was given is never
+    /// dropped here.
     pub(super) fn resume(
         archive: ShipArchive,
         cfg: LegacyShipConfig,
         spec: ChainSpec,
         ship_table_registry: Arc<ShipTableRegistry>,
-        final_floor: u32,
+        committed: u32,
+        log: &BlockLog,
     ) -> Result<Self> {
         if archive.disk_format() != Some(ShipStorageFormat::Spring)
             && let Some(stats) = archive.disk_stats()
             && stats.total_block_count > 0
         {
             let stored_lib = archive.status_v1().base.last_irreversible.block_num;
-            let floor = final_floor
+            let mut floor = committed
                 .max(stored_lib)
                 .max(cfg.hybrid_cutoff.unwrap_or(0));
             let tip = stats.last_block_num.max(stats.max_catalog_last_block_num);
+            // `finalize` appends newly final blocks to the block log before it rewrites them
+            // in SHiP. A crash in between leaves a losing branch's record at a height the log
+            // already holds as final, so past the checkpoint the archive is kept only where
+            // it agrees with the log.
+            let log_end = log.last_block_num().unwrap_or(0).min(tip);
+            while floor < log_end {
+                let next = floor + 1;
+                let final_id = log.get_block_id_by_num(next)?;
+                if final_id.is_none() || archive.get_block_id(next) != final_id {
+                    break;
+                }
+                floor = next;
+            }
             if tip > floor {
                 let removed = archive.truncate_from(floor + 1).with_context(|| {
                     format!("trimming reversible legacy SHiP records above #{floor}")
@@ -1612,15 +1626,13 @@ mod tests {
         }
 
         fn resume_ship_recorder(&self, archive: &ShipArchive) -> Result<LegacyShipRecorder> {
-            let committed = self
-                .backend_checkpoint()
-                .max(self.log.last_block_num().unwrap_or(0));
             LegacyShipRecorder::resume(
                 archive.clone(),
                 test_ship_cfg(),
                 self.spec.clone(),
                 ShipTableRegistry::spring_shared(),
-                committed,
+                self.backend_checkpoint(),
+                &self.log,
             )
         }
 
@@ -3026,6 +3038,75 @@ mod tests {
         Ok(())
     }
 
+    // `finalize` appends newly final blocks to the block log before it rewrites them in SHiP.
+    // When one push both switches branches and moves LIB, a crash in between leaves the
+    // losing branch's records at heights the block log already holds as final.
+    #[test]
+    fn restart_replaces_losing_ship_records_the_block_log_already_finalized() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let archive = fixture.ship_archive(ShipStorageFormat::NativeV2)?;
+        let mut follower = fixture.open_with_ship(fixture.ship_recorder(&archive))?;
+        let mut stalled = fixture.base.clone();
+        let mut voting = fixture.base.clone();
+        let round = voting.round;
+        // Every producer takes part but nobody confirms, so this branch's DPoS LIB stays put.
+        for k in 1..=7 {
+            assert!(reversible(&mut follower, &stalled.next(k * round, 0)?)?);
+        }
+        let losing = archive.get_block_id(5).context("missing head record")?;
+        // The voting branch is shorter with the same DPoS LIB, so it loses until it moves LIB.
+        let mut winners = Vec::new();
+        for (k, confirmed) in [(1, 0), (2, 1), (3, 2), (4, 0), (5, 0)] {
+            let block = voting.next(k * round + 1, confirmed)?;
+            assert!(!reversible(&mut follower, &block)?);
+            winners.push(block);
+        }
+        // One push switches branches and moves LIB to #5. The process dies right after
+        // finalize appended #5 to the block log, before SHiP was rewritten.
+        let tenth = voting.next(6 * round + 1, 0)?;
+        let log = &mut fixture.log;
+        let crashed = follower.push(&tenth, &tenth.to_fc_bytes()?, &mut |entry, last| {
+            log.append_raw_with_sync(
+                entry.block_num,
+                entry.block_id,
+                &entry.raw_signed_block,
+                last,
+            )?;
+            anyhow::ensure!(!last, "simulated crash after the block log append");
+            Ok(())
+        });
+        assert!(crashed.is_err());
+        let first = winners[0].block_id()?;
+        assert_eq!(fixture.log.get_block_id_by_num(5)?, Some(first));
+        assert_eq!(archive.get_block_id(5), Some(losing));
+        archive.sync_disk()?;
+        drop(follower);
+        drop(archive);
+
+        let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
+        let recorder = fixture.resume_ship_recorder(&archive)?;
+        assert!(
+            archive.get_block_id(5).is_none(),
+            "a record the block log contradicts must be dropped before serving"
+        );
+        let mut follower = fixture.open_with_ship(recorder)?;
+        assert_eq!(follower.lib(), (5, first));
+        for block in &winners {
+            assert_eq!(
+                archive.get_block_id(block.block_num()),
+                Some(block.block_id()?)
+            );
+        }
+        assert!(archive.get_block_id(10).is_none());
+        assert!(archive.get_block_id(11).is_none());
+
+        // The block that was lost in the crash arrives again and is served at the head.
+        assert!(fixture.push_final(&mut follower, &tenth).is_ok());
+        assert_eq!(archive.get_block_id(10), Some(tenth.block_id()?));
+        assert_eq!(archive.status_v1().base.head.block_id, tenth.block_id()?);
+        Ok(())
+    }
+
     // A crash leaves the records written at the head on disk. After the restart, a fork the
     // old process never saw must still be able to replace them before they become final.
     #[test]
@@ -3137,10 +3218,12 @@ mod tests {
             Ok(())
         };
         // Reopen with the streams the archive was written with, so that only the trim
-        // could change its files.
+        // could change its files. No block log: only the checkpoint and the archive's LIB
+        // decide here.
+        let no_log = BlockLog::open(tmp.path().join("no-log"))?;
         let resume = |dir: &std::path::Path,
                       format: ShipStorageFormat,
-                      final_floor: u32|
+                      committed: u32|
          -> Result<ShipArchive> {
             let disk = ShipDiskStore::open_with_options(
                 dir,
@@ -3157,7 +3240,8 @@ mod tests {
                 test_ship_cfg(),
                 spec.clone(),
                 ShipTableRegistry::spring_shared(),
-                final_floor,
+                committed,
+                &no_log,
             )?;
             Ok(archive)
         };
