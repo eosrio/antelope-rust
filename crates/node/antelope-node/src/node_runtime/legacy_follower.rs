@@ -40,7 +40,18 @@ pub(super) struct LegacyShipRecorder {
     cfg: LegacyShipConfig,
     spec: ChainSpec,
     ship_table_registry: Arc<ShipTableRegistry>,
+    // Records of the selected branch above LIB, oldest first.
     pending: VecDeque<ShipBlockRecord>,
+    // Like Spring, the selected branch is written at the head, not at LIB. These are the
+    // reversible records the archive holds from this run, oldest first. A fork rewrites
+    // them from the fork point, which is always above LIB.
+    published: VecDeque<BlockPosition>,
+    // The archive's tip when this recorder took over. Records up to it are history the
+    // archive already held: they are checked when final and never rewritten.
+    held_tip: u32,
+    // Spring-format logs don't persist LIB, so a restart could not tell this node's
+    // reversible records from history it was given. They keep LIB-time writes.
+    publishes_head: bool,
 }
 
 impl LegacyShipRecorder {
@@ -50,13 +61,59 @@ impl LegacyShipRecorder {
         spec: ChainSpec,
         ship_table_registry: Arc<ShipTableRegistry>,
     ) -> Self {
+        let held_tip = archive
+            .disk_stats()
+            .filter(|stats| stats.total_block_count > 0)
+            .map_or(0, |stats| stats.last_block_num);
+        let publishes_head = archive.disk_format() != Some(ShipStorageFormat::Spring);
         Self {
             archive,
             cfg,
             spec,
             ship_table_registry,
             pending: VecDeque::new(),
+            published: VecDeque::new(),
+            held_tip,
+            publishes_head,
         }
+    }
+
+    /// Opens the recorder after a restart. Records above every final height were written at
+    /// the head and may belong to a branch that the replay will not select. They are dropped
+    /// before anything is served, and the replay writes the selected branch again.
+    ///
+    /// `final_floor` is the highest height this node knows to be final (committed state,
+    /// block log). The archive's own stored LIB also counts: a repack stores every record
+    /// as final, so history the archive was given is never dropped here.
+    pub(super) fn resume(
+        archive: ShipArchive,
+        cfg: LegacyShipConfig,
+        spec: ChainSpec,
+        ship_table_registry: Arc<ShipTableRegistry>,
+        final_floor: u32,
+    ) -> Result<Self> {
+        if archive.disk_format() != Some(ShipStorageFormat::Spring)
+            && let Some(stats) = archive.disk_stats()
+            && stats.total_block_count > 0
+        {
+            let stored_lib = archive.status_v1().base.last_irreversible.block_num;
+            let floor = final_floor
+                .max(stored_lib)
+                .max(cfg.hybrid_cutoff.unwrap_or(0));
+            let tip = stats.last_block_num.max(stats.max_catalog_last_block_num);
+            if tip > floor {
+                let removed = archive.truncate_from(floor + 1).with_context(|| {
+                    format!("trimming reversible legacy SHiP records above #{floor}")
+                })?;
+                tracing::info!(
+                    floor,
+                    tip,
+                    removed,
+                    "trimmed reversible legacy SHiP records left by the previous run"
+                );
+            }
+        }
+        Ok(Self::new(archive, cfg, spec, ship_table_registry))
     }
 
     pub(super) fn write_genesis<B: FinalizedBackend>(
@@ -179,6 +236,7 @@ impl LegacyShipRecorder {
         if let Some(stats) = self.archive.disk_stats()
             && stats.total_block_count > 0
             && head.block_num <= stats.last_block_num
+            && head.block_num <= self.held_tip
         {
             if self.cfg.allows_pruned_prefix && head.block_num < stats.begin_block_num {
                 self.archive.advance_validated_head(head, lib);
@@ -234,13 +292,97 @@ impl LegacyShipRecorder {
         Ok(())
     }
 
-    fn flush_prefix(&mut self, count: usize, lib: BlockPosition, sync: bool) -> Result<()> {
-        for _ in 0..count {
-            let record = self
-                .pending
-                .pop_front()
-                .context("missing staged legacy SHiP block at LIB advancement")?;
+    // Writes the oldest staged record unless the archive already holds it from the head.
+    // Returns whether it was already held.
+    fn write_front(&mut self, lib: BlockPosition) -> Result<bool> {
+        let record = self
+            .pending
+            .pop_front()
+            .context("missing staged legacy SHiP block at LIB advancement")?;
+        let pos = BlockPosition {
+            block_num: record.block_num,
+            block_id: record.block_id,
+        };
+        if self.published.front() == Some(&pos) {
+            self.published.pop_front();
+            return Ok(true);
+        }
+        if self
+            .published
+            .front()
+            .is_some_and(|front| front.block_num <= pos.block_num)
+        {
+            // The archive holds a losing branch from here on. Writing this record rewinds it.
+            self.published.clear();
+        }
+        self.record_block(record, lib)?;
+        Ok(false)
+    }
+
+    /// Writes the selected branch above LIB to the archive, rewriting a losing suffix
+    /// from the fork point.
+    fn publish_head(&mut self, lib: BlockPosition) -> Result<()> {
+        if !self.publishes_head {
+            return Ok(());
+        }
+        let base = lib.block_num + 1;
+        if let Some(front) = self.pending.front() {
+            ensure!(
+                front.block_num == base,
+                "staged legacy SHiP block #{} does not follow LIB #{}",
+                front.block_num,
+                lib.block_num
+            );
+        }
+        let at = |height: u32| -> Option<&ShipBlockRecord> {
+            self.pending.get(height.checked_sub(base)? as usize)
+        };
+        let kept = self
+            .published
+            .iter()
+            .take_while(|p| at(p.block_num).is_some_and(|r| r.block_id == p.block_id))
+            .count();
+        if let Some(stale) = self.published.get(kept).map(|p| p.block_num) {
+            ensure!(
+                stale > lib.block_num,
+                "legacy SHiP fork at #{stale} would rewrite final block (LIB #{})",
+                lib.block_num
+            );
+            if at(stale).is_none() {
+                // The selected head is below the losing suffix: nothing rewrites it.
+                self.archive
+                    .truncate_from(stale)
+                    .with_context(|| format!("dropping losing legacy SHiP blocks from #{stale}"))?;
+            }
+            self.published.truncate(kept);
+        }
+        let next = self
+            .published
+            .back()
+            .map_or(base.max(self.held_tip + 1), |p| p.block_num + 1);
+        let Some(first) = next.checked_sub(base) else {
+            return Ok(());
+        };
+        for index in first as usize..self.pending.len() {
+            let record = self.pending[index].clone();
+            let pos = BlockPosition {
+                block_num: record.block_num,
+                block_id: record.block_id,
+            };
             self.record_block(record, lib)?;
+            self.published.push_back(pos);
+        }
+        Ok(())
+    }
+
+    fn flush_prefix(&mut self, count: usize, lib: BlockPosition, sync: bool) -> Result<()> {
+        let mut held = false;
+        for _ in 0..count {
+            held |= self.write_front(lib)?;
+        }
+        if held {
+            // Records written at the head carry the LIB of their own time.
+            self.archive.advance_validated_head(lib, lib);
         }
         self.archive
             .flush_irreversible(lib.block_num)
@@ -254,8 +396,12 @@ impl LegacyShipRecorder {
     }
 
     fn flush_remaining_for_handoff(&mut self, lib: BlockPosition) -> Result<()> {
-        while let Some(record) = self.pending.pop_front() {
-            self.record_block(record, lib)?;
+        let mut held = false;
+        while !self.pending.is_empty() {
+            held |= self.write_front(lib)?;
+        }
+        if held {
+            self.archive.advance_validated_head(lib, lib);
         }
         self.archive
             .flush_irreversible(lib.block_num)
@@ -495,6 +641,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if inserted || follower.fork_db.len() != count {
             follower.fork_db.persist()?;
         }
+        follower.publish_ship_head()?;
         Ok(follower)
     }
 
@@ -789,6 +936,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         // No admission may be published until *both* the selected and losing
         // branches can be reconstructed after an abrupt restart.
         self.fork_db.persist()?;
+        if changed {
+            self.publish_ship_head()?;
+        }
         self.failed = false;
         Ok(changed)
     }
@@ -873,7 +1023,23 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.finalize(before_commit)?;
         self.trim_side_branches(None);
         self.fork_db.persist()?;
+        self.publish_ship_head()?;
         self.failed = false;
+        Ok(())
+    }
+
+    // SHiP serves the selected head, as Spring does, once the branch survives a restart.
+    fn publish_ship_head(&mut self) -> Result<()> {
+        if self.ship.is_none() {
+            return Ok(());
+        }
+        let (block_num, block_id) = self.lib();
+        if let Some(ship) = &mut self.ship {
+            ship.publish_head(BlockPosition {
+                block_num,
+                block_id,
+            })?;
+        }
         Ok(())
     }
 
@@ -1402,6 +1568,116 @@ mod tests {
                 },
             )
         }
+    }
+
+    impl Fixture {
+        fn open_with_ship(&mut self, ship: LegacyShipRecorder) -> Result<Follower> {
+            Follower::open_with_ship(
+                ChainState::with_backend(Arc::clone(&self.backend), ReversibleLimits::default()),
+                self.spec.clone(),
+                ExecutionTier::Wasmi,
+                None,
+                ForkDbStore::open(self.dir.path().join("fork_db.dat"))?,
+                Some(ship),
+                Some(&mut self.log),
+                &mut |log, entry, last| {
+                    if let Some(log) = log {
+                        log.append_raw_with_sync(
+                            entry.block_num,
+                            entry.block_id,
+                            &entry.raw_signed_block,
+                            last,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
+        }
+
+        fn ship_archive(&self, format: ShipStorageFormat) -> Result<ShipArchive> {
+            test_ship_archive(
+                &self.dir.path().join("ship"),
+                self.spec.network.chain_id,
+                format,
+            )
+        }
+
+        fn ship_recorder(&self, archive: &ShipArchive) -> LegacyShipRecorder {
+            LegacyShipRecorder::new(
+                archive.clone(),
+                test_ship_cfg(),
+                self.spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            )
+        }
+
+        fn resume_ship_recorder(&self, archive: &ShipArchive) -> Result<LegacyShipRecorder> {
+            let committed = self
+                .backend_checkpoint()
+                .max(self.log.last_block_num().unwrap_or(0));
+            LegacyShipRecorder::resume(
+                archive.clone(),
+                test_ship_cfg(),
+                self.spec.clone(),
+                ShipTableRegistry::spring_shared(),
+                committed,
+            )
+        }
+
+        fn backend_checkpoint(&self) -> u32 {
+            ChainState::with_backend(Arc::clone(&self.backend), ReversibleLimits::default())
+                .get_finalized_checkpoint()
+                .ok()
+                .flatten()
+                .map_or(0, |checkpoint| checkpoint.block_num)
+        }
+
+        // Pushes a block that is expected to move LIB, appending the final blocks to the log.
+        fn push_final(&mut self, follower: &mut Follower, block: &SignedBlock) -> Result<bool> {
+            let log = &mut self.log;
+            follower.push(block, &block.to_fc_bytes()?, &mut |entry, last| {
+                log.append_raw_with_sync(
+                    entry.block_num,
+                    entry.block_id,
+                    &entry.raw_signed_block,
+                    last,
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    fn test_ship_cfg() -> LegacyShipConfig {
+        LegacyShipConfig {
+            emit_traces: true,
+            emit_deltas: true,
+            trace_debug_mode: false,
+            store_raw_block: true,
+            hybrid_cutoff: None,
+            allows_pruned_prefix: false,
+        }
+    }
+
+    fn test_ship_archive(
+        dir: &std::path::Path,
+        chain_id: Checksum256,
+        format: ShipStorageFormat,
+    ) -> Result<ShipArchive> {
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStreamMask};
+        let disk = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format,
+                stride: 8,
+                frame_blocks: 4,
+                sync_on_append: false,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            },
+        )?;
+        Ok(ShipArchive::with_disk_store(
+            chain_id, 0, true, true, false, disk,
+        ))
     }
 
     fn reversible(follower: &mut Follower, block: &SignedBlock) -> Result<bool> {
@@ -2676,6 +2952,249 @@ mod tests {
             before_delta_gap,
             "refused missing deltas must not modify or rewind archive files"
         );
+        Ok(())
+    }
+
+    // Spring writes each accepted block to its state history at once. A legacy node used
+    // to write at LIB, which left SHiP consumers a whole DPoS confirmation window behind.
+    #[test]
+    fn legacy_ship_serves_the_head_and_rewrites_a_losing_branch() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let archive = fixture.ship_archive(ShipStorageFormat::NativeV2)?;
+        let mut follower = fixture.open_with_ship(fixture.ship_recorder(&archive))?;
+        let mut stalled = fixture.base.clone();
+        let mut voting = fixture.base.clone();
+        let round = voting.round;
+        for slot in round..round + 7 {
+            assert!(reversible(&mut follower, &stalled.next(slot, 0)?)?);
+            let status = archive.status_v1().base;
+            assert_eq!(status.head.block_num, follower.head().block_num());
+            assert_eq!(status.head.block_id, follower.id());
+            assert_eq!(status.last_irreversible.block_num, 4);
+        }
+        let old = follower.id();
+        assert_eq!(archive.get_block_id(11), Some(old));
+
+        // Losing candidates leave the archive alone.
+        let first = voting.next(round + 8, 1)?;
+        let second = voting.next(2 * round, 2)?;
+        assert!(!reversible(&mut follower, &first)?);
+        assert!(!reversible(&mut follower, &second)?);
+        assert_eq!(archive.status_v1().base.head.block_id, old);
+
+        // A shorter branch with more votes wins. The archive is rewritten from the fork
+        // point, and waiting sessions are woken there first.
+        let mut wakeups = archive.subscribe();
+        let third = voting.next(3 * round, 3)?;
+        assert!(reversible(&mut follower, &third)?);
+        assert_eq!(wakeups.try_recv()?, 5);
+        let status = archive.status_v1().base;
+        assert_eq!(
+            (status.head.block_num, status.head.block_id),
+            (7, third.block_id()?)
+        );
+        for block in [&first, &second, &third] {
+            let record = archive
+                .get_block(block.block_num())
+                .context("missing selected block")?;
+            assert_eq!(record.block_id, block.block_id()?);
+            assert_eq!(
+                record.prev_block_id,
+                Some(block.signed_header.header.previous)
+            );
+        }
+        for height in 8..=11 {
+            assert!(
+                archive.get_block_id(height).is_none(),
+                "losing block #{height} is still served"
+            );
+        }
+
+        // LIB passes the fork point. The records already written at the head stay as they are.
+        assert!(reversible(&mut follower, &voting.next(4 * round, 2)?)?);
+        assert!(reversible(&mut follower, &voting.next(5 * round, 2)?)?);
+        let tenth = voting.next(6 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &tenth)?);
+        assert_eq!(follower.lib(), (5, first.block_id()?));
+        let status = archive.status_v1().base;
+        assert_eq!(
+            (status.head.block_num, status.last_irreversible.block_num),
+            (10, 5)
+        );
+        assert_eq!(archive.get_block_id(5), Some(first.block_id()?));
+        assert_eq!(archive.get_block_id(10), Some(tenth.block_id()?));
+        Ok(())
+    }
+
+    // A crash leaves the records written at the head on disk. After the restart, a fork the
+    // old process never saw must still be able to replace them before they become final.
+    #[test]
+    fn restart_drops_the_reversible_ship_tail_so_a_later_fork_can_replace_it() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let archive = fixture.ship_archive(ShipStorageFormat::NativeV2)?;
+        let mut follower = fixture.open_with_ship(fixture.ship_recorder(&archive))?;
+        let mut stalled = fixture.base.clone();
+        let mut voting = fixture.base.clone();
+        let round = voting.round;
+        for slot in round..round + 7 {
+            assert!(reversible(&mut follower, &stalled.next(slot, 0)?)?);
+        }
+        let first = voting.next(round + 8, 1)?;
+        let second = voting.next(2 * round, 2)?;
+        assert!(!reversible(&mut follower, &first)?);
+        assert!(!reversible(&mut follower, &second)?);
+        let old = follower.id();
+        // Worst case for the restart: the reversible records even reached the disk.
+        archive.sync_disk()?;
+        drop(follower);
+        drop(archive);
+
+        let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
+        assert_eq!(archive.get_block_id(11), Some(old));
+        let recorder = fixture.resume_ship_recorder(&archive)?;
+        assert!(
+            archive.get_block_id(5).is_none(),
+            "records above the last final block must be dropped before serving"
+        );
+        let mut follower = fixture.open_with_ship(recorder)?;
+        // The replay selects the same branch and writes it again.
+        assert_eq!(follower.id(), old);
+        assert_eq!(archive.status_v1().base.head.block_id, old);
+
+        // The other branch wins after the restart and becomes final.
+        assert!(reversible(&mut follower, &voting.next(3 * round, 3)?)?);
+        assert!(reversible(&mut follower, &voting.next(4 * round, 2)?)?);
+        assert!(reversible(&mut follower, &voting.next(5 * round, 2)?)?);
+        let tenth = voting.next(6 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &tenth)?);
+        assert_eq!(follower.lib(), (5, first.block_id()?));
+        assert_eq!(archive.get_block_id(5), Some(first.block_id()?));
+        assert_eq!(archive.get_block_id(6), Some(second.block_id()?));
+        assert_eq!(archive.get_block_id(10), Some(tenth.block_id()?));
+        assert!(archive.get_block_id(11).is_none());
+
+        // A clean restart keeps every final record and serves the same head again.
+        follower.flush()?;
+        drop(follower);
+        drop(archive);
+        let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
+        let recorder = fixture.resume_ship_recorder(&archive)?;
+        assert_eq!(archive.get_block_id(5), Some(first.block_id()?));
+        let follower = fixture.open_with_ship(recorder)?;
+        assert_eq!(follower.id(), tenth.block_id()?);
+        let status = archive.status_v1().base;
+        assert_eq!(
+            (status.head.block_num, status.head.block_id),
+            (10, tenth.block_id()?)
+        );
+        Ok(())
+    }
+
+    // The restart trim must tell this node's own reversible records from history the archive
+    // was given. A repack stores every record as final, so its LIB covers the whole archive.
+    #[test]
+    fn resume_drops_only_records_written_above_their_lib() -> Result<()> {
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStreamMask};
+
+        let tmp = tempfile::tempdir()?;
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+        let chain_id = spec.network.chain_id;
+        let chain = issue199_signed_chain(10, 0x44);
+        let streams = |format: ShipStorageFormat| ShipStreamMask {
+            raw_block: format != ShipStorageFormat::Spring,
+            traces: true,
+            deltas: true,
+            finality_data: false,
+        };
+        let write = |dir: &std::path::Path,
+                     format: ShipStorageFormat,
+                     lib_of: fn(u32) -> u32|
+         -> Result<()> {
+            let spring = format == ShipStorageFormat::Spring;
+            let mut store = ShipDiskStore::open_with_options(
+                dir,
+                ShipDiskStoreOptions {
+                    format,
+                    stride: 8,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: streams(format),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, ref raw) in &chain {
+                let lib = lib_of(bn);
+                let record =
+                    issue199_ship_record(bn, id, prev, (!spring).then(|| raw.clone()), true, true);
+                let lib = BlockPosition {
+                    block_num: lib,
+                    block_id: chain[lib as usize - 1].1,
+                };
+                store.append_with_sync(&record, lib, false)?;
+            }
+            store.sync_all()?;
+            Ok(())
+        };
+        // Reopen with the streams the archive was written with, so that only the trim
+        // could change its files.
+        let resume = |dir: &std::path::Path,
+                      format: ShipStorageFormat,
+                      final_floor: u32|
+         -> Result<ShipArchive> {
+            let disk = ShipDiskStore::open_with_options(
+                dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: streams(format),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            LegacyShipRecorder::resume(
+                archive.clone(),
+                test_ship_cfg(),
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+                final_floor,
+            )?;
+            Ok(archive)
+        };
+
+        // Given history (a repack ahead of this node) is never dropped.
+        let given = tmp.path().join("given");
+        write(&given, ShipStorageFormat::NativeV2, |bn| bn)?;
+        let before = dir_sizes_and_sha256(&given);
+        let archive = resume(&given, ShipStorageFormat::NativeV2, 3)?;
+        assert_eq!(archive.get_block_id(10), Some(chain[9].1));
+        drop(archive);
+        assert_eq!(dir_sizes_and_sha256(&given), before);
+
+        // Records written at the head carry an older LIB. Everything above it is dropped,
+        // and nothing at or below the node's own final floor is.
+        let own = tmp.path().join("own");
+        write(&own, ShipStorageFormat::NativeV2, |bn| {
+            bn.saturating_sub(4).max(1)
+        })?;
+        let archive = resume(&own, ShipStorageFormat::NativeV2, 3)?;
+        assert_eq!(archive.get_block_id(6), Some(chain[5].1));
+        assert!(archive.get_block_id(7).is_none());
+        drop(archive);
+        let archive = resume(&own, ShipStorageFormat::NativeV2, 6)?;
+        assert_eq!(archive.get_block_id(6), Some(chain[5].1));
+        drop(archive);
+
+        // Spring-format logs don't keep LIB, so nothing is dropped from them.
+        let spring = tmp.path().join("spring");
+        write(&spring, ShipStorageFormat::Spring, |bn| {
+            bn.saturating_sub(4).max(1)
+        })?;
+        let before = dir_sizes_and_sha256(&spring);
+        let archive = resume(&spring, ShipStorageFormat::Spring, 3)?;
+        assert_eq!(archive.get_block_id(10), Some(chain[9].1));
+        drop(archive);
+        assert_eq!(dir_sizes_and_sha256(&spring), before);
         Ok(())
     }
 }
