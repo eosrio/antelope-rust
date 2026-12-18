@@ -7970,6 +7970,13 @@ impl NodeRuntime {
                     .await
                     .with_context(|| format!("failed binding P2P server on {listen_addr}"))?;
             let addr = handle.local_addr();
+            if config.p2p_max_messages_per_sec_per_peer == 0 {
+                tracing::warn!(
+                    target: "antelope_node::p2p",
+                    listen_addr = %addr,
+                    "P2P    inbound per-peer message rate limit is disabled (max_messages_per_sec_per_peer = 0) on {addr}; only use 0 on private or trusted peering links"
+                );
+            }
             if dedicated {
                 let mut stop = shutdown_rx.clone();
                 background_tasks.push(tokio::spawn(async move {

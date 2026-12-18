@@ -366,10 +366,11 @@ pub struct P2pConfigSection {
     /// (Spring `p2p-keepalive-interval-ms`, default 10000). A peer that sends nothing for twice
     /// this long is disconnected, as Spring's heartbeat timeout does.
     pub keepalive_interval_ms: Option<u64>,
-    /// Inbound per-peer token-bucket rate limit in messages per second (default 500, `0` = no
-    /// cap). Solicited sync blocks are exempt; relayed transactions, unsolicited blocks, and
-    /// Savanna votes consume tokens. Raise it or set `0` for busy chains with bursts above 500
-    /// messages/second per peer.
+    /// Inbound per-peer token-bucket rate limit in messages per second (default 500). Solicited
+    /// sync blocks are exempt; relayed transactions, unsolicited blocks, and Savanna votes consume
+    /// tokens. Raise the limit on busy chains with bursts above 500 messages/second per peer.
+    /// `0` disables the limit for every inbound peer on the listener (only for private or trusted
+    /// peering such as a sentry-to-producer link).
     pub max_messages_per_sec_per_peer: Option<u32>,
     /// Simultaneous inbound connections allowed from one host (an IPv4 address or an IPv6
     /// `/64`; default 8, `0` = no cap). Loopback is exempt. Raise it, or set `0`, when inbound
