@@ -11283,6 +11283,16 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctrl.set_action_admission_registry(resolved_profile.action_admission_registry())
             .context("failed binding action admission registry to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
+        if matches!(
+            config.engine,
+            ExecutionTier::Cranelift | ExecutionTier::Tiered
+        ) && let Err(reason) = ctrl.check_oop_compiler()
+        {
+            tracing::warn!(
+                reason = %reason,
+                "Cranelift compiler startup self-check failed; contracts will run on Winch until antelope-cranelift-compiler matches this node"
+            );
+        }
 
         // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.
         // PRR-044: the controller has one hook slot, so the commitment hook and the account

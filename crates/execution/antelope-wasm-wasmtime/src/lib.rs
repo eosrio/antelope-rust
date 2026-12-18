@@ -62,8 +62,8 @@ use crate::host_bridge::{
     instantiate_fresh,
 };
 use crate::oop_compiler::{
-    CwasmCacheKey, OopCompileError, OopCraneliftCache, compile_out_of_process_until,
-    lookup_cached_cwasm,
+    CwasmCacheKey, OopCompileError, OopCraneliftCache, compile_out_of_process,
+    compile_out_of_process_until, lookup_cached_cwasm,
 };
 use crate::tiered::{PromotionOutcome, TieredCompileJob, TieredCompilerWorker};
 
@@ -1308,6 +1308,35 @@ impl WasmtimeEngine {
     /// non-blocking background out-of-process Cranelift promotion) sized for `wasm_cfg`.
     pub fn tiered(wasm_cfg: &WasmConfig) -> Result<Self, EngineError> {
         Self::new(WasmtimeEngineConfig::tiered_for(wasm_cfg), wasm_cfg)
+    }
+
+    /// Compiles a tiny module through the out-of-process Cranelift compiler.
+    ///
+    /// `Ok` means the compiler binary accepted the module and echoed this process's
+    /// `WASMTIME_VERSION`. A missing binary or an envelope version mismatch is `Err` so the
+    /// node can warn at startup instead of discovering the mismatch on the first contract.
+    /// Winch-only engines have nothing to check and return `Ok`.
+    pub fn check_oop_compiler(&self) -> Result<(), String> {
+        let Some(engine) = self.cranelift_engine.as_ref() else {
+            return Ok(());
+        };
+        use sha2::Digest;
+        // Minimal valid module. The probe only needs the compiler to emit an envelope.
+        let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let digest: [u8; 32] = sha2::Sha256::digest(wasm).into();
+        compile_out_of_process(
+            engine,
+            &self.oop_cache,
+            self.config.shared_settings(),
+            self.config_fingerprint,
+            Checksum256(digest),
+            &wasm,
+            &self.code_cache_binding,
+            self.config.cranelift.compile_timeout_ms.max(5_000),
+            self.compiler_bin.as_deref(),
+            None,
+        )
+        .map(|_| ())
     }
 
     /// Overrides the path to the `antelope-cranelift-compiler` worker binary.
@@ -3328,6 +3357,9 @@ mod tests {
         assert_eq!(prep_fb.compiled_tier(), WasmtimeTier::WinchBaseline);
         assert!(prep_fb.fell_back_to_winch());
         assert!(prep_fb.fallback_reason().is_some());
+        let startup = cl_missing
+            .check_oop_compiler()
+            .expect_err("missing compiler");
 
         let inv = test_invocation("alice", "noop", &cfg);
         let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
@@ -3352,6 +3384,9 @@ mod tests {
                 .expect("cranelift real")
                 .with_compiler_bin(bin.clone())
                 .with_cache_dir(&cache_dir);
+            cl_real
+                .check_oop_compiler()
+                .expect("startup probe accepts a matching compiler");
             let prep_cl = cl_real.prepare(&rewritten).expect("prepare real cranelift");
             assert_eq!(prep_cl.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
             assert!(!prep_cl.fell_back_to_winch());
