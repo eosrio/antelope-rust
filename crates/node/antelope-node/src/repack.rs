@@ -1774,6 +1774,8 @@ where
                                 #[cfg(test)]
                                 check_abort_before_rotation_checkpoint_for_test(last_bn, rotated)?;
                                 if checkpoint_state.should_checkpoint(last_bn, rotated) {
+                                    #[cfg(test)]
+                                    record_buffered_mid_segment_checkpoint_for_test(store, rotated);
                                     store.sync_all()?;
                                     sync_dst_dirs(
                                         &opts.dst_dir,
@@ -1789,6 +1791,10 @@ where
                                         wm,
                                     )?;
                                     checkpoint_state.mark_checkpointed(last_bn);
+                                    #[cfg(test)]
+                                    check_abort_after_mid_segment_checkpoint_for_test(
+                                        store, last_bn, rotated,
+                                    )?;
                                 }
                                 Ok(())
                             };
@@ -2335,6 +2341,8 @@ where
                                 #[cfg(test)]
                                 check_abort_before_rotation_checkpoint_for_test(last_bn, rotated)?;
                                 if checkpoint_state.should_checkpoint(last_bn, rotated) {
+                                    #[cfg(test)]
+                                    record_buffered_mid_segment_checkpoint_for_test(store, rotated);
                                     store.sync_all()?;
                                     sync_dst_dirs(
                                         &opts.dst_dir,
@@ -2350,6 +2358,10 @@ where
                                         wm,
                                     )?;
                                     checkpoint_state.mark_checkpointed(last_bn);
+                                    #[cfg(test)]
+                                    check_abort_after_mid_segment_checkpoint_for_test(
+                                        store, last_bn, rotated,
+                                    )?;
                                 }
                                 Ok(())
                             };
@@ -2877,6 +2889,17 @@ thread_local! {
     static FAIL_NEXT_FINAL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Optional block cadence overriding periodic mid-segment checkpoint timing in tests.
     static REPACK_CHECKPOINT_EVERY_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Optional wall-clock interval overriding `DEFAULT_REPACK_CHECKPOINT_INTERVAL` in tests.
+    static REPACK_CHECKPOINT_INTERVAL: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// Optional failpoint injecting a simulated abrupt crash (`SIGKILL` / power loss) right AFTER
+    /// a mid-segment checkpoint writes `.antelope.repack.incomplete` at `block_num`.
+    static REPACK_ABORT_AFTER_MID_SEGMENT_CHECKPOINT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    /// Count of mid-segment `NativeV2` checkpoints that observed buffered bulk Zstd writes
+    /// immediately before `store.sync_all()`.
+    static BUFFERED_MID_SEGMENT_CHECKPOINTS_OBSERVED: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
     /// Optional failpoint injecting a crash right after writing `block_num` (before checkpointing it).
     static REPACK_ABORT_AFTER_BLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Optional failpoint injecting a crash right AFTER a rotation (and any retention eviction)
@@ -2907,6 +2930,53 @@ fn take_final_sync_failure_for_test() -> bool {
 #[cfg(test)]
 fn set_checkpoint_every_blocks_for_test(every: Option<u32>) {
     REPACK_CHECKPOINT_EVERY_BLOCKS.with(|c| c.set(every.unwrap_or(0)));
+}
+
+#[cfg(test)]
+fn set_checkpoint_interval_for_test(interval: Option<Duration>) {
+    REPACK_CHECKPOINT_INTERVAL.with(|c| c.set(interval));
+}
+
+#[cfg(test)]
+fn set_abort_after_mid_segment_checkpoint_for_test(block_num: Option<u32>) {
+    REPACK_ABORT_AFTER_MID_SEGMENT_CHECKPOINT.with(|c| c.set(block_num.unwrap_or(0)));
+}
+
+#[cfg(test)]
+fn reset_buffered_mid_segment_checkpoints_for_test() {
+    BUFFERED_MID_SEGMENT_CHECKPOINTS_OBSERVED.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn take_buffered_mid_segment_checkpoints_for_test() -> u32 {
+    BUFFERED_MID_SEGMENT_CHECKPOINTS_OBSERVED.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn record_buffered_mid_segment_checkpoint_for_test(store: &ZstdSegmentStore, rotated: bool) {
+    if !rotated && store.has_buffered_bulk_writes() {
+        BUFFERED_MID_SEGMENT_CHECKPOINTS_OBSERVED.with(|c| c.set(c.get().saturating_add(1)));
+    }
+}
+
+#[cfg(test)]
+fn check_abort_after_mid_segment_checkpoint_for_test(
+    store: &mut ZstdSegmentStore,
+    block_num: u32,
+    rotated: bool,
+) -> Result<()> {
+    let target = REPACK_ABORT_AFTER_MID_SEGMENT_CHECKPOINT.with(|c| c.get());
+    if !rotated && target != 0 && block_num == target {
+        REPACK_ABORT_AFTER_MID_SEGMENT_CHECKPOINT.with(|c| c.set(0));
+        // Discard any still-buffered bulk writes and disable Drop flushing to model an abrupt
+        // crash (`SIGKILL` / power loss) right after the marker write. If `store.sync_all()`
+        // failed to flush buffered frames before the checkpoint, those bytes are lost on disk.
+        store.discard_buffered_bulk_writes_for_crash_test();
+        return Err(RepackError::Io(io::Error::other(format!(
+            "injected repack crash after mid-segment checkpoint at block {block_num}"
+        ))));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2979,8 +3049,14 @@ impl RepackCheckpointTracker {
             .filter(|&n| n > 0);
         #[cfg(not(test))]
         let every_blocks = None;
+        #[cfg(test)]
+        let interval = REPACK_CHECKPOINT_INTERVAL
+            .with(|c| c.get())
+            .unwrap_or(DEFAULT_REPACK_CHECKPOINT_INTERVAL);
+        #[cfg(not(test))]
+        let interval = DEFAULT_REPACK_CHECKPOINT_INTERVAL;
         Self {
-            interval: DEFAULT_REPACK_CHECKPOINT_INTERVAL,
+            interval,
             every_blocks,
             last_checkpoint_at: Instant::now(),
             last_checkpoint_block: durable_last_block,
@@ -10451,8 +10527,11 @@ mod tests {
     impl Drop for ResumeTestGuards {
         fn drop(&mut self) {
             set_checkpoint_every_blocks_for_test(None);
+            set_checkpoint_interval_for_test(None);
             set_abort_after_block_for_test(None);
             set_abort_before_rotation_checkpoint_for_test(None);
+            set_abort_after_mid_segment_checkpoint_for_test(None);
+            reset_buffered_mid_segment_checkpoints_for_test();
             set_abort_before_phase1_complete_marker_for_test(false);
             set_abort_before_verify_for_test(false);
         }
@@ -11875,5 +11954,393 @@ mod tests {
         let resumed = repack_ship(&make_opts(6, 32, true)).unwrap();
         assert_eq!(resumed.blocks_processed, 140);
         assert_eq!(resumed.verified_blocks, 140);
+    }
+
+    #[test]
+    fn repack_mid_segment_time_checkpoint_flushes_buffered_frames_and_resumes_identically() {
+        let _guards = ResumeTestGuards;
+
+        // 1. NativeV2 blocks repack: force time-based mid-segment checkpoints (`interval = 0`,
+        //    `every_blocks = None`, `stride = 256`, `frame_blocks = 64`) while Zstd chunk frames
+        //    are still sitting in `ZstdSegmentStore::bulk_write_buf`, simulate a `SIGKILL` crash
+        //    right after the marker write at block 128 (before any segment rotation), verify
+        //    on-disk active segment/index lengths match the durable watermark, then `--resume`
+        //    and assert byte-for-byte parity with an uninterrupted run.
+        {
+            let src_dir = TempDir::new().unwrap();
+            let genesis = sample_genesis();
+            let blocks = make_linked_signed_blocks(1, 300, 0x81);
+            write_spring_blocks_source(src_dir.path(), &blocks, 64, &genesis);
+
+            let make_opts = |dst: &Path, resume: bool| RepackBlocksOptions {
+                src_dir: src_dir.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 256,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
+                verify: RepackVerifyMode::Full,
+                resume,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+
+            let ref_dir = TempDir::new().unwrap();
+            repack_blocks_with_progress_and_jobs(
+                &make_opts(ref_dir.path(), false),
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap();
+
+            let dst_dir = TempDir::new().unwrap();
+            set_checkpoint_every_blocks_for_test(None);
+            set_checkpoint_interval_for_test(Some(Duration::ZERO));
+            reset_buffered_mid_segment_checkpoints_for_test();
+            set_abort_after_mid_segment_checkpoint_for_test(Some(128));
+
+            let err = repack_blocks_with_progress_and_jobs(
+                &make_opts(dst_dir.path(), false),
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap_err();
+            set_checkpoint_interval_for_test(None);
+            set_abort_after_mid_segment_checkpoint_for_test(None);
+            assert!(
+                err.to_string()
+                    .contains("injected repack crash after mid-segment checkpoint at block 128"),
+                "{err}"
+            );
+            assert_eq!(
+                take_buffered_mid_segment_checkpoints_for_test(),
+                2,
+                "expected both mid-segment time checkpoints (blocks 64 and 128) to observe \
+                 buffered bulk Zstd writes right before sync_all()"
+            );
+
+            let marker = read_and_verify_marker_v2(dst_dir.path()).unwrap();
+            assert_eq!(marker.progress.durable_last_block, 128);
+            assert!(!marker.progress.phase1_complete);
+            match &marker.progress.watermark {
+                DurableWatermark::NativeV2 {
+                    active_first_block,
+                    active_last_block,
+                    active_chunk_count,
+                    active_zseg_bytes,
+                    active_zidx_bytes,
+                    tip_wal_bytes,
+                    retained_segments,
+                    ..
+                } => {
+                    assert_eq!(*active_first_block, 1);
+                    assert_eq!(*active_last_block, 128);
+                    assert_eq!(*active_chunk_count, 2);
+                    assert!(*active_zseg_bytes > ZSEG_FILE_HEADER_BYTES as u64);
+                    assert_eq!(*active_zidx_bytes, 32);
+                    assert_eq!(*tip_wal_bytes, 0);
+                    assert!(
+                        retained_segments.is_empty(),
+                        "checkpoint must occur mid-segment before segment rotation"
+                    );
+                    assert_eq!(
+                        fs::metadata(dst_dir.path().join("blocks_active.zblk"))
+                            .unwrap()
+                            .len(),
+                        *active_zseg_bytes,
+                        "blocks_active.zblk must have all buffered frames flushed to disk before marker write"
+                    );
+                    assert_eq!(
+                        fs::metadata(dst_dir.path().join("blocks_active.zidx"))
+                            .unwrap()
+                            .len(),
+                        *active_zidx_bytes,
+                        "blocks_active.zidx must have all buffered entries flushed to disk before marker write"
+                    );
+                }
+                other => panic!("expected NativeV2 watermark, got {other:?}"),
+            }
+
+            let report = repack_blocks_with_progress_and_jobs(
+                &make_opts(dst_dir.path(), true),
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap();
+            assert_eq!(report.blocks_processed, 300);
+            assert_eq!(report.verified_blocks, 300);
+            assert!(!dst_dir.path().join(REPACK_INCOMPLETE_MARKER).exists());
+            assert_eq!(
+                collect_tree(dst_dir.path()),
+                collect_tree(ref_dir.path()),
+                "resumed NativeV2 blocks archive after mid-segment time checkpoint must be byte-identical"
+            );
+        }
+
+        // 2. NativeV2 SHiP repack: identical mid-segment time-based checkpoint + simulated abrupt
+        //    crash + resume parity check (traces + deltas + finality_data).
+        {
+            let ship_src = TempDir::new().unwrap();
+            let chain_id = Checksum256::from_bytes([0x82; 32]);
+            let records = make_realistic_ship_records(1, 300, false, Some(1));
+            write_ship_v1_source(ship_src.path(), &records, chain_id);
+
+            let make_opts = |dst: &Path, resume: bool| RepackShipOptions {
+                src_dir: ship_src.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 256,
+                max_retained_files: None,
+                archive_dir: None,
+                zlib_level: 1,
+                include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
+                verify: RepackVerifyMode::Full,
+                resume,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+
+            let ref_dir = TempDir::new().unwrap();
+            repack_ship_with_progress_and_jobs(
+                &make_opts(ref_dir.path(), false),
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap();
+
+            let dst_dir = TempDir::new().unwrap();
+            set_checkpoint_every_blocks_for_test(None);
+            set_checkpoint_interval_for_test(Some(Duration::ZERO));
+            reset_buffered_mid_segment_checkpoints_for_test();
+            set_abort_after_mid_segment_checkpoint_for_test(Some(128));
+
+            let err = repack_ship_with_progress_and_jobs(
+                &make_opts(dst_dir.path(), false),
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap_err();
+            set_checkpoint_interval_for_test(None);
+            set_abort_after_mid_segment_checkpoint_for_test(None);
+            assert!(
+                err.to_string()
+                    .contains("injected repack crash after mid-segment checkpoint at block 128"),
+                "{err}"
+            );
+            assert_eq!(
+                take_buffered_mid_segment_checkpoints_for_test(),
+                2,
+                "expected both mid-segment SHiP time checkpoints (blocks 64 and 128) to observe \
+                 buffered bulk Zstd writes right before sync_all()"
+            );
+
+            let marker = read_and_verify_marker_v2(dst_dir.path()).unwrap();
+            assert_eq!(marker.progress.durable_last_block, 128);
+            assert!(!marker.progress.phase1_complete);
+            match &marker.progress.watermark {
+                DurableWatermark::NativeV2 {
+                    active_first_block,
+                    active_last_block,
+                    active_chunk_count,
+                    active_zseg_bytes,
+                    active_zidx_bytes,
+                    tip_wal_bytes,
+                    retained_segments,
+                    ..
+                } => {
+                    assert_eq!(*active_first_block, 1);
+                    assert_eq!(*active_last_block, 128);
+                    assert_eq!(*active_chunk_count, 2);
+                    assert!(*active_zseg_bytes > ZSEG_FILE_HEADER_BYTES as u64);
+                    assert_eq!(*active_zidx_bytes, 32);
+                    assert_eq!(*tip_wal_bytes, 0);
+                    assert!(
+                        retained_segments.is_empty(),
+                        "checkpoint must occur mid-segment before segment rotation"
+                    );
+                    assert_eq!(
+                        fs::metadata(dst_dir.path().join("ship_active.zseg"))
+                            .unwrap()
+                            .len(),
+                        *active_zseg_bytes,
+                        "ship_active.zseg must have all buffered frames flushed to disk before marker write"
+                    );
+                    assert_eq!(
+                        fs::metadata(dst_dir.path().join("ship_active.zidx"))
+                            .unwrap()
+                            .len(),
+                        *active_zidx_bytes,
+                        "ship_active.zidx must have all buffered entries flushed to disk before marker write"
+                    );
+                }
+                other => panic!("expected NativeV2 watermark, got {other:?}"),
+            }
+
+            let report = repack_ship_with_progress_and_jobs(
+                &make_opts(dst_dir.path(), true),
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap();
+            assert_eq!(report.blocks_processed, 300);
+            assert_eq!(report.verified_blocks, 300);
+            assert!(!dst_dir.path().join(REPACK_INCOMPLETE_MARKER).exists());
+            assert_eq!(
+                collect_tree(dst_dir.path()),
+                collect_tree(ref_dir.path()),
+                "resumed NativeV2 SHiP archive after mid-segment time checkpoint must be byte-identical"
+            );
+        }
+    }
+
+    #[test]
+    fn repack_resume_missing_marker_distinguishes_non_empty_and_empty_destinations() {
+        let _guards = ResumeTestGuards;
+
+        // 1. Blocks repack: completed (non-empty, marker removed) vs empty destination.
+        {
+            let src_dir = TempDir::new().unwrap();
+            let genesis = sample_genesis();
+            let blocks = make_linked_signed_blocks(1, 32, 0x83);
+            write_spring_blocks_source(src_dir.path(), &blocks, 64, &genesis);
+
+            let make_opts = |dst: &Path, resume: bool| RepackBlocksOptions {
+                src_dir: src_dir.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 32,
+                verify: RepackVerifyMode::Digest,
+                resume,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+
+            let completed_dst = TempDir::new().unwrap();
+            repack_blocks(&make_opts(completed_dst.path(), false)).unwrap();
+            assert!(!completed_dst.path().join(REPACK_INCOMPLETE_MARKER).exists());
+            let _ = fs::remove_file(
+                completed_dst
+                    .path()
+                    .join(crate::segment_catalog::ANTELOPE_LOCK_FILE_NAME),
+            );
+
+            let err = repack_blocks(&make_opts(completed_dst.path(), true)).unwrap_err();
+            assert!(
+                matches!(err, RepackError::ResumeRejected(ref m)
+                    if m.contains("no incomplete repack marker")
+                        && m.contains("can only continue an interrupted repack")
+                        && m.contains("already completed")
+                        && m.contains("--verify")),
+                "expected completed-repack + --verify hint for blocks, got: {err}"
+            );
+            assert!(
+                !completed_dst
+                    .path()
+                    .join(crate::segment_catalog::ANTELOPE_LOCK_FILE_NAME)
+                    .exists(),
+                "--resume on a completed blocks destination must not recreate .antelope.lock"
+            );
+
+            let empty_dst = TempDir::new().unwrap();
+            let err = repack_blocks(&make_opts(empty_dst.path(), true)).unwrap_err();
+            assert!(
+                matches!(err, RepackError::ResumeRejected(ref m)
+                    if m.contains("no incomplete repack marker")
+                        && m.contains("destination directory is empty")
+                        && !m.contains("already completed")),
+                "expected empty-destination hint for blocks, got: {err}"
+            );
+            assert!(
+                !empty_dst
+                    .path()
+                    .join(crate::segment_catalog::ANTELOPE_LOCK_FILE_NAME)
+                    .exists()
+            );
+        }
+
+        // 2. SHiP repack: completed (non-empty, marker removed) vs empty destination.
+        {
+            let ship_src = TempDir::new().unwrap();
+            let chain_id = Checksum256::from_bytes([0x84; 32]);
+            let records = make_realistic_ship_records(1, 32, false, None);
+            write_ship_v1_source(ship_src.path(), &records, chain_id);
+
+            let make_opts = |dst: &Path, resume: bool| RepackShipOptions {
+                src_dir: ship_src.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                zlib_level: 1,
+                include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 32,
+                verify: RepackVerifyMode::Digest,
+                resume,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+
+            let completed_dst = TempDir::new().unwrap();
+            repack_ship(&make_opts(completed_dst.path(), false)).unwrap();
+            assert!(!completed_dst.path().join(REPACK_INCOMPLETE_MARKER).exists());
+            let _ = fs::remove_file(
+                completed_dst
+                    .path()
+                    .join(crate::segment_catalog::ANTELOPE_LOCK_FILE_NAME),
+            );
+
+            let err = repack_ship(&make_opts(completed_dst.path(), true)).unwrap_err();
+            assert!(
+                matches!(err, RepackError::ResumeRejected(ref m)
+                    if m.contains("no incomplete repack marker")
+                        && m.contains("can only continue an interrupted repack")
+                        && m.contains("already completed")
+                        && m.contains("--verify")),
+                "expected completed-repack + --verify hint for SHiP, got: {err}"
+            );
+            assert!(
+                !completed_dst
+                    .path()
+                    .join(crate::segment_catalog::ANTELOPE_LOCK_FILE_NAME)
+                    .exists(),
+                "--resume on a completed SHiP destination must not recreate .antelope.lock"
+            );
+
+            let empty_dst = TempDir::new().unwrap();
+            let err = repack_ship(&make_opts(empty_dst.path(), true)).unwrap_err();
+            assert!(
+                matches!(err, RepackError::ResumeRejected(ref m)
+                    if m.contains("no incomplete repack marker")
+                        && m.contains("destination directory is empty")
+                        && !m.contains("already completed")),
+                "expected empty-destination hint for SHiP, got: {err}"
+            );
+            assert!(
+                !empty_dst
+                    .path()
+                    .join(crate::segment_catalog::ANTELOPE_LOCK_FILE_NAME)
+                    .exists()
+            );
+        }
     }
 }

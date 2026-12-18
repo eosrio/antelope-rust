@@ -348,6 +348,33 @@ pub(crate) fn update_marker_v2_atomic(dst_dir: &Path, marker: &RepackMarkerV2) -
     write_res
 }
 
+fn dir_has_non_lock_entries(dst_dir: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(dst_dir) else {
+        return false;
+    };
+    let lock_name = std::ffi::OsStr::new(ANTELOPE_LOCK_FILE_NAME);
+    entries.any(|entry| entry.ok().is_none_or(|e| e.file_name() != lock_name))
+}
+
+fn missing_incomplete_marker_error(dst_dir: &Path) -> RepackError {
+    if dir_has_non_lock_entries(dst_dir) {
+        RepackError::ResumeRejected(format!(
+            "no incomplete repack marker ({REPACK_INCOMPLETE_MARKER}) found in {}: \
+             --resume can only continue an interrupted repack; destination is non-empty, \
+             so a previous repack may have already completed (which removes the marker) — \
+             check the destination with --verify before deleting or rerunning",
+            dst_dir.display()
+        ))
+    } else {
+        RepackError::ResumeRejected(format!(
+            "no incomplete repack marker ({REPACK_INCOMPLETE_MARKER}) found in {}: \
+             --resume can only continue an interrupted repack (destination directory is empty; \
+             omit --resume to start a fresh repack)",
+            dst_dir.display()
+        ))
+    }
+}
+
 /// Cheap pre-lock check that `.antelope.repack.incomplete` exists as a regular non-symlink file.
 ///
 /// Call this BEFORE `DirLock::acquire` on `--resume` so pointing `--resume` at a completed or
@@ -358,11 +385,7 @@ pub(crate) fn ensure_incomplete_marker_present(dst_dir: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(&marker_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(RepackError::ResumeRejected(format!(
-                "no incomplete repack marker ({REPACK_INCOMPLETE_MARKER}) found in {}: \
-                 --resume can only continue an interrupted repack",
-                dst_dir.display()
-            )));
+            return Err(missing_incomplete_marker_error(dst_dir));
         }
         Err(err) => return Err(RepackError::Io(err)),
     };
@@ -390,11 +413,7 @@ pub(crate) fn read_and_verify_marker_v2(dst_dir: &Path) -> Result<RepackMarkerV2
     let meta = match fs::symlink_metadata(&marker_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(RepackError::ResumeRejected(format!(
-                "no incomplete repack marker ({REPACK_INCOMPLETE_MARKER}) found in {}: \
-                 --resume can only continue an interrupted repack",
-                dst_dir.display()
-            )));
+            return Err(missing_incomplete_marker_error(dst_dir));
         }
         Err(err) => return Err(RepackError::Io(err)),
     };
@@ -2544,9 +2563,45 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let promise = sample_blocks_promise();
 
-        // Missing marker fails closed.
+        // Missing marker fails closed (empty dir vs non-empty completed dir guidance).
+        let err = ensure_incomplete_marker_present(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, RepackError::ResumeRejected(ref m)
+                if m.contains("no incomplete repack marker")
+                    && m.contains("destination directory is empty")
+                    && !m.contains("already completed")),
+            "{err}"
+        );
+        // A directory containing only `.antelope.lock` is still treated as empty.
+        let lock_path = dir.path().join(ANTELOPE_LOCK_FILE_NAME);
+        fs::write(&lock_path, b"").unwrap();
         let err = read_and_verify_marker_v2(dir.path()).unwrap_err();
-        assert!(matches!(err, RepackError::ResumeRejected(_)), "{err}");
+        assert!(
+            matches!(err, RepackError::ResumeRejected(ref m)
+                if m.contains("no incomplete repack marker")
+                    && m.contains("destination directory is empty")
+                    && !m.contains("already completed")),
+            "{err}"
+        );
+        fs::remove_file(&lock_path).unwrap();
+
+        // Non-empty directory without marker hints that a previous repack may have already
+        // completed (removing the marker) and advises checking with `--verify`.
+        let non_empty = TempDir::new().unwrap();
+        fs::write(non_empty.path().join("blocks-1-64.zblk"), b"sealed").unwrap();
+        for err in [
+            ensure_incomplete_marker_present(non_empty.path()).unwrap_err(),
+            read_and_verify_marker_v2(non_empty.path()).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, RepackError::ResumeRejected(ref m)
+                    if m.contains("no incomplete repack marker")
+                        && m.contains("can only continue an interrupted repack")
+                        && m.contains("already completed")
+                        && m.contains("--verify")),
+                "{err}"
+            );
+        }
 
         // Initial v2 marker round-trips cleanly.
         let mut marker = RepackMarkerV2::new_initial(promise.clone()).unwrap();
