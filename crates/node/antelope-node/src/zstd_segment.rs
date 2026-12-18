@@ -4451,6 +4451,30 @@ impl ZstdSegmentStore {
         self.fsync_count.load(Ordering::Relaxed)
     }
 
+    /// Returns whether offline bulk Zstd chunk frames or `.zidx` entries are currently buffered
+    /// in memory awaiting flush to disk.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_buffered_bulk_writes(&self) -> bool {
+        self.has_buffered_bulk_writes.load(Ordering::Acquire)
+    }
+
+    /// Simulates an abrupt `SIGKILL` / power-loss abort by discarding any unflushed userspace
+    /// bulk write buffers and disabling `Drop` flushing, so `Drop` cannot mask a missing flush
+    /// in `sync_all()`.
+    #[cfg(test)]
+    pub(crate) fn discard_buffered_bulk_writes_for_crash_test(&mut self) {
+        let mut state = self
+            .bulk_write_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.data_buf.clear();
+        state.zidx_buf.clear();
+        self.has_buffered_bulk_writes
+            .store(false, Ordering::Release);
+        self.sync_poisoned = true;
+    }
+
     /// Test-only reset for [`Self::fsync_count`].
     #[cfg(test)]
     pub fn reset_fsync_count(&self) {

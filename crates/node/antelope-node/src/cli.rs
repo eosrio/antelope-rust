@@ -6720,9 +6720,12 @@ default_key_prefix = "EOS"
             }
             _ => panic!("expected blocks"),
         };
+        let err_msg = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("no incomplete repack marker"),
-            "{err:#}"
+            err_msg.contains("no incomplete repack marker")
+                && err_msg.contains("already completed")
+                && err_msg.contains("--verify"),
+            "{err_msg}"
         );
 
         // Also exercise `ship repack --resume` end-to-end.
