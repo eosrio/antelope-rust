@@ -1000,9 +1000,10 @@ async fn legacy_genesis_persists_mdbx_blocks_and_ship_before_savanna() -> Result
     )?;
     assert_eq!(log.first_block_num(), Some(1));
     assert_eq!(log.last_block_num(), Some(5));
+    // SHiP also holds the reversible head (#6), as Spring does; the block log only final blocks.
     let store = ShipDiskStore::open(&ship_dir)?;
     assert_eq!(store.first_block_num(), Some(1));
-    assert_eq!(store.last_block_num(), Some(5));
+    assert_eq!(store.last_block_num(), Some(6));
 
     // Also confirm the fast path when SHiP is disabled writes MDBX + BlockLog with no SHiP.
     let no_ship_root = tempfile::tempdir()?;
@@ -1037,6 +1038,17 @@ async fn legacy_genesis_restart_mid_sync_resumes_mdbx_blocks_and_ship() -> Resul
     let before = node.head_state().await?;
     assert_eq!(before.block_num, 15);
     assert_eq!(before.last_irreversible_block_num, 14);
+    // SHiP serves the head, as Spring does, not only up to LIB.
+    let ship = node.ship_archive().context("missing SHiP archive")?;
+    let status = ship.status_v1().base;
+    assert_eq!(
+        (status.head.block_num, status.last_irreversible.block_num),
+        (15, 14)
+    );
+    assert_eq!(
+        ship.get_block(15).map(|record| record.block_id),
+        Some(blocks[14].block_id()?)
+    );
     node.shutdown();
     node.wait_stopped().await?;
 
@@ -1083,7 +1095,8 @@ async fn legacy_genesis_restart_mid_sync_resumes_mdbx_blocks_and_ship() -> Resul
     let ship = resumed_no_flag
         .ship_archive()
         .context("missing resumed SHiP archive")?;
-    for height in 1..=30u32 {
+    assert_eq!(ship.status_v1().base.head.block_num, 31);
+    for height in 1..=31u32 {
         let record = ship
             .get_block(height)
             .with_context(|| format!("missing resumed SHiP block #{height}"))?;

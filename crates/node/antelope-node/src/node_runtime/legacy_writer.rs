@@ -16,19 +16,46 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     blocks_hybrid_cutoff: Option<u32>,
 }
 
+// A restart can return to the last legacy checkpoint after the previous run had already
+// handed off to Savanna. The archive's tail then holds the Savanna writer's records (and
+// its chain-state baseline), which the legacy recorder must leave alone.
+fn reached_savanna(log: &BlockLog, forks: &ForkDbStore) -> Result<bool> {
+    let not_legacy = |raw: &[u8]| -> Result<bool> {
+        let block = SignedBlock::from_fc_bytes_exact(raw, "legacy restart block")?;
+        Ok(!block.signed_header.header.is_legacy_block())
+    };
+    if let Some(last) = log.last_block_num()
+        && let Some(raw) = log.get_raw_block_by_num(last)?
+        && not_legacy(&raw)?
+    {
+        return Ok(true);
+    }
+    for entry in forks.entries() {
+        if not_legacy(&entry.raw_signed_block)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// `resume_from` is the committed checkpoint and the block log of a resumed boot, or `None`
+// when the archive must be left as it is.
 fn build_legacy_ship_recorder(
     config: &NodeRuntimeConfig,
     storage: &NodeStorageConfig,
     prepared_ship: &PreparedShip,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
     origin: StateOrigin,
-) -> Option<LegacyShipRecorder> {
-    let (archive, _) = prepared_ship.archive.as_ref()?;
+    resume_from: Option<(u32, &BlockLog)>,
+) -> Result<Option<LegacyShipRecorder>> {
+    let Some((archive, _)) = prepared_ship.archive.as_ref() else {
+        return Ok(None);
+    };
     let has_existing_ship = archive
         .disk_stats()
         .is_some_and(|st| st.total_block_count > 0);
     if origin != StateOrigin::Genesis && !has_existing_ship {
-        return None;
+        return Ok(None);
     }
     let ship_cfg = LegacyShipConfig {
         emit_traces: storage.ship_trace_history,
@@ -39,12 +66,25 @@ fn build_legacy_ship_recorder(
         allows_pruned_prefix: config.ship_retain_blocks > 0
             || storage.ship_max_retained_files.is_some(),
     };
-    Some(LegacyShipRecorder::new(
+    if origin == StateOrigin::Resumed
+        && let Some((committed, log)) = resume_from
+    {
+        return LegacyShipRecorder::resume(
+            archive.clone(),
+            ship_cfg,
+            config.spec.clone(),
+            ship_table_registry,
+            committed,
+            log,
+        )
+        .map(Some);
+    }
+    Ok(Some(LegacyShipRecorder::new(
         archive.clone(),
         ship_cfg,
         config.spec.clone(),
         ship_table_registry,
-    ))
+    )))
 }
 
 pub(super) fn verify_or_append_block_log(
@@ -140,13 +180,15 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 base.block_num
             );
         }
+        let resume_from = (!reached_savanna(&log, &forks)?).then_some((base.block_num, &log));
         let ship_recorder = build_legacy_ship_recorder(
             config,
             storage,
             &prepared_ship,
             Arc::clone(&ship_table_registry),
             base.origin,
-        );
+            resume_from,
+        )?;
         if base.origin != StateOrigin::Resumed
             && let Some((archive, _)) = &prepared_ship.archive
         {
