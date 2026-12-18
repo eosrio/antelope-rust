@@ -3357,9 +3357,13 @@ mod tests {
         assert_eq!(prep_fb.compiled_tier(), WasmtimeTier::WinchBaseline);
         assert!(prep_fb.fell_back_to_winch());
         assert!(prep_fb.fallback_reason().is_some());
-        let startup = cl_missing
+        let err = cl_missing
             .check_oop_compiler()
             .expect_err("missing compiler");
+        assert!(
+            err.contains("does not exist") || err.contains("missing"),
+            "{err}"
+        );
 
         let inv = test_invocation("alice", "noop", &cfg);
         let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
