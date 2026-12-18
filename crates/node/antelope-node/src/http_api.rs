@@ -1543,7 +1543,7 @@ pub struct ActionProofResponse {
     pub finality_leaf: FinalityLeafNode,
     /// Cumulative `validation_tree` frontier immediately prior to appending `finality_leaf`.
     pub pre_validation_tree: IncrementalMerkleTree,
-    /// Proven action receipt digest (`SHA-256(fc::raw::pack(action_receipt))`).
+    /// Proven Savanna action leaf digest (Spring `action_trace::digest_savanna`).
     pub receipt_digest: Checksum256,
     /// Zero-based index of the proven action inside the block's receipt tree.
     pub leaf_index: usize,

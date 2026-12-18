@@ -201,7 +201,8 @@ export interface VerifyActionProofOptions {
    *
    * Note: the `bit_floor` Merkle proof does not authenticate `leaf_count`, so an index alone
    * only identifies the action up to the server-reported tree size. For value-bearing checks
-   * pass `receiptDigest` computed from the action receipt you expect.
+   * pass `receiptDigest`: the Savanna leaf digest (`action_trace::digest_savanna`) of the
+   * receipt and action you expect, including any receipt extension.
    */
   actionIndex?: number;
   /**
