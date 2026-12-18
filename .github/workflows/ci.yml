@@ -188,9 +188,22 @@ jobs:
           echo "Target wasm-bindgen-cli version: ${WBG_VER}"
           mkdir -p "${HOME}/.cargo/bin"
           ARCHIVE_URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          # SHA-256 of wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz from the upstream
+          # release's .sha256sum asset, independently verified by hashing the downloaded tarball.
+          PINNED_WBG_VER="0.2.130"
+          PINNED_WBG_SHA256="9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
           TMP_DIR="${RUNNER_TEMP}/wasm-bindgen-cli"
           mkdir -p "${TMP_DIR}"
+          if [ "${WBG_VER}" != "${PINNED_WBG_VER}" ]; then
+            echo "ERROR: Cargo.lock wasm-bindgen is ${WBG_VER}, but the pinned tarball checksum is for ${PINNED_WBG_VER}; update PINNED_WBG_VER and PINNED_WBG_SHA256." >&2
+            exit 1
+          fi
           if curl -fsSL "${ARCHIVE_URL}" -o "${TMP_DIR}/wbg.tar.gz"; then
+            ACTUAL_WBG_SHA256="$(sha256sum "${TMP_DIR}/wbg.tar.gz" | awk '{print $1}')"
+            if [ "${ACTUAL_WBG_SHA256}" != "${PINNED_WBG_SHA256}" ]; then
+              echo "ERROR: wasm-bindgen tarball SHA-256 mismatch: got ${ACTUAL_WBG_SHA256}, expected ${PINNED_WBG_SHA256}" >&2
+              exit 1
+            fi
             tar -xzf "${TMP_DIR}/wbg.tar.gz" -C "${TMP_DIR}"
             install -m 0755 "${TMP_DIR}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "${HOME}/.cargo/bin/wasm-bindgen"
           else
