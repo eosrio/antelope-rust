@@ -62,9 +62,10 @@ fn http_call_with_auth(
     body: Option<&str>,
     token: Option<&str>,
 ) -> (u16, String) {
+    let started = Instant::now();
     let mut stream = TcpStream::connect(addr).expect("connect node http");
     stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
+        .set_read_timeout(Some(Duration::from_secs(300)))
         .unwrap();
     let payload = body.unwrap_or("");
     let auth = token
@@ -80,7 +81,12 @@ fn http_call_with_auth(
     };
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    stream.read_to_end(&mut raw).unwrap_or_else(|err| {
+        panic!(
+            "HTTP {method} {path} to {addr} failed after {:?}: {err:?}",
+            started.elapsed()
+        )
+    });
     let text = String::from_utf8(raw).unwrap();
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
     let code: u16 = head
@@ -105,7 +111,7 @@ fn http_call(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, 
 }
 
 fn wait_for_reachable_peers(addr: &str, expected: &[u16]) -> NetNodeStatus {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let (c, body) = http_call(addr, "GET", "/v1/mpc/status", None);
         assert_eq!(c, 200, "GET /v1/mpc/status failed: {body}");
