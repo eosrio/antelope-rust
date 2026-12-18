@@ -3,6 +3,61 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.4] - 2026-12-18
+
+Security upgrade to Wasmtime 51.0.2. This release also brings legacy DPoS SHiP sessions to the chain head as Spring does, Savanna genesis fixes that let Spring apply the generated chain, and Spring-compatible handling of negative `limit` values in the chain API. Repack gains crash-safe `--resume`, single-pass verification and faster `NativeV2` output, and Winch fallbacks are now visible to operators.
+
+### Security
+
+- Wasmtime and its Cranelift, Pulley and Winch crates are updated from 51.0.1 to 51.0.2, which fixes RUSTSEC-2026-0691, RUSTSEC-2026-0692 and RUSTSEC-2026-0693. RUSTSEC-2026-0692 is in the Winch compiler, which the node uses in tiered mode and whenever the Cranelift compiler is unavailable. All operators should upgrade, together with the matching `antelope-cranelift-compiler` (see Upgrade & Operator Notes) (#209).
+
+### Upgrade & Operator Notes
+
+- **Upgrade `antelope-node` and `antelope-cranelift-compiler` together.** The node now rejects artifacts from a compiler built for a different Wasmtime version and runs those contracts on the slower Winch compiler instead. That is safe but costs performance (#213). The node warns about this at startup and counts it in `antelope_wasm_winch_fallbacks_total` (#214).
+- **Repack markers:** interrupted repacks now leave a checksummed v2 marker (`.antelope.repack.incomplete`). `--resume` refuses a v1 marker left by an earlier build: delete that destination directory and start the repack again (#198, #210).
+- **Bundled libzstd:** `antelope-node` now bundles libzstd by default for `NativeV2` storage and repack. Building with `--no-default-features` still works, on the pure-Rust `ruzstd` backend. The on-disk format is unchanged (#201).
+
+### Known Limitations
+
+- **Chains still on legacy DPoS (before the Savanna switch):** the node follows the chain and serves `get_info`, blocks, P2P and SHiP. Chain-state reads (`get_abi`, `get_account`, `get_table_rows`, `get_currency_balance` and similar) and transaction pushes return `503` "this request requires Savanna", and `read_mode = "irreversible"` is refused at startup on such chains. Serve the chain API for these chains from Spring until this is lifted in a later release. Chains running Savanna are unaffected.
+
+### Fixes
+
+- Legacy DPoS SHiP sessions now receive blocks at the chain head instead of a full confirmation window behind it, as with Spring. A fork rewrites the archive from the fork point, and a restart drops the reversible records above the last final block before serving. Spring-format archives keep writing at LIB for now (#215).
+- The chain API accepts negative integers in `uint32` request fields the way Spring does (`"limit": -1` means no client limit; the server cap still applies). This covers `limit` on `get_table_rows`, `get_table_by_scope`, `get_producers` and `get_activated_protocol_features`, that endpoint's `lower_bound` and `upper_bound`, and `time_limit_ms`. These requests previously returned `400` (#222).
+- `linkauth` before `ONLY_LINK_TO_EXISTING_PERMISSION` is active now resolves the required permission the way Spring does, so replaying history from before that feature's activation no longer diverges from Spring. Behavior after activation is unchanged (#204).
+- Savanna genesis v8 snapshots now include the reserved permission row 0, so Spring accepts the genesis (#207).
+- Savanna genesis now seeds `eosio.prods@prod.major` and `prod.minor` and charges genesis accounts RAM for their accounts and authorities, so Spring can apply block 2 and `updateauth` does not underflow (#212).
+- `POST /v1/chain/get_finalizer_info` now returns `last_tracked_votes` as Spring v1.2.2 does (#208).
+- SHiP replay no longer drops inline `raw_block` when the source archive requires it, falls back to verified `blocks/` where applicable, and fails closed on missing streams instead of rewinding history (#200).
+- `ExecutionTier::Lockstep` reports a deadline timeout as `DeadlineExceeded` instead of a false `EngineError::LockstepDivergence` (#195).
+
+### Features
+
+- P2P: the inbound per-peer message rate limit (default 500 messages per second) is now configurable with `[p2p].max_messages_per_sec_per_peer` or `--p2p-max-messages-per-sec-per-peer`. Solicited sync blocks don't count toward it. `0` turns the limit off; keep it on for any P2P port reachable from the internet (#206).
+- `blocks repack` and `ship repack` support crash-safe `--resume` across `NativeV1`, `NativeV2` and `Spring` destinations (#198).
+- Repack `--verify` defaults to a single-pass window digest checked against `--dst`; `--verify=full` keeps the independent `--src` + `--dst` re-read (#197).
+- Repack `--jobs N` (default 1, `0` = auto) parallelizes conversion to `NativeV2` destinations (#188).
+- `NativeV2` repack is faster: hardware CRC-32, bundled libzstd with pooled contexts, SIMD zlib-rs and batched slab I/O (#201).
+- Operators get a rate-limited warning and the `antelope_wasm_winch_fallbacks_total` Prometheus counter when a contract falls back to Winch, plus a startup self-check that warns when the Cranelift compiler binary is missing or mismatched. Legacy DPoS nodes are covered too (#214).
+- Light client: `RpcHttpError` now parses the node's JSON error body into `errorCode`, `errorName` and `errorWhat` (`null` when the body is not a structured error), and exports the `RpcFcError` interface. Existing fields and signatures are unchanged (#220).
+
+### Docs
+
+- The light-client action-proof trust model is documented, and the receipt-digest formula in the docs, the TypeScript client and code comments now matches the Savanna action leaf the node actually computes (#217).
+- Contract-facing `sync_call` spec amendments recorded: in an action, `get_call_ram_allowance` returns `0`. Docs only; not implemented yet (#196).
+
+### Tests & CI
+
+- `antelope-wasm-wasmtime`: `WASMTIME_VERSION` pinned to `Cargo.lock` with a drift test (#213); out-of-process compiler startup probe and missing-compiler coverage (#214).
+- `antelope-chain` / `antelope-node`: Winch fallback rate-limit test (#214); repack mid-segment checkpoint abort-and-resume test (#210); repack handoff lock retry in test builds for forked compiler children (#216).
+- Legacy DPoS SHiP coverage for head publishing, fork rewrite, restart trim and a crash between the block log append and the SHiP rewrite (#215); legacy block telemetry reports the executor's real WASM cache statistics (#221).
+- Light-proof cache coverage for unaligned traces stopping at the first gap and for a zero detail budget, with exact proof lookups still verifying (#219).
+- `sync_call` nested-frame timeout recovery and cross-transaction RAM billing parity tests (#193).
+- `antelope-mpc` e2e HTTP client read timeouts aligned with `ceremony_io_timeout_secs` (#205).
+- Genesis snapshot tests for reserved permission 0 and Spring genesis parity (#207, #212).
+- CI: Windows now runs the `ship_store` and `repack` suites with required regression tests (#218, #223), and a new Light Client Package job builds the package WASM and runs its tests and type check on every PR (#223).
+
 ## [0.2.0-beta.3] - 2026-12-17
 
 Recommended upgrade delivering WebAuthn `recover_key` packing parity, Spring host-function buffer-overlap and BLS count-check alignment, complete Step 3 Spring-profile modularity with persisted store identity stamps, offline `blocks`/`ship` repack throughput and progress reporting, zero-CPU self-powerup & subjective leeway fixes, P2P keepalive for `antelope-node replay`, and expanded host-function vector coverage independently verified against Spring.
