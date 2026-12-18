@@ -5089,23 +5089,29 @@ fn row_walk_time_limit(
     config: &HttpApiConfig,
     params: &Map<String, Value>,
 ) -> Result<Option<Duration>, ApiError> {
-    let requested = match params.get("time_limit_ms") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(
-            || ApiError::BadRequest("'time_limit_ms' must be an unsigned 32-bit integer".into()),
-        )?),
-        Some(Value::String(s)) => {
-            Some(s.trim().parse::<u32>().map_err(|_| {
+    let requested =
+        match params.get("time_limit_ms") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(
+                n.as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| spring_wrapped_negative_u32(n))
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+                        )
+                    })?,
+            ),
+            Some(Value::String(s)) => Some(s.trim().parse::<u32>().map_err(|_| {
                 ApiError::BadRequest(format!("invalid integer 'time_limit_ms' '{s}'"))
-            })?)
+            })?),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+                ));
+            }
         }
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'time_limit_ms' must be an unsigned 32-bit integer".into(),
-            ));
-        }
-    }
-    .map(|ms| Duration::from_millis(u64::from(ms)));
+        .map(|ms| Duration::from_millis(u64::from(ms)));
     Ok(match (config.max_response_time, requested) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -10546,14 +10552,28 @@ mod prr012_prr045_request_context_tests {
             vec![ms(15), ms(5), ms(15), ms(0), None, ms(40)]
         );
 
+        // `optional<uint32_t>` in Spring: `-1` wraps to `0xFFFFFFFF` ms and Spring takes
+        // `min(now + time_limit_ms, deadline)`, so with no server limit the walk gets ~49.7 days.
         let (status, body) = post(
             &cfg,
             &svc,
             "/v1/chain/get_table_rows",
             &rows(json!({ "time_limit_ms": -1 })),
         );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            svc.time_limits.lock().unwrap().last().copied().flatten(),
+            ms(u64::from(u32::MAX))
+        );
+        // Fractions are still refused.
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": 1.5 })),
+        );
         assert_eq!(status, 400, "{body}");
-        assert_eq!(svc.time_limits.lock().unwrap().len(), 6);
+        assert_eq!(svc.time_limits.lock().unwrap().len(), 7);
     }
 
     #[test]
