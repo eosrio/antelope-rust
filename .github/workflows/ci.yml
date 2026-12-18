@@ -111,7 +111,7 @@ jobs:
         run: |
           # MDBX bindgen needs the DLL alongside the runner's LLVM tools.
           $env:LIBCLANG_PATH = Split-Path -Parent (Get-Command clang.exe).Source
-          $filters = @('cold_read_tests', 'reversible_cache', 'block_log', 'zstd_segment::tests', 'segment_catalog::tests', 'native_v2_columnar_zstd')
+          $filters = @('cold_read_tests', 'reversible_cache', 'block_log', 'zstd_segment::tests', 'segment_catalog::tests', 'ship_store', 'repack', 'native_v2_columnar_zstd')
           cargo test --locked -p antelope-node --lib -- --color never @filters | Tee-Object -Variable results
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($filter in $filters) {
@@ -124,6 +124,9 @@ jobs:
             'zstd_segment::tests::block_wal_handoff_recovers_committed_prefix_and_live_suffix'
             'zstd_segment::tests::successive_wal_handoffs_do_not_wait_for_older_readers'
             'zstd_segment::tests::denied_wal_move_requires_reopen_and_never_duplicates_the_chunk'
+            'ship_store::tests::ship_store_physical_compaction_reclaims_disk_preserves_ranges_and_reopens'
+            'ship_store::tests::ship_store_open_cleans_stale_compact_tmp_files_and_recovers_mid_swap_crash'
+            'ship_store::initial_state_tests::spring_pending_initial_entry_is_untouched_while_another_writer_holds_the_lock'
           )
           foreach ($test in $required) {
             if ($results -cnotcontains "test $test ... ok") {
