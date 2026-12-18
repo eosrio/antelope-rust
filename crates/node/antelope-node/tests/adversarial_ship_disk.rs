@@ -2519,6 +2519,8 @@ mod prr082_node_startup {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                antelope_node::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: antelope_node::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
         }

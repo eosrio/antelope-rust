@@ -1564,6 +1564,12 @@ pub struct RunNodeArgs {
     #[arg(long = "p2p-keepalive-interval-ms", value_name = "MS")]
     pub p2p_keepalive_interval_ms: Option<u64>,
 
+    /// Inbound per-peer P2P message rate limit in messages per second (default: 500, `0` =
+    /// disabled / no cap). Solicited sync blocks are exempt; relayed transactions, unsolicited
+    /// blocks, and Savanna votes count toward the limit.
+    #[arg(long = "p2p-max-messages-per-sec-per-peer", value_name = "N")]
+    pub p2p_max_messages_per_sec_per_peer: Option<u32>,
+
     /// Threads verifying peer Savanna votes (Spring `vote-threads`; default: 4 on producers and
     /// finalizers, 0 on pure followers). `0` disables vote processing: peer votes are dropped on
     /// arrival and never relayed.
@@ -1954,6 +1960,7 @@ impl RunNodeArgs {
             max_frame_bytes: self.max_frame_bytes,
             sync_batch_size: self.sync_batch_size,
             p2p_keepalive_interval_ms: self.p2p_keepalive_interval_ms,
+            p2p_max_messages_per_sec_per_peer: self.p2p_max_messages_per_sec_per_peer,
             vote_threads: self.vote_threads,
             contracts_console: self.contracts_console,
             producer_names: self.producer_names,
@@ -2775,6 +2782,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         sync_batch_size: opts.sync_batch_size,
         contracts_console: opts.contracts_console,
         p2p_keepalive_interval: Duration::from_millis(opts.p2p_keepalive_interval_ms),
+        p2p_max_messages_per_sec_per_peer: opts.p2p_max_messages_per_sec_per_peer,
         p2p_inbound_admission: opts.p2p_inbound_admission,
         vote_threads: usize::from(opts.vote_threads),
     };
@@ -4979,6 +4987,8 @@ mod tests {
             "500",
             "--p2p-keepalive-interval-ms",
             "30000",
+            "--p2p-max-messages-per-sec-per-peer",
+            "5000",
             "--vote-threads",
             "2",
         ])
@@ -4987,6 +4997,7 @@ mod tests {
             Some(Commands::Run(args)) => {
                 let (_, resolved) = (*args).resolve().expect("run flags should resolve");
                 assert_eq!(resolved.p2p_keepalive_interval_ms, 30_000);
+                assert_eq!(resolved.p2p_max_messages_per_sec_per_peer, 5_000);
                 assert_eq!(resolved.vote_threads, 2);
                 assert_eq!(resolved.backend, ConfigBackend::Mdbx);
                 assert_eq!(resolved.engine, ConfigEngine::Winch);

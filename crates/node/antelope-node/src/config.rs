@@ -84,6 +84,10 @@ pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 30;
 /// Default P2P keepalive ping interval in milliseconds (Spring `p2p-keepalive-interval-ms`).
 pub const DEFAULT_P2P_KEEPALIVE_INTERVAL_MS: u64 = 10_000;
 
+/// Default inbound per-peer P2P message rate limit (`msg/s`; `0` disables the limit).
+pub const DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER: u32 =
+    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER;
+
 /// Default number of Savanna vote verification threads for producer and finalizer nodes
 /// (Spring `vote-threads`, `config::default_vote_thread_pool_size`). Pure followers default to
 /// [`DEFAULT_FOLLOWER_VOTE_THREADS`] (`0`) unless explicitly configured.
@@ -362,6 +366,11 @@ pub struct P2pConfigSection {
     /// (Spring `p2p-keepalive-interval-ms`, default 10000). A peer that sends nothing for twice
     /// this long is disconnected, as Spring's heartbeat timeout does.
     pub keepalive_interval_ms: Option<u64>,
+    /// Inbound per-peer token-bucket rate limit in messages per second (default 500, `0` = no
+    /// cap). Solicited sync blocks are exempt; relayed transactions, unsolicited blocks, and
+    /// Savanna votes consume tokens. Raise it or set `0` for busy chains with bursts above 500
+    /// messages/second per peer.
+    pub max_messages_per_sec_per_peer: Option<u32>,
     /// Simultaneous inbound connections allowed from one host (an IPv4 address or an IPv6
     /// `/64`; default 8, `0` = no cap). Loopback is exempt. Raise it, or set `0`, when inbound
     /// peers reach this node through a proxy or NAT on another host.
@@ -1735,6 +1744,7 @@ pub struct RunCliOverrides {
     pub p2p_suppress_tx_gossip: Option<bool>,
     pub p2p_tx_isolated_peers: Vec<String>,
     pub p2p_keepalive_interval_ms: Option<u64>,
+    pub p2p_max_messages_per_sec_per_peer: Option<u32>,
     pub vote_threads: Option<u16>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
@@ -1866,6 +1876,10 @@ impl fmt::Debug for RunCliOverrides {
             .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
             .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("p2p_keepalive_interval_ms", &self.p2p_keepalive_interval_ms)
+            .field(
+                "p2p_max_messages_per_sec_per_peer",
+                &self.p2p_max_messages_per_sec_per_peer,
+            )
             .field("vote_threads", &self.vote_threads)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
@@ -2039,6 +2053,8 @@ pub struct ResolvedRunOptions {
     pub p2p_tx_isolated_peers: Vec<String>,
     /// Spring `p2p-keepalive-interval-ms` (always > 0).
     pub p2p_keepalive_interval_ms: u64,
+    /// Inbound per-peer token-bucket rate limit in messages per second (`0` = disabled).
+    pub p2p_max_messages_per_sec_per_peer: u32,
     /// Per-host limits on inbound P2P connections (`[p2p].max_peers_per_host`,
     /// `misbehavior_cooldown_secs`, `misbehavior_cooldown_max_secs`).
     pub p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig,
@@ -2254,6 +2270,10 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
             .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("p2p_keepalive_interval_ms", &self.p2p_keepalive_interval_ms)
+            .field(
+                "p2p_max_messages_per_sec_per_peer",
+                &self.p2p_max_messages_per_sec_per_peer,
+            )
             .field("vote_threads", &self.vote_threads)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
@@ -2542,6 +2562,10 @@ pub fn resolve_run_options_with_registry(
         .p2p_keepalive_interval_ms
         .or(cfg.p2p.keepalive_interval_ms)
         .unwrap_or(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS);
+    let p2p_max_messages_per_sec_per_peer = cli
+        .p2p_max_messages_per_sec_per_peer
+        .or(cfg.p2p.max_messages_per_sec_per_peer)
+        .unwrap_or(DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER);
     let ha_mesh_enabled = cfg.ha_mesh.as_ref().is_some_and(|hm| hm.enabled);
     let is_producer_or_finalizer = !producer_names.is_empty()
         || !signature_providers.is_empty()
@@ -3208,6 +3232,7 @@ pub fn resolve_run_options_with_registry(
         p2p_suppress_tx_gossip,
         p2p_tx_isolated_peers,
         p2p_keepalive_interval_ms,
+        p2p_max_messages_per_sec_per_peer,
         p2p_inbound_admission,
         vote_threads,
         http_listen,
@@ -4210,6 +4235,47 @@ finality_data_history = false
         )
         .expect_err("0 is rejected, as in Spring");
         assert!(format!("{zero:#}").contains("keepalive"), "{zero:#}");
+    }
+
+    /// `[p2p].max_messages_per_sec_per_peer` defaults to `500`, can be set via TOML or CLI
+    /// (CLI wins), and accepts `0` to disable the inbound per-peer rate limit.
+    #[test]
+    fn p2p_max_messages_per_sec_resolves_from_config_and_cli() {
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            ..RunCliOverrides::default()
+        };
+        let default = resolve_run_options(None, base()).expect("defaults");
+        assert_eq!(
+            default.p2p_max_messages_per_sec_per_peer,
+            DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER
+        );
+        assert_eq!(DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER, 500);
+
+        let file = NodeConfigFile::from_toml_str("[p2p]\nmax_messages_per_sec_per_peer = 5000\n")
+            .expect("valid config");
+        let from_file = resolve_run_options(Some(file.clone()), base()).expect("file value");
+        assert_eq!(from_file.p2p_max_messages_per_sec_per_peer, 5_000);
+
+        let from_cli = resolve_run_options(
+            Some(file.clone()),
+            RunCliOverrides {
+                p2p_max_messages_per_sec_per_peer: Some(20_000),
+                ..base()
+            },
+        )
+        .expect("cli wins");
+        assert_eq!(from_cli.p2p_max_messages_per_sec_per_peer, 20_000);
+
+        let disabled = resolve_run_options(
+            Some(file),
+            RunCliOverrides {
+                p2p_max_messages_per_sec_per_peer: Some(0),
+                ..base()
+            },
+        )
+        .expect("0 disables limit");
+        assert_eq!(disabled.p2p_max_messages_per_sec_per_peer, 0);
     }
 
     /// The per-host inbound limits default to the listener's own defaults, are read from

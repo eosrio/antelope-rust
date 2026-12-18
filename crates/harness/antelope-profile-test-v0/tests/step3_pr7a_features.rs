@@ -806,6 +806,8 @@ fn non_spring_test_v0_spec_refused_by_standalone_and_profile_fallback_wrappers()
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: std::time::Duration::from_secs(30),
+            p2p_max_messages_per_sec_per_peer:
+                antelope_node::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: Default::default(),
             vote_threads: 0,
         };

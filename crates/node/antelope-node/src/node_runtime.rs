@@ -340,6 +340,11 @@ pub struct NodeRuntimeConfig {
     /// [`crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL`]). A connection that sends nothing for
     /// twice this long is closed, as Spring's heartbeat timeout does.
     pub p2p_keepalive_interval: Duration,
+    /// Inbound per-peer P2P token-bucket rate limit in messages per second (default
+    /// [`crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER`]; `0` disables the limit).
+    /// Solicited sync blocks are exempt; relayed transactions, unsolicited blocks, and Savanna
+    /// votes count toward the limit.
+    pub p2p_max_messages_per_sec_per_peer: u32,
     /// Per-host limits on inbound P2P connections, applied by every listener of this node:
     /// a cap on simultaneous connections and a cooldown after a connection is closed for
     /// misbehavior.
@@ -7951,6 +7956,7 @@ impl NodeRuntime {
             p2p_cfg.max_sync_batch_blocks = config.sync_batch_size.max(1);
             p2p_cfg.keepalive_interval = p2p_keepalive_interval;
             p2p_cfg.idle_timeout = idle_timeout_for_keepalive(p2p_keepalive_interval);
+            p2p_cfg.max_messages_per_sec_per_peer = config.p2p_max_messages_per_sec_per_peer;
             p2p_cfg.inbound_admission = config.p2p_inbound_admission;
             p2p_cfg.suppress_tx_gossip = config.p2p_suppress_tx_gossip;
             p2p_cfg.tx_isolated_peers = p2p_isolated_ips.clone();
@@ -19725,6 +19731,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20131,6 +20139,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20272,6 +20282,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20505,6 +20517,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -21272,6 +21286,8 @@ mod tests {
                 sync_batch_size: 16,
                 contracts_console: false,
                 p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
                 p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
                 vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
@@ -21430,6 +21446,8 @@ mod tests {
                 sync_batch_size: 16,
                 contracts_console: false,
                 p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
                 p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
                 vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
@@ -22209,6 +22227,8 @@ mod prr052_prr078_runtime_tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         }
@@ -24417,12 +24437,20 @@ mod prr047_p2p_tests {
     pub(super) async fn start_node_with_listener(
         tmp: &TempDir,
     ) -> (NodeRuntimeHandle, SocketAddr, Checksum256) {
+        start_node_with_listener_config(tmp, |_| {}).await
+    }
+
+    pub(super) async fn start_node_with_listener_config(
+        tmp: &TempDir,
+        customize: impl FnOnce(&mut NodeRuntimeConfig),
+    ) -> (NodeRuntimeHandle, SocketAddr, Checksum256) {
         let mut cfg = super::prr052_prr078_runtime_tests::test_config(
             tmp.path().join("node"),
             ReplayBackendKind::Mem,
         );
         cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         cfg.p2p_keepalive_interval = FIXTURE_KEEPALIVE;
+        customize(&mut cfg);
         let chain_id = cfg.chain_id;
         let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
         let addr = handle.p2p_local_addr().expect("p2p listen addr");
@@ -24574,7 +24602,12 @@ mod prr047_p2p_tests {
         // (blocks it then processes in one burst share a rejected window).
         const MAX_FLOOD: u32 = 2_000;
         let tmp = TempDir::new().expect("temp dir");
-        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        // Keep the inbound token bucket out of the way so this test exercises the PRR-047
+        // rejected-window disconnect rather than the benign per-peer message rate limit.
+        let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
+            cfg.p2p_max_messages_per_sec_per_peer = 1_000_000;
+        })
+        .await;
         let reg = handle.peer_registry();
         let (mut peer, node_hs) = connect_peer(addr, chain_id, 0x51).await;
         let head = node_hs.fork_db_head_num;
@@ -25543,7 +25576,7 @@ mod prr047_p2p_tests {
 mod prr046_vote_tests {
     use super::prr047_p2p_tests::{
         assert_still_open, connect_peer, expect_closed_without_go_away, fixture_blocks,
-        start_node_with_listener, wait_head,
+        start_node_with_listener, start_node_with_listener_config, wait_head,
     };
     use super::prr050_prr051_p2p_tests::{
         FAKE_IO, expect_go_away_then_close, expect_sync_request, read_msg, send_block, wait_stats,
@@ -25592,7 +25625,13 @@ mod prr046_vote_tests {
         const FLOOD: usize = 2_000;
         let blocks = fixture_blocks();
         let tmp = TempDir::new().expect("temp dir");
-        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        // Raise the inbound message rate limit so the tight loopback flood tests the PRR-046
+        // invalid-vote close path (`expect_closed_without_go_away`) rather than racing against
+        // the benign 500 msg/s token bucket (`GoAway(BenignOther)`).
+        let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
+            cfg.p2p_max_messages_per_sec_per_peer = 1_000_000;
+        })
+        .await;
         let reg = handle.peer_registry();
         let (mut honest, node_hs) = connect_peer(addr, chain_id, 0x61).await;
         let (mut attacker, _) = connect_peer(addr, chain_id, 0x62).await;
@@ -25644,6 +25683,114 @@ mod prr046_vote_tests {
         );
 
         // Block apply was never queued behind the attacker's votes.
+        send_block(&mut honest, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        assert_still_open(&mut honest).await;
+        drop(honest);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Even when a peer floods invalid votes faster than `max_messages_per_sec_per_peer` so the
+    /// inbound rate limiter trips first (`GoAway(BenignOther)`), the forged votes already
+    /// dispatched to the vote verifier still record a misbehavior strike and put the host into
+    /// cooldown (so the attacker cannot evade cooldown by flooding above the rate limit).
+    #[tokio::test]
+    async fn prr046_over_limit_invalid_vote_flood_still_records_strike_and_cools_host() {
+        const FLOOD: usize = 200;
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
+            cfg.p2p_max_messages_per_sec_per_peer = 5;
+            cfg.p2p_inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+                limit_loopback: true,
+                cooldown: Duration::from_secs(60),
+                cooldown_max: Duration::from_secs(60),
+                ..Default::default()
+            };
+        })
+        .await;
+        let reg = handle.peer_registry();
+        let (mut honest, node_hs) = connect_peer(addr, chain_id, 0x6A).await;
+        let (mut attacker, _) = connect_peer(addr, chain_id, 0x6B).await;
+        let head = node_hs.fork_db_head_num;
+
+        send_block(&mut honest, &blocks[0]).await.expect("block 1");
+        wait_head(&handle, head + 1, &reg).await;
+        let voted_id = block_id_of(&blocks[0]);
+        let target = handle
+            .writer
+            .provider
+            .vote_targets
+            .get(&voted_id)
+            .expect("applied block is a vote target");
+        let key = target
+            .active_policy()
+            .finalizers
+            .first()
+            .expect("Savanna fixture has finalizers")
+            .public_key;
+
+        let payload = forged_vote_payload(voted_id, key);
+        let frame_len = u32::try_from(payload.len())
+            .expect("frame fits u32")
+            .to_le_bytes();
+        let mut burst = Vec::with_capacity(FLOOD * (4 + payload.len()));
+        for _ in 0..FLOOD {
+            burst.extend_from_slice(&frame_len);
+            burst.extend_from_slice(&payload);
+        }
+        // Push all frames in one burst so the read loop hits the 5 msg/s rate limit before the
+        // vote verifier finishes pairing the first forged vote.
+        let _ = attacker.write_all(&burst).await;
+        let _ = attacker.flush().await;
+
+        // Drain the attacker socket until the server closes it; only benign rate-limit GoAway
+        // (or immediate EOF if verification won the race) is permitted.
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "attacker connection was never closed");
+            match read_msg(&mut attacker, left).await {
+                None => break,
+                Some(NetMessage::GoAway(ga)) => {
+                    assert_eq!(
+                        ga.reason,
+                        GoAwayReason::BenignOther,
+                        "unexpected GoAway reason: {:?}",
+                        ga.reason
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        drop(attacker);
+
+        let stats = wait_stats(&reg, "invalid vote rejected after rate-limit close", |s| {
+            s.votes_rejected_invalid >= 1
+        })
+        .await;
+        assert_eq!(stats.votes_verified, 0, "{stats:?}");
+
+        // A reconnect attempt from the same host must be refused at accept time due to cooldown.
+        let cooldown_deadline = Instant::now() + FAKE_IO;
+        loop {
+            if let Ok(mut probe) = TcpStream::connect(addr).await {
+                let mut byte = [0u8; 1];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(300), probe.read(&mut byte)).await;
+            }
+            if reg.stats().inbound_refused_cooldown >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < cooldown_deadline,
+                "host was never placed into cooldown after over-limit forged vote flood: {:?}",
+                reg.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // An already-open honest connection is unaffected by the host cooldown and keeps applying.
         send_block(&mut honest, &blocks[1]).await.expect("block 2");
         wait_head(&handle, head + 2, &reg).await;
         assert_still_open(&mut honest).await;
@@ -29901,6 +30048,8 @@ mod durability_cadence_tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: 0,
         }

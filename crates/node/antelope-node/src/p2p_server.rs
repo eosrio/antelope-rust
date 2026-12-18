@@ -614,6 +614,9 @@ impl BlockProvider for InMemoryBlockProvider {
     }
 }
 
+/// Default per-peer inbound token-bucket message rate limit (`msg/s`). `0` disables the limit.
+pub const DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER: u32 = 500;
+
 /// Configuration for [`P2pServer`].
 #[derive(Debug, Clone)]
 pub struct P2pServerConfig {
@@ -635,7 +638,8 @@ pub struct P2pServerConfig {
     pub max_frame_bytes: usize,
     /// Per-operation handshake, frame-body read, and write timeout.
     pub io_timeout: Duration,
-    /// Per-peer token-bucket rate limit in messages per second.
+    /// Per-peer inbound token-bucket rate limit in messages per second (`0` = disabled / no cap).
+    /// Solicited sync blocks are exempt; relayed transactions, unsolicited blocks, and votes count.
     pub max_messages_per_sec_per_peer: u32,
     /// Maximum blocks streamed per `sync_request_message`.
     pub max_sync_batch_blocks: u32,
@@ -706,7 +710,7 @@ impl P2pServerConfig {
             max_peers: 64,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             io_timeout: Duration::from_secs(crate::config::DEFAULT_IO_TIMEOUT_SECS),
-            max_messages_per_sec_per_peer: 500,
+            max_messages_per_sec_per_peer: DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             max_sync_batch_blocks: 500,
             consensus_outbound_queue: DEFAULT_PEER_CONSENSUS_QUEUE,
             consensus_outbound_queue_bytes: DEFAULT_PEER_CONSENSUS_QUEUE_BYTES,
@@ -4861,7 +4865,8 @@ async fn handle_peer_connection(
         }
     });
 
-    let mut bucket = TokenBucket::new(config.max_messages_per_sec_per_peer);
+    let mut bucket = (config.max_messages_per_sec_per_peer > 0)
+        .then(|| TokenBucket::new(config.max_messages_per_sec_per_peer));
     // Highest solicited sync block exempted from `bucket` so far.
     let mut last_solicited_block: u32 = 0;
     let mut peer_id: Option<u64> = None;
@@ -5013,7 +5018,7 @@ async fn handle_peer_connection(
             last_solicited_block = num;
             // Spring `sync_recv_block`: a block of the range arriving resets the stall timer.
             peer_control.note_sync_block_received(num);
-        } else if !bucket.allow() {
+        } else if bucket.as_mut().is_some_and(|b| !b.allow()) {
             send_go_away_best_effort(
                 &consensus_tx,
                 GoAwayReason::BenignOther,
@@ -10096,5 +10101,54 @@ mod prr048_prr049_tests {
         payload.extend(raw_block_numbered(1234));
         assert_eq!(signed_block_frame_num(&payload, 1), Some(1234));
         assert_eq!(signed_block_frame_num(&payload[..10], 1), None);
+    }
+
+    /// Setting `max_messages_per_sec_per_peer = 0` disables the inbound per-peer token bucket so
+    /// busy-chain peers relaying bursts above the default 500 msg/s are not disconnected.
+    #[tokio::test]
+    async fn max_messages_per_sec_zero_disables_inbound_rate_limit() {
+        let chain_id = Checksum256::from_bytes([0x6A; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        cfg.max_messages_per_sec_per_peer = 0;
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind server");
+        let (mut rx, mut tx) = handshake_as(
+            handle.local_addr(),
+            chain_id,
+            Checksum256::from_bytes([0x6B; 32]),
+            1,
+        )
+        .await
+        .expect("peer");
+
+        // Send > DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER unsolicited frames in a single burst;
+        // none should trigger GoAway(BenignOther) and every ping must still receive a pong.
+        const BURST: usize = 700;
+        let sender = tokio::spawn(async move {
+            for _ in 0..BURST {
+                tx.send_time_ping(IO)
+                    .await
+                    .expect("send ping without disconnect");
+            }
+            tx
+        });
+        let mut replies = 0usize;
+        let deadline = tokio::time::Instant::now() + IO;
+        while replies < BURST {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match rx.recv_message_with_raw(left).await {
+                Ok((NetMessage::Time(tm), _)) if tm.org != 0 => replies += 1,
+                Ok((NetMessage::GoAway(ga), _)) => {
+                    panic!(
+                        "rate limit disabled (=0) must not send GoAway({:?})",
+                        ga.reason
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => panic!("expected {BURST} time replies, got {replies} before {e:?}"),
+            }
+        }
+        let _tx = sender.await.expect("sender task");
+        handle.shutdown();
     }
 }
