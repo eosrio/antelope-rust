@@ -20844,12 +20844,16 @@ mod tests {
         proof
     }
 
-    fn assert_exact_proofs_verify(provider: &RuntimeBlockProvider, height: u32) {
+    fn assert_exact_proofs_verify(
+        provider: &RuntimeBlockProvider,
+        height: u32,
+        expected_leaves: usize,
+    ) {
         let rec = provider
             .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(0))
             .expect("first leaf proof");
         let leaf_count = rec.leaf_count;
-        assert_eq!(leaf_count, 3);
+        assert_eq!(leaf_count, expected_leaves);
         for idx in 0..leaf_count {
             let by_index = provider
                 .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(idx))
@@ -20902,7 +20906,7 @@ mod tests {
             p10.action.as_ref().map(|a| a.account.to_string()),
             Some("bob".into())
         );
-        assert_exact_proofs_verify(&provider, 10);
+        assert_exact_proofs_verify(&provider, 10, 3);
         let by_index_0 = provider
             .get_action_proof(BlockLookup::Num(10), ActionProofSelector::Index(0))
             .expect("leaf 0 proof");
@@ -20933,29 +20937,52 @@ mod tests {
             .expect("match before gap");
         assert_eq!(resolved_before_gap.leaf_index, 0);
 
-        // Case B: a trace whose digest is not in the leaf list, then a valid trace.
-        let (u0, _) = traced_action(11, 1, "ghost", "noop", vec![9]);
-        let (v2, d2b) = traced_action(11, 3, "bob", "transfer", vec![7]);
-        let second = proof_from_traces(11, 1, vec![u0, v2], vec![d0, d1, d2b], base);
-        assert_eq!(second.action_details.prefix_before_gap, Some(0));
-        assert_eq!(second.action_details.entries.len(), 1);
-        assert_eq!(second.action_details.entries[0].leaf_index, 2);
+        // Case B: four receipt leaves, three traces. Leaf 0 matches, the middle trace's
+        // digest is not in the leaf list (skipped), and leaves 1-2 have no trace before a
+        // valid trace for leaf 3. The gap is at leaf 1 (rel != 0), not the ghost trace.
+        let (a0b, d0b) = traced_action(11, 1, "alice", "transfer", vec![1]);
+        let (u0, _) = traced_action(11, 2, "ghost", "noop", vec![9]);
+        let (_, d1b) = traced_action(11, 3, "charlie", "transfer", vec![2]);
+        let (_, d2b_extra) = traced_action(11, 4, "dave", "transfer", vec![3]);
+        let (v2, d3b) = traced_action(11, 5, "bob", "transfer", vec![7]);
+        let second = proof_from_traces(
+            11,
+            1,
+            vec![a0b, u0, v2],
+            vec![d0b, d1b, d2b_extra, d3b],
+            base,
+        );
+        assert_eq!(second.action_details.prefix_before_gap, Some(1));
+        assert_eq!(second.action_details.entries.len(), 2);
+        assert_eq!(second.action_details.entries[0].leaf_index, 0);
+        assert_eq!(second.action_details.entries[1].leaf_index, 3);
         provider.record_light_proof(synthetic_head(11, 1), synthetic_bootstrap(11, 1), second);
         let p11 = provider
-            .get_action_proof(BlockLookup::Num(11), ActionProofSelector::Index(2))
-            .expect("unfound-leaf case, valid leaf 2");
+            .get_action_proof(BlockLookup::Num(11), ActionProofSelector::Index(3))
+            .expect("valid leaf past the untraced leaves and the ghost trace");
         assert!(p11.details_omitted);
-        assert_exact_proofs_verify(&provider, 11);
-        let missing11 = provider
+        assert_exact_proofs_verify(&provider, 11, 4);
+        let resolved11 = provider
             .get_action_proof(
                 BlockLookup::Num(11),
                 ActionProofSelector::Filter(ActionProofFilter {
-                    data_contains: Some(vec![9]),
+                    account: Some(Name::from_raw(Name::encode_unchecked("alice"))),
                     occurrence: 0,
                     ..Default::default()
                 }),
             )
-            .expect_err("unfound trace makes filter indeterminate");
+            .expect("match before the gap still resolves");
+        assert_eq!(resolved11.leaf_index, 0);
+        let missing11 = provider
+            .get_action_proof(
+                BlockLookup::Num(11),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    account: Some(Name::from_raw(Name::encode_unchecked("bob"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("gaps before the matched leaf leave the filter indeterminate");
         assert!(matches!(
             missing11,
             ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
@@ -20998,7 +21025,7 @@ mod tests {
         assert_eq!(p.leaf_index, 1);
         assert!(p.details_omitted);
         assert!(p.action.is_none() && p.return_value.is_none() && p.receipt.is_none());
-        assert_exact_proofs_verify(&provider, height);
+        assert_exact_proofs_verify(&provider, height, 3);
         let filtered = provider
             .get_action_proof(
                 BlockLookup::Num(height),
