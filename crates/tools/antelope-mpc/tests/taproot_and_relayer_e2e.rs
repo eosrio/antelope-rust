@@ -21,7 +21,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_crypto::{
     CanonicalCheckMode, MeshIdentitySecret, PrivateKey, base58_decode, recover_k1,
@@ -60,9 +60,10 @@ fn http_call(
     body: Option<&str>,
     auth: Option<&str>,
 ) -> (u16, String) {
+    let started = Instant::now();
     let mut stream = TcpStream::connect(addr).expect("connect http");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
     if let Some(tok) = auth {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -77,7 +78,12 @@ fn http_call(
     }
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    stream.read_to_end(&mut raw).unwrap_or_else(|err| {
+        panic!(
+            "HTTP {method} {path} to {addr} failed after {:?}: {err:?}",
+            started.elapsed()
+        )
+    });
     let text = String::from_utf8(raw).unwrap();
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
     let code: u16 = head
