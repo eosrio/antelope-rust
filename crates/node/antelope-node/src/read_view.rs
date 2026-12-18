@@ -995,7 +995,8 @@ fn proposed_legacy_schedule<B: FinalizedBackend>(
 /// `POST /v1/chain/get_producer_schedule` (used by finalized-state reads). A chain before its
 /// Savanna switch stores a legacy DPoS checkpoint there instead of a [`SavannaBootstrapState`]:
 /// its active and pending schedules are reported as Spring's `active_producers()` and
-/// `pending_producers()` report them on such a chain.
+/// `pending_producers()` report them on such a chain. `pending` is then never `null`: with no
+/// schedule awaiting promotion it is `{ version, producers: [] }`, as Spring returns it.
 pub fn query_producer_schedule_from_state<B: FinalizedBackend>(
     state: &ChainState<B>,
     timing: TimingSpec,
@@ -1016,7 +1017,7 @@ pub fn query_producer_schedule_from_state<B: FinalizedBackend>(
                     })?;
             Ok(ProducerScheduleInfo {
                 active: Some(active),
-                pending,
+                pending: Some(pending),
                 proposed: proposed_legacy_schedule(state)?,
             })
         }

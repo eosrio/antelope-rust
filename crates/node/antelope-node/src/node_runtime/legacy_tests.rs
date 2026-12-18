@@ -1892,6 +1892,14 @@ async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Re
         schedule["active"]["producers"][0]["producer_name"], "eosio",
         "{schedule}"
     );
+    // Spring's legacy `pending_producers()` is never null: after the genesis schedule's
+    // promotion it keeps version 0 with an empty producer list.
+    assert_eq!(
+        schedule["pending"],
+        serde_json::json!({ "version": 0, "producers": [] }),
+        "{schedule}"
+    );
+    assert!(schedule["proposed"].is_null(), "{schedule}");
     let (status, finalizers) =
         post_chain_api(&client, &base, "get_finalizer_info", serde_json::json!({})).await?;
     assert_eq!(status, 200, "{finalizers}");
@@ -1986,6 +1994,11 @@ async fn legacy_irreversible_mode_starts_and_reads_finalized_state() -> Result<(
     .await?;
     assert_eq!(status, 200, "{schedule}");
     assert_eq!(schedule["active"]["producers"][0]["producer_name"], "eosio");
+    assert_eq!(
+        schedule["pending"],
+        serde_json::json!({ "version": 0, "producers": [] }),
+        "{schedule}"
+    );
     let (status, finalizers) =
         post_chain_api(&client, &base, "get_finalizer_info", serde_json::json!({})).await?;
     assert_eq!(status, 200, "{finalizers}");

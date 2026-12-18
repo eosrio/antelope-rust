@@ -34,17 +34,24 @@ pub use schedule::ScheduleError;
 pub use signing::LegacySigningError;
 
 /// Active and pending producer schedules of a legacy DPoS block-state checkpoint, the bytes a
-/// chain stores in `StorageSlot::BlockState` before its Savanna switch. The pending schedule is
-/// `None` when no nonempty schedule awaits promotion. Used by chain API reads of finalized
-/// state, which cannot decode this checkpoint as a Savanna block state.
+/// chain stores in `StorageSlot::BlockState` before its Savanna switch. Used by chain API reads
+/// of finalized state, which cannot decode this checkpoint as a Savanna block state.
+///
+/// The pending schedule is Spring's `pending_schedule.schedule`, which a legacy head always
+/// has: once promoted (or never announced) its producer list is empty and it keeps the last
+/// announced version, so it is returned as `{ version, producers: [] }` rather than omitted.
 pub fn checkpoint_producer_schedules(
     bytes: &[u8],
     timing: TimingSpec,
-) -> Result<(ProducerAuthoritySchedule, Option<ProducerAuthoritySchedule>), LegacyDposError> {
+) -> Result<(ProducerAuthoritySchedule, ProducerAuthoritySchedule), LegacyDposError> {
     let (state, _) = LegacyDposState::decode_checkpoint(bytes, timing)?;
-    let pending = state
-        .pending_schedule()
-        .map(|(_, schedule)| schedule.clone());
+    let pending = match state.pending_schedule() {
+        Some((_, schedule)) => schedule.clone(),
+        None => ProducerAuthoritySchedule {
+            version: state.pending_version,
+            producers: Vec::new(),
+        },
+    };
     Ok((state.active_schedule().clone(), pending))
 }
 
