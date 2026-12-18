@@ -20987,11 +20987,42 @@ mod tests {
             missing11,
             ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
         ));
+
+        // Case C: trailing leaves with no traces. Two traced leaves are followed by two
+        // receipt leaves that have no trace; the end-of-list gap mark must record the gap
+        // after leaf 1 rather than treating the missing tails as non-matches.
+        let (c0, dc0) = traced_action(12, 1, "alice", "transfer", vec![1]);
+        let (c1, dc1) = traced_action(12, 2, "bob", "transfer", vec![2]);
+        let (_, dc2) = traced_action(12, 3, "charlie", "transfer", vec![3]);
+        let (_, dc3) = traced_action(12, 4, "dave", "transfer", vec![4]);
+        let third = proof_from_traces(12, 1, vec![c0, c1], vec![dc0, dc1, dc2, dc3], base);
+        assert_eq!(third.action_details.prefix_before_gap, Some(2));
+        assert_eq!(third.action_details.entries.len(), 2);
+        provider.record_light_proof(synthetic_head(12, 1), synthetic_bootstrap(12, 1), third);
+        let p12 = provider
+            .get_action_proof(BlockLookup::Num(12), ActionProofSelector::Index(1))
+            .expect("traced leaf before the trailing gap");
+        assert!(p12.details_omitted);
+        assert_exact_proofs_verify(&provider, 12, 4);
+        let missing12 = provider
+            .get_action_proof(
+                BlockLookup::Num(12),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    action_name: Some(Name::from_raw(Name::encode_unchecked("transfer"))),
+                    occurrence: 2,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("trailing untraced leaves leave a third occurrence indeterminate");
+        assert!(matches!(
+            missing12,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
     }
 
     #[test]
     fn light_proof_cache_zero_detail_budget_still_serves_exact_proofs() {
-        let height = 12;
+        let height = 13;
         let (t0, d0) = traced_action(height, 1, "alice", "transfer", vec![1]);
         let (t1, d1) = traced_action(height, 2, "bob", "transfer", vec![2]);
         let (t2, d2) = traced_action(height, 3, "charlie", "transfer", vec![3]);
