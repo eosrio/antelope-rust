@@ -160,7 +160,7 @@ beforeAll(async () => {
 describe("antelope-light-wasm real WASM runtime", () => {
   test("initializes WASM cleanly and reports crate version", () => {
     expect(isLightClientWasmInitialized()).toBe(true);
-    expect(wasmVersion()).toBe("0.2.0-beta.3");
+    expect(wasmVersion()).toBe("0.2.0-beta.4");
   });
 
   // (a) Real 16-block telos-testnet Savanna v8 fixture
