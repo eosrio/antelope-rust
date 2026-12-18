@@ -72,6 +72,10 @@ peers = [
 # sync_batch_size = 50
 # Interval in ms for P2P `time_message` keepalive pings (Spring `p2p-keepalive-interval-ms`, > 0; timeout = 2x):
 # keepalive_interval_ms = 10000
+# Inbound per-peer P2P token-bucket message rate limit in msg/s (solicited sync blocks exempt).
+# Raise on busy chains where honest peers relay bursts above 500 msg/s; 0 disables flood protection
+# for all inbound peers and should only be used on private or trusted peering (e.g. sentry <-> producer):
+# max_messages_per_sec_per_peer = 500
 # Inbound connections allowed at once from one host (IPv4 address or IPv6 /64; 0 = no cap).
 # Raise it when inbound peers arrive through a proxy or NAT on another host:
 # max_peers_per_host = 8
