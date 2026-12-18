@@ -1027,6 +1027,7 @@ async fn legacy_genesis_restart_mid_sync_resumes_mdbx_blocks_and_ship() -> Resul
     let ship_dir = tmp.path().join("ship");
     cfg.ship_dir = Some(ship_dir.clone());
     cfg.ship_retain_blocks = 0;
+    cfg.monitor_listen = Some("127.0.0.1:0".parse()?);
 
     // Boot from --genesis-json and sync mid-legacy (#2..=#15).
     let node =
@@ -1072,6 +1073,34 @@ async fn legacy_genesis_restart_mid_sync_resumes_mdbx_blocks_and_ship() -> Resul
     }
     assert_eq!(resumed.head_state().await?.block_num, 25);
     assert_eq!(resumed.committed_lib_block_num(), 24);
+    // Block #21 executes the eosio.boot activation contract on the legacy writer path, so
+    // the block telemetry must carry the executor's real WASM cache stats (not defaults).
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = resumed
+            .monitor_local_addr()
+            .context("monitor listener missing")?;
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                b"GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await?;
+        let body = String::from_utf8(response)?;
+        let (_, json) = body.split_once("\r\n\r\n").context("missing HTTP body")?;
+        let snapshot: serde_json::Value = serde_json::from_str(json)?;
+        let cache = snapshot
+            .get("wasm_cache")
+            .context("snapshot missing wasm_cache")?;
+        let misses = cache["misses"].as_u64().unwrap_or(0);
+        let cached_modules = cache["cached_modules"].as_u64().unwrap_or(0);
+        assert!(
+            misses > 0 || cached_modules > 0,
+            "legacy telemetry reported empty wasm_cache after a contract block: {cache}"
+        );
+    }
     resumed.shutdown();
     resumed.wait_stopped().await?;
 
