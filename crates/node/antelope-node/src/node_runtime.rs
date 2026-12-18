@@ -3303,6 +3303,12 @@ struct RuntimeChainApiService {
     /// Finalized read view serving chain reads off the writer when `[http] read_mode =
     /// "irreversible"` (`None` in the default `head` mode, PRR-045 phase 2).
     read_view: Option<Arc<FinalizedReadView>>,
+    /// Finalized read view for `head` mode while the chain is still on legacy DPoS (no
+    /// Savanna head published yet). The writer serves no chain-state reads before the
+    /// Savanna switch, so those reads come from the last irreversible block instead of
+    /// answering 503; after the switch they go back to the writer's head state. `None` in
+    /// `irreversible` mode (which uses `read_view` throughout) and on the in-memory backend.
+    legacy_read_view: Option<Arc<FinalizedReadView>>,
 }
 
 /// Header facts of a finalized block for the [`FinalizedReadView`] (PRR-045 phase 2): the
@@ -3376,6 +3382,17 @@ impl RuntimeChainApiService {
                 deadline: Instant::now() + self.default_api_timeout,
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
+        })
+    }
+
+    /// The finalized read view chain-state reads use: `read_view` in `irreversible` mode;
+    /// in `head` mode, `legacy_read_view` while no Savanna head is published (legacy DPoS);
+    /// otherwise `None`, and the read runs on the writer at head.
+    fn state_view(&self) -> Option<&Arc<FinalizedReadView>> {
+        self.read_view.as_ref().or_else(|| {
+            self.legacy_read_view
+                .as_ref()
+                .filter(|_| self.writer.latest_header_state.get().is_none())
         })
     }
 
@@ -3658,7 +3675,8 @@ impl ChainApiService for RuntimeChainApiService {
                 "chain info is not available until the chain writer has started".into(),
             ))
         })?;
-        // `read_mode = irreversible`: the finalized block is head, as in Spring.
+        // `read_mode = irreversible`: the finalized block is head, as in Spring. On a legacy
+        // DPoS chain in `head` mode, `get_info` still reports the writer's head.
         if let Some(view) = &self.read_view {
             let ctx = self.request_context();
             return view.chain_info(&info, ctx.deadline, &ctx.cancel);
@@ -3692,7 +3710,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_account_at_block(&self, account: Name) -> Result<(u32, AccountQueryInfo), ApiError> {
-        let (block_num, maybe) = if let Some(view) = &self.read_view {
+        let (block_num, maybe) = if let Some(view) = self.state_view() {
             let timing = self.timing;
             self.in_view(view, |scope, _| {
                 let Some((slot, time_us)) = scope.head_time() else {
@@ -3723,7 +3741,7 @@ impl ChainApiService for RuntimeChainApiService {
     /// from the same head (PRR-064).
     fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
         let query = *query;
-        let maybe = if let Some(view) = &self.read_view {
+        let maybe = if let Some(view) = self.state_view() {
             let timing = self.timing;
             self.in_view(view, |scope, _| {
                 let Some((slot, time_us)) = scope.head_time() else {
@@ -3748,7 +3766,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_abi_bytes_at_block(&self, account: Name) -> Result<(u32, Vec<u8>), ApiError> {
-        let (block_num, maybe) = if let Some(view) = &self.read_view {
+        let (block_num, maybe) = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, _| {
                 let block_num = scope.watermark.lib_block_num;
                 let abi =
@@ -3769,7 +3787,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_code_hash_at_block(&self, account: Name) -> Result<(u32, Checksum256), ApiError> {
-        let (block_num, maybe) = if let Some(view) = &self.read_view {
+        let (block_num, maybe) = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, _| {
                 let block_num = scope.watermark.lib_block_num;
                 let hash =
@@ -3786,7 +3804,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
-        let maybe = if let Some(view) = &self.read_view {
+        let maybe = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, _| {
                 antelope_chain::get_raw_code_and_abi(scope.state, account).map_err(ApiError::from)
             })?
@@ -3806,7 +3824,7 @@ impl ChainApiService for RuntimeChainApiService {
         req: &TableRowsRequest,
         time_limit: Option<Duration>,
     ) -> Result<TableRowsRawResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, ctx| {
                 let budget = Self::row_walk_budget(ctx, time_limit);
                 table_rows_with_progress(scope.state, req, &budget).map_err(ApiError::from)
@@ -3832,7 +3850,7 @@ impl ChainApiService for RuntimeChainApiService {
         req: &TableByScopeRequest,
         time_limit: Option<Duration>,
     ) -> Result<TableByScopeResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, ctx| {
                 let effective = match (
                     ctx.deadline.checked_duration_since(Instant::now()),
@@ -3853,18 +3871,18 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, _| {
-                query_producer_schedule_from_state(scope.state)
+                query_producer_schedule_from_state(scope.state, scope.timing())
             });
         }
         self.call_api(|reply| WriterApiJob::GetProducerSchedule { reply })?
     }
 
     fn get_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             let mut info = self.in_view(view, |scope, _| {
-                query_finalizer_info_from_state(scope.state)
+                query_finalizer_info_from_state(scope.state, scope.timing())
             })?;
             self.writer.provider.populate_tracked_votes(&mut info);
             return Ok(info);
@@ -3873,7 +3891,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, _| query_consensus_parameters(scope.state));
         }
         self.call_api(|reply| WriterApiJob::GetConsensusParameters { reply })?
@@ -3883,7 +3901,7 @@ impl ChainApiService for RuntimeChainApiService {
         &self,
         req: &ActivatedProtocolFeaturesRequest,
     ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, _| {
                 query_activated_protocol_features(scope.state, req)
             });
@@ -3898,7 +3916,7 @@ impl ChainApiService for RuntimeChainApiService {
         symbol_filter: Option<&str>,
     ) -> Result<Vec<Asset>, ApiError> {
         let max_scanned_rows = self.max_scanned_rows;
-        let res = if let Some(view) = &self.read_view {
+        let res = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, ctx| {
                 antelope_chain::get_currency_balance_budgeted(
                     scope.state,
@@ -3937,7 +3955,7 @@ impl ChainApiService for RuntimeChainApiService {
         symbol: &str,
     ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
         let max_scanned_rows = self.max_scanned_rows;
-        let res = if let Some(view) = &self.read_view {
+        let res = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, ctx| {
                 antelope_chain::get_currency_stats_budgeted(
                     scope.state,
@@ -3977,7 +3995,7 @@ impl ChainApiService for RuntimeChainApiService {
         req: &ProducersQueryRequest,
         time_limit: Option<Duration>,
     ) -> Result<ProducersQueryResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, ctx| {
                 let budget = Self::row_walk_budget(ctx, time_limit);
                 producers_with_progress(scope.state, req, &budget).map_err(ApiError::from)
@@ -8237,32 +8255,52 @@ impl NodeRuntime {
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
+            let new_read_view = || -> Result<Arc<FinalizedReadView>, String> {
+                let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
+                    provider: Arc::clone(&writer_client.provider),
+                    published_chain_info: Arc::clone(&writer_client.published_chain_info),
+                    timing: config.spec.timing,
+                });
+                let view = FinalizedReadView::new(
+                    Arc::clone(&shared_backend),
+                    producer_cfg.http_read_view_concurrency,
+                    config.spec.timing,
+                    headers,
+                )?;
+                telemetry.attach_read_view_metrics(view.metrics());
+                Ok(Arc::new(view))
+            };
             let read_view = match http_read_mode {
                 HttpReadMode::Head => None,
                 HttpReadMode::Irreversible => {
-                    let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
-                        provider: Arc::clone(&writer_client.provider),
-                        published_chain_info: Arc::clone(&writer_client.published_chain_info),
-                        timing: config.spec.timing,
-                    });
-                    let view = FinalizedReadView::new(
-                        Arc::clone(&shared_backend),
-                        producer_cfg.http_read_view_concurrency,
-                        config.spec.timing,
-                        headers,
-                    )
-                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
-                    telemetry.attach_read_view_metrics(view.metrics());
-                    Some(Arc::new(view))
+                    Some(new_read_view().map_err(|e| anyhow!("invalid HTTP API options: {e}"))?)
                 }
+            };
+            // A node that starts before the Savanna switch (legacy DPoS) has no writer that
+            // serves chain-state reads, so `head` mode reads finalized state until the switch.
+            // The in-memory backend has no snapshot reads and keeps answering 503.
+            let legacy_read_view = if read_view.is_none()
+                && writer_client.latest_header_state.get().is_none()
+                && shared_backend.supports_snapshot_reads()
+            {
+                Some(new_read_view().map_err(|e| anyhow!("invalid HTTP API options: {e}"))?)
+            } else {
+                None
             };
             tracing::info!(
                 read_mode = http_read_mode.as_str(),
                 read_view_concurrency = read_view
                     .as_ref()
+                    .or(legacy_read_view.as_ref())
                     .map(|_| producer_cfg.http_read_view_concurrency),
+                legacy_finalized_reads = legacy_read_view.is_some(),
                 "HTTP chain reads: head reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
             );
+            if legacy_read_view.is_some() {
+                tracing::info!(
+                    "chain is on legacy DPoS: HTTP chain-state reads are served from the last irreversible block until the Savanna switch, then from head"
+                );
+            }
             tracing::info!(
                 max_response_time_ms = ?http_max_response_time.map(|d| d.as_millis()),
                 max_scanned_rows = http_max_scanned_rows,
@@ -8285,6 +8323,7 @@ impl NodeRuntime {
                 scan_time_limit: http_max_response_time,
                 account_query_index: account_query_index.clone(),
                 read_view,
+                legacy_read_view,
             });
             let http = if config.http_listen.is_some() {
                 let handle = HttpApiServer::bind(http_cfg, Arc::clone(&api_service))
@@ -8765,10 +8804,6 @@ fn ensure_legacy_follower_config(
             && producer_cfg.ha_mesh.is_none()
             && ha_threshold_signer.is_none(),
         "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna"
-    );
-    ensure!(
-        config.http_listen.is_none() || producer_cfg.http_read_mode == HttpReadMode::Head,
-        "legacy DPoS HTTP publication requires head read mode"
     );
     ensure!(
         config.deep_api.is_none()
@@ -28240,6 +28275,7 @@ mod prr012_prr045_api_queue_tests {
             scan_time_limit,
             account_query_index: None,
             read_view: None,
+            legacy_read_view: None,
         })
     }
 
@@ -28430,6 +28466,7 @@ mod prr012_prr045_api_queue_tests {
             scan_time_limit: None,
             account_query_index: None,
             read_view: None,
+            legacy_read_view: None,
         });
         let release = hold_writer(&handle).await;
         let call = {
