@@ -2031,6 +2031,16 @@ pub(super) fn newaccount_trx(
     names: &[&str],
     expires_in_sec: i64,
 ) -> Result<PackedTransaction> {
+    let actions = newaccount_actions(owner, names)?;
+    signed_trx(chain_id, timing, tapos, signer, actions, expires_in_sec)
+}
+
+/// One `eosio::newaccount` action per name in `names`, authorized by `eosio@active`. `owner`
+/// is the key the new accounts get.
+pub(super) fn newaccount_actions(
+    owner: &antelope_crypto::PrivateKey,
+    names: &[&str],
+) -> Result<Vec<antelope_primitives::Action>> {
     let eosio = Name::from_str("eosio")?;
     let authority = antelope_chain::Authority {
         threshold: 1,
@@ -2057,6 +2067,19 @@ pub(super) fn newaccount_trx(
             data,
         });
     }
+    Ok(actions)
+}
+
+/// A transaction of `actions` signed by `signer`, bound to block `tapos` and expiring
+/// `expires_in_sec` after it (negative: already expired).
+pub(super) fn signed_trx(
+    chain_id: Checksum256,
+    timing: &TimingSpec,
+    tapos: &BlockHeader,
+    signer: &antelope_crypto::PrivateKey,
+    actions: Vec<antelope_primitives::Action>,
+    expires_in_sec: i64,
+) -> Result<PackedTransaction> {
     let tapos_id = tapos.block_id()?;
     let tapos_sec = timing.slot_to_timestamp_us(tapos.timestamp)? / 1_000_000;
     let trx = antelope_primitives::Transaction {
@@ -2254,6 +2277,36 @@ impl OwnChain {
             names,
             30,
         )
+    }
+
+    /// An unsigned transaction of `actions`, valid at the chain's head.
+    fn read_only_trx(
+        &self,
+        actions: Vec<antelope_primitives::Action>,
+    ) -> Result<PackedTransaction> {
+        let mut packed = signed_trx(
+            self.chain_id(),
+            &self.spec.timing,
+            &self.parent,
+            &self.key,
+            actions,
+            30,
+        )?;
+        packed.signatures.clear();
+        Ok(packed)
+    }
+
+    /// A second chain that shares this one's blocks so far, to build another branch on.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            key: antelope_crypto::PrivateKey::from_k1_bytes([7; 32])?,
+            spec: self.spec.clone(),
+            genesis_json: self.genesis_json.clone(),
+            parent: self.parent.clone(),
+            history: self.history.clone(),
+            pending_schedule_hash: self.pending_schedule_hash,
+            user_actions: self.user_actions,
+        })
     }
 
     /// As [`Self::trx`], signed by a key that authorizes nothing.
@@ -2708,6 +2761,347 @@ async fn legacy_transaction_errors_match_across_the_savanna_switch() -> Result<(
     .await?;
     assert_eq!((status, error_code(&after)), (500, 3_090_003), "{after}");
     assert_eq!(before["error"]["name"], after["error"]["name"]);
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// The transactions the block at `blocks[index]` carries.
+fn block_trxs(blocks: &[SignedBlock], index: usize) -> Vec<PackedTransaction> {
+    blocks[index]
+        .transactions
+        .iter()
+        .filter_map(|receipt| match &receipt.trx {
+            antelope_primitives::TransactionReceiptTrx::Packed(packed) => Some((**packed).clone()),
+            antelope_primitives::TransactionReceiptTrx::Id(_) => None,
+        })
+        .collect()
+}
+
+/// Waits until the node has dropped `count` gossiped transactions because the host that
+/// sent them had used up its budget for transactions that fail.
+async fn dropped_for_host_budget(node: &NodeRuntimeHandle, count: u64) -> Result<()> {
+    let registry = node.peer_registry();
+    tokio::time::timeout(FAKE_IO, async {
+        while registry.stats().inbound_trx_dropped_failure_budget < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{} transactions dropped for the host's budget, expected {count}",
+            registry.stats().inbound_trx_dropped_failure_budget
+        )
+    })?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        registry.stats().inbound_trx_dropped_failure_budget,
+        count,
+        "no further transaction is dropped"
+    );
+    Ok(())
+}
+
+/// A node on the recorded chain that crosses the Savanna switch, with the chain API and a
+/// budget for failing transactions that a host uses up with its first one.
+async fn start_recorded_chain(
+    root: &Path,
+) -> Result<(NodeRuntimeHandle, Vec<SignedBlock>, Checksum256, TimingSpec)> {
+    let (mut cfg, blocks) = alcor_genesis_fixture(root, ReplayBackendKind::Mdbx)?;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    cfg.p2p_inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+        // The test peer is on loopback, which is exempt by default.
+        limit_loopback: true,
+        failed_trx_burst: Duration::from_micros(1),
+        // The slowest refill, so that nothing returns during the test.
+        failed_trx_refill_per_sec: Duration::from_micros(1),
+        ..Default::default()
+    };
+    let (chain_id, timing) = (cfg.chain_id, cfg.spec.timing);
+    let node = NodeRuntime::start_with_producer_and_storage(
+        cfg,
+        ProducerNodeConfig::default(),
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    Ok((node, blocks, chain_id, timing))
+}
+
+/// A transaction creating `name` that nobody authorized, valid at `head`. Nobody holds the
+/// keys of the recorded chain here.
+fn unauthorized_at(
+    chain_id: Checksum256,
+    timing: &TimingSpec,
+    head: &SignedBlock,
+    name: &str,
+) -> Result<PackedTransaction> {
+    let stranger = antelope_crypto::PrivateKey::from_k1_bytes([9; 32])?;
+    newaccount_trx(
+        chain_id,
+        timing,
+        &head.signed_header.header,
+        &stranger,
+        &stranger,
+        &[name],
+        30,
+    )
+}
+
+/// The transaction pool crosses the Savanna switch with the state. A transaction the legacy
+/// loop accepted, and then saw in a block, is one the Savanna writer's pool knows: a peer
+/// that gossips it again gets it dropped as a duplicate without it being run, which costs
+/// the peer's host nothing. Had the pool not crossed the switch, the transaction would be
+/// run, fail as a duplicate on the chain and use up the host's budget.
+///
+/// Nobody holds the keys of the one chain here that reaches the switch, and each of its
+/// recorded transactions is in a block before the switch, so none can still be pending at
+/// it: the pool is seen to cross by what it remembers as included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_pool_crosses_the_savanna_switch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (node, blocks, chain_id, timing) = start_recorded_chain(tmp.path()).await?;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    // Block #79 of the recorded chain carries transactions that are valid on #78.
+    const CARRIER: usize = 78;
+    assert_eq!(blocks[CARRIER].block_num(), 79);
+    for block in &blocks[1..CARRIER] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let recorded = block_trxs(&blocks, CARRIER);
+    let known = recorded.first().context("recorded transaction")?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(known)?).await?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(node.mempool_len().await?, 1);
+    node.apply_raw_block(blocks[CARRIER].to_fc_bytes()?).await?;
+    assert_eq!(node.mempool_len().await?, 0, "the block included it");
+    let (status, before) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(known)?).await?;
+    assert_eq!((status, error_code(&before)), (409, 3_040_008), "{before}");
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+
+    for block in &blocks[CARRIER + 1..] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(
+        node.writer.savanna_head().is_some(),
+        "crossed the Savanna switch"
+    );
+    assert_eq!(node.mempool_len().await?, 0);
+    let (status, after) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(known)?).await?;
+    assert_eq!((status, error_code(&after)), (409, 3_040_008), "{after}");
+    assert_eq!(before, after, "the same answer on both sides of the switch");
+
+    // Gossiped twice, the known transaction costs the host nothing: its first failing
+    // transaction is still run, and only the one after that is dropped.
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain_id, 0x91).await;
+    for _ in 0..2 {
+        write_payload(&mut peer, &trx_frame(known)?).await?;
+    }
+    for name in ["erin", "frank"] {
+        let failing = unauthorized_at(chain_id, &timing, blocks.last().unwrap(), name)?;
+        write_payload(&mut peer, &trx_frame(&failing)?).await?;
+    }
+    dropped_for_host_budget(&node, 1).await?;
+
+    drop(peer);
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// A host that used up its budget for failing transactions before the Savanna switch has
+/// it used up after: its next failing transaction is dropped without being run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_host_failure_budget_crosses_the_savanna_switch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (node, blocks, chain_id, timing) = start_recorded_chain(tmp.path()).await?;
+    const BEFORE: usize = 60;
+    for block in &blocks[1..BEFORE] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+
+    // The first failing transaction of a host is run and uses its budget up: the second is
+    // dropped without being run.
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain_id, 0x91).await;
+    for name in ["erin", "frank"] {
+        let failing = unauthorized_at(chain_id, &timing, &blocks[BEFORE - 1], name)?;
+        write_payload(&mut peer, &trx_frame(&failing)?).await?;
+    }
+    dropped_for_host_budget(&node, 1).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    drop(peer);
+
+    for block in &blocks[BEFORE..] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(
+        node.writer.savanna_head().is_some(),
+        "crossed the Savanna switch"
+    );
+
+    // A new connection from the same host: the budget is the host's.
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain_id, 0x92).await;
+    let failing = unauthorized_at(chain_id, &timing, blocks.last().unwrap(), "grace")?;
+    write_payload(&mut peer, &trx_frame(&failing)?).await?;
+    dropped_for_host_budget(&node, 2).await?;
+    assert_eq!(node.mempool_len().await?, 0);
+
+    drop(peer);
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// `send_read_only_transaction` is answered on the head before the Savanna switch: the
+/// caller gets the trace, and the transaction is neither queued nor relayed. A read-only
+/// transaction with an action that writes is refused. Neither changes the head state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_read_only_transactions_are_answered_and_leave_nothing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let node = chain.start_node(tmp.path(), |_| {}).await?;
+    chain.advance(&[&node], 4).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain.chain_id(), 0x91).await;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let before = head_state_digest(&node, tmp.path().join("before.bin")).await?;
+
+    // An action of an account without code runs nothing. A read-only transaction is not
+    // signed and its actions name no authorization.
+    let hello = antelope_primitives::Action {
+        account: Name::from_str("eosio")?,
+        name: Name::from_str("hello")?,
+        authorization: Vec::new(),
+        data: Vec::new(),
+    };
+    let read_only = chain.read_only_trx(vec![hello])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "send_read_only_transaction",
+        serde_json::json!({ "transaction": packed_json(&read_only)? }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["transaction_id"], trx_id(&read_only)?, "{body}");
+    let trace = &body["processed"];
+    assert_eq!(trace["receipt"]["status"], "executed", "{body}");
+    assert_eq!(
+        trace["block_num"],
+        chain.parent.block_num() + 1,
+        "runs in the pending block: {body}"
+    );
+    assert_eq!(trace["action_traces"][0]["act"]["name"], "hello", "{body}");
+
+    let mut create = newaccount_actions(&chain.key, &["dave"])?;
+    create[0].authorization.clear();
+    let writing = chain.read_only_trx(create)?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "send_read_only_transaction",
+        serde_json::json!({ "transaction": packed_json(&writing)? }),
+    )
+    .await?;
+    assert_eq!((status, error_code(&body)), (500, 3_050_000), "{body}");
+
+    assert_eq!(node.mempool_len().await?, 0, "nothing is queued");
+    assert_eq!(
+        head_state_digest(&node, tmp.path().join("after.bin")).await?,
+        before,
+        "a read-only transaction changed the head state"
+    );
+
+    // The first transaction the peer receives is the first one sent to be included.
+    let sent = chain.trx(&["erin"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&sent)?).await?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(sent.to_fc_bytes()?.len()),
+        "no read-only transaction was relayed before it"
+    );
+    assert_eq!(
+        next_relayed_trx(&mut peer, Duration::from_millis(300)).await,
+        None
+    );
+    assert_eq!(node.mempool_len().await?, 1);
+
+    drop(peer);
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// A transaction that both branches of a fork include stays included across the switch
+/// between them: the block dropped with it does not leave it pending, and a new push of it
+/// is a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_pool_keeps_a_transaction_of_both_branches_included() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let node = chain.start_node(tmp.path(), |_| {}).await?;
+    chain.advance(&[&node], 4).await?;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    let trx = chain.trx(&["dave"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&trx)?).await?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(node.mempool_len().await?, 1);
+    let receipt = &body["processed"]["receipt"];
+    let header = antelope_primitives::TransactionReceiptHeader {
+        status: antelope_primitives::TransactionStatus::Executed,
+        cpu_usage_us: u32::try_from(receipt["cpu_usage_us"].as_u64().context("cpu")?)?,
+        net_usage_words: antelope_primitives::VarUint32(u32::try_from(
+            receipt["net_usage_words"].as_u64().context("net")?,
+        )?),
+    };
+
+    // Two blocks on the same parent carry the transaction. Of two heads of one height the
+    // greater id is selected, so the second is given a slot that makes its id the smaller:
+    // it stays a side branch until a block extends it.
+    let parent = chain.fork()?;
+    let with_trx = chain.block_with(1, &[(&trx, header)])?;
+    let (mut fork, side) = (2..)
+        .find_map(|slots| {
+            let mut fork = parent.fork().ok()?;
+            let side = fork.block_with(slots, &[(&trx, header)]).ok()?;
+            (side.block_id().ok()? < with_trx.block_id().ok()?).then_some((fork, side))
+        })
+        .context("side block")?;
+    node.apply_raw_block(with_trx.to_fc_bytes()?).await?;
+    node.apply_raw_block(side.to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_id, with_trx.block_id()?);
+    assert_eq!(node.mempool_len().await?, 0, "the block included it");
+
+    // The side branch grows longer: the switch drops one block with the transaction and
+    // brings in another.
+    let tip = fork.block()?;
+    node.apply_raw_block(tip.to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_id, tip.block_id()?);
+    assert_eq!(
+        node.mempool_len().await?,
+        0,
+        "the transaction is in a block of the selected branch"
+    );
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&trx)?).await?;
+    assert_eq!(
+        (status, error_code(&body)),
+        (409, 3_040_008),
+        "a transaction included on the selected branch is a duplicate: {body}"
+    );
 
     node.shutdown();
     node.wait_stopped().await?;
