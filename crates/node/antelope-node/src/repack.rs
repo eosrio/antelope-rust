@@ -10223,21 +10223,31 @@ mod tests {
 
     #[test]
     fn pipeline_record_budget_bounds_read_minus_committed_under_slow_commit() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
         let tmp = TempDir::new().unwrap();
         let record_bytes = 64 * 1024usize;
         let budget = 512 * 1024usize;
-        let max_allowed = budget / record_bytes + 2;
+        let budget_records = budget / record_bytes;
+        // Two read workers can finish a record before blocking on ordered budget admission.
+        let max_allowed = budget_records + 2;
+        let stall = Duration::from_secs(30);
         let read_uncommitted = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let committed = Arc::new(AtomicUsize::new(0));
+        let allow_commits = Arc::new(AtomicBool::new(false));
+        let commit_gate = Arc::new((Mutex::new(()), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let read_counter = Arc::clone(&read_uncommitted);
         let peak_counter = Arc::clone(&peak);
+        let committed_counter = Arc::clone(&committed);
+        let allow_commits_worker = Arc::clone(&allow_commits);
+        let commit_gate_reader = Arc::clone(&commit_gate);
+        let commit_gate_worker = Arc::clone(&commit_gate);
         std::thread::spawn(move || {
             let mut store =
                 ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::blocks_default()).unwrap();
-            let peak_inner = Arc::clone(&peak_counter);
             let read_inner = Arc::clone(&read_counter);
+            let peak_inner = Arc::clone(&peak_counter);
             let result = run_bulk_v2_pipeline_with_limits(
                 SegmentKind::Blocks,
                 &mut store,
@@ -10253,7 +10263,8 @@ mod tests {
                 2,
                 move |block_num: u32| {
                     let current = read_inner.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                    let _ = peak_counter.fetch_max(current, AtomicOrdering::SeqCst);
+                    let _ = peak_inner.fetch_max(current, AtomicOrdering::SeqCst);
+                    commit_gate_reader.1.notify_all();
                     let mut raw = vec![(block_num & 0xFF) as u8; record_bytes];
                     raw[0..4].copy_from_slice(&block_num.to_le_bytes());
                     Ok(ShipBlockRecord {
@@ -10266,30 +10277,111 @@ mod tests {
                         finality_data: None,
                     })
                 },
-                |block_num: u32| {
-                    std::thread::sleep(Duration::from_micros(50));
+                move |block_num: u32| {
                     let _ = block_num;
-                    let _ = peak_inner;
+                    // Hold every commit until readers have filled the record budget. That
+                    // creates backpressure without depending on timer resolution.
+                    let (lock, cv) = &*commit_gate_worker;
+                    let mut guard = lock.lock().unwrap();
+                    while !allow_commits_worker.load(AtomicOrdering::SeqCst) {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    drop(guard);
                     read_counter.fetch_sub(1, AtomicOrdering::SeqCst);
+                    committed_counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    commit_gate_worker.1.notify_all();
                     Ok(())
                 },
                 |_records: &[ShipBlockRecord]| Ok(()),
                 |_, _, _, _| Ok(()),
                 Some(budget),
-                Duration::from_secs(30),
+                stall,
             )
             .map_err(|err| err.to_string());
             let _ = tx.send(result);
         });
-        let result = rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("pipeline deadlocked under slow commit");
+
+        let mut last_peak = 0usize;
+        let mut last_change = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(result) => {
+                    panic!("pipeline finished while commits were held: {result:?}");
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("pipeline worker exited while commits were held");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let observed_peak = peak.load(AtomicOrdering::SeqCst);
+                    let observed_committed = committed.load(AtomicOrdering::SeqCst);
+                    assert_eq!(
+                        observed_committed, 0,
+                        "commit ran before the slow-commit gate opened"
+                    );
+                    assert!(
+                        observed_peak <= max_allowed,
+                        "peak uncommitted records {observed_peak} exceeded budget bound {max_allowed} while commits were held"
+                    );
+                    if observed_peak >= budget_records {
+                        break;
+                    }
+                    if observed_peak != last_peak {
+                        last_peak = observed_peak;
+                        last_change = Instant::now();
+                    } else if last_change.elapsed() >= stall {
+                        panic!(
+                            "pipeline made no read progress while commits were held (peak={observed_peak})"
+                        );
+                    }
+                }
+            }
+        }
+
+        {
+            let (lock, cv) = &*commit_gate;
+            let _guard = lock.lock().unwrap();
+            allow_commits.store(true, AtomicOrdering::SeqCst);
+            cv.notify_all();
+        }
+
+        let mut last_committed = 0usize;
+        last_change = Instant::now();
+        let result = loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("pipeline worker exited before reporting a result");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let observed_peak = peak.load(AtomicOrdering::SeqCst);
+                    let observed_committed = committed.load(AtomicOrdering::SeqCst);
+                    assert!(
+                        observed_peak <= max_allowed,
+                        "peak uncommitted records {observed_peak} exceeded budget bound {max_allowed}"
+                    );
+                    if observed_committed != last_committed {
+                        last_committed = observed_committed;
+                        last_change = Instant::now();
+                    } else if last_change.elapsed() >= stall {
+                        panic!(
+                            "pipeline made no commit progress after the slow-commit gate opened (committed={observed_committed})"
+                        );
+                    }
+                }
+            }
+        };
         assert_eq!(result.unwrap(), 2000);
         let observed = peak.load(AtomicOrdering::SeqCst);
+        assert!(
+            observed >= budget_records,
+            "slow commit never filled the record budget (peak={observed}, budget_records={budget_records})"
+        );
         assert!(
             observed <= max_allowed,
             "peak uncommitted records {observed} exceeded budget bound {max_allowed}"
         );
+        assert_eq!(committed.load(AtomicOrdering::SeqCst), 2000);
+        assert_eq!(read_uncommitted.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[test]
