@@ -5,14 +5,17 @@ use std::sync::Arc;
 use antelope_finality::{FinalizerPolicy, SavannaBlockHeaderState};
 use antelope_primitives::{
     BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec, Checksum256,
-    FinalityExtension, FinalityLeafNode, IncrementalMerkleTree, KeyWeight, Name, ProducerAuthority,
-    ProducerAuthoritySchedule, QcClaim, SavannaValidState, SignedBlock, WirePublicKey,
+    FinalityExtension, FinalityLeafNode, IncrementalMerkleTree, KeyWeight, Name, PackedTransaction,
+    ProducerAuthority, ProducerAuthoritySchedule, QcClaim, SavannaValidState, SignedBlock,
+    Transaction, WirePublicKey,
 };
 use antelope_state::{ChainState, FinalizedBackend, FinalizedCheckpointV2, types as storage};
 
 use crate::{
     ChainError, FeatureSet, ProtocolFeature, ProtocolFeatureRegistry, RuleFlags, SystemAccounts,
-    exec::{LegacyBlockExecutor, LegacyBlockTraces},
+    TransactionTrace,
+    exec::{LegacyBlockExecutor, LegacyBlockTraces, SpeculativeTrxOptions, SpeculativeTrxPolicy},
+    prerecover::PreRecoveredTx,
     ship::ShipBlockDeltas,
     ship_registry::ShipTableRegistry,
 };
@@ -533,6 +536,83 @@ impl LegacyReplayState {
             transition,
         };
         Ok((next, body.traces, deltas))
+    }
+
+    /// Executes a transaction speculatively on top of this head, as Spring does for a
+    /// transaction it receives before the Savanna switch: with the checks, limits and
+    /// subjective billing of
+    /// [`crate::SavannaChainController::push_transaction_speculative_with_options`].
+    ///
+    /// `state` must be on this head. Every write of the transaction is rolled back before
+    /// this returns, so [`Self::apply_block`] afterwards sees the state this head left.
+    ///
+    /// The pending block is taken to keep this head's active schedule. A proposed schedule
+    /// that is due becomes the base `set_proposed_producers` compares against, as in
+    /// [`Self::apply_block`], judged by this head's DPoS irreversibility.
+    pub fn push_transaction_speculative<B: FinalizedBackend>(
+        &self,
+        state: &mut ChainState<B>,
+        executor: &mut LegacyBlockExecutor,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError> {
+        let height = self.legacy.block_num().saturating_add(1);
+        if self.is_ready_for_savanna() {
+            return Err(invalid(
+                height,
+                "proper Savanna requires a completed legacy handoff",
+            ));
+        }
+        verify_execution_head(state, self.legacy.block_num(), self.block_id())?;
+        let global = state
+            .get_global_property()?
+            .ok_or_else(|| invalid(height, "missing global properties"))?;
+        let stored_proposal = global
+            .proposed_schedule_block_num
+            .map(|origin| (origin, decode_schedule(&global.proposed_schedule)));
+        let due = stored_proposal.as_ref().filter(|(origin, _)| {
+            *origin <= self.legacy.last_irreversible_block_num()
+                && self.legacy.pending_schedule().is_none()
+        });
+        let proposal_base = due
+            .map(|(_, schedule)| schedule)
+            .filter(|schedule| !schedule.producers.is_empty())
+            .or_else(|| self.legacy.pending_schedule().map(|(_, pending)| pending))
+            .unwrap_or_else(|| self.legacy.active_schedule());
+        executor.push_transaction_speculative(
+            state,
+            policy,
+            &self.spec,
+            &self.features,
+            &self.header,
+            self.legacy.active_schedule(),
+            proposal_base,
+            self.transition.is_some(),
+            packed_trx,
+            pre_recovered,
+            opts,
+        )
+    }
+
+    /// The subset of `available_keys` that authorizes `trx` at this head.
+    pub fn get_required_keys<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ChainError> {
+        let sys = SystemAccounts::from_identity(&self.spec.identity)
+            .map_err(|err| invalid(self.legacy.block_num(), err))?;
+        crate::query::get_required_keys_for_system(
+            state,
+            &self.features,
+            trx,
+            available_keys,
+            self.legacy.block_num(),
+            sys,
+        )
     }
 }
 

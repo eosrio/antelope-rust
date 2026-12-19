@@ -1,6 +1,6 @@
 //! Drive the DPoS phase on the same command channel and provider as its Savanna successor.
 
-use super::legacy_follower::{LegacyFollower, LegacyShipConfig, LegacyShipRecorder};
+use super::legacy_follower::{BranchSwitch, LegacyFollower, LegacyShipConfig, LegacyShipRecorder};
 use super::*;
 
 pub(super) struct LegacyWriter<B: FinalizedBackend> {
@@ -14,6 +14,29 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     applied_since_boot: u64,
     prepared_ship: PreparedShip,
     blocks_hybrid_cutoff: Option<u32>,
+    spec: ChainSpec,
+    /// Transactions accepted on the head and not yet seen in a block: what the Savanna
+    /// writer keeps in its pool, with the same bounds.
+    mempool: PendingTrxPool,
+    /// Local policy and limits of speculative execution (never read by block application).
+    trx_policy: antelope_chain::SpeculativeTrxPolicy,
+    critical_failure: Option<Arc<CriticalFailureSlot>>,
+    /// Set by a node-local fault in a speculative transaction: the loop stops.
+    fatal: Option<String>,
+}
+
+/// The transactions a block carries, by id.
+fn block_trx_ids(block: &SignedBlock) -> Vec<Checksum256> {
+    block
+        .transactions
+        .iter()
+        .filter_map(|receipt| match &receipt.trx {
+            antelope_primitives::TransactionReceiptTrx::Id(id) => Some(*id),
+            antelope_primitives::TransactionReceiptTrx::Packed(packed) => {
+                packed.unpack_transaction().ok()?.id().ok()
+            }
+        })
+        .collect()
 }
 
 // A restart can return to the last legacy checkpoint after the previous run had already
@@ -406,6 +429,11 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             applied_since_boot: 0,
             prepared_ship,
             blocks_hybrid_cutoff,
+            spec: config.spec.clone(),
+            mempool: PendingTrxPool::default(),
+            trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
+            critical_failure: None,
+            fatal: None,
         };
         writer.publish(None)?;
         writer.telemetry.record_initial_head(
@@ -425,6 +453,77 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             "legacy DPoS follower ready"
         );
         Ok((writer, startup))
+    }
+
+    /// Applies the node's transaction settings, the ones the Savanna writer applies to its
+    /// controller and pool: the pool bounds, the transaction time limits, the filter lists,
+    /// the resource greylist and subjective billing.
+    pub(super) fn configure_transactions(
+        &mut self,
+        producer_cfg: &ProducerNodeConfig,
+        critical_failure: Arc<CriticalFailureSlot>,
+    ) -> Result<()> {
+        self.critical_failure = Some(critical_failure);
+        self.mempool = PendingTrxPool::new(
+            producer_cfg.max_mempool_trxs,
+            producer_cfg.max_mempool_bytes,
+        );
+        let read_only_trx = crate::trx_time_limits::ResolvedReadOnlyTrx {
+            threads: producer_cfg.read_only_trx.threads.unwrap_or(0),
+            write_window_time_us: producer_cfg.read_only_trx.write_window_time_us,
+            read_window_time_us: producer_cfg.read_only_trx.read_window_time_us,
+        };
+        crate::trx_time_limits::apply_startup_trx_time_limits(
+            &mut self.trx_policy,
+            producer_cfg.runtime_options.max_transaction_time,
+            &read_only_trx,
+        );
+        self.trx_policy
+            .set_filter_lists(producer_cfg.filter_lists.clone())
+            .map_err(|e| anyhow!("failed applying startup filter lists: {e}"))?;
+        self.trx_policy
+            .set_resource_greylist(producer_cfg.resource_greylist.clone())
+            .map_err(|e| anyhow!("failed applying startup resource greylist: {e}"))?;
+        self.trx_policy
+            .set_subjective_billing_config(producer_cfg.subjective_billing.clone())
+            .map_err(|e| anyhow!("failed applying startup subjective billing config: {e}"))?;
+        Ok(())
+    }
+
+    /// Marks the transactions of a block that joined the selected branch as included: they
+    /// leave the pool, stay known as duplicates, and their pending subjective bills are
+    /// settled, as the Savanna writer does for each block it applies.
+    fn settle_included(&mut self, block: &SignedBlock) {
+        let ids = block_trx_ids(block);
+        if !ids.is_empty() {
+            self.mempool.mark_included(&ids);
+        }
+        let block_time_us = self
+            .timing
+            .slot_to_timestamp_us(block.signed_header.header.timestamp)
+            .unwrap_or(0);
+        self.trx_policy
+            .on_block_committed(&ids, block.block_num(), block_time_us);
+    }
+
+    /// Pool upkeep after `block` became the selected head. `switch` is what selecting it
+    /// changed on the branch when it did not extend the head (`None` for a linear
+    /// extension): the transactions of the blocks dropped go back to the pool, and those of
+    /// the blocks brought in are settled.
+    fn settle_pending_trxs(&mut self, block: &SignedBlock, switch: Option<BranchSwitch>) {
+        if let Some(switch) = switch {
+            let now_sec = SpeculativeTrxHost::pool_now_sec(self);
+            for entry in &switch.dropped {
+                self.mempool
+                    .reinsert_from_popped_block(&entry.raw_signed_block, now_sec);
+            }
+            for entry in &switch.brought_in {
+                if let Ok(applied) = SignedBlock::from_fc_bytes(&entry.raw_signed_block) {
+                    self.settle_included(&applied);
+                }
+            }
+        }
+        self.settle_included(block);
     }
 
     fn head(&self) -> HeadState {
@@ -551,6 +650,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         // Selection can prune losing entries before publish(). Keep the old read
         // view complete until the swap, even while fork_db is being persisted.
         let _pins = (!known && !linear).then(|| provider.pin_reversible_branch());
+        let switch = (!known && !linear).then(|| {
+            self.follower
+                .branch_switch(block.signed_header.header.previous)
+        });
         let telemetry = &self.telemetry;
         let changed = !known
             && self.follower.push(&block, &raw, &mut |entry, sync| {
@@ -601,6 +704,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             reversible_depth: head.block_num - head.last_irreversible_block_num,
         };
         if changed {
+            self.settle_pending_trxs(&block, switch);
             let raw_bytes = raw.len();
             self.publish(linear.then_some(raw))
                 .map_err(PublicationFailure)?;
@@ -627,8 +731,8 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 peak_live_overlay_bytes: spill.peak_live_overlay_bytes,
                 spilled_blocks: spill.blocks_spilled_to_wal,
                 fork_db_entries: self.follower.len(),
-                mempool_len: 0,
-                mempool_bytes: 0,
+                mempool_len: self.mempool.len(),
+                mempool_bytes: self.mempool.total_bytes(),
                 produced_locally: false,
                 action_samples: Vec::new(),
             });
@@ -656,12 +760,26 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         self.follower.ready()
     }
 
+    /// Hands over to the Savanna writer. The transaction pool and the subjective billing
+    /// ledger go with the state: a transaction accepted before the switch stays a known
+    /// duplicate after it, and its accounts keep what they were billed.
+    #[allow(clippy::type_complexity)]
     pub(super) fn handoff(
         self,
         tier: ExecutionTier,
-    ) -> Result<(SavannaChainController<B>, ForkDbStore, PreparedShip)> {
+    ) -> Result<(
+        SavannaChainController<B>,
+        ForkDbStore,
+        PreparedShip,
+        (PendingTrxPool, antelope_chain::SubjectiveBillingEngine),
+    )> {
         let (controller, forks) = self.follower.into_savanna(tier)?;
-        Ok((controller, forks, self.prepared_ship))
+        Ok((
+            controller,
+            forks,
+            self.prepared_ship,
+            (self.mempool, self.trx_policy.into_subjective_billing()),
+        ))
     }
 
     fn verify_hybrid_cutoffs(&mut self) -> Result<()> {
@@ -685,15 +803,47 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
 
     /// Stop consuming commands at the critical block. Already queued descendants
     /// belong to the Savanna writer, even if they arrived in the same network batch.
-    pub(super) fn run(&mut self, commands: &std_mpsc::Receiver<WriterCommand>) -> Result<()> {
-        for cmd in commands {
+    ///
+    /// HTTP API jobs run between commands, on the schedule the Savanna writer uses
+    /// ([`ApiSchedule`]). Jobs still queued at the critical block stay queued for it.
+    pub(super) fn run(
+        &mut self,
+        commands: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+        mut api_schedule: ApiSchedule,
+    ) -> Result<()> {
+        while let Some(cmd) = api_schedule.next_command(self, commands, api_queue) {
+            if let Some(msg) = &self.fatal {
+                bail!("legacy writer halted: {msg}");
+            }
+            api_schedule.note_command(&cmd);
             match cmd {
                 WriterCommand::Shutdown => break,
+                WriterCommand::DrainApiQueue => {
+                    api_schedule.drain(self, commands, api_queue, false);
+                }
                 WriterCommand::HeadState { reply } => {
                     let _ = reply.send(self.head());
                 }
                 WriterCommand::MempoolLen { reply } => {
-                    let _ = reply.send(0);
+                    let _ = reply.send(self.mempool.len());
+                }
+                WriterCommand::PushTransactionAsync {
+                    packed_trx,
+                    pre_recovered,
+                    read_only,
+                    lane,
+                    sender_left,
+                    reply,
+                } => {
+                    let _ = reply.send(handle_push_trx_in_writer(
+                        self,
+                        packed_trx,
+                        pre_recovered,
+                        read_only,
+                        lane,
+                        sender_left,
+                    ));
                 }
                 WriterCommand::ApplyRawBlock {
                     raw_signed_block,
@@ -722,15 +872,136 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 WriterCommand::VerifyHybridCutoffs { reply } => {
                     let _ = reply.send(self.verify_hybrid_cutoffs());
                 }
-                // Producer RPCs, votes, transaction admission and HA are disabled
-                // before dispatch; a closed caller must never halt peer following.
+                // Producer RPCs, votes and HA are disabled before dispatch; a closed
+                // caller must never halt peer following.
                 other => {
                     tracing::warn!(command = ?std::mem::discriminant(&other), "unsupported legacy writer command")
                 }
             }
+            if let Some(msg) = &self.fatal {
+                bail!("legacy writer halted: {msg}");
+            }
         }
         self.provider.sync_block_log()?;
         self.follower.flush()
+    }
+}
+
+impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
+    fn head_block_num(&self) -> u32 {
+        self.follower.head().block_num()
+    }
+
+    fn chain_id(&self) -> Checksum256 {
+        self.provider.chain_id
+    }
+
+    fn chain_spec(&self) -> &ChainSpec {
+        &self.spec
+    }
+
+    fn pool_now_sec(&self) -> u32 {
+        (self
+            .timing
+            .slot_to_timestamp_us(self.follower.head().timestamp)
+            .unwrap_or(0)
+            / 1_000_000) as u32
+    }
+
+    fn trx_pool(&mut self) -> &mut PendingTrxPool {
+        &mut self.mempool
+    }
+
+    fn trx_time_limit_us(&self, read_only: bool) -> u64 {
+        if read_only {
+            self.trx_policy.read_only_max_transaction_time_us()
+        } else {
+            self.trx_policy.max_transaction_time_us()
+        }
+    }
+
+    fn execute_speculative(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError> {
+        let result = self.follower.push_transaction_speculative(
+            &mut self.trx_policy,
+            packed_trx,
+            pre_recovered,
+            opts,
+        );
+        if self.follower.failed() && self.fatal.is_none() {
+            self.halt("a speculative transaction left the legacy follower unusable".into());
+        }
+        result
+    }
+
+    fn halt_on_local_fault(&mut self, error: &ChainError) {
+        self.follower.mark_failed();
+        self.halt(error.to_string());
+    }
+}
+
+impl<B: FinalizedBackend> LegacyWriter<B> {
+    /// Stops the loop: no block is applied and no transaction runs after a local fault.
+    fn halt(&mut self, msg: String) {
+        tracing::error!("legacy writer stopping after a local fault: {msg}");
+        if self.fatal.is_none() {
+            if let Some(slot) = &self.critical_failure {
+                slot.record("antelope-chain-writer", msg.clone());
+            }
+            self.fatal = Some(msg);
+        }
+    }
+}
+
+impl<B: FinalizedBackend> ApiJobRunner for LegacyWriter<B> {
+    fn run_api_job(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
+        let ApiEnvelope {
+            job,
+            deadline,
+            cancel,
+            ..
+        } = envelope;
+        if self.fatal.is_some() {
+            job.skip(ApiSkip::Unavailable);
+            return;
+        }
+        match job {
+            WriterApiJob::PushTransaction {
+                packed_trx,
+                pre_recovered,
+                mode,
+                reply,
+            } => {
+                let opts = api_trx_options(mode, deadline, cancel, window_end);
+                let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
+                    self,
+                    packed_trx,
+                    pre_recovered.map(|b| *b),
+                    &opts,
+                )));
+            }
+            WriterApiJob::GetRequiredKeys {
+                trx,
+                available_keys,
+                reply,
+            } => {
+                let _ = reply.send(Ok(self.follower.get_required_keys(&trx, &available_keys)));
+            }
+            // Not admitted before the Savanna switch (`WriterApiJob::served_before_savanna`).
+            other => other.skip(ApiSkip::Unavailable),
+        }
+    }
+
+    fn halted(&self) -> bool {
+        self.fatal.is_some()
+    }
+
+    fn read_only_trx_budget(&self) -> Duration {
+        Duration::from_micros(self.trx_policy.read_only_max_transaction_time_us())
     }
 }
 

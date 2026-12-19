@@ -1995,6 +1995,171 @@ impl LegacyBlockExecutor {
             },
         })
     }
+
+    /// Executes `packed_trx` speculatively on top of an authenticated legacy head, with the
+    /// same checks, limits, subjective billing and rollback as
+    /// [`SavannaChainController::push_transaction_speculative_with_options`]. Nothing the
+    /// transaction writes reaches `state`: the next block applies to the head state as if the
+    /// transaction had never run.
+    ///
+    /// The caller passes the head's feature set, its active schedule and the schedule a
+    /// `set_proposed_producers` call is compared against, and whether IF genesis has been
+    /// applied (`transition`), as [`Self::execute`] takes them for a block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_transaction_speculative<B: FinalizedBackend>(
+        &mut self,
+        state: &mut ChainState<B>,
+        policy: &mut SpeculativeTrxPolicy,
+        spec: &ChainSpec,
+        features: &FeatureSet,
+        head: &BlockHeader,
+        active_schedule: &ProducerAuthoritySchedule,
+        proposal_base: &ProducerAuthoritySchedule,
+        transition: bool,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError> {
+        let block_num = head.block_num().saturating_add(1);
+        self.wasm_cache
+            .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
+        self.native_action_registry
+            .verify_dispatch_allowed_for_spec_at(spec.extensions.profile.as_str(), block_num)?;
+        let system_accounts = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?;
+        SpeculativeTrxEnv {
+            spec,
+            system_accounts,
+            chain_id: spec.network.chain_id,
+            features,
+            head_block_num: head.block_num(),
+            head_slot: head.timestamp,
+            active_producers: &active_schedule.producers,
+            last_proposed_producers: &proposal_base.producers,
+            next_proposer_version: proposal_base.version.wrapping_add(1),
+            legacy_producer_proposals: Some(transition),
+            native_action_registry: &self.native_action_registry,
+            action_admission_registry: &self.action_admission_registry,
+            contracts_console: self.contracts_console,
+            validation_deadline_us: policy.validation_deadline_us,
+            max_speculative_transaction_time_us: policy.max_speculative_transaction_time_us,
+            read_only_max_transaction_time_us: policy.read_only_max_transaction_time_us,
+            filter_lists: &policy.filter_lists,
+            resource_greylist: &policy.resource_greylist,
+            subjective_billing: &mut policy.subjective_billing,
+            wasm_cache: &mut self.wasm_cache,
+        }
+        .run(state, packed_trx, pre_recovered, opts)
+    }
+}
+
+/// The node-local policy and limits of speculative transaction execution on a legacy DPoS
+/// head, where there is no [`SavannaChainController`] to hold them: the filter lists, the
+/// resource greylist, the subjective billing engine and the transaction time limits. Block
+/// replay never reads any of it.
+#[derive(Debug)]
+pub struct SpeculativeTrxPolicy {
+    validation_deadline_us: u64,
+    max_speculative_transaction_time_us: u64,
+    read_only_max_transaction_time_us: u64,
+    filter_lists: TransactionFilterLists,
+    resource_greylist: ResourceGreylist,
+    subjective_billing: SubjectiveBillingEngine,
+}
+
+impl Default for SpeculativeTrxPolicy {
+    /// The defaults of a new [`SavannaChainController`].
+    fn default() -> Self {
+        Self {
+            validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
+            max_speculative_transaction_time_us: DEFAULT_SPECULATIVE_TRX_TIME_US,
+            read_only_max_transaction_time_us: DEFAULT_READ_ONLY_TRX_TIME_US,
+            filter_lists: TransactionFilterLists::default(),
+            resource_greylist: ResourceGreylist::default(),
+            subjective_billing: SubjectiveBillingEngine::default(),
+        }
+    }
+}
+
+impl SpeculativeTrxPolicy {
+    /// See [`SavannaChainController::set_max_transaction_time_us`].
+    pub fn set_max_transaction_time_us(&mut self, max_time_us: u64) {
+        self.max_speculative_transaction_time_us = max_time_us.max(1);
+    }
+
+    /// See [`SavannaChainController::max_transaction_time_us`].
+    #[must_use]
+    pub const fn max_transaction_time_us(&self) -> u64 {
+        self.max_speculative_transaction_time_us
+    }
+
+    /// See [`SavannaChainController::set_read_only_max_transaction_time_us`].
+    pub fn set_read_only_max_transaction_time_us(&mut self, max_time_us: u64) {
+        self.read_only_max_transaction_time_us = max_time_us.max(1);
+    }
+
+    /// See [`SavannaChainController::read_only_max_transaction_time_us`].
+    #[must_use]
+    pub const fn read_only_max_transaction_time_us(&self) -> u64 {
+        self.read_only_max_transaction_time_us
+    }
+
+    /// See [`SavannaChainController::set_filter_lists`].
+    pub fn set_filter_lists(
+        &mut self,
+        lists: TransactionFilterLists,
+    ) -> Result<(), FilterListError> {
+        lists.validate()?;
+        self.filter_lists = lists;
+        Ok(())
+    }
+
+    /// See [`SavannaChainController::set_resource_greylist`].
+    pub fn set_resource_greylist(
+        &mut self,
+        greylist: ResourceGreylist,
+    ) -> Result<(), FilterListError> {
+        greylist.validate()?;
+        self.resource_greylist = greylist;
+        Ok(())
+    }
+
+    /// See [`SavannaChainController::set_subjective_billing_config`].
+    pub fn set_subjective_billing_config(
+        &mut self,
+        config: SubjectiveBillingConfig,
+    ) -> Result<(), SubjectiveBillingError> {
+        self.subjective_billing.set_config(config)
+    }
+
+    /// The subjective billing engine, with what speculative transactions have been billed.
+    #[must_use]
+    pub const fn subjective_billing(&self) -> &SubjectiveBillingEngine {
+        &self.subjective_billing
+    }
+
+    /// Clears the pending bills of the transactions a block included and prunes decayed
+    /// accounts, as a [`SavannaChainController`] does for each block it applies.
+    pub fn on_block_committed(
+        &mut self,
+        included_trx_ids: &[Checksum256],
+        block_num: u32,
+        block_time_us: i64,
+    ) {
+        self.subjective_billing
+            .on_block_committed(included_trx_ids, block_num, block_time_us);
+    }
+
+    /// Hands the subjective billing engine to the controller that takes over at the Savanna
+    /// switch, so accounts keep what they were billed.
+    #[must_use]
+    pub fn into_subjective_billing(self) -> SubjectiveBillingEngine {
+        self.subjective_billing
+    }
 }
 
 fn features_for_block(
@@ -3964,7 +4129,88 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
     ) -> Result<TransactionTrace, ChainError> {
-        let block_num = self.header_state.block_num().saturating_add(1);
+        SpeculativeTrxEnv {
+            spec: &self.spec,
+            system_accounts: self.system_accounts,
+            chain_id: self.chain_id,
+            features: &self.features,
+            head_block_num: self.header_state.block_num(),
+            head_slot: self.header_state.timestamp(),
+            active_producers: &self
+                .header_state
+                .active_proposer_policy()
+                .proposer_schedule
+                .producers,
+            last_proposed_producers: &self
+                .header_state
+                .last_proposed_proposer_policy()
+                .proposer_schedule
+                .producers,
+            next_proposer_version: self
+                .header_state
+                .last_proposed_proposer_policy()
+                .proposer_schedule
+                .version
+                .saturating_add(1),
+            legacy_producer_proposals: None,
+            native_action_registry: &self.native_action_registry,
+            action_admission_registry: &self.action_admission_registry,
+            contracts_console: self.contracts_console,
+            validation_deadline_us: self.validation_deadline_us,
+            max_speculative_transaction_time_us: self.max_speculative_transaction_time_us,
+            read_only_max_transaction_time_us: self.read_only_max_transaction_time_us,
+            filter_lists: &self.filter_lists,
+            resource_greylist: &self.resource_greylist,
+            subjective_billing: &mut self.subjective_billing,
+            wasm_cache: &mut self.wasm_cache,
+        }
+        .run(&mut self.state, packed_trx, pre_recovered, opts)
+    }
+}
+
+/// Everything a speculative transaction reads besides the chain state it runs on: the head
+/// it extends, the producer schedules `set_proposed_producers` compares against, the
+/// execution registries and caches, and the node's local policy. A Savanna controller fills
+/// it from its header state; a legacy DPoS follower from its replay head
+/// ([`LegacyBlockExecutor::push_transaction_speculative`]).
+struct SpeculativeTrxEnv<'a> {
+    spec: &'a ChainSpec,
+    system_accounts: SystemAccounts,
+    chain_id: Checksum256,
+    features: &'a FeatureSet,
+    /// Block number and slot of the head the pending block extends.
+    head_block_num: u32,
+    head_slot: BlockSlot,
+    active_producers: &'a [ProducerAuthority],
+    last_proposed_producers: &'a [ProducerAuthority],
+    next_proposer_version: u32,
+    /// `None` on a Savanna head. On a legacy DPoS head, whether IF genesis has been applied
+    /// (legacy producer proposals are then refused), as in block replay.
+    legacy_producer_proposals: Option<bool>,
+    native_action_registry: &'a NativeActionRegistry,
+    action_admission_registry: &'a ActionAdmissionRegistry,
+    contracts_console: bool,
+    validation_deadline_us: u64,
+    max_speculative_transaction_time_us: u64,
+    read_only_max_transaction_time_us: u64,
+    filter_lists: &'a TransactionFilterLists,
+    resource_greylist: &'a ResourceGreylist,
+    subjective_billing: &'a mut SubjectiveBillingEngine,
+    wasm_cache: &'a mut PreparedCache,
+}
+
+impl SpeculativeTrxEnv<'_> {
+    /// Executes `packed_trx` on top of `state`'s head inside a block session and a
+    /// transaction session of its own. Both are rolled back before this returns, on every
+    /// path, so no write of the transaction reaches `state`.
+    fn run<B: FinalizedBackend>(
+        self,
+        state: &mut ChainState<B>,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError> {
+        let block_num = self.head_block_num.saturating_add(1);
         self.action_admission_registry
             .verify_dispatch_allowed_for_spec_at(
                 self.spec.extensions.profile.as_str(),
@@ -3989,7 +4235,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let read_only = opts.read_only;
         let dry_run = !read_only && opts.dry_run;
-        let pending_slot = BlockSlot::new(self.header_state.timestamp().as_u32().saturating_add(1));
+        let pending_slot = BlockSlot::new(self.head_slot.as_u32().saturating_add(1));
         let pending_block_time_us = self
             .spec
             .timing
@@ -3999,29 +4245,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 reason: format!("slot_to_timestamp_us conversion failed: {e}"),
             })?;
 
-        let active_producers = &self
-            .header_state
-            .active_proposer_policy()
-            .proposer_schedule
-            .producers;
-        let last_proposed_producers = &self
-            .header_state
-            .last_proposed_proposer_policy()
-            .proposer_schedule
-            .producers;
-        let next_proposer_version = self
-            .header_state
-            .last_proposed_proposer_policy()
-            .proposer_schedule
-            .version
-            .saturating_add(1);
+        let active_producers = self.active_producers;
+        let last_proposed_producers = self.last_proposed_producers;
+        let next_proposer_version = self.next_proposer_version;
 
         let tx_start = Instant::now();
-        let mut blk = self.state.open_block_session()?;
+        let mut blk = state.open_block_session()?;
         let mut tx_session = blk.begin_transaction()?;
 
         let matched_pre =
-            pre_recovered.filter(|pre| pre.matches(&self.chain_id, &self.spec, packed_trx));
+            pre_recovered.filter(|pre| pre.matches(&self.chain_id, self.spec, packed_trx));
         let sync_unpacked = if matched_pre.is_none() {
             let trx =
                 packed_trx
@@ -4154,7 +4387,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             // Enforce local-policy Spring filter lists on speculative signed transactions
             // (never applied to read-only transactions, peer blocks, fork switches, or replay).
             if !self.filter_lists.is_empty() {
-                check_transaction_top_level_filters(&self.filter_lists, trx, block_num)?;
+                check_transaction_top_level_filters(self.filter_lists, trx, block_num)?;
             }
 
             let lookup = StatePermissionLookup(&tx_session);
@@ -4172,7 +4405,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     context_free_data,
                     false,
                     cfg.max_authority_depth,
-                    &self.spec,
+                    self.spec,
                     block_num,
                 )?;
                 &sync_recovered_keys
@@ -4252,9 +4485,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     pending_slot.as_u32(),
                     block_num,
                     &BTreeMap::new(),
-                    Some(&self.resource_greylist),
+                    Some(self.resource_greylist),
                     (!dry_run).then_some(SubjectiveCpuQuery {
-                        engine: &self.subjective_billing,
+                        engine: self.subjective_billing,
                         lane,
                         now_us: pending_block_time_us,
                         exclude_trx_id: None,
@@ -4376,12 +4609,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         };
 
         let mut exec_env = BlockExecEnv::new(
-            &self.spec,
+            self.spec,
             self.system_accounts,
-            &self.features,
+            self.features,
             rule_flags,
-            &self.native_action_registry,
-            &self.action_admission_registry,
+            self.native_action_registry,
+            self.action_admission_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -4392,9 +4625,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             tx_budget_us,
             true,
         );
+        // On a legacy DPoS head `set_proposed_producers` follows the legacy rules, as block
+        // replay does (`LegacyBlockExecutor::execute`).
+        exec_env.legacy_producer_proposals =
+            self.legacy_producer_proposals.map(std::cell::Cell::new);
         if !read_only {
             exec_env =
-                exec_env.with_local_policy(Some(&self.filter_lists), Some(&self.resource_greylist));
+                exec_env.with_local_policy(Some(self.filter_lists), Some(self.resource_greylist));
         }
         let tx_deadline = TxDeadline::from_budget_with_cancel(
             tx_start,
@@ -4415,7 +4652,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let exec_res = execute_transaction_body(
             &mut tx_session,
-            &mut self.wasm_cache,
+            self.wasm_cache,
             &exec_env,
             trx,
             context_free_data,
@@ -4500,7 +4737,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         drop(blk);
         Ok(trace)
     }
+}
 
+impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Returns cumulative WASM prepared-module cache statistics for monitoring/profiling.
     #[must_use]
     pub fn wasm_cache_stats(&self) -> WasmCacheStats {

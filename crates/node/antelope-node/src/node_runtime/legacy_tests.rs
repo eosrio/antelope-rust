@@ -1,5 +1,8 @@
 use super::legacy_follower::LegacyFollower;
-use super::prr050_prr051_p2p_tests::{accept_fake_peer, expect_sync_request, send_block};
+use super::prr047_p2p_tests::connect_peer;
+use super::prr050_prr051_p2p_tests::{
+    FAKE_IO, accept_fake_peer, expect_sync_request, read_msg, send_block, write_payload,
+};
 use super::prr052_prr078_runtime_tests::test_config;
 use super::*;
 use crate::genesis::{
@@ -1825,8 +1828,8 @@ async fn post_chain_api(
 /// Before the Savanna switch the chain writer serves no chain-state reads, so a `head` mode
 /// node reads them from the last irreversible block instead of answering 503. `get_info`
 /// keeps reporting the writer's head, `get_producer_schedule` reports the legacy schedule and
-/// `get_finalizer_info` is empty, as in Spring before Savanna. Transactions and
-/// `get_required_keys` stay on the writer (503). After the switch, reads come from head.
+/// `get_finalizer_info` is empty, as in Spring before Savanna. `get_required_keys` is answered
+/// on the writer's head, as transactions are. After the switch, reads come from head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -1918,7 +1921,7 @@ async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Re
         serde_json::json!({ "transaction": {}, "available_keys": [] }),
     )
     .await?;
-    assert_eq!(status, 503, "{keys}");
+    assert_eq!(status, 200, "{keys}");
 
     for block in &blocks[60..] {
         node.apply_raw_block(block.to_fc_bytes()?).await?;
@@ -2006,6 +2009,705 @@ async fn legacy_irreversible_mode_starts_and_reads_finalized_state() -> Result<(
         finalizers["active_finalizer_policy"].is_null(),
         "{finalizers}"
     );
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Transactions before the Savanna switch
+// ---------------------------------------------------------------------------
+
+/// A signed transaction with one `eosio::newaccount` action per name in `names`, bound to
+/// block `tapos` and expiring `expires_in_sec` after it (negative: already expired). `owner`
+/// is the key the new accounts get; `signer` signs for `eosio@active`.
+pub(super) fn newaccount_trx(
+    chain_id: Checksum256,
+    timing: &TimingSpec,
+    tapos: &BlockHeader,
+    owner: &antelope_crypto::PrivateKey,
+    signer: &antelope_crypto::PrivateKey,
+    names: &[&str],
+    expires_in_sec: i64,
+) -> Result<PackedTransaction> {
+    let eosio = Name::from_str("eosio")?;
+    let authority = antelope_chain::Authority {
+        threshold: 1,
+        keys: vec![antelope_primitives::KeyWeight {
+            key: owner.public_key(),
+            weight: 1,
+        }],
+        accounts: Vec::new(),
+        waits: Vec::new(),
+    };
+    let mut actions = Vec::new();
+    for name in names {
+        let mut data = eosio.to_fc_bytes()?;
+        data.extend(Name::from_str(name)?.to_fc_bytes()?);
+        data.extend(authority.to_fc_bytes()?);
+        data.extend(authority.to_fc_bytes()?);
+        actions.push(antelope_primitives::Action {
+            account: eosio,
+            name: Name::from_str("newaccount")?,
+            authorization: vec![antelope_primitives::PermissionLevel {
+                actor: eosio,
+                permission: Name::from_str("active")?,
+            }],
+            data,
+        });
+    }
+    let tapos_id = tapos.block_id()?;
+    let tapos_sec = timing.slot_to_timestamp_us(tapos.timestamp)? / 1_000_000;
+    let trx = antelope_primitives::Transaction {
+        header: antelope_primitives::TransactionHeader {
+            expiration: u32::try_from(tapos_sec + expires_in_sec)?,
+            ref_block_num: tapos.block_num() as u16,
+            ref_block_prefix: u32::from_le_bytes(tapos_id.as_bytes()[8..12].try_into()?),
+            max_net_usage_words: antelope_primitives::VarUint32(0),
+            max_cpu_usage_ms: 0,
+            delay_sec: antelope_primitives::VarUint32(0),
+        },
+        context_free_actions: Vec::new(),
+        actions,
+        transaction_extensions: Vec::new(),
+    };
+    let signature = signer.sign_digest(&trx.sig_digest(&chain_id, &[])?)?;
+    Ok(PackedTransaction::from_signed_transaction(
+        &antelope_primitives::SignedTransaction {
+            transaction: trx,
+            signatures: vec![signature],
+            context_free_data: Vec::new(),
+        },
+        antelope_primitives::CompressionType::None,
+    )?)
+}
+
+/// A legacy DPoS chain started from a genesis whose key the test holds, so that it can sign
+/// transactions as `eosio`. `eosio` signs every block.
+struct OwnChain {
+    key: antelope_crypto::PrivateKey,
+    spec: ChainSpec,
+    genesis_json: String,
+    parent: BlockHeader,
+    /// Ids of every block so far: the leaves of the block-id Merkle tree.
+    history: Vec<Checksum256>,
+    pending_schedule_hash: Checksum256,
+    /// Actions executed so far besides one `onblock` per block.
+    user_actions: u64,
+}
+
+impl OwnChain {
+    fn new() -> Result<Self> {
+        let key = antelope_crypto::PrivateKey::from_k1_bytes([7; 32])?;
+        let mut spec =
+            ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+        let spring = crate::block_log_spring::SpringGenesisState {
+            initial_timestamp_us: 1_735_689_600_000_000,
+            initial_key: key.public_key(),
+            initial_configuration: Default::default(),
+        };
+        spec.network.chain_id = spring.compute_chain_id()?;
+        let genesis_json = serde_json::json!({
+            "initial_timestamp": "2025-01-01T00:00:00.000",
+            "initial_key": antelope_crypto::format_ecdsa_public_key(&spring.initial_key)?,
+            "initial_configuration": {}
+        })
+        .to_string();
+        let genesis = resolve_legacy_spring_genesis(&genesis_json, &spec, None)?;
+        Ok(Self {
+            key,
+            spec,
+            genesis_json,
+            parent: genesis.header,
+            history: vec![genesis.genesis_block_id],
+            pending_schedule_hash: genesis.pending_schedule_hash,
+            user_actions: 0,
+        })
+    }
+
+    fn chain_id(&self) -> Checksum256 {
+        self.spec.network.chain_id
+    }
+
+    /// Starts a node on this chain's genesis with the chain API and a P2P listener.
+    async fn start_node(
+        &self,
+        root: &Path,
+        customize: impl FnOnce(&mut NodeRuntimeConfig),
+    ) -> Result<NodeRuntimeHandle> {
+        fs::create_dir_all(root)?;
+        let genesis_json = root.join("genesis.json");
+        fs::write(&genesis_json, &self.genesis_json)?;
+        let mut cfg = test_config(root.join("node"), ReplayBackendKind::Mdbx);
+        cfg.spec = self.spec.clone();
+        cfg.chain_id = self.chain_id();
+        cfg.snapshot = None;
+        cfg.genesis_json = Some(genesis_json);
+        cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
+        cfg.http_listen = Some("127.0.0.1:0".parse()?);
+        customize(&mut cfg);
+        NodeRuntime::start_with_producer_and_storage(
+            cfg,
+            ProducerNodeConfig::default(),
+            NodeStorageConfig::default(),
+        )
+        .await
+    }
+
+    /// The next block on `self.parent`, `slots` after it, carrying `trxs`: each a transaction
+    /// of one `eosio` action with the receipt header its speculative trace reported.
+    fn block_with(
+        &mut self,
+        slots: u32,
+        trxs: &[(
+            &PackedTransaction,
+            antelope_primitives::TransactionReceiptHeader,
+        )],
+    ) -> Result<SignedBlock> {
+        use antelope_crypto::{LegacyMerkle, MerkleTree, sha256_pair};
+        let eosio = antelope_chain::EOSIO_ACCOUNT;
+        let previous = self.parent.block_id()?;
+        let onblock = antelope_chain::build_onblock_transaction(&self.parent, false, 0, &previous)?;
+        let first_sequence = self.history.len() as u64 + self.user_actions;
+        let mut receipt_digests = Vec::new();
+        let mut transactions = Vec::new();
+        let user_actions = trxs
+            .iter()
+            .map(|(packed, _)| Ok(packed.unpack_transaction()?.actions))
+            .collect::<Result<Vec<_>>>()?;
+        let actions = onblock.actions.iter().chain(user_actions.iter().flatten());
+        for (sequence, action) in (first_sequence..).zip(actions) {
+            receipt_digests.push(
+                antelope_primitives::ActionReceipt {
+                    receiver: eosio,
+                    act_digest: action.digest_legacy()?,
+                    global_sequence: sequence,
+                    recv_sequence: sequence,
+                    auth_sequence: [(eosio, sequence)].into(),
+                    code_sequence: antelope_primitives::VarUint32(0),
+                    abi_sequence: antelope_primitives::VarUint32(0),
+                }
+                .digest_legacy()?,
+            );
+        }
+        for (packed, header) in trxs {
+            transactions.push(antelope_primitives::TransactionReceipt {
+                header: *header,
+                trx: antelope_primitives::TransactionReceiptTrx::Packed(Box::new(
+                    (*packed).clone(),
+                )),
+            });
+        }
+        let mut block = SignedBlock {
+            signed_header: antelope_primitives::SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(self.parent.timestamp.as_u32() + slots),
+                    producer: eosio,
+                    previous,
+                    confirmed: 0,
+                    action_mroot: LegacyMerkle.root(&receipt_digests),
+                    ..Default::default()
+                },
+                producer_signature: WireSignature::K1([0; 65]),
+            },
+            transactions,
+            block_extensions: Vec::new(),
+        };
+        block.signed_header.header.transaction_mroot = block.compute_transaction_mroot()?;
+        let header = &block.signed_header.header;
+        let digest = sha256_pair(
+            &sha256_pair(&header.digest()?, &LegacyMerkle.root(&self.history)),
+            &self.pending_schedule_hash,
+        );
+        block.signed_header.producer_signature = self.key.sign_digest(&digest)?;
+        self.user_actions += user_actions.iter().map(Vec::len).sum::<usize>() as u64;
+        self.history.push(header.block_id()?);
+        self.parent = header.clone();
+        Ok(block)
+    }
+
+    /// The next empty block, one slot after `self.parent`.
+    fn block(&mut self) -> Result<SignedBlock> {
+        self.block_with(1, &[])
+    }
+
+    /// Applies `count` new empty blocks to every node in `nodes`.
+    async fn advance(&mut self, nodes: &[&NodeRuntimeHandle], count: usize) -> Result<()> {
+        for _ in 0..count {
+            let raw = self.block()?.to_fc_bytes()?;
+            for node in nodes {
+                node.apply_raw_block(raw.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A transaction creating `names`, valid at the chain's head, signed by the genesis key.
+    fn trx(&self, names: &[&str]) -> Result<PackedTransaction> {
+        newaccount_trx(
+            self.chain_id(),
+            &self.spec.timing,
+            &self.parent,
+            &self.key,
+            &self.key,
+            names,
+            30,
+        )
+    }
+
+    /// As [`Self::trx`], signed by a key that authorizes nothing.
+    fn unauthorized_trx(&self, names: &[&str]) -> Result<PackedTransaction> {
+        let stranger = antelope_crypto::PrivateKey::from_k1_bytes([9; 32])?;
+        newaccount_trx(
+            self.chain_id(),
+            &self.spec.timing,
+            &self.parent,
+            &self.key,
+            &stranger,
+            names,
+            30,
+        )
+    }
+
+    /// As [`Self::trx`], already expired at the chain's head.
+    fn expired_trx(&self, names: &[&str]) -> Result<PackedTransaction> {
+        newaccount_trx(
+            self.chain_id(),
+            &self.spec.timing,
+            &self.parent,
+            &self.key,
+            &self.key,
+            names,
+            -1,
+        )
+    }
+}
+
+/// The JSON body of a `packed_transaction` for the chain API.
+fn packed_json(packed: &PackedTransaction) -> Result<serde_json::Value> {
+    let signatures = packed
+        .signatures
+        .iter()
+        .map(|sig| crate::http_api::format_wire_signature(sig).map_err(|e| anyhow!("{e:?}")))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "signatures": signatures,
+        "compression": "none",
+        "packed_context_free_data": "",
+        "packed_trx": hex::encode(&packed.packed_trx),
+    }))
+}
+
+fn trx_id(packed: &PackedTransaction) -> Result<String> {
+    Ok(packed.unpack_transaction()?.id()?.to_string())
+}
+
+/// The `packed_transaction` net message carrying `packed`.
+fn trx_frame(packed: &PackedTransaction) -> Result<Vec<u8>> {
+    let mut payload = vec![8u8];
+    payload.extend(packed.to_fc_bytes()?);
+    Ok(payload)
+}
+
+/// The size of the next transaction the node relays to `peer`, or `None` when it relays
+/// none within `wait`.
+async fn next_relayed_trx(peer: &mut tokio::net::TcpStream, wait: Duration) -> Option<usize> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match read_msg(peer, left).await {
+            Some(crate::p2p::NetMessage::PackedTransaction { raw_len }) => return Some(raw_len),
+            Some(_) => {}
+            None => return None,
+        }
+    }
+}
+
+/// The Spring error code of a failed chain API call.
+fn error_code(body: &serde_json::Value) -> u64 {
+    body["error"]["code"].as_u64().unwrap_or(0)
+}
+
+/// SHA-256 of a snapshot of the node's head state.
+async fn head_state_digest(node: &NodeRuntimeHandle, path: PathBuf) -> Result<Checksum256> {
+    Ok(node
+        .writer
+        .export_snapshot(Some(path))
+        .await?
+        .uncompressed_sha256)
+}
+
+/// Before the Savanna switch the node runs HTTP transactions on its head, as Spring does:
+/// the caller gets the trace or Spring's error, and an accepted transaction is relayed to
+/// peers once. `compute_transaction` neither queues nor relays, and `get_required_keys`
+/// answers. A second node applies the same blocks without any transaction: both end with
+/// the same head state, so nothing a transaction wrote reached block application.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_http_transactions_run_on_head_and_relay_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let node = chain.start_node(&tmp.path().join("busy"), |_| {}).await?;
+    let quiet = chain.start_node(&tmp.path().join("quiet"), |_| {}).await?;
+    chain.advance(&[&node, &quiet], 4).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain.chain_id(), 0x91).await;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let short = Duration::from_millis(300);
+
+    let first = chain.trx(&["dave"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&first)?).await?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["transaction_id"], trx_id(&first)?, "{body}");
+    let trace = &body["processed"];
+    assert_eq!(trace["receipt"]["status"], "executed", "{body}");
+    assert_eq!(
+        trace["block_num"],
+        chain.parent.block_num() + 1,
+        "runs in the pending block: {body}"
+    );
+    assert_eq!(trace["action_traces"][0]["act"]["name"], "newaccount");
+    assert_eq!(node.mempool_len().await?, 1);
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(first.to_fc_bytes()?.len()),
+        "an accepted transaction is relayed"
+    );
+
+    // A duplicate, a transaction nobody authorized and an expired one get Spring's errors.
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&first)?).await?;
+    assert_eq!((status, error_code(&body)), (409, 3_040_008), "{body}");
+    let unauthorized = chain.unauthorized_trx(&["erin"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "push_transaction",
+        packed_json(&unauthorized)?,
+    )
+    .await?;
+    assert_eq!((status, error_code(&body)), (500, 3_090_003), "{body}");
+    let expired = chain.expired_trx(&["frank"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&expired)?).await?;
+    assert_eq!((status, error_code(&body)), (500, 3_040_005), "{body}");
+
+    // `compute_transaction` returns the trace of a transaction it neither queues nor relays.
+    let dry = chain.trx(&["grace"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "compute_transaction",
+        serde_json::json!({ "transaction": packed_json(&dry)? }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["transaction_id"], trx_id(&dry)?, "{body}");
+    assert_eq!(node.mempool_len().await?, 1, "only the first is queued");
+
+    let genesis_key = crate::http_api::format_wire_public_key(&chain.key.public_key())
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "get_required_keys",
+        serde_json::json!({
+            "transaction": {
+                "expiration": "2025-01-01T00:10:00",
+                "ref_block_num": 0,
+                "ref_block_prefix": 0,
+                "actions": [{
+                    "account": "eosio",
+                    "name": "newaccount",
+                    "authorization": [{ "actor": "eosio", "permission": "active" }],
+                    "data": ""
+                }]
+            },
+            "available_keys": [genesis_key]
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["required_keys"],
+        serde_json::json!([genesis_key]),
+        "{body}"
+    );
+
+    // The next transaction the peer receives is the second accepted one: nothing above
+    // was relayed, and the first was relayed once.
+    let second = chain.trx(&["heidi", "ivan"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "push_transaction", packed_json(&second)?).await?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(second.to_fc_bytes()?.len())
+    );
+    assert_eq!(next_relayed_trx(&mut peer, short).await, None);
+    assert_eq!(node.mempool_len().await?, 2);
+
+    // Blocks keep applying on the state their parent left, on both nodes alike.
+    chain.advance(&[&node, &quiet], 3).await?;
+    assert_eq!(
+        node.head_state().await?.block_id,
+        quiet.head_state().await?.block_id
+    );
+    assert_eq!(
+        head_state_digest(&node, tmp.path().join("busy.bin")).await?,
+        head_state_digest(&quiet, tmp.path().join("quiet.bin")).await?,
+        "transactions pending on one node changed how its blocks applied"
+    );
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "get_account",
+        serde_json::json!({ "account_name": "dave" }),
+    )
+    .await?;
+    assert_ne!(status, 200, "the account exists only in a block: {body}");
+
+    drop(peer);
+    for node in [node, quiet] {
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
+    Ok(())
+}
+
+/// A transaction gossiped by a peer before the Savanna switch is run on the head and
+/// relayed to the other peers when it is newly accepted. A duplicate, a transaction nobody
+/// authorized and an expired one are not relayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_p2p_transactions_run_on_head_and_relay_onward() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let node = chain.start_node(tmp.path(), |_| {}).await?;
+    chain.advance(&[&node], 4).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let addr = node.p2p_local_addr().unwrap();
+    let (mut sender, _) = connect_peer(addr, chain.chain_id(), 0x91).await;
+    let (mut listener, _) = connect_peer(addr, chain.chain_id(), 0x92).await;
+    let short = Duration::from_millis(300);
+
+    let first = chain.trx(&["dave"])?;
+    write_payload(&mut sender, &trx_frame(&first)?).await?;
+    assert_eq!(
+        next_relayed_trx(&mut listener, FAKE_IO).await,
+        Some(first.to_fc_bytes()?.len()),
+        "a newly accepted transaction is relayed onward"
+    );
+    assert_eq!(node.mempool_len().await?, 1);
+
+    for refused in [
+        first.clone(),
+        chain.unauthorized_trx(&["erin"])?,
+        chain.expired_trx(&["frank"])?,
+    ] {
+        write_payload(&mut sender, &trx_frame(&refused)?).await?;
+    }
+    let second = chain.trx(&["heidi", "ivan"])?;
+    write_payload(&mut sender, &trx_frame(&second)?).await?;
+    assert_eq!(
+        next_relayed_trx(&mut listener, FAKE_IO).await,
+        Some(second.to_fc_bytes()?.len()),
+        "the next relayed transaction is the next accepted one"
+    );
+    assert_eq!(next_relayed_trx(&mut listener, short).await, None);
+    assert_eq!(
+        next_relayed_trx(&mut sender, short).await,
+        None,
+        "a transaction is not sent back to the peer it came from"
+    );
+    assert_eq!(node.mempool_len().await?, 2);
+
+    drop((sender, listener));
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// The per-host budget for gossiped transactions that fail applies before the Savanna
+/// switch as after it: the first failure uses the budget up and the host's further
+/// transactions are dropped without being executed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_p2p_failing_transactions_use_up_their_host_budget() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let node = chain
+        .start_node(tmp.path(), |cfg| {
+            cfg.p2p_inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+                // The test peer is on loopback, which is exempt by default.
+                limit_loopback: true,
+                failed_trx_burst: Duration::from_micros(1),
+                // The slowest refill, so that nothing returns during the test.
+                failed_trx_refill_per_sec: Duration::from_micros(1),
+                ..Default::default()
+            };
+        })
+        .await?;
+    chain.advance(&[&node], 4).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain.chain_id(), 0x91).await;
+
+    const SENT: u64 = 6;
+    for name in ["erin", "frank", "grace", "heidi", "ivan", "judy"] {
+        write_payload(&mut peer, &trx_frame(&chain.unauthorized_trx(&[name])?)?).await?;
+    }
+    let registry = node.peer_registry();
+    let dropped = tokio::time::timeout(FAKE_IO, async {
+        loop {
+            let dropped = registry.stats().inbound_trx_dropped_failure_budget;
+            if dropped >= SENT - 1 {
+                return dropped;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("failing transactions were not charged to their host")?;
+    assert_eq!(
+        dropped,
+        SENT - 1,
+        "the first is executed and fails, the rest are dropped"
+    );
+    assert_eq!(node.mempool_len().await?, 0);
+
+    drop(peer);
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// The pool follows the selected branch as the Savanna writer's does: a transaction leaves
+/// it when a block includes it and stays a known duplicate, and it returns to the pool when
+/// a fork switch drops that block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_pool_follows_included_and_dropped_blocks() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let node = chain.start_node(tmp.path(), |_| {}).await?;
+    chain.advance(&[&node], 4).await?;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    let trx = chain.trx(&["dave"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&trx)?).await?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(node.mempool_len().await?, 1);
+    let receipt = &body["processed"]["receipt"];
+    let header = antelope_primitives::TransactionReceiptHeader {
+        status: antelope_primitives::TransactionStatus::Executed,
+        cpu_usage_us: u32::try_from(receipt["cpu_usage_us"].as_u64().context("cpu")?)?,
+        net_usage_words: antelope_primitives::VarUint32(u32::try_from(
+            receipt["net_usage_words"].as_u64().context("net")?,
+        )?),
+    };
+
+    // Two blocks on the same parent: one with the transaction, and a later empty one.
+    let mut fork = OwnChain {
+        key: antelope_crypto::PrivateKey::from_k1_bytes([7; 32])?,
+        spec: chain.spec.clone(),
+        genesis_json: chain.genesis_json.clone(),
+        parent: chain.parent.clone(),
+        history: chain.history.clone(),
+        pending_schedule_hash: chain.pending_schedule_hash,
+        user_actions: chain.user_actions,
+    };
+    let with_trx = chain.block_with(1, &[(&trx, header)])?;
+    node.apply_raw_block(with_trx.to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_id, with_trx.block_id()?);
+    assert_eq!(node.mempool_len().await?, 0, "the block included it");
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&trx)?).await?;
+    assert_eq!(
+        (status, error_code(&body)),
+        (409, 3_040_008),
+        "an included transaction stays a duplicate: {body}"
+    );
+
+    // The other branch grows longer: the block with the transaction is dropped.
+    let side = fork.block_with(2, &[])?;
+    node.apply_raw_block(side.to_fc_bytes()?).await?;
+    let tip = fork.block()?;
+    node.apply_raw_block(tip.to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_id, tip.block_id()?);
+    assert_eq!(
+        node.mempool_len().await?,
+        1,
+        "the transaction of the dropped block is pending again"
+    );
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// A transaction the chain refuses gets the same Spring error on both sides of the Savanna
+/// switch: the legacy loop and the Savanna writer answer through the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_transaction_errors_match_across_the_savanna_switch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let (chain_id, timing) = (cfg.chain_id, cfg.spec.timing);
+    let node = NodeRuntime::start_with_producer_and_storage(
+        cfg,
+        ProducerNodeConfig::default(),
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+    // Nobody holds this chain's keys here: the transaction is well formed and unauthorized.
+    let stranger = antelope_crypto::PrivateKey::from_k1_bytes([9; 32])?;
+    let unauthorized = |head: &SignedBlock| {
+        newaccount_trx(
+            chain_id,
+            &timing,
+            &head.signed_header.header,
+            &stranger,
+            &stranger,
+            &["dave"],
+            30,
+        )
+    };
+
+    for block in &blocks[1..60] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let (status, before) = post_chain_api(
+        &client,
+        &base,
+        "send_transaction",
+        packed_json(&unauthorized(&blocks[59])?)?,
+    )
+    .await?;
+    assert_eq!((status, error_code(&before)), (500, 3_090_003), "{before}");
+
+    for block in &blocks[60..] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(
+        node.writer.savanna_head().is_some(),
+        "crossed the Savanna switch"
+    );
+    let (status, after) = post_chain_api(
+        &client,
+        &base,
+        "send_transaction",
+        packed_json(&unauthorized(blocks.last().unwrap())?)?,
+    )
+    .await?;
+    assert_eq!((status, error_code(&after)), (500, 3_090_003), "{after}");
+    assert_eq!(before["error"]["name"], after["error"]["name"]);
 
     node.shutdown();
     node.wait_stopped().await?;
