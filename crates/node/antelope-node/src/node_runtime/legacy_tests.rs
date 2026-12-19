@@ -3198,9 +3198,17 @@ fn legacy_joined_block_trx_ids_match_block_receipts() -> Result<()> {
         tx_access_records: Vec::new(),
     };
     assert_eq!(
-        super::legacy_follower::included_trx_ids(&block, &traces),
+        super::legacy_follower::included_trx_ids(&block, &traces).unwrap(),
         vec![deferred],
         "an ID receipt must use the block's ID, not the onerror trace ID"
+    );
+    // A block whose traces do not match its receipts in number is refused, not truncated.
+    traces.transaction_traces.clear();
+    let mismatch = super::legacy_follower::included_trx_ids(&block, &traces)
+        .expect_err("missing trace for a receipt must be refused");
+    assert!(
+        mismatch.to_string().contains("1 receipts"),
+        "unexpected error: {mismatch}"
     );
     let key = antelope_crypto::PrivateKey::from_k1_bytes([7; 32])?;
     let packed = newaccount_trx(
@@ -3217,7 +3225,7 @@ fn legacy_joined_block_trx_ids_match_block_receipts() -> Result<()> {
     block.transactions[0].trx =
         antelope_primitives::TransactionReceiptTrx::Packed(Box::new(packed));
     assert_eq!(
-        super::legacy_follower::included_trx_ids(&block, &traces),
+        super::legacy_follower::included_trx_ids(&block, &traces).unwrap(),
         vec![packed_id],
         "a packed receipt must use the ID its trace carries"
     );
