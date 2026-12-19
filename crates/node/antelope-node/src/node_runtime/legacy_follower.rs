@@ -1494,9 +1494,9 @@ mod tests {
         LegacyMerkle, MerkleTree, PrivateKey, format_ecdsa_public_key, sha256, sha256_pair,
     };
     use antelope_primitives::{
-        ActionReceipt, BlockSlot, Extension, FinalityExtension, LegacyProducerKey,
-        LegacyProducerSchedule, SignedBlockHeader, TransactionReceipt, TransactionReceiptTrx,
-        VarUint32,
+        Action, ActionReceipt, BlockSlot, Extension, FinalityExtension, LegacyProducerKey,
+        LegacyProducerSchedule, Name, PermissionLevel, SignedBlockHeader, TransactionReceipt,
+        TransactionReceiptHeader, TransactionReceiptTrx, VarUint32,
     };
     use antelope_state::{MemBackend, ReversibleLimits, types as storage};
     use antelope_wasm_frontend::WasmConfig;
@@ -1504,6 +1504,7 @@ mod tests {
     use super::*;
     use crate::block_log_spring::SpringGenesisState;
     use crate::genesis::{resolve_legacy_spring_genesis, seed_legacy_genesis_chain_state};
+    use crate::node_runtime::legacy_tests::{newaccount_actions, signed_trx};
 
     type Follower = LegacyFollower<Arc<MemBackend>>;
 
@@ -1517,6 +1518,8 @@ mod tests {
         history: Vec<Checksum256>,
         parent: BlockHeader,
         round: u32,
+        /// Actions executed so far besides one `onblock` per block.
+        user_actions: u64,
     }
 
     impl Branch {
@@ -1534,9 +1537,26 @@ mod tests {
         }
 
         fn next(&mut self, slot: u32, confirmed: u16) -> Result<SignedBlock> {
+            self.next_with(slot, confirmed, &[], &[])
+        }
+
+        /// The global sequence of the first action after `onblock` in the next block.
+        fn next_user_sequence(&self) -> u64 {
+            self.history.len() as u64 + self.user_actions + 1
+        }
+
+        /// As [`Self::next`], carrying `trxs` with the receipt headers their speculative
+        /// traces reported. `receipts` are those of their actions, in execution order.
+        fn next_with(
+            &mut self,
+            slot: u32,
+            confirmed: u16,
+            trxs: &[(&PackedTransaction, TransactionReceiptHeader)],
+            receipts: &[ActionReceipt],
+        ) -> Result<SignedBlock> {
             let previous = self.parent.block_id()?;
             let trx = build_onblock_transaction(&self.parent, false, 0, &previous)?;
-            let sequence = self.history.len() as u64;
+            let sequence = self.history.len() as u64 + self.user_actions;
             let receipt = ActionReceipt {
                 receiver: EOSIO_ACCOUNT,
                 act_digest: trx.actions[0].digest_legacy()?,
@@ -1546,12 +1566,16 @@ mod tests {
                 code_sequence: VarUint32(0),
                 abi_sequence: VarUint32(0),
             };
+            let mut action_digests = vec![receipt.digest_legacy()?];
+            for receipt in receipts {
+                action_digests.push(receipt.digest_legacy()?);
+            }
             let mut header = BlockHeader {
                 timestamp: BlockSlot(slot),
                 producer: EOSIO_ACCOUNT,
                 previous,
                 confirmed,
-                action_mroot: receipt.digest_legacy()?,
+                action_mroot: LegacyMerkle.root(&action_digests),
                 ..Default::default()
             };
             if header.block_num() == 3 {
@@ -1562,7 +1586,21 @@ mod tests {
                 header.producer =
                     self.schedule.producers[(slot / self.round % 3) as usize].producer_name;
             }
-            let block = self.sign(header.clone())?;
+            let mut block = self.sign(header.clone())?;
+            if !trxs.is_empty() {
+                block.transactions = trxs
+                    .iter()
+                    .map(|(packed, header)| TransactionReceipt {
+                        header: *header,
+                        trx: TransactionReceiptTrx::Packed(Box::new((*packed).clone())),
+                    })
+                    .collect();
+                header.transaction_mroot = block.compute_transaction_mroot()?;
+                let transactions = std::mem::take(&mut block.transactions);
+                block = self.sign(header.clone())?;
+                block.transactions = transactions;
+            }
+            self.user_actions += receipts.len() as u64;
             self.history.push(header.block_id()?);
             self.parent = header;
             Ok(block)
@@ -1642,6 +1680,7 @@ mod tests {
                 history: vec![genesis.genesis_block_id],
                 parent: genesis.header,
                 round: spec.timing.blocks_per_round,
+                user_actions: 0,
             };
             let mut executor =
                 LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)?;
@@ -1889,6 +1928,395 @@ mod tests {
         assert_eq!(busy.id(), head);
         assert_eq!(state_digest(&busy, scratch.path())?, digest);
         Ok(())
+    }
+
+    fn name(s: &str) -> Name {
+        s.parse().expect("valid name")
+    }
+
+    /// An action of `account` authorized by the `active` permission of each of `actors`.
+    fn action(account: &str, action: &str, actors: &[&str], data: Vec<u8>) -> Action {
+        Action {
+            account: name(account),
+            name: name(action),
+            authorization: actors
+                .iter()
+                .map(|actor| PermissionLevel {
+                    actor: name(actor),
+                    permission: name("active"),
+                })
+                .collect(),
+            data,
+        }
+    }
+
+    /// The receipt of `action` run by `receiver`, which has had its code set `code_sequence`
+    /// times.
+    fn receipt(
+        action: &Action,
+        receiver: Name,
+        global_sequence: u64,
+        recv_sequence: u64,
+        auth_sequence: &[(Name, u64)],
+        code_sequence: u32,
+    ) -> Result<ActionReceipt> {
+        Ok(ActionReceipt {
+            receiver,
+            act_digest: action.digest_legacy()?,
+            global_sequence,
+            recv_sequence,
+            auth_sequence: auth_sequence.iter().copied().collect(),
+            code_sequence: VarUint32(code_sequence),
+            abi_sequence: VarUint32(0),
+        })
+    }
+
+    /// A contract assembled by hand, as this crate has no WAT parser. `apply` stores one
+    /// 8-byte row under primary key 1, with the receiver as scope, table and payer, and then
+    /// loops forever when the action is `spin`:
+    ///
+    /// ```wat
+    /// (module
+    ///   (import "env" "db_store_i64" (func (param i64 i64 i64 i64 i32 i32) (result i32)))
+    ///   (memory (export "memory") 1)
+    ///   (func (export "apply") (param i64 i64 i64)
+    ///     (drop (call 0 (local.get 0) (local.get 0) (local.get 0)
+    ///                   (i64.const 1) (i32.const 0) (i32.const 8)))
+    ///     (if (i64.eq (local.get 2) (i64.const <spin>))
+    ///       (then (loop (br 0))))))
+    /// ```
+    fn store_then_spin_wasm() -> Vec<u8> {
+        fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+            assert!(body.len() < 0x80, "one-byte LEB128 length");
+            out.push(id);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+        }
+        const I32: u8 = 0x7f;
+        const I64: u8 = 0x7e;
+
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        // Types: 0 = apply, 1 = db_store_i64.
+        section(
+            1,
+            &[
+                2, 0x60, 3, I64, I64, I64, 0, 0x60, 6, I64, I64, I64, I64, I32, I32, 1, I32,
+            ],
+            &mut module,
+        );
+        let mut imports = vec![1, 3];
+        imports.extend_from_slice(b"env");
+        imports.push(12);
+        imports.extend_from_slice(b"db_store_i64");
+        imports.extend_from_slice(&[0, 1]); // a function of type 1
+        section(2, &imports, &mut module);
+        section(3, &[1, 0], &mut module); // function 1 = apply, of type 0
+        section(5, &[1, 0, 1], &mut module); // one page of memory
+        let mut exports = vec![2, 6];
+        exports.extend_from_slice(b"memory");
+        exports.extend_from_slice(&[2, 0, 5]);
+        exports.extend_from_slice(b"apply");
+        exports.extend_from_slice(&[0, 1]);
+        section(7, &exports, &mut module);
+
+        let mut body = vec![
+            0, // no locals
+            0x20, 0, 0x20, 0, 0x20, 0, // scope, table, payer: the receiver
+            0x42, 1, // i64.const 1, the primary key
+            0x41, 0, 0x41, 8, // the first 8 bytes of memory
+            0x10, 0,    // call db_store_i64
+            0x1a, // drop
+            0x20, 2,    // the action name
+            0x42, // i64.const `spin`, as signed LEB128
+        ];
+        let mut spin = name("spin").as_u64() as i64;
+        loop {
+            let byte = (spin & 0x7f) as u8;
+            spin >>= 7;
+            let done = (spin == 0 && byte & 0x40 == 0) || (spin == -1 && byte & 0x40 != 0);
+            body.push(if done { byte } else { byte | 0x80 });
+            if done {
+                break;
+            }
+        }
+        body.extend_from_slice(&[
+            0x51, // i64.eq
+            0x04, 0x40, // if
+            0x03, 0x40, // loop
+            0x0c, 0, // br 0
+            0x0b, 0x0b, 0x0b, // end loop, if, function
+        ]);
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        section(10, &code, &mut module);
+        module
+    }
+
+    /// Two followers that apply the same blocks. Only `busy` runs transactions between them,
+    /// so `quiet` shows how each block applies to a state no transaction ever touched.
+    struct Pair {
+        busy_fixture: Fixture,
+        // Owns the directory the quiet follower writes to.
+        _quiet_fixture: Fixture,
+        busy: Follower,
+        quiet: Follower,
+        branch: Branch,
+        slot: u32,
+        scratch: tempfile::TempDir,
+    }
+
+    impl Pair {
+        fn new() -> Result<Self> {
+            let mut busy_fixture = Fixture::new()?;
+            let mut quiet_fixture = Fixture::new()?;
+            let busy = busy_fixture.open()?;
+            let quiet = quiet_fixture.open()?;
+            let branch = busy_fixture.base.clone();
+            let slot = branch.round;
+            Ok(Self {
+                busy_fixture,
+                _quiet_fixture: quiet_fixture,
+                busy,
+                quiet,
+                branch,
+                slot,
+                scratch: tempfile::tempdir()?,
+            })
+        }
+
+        /// A transaction of `actions` valid at the head, signed by the one key that every
+        /// account of this chain has.
+        fn trx(&self, actions: Vec<Action>) -> Result<PackedTransaction> {
+            let spec = &self.busy_fixture.spec;
+            signed_trx(
+                spec.network.chain_id,
+                &spec.timing,
+                self.busy.head(),
+                &self.branch.key,
+                actions,
+                30,
+            )
+        }
+
+        /// The digest of every row of the busy follower's head state.
+        fn digest(&self) -> Result<Checksum256> {
+            state_digest(&self.busy, self.scratch.path())
+        }
+
+        /// Applies the next block to both followers, carrying `trxs` whose actions have
+        /// `receipts`, and returns the digest of the head state they then share.
+        fn apply(
+            &mut self,
+            trxs: &[(&PackedTransaction, TransactionReceiptHeader)],
+            receipts: &[ActionReceipt],
+        ) -> Result<Checksum256> {
+            let block = self.branch.next_with(self.slot, 0, trxs, receipts)?;
+            self.slot += 1;
+            assert!(reversible(&mut self.busy, &block)?);
+            assert!(reversible(&mut self.quiet, &block)?);
+            assert_eq!(self.busy.id(), self.quiet.id());
+            let digest = self.digest()?;
+            assert_eq!(
+                digest,
+                state_digest(&self.quiet, self.scratch.path())?,
+                "block #{} applied differently after speculative transactions",
+                block.block_num()
+            );
+            Ok(digest)
+        }
+
+        /// A block that creates `dave` and a block that sets its code to
+        /// [`store_then_spin_wasm`].
+        fn deploy(&mut self, policy: &mut SpeculativeTrxPolicy) -> Result<()> {
+            let (eosio, dave) = (EOSIO_ACCOUNT, name("dave"));
+            let wasm = store_then_spin_wasm();
+            let mut data = dave.to_fc_bytes()?;
+            data.extend([0, 0]); // vmtype, vmversion
+            data.extend(VarUint32(wasm.len() as u32).to_fc_bytes()?);
+            data.extend(wasm);
+            let create = newaccount_actions(&self.branch.key, &["dave"])?.remove(0);
+            // `eosio` authorizes this one too: `Branch` counts on its authorization sequence
+            // keeping pace with the global one.
+            let setcode = action("eosio", "setcode", &["dave", "eosio"], data);
+            for (deployed, dave_sequence) in [(create, None), (setcode, Some((dave, 1)))] {
+                let trx = self.trx(vec![deployed.clone()])?;
+                let trace = speculate(&mut self.busy, policy, &trx).expect("valid deployment");
+                let sequence = self.branch.next_user_sequence();
+                let auth_sequence: Vec<_> = dave_sequence
+                    .into_iter()
+                    .chain([(eosio, sequence)])
+                    .collect();
+                let receipts = [receipt(
+                    &deployed,
+                    eosio,
+                    sequence,
+                    sequence,
+                    &auth_sequence,
+                    0,
+                )?];
+                self.apply(&[(&trx, trace.receipt.context("receipt")?)], &receipts)?;
+            }
+            Ok(())
+        }
+
+        /// Runs `dave::store` on the busy follower's head, where it must find no row of an
+        /// earlier run, then applies a block carrying that same transaction to both
+        /// followers. `dave` receives no other action in a block, and no block may follow:
+        /// `Branch` counts on `eosio` receiving every action.
+        fn store_in_block(&mut self, policy: &mut SpeculativeTrxPolicy) -> Result<()> {
+            let (eosio, dave) = (EOSIO_ACCOUNT, name("dave"));
+            let store = action("dave", "store", &["eosio"], Vec::new());
+            let before = self.digest()?;
+            let trx = self.trx(vec![store.clone()])?;
+            let trace = speculate(&mut self.busy, policy, &trx).expect("no row to collide with");
+            assert_eq!(self.digest()?, before);
+            let first = self.branch.next_user_sequence();
+            let receipts = [receipt(&store, dave, first, 1, &[(eosio, first)], 1)?];
+            let stored = self.apply(&[(&trx, trace.receipt.context("receipt")?)], &receipts)?;
+            assert_ne!(stored, before);
+            // In a block the row stays: the same action now collides with it.
+            let again = self.trx(vec![action("dave", "store", &["eosio"], vec![1])])?;
+            speculate(&mut self.busy, policy, &again).expect_err("the block stored the row");
+            assert_eq!(self.digest()?, stored);
+            Ok(())
+        }
+
+        /// The restart replay of the same blocks ends on the same head state.
+        fn restart_agrees(mut self) -> Result<()> {
+            let (head, digest) = (self.busy.id(), self.digest()?);
+            drop(self.busy);
+            let busy = self.busy_fixture.open()?;
+            assert_eq!(busy.id(), head);
+            assert_eq!(state_digest(&busy, self.scratch.path())?, digest);
+            assert!(!self.quiet.failed());
+            Ok(())
+        }
+    }
+
+    /// A transaction whose first action writes and whose second action fails leaves nothing
+    /// behind: not the account the first action created, and not the record of the
+    /// transaction itself, so the block that later carries a transaction creating that
+    /// account applies as on a follower that never ran any.
+    #[test]
+    fn speculative_transaction_that_writes_and_then_fails_is_rolled_back() -> Result<()> {
+        let mut pair = Pair::new()?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        let dave = name("dave").as_u64();
+        let create = newaccount_actions(&pair.branch.key, &["dave"])?;
+        let twice = [create.clone(), create.clone()].concat();
+        let mut included = None;
+
+        for _ in 0..2 {
+            pair.apply(&[], &[])?;
+            let before = pair.digest()?;
+            let failing = pair.trx(twice.clone())?;
+            for _ in 0..2 {
+                let error = speculate(&mut pair.busy, &mut policy, &failing)
+                    .expect_err("the second action creates the same account again");
+                assert!(
+                    error.to_string().contains("account dave already exists"),
+                    "{error}"
+                );
+                assert!(!pair.busy.failed());
+                assert!(pair.busy.state().get_account(dave)?.is_none());
+                assert_eq!(
+                    pair.digest()?,
+                    before,
+                    "a failed transaction changed the head state"
+                );
+            }
+            // The first action alone succeeds: the failed runs left no account behind.
+            let valid = pair.trx(create.clone())?;
+            let trace = speculate(&mut pair.busy, &mut policy, &valid).expect("no account yet");
+            assert_eq!(pair.digest()?, before);
+            included = Some((valid, trace.receipt.context("receipt")?));
+        }
+
+        let (valid, header) = included.context("ran")?;
+        let first = pair.branch.next_user_sequence();
+        let eosio = EOSIO_ACCOUNT;
+        let receipts = [receipt(
+            &create[0],
+            eosio,
+            first,
+            first,
+            &[(eosio, first)],
+            0,
+        )?];
+        pair.apply(&[(&valid, header)], &receipts)?;
+        assert!(pair.busy.state().get_account(dave)?.is_some());
+        assert!(pair.quiet.state().get_account(dave)?.is_some());
+        pair.restart_agrees()
+    }
+
+    /// A transaction that runs a WASM contract which stores a row is rolled back like a
+    /// native one. The row's primary key is fixed, so a second run, and then the block that
+    /// carries the transaction, would collide with a row the first run left behind.
+    #[test]
+    fn speculative_wasm_transaction_that_writes_is_rolled_back() -> Result<()> {
+        let mut pair = Pair::new()?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        pair.deploy(&mut policy)?;
+        let dave = name("dave");
+        let store = action("dave", "store", &["eosio"], Vec::new());
+
+        for _ in 0..2 {
+            let before = pair.digest()?;
+            let trx = pair.trx(vec![store.clone()])?;
+            for _ in 0..2 {
+                let trace = speculate(&mut pair.busy, &mut policy, &trx).expect("contract runs");
+                assert_eq!(
+                    trace.receipt.map(|r| r.status),
+                    Some(antelope_primitives::TransactionStatus::Executed)
+                );
+                assert_eq!(trace.action_traces.len(), 1);
+                assert_eq!(trace.action_traces[0].receiver, dave);
+                assert!(
+                    trace.action_traces[0].account_ram_deltas[&dave] > 0,
+                    "the contract stored a row"
+                );
+                assert!(!pair.busy.failed());
+                assert_eq!(
+                    pair.digest()?,
+                    before,
+                    "a WASM transaction changed the head state"
+                );
+            }
+            pair.apply(&[], &[])?;
+        }
+        pair.store_in_block(&mut policy)?;
+        pair.restart_agrees()
+    }
+
+    /// A WASM transaction that stores a row and then runs into its deadline is rolled back:
+    /// the head state is unchanged, later blocks apply as on a follower that never ran it,
+    /// and the row it stored is not there for the next transaction to collide with.
+    #[test]
+    fn speculative_wasm_transaction_past_its_deadline_is_rolled_back() -> Result<()> {
+        let mut pair = Pair::new()?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        pair.deploy(&mut policy)?;
+        let spin = action("dave", "spin", &["eosio"], Vec::new());
+
+        for _ in 0..2 {
+            let before = pair.digest()?;
+            let trx = pair.trx(vec![spin.clone()])?;
+            // A policy of its own each time: the failure is charged to `eosio` in it.
+            let mut hurried = SpeculativeTrxPolicy::default();
+            hurried.set_max_transaction_time_us(20_000);
+            let error = speculate(&mut pair.busy, &mut hurried, &trx)
+                .expect_err("the contract never returns");
+            assert!(error.to_string().contains("DeadlineExceeded"), "{error}");
+            assert!(!pair.busy.failed());
+            assert_eq!(
+                pair.digest()?,
+                before,
+                "a transaction stopped at its deadline changed the head state"
+            );
+            pair.apply(&[], &[])?;
+        }
+        pair.store_in_block(&mut policy)?;
+        pair.restart_agrees()
     }
 
     #[test]
