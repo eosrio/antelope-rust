@@ -584,7 +584,11 @@ impl TestCluster {
                 .commit_irreversible_with_sync(genesis_block_num, false)
                 .unwrap();
 
-            let ctrl = SavannaChainController::from_chain_state(spec.clone(), state).unwrap();
+            let mut ctrl = SavannaChainController::from_chain_state(spec.clone(), state).unwrap();
+            // The default wall-clock limit for one transaction is 30 ms. A debug build on a busy CI
+            // runner can exceed that when the first block runs the freshly seeded testcontract WASM
+            // (issue #164). Tests here that are about deadlines set their own in the request.
+            ctrl.set_max_transaction_time_us(30_000_000);
             (ctrl, genesis_id)
         };
 

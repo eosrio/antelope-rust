@@ -58,7 +58,9 @@ fn produce_req(
         candidate_transactions,
         additional_protocol_feature_activations,
         max_block_cpu_budget_us: None,
-        max_transaction_time_us: None,
+        // The first produced block executes the freshly seeded eosio contract; use the chain's
+        // own `max_transaction_cpu_usage` instead of the 30 ms speculative default (issue #164).
+        max_transaction_time_us: Some(150_000),
         production_deadline: None,
     }
 }

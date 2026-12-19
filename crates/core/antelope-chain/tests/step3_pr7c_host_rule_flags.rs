@@ -398,7 +398,7 @@ fn build_controller(
     state.flush_uncommitted_to_finalized().unwrap();
     state.set_committed_lib_block_num(1);
 
-    let ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+    let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
         state,
         tier,
@@ -406,6 +406,10 @@ fn build_controller(
         registry,
     )
     .expect("construct controller");
+    // The default wall-clock limit for one transaction is 30 ms. A debug build on a busy CI
+    // runner can exceed that when the first block runs the freshly seeded eosio probe contract
+    // (issue #164). These tests are not about transaction deadlines.
+    ctrl.set_max_transaction_time_us(30_000_000);
     (ctrl, ks, spec)
 }
 
