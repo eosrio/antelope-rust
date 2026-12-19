@@ -2358,17 +2358,25 @@ mod tests {
     }
 
     /// A WASM transaction that stores a row and then runs into its deadline is rolled back:
-    /// the head state is unchanged, later blocks apply as on a follower that never ran it,
-    /// and the row it stored is not there for the next transaction to collide with.
+    /// the head state is unchanged, `dave` keeps the RAM usage it had before the run, later
+    /// blocks apply as on a follower that never ran it, and the row it stored is not there
+    /// for the next transaction to collide with.
     #[test]
     fn speculative_wasm_transaction_past_its_deadline_is_rolled_back() -> Result<()> {
         let mut pair = Pair::new()?;
         let mut policy = SpeculativeTrxPolicy::default();
         pair.deploy(&mut policy)?;
+        let dave = name("dave");
         let spin = action("dave", "spin", &["eosio"], Vec::new());
 
         for _ in 0..2 {
             let before = pair.digest()?;
+            let ram_before = pair
+                .busy
+                .state()
+                .get_resource_usage(dave.as_u64())?
+                .context("dave resource usage")?
+                .ram_usage;
             let trx = pair.trx(vec![spin.clone()])?;
             // A policy of its own each time: the failure is charged to `eosio` in it.
             let mut hurried = SpeculativeTrxPolicy::default();
@@ -2377,6 +2385,15 @@ mod tests {
                 .expect_err("the contract never returns");
             assert!(error.to_string().contains("DeadlineExceeded"), "{error}");
             assert!(!pair.busy.failed());
+            assert_eq!(
+                pair.busy
+                    .state()
+                    .get_resource_usage(dave.as_u64())?
+                    .context("dave resource usage")?
+                    .ram_usage,
+                ram_before,
+                "a transaction stopped at its deadline left a RAM charge"
+            );
             assert_eq!(
                 pair.digest()?,
                 before,
