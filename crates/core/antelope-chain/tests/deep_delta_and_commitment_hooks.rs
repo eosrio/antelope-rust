@@ -1470,7 +1470,10 @@ fn produce_block_and_peer_apply_emit_identical_deep_events_and_commitments() {
                     candidate_transactions: vec![packed],
                     additional_protocol_feature_activations: Vec::new(),
                     max_block_cpu_budget_us: None,
-                    max_transaction_time_us: None,
+                    // Step 0 deploys a contract and later steps run it; use the chain's own
+                    // `max_transaction_cpu_usage` instead of the 30 ms speculative default so a
+                    // cold compile on a busy runner does not reject the transaction.
+                    max_transaction_time_us: Some(150_000),
                     production_deadline: None,
                 },
                 &signer,

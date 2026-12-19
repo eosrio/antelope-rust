@@ -604,7 +604,9 @@ impl Harness {
             candidate_transactions,
             additional_protocol_feature_activations: Vec::new(),
             max_block_cpu_budget_us: None,
-            max_transaction_time_us: None,
+            // First blocks run the freshly seeded eosio/probe contracts; use the chain's own
+            // `max_transaction_cpu_usage` instead of the 30 ms speculative default (issue #164).
+            max_transaction_time_us: Some(150_000),
             production_deadline: None,
         };
         let prod = self

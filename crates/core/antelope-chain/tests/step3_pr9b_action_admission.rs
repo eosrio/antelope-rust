@@ -713,6 +713,10 @@ fn make_tv0_ctrl(
     .unwrap()
     .with_action_admission_registry(admission)
     .unwrap();
+    // First produced blocks run the freshly seeded dispatcher/onblock contracts; the default
+    // 30 ms per-transaction wall-clock limit can reject that cold execution on a busy runner
+    // (issue #164). These tests are not about transaction deadlines.
+    ctrl.set_max_transaction_time_us(30_000_000);
     ctrl.set_code_cache_binding(
         CodeCacheBinding::new(
             "test_v0",
@@ -2271,6 +2275,7 @@ fn receipt_extension_bounded_domain_separated_recomputed_and_rejects_mismatched_
     // Also check Spring produces the exact same core receipt & action_mroot as unextended test_v0!
     let (s_state, _) = build_savanna_state(&s_spec, false, false);
     let mut prod_spring = SavannaChainController::from_chain_state(s_spec, s_state).unwrap();
+    prod_spring.set_max_transaction_time_us(30_000_000);
     prod_spring.set_emit_ship_deltas(false);
 
     let blk2_ext = prod_ext
