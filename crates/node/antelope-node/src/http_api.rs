@@ -20,8 +20,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Deref;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
@@ -91,6 +91,11 @@ pub const DEFAULT_HTTP_REQUEST_TIMEOUT_MS: u64 = 500;
 
 /// Default idle Keep-Alive connection timeout in seconds (`15 s`).
 pub const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 15;
+
+/// Longest [`HttpApiHandle::wait_stopped`] waits for connection tasks and blocking
+/// workers to drop server state after shutdown. Holders that outlive this grace
+/// period are logged and shutdown returns rather than hanging.
+const HTTP_SHUTDOWN_HOLDER_GRACE: Duration = Duration::from_secs(10);
 
 /// Default maximum concurrent in-flight HTTP requests.
 pub const DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS: usize = 128;
@@ -2179,6 +2184,14 @@ impl HttpApiServer {
             in_flight: Arc::clone(&in_flight),
             holders: AtomicUsize::new(1),
             released: Notify::new(),
+            next_holder_id: AtomicU64::new(1),
+            live_holders: Mutex::new(BTreeMap::from([(
+                0,
+                HolderRecord {
+                    kind: "accept loop",
+                    peer: None,
+                },
+            )])),
         });
 
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
@@ -2218,7 +2231,7 @@ impl HttpApiHandle {
     }
 
     /// Signals shutdown and awaits the accept loop plus every connection task and
-    /// blocking worker that still holds the chain service.
+    /// blocking worker that still holds the chain service, up to a fixed grace period.
     pub async fn wait_stopped(mut self) -> Result<(), HttpApiError> {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.accept_task.take() {
@@ -2234,6 +2247,11 @@ impl Drop for HttpApiHandle {
     }
 }
 
+struct HolderRecord {
+    kind: &'static str,
+    peer: Option<SocketAddr>,
+}
+
 struct ServerState {
     stream_slots: Semaphore,
     config: HttpApiConfig,
@@ -2243,30 +2261,64 @@ struct ServerState {
     /// Live [`SharedServerState`] clones, including the accept loop.
     holders: AtomicUsize,
     released: Notify,
+    next_holder_id: AtomicU64,
+    live_holders: Mutex<BTreeMap<u64, HolderRecord>>,
 }
 
 /// Reference-counted server state. Dropping a clone wakes shutdown so
 /// [`HttpApiHandle::wait_stopped`] can wait until the chain service (and any
 /// database handle it holds) is released.
-struct SharedServerState(Arc<ServerState>);
+struct SharedServerState {
+    inner: Arc<ServerState>,
+    id: u64,
+}
 
 impl SharedServerState {
     fn new(state: ServerState) -> Self {
-        Self(Arc::new(state))
+        Self {
+            inner: Arc::new(state),
+            id: 0,
+        }
     }
-}
 
-impl Clone for SharedServerState {
-    fn clone(&self) -> Self {
-        self.0.holders.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(&self.0))
+    fn share(&self, kind: &'static str, peer: Option<SocketAddr>) -> Self {
+        let id = self.inner.next_holder_id.fetch_add(1, Ordering::Relaxed);
+        self.inner.holders.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .live_holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, HolderRecord { kind, peer });
+        Self {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    fn remaining_holder_labels(&self) -> Vec<String> {
+        self.inner
+            .live_holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|holder| holder.kind != "accept loop")
+            .map(|holder| match holder.peer {
+                Some(peer) => format!("{} {peer}", holder.kind),
+                None => holder.kind.to_string(),
+            })
+            .collect()
     }
 }
 
 impl Drop for SharedServerState {
     fn drop(&mut self) {
-        self.0.holders.fetch_sub(1, Ordering::Release);
-        self.0.released.notify_waiters();
+        self.inner
+            .live_holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+        self.inner.holders.fetch_sub(1, Ordering::Release);
+        self.inner.released.notify_waiters();
     }
 }
 
@@ -2274,7 +2326,7 @@ impl Deref for SharedServerState {
     type Target = ServerState;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -2312,7 +2364,7 @@ async fn run_accept_loop(
                 match accepted {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
-                        let conn_state = state.clone();
+                        let conn_state = state.share("connection", Some(peer_addr));
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             handle_connection(stream, peer_addr, conn_state, conn_shutdown).await;
@@ -2329,6 +2381,9 @@ async fn run_accept_loop(
     // Keep wait_stopped from returning while connection tasks or blocking workers still
     // retain the chain service. Streaming slots only cover upgraded sessions; ordinary
     // keep-alive connections and timed-out `spawn_blocking` workers also hold `ServerState`.
+    // A remote client must not be able to pin this wait forever: after a fixed grace
+    // period, log the holders that remain and return.
+    let grace_deadline = Instant::now() + HTTP_SHUTDOWN_HOLDER_GRACE;
     loop {
         let notified = state.released.notified();
         tokio::pin!(notified);
@@ -2336,7 +2391,27 @@ async fn run_accept_loop(
         if state.holders.load(Ordering::Acquire) == 1 {
             break;
         }
-        notified.await;
+        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let leftover = state.remaining_holder_labels();
+            tracing::error!(
+                remaining = leftover.len(),
+                holders = ?leftover,
+                grace = ?HTTP_SHUTDOWN_HOLDER_GRACE,
+                "HTTP shutdown grace expired with live connection or worker holders"
+            );
+            break;
+        }
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            let leftover = state.remaining_holder_labels();
+            tracing::error!(
+                remaining = leftover.len(),
+                holders = ?leftover,
+                grace = ?HTTP_SHUTDOWN_HOLDER_GRACE,
+                "HTTP shutdown grace expired with live connection or worker holders"
+            );
+            break;
+        }
     }
     state.stream_slots.close();
 }
@@ -2369,15 +2444,21 @@ struct ConnReader {
     stream: TcpStream,
     buf: Vec<u8>,
     pos: usize,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl ConnReader {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: TcpStream, shutdown: watch::Receiver<bool>) -> Self {
         Self {
             stream,
             buf: Vec::with_capacity(4096),
             pos: 0,
+            shutdown,
         }
+    }
+
+    fn shutdown_signalled(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     fn buffered(&self) -> &[u8] {
@@ -2400,31 +2481,43 @@ impl ConnReader {
         deadline: Instant,
         max_chunk: usize,
     ) -> Result<usize, ReadRequestError> {
+        if self.shutdown_signalled() {
+            return Err(ReadRequestError::Eof);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(ReadRequestError::RequestTimeout);
         }
         let rem = deadline.saturating_duration_since(now);
         let mut tmp = vec![0u8; max_chunk.clamp(1, SOCKET_READ_CHUNK_BYTES)];
-        let n = tokio::time::timeout(rem, self.stream.read(&mut tmp))
-            .await
-            .map_err(|_| ReadRequestError::RequestTimeout)?
-            .map_err(|_| ReadRequestError::Io)?;
-        if n > 0 {
-            self.buf.extend_from_slice(&tmp[..n]);
+        tokio::select! {
+            changed = self.shutdown.changed() => {
+                if changed.is_err() || self.shutdown_signalled() {
+                    Err(ReadRequestError::Eof)
+                } else {
+                    Err(ReadRequestError::IdleTimeout)
+                }
+            }
+            res = tokio::time::timeout(rem, self.stream.read(&mut tmp)) => {
+                let n = res
+                    .map_err(|_| ReadRequestError::RequestTimeout)?
+                    .map_err(|_| ReadRequestError::Io)?;
+                if n > 0 {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                }
+                Ok(n)
+            }
         }
-        Ok(n)
     }
 
-    async fn read_more_idle(
-        &mut self,
-        timeout: Duration,
-        shutdown_rx: &mut watch::Receiver<bool>,
-    ) -> Result<usize, ReadRequestError> {
+    async fn read_more_idle(&mut self, timeout: Duration) -> Result<usize, ReadRequestError> {
+        if self.shutdown_signalled() {
+            return Err(ReadRequestError::Eof);
+        }
         let mut tmp = [0u8; 4096];
         tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+            changed = self.shutdown.changed() => {
+                if changed.is_err() || self.shutdown_signalled() {
                     return Err(ReadRequestError::Eof);
                 }
                 Err(ReadRequestError::IdleTimeout)
@@ -2438,6 +2531,35 @@ impl ConnReader {
                     }
                     Ok(Err(_)) => Err(ReadRequestError::Io),
                     Err(_) => Err(ReadRequestError::IdleTimeout),
+                }
+            }
+        }
+    }
+
+    async fn write_continue(&mut self, deadline: Instant) -> Result<(), ReadRequestError> {
+        if self.shutdown_signalled() {
+            return Err(ReadRequestError::Eof);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ReadRequestError::RequestTimeout);
+        }
+        tokio::select! {
+            changed = self.shutdown.changed() => {
+                if changed.is_err() || self.shutdown_signalled() {
+                    Err(ReadRequestError::Eof)
+                } else {
+                    Err(ReadRequestError::IdleTimeout)
+                }
+            }
+            res = tokio::time::timeout(
+                remaining,
+                self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+            ) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(ReadRequestError::Io),
+                    Err(_) => Err(ReadRequestError::RequestTimeout),
                 }
             }
         }
@@ -2533,13 +2655,11 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 async fn read_http_request(
     conn: &mut ConnReader,
     state: &ServerState,
-    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(HttpRequest, Instant), ReadRequestError> {
     let config = &state.config;
     // Wait for first byte of request (respecting keep-alive idle timeout and shutdown).
     if conn.buffered().is_empty() {
-        conn.read_more_idle(config.keep_alive_timeout, shutdown_rx)
-            .await?;
+        conn.read_more_idle(config.keep_alive_timeout).await?;
     }
 
     // Request timer starts once request bytes begin arriving.
@@ -2692,10 +2812,7 @@ async fn read_http_request(
     }
 
     if expect_continue {
-        let _ = conn
-            .stream
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await;
+        conn.write_continue(deadline).await?;
     }
 
     // 2. Read bounded request body.
@@ -2894,7 +3011,7 @@ async fn handle_connection(
     state: SharedServerState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut conn = ConnReader::new(stream);
+    let mut conn = ConnReader::new(stream, shutdown_rx.clone());
     let cors = state.config.cors_origin.clone();
 
     loop {
@@ -2902,7 +3019,7 @@ async fn handle_connection(
             break;
         }
 
-        let (req, deadline) = match read_http_request(&mut conn, &state, &mut shutdown_rx).await {
+        let (req, deadline) = match read_http_request(&mut conn, &state).await {
             Ok(pair) => pair,
             Err(ReadRequestError::Eof | ReadRequestError::IdleTimeout | ReadRequestError::Io) => {
                 break;
@@ -3072,47 +3189,58 @@ async fn handle_connection(
         }
 
         // Enforce bounded concurrency via semaphore within remaining request deadline.
-        let permit =
-            match tokio::time::timeout(remaining, Arc::clone(&state.semaphore).acquire_owned())
-                .await
-            {
-                Ok(Ok(p)) => p,
-                Ok(Err(_)) => {
-                    let (status, err) = SpringRpcError::ServiceUnavailable(
-                        "HTTP API server is shutting down".into(),
-                    )
-                    .to_spring_response(&req.path);
-                    let bytes = encode_json_bytes(&err);
-                    let _ = write_http_response(
-                        &mut conn.stream,
-                        status,
-                        &bytes,
-                        false,
-                        cors.as_deref(),
-                        false,
-                    )
-                    .await;
-                    break;
+        // Shutdown also ends the wait so a saturated pool cannot pin the connection.
+        let permit = {
+            let acquire =
+                tokio::time::timeout(remaining, Arc::clone(&state.semaphore).acquire_owned());
+            tokio::pin!(acquire);
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    acquire.await
                 }
-                Err(_) => {
-                    let (status, err) = SpringRpcError::DeadlineException(format!(
-                        "concurrency limit ({}) saturated past {:?}",
-                        state.config.max_concurrent_requests, state.config.request_timeout
-                    ))
-                    .to_spring_response(&req.path);
-                    let bytes = encode_json_bytes(&err);
-                    let _ = write_http_response(
-                        &mut conn.stream,
-                        status,
-                        &bytes,
-                        false,
-                        cors.as_deref(),
-                        false,
-                    )
-                    .await;
-                    break;
-                }
-            };
+                result = &mut acquire => result,
+            }
+        };
+        let permit = match permit {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                let (status, err) =
+                    SpringRpcError::ServiceUnavailable("HTTP API server is shutting down".into())
+                        .to_spring_response(&req.path);
+                let bytes = encode_json_bytes(&err);
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
+                break;
+            }
+            Err(_) => {
+                let (status, err) = SpringRpcError::DeadlineException(format!(
+                    "concurrency limit ({}) saturated past {:?}",
+                    state.config.max_concurrent_requests, state.config.request_timeout
+                ))
+                .to_spring_response(&req.path);
+                let bytes = encode_json_bytes(&err);
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
+                break;
+            }
+        };
 
         let in_flight_guard = InFlightGuard::acquire(&state.in_flight);
 
@@ -3121,7 +3249,7 @@ async fn handle_connection(
         // Move both `permit` and `in_flight_guard` into the blocking task so timed-out
         // requests cannot release their concurrency slot until the worker thread finishes,
         // preventing slow-request timeout floods from bypassing `max_concurrent_requests`.
-        let dispatch_state = state.clone();
+        let dispatch_state = state.share("blocking worker", Some(peer_addr));
         let method = req.method;
         let path = req.path;
         let authorization = req.authorization;
@@ -7968,6 +8096,26 @@ mod tests {
             1,
             "HTTP shutdown returned while a keep-alive connection still held the chain service"
         );
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn wait_stopped_returns_when_client_stalls_mid_request() {
+        let service = Arc::new(MockChainService::new());
+        let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        config.request_timeout = Duration::from_millis(400);
+        let read_deadline = config.request_timeout;
+        let server = HttpApiServer::bind(config, service).await.unwrap();
+        let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
+        client
+            .write_all(b"GET /v1/chain/get_info HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(read_deadline, server.wait_stopped())
+            .await
+            .expect("wait_stopped must return within the request read deadline")
+            .unwrap();
         drop(client);
     }
 
