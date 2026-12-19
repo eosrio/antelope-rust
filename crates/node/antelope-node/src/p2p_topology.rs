@@ -420,19 +420,23 @@ mod tests {
             .unwrap();
         assert!(supports_topology(&hs));
         // The handshake used this peer's token; the independent topology bucket still has room.
-        let (mut rx, mut tx) = peer.into_split();
+        // The report therefore waits for the ordinary bucket: it is not handled at once, and
+        // the peer is slowed down instead of disconnected.
+        let (_rx, mut tx) = peer.into_split();
         let frame = NetMessage::encode_topology_frame(&report()).unwrap();
+        let sent = tokio::time::Instant::now();
         tx.send_raw_frame(&frame, timeout).await.unwrap();
-        loop {
-            if let (NetMessage::GoAway(message), _) =
-                rx.recv_message_with_raw(timeout).await.unwrap()
-            {
-                assert_eq!(message.reason, crate::p2p::GoAwayReason::BenignOther);
-                break;
-            }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            service.received.lock().unwrap().is_empty(),
+            "the report was handled without waiting for the ordinary budget"
+        );
+        while service.received.lock().unwrap().is_empty() {
+            assert!(sent.elapsed() < timeout, "the report was never handled");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(service.received.lock().unwrap().is_empty());
-        server.wait_stopped().await;
+        assert!(server.stats().inbound_rate_limit_waits >= 1);
+        server.shutdown();
     }
 
     #[tokio::test]

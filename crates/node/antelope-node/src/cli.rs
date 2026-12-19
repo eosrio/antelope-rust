@@ -1588,9 +1588,10 @@ pub struct RunNodeArgs {
     pub p2p_keepalive_interval_ms: Option<u64>,
 
     /// Inbound per-peer P2P message rate limit in messages per second (default: 500). Solicited
-    /// sync blocks are exempt; relayed transactions, unsolicited blocks, and Savanna votes count
-    /// toward the limit. Raise on busy chains; `0` disables the limit for all inbound peers (use
-    /// only on private or trusted peering links).
+    /// sync blocks are exempt; every other message counts. Over the limit a peer stays connected:
+    /// its transactions are dropped and its other messages are delayed. Raise on busy chains;
+    /// `0` disables the limit for all inbound peers (use only on private or trusted peering
+    /// links).
     #[arg(long = "p2p-max-messages-per-sec-per-peer", value_name = "N")]
     pub p2p_max_messages_per_sec_per_peer: Option<u32>,
 
