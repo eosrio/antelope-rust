@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -58,7 +59,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::abi_codec::{self, AbiEntry, RequestAbis, spring_i64_json, spring_u64_json};
@@ -2170,12 +2171,14 @@ impl HttpApiServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests));
-        let state = Arc::new(ServerState {
+        let state = SharedServerState::new(ServerState {
             stream_slots: Semaphore::new(config.max_concurrent_requests.min(32)),
             config,
             service,
             semaphore,
             in_flight: Arc::clone(&in_flight),
+            holders: AtomicUsize::new(1),
+            released: Notify::new(),
         });
 
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
@@ -2214,7 +2217,8 @@ impl HttpApiHandle {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// Signals shutdown and awaits clean termination of the accept loop.
+    /// Signals shutdown and awaits the accept loop plus every connection task and
+    /// blocking worker that still holds the chain service.
     pub async fn wait_stopped(mut self) -> Result<(), HttpApiError> {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.accept_task.take() {
@@ -2236,6 +2240,42 @@ struct ServerState {
     service: Arc<dyn ChainApiService>,
     semaphore: Arc<Semaphore>,
     in_flight: Arc<AtomicUsize>,
+    /// Live [`SharedServerState`] clones, including the accept loop.
+    holders: AtomicUsize,
+    released: Notify,
+}
+
+/// Reference-counted server state. Dropping a clone wakes shutdown so
+/// [`HttpApiHandle::wait_stopped`] can wait until the chain service (and any
+/// database handle it holds) is released.
+struct SharedServerState(Arc<ServerState>);
+
+impl SharedServerState {
+    fn new(state: ServerState) -> Self {
+        Self(Arc::new(state))
+    }
+}
+
+impl Clone for SharedServerState {
+    fn clone(&self) -> Self {
+        self.0.holders.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for SharedServerState {
+    fn drop(&mut self) {
+        self.0.holders.fetch_sub(1, Ordering::Release);
+        self.0.released.notify_waiters();
+    }
+}
+
+impl Deref for SharedServerState {
+    type Target = ServerState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -2255,7 +2295,7 @@ impl Drop for InFlightGuard {
 
 async fn run_accept_loop(
     listener: TcpListener,
-    state: Arc<ServerState>,
+    state: SharedServerState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -2272,7 +2312,7 @@ async fn run_accept_loop(
                 match accepted {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
-                        let conn_state = Arc::clone(&state);
+                        let conn_state = state.clone();
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             handle_connection(stream, peer_addr, conn_state, conn_shutdown).await;
@@ -2286,11 +2326,19 @@ async fn run_accept_loop(
             }
         }
     }
-    // Keep wait_stopped from returning while streaming connections still retain the service.
-    let slots = state.config.max_concurrent_requests.min(32) as u32;
-    if let Ok(_all) = state.stream_slots.acquire_many(slots).await {
-        state.stream_slots.close();
+    // Keep wait_stopped from returning while connection tasks or blocking workers still
+    // retain the chain service. Streaming slots only cover upgraded sessions; ordinary
+    // keep-alive connections and timed-out `spawn_blocking` workers also hold `ServerState`.
+    loop {
+        let notified = state.released.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if state.holders.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        notified.await;
     }
+    state.stream_slots.close();
 }
 
 // ============================================================================
@@ -2843,7 +2891,7 @@ const fn http_reason_phrase(status: u16) -> &'static str {
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
-    state: Arc<ServerState>,
+    state: SharedServerState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut conn = ConnReader::new(stream);
@@ -3073,7 +3121,7 @@ async fn handle_connection(
         // Move both `permit` and `in_flight_guard` into the blocking task so timed-out
         // requests cannot release their concurrency slot until the worker thread finishes,
         // preventing slow-request timeout floods from bypassing `max_concurrent_requests`.
-        let dispatch_state = Arc::clone(&state);
+        let dispatch_state = state.clone();
         let method = req.method;
         let path = req.path;
         let authorization = req.authorization;
@@ -7898,6 +7946,29 @@ mod tests {
         let apis = listing["apis"].as_array().unwrap();
         assert!(!apis.iter().any(|api| api == LIGHT_STREAM_INFO_PATH));
         server.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_stopped_releases_service_held_by_keep_alive_connections() {
+        let service = Arc::new(MockChainService::new());
+        let config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{}/v1/chain/get_info", server.local_addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let _: Value = response.json().await.unwrap();
+        // Keep the client alive so the HTTP/1.1 connection stays pooled across shutdown.
+        server.wait_stopped().await.unwrap();
+        assert_eq!(
+            Arc::strong_count(&service),
+            1,
+            "HTTP shutdown returned while a keep-alive connection still held the chain service"
+        );
+        drop(client);
     }
 
     #[tokio::test]
