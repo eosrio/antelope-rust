@@ -2011,6 +2011,18 @@ enum WriterApiJob {
     },
 }
 
+impl WriterApiJob {
+    /// Whether the legacy DPoS loop runs this job. Before the Savanna switch it executes
+    /// transactions and answers `get_required_keys` on its head; it has no executor for the
+    /// other jobs.
+    const fn served_before_savanna(&self) -> bool {
+        matches!(
+            self,
+            Self::PushTransaction { .. } | Self::GetRequiredKeys { .. }
+        )
+    }
+}
+
 impl ApiJob for WriterApiJob {
     fn lane(&self) -> ApiLane {
         match self {
@@ -2530,6 +2542,7 @@ impl WriterClient {
                     | WriterCommand::MempoolLen { .. }
                     | WriterCommand::ExportSnapshotAsync { .. }
                     | WriterCommand::VerifyHybridCutoffs { .. }
+                    | WriterCommand::PushTransactionAsync { .. }
                     | WriterCommand::Shutdown
             )
         {
@@ -3486,13 +3499,6 @@ impl RuntimeChainApiService {
         build: impl FnOnce(ApiReply<T>) -> WriterApiJob,
         late: impl FnOnce(std_mpsc::Receiver<Result<T, ApiSkip>>),
     ) -> Result<T, ApiError> {
-        // The DPoS loop has no API executor. Keep the queue open for the later
-        // handoff, but never admit a request until a writer can drain it.
-        if self.writer.latest_header_state.get().is_none() {
-            return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
-                "this request requires Savanna".into(),
-            )));
-        }
         let now = Instant::now();
         let ctx = crate::http_api::current_request_context().unwrap_or_else(|| {
             crate::http_api::RequestContext {
@@ -3501,8 +3507,16 @@ impl RuntimeChainApiService {
             }
         });
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        let envelope =
-            ApiEnvelope::new(build(reply_tx), now, ctx.deadline, Arc::clone(&ctx.cancel));
+        let job = build(reply_tx);
+        // The DPoS loop runs transactions and `get_required_keys` on its head. Its other
+        // chain-state reads are served from the finalized read view; a job it cannot run is
+        // never admitted, so none waits in the queue for the handoff.
+        if self.writer.latest_header_state.get().is_none() && !job.served_before_savanna() {
+            return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
+                "this request requires Savanna".into(),
+            )));
+        }
+        let envelope = ApiEnvelope::new(job, now, ctx.deadline, Arc::clone(&ctx.cancel));
         let lane = envelope.job.lane();
         // The wait for an HTTP slot may have used up the budget: answer 408 without leaving a
         // dead envelope in the lane.
@@ -11210,6 +11224,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         };
         let mut legacy_history = None;
         let mut prepared_ship = None;
+        // The transaction pool and subjective billing ledger of the legacy DPoS loop, kept
+        // across the Savanna switch.
+        let mut legacy_pending_trxs = None;
         let mut published_chain_info: PublishedChainInfo = Arc::new(RwLock::new(None));
         let mut published_head = PublishedSavannaHead::default();
         let has_replay_archive = replay_archive.is_some();
@@ -11305,6 +11322,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let provider = Arc::clone(&startup.provider);
             published_chain_info = Arc::clone(&startup.published_chain_info);
             published_head = Arc::clone(&startup.latest_header_state);
+            writer.configure_transactions(&producer_cfg, Arc::clone(&critical_failure))?;
             if !writer.ready() {
                 ensure_legacy_follower_config(
                     &config,
@@ -11327,13 +11345,18 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 {
                     return Ok(None);
                 }
-                writer.run(&cmd_rx)?;
+                writer.run(
+                    &cmd_rx,
+                    &api_queue,
+                    ApiSchedule::new(&producer_cfg.read_only_trx),
+                )?;
                 if !writer.ready() {
                     return Ok(None);
                 }
             }
-            let (controller, forks, ship) = writer.handoff(config.engine)?;
+            let (controller, forks, ship, pending_trxs) = writer.handoff(config.engine)?;
             prepared_ship = Some(ship);
+            legacy_pending_trxs = Some(pending_trxs);
             legacy_history = Some((provider, forks, cutoff));
             controller
         } else {
@@ -11728,6 +11751,19 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 ceiling.as_u32()
             );
         }
+        // After a legacy DPoS phase the Savanna writer keeps that loop's transaction pool and
+        // subjective billing ledger: a transaction accepted before the switch is still a
+        // duplicate after it, and its accounts keep what they were billed.
+        let mempool = match legacy_pending_trxs {
+            Some((pool, billing)) => {
+                *ctrl.subjective_billing_mut() = billing;
+                pool
+            }
+            None => PendingTrxPool::new(
+                producer_cfg.max_mempool_trxs,
+                producer_cfg.max_mempool_bytes,
+            ),
+        };
         let mut ctx = WriterContext {
             ctrl,
             transition_tip,
@@ -11735,10 +11771,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             fork_db,
             fork_tree,
             pq_fork_tracker: PqSavannaForkTracker::new(),
-            mempool: PendingTrxPool::new(
-                producer_cfg.max_mempool_trxs,
-                producer_cfg.max_mempool_bytes,
-            ),
+            mempool,
             finalizer_worker,
             last_local_vote_job: None,
             key_store,
@@ -12129,73 +12162,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-012 / PRR-045: HTTP API work waits in `api_queue` and runs only between writer
     // commands: when the channel is empty, or when a `DrainApiQueue` doorbell reaches the head
     // of the channel. A command that arrives during a drain is kept in `stashed` and runs next.
-    let mut read_window = ReadWindowPolicy::new(
-        Duration::from_micros(u64::from(producer_cfg.read_only_trx.write_window_time_us)),
-        Duration::from_micros(u64::from(producer_cfg.read_only_trx.read_window_time_us)),
-        Instant::now(),
-    );
-    let mut stashed: Option<WriterCommand> = None;
-    // A drain or read window can end with query or transaction work left after consuming the
-    // doorbell that asked for it (`WriterApiHost::main_pending`). Under a never-empty channel
-    // nothing would ring again, so the writer re-arms itself: after the next writer command it
-    // runs one more slice, keeping one API slice per writer command, as a doorbell would.
-    let mut api_rearm = false;
-    let mut command_since_drain = false;
+    let mut api_schedule = ApiSchedule::new(&producer_cfg.read_only_trx);
     loop {
-        // Spring's read window: once a write window has elapsed, waiting read-only
-        // transactions run even while other writer commands wait; a waiting block ends the
-        // window early, as Spring's `should_exit` does when `net_plugin` receives one.
-        if api_queue.len(ApiLane::ReadOnly) > 0 && read_window.due(Instant::now()) {
-            let mut host = WriterApiHost {
-                ctx: &mut ctx,
-                cmd_rx: &cmd_rx,
-                api_queue: &api_queue,
-                stashed: &mut stashed,
-            };
-            crate::api_queue::run_read_window(&api_queue, &mut host, &mut read_window, false);
-            api_rearm |= api_queue.has_drain_work();
-        }
-        if api_rearm && command_since_drain {
-            let mut host = WriterApiHost {
-                ctx: &mut ctx,
-                cmd_rx: &cmd_rx,
-                api_queue: &api_queue,
-                stashed: &mut stashed,
-            };
-            crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, false);
-            api_rearm = api_queue.has_drain_work();
-            command_since_drain = false;
-        }
-        let cmd = if let Some(cmd) = stashed.take() {
-            cmd
-        } else {
-            match cmd_rx.try_recv() {
-                Ok(cmd) => cmd,
-                Err(std_mpsc::TryRecvError::Disconnected) => break,
-                Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
-                    let mut host = WriterApiHost {
-                        ctx: &mut ctx,
-                        cmd_rx: &cmd_rx,
-                        api_queue: &api_queue,
-                        stashed: &mut stashed,
-                    };
-                    crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, true);
-                    api_rearm = api_queue.has_drain_work();
-                    command_since_drain = false;
-                    continue;
-                }
-                Err(std_mpsc::TryRecvError::Empty) => match cmd_rx.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                },
-            }
+        let Some(cmd) = api_schedule.next_command(&mut ctx, &cmd_rx, &api_queue) else {
+            break;
         };
         // PRR-062: a failed SHiP writer stops the node before this command runs (no block is
         // applied after the failure has been observed).
         if latch_ship_writer_failure(&mut ctx, &critical_failure) {
             break;
         }
-        command_since_drain |= !matches!(cmd, WriterCommand::DrainApiQueue);
+        api_schedule.note_command(&cmd);
         // Aggregate the finalizer worker's own votes before anything that may read the fork
         // tree's QCs (PRR-069 phase 2).
         if matches!(cmd, WriterCommand::LocalVotesReady)
@@ -12209,15 +12186,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 break;
             }
             WriterCommand::DrainApiQueue => {
-                let mut host = WriterApiHost {
-                    ctx: &mut ctx,
-                    cmd_rx: &cmd_rx,
-                    api_queue: &api_queue,
-                    stashed: &mut stashed,
-                };
-                crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, false);
-                api_rearm = api_queue.has_drain_work();
-                command_since_drain = false;
+                api_schedule.drain(&mut ctx, &cmd_rx, &api_queue, false);
             }
             #[cfg(test)]
             WriterCommand::ApiQueueStatsForTest { reply } => {
@@ -13053,19 +13022,15 @@ impl PushTrxReply {
 /// pushed through the runtime handle. Those lanes give each transaction its request deadline
 /// as a hard cap; this one gets the transaction time limit plus a compile allowance (see
 /// [`push_trx_hard_deadline`]), so that compile pauses cannot extend it without bound.
-fn handle_push_trx_in_writer<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn handle_push_trx_in_writer<H: SpeculativeTrxHost>(
+    ctx: &mut H,
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
     lane: SubjectiveBillingLane,
     sender_left: Option<Duration>,
 ) -> PushTrxReply {
-    let time_limit_us = if read_only {
-        ctx.ctrl.read_only_max_transaction_time_us()
-    } else {
-        ctx.ctrl.max_transaction_time_us()
-    };
+    let time_limit_us = ctx.trx_time_limit_us(read_only);
     let (result, exec) = push_trx_in_writer_timed(
         ctx,
         packed_trx,
@@ -13084,11 +13049,79 @@ fn pool_now_sec<B: FinalizedBackend>(ctx: &WriterContext<B>) -> u32 {
         / 1_000_000) as u32
 }
 
+/// The loop that owns the chain state, as transaction intake sees it: the Savanna writer, or
+/// the legacy DPoS loop before the switch. Both take transactions through
+/// [`push_trx_in_writer_timed`], so deduplication, the pool limits and the lanes are the same
+/// on either side of the switch.
+trait SpeculativeTrxHost {
+    fn head_block_num(&self) -> u32;
+    fn chain_id(&self) -> Checksum256;
+    fn chain_spec(&self) -> &ChainSpec;
+    /// The head block's time in seconds (see [`pool_now_sec`]).
+    fn pool_now_sec(&self) -> u32;
+    fn trx_pool(&mut self) -> &mut PendingTrxPool;
+    /// The node's time limit of a signed or a read-only transaction, in microseconds.
+    fn trx_time_limit_us(&self, read_only: bool) -> u64;
+    /// Executes the transaction on the head state and rolls it back.
+    fn execute_speculative(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError>;
+    /// Stops the loop after a node-local fault (see [`ChainError::is_local_fault`]).
+    fn halt_on_local_fault(&mut self, error: &ChainError);
+}
+
+impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
+    fn head_block_num(&self) -> u32 {
+        self.ctrl.head().block_num
+    }
+
+    fn chain_id(&self) -> Checksum256 {
+        self.ctrl.chain_id()
+    }
+
+    fn chain_spec(&self) -> &ChainSpec {
+        &self.spec
+    }
+
+    fn pool_now_sec(&self) -> u32 {
+        pool_now_sec(self)
+    }
+
+    fn trx_pool(&mut self) -> &mut PendingTrxPool {
+        &mut self.mempool
+    }
+
+    fn trx_time_limit_us(&self, read_only: bool) -> u64 {
+        if read_only {
+            self.ctrl.read_only_max_transaction_time_us()
+        } else {
+            self.ctrl.max_transaction_time_us()
+        }
+    }
+
+    fn execute_speculative(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError> {
+        self.ctrl
+            .push_transaction_speculative_with_options(packed_trx, pre_recovered, opts)
+    }
+
+    fn halt_on_local_fault(&mut self, error: &ChainError) {
+        let _ = mark_writer_fatal(self, anyhow::Error::new(error.clone()));
+    }
+}
+
 /// Executes a speculative transaction with core's [`SpeculativeTrxOptions`] (PRR-012):
 /// `hard_deadline` and `cancel` bound it, cold WASM compiles included, and a `dry_run`
 /// (`compute_transaction`) is neither deduplicated against nor added to the mempool.
-fn handle_push_trx_in_writer_with_options<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn handle_push_trx_in_writer_with_options<H: SpeculativeTrxHost>(
+    ctx: &mut H,
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     opts: &SpeculativeTrxOptions,
@@ -13102,8 +13135,8 @@ fn handle_push_trx_in_writer_with_options<B: FinalizedBackend>(
 ///
 /// With `refuse_when_full`, a transaction the pool has no room for is refused before it is
 /// executed. It would otherwise be executed and then dropped, with nobody billed for it.
-fn push_trx_in_writer_timed<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
+    ctx: &mut H,
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     opts: &SpeculativeTrxOptions,
@@ -13115,9 +13148,9 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
     // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
     // duplicate floods never burn single-writer ECDSA + WASM CPU.
     if queues {
-        let head_bn = ctx.ctrl.head().block_num;
+        let head_bn = ctx.head_block_num();
         let trx_id = if let Some(ref pre) = pre_recovered
-            && pre.matches(&ctx.ctrl.chain_id(), &ctx.spec, &packed_trx)
+            && pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx)
         {
             pre.tx_id()
         } else {
@@ -13142,7 +13175,7 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
                 }
             }
         };
-        if ctx.mempool.contains_or_recent(&trx_id) {
+        if ctx.trx_pool().contains_or_recent(&trx_id) {
             let error = ChainError::ValidationFailed {
                 block_num: head_bn,
                 reason: format!("duplicate transaction {trx_id}"),
@@ -13150,8 +13183,8 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
             return (Err(error), Duration::ZERO);
         }
         if refuse_when_full {
-            let now_sec = pool_now_sec(ctx);
-            if ctx.mempool.lacks_room_for(&packed_trx, now_sec) {
+            let now_sec = ctx.pool_now_sec();
+            if ctx.trx_pool().lacks_room_for(&packed_trx, now_sec) {
                 let error = ChainError::ValidationFailed {
                     block_num: head_bn,
                     reason: "transaction pool is full".to_string(),
@@ -13160,15 +13193,11 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
             }
         }
     }
-    let trace = match ctx.ctrl.push_transaction_speculative_with_options(
-        &packed_trx,
-        pre_recovered.as_ref(),
-        opts,
-    ) {
+    let trace = match ctx.execute_speculative(&packed_trx, pre_recovered.as_ref(), opts) {
         Ok(trace) => trace,
         Err(error) => {
             if error.is_local_fault() {
-                let _ = mark_writer_fatal(ctx, anyhow::Error::new(error.clone()));
+                ctx.halt_on_local_fault(&error);
             }
             return (Err(error), started.elapsed());
         }
@@ -13176,8 +13205,8 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
     let newly_queued = if !queues {
         false
     } else {
-        let now_sec = pool_now_sec(ctx);
-        match ctx.mempool.insert_with_pre_recovered_and_lane(
+        let now_sec = ctx.pool_now_sec();
+        match ctx.trx_pool().insert_with_pre_recovered_and_lane(
             packed_trx,
             pre_recovered,
             opts.subjective_billing_lane,
@@ -13191,22 +13220,146 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
     (Ok((trace, newly_queued)), started.elapsed())
 }
 
+/// The loop that runs API queue jobs between writer commands: the Savanna writer, or the
+/// legacy DPoS loop before the switch.
+trait ApiJobRunner {
+    /// Runs one job (see [`ApiDrainHost::run`]).
+    fn run_api_job(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>);
+    /// `true` once the loop has to stop: a drain then ends at once.
+    fn halted(&self) -> bool;
+    /// The budget of one read-only transaction (Spring `_ro_max_trx_time_us`).
+    fn read_only_trx_budget(&self) -> Duration;
+}
+
+impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
+    fn run_api_job(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
+        run_api_job(self, envelope, window_end);
+    }
+
+    fn halted(&self) -> bool {
+        self.fatal_error.is_some()
+    }
+
+    fn read_only_trx_budget(&self) -> Duration {
+        Duration::from_micros(self.ctrl.read_only_max_transaction_time_us())
+    }
+}
+
 /// The chain writer as seen by an API queue drain (PRR-012, PRR-045).
-struct WriterApiHost<'a, B: FinalizedBackend> {
-    ctx: &'a mut WriterContext<B>,
+struct WriterApiHost<'a, R: ApiJobRunner> {
+    ctx: &'a mut R,
     cmd_rx: &'a std_mpsc::Receiver<WriterCommand>,
     api_queue: &'a WriterApiQueue,
     /// A writer command received during the drain; the writer loop runs it next.
     stashed: &'a mut Option<WriterCommand>,
 }
 
-impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
+/// When API queue work runs between writer commands (PRR-012, PRR-045): only when the
+/// command channel is empty, when a `DrainApiQueue` doorbell reaches the head of the channel,
+/// or when a read window is due. A command that arrives during a drain is kept in `stashed`
+/// and runs next.
+struct ApiSchedule {
+    read_window: ReadWindowPolicy,
+    stashed: Option<WriterCommand>,
+    /// A drain or read window can end with query or transaction work left after consuming the
+    /// doorbell that asked for it ([`WriterApiHost::main_pending`]). Under a never-empty
+    /// channel nothing would ring again, so the loop re-arms itself: after the next writer
+    /// command it runs one more slice, keeping one API slice per writer command, as a
+    /// doorbell would.
+    rearm: bool,
+    command_since_drain: bool,
+}
+
+impl ApiSchedule {
+    fn new(read_only_trx: &crate::trx_time_limits::ReadOnlyTrxOptions) -> Self {
+        Self {
+            read_window: ReadWindowPolicy::new(
+                Duration::from_micros(u64::from(read_only_trx.write_window_time_us)),
+                Duration::from_micros(u64::from(read_only_trx.read_window_time_us)),
+                Instant::now(),
+            ),
+            stashed: None,
+            rearm: false,
+            command_since_drain: false,
+        }
+    }
+
+    /// The next writer command, after the API work that is due before it. `None` once the
+    /// command channel is closed.
+    fn next_command<R: ApiJobRunner>(
+        &mut self,
+        runner: &mut R,
+        cmd_rx: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+    ) -> Option<WriterCommand> {
+        loop {
+            // Spring's read window: once a write window has elapsed, waiting read-only
+            // transactions run even while other writer commands wait; a waiting block ends
+            // the window early, as Spring's `should_exit` does when `net_plugin` receives one.
+            if api_queue.len(ApiLane::ReadOnly) > 0 && self.read_window.due(Instant::now()) {
+                let mut host = WriterApiHost {
+                    ctx: &mut *runner,
+                    cmd_rx,
+                    api_queue,
+                    stashed: &mut self.stashed,
+                };
+                crate::api_queue::run_read_window(
+                    api_queue,
+                    &mut host,
+                    &mut self.read_window,
+                    false,
+                );
+                self.rearm |= api_queue.has_drain_work();
+            }
+            if self.rearm && self.command_since_drain {
+                self.drain(runner, cmd_rx, api_queue, false);
+            }
+            if let Some(cmd) = self.stashed.take() {
+                return Some(cmd);
+            }
+            match cmd_rx.try_recv() {
+                Ok(cmd) => return Some(cmd),
+                Err(std_mpsc::TryRecvError::Disconnected) => return None,
+                Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
+                    self.drain(runner, cmd_rx, api_queue, true);
+                }
+                Err(std_mpsc::TryRecvError::Empty) => return cmd_rx.recv().ok(),
+            }
+        }
+    }
+
+    /// Records the command the loop is about to run.
+    fn note_command(&mut self, cmd: &WriterCommand) {
+        self.command_since_drain |= !matches!(cmd, WriterCommand::DrainApiQueue);
+    }
+
+    /// One slice of API work (`idle`: the command channel was empty).
+    fn drain<R: ApiJobRunner>(
+        &mut self,
+        runner: &mut R,
+        cmd_rx: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+        idle: bool,
+    ) {
+        let mut host = WriterApiHost {
+            ctx: runner,
+            cmd_rx,
+            api_queue,
+            stashed: &mut self.stashed,
+        };
+        crate::api_queue::drain_slice(api_queue, &mut host, &mut self.read_window, idle);
+        self.rearm = api_queue.has_drain_work();
+        self.command_since_drain = false;
+    }
+}
+
+impl<R: ApiJobRunner> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, R> {
     fn run(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
-        run_api_job(self.ctx, envelope, window_end);
+        self.ctx.run_api_job(envelope, window_end);
     }
 
     fn main_pending(&mut self) -> bool {
-        if self.ctx.fatal_error.is_some() || self.stashed.is_some() {
+        if self.ctx.halted() || self.stashed.is_some() {
             return true;
         }
         loop {
@@ -13232,7 +13385,7 @@ impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
     }
 
     fn read_only_trx_budget(&self) -> Duration {
-        Duration::from_micros(self.ctx.ctrl.read_only_max_transaction_time_us())
+        self.ctx.read_only_trx_budget()
     }
 
     fn now(&self) -> Instant {
@@ -13430,13 +13583,7 @@ fn run_api_job<B: FinalizedBackend>(
             mode,
             reply,
         } => {
-            let opts = SpeculativeTrxOptions {
-                read_only: mode == ApiTrxMode::ReadOnly,
-                dry_run: mode == ApiTrxMode::DryRun,
-                hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
-                cancel: Some(cancel),
-                subjective_billing_lane: SubjectiveBillingLane::Api,
-            };
+            let opts = api_trx_options(mode, deadline, cancel, window_end);
             let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
                 ctx,
                 packed_trx,
@@ -13444,6 +13591,23 @@ fn run_api_job<B: FinalizedBackend>(
                 &opts,
             )));
         }
+    }
+}
+
+/// Execution options of an HTTP API transaction: the request deadline (and the read window
+/// end for a read-only one) as a hard cap, and the request's cancel flag.
+fn api_trx_options(
+    mode: ApiTrxMode,
+    deadline: Instant,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    window_end: Option<Instant>,
+) -> SpeculativeTrxOptions {
+    SpeculativeTrxOptions {
+        read_only: mode == ApiTrxMode::ReadOnly,
+        dry_run: mode == ApiTrxMode::DryRun,
+        hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
+        cancel: Some(cancel),
+        subjective_billing_lane: SubjectiveBillingLane::Api,
     }
 }
 

@@ -181,6 +181,16 @@ impl<B: FinalizedBackend> TrxTimeLimits for SavannaChainController<B> {
     }
 }
 
+impl TrxTimeLimits for antelope_chain::SpeculativeTrxPolicy {
+    fn set_max_trx_us(&mut self, us: u64) {
+        self.set_max_transaction_time_us(us);
+    }
+
+    fn set_ro_max_trx_us(&mut self, us: u64) {
+        self.set_read_only_max_transaction_time_us(us);
+    }
+}
+
 /// Applies the startup limits: the speculative limit from `max_transaction_time_ms` and, when
 /// read-only execution is enabled, the read-only limit computed once (Spring parity).
 pub fn apply_startup_trx_time_limits(

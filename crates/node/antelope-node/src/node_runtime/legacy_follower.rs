@@ -6,13 +6,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, CodeCacheBinding, ExecutionTier, SavannaChainController, ShipTableRegistry,
+    ChainError, CodeCacheBinding, ExecutionTier, PreRecoveredTx, SavannaChainController,
+    ShipTableRegistry, SpeculativeTrxOptions, SpeculativeTrxPolicy, TransactionTrace,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::{LegacyDposState, LegacyReplayState},
     ship::ShipBlockDeltas,
     state_wasm_config_to_frontend,
 };
-use antelope_primitives::{BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, SignedBlock};
+use antelope_primitives::{
+    BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, PackedTransaction, SignedBlock,
+    Transaction, WirePublicKey,
+};
 use antelope_state::{
     ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
     FinalizedBackend, StateError, StateStore,
@@ -1396,6 +1400,91 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     pub(super) fn failed(&self) -> bool {
         self.failed
     }
+
+    /// Stops the follower for good after a node-local fault outside block application.
+    pub(super) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// Executes a transaction on top of the selected head and rolls it back, as Spring does
+    /// for a transaction it receives before the Savanna switch. The head state is the same
+    /// before and after: a transaction never holds an undo session past this call, so the
+    /// next block, fork switch or LIB commit sees exactly the state the head block left.
+    pub(super) fn push_transaction_speculative(
+        &mut self,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> std::result::Result<TransactionTrace, ChainError> {
+        if self.failed {
+            return Err(ChainError::Spec(
+                "legacy follower requires restart after storage failure".into(),
+            ));
+        }
+        let open_sessions = self.state.undo_depth();
+        let tip = self.path.back().expect("durable anchor");
+        let result = tip.push_transaction_speculative(
+            &mut self.state,
+            &mut self.executor,
+            policy,
+            packed_trx,
+            pre_recovered,
+            opts,
+        );
+        if self.state.undo_depth() != open_sessions {
+            // The rollback itself failed. Never apply a block on top of what is left.
+            self.failed = true;
+            return Err(ChainError::Spec(
+                "legacy follower could not roll back a speculative transaction".into(),
+            ));
+        }
+        result
+    }
+
+    /// The subset of `available_keys` that authorizes `trx` at the selected head.
+    pub(super) fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> std::result::Result<Vec<WirePublicKey>, ChainError> {
+        self.tip()
+            .get_required_keys(&self.state, trx, available_keys)
+    }
+
+    /// What selecting a block whose parent is `parent` would change on the selected branch:
+    /// the blocks it would drop, and the already retained blocks of the other branch it would
+    /// bring in, both oldest first. Taken before the push, which may prune either.
+    pub(super) fn branch_switch(&self, parent: Checksum256) -> BranchSwitch {
+        let mut switch = BranchSwitch::default();
+        let mut id = parent;
+        let fork_point = loop {
+            if let Some(at) = self.path.iter().position(|state| state.block_id() == id) {
+                break at;
+            }
+            let Some(entry) = self.fork_db.shared_entry(&id) else {
+                // Not linked to the selected branch: nothing of it can be told apart.
+                return BranchSwitch::default();
+            };
+            id = entry.previous_id;
+            switch.brought_in.push(Arc::clone(entry));
+        };
+        switch.brought_in.reverse();
+        switch.dropped = self
+            .path
+            .iter()
+            .skip(fork_point + 1)
+            .filter_map(|state| self.fork_db.shared_entry(&state.block_id()).cloned())
+            .collect();
+        switch
+    }
+}
+
+/// The retained blocks a branch switch drops from and brings into the selected branch.
+#[derive(Default)]
+pub(super) struct BranchSwitch {
+    pub(super) dropped: Vec<Arc<ForkDbEntry>>,
+    pub(super) brought_in: Vec<Arc<ForkDbEntry>>,
 }
 
 #[cfg(test)]
@@ -1704,6 +1793,102 @@ mod tests {
         follower.push(block, &block.to_fc_bytes()?, &mut |_, _| {
             panic!("unexpected LIB")
         })
+    }
+
+    /// SHA-256 of a v8 snapshot of the follower's head state: every row of it.
+    fn state_digest(follower: &Follower, dir: &std::path::Path) -> Result<Checksum256> {
+        let (sha256, _) = crate::shadow::export_staged_snapshot_v8_atomic(
+            follower.state(),
+            &dir.join("state.bin"),
+        )?;
+        Ok(sha256)
+    }
+
+    /// Runs `packed` on the follower's head with the default local policy.
+    fn speculate(
+        follower: &mut Follower,
+        policy: &mut SpeculativeTrxPolicy,
+        packed: &PackedTransaction,
+    ) -> std::result::Result<TransactionTrace, ChainError> {
+        follower.push_transaction_speculative(
+            policy,
+            packed,
+            None,
+            &SpeculativeTrxOptions::default(),
+        )
+    }
+
+    /// Transactions run on the selected head and are rolled back. Two followers apply the
+    /// same blocks; one of them also runs transactions between the blocks, one that
+    /// succeeds and one that fails. Their head states are the same after every block, row
+    /// for row, and the account the successful transaction created exists in neither.
+    #[test]
+    fn speculative_transactions_never_reach_block_application() -> Result<()> {
+        use crate::node_runtime::legacy_tests::newaccount_trx;
+        let mut busy_fixture = Fixture::new()?;
+        let mut quiet_fixture = Fixture::new()?;
+        let mut busy = busy_fixture.open()?;
+        let mut quiet = quiet_fixture.open()?;
+        let mut branch = busy_fixture.base.clone();
+        let round = branch.round;
+        let key = Arc::clone(&branch.key);
+        let chain_id = busy_fixture.spec.network.chain_id;
+        let timing = busy_fixture.spec.timing;
+        let dave = "dave".parse::<antelope_primitives::Name>()?.as_u64();
+        let mut policy = SpeculativeTrxPolicy::default();
+        let scratch = tempfile::tempdir()?;
+
+        for slot in round..round + 3 {
+            let block = branch.next(slot, 0)?;
+            assert!(reversible(&mut busy, &block)?);
+            assert!(reversible(&mut quiet, &block)?);
+            assert_eq!(busy.id(), quiet.id());
+
+            let before = state_digest(&busy, scratch.path())?;
+            let head = busy.head().clone();
+            let good = newaccount_trx(chain_id, &timing, &head, &key, &key, &["dave"], 30)?;
+            let trace = speculate(&mut busy, &mut policy, &good).expect("valid transaction");
+            assert_eq!(
+                trace.block_num,
+                head.block_num() + 1,
+                "runs in the pending block"
+            );
+            assert_eq!(
+                trace.receipt.map(|r| r.status),
+                Some(antelope_primitives::TransactionStatus::Executed)
+            );
+            assert_eq!(trace.action_traces.len(), 1);
+            // The same transaction again: nothing of the first run is left to collide with.
+            speculate(&mut busy, &mut policy, &good).expect("first run was rolled back");
+
+            let stranger = PrivateKey::from_k1_bytes([9; 32])?;
+            let bad = newaccount_trx(chain_id, &timing, &head, &key, &stranger, &["erin"], 30)?;
+            speculate(&mut busy, &mut policy, &bad).expect_err("signed by the wrong key");
+            let expired = newaccount_trx(chain_id, &timing, &head, &key, &key, &["frank"], -1)?;
+            speculate(&mut busy, &mut policy, &expired).expect_err("already expired");
+
+            assert!(!busy.failed());
+            assert!(busy.state().get_account(dave)?.is_none());
+            assert_eq!(
+                state_digest(&busy, scratch.path())?,
+                before,
+                "transactions changed the head state at #{}",
+                head.block_num()
+            );
+            assert_eq!(
+                before,
+                state_digest(&quiet, scratch.path())?,
+                "block #{} applied differently after speculative transactions",
+                head.block_num()
+            );
+        }
+        // The restart replay of the same blocks agrees as well.
+        let (head, digest) = (busy.id(), state_digest(&busy, scratch.path())?);
+        drop(busy);
+        let busy = busy_fixture.open()?;
+        assert_eq!(busy.id(), head);
+        assert_eq!(state_digest(&busy, scratch.path())?, digest);
+        Ok(())
     }
 
     #[test]
