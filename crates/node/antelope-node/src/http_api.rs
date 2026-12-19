@@ -604,6 +604,8 @@ pub enum SpringRpcError {
     UnsatisfiedAuthorization(String),
     /// `3090005` (`irrelevant_auth_exception`, HTTP `500`) — irrelevant authority declared on action.
     IrrelevantAuthException(String),
+    /// `3090007` (`invalid_permission`, HTTP `500`) — an empty actor or permission name.
+    InvalidPermission(String),
     /// `3100002` (`unknown_block_exception`, HTTP `400`) — requested block height or ID does not exist.
     UnknownBlockException(String),
     /// `3100008` (`unsupported_feature`, HTTP `500`) — feature not enabled on this node (e.g.
@@ -681,6 +683,7 @@ impl SpringRpcError {
             Self::TxIrrelevantSig(_) => 3_090_002,
             Self::UnsatisfiedAuthorization(_) => 3_090_003,
             Self::IrrelevantAuthException(_) => 3_090_005,
+            Self::InvalidPermission(_) => 3_090_007,
             Self::UnknownBlockException(_) => 3_100_002,
             Self::UnsupportedFeature(_) => 3_100_008,
             Self::PluginException(_) => 3_110_000,
@@ -740,6 +743,7 @@ impl SpringRpcError {
             Self::TxIrrelevantSig(_) => "tx_irrelevant_sig",
             Self::UnsatisfiedAuthorization(_) => "unsatisfied_authorization",
             Self::IrrelevantAuthException(_) => "irrelevant_auth_exception",
+            Self::InvalidPermission(_) => "invalid_permission",
             Self::UnknownBlockException(_) => "unknown_block_exception",
             Self::UnsupportedFeature(_) => "unsupported_feature",
             Self::PluginException(_) => "plugin_exception",
@@ -813,6 +817,7 @@ impl SpringRpcError {
                 "Provided keys, permissions, and delays do not satisfy declared authorizations"
             }
             Self::IrrelevantAuthException(_) => "Irrelevant authority included",
+            Self::InvalidPermission(_) => "Invalid Permission",
             Self::UnknownBlockException(_) => "Unknown block",
             Self::UnsupportedFeature(_) => "Feature is currently unsupported",
             Self::PluginException(_) => "Plugin exception",
@@ -880,6 +885,7 @@ impl SpringRpcError {
             | Self::TxDuplicateSig(_)
             | Self::TxIrrelevantSig(_)
             | Self::IrrelevantAuthException(_)
+            | Self::InvalidPermission(_)
             | Self::UnsupportedFeature(_)
             | Self::ActorWhitelistException(_)
             | Self::ActorBlacklistException(_)
@@ -942,6 +948,7 @@ impl SpringRpcError {
             | Self::TxIrrelevantSig(m)
             | Self::UnsatisfiedAuthorization(m)
             | Self::IrrelevantAuthException(m)
+            | Self::InvalidPermission(m)
             | Self::UnknownBlockException(m)
             | Self::UnsupportedFeature(m)
             | Self::PluginException(m)
@@ -1285,6 +1292,11 @@ fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
         || lower.contains("irrelevant_auth_exception")
     {
         return SpringRpcError::IrrelevantAuthException(owned);
+    }
+    // Spring `find_permission` / `get_permission` reject an empty actor or permission name
+    // with `invalid_permission` before any lookup (`authorization_manager.cpp:266-277`).
+    if lower.contains("invalid permission") || lower.contains("invalid_permission") {
+        return SpringRpcError::InvalidPermission(owned);
     }
     if lower.contains("missing authority")
         || lower.contains("unsatisfied authorization")
@@ -7583,6 +7595,36 @@ mod tests {
 
     /// A contract that is not compiled yet says nothing about the transaction, so the
     /// client must get the retryable deadline error and not an action failure.
+    /// Spring's `find_permission` throws `invalid_permission` (`3090007`, HTTP `500`) for an
+    /// empty actor or permission name. A well-formed permission that does not exist is
+    /// `unsatisfied_authorization` (`3090003`, HTTP `401`).
+    #[test]
+    fn invalid_and_missing_permissions_get_springs_codes() {
+        for (reason, code, status) in [
+            (
+                "block validation failed at height 10: Invalid permission alice@",
+                3_090_007,
+                500,
+            ),
+            (
+                "block validation failed at height 10: non-existent permission alice@nosuchperm",
+                3_090_003,
+                401,
+            ),
+        ] {
+            let err = classify_chain_validation_error(reason);
+            assert_eq!(
+                (err.fc_code(), err.http_status()),
+                (code, status),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            classify_chain_validation_error("Invalid permission @active").name(),
+            "invalid_permission"
+        );
+    }
+
     #[test]
     fn a_busy_compiler_is_reported_as_a_deadline_and_not_as_an_action_failure() {
         for reason in [

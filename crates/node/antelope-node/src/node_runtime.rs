@@ -4009,9 +4009,8 @@ impl ChainApiService for RuntimeChainApiService {
         .map_err(ApiError::from)
     }
 
-    /// Always on the writer's query lane, also in `irreversible` read mode: the check needs
-    /// the controller's activated protocol features, which finalized state alone does not
-    /// carry. It is bounded by the transaction's authorizations.
+    /// Always on the writer's query lane, also in `irreversible` read mode, so it checks the
+    /// keys against the permissions at head. It is bounded by the transaction's authorizations.
     fn get_required_keys(
         &self,
         trx: &Transaction,
