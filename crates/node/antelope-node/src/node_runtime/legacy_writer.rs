@@ -298,6 +298,8 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 follower.flush_archive_batch(&mut |entry, sync| {
                     verify_or_append_block_log(&mut log, entry, sync)
                 })?;
+                // Archive replay has no pool to settle: do not retain the last block's ids.
+                follower.clear_joined_blocks();
                 if applied > 0 {
                     let elapsed = started.elapsed();
                     let bps = f64::from(applied) / elapsed.as_secs_f64().max(1e-6);
