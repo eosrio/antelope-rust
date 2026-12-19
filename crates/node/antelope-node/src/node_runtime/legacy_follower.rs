@@ -687,6 +687,8 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             follower.fork_db.persist()?;
         }
         follower.publish_ship_head()?;
+        // Startup replay has no writer to settle: do not hold trace ids of the last block.
+        follower.joined.clear();
         Ok(follower)
     }
 
@@ -1411,6 +1413,12 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     /// oldest first, with the transaction IDs their traces carry.
     pub(super) fn take_joined_blocks(&mut self) -> Vec<JoinedBlock> {
         std::mem::take(&mut self.joined)
+    }
+
+    /// Drops the joined-block ids retained by an offline replay that has no writer to
+    /// settle them (startup log replay, archive replay).
+    pub(super) fn clear_joined_blocks(&mut self) {
+        self.joined.clear();
     }
 
     pub(super) fn ids(&self) -> impl Iterator<Item = Checksum256> + '_ {
