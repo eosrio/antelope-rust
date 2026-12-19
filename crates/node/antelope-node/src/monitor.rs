@@ -2361,7 +2361,7 @@ fn render_bp_peering_metrics(out: &mut String, snapshot: &serde_json::Value) {
 /// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
 /// off-writer vote verification).
 fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
-    let series: [(&str, &str, &str, u64); 42] = [
+    let series: [(&str, &str, &str, u64); 44] = [
         (
             "antelope_p2p_inbound_queued_bytes",
             "gauge",
@@ -2439,6 +2439,18 @@ fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
             "counter",
             "Gossiped transactions from inbound peers dropped without being executed because their host, or the hosts with no queued transaction together, had used up the budget for transactions that are not queued.",
             g.inbound_trx_dropped_failure_budget,
+        ),
+        (
+            "antelope_p2p_inbound_trx_dropped_rate_limit_total",
+            "counter",
+            "Transactions from inbound P2P peers dropped without being executed because the peer was over max_messages_per_sec_per_peer; the peer stays connected.",
+            g.inbound_trx_dropped_rate_limit,
+        ),
+        (
+            "antelope_p2p_inbound_rate_limit_waits_total",
+            "counter",
+            "Messages other than transactions from inbound P2P peers that waited for the peer's max_messages_per_sec_per_peer limit before being handled.",
+            g.inbound_rate_limit_waits,
         ),
         (
             "antelope_p2p_inbound_block_decodes_total",

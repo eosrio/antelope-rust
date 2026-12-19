@@ -26191,9 +26191,9 @@ mod prr046_vote_tests {
         const FLOOD: usize = 2_000;
         let blocks = fixture_blocks();
         let tmp = TempDir::new().expect("temp dir");
-        // Raise the inbound message rate limit so the tight loopback flood tests the PRR-046
-        // invalid-vote close path (`expect_closed_without_go_away`) rather than racing against
-        // the benign 500 msg/s token bucket (`GoAway(BenignOther)`).
+        // Raise the inbound message rate limit so the tight loopback flood reaches the PRR-046
+        // invalid-vote close path (`expect_closed_without_go_away`) at full speed instead of
+        // being slowed by the 500 msg/s token bucket.
         let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
             cfg.p2p_max_messages_per_sec_per_peer = 1_000_000;
         })
@@ -26256,10 +26256,10 @@ mod prr046_vote_tests {
         handle.wait_stopped().await.expect("clean shutdown");
     }
 
-    /// Even when a peer floods invalid votes faster than `max_messages_per_sec_per_peer` so the
-    /// inbound rate limiter trips first (`GoAway(BenignOther)`), the forged votes already
-    /// dispatched to the vote verifier still record a misbehavior strike and put the host into
-    /// cooldown (so the attacker cannot evade cooldown by flooding above the rate limit).
+    /// When a peer floods invalid votes faster than `max_messages_per_sec_per_peer`, the rate
+    /// limiter only slows it down (#194): it never closes a handshaked peer. The forged votes it
+    /// lets through still record a misbehavior strike, which closes the connection without a
+    /// `go_away` and puts the host into cooldown, so flooding above the limit evades nothing.
     #[tokio::test]
     async fn prr046_over_limit_invalid_vote_flood_still_records_strike_and_cools_host() {
         const FLOOD: usize = 200;
@@ -26310,8 +26310,8 @@ mod prr046_vote_tests {
         let _ = attacker.write_all(&burst).await;
         let _ = attacker.flush().await;
 
-        // Drain the attacker socket until the server closes it; only benign rate-limit GoAway
-        // (or immediate EOF if verification won the race) is permitted.
+        // Drain the attacker socket until the server closes it. The strike closes it without a
+        // `go_away`; the rate limiter must not close it with one.
         let deadline = Instant::now() + FAKE_IO;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -26319,21 +26319,18 @@ mod prr046_vote_tests {
             match read_msg(&mut attacker, left).await {
                 None => break,
                 Some(NetMessage::GoAway(ga)) => {
-                    assert_eq!(
-                        ga.reason,
-                        GoAwayReason::BenignOther,
-                        "unexpected GoAway reason: {:?}",
-                        ga.reason
-                    );
+                    panic!("the rate limiter closed a handshaked peer: {:?}", ga.reason)
                 }
                 Some(_) => {}
             }
         }
         drop(attacker);
 
-        let stats = wait_stats(&reg, "invalid vote rejected after rate-limit close", |s| {
-            s.votes_rejected_invalid >= 1
-        })
+        let stats = wait_stats(
+            &reg,
+            "invalid vote rejected during a rate-limited flood",
+            |s| s.votes_rejected_invalid >= 1,
+        )
         .await;
         assert_eq!(stats.votes_verified, 0, "{stats:?}");
 
