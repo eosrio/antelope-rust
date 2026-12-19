@@ -3107,3 +3107,119 @@ async fn legacy_pool_keeps_a_transaction_of_both_branches_included() -> Result<(
     node.wait_stopped().await?;
     Ok(())
 }
+
+/// The transaction ids the legacy writer settles the pool with are taken from the block's
+/// execution traces; they must equal the ids its receipts carry.
+#[test]
+fn legacy_joined_block_trx_ids_match_block_receipts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    let genesis = resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    crate::genesis::seed_legacy_genesis_checkpoint_state(&mut state, &spec, &genesis)?;
+    let (fork_db, _) = ForkDbStore::open_or_recover(tmp.path().join("fork_db.dat"))?;
+    let mut follower = LegacyFollower::open_with_ship(
+        state,
+        spec.clone(),
+        ExecutionTier::Wasmi,
+        None,
+        fork_db,
+        None,
+        None,
+        &mut |_, _, _| Ok(()),
+    )?;
+    let bytes = include_bytes!(
+        "../../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+    );
+    let mut reader = FcReader::new(bytes);
+    let _genesis_block = SignedBlock::fc_decode(&mut reader)?;
+    let mut with_trxs = 0;
+    while reader.remaining() != 0 {
+        let block = SignedBlock::fc_decode(&mut reader)?;
+        let raw = block.to_fc_bytes()?;
+        follower.push(&block, &raw, &mut |_, _| Ok(()))?;
+        let joined = follower.take_joined_blocks();
+        assert_eq!(joined.len(), 1);
+        let expected: Vec<Checksum256> = block
+            .transactions
+            .iter()
+            .filter_map(|receipt| match &receipt.trx {
+                antelope_primitives::TransactionReceiptTrx::Id(id) => Some(*id),
+                antelope_primitives::TransactionReceiptTrx::Packed(packed) => {
+                    packed.unpack_transaction().ok()?.id().ok()
+                }
+            })
+            .collect();
+        assert_eq!(
+            joined[0].included_trx_ids,
+            expected,
+            "trace ids disagree with the receipts of block #{}",
+            block.block_num()
+        );
+        with_trxs += usize::from(!expected.is_empty());
+    }
+    assert!(with_trxs > 0, "fixture must contain transactions");
+
+    // A transaction the block names by ID keeps that ID even when its trace (an `eosio::onerror`
+    // trace) carries the onerror transaction's ID. A packed transaction's ID is its trace's ID.
+    let deferred = Checksum256([0x11; 32]);
+    let onerror = Checksum256([0x22; 33 - 1]);
+    let mut block = SignedBlock {
+        signed_header: antelope_primitives::SignedBlockHeader {
+            header: BlockHeader::default(),
+            producer_signature: WireSignature::K1([0; 65]),
+        },
+        transactions: vec![antelope_primitives::TransactionReceipt {
+            header: antelope_primitives::TransactionReceiptHeader {
+                status: antelope_primitives::TransactionStatus::SoftFail,
+                cpu_usage_us: 0,
+                net_usage_words: antelope_primitives::VarUint32(0),
+            },
+            trx: antelope_primitives::TransactionReceiptTrx::Id(deferred),
+        }],
+        block_extensions: Vec::new(),
+    };
+    let trace = |id: Checksum256| antelope_chain::TransactionTrace {
+        id,
+        block_num: 0,
+        block_time: BlockSlot(0),
+        receipt: None,
+        net_usage: 0,
+        scheduled: true,
+        action_traces: Vec::new(),
+    };
+    let mut traces = antelope_chain::exec::LegacyBlockTraces {
+        onblock_trace: None,
+        onblock_trace_extras: None,
+        transaction_traces: vec![trace(onerror)],
+        ship_trace_extras: Vec::new(),
+        no_dup_deferred_id_active: false,
+        rule_flags: Default::default(),
+        tx_access_records: Vec::new(),
+    };
+    assert_eq!(
+        super::legacy_follower::included_trx_ids(&block, &traces),
+        vec![deferred],
+        "an ID receipt must use the block's ID, not the onerror trace ID"
+    );
+    let key = antelope_crypto::PrivateKey::from_k1_bytes([7; 32])?;
+    let packed = newaccount_trx(
+        spec.network.chain_id,
+        &spec.timing,
+        &BlockHeader::default(),
+        &key,
+        &key,
+        &["dave"],
+        30,
+    )?;
+    let packed_id = packed.id()?;
+    traces.transaction_traces = vec![trace(packed_id)];
+    block.transactions[0].trx =
+        antelope_primitives::TransactionReceiptTrx::Packed(Box::new(packed));
+    assert_eq!(
+        super::legacy_follower::included_trx_ids(&block, &traces),
+        vec![packed_id],
+        "a packed receipt must use the ID its trace carries"
+    );
+    Ok(())
+}

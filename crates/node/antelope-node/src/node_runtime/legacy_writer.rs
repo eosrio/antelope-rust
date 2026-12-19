@@ -1,6 +1,8 @@
 //! Drive the DPoS phase on the same command channel and provider as its Savanna successor.
 
-use super::legacy_follower::{BranchSwitch, LegacyFollower, LegacyShipConfig, LegacyShipRecorder};
+use super::legacy_follower::{
+    BranchSwitch, JoinedBlock, LegacyFollower, LegacyShipConfig, LegacyShipRecorder,
+};
 use super::*;
 
 pub(super) struct LegacyWriter<B: FinalizedBackend> {
@@ -23,20 +25,6 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     critical_failure: Option<Arc<CriticalFailureSlot>>,
     /// Set by a node-local fault in a speculative transaction: the loop stops.
     fatal: Option<String>,
-}
-
-/// The transactions a block carries, by id.
-fn block_trx_ids(block: &SignedBlock) -> Vec<Checksum256> {
-    block
-        .transactions
-        .iter()
-        .filter_map(|receipt| match &receipt.trx {
-            antelope_primitives::TransactionReceiptTrx::Id(id) => Some(*id),
-            antelope_primitives::TransactionReceiptTrx::Packed(packed) => {
-                packed.unpack_transaction().ok()?.id().ok()
-            }
-        })
-        .collect()
 }
 
 // A restart can return to the last legacy checkpoint after the previous run had already
@@ -492,38 +480,35 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
 
     /// Marks the transactions of a block that joined the selected branch as included: they
     /// leave the pool, stay known as duplicates, and their pending subjective bills are
-    /// settled, as the Savanna writer does for each block it applies.
-    fn settle_included(&mut self, block: &SignedBlock) {
-        let ids = block_trx_ids(block);
-        if !ids.is_empty() {
-            self.mempool.mark_included(&ids);
+    /// settled, as the Savanna writer does for each block it applies. The ids are the ones
+    /// the block execution produced, so no transaction is unpacked again here.
+    fn settle_included(&mut self, joined: &JoinedBlock) {
+        if !joined.included_trx_ids.is_empty() {
+            self.mempool.mark_included(&joined.included_trx_ids);
         }
-        let block_time_us = self
-            .timing
-            .slot_to_timestamp_us(block.signed_header.header.timestamp)
-            .unwrap_or(0);
-        self.trx_policy
-            .on_block_committed(&ids, block.block_num(), block_time_us);
+        let block_time_us = self.timing.slot_to_timestamp_us(joined.slot).unwrap_or(0);
+        self.trx_policy.on_block_committed(
+            &joined.included_trx_ids,
+            joined.block_num,
+            block_time_us,
+        );
     }
 
-    /// Pool upkeep after `block` became the selected head. `switch` is what selecting it
-    /// changed on the branch when it did not extend the head (`None` for a linear
-    /// extension): the transactions of the blocks dropped go back to the pool, and those of
-    /// the blocks brought in are settled.
-    fn settle_pending_trxs(&mut self, block: &SignedBlock, switch: Option<BranchSwitch>) {
+    /// Pool upkeep after the selected head changed (`switch` is what selecting it dropped
+    /// when it did not extend the head): the transactions of the blocks dropped go back to
+    /// the pool, and each block that joined the selected branch is settled in order from
+    /// the ids its execution traces carry.
+    fn settle_pending_trxs(&mut self, switch: Option<BranchSwitch>) {
         if let Some(switch) = switch {
             let now_sec = SpeculativeTrxHost::pool_now_sec(self);
             for entry in &switch.dropped {
                 self.mempool
                     .reinsert_from_popped_block(&entry.raw_signed_block, now_sec);
             }
-            for entry in &switch.brought_in {
-                if let Ok(applied) = SignedBlock::from_fc_bytes(&entry.raw_signed_block) {
-                    self.settle_included(&applied);
-                }
-            }
         }
-        self.settle_included(block);
+        for joined in self.follower.take_joined_blocks() {
+            self.settle_included(&joined);
+        }
     }
 
     fn head(&self) -> HeadState {
@@ -704,7 +689,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             reversible_depth: head.block_num - head.last_irreversible_block_num,
         };
         if changed {
-            self.settle_pending_trxs(&block, switch);
+            self.settle_pending_trxs(switch);
             let raw_bytes = raw.len();
             self.publish(linear.then_some(raw))
                 .map_err(PublicationFailure)?;

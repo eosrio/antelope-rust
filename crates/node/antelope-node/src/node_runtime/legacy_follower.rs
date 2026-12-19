@@ -446,10 +446,32 @@ impl LegacyShipRecorder {
     }
 }
 
-type ExtendedLegacyState = (
-    LegacyReplayState,
-    Option<(LegacyBlockTraces, Option<ShipBlockDeltas>)>,
-);
+/// A block that joined the selected branch in the last successful push, with the transaction
+/// IDs it carries in receipt order, taken from its execution traces.
+pub(super) struct JoinedBlock {
+    pub(super) block_num: u32,
+    pub(super) slot: antelope_primitives::BlockSlot,
+    pub(super) included_trx_ids: Vec<Checksum256>,
+}
+
+/// The transaction IDs a block carries, in receipt order, from its execution traces: a packed
+/// transaction's ID is its trace's ID, and a transaction the block names by ID keeps that ID.
+/// Every transaction of the block has its trace at the same position.
+pub(super) fn included_trx_ids(
+    block: &SignedBlock,
+    traces: &LegacyBlockTraces,
+) -> Vec<Checksum256> {
+    debug_assert_eq!(traces.transaction_traces.len(), block.transactions.len());
+    block
+        .transactions
+        .iter()
+        .zip(&traces.transaction_traces)
+        .map(|(receipt, trace)| match &receipt.trx {
+            antelope_primitives::TransactionReceiptTrx::Id(id) => *id,
+            antelope_primitives::TransactionReceiptTrx::Packed(_) => trace.id,
+        })
+        .collect()
+}
 
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
     state: ChainState<B>,
@@ -478,6 +500,10 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
+    /// Blocks that joined the selected branch in the last successful `push`, oldest first.
+    /// The writer settles the transaction pool from these without unpacking block
+    /// transactions again.
+    joined: Vec<JoinedBlock>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -647,6 +673,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             action_admission_registry,
             gate: None,
             failed: false,
+            joined: Vec::new(),
         };
         let inserted = match log.as_deref() {
             Some(block_log) => follower.replay_log(block_log)?,
@@ -896,6 +923,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         raw: &[u8],
         before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
     ) -> Result<bool> {
+        self.joined.clear();
         ensure!(
             !self.failed,
             "legacy follower requires restart after storage failure"
@@ -973,6 +1001,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         raw: &[u8],
         before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
     ) -> Result<bool> {
+        self.joined.clear();
         ensure!(
             !self.failed,
             "legacy follower requires restart after storage failure"
@@ -1090,16 +1119,13 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         }
         let old = rank(self.tip());
         self.failed = true;
-        self.switch_to(parent)?;
+        let mut joined = self.switch_to(parent)?;
         let result = self.extend_state(block);
         let packed = match result {
-            Ok((child, history)) => {
+            Ok((child, traces, deltas)) => {
+                let included_trx_ids = included_trx_ids(block, &traces);
                 let record = if let Some(ship) = &self.ship {
-                    let (traces, deltas) = match history {
-                        Some((traces, deltas)) => (Some(traces), deltas),
-                        None => (None, None),
-                    };
-                    match ship.build_record(block, raw, child.block_id(), traces, deltas) {
+                    match ship.build_record(block, raw, child.block_id(), Some(traces), deltas) {
                         Ok(record) => Some(record),
                         Err(err) => {
                             let _ = self.state.pop_reversible_block();
@@ -1119,12 +1145,18 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 if let (Some(ship), Some(record)) = (&mut self.ship, record) {
                     ship.pending.push_back(record);
                 }
+                joined.push(JoinedBlock {
+                    block_num: block.block_num(),
+                    slot: block.signed_header.header.timestamp,
+                    included_trx_ids,
+                });
                 Ok(())
             }
             Err(err) => Err(err),
         };
         if packed.is_ok() && rank(self.tip()) > old {
             self.failed = false;
+            self.joined = joined;
             return Ok(true);
         }
         // Failed execution leaves us at the candidate's parent. A valid losing child
@@ -1146,31 +1178,28 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     fn extend_state(
         &mut self,
         block: &SignedBlock,
-    ) -> std::result::Result<ExtendedLegacyState, ChainError> {
+    ) -> std::result::Result<
+        (
+            LegacyReplayState,
+            LegacyBlockTraces,
+            Option<ShipBlockDeltas>,
+        ),
+        ChainError,
+    > {
         let tip = self.path.back().expect("durable anchor");
-        if let Some(ship) = &self.ship
-            && ship.needs_execution_history()
-        {
-            let (child, traces, deltas) = tip.apply_block_with_history(
-                &mut self.state,
-                &mut self.executor,
-                block,
-                ship.cfg.emit_deltas,
-            )?;
-            return Ok((child, Some((traces, deltas))));
-        }
-        let child = tip.apply_block(&mut self.state, &mut self.executor, block)?;
-        Ok((child, None))
+        let emit_deltas = self
+            .ship
+            .as_ref()
+            .is_some_and(|ship| ship.needs_execution_history() && ship.cfg.emit_deltas);
+        tip.apply_block_with_history(&mut self.state, &mut self.executor, block, emit_deltas)
     }
 
-    fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<()> {
-        let (child, history) = self.extend_state(block)?;
+    fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<JoinedBlock> {
+        let (child, traces, deltas) = self.extend_state(block)?;
+        let included_trx_ids = included_trx_ids(block, &traces);
         if let Some(ship) = &mut self.ship {
-            let (traces, deltas) = match history {
-                Some((traces, deltas)) => (Some(traces), deltas),
-                None => (None, None),
-            };
-            let record = match ship.build_record(block, raw, child.block_id(), traces, deltas) {
+            let record = match ship.build_record(block, raw, child.block_id(), Some(traces), deltas)
+            {
                 Ok(record) => record,
                 Err(err) => {
                     let _ = self.state.pop_reversible_block();
@@ -1180,14 +1209,20 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             ship.pending.push_back(record);
         }
         self.path.push_back(child);
-        Ok(())
+        Ok(JoinedBlock {
+            block_num: block.block_num(),
+            slot: block.signed_header.header.timestamp,
+            included_trx_ids,
+        })
     }
 
     // Move execution and the header/feature/vote history together. Only previously
     // authenticated blocks can be on this path; an inability to restore one is fatal.
-    fn switch_to(&mut self, mut id: Checksum256) -> Result<()> {
+    // Returns the blocks replayed onto the selected branch, oldest first.
+    fn switch_to(&mut self, mut id: Checksum256) -> Result<Vec<JoinedBlock>> {
+        let mut joined = Vec::new();
         if id == self.id() {
-            return Ok(());
+            return Ok(joined);
         }
         let mut suffix = Vec::new();
         while self
@@ -1222,10 +1257,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 .raw_signed_block
                 .clone();
             let block = SignedBlock::from_fc_bytes_exact(&raw, "legacy fork")?;
-            self.extend(&block, &raw)?;
+            joined.push(self.extend(&block, &raw)?);
             self.side_parents.remove(&child);
         }
-        Ok(())
+        Ok(joined)
     }
 
     fn finalize(
@@ -1372,6 +1407,12 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.path.len() - 1 + self.side_parents.len()
     }
 
+    /// Takes the blocks that joined the selected branch in the last successful `push`,
+    /// oldest first, with the transaction IDs their traces carry.
+    pub(super) fn take_joined_blocks(&mut self) -> Vec<JoinedBlock> {
+        std::mem::take(&mut self.joined)
+    }
+
     pub(super) fn ids(&self) -> impl Iterator<Item = Checksum256> + '_ {
         self.fork_db
             .entries()
@@ -1453,8 +1494,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     }
 
     /// What selecting a block whose parent is `parent` would change on the selected branch:
-    /// the blocks it would drop, and the already retained blocks of the other branch it would
-    /// bring in, both oldest first. Taken before the push, which may prune either.
+    /// the blocks it would drop, oldest first. Taken before the push, which may prune them.
     pub(super) fn branch_switch(&self, parent: Checksum256) -> BranchSwitch {
         let mut switch = BranchSwitch::default();
         let mut id = parent;
@@ -1467,9 +1507,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 return BranchSwitch::default();
             };
             id = entry.previous_id;
-            switch.brought_in.push(Arc::clone(entry));
         };
-        switch.brought_in.reverse();
         switch.dropped = self
             .path
             .iter()
@@ -1480,11 +1518,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     }
 }
 
-/// The retained blocks a branch switch drops from and brings into the selected branch.
+/// The retained blocks a branch switch drops from the selected branch.
 #[derive(Default)]
 pub(super) struct BranchSwitch {
     pub(super) dropped: Vec<Arc<ForkDbEntry>>,
-    pub(super) brought_in: Vec<Arc<ForkDbEntry>>,
 }
 
 #[cfg(test)]
