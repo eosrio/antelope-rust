@@ -3,6 +3,52 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.5] - 2026-12-19
+
+Chains still on legacy DPoS (before the Savanna switch) now get a working chain API: state reads are served from the last irreversible block, and transactions are executed, answered and relayed as on a Savanna chain. An inbound peer that goes over the P2P message rate limit is now slowed down instead of disconnected, and a stopped node releases its data directory before it reports shutdown.
+
+### Upgrade & Operator Notes
+
+- **Legacy DPoS chains no longer need a Spring node for the chain API.** State reads, transaction pushes and P2P transaction relay work before the Savanna switch (#225, #232). Read the Known Limitations below before moving public traffic.
+- **`read_mode = "irreversible"`** is now accepted on legacy DPoS chains; the startup refusal is gone (#225).
+- **P2P rate limit behaviour changed.** A handshaken peer that goes over `[p2p].max_messages_per_sec_per_peer` stays connected: its transactions over the limit are dropped and its other messages wait for the next token. Two new Prometheus counters show this: `antelope_p2p_inbound_trx_dropped_rate_limit_total` and `antelope_p2p_inbound_rate_limit_waits_total`. A connection that goes over the limit before its handshake is still closed (#236).
+- **Shutdown can take up to 10 seconds longer.** The HTTP server now waits for open connections and in-flight requests to release the chain state before the node reports it has stopped. After a 10 second grace period it logs what is still held and stops anyway (#239).
+
+### Known Limitations
+
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - In `head` mode, chain-state reads (`get_account`, `get_abi`, `get_table_rows`, `get_currency_balance` and similar) answer from the last irreversible block, not from head, until the switch. `get_info` reports head.
+  - The node does not produce legacy DPoS blocks.
+  - The `mem` storage backend still answers `503` for chain-state reads.
+  - Speculative transaction traces carry no console output.
+  - A transaction still pending across the Savanna switch is not yet covered by a test (#233).
+- **Transactions, on every chain:**
+  - A transaction that depends on an earlier one that is accepted but not yet in a block is rejected; Spring accepts it. Send it again once the first is in a block (#235).
+  - A transaction stopped by its CPU limit is answered with `408` `deadline_exception` (`3080006`); Spring answers `500` `tx_cpu_usage_exceeded` (`3080004`). Clients that tell the two apart will see the difference (#241).
+  - CPU billed for a contract's first, uncached run can differ from Spring: the subjective bill for a successful transaction and the time of a fallback compile are counted differently (#237).
+
+### Features
+
+- Chain-state reads on legacy DPoS chains: in `head` mode the 14 reads that `irreversible` mode serves (`get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, `get_raw_code_and_abi`, `get_table_rows`, `get_table_by_scope`, `get_currency_balance`, `get_currency_stats`, `get_producers`, `get_producer_schedule`, `get_finalizer_info`, `get_activated_protocol_features`, `get_consensus_parameters`) answer from the last irreversible block until a Savanna head is published, then from head. `get_producer_schedule` reports the legacy active, pending and proposed schedules, and `get_finalizer_info` is empty, as with Spring (#225).
+- Transactions on legacy DPoS chains: `push_transaction`, `send_transaction`, `send_transaction2`, `compute_transaction`, `send_read_only_transaction` and `get_required_keys` are served before the Savanna switch, with the same error codes as after it. Transactions gossiped over P2P are admitted and relayed. Each transaction runs on the head state and is always rolled back, so nothing speculative reaches block application. The pending pool follows applied blocks and fork switches and is handed over at the switch (#232).
+
+### Fixes
+
+- P2P: a handshaken inbound peer over the message rate limit is slowed instead of disconnected, which ends the reconnect loop a busy peer could fall into (#236).
+- `get_required_keys` checks only the declared authorizations, as Spring does. It no longer fails with `action_validate_exception` for transactions containing `updateauth`, `deleteauth`, `linkauth`, `unlinkauth` or `canceldelay`, so cleos can sign permission changes through the node. An empty actor or permission name answers `invalid_permission` (`3090007`) (#227).
+- Stopping a node now waits for keep-alive HTTP connections and in-flight requests to release the chain state. A restart on the same data directory could previously fail with `Database already open. Cannot acquire lock.` (#239).
+- Legacy DPoS: a block whose traces and receipts disagree in count is refused, and its reversible record removed, instead of settling the pool from a truncated list (#243).
+
+### Performance
+
+- Legacy DPoS: the pending pool is settled from the applied block's traces, so each block's transactions are no longer unpacked a second time (#240).
+
+### Tests & CI
+
+- Legacy speculative execution: rollback of state writes and of WASM runs, the Savanna switch, read-only and fork cases (#238).
+- `produce_block` tests that run uncached contracts have a higher per-transaction time limit (#229); the repack slow-commit budget test no longer depends on timers or machine load (#244).
+- CI: `Test Workspace` runs as six parallel shards with a pinned `rust-cache` action; required check names are unchanged (#230). The wasm-bindgen 0.2.130 download is pinned by SHA-256 in CI and Pages (#226).
+
 ## [0.2.0-beta.4] - 2026-12-18
 
 Security upgrade to Wasmtime 51.0.2. This release also brings legacy DPoS SHiP sessions to the chain head as Spring does, Savanna genesis fixes that let Spring apply the generated chain, and Spring-compatible handling of negative `limit` values in the chain API. Repack gains crash-safe `--resume`, single-pass verification and faster `NativeV2` output, and Winch fallbacks are now visible to operators.
