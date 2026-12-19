@@ -456,13 +456,23 @@ pub(super) struct JoinedBlock {
 
 /// The transaction IDs a block carries, in receipt order, from its execution traces: a packed
 /// transaction's ID is its trace's ID, and a transaction the block names by ID keeps that ID.
-/// Every transaction of the block has its trace at the same position.
+/// Every transaction of the block must have its trace at the same position; a count mismatch
+/// is refused rather than truncated by `zip`.
 pub(super) fn included_trx_ids(
     block: &SignedBlock,
     traces: &LegacyBlockTraces,
-) -> Vec<Checksum256> {
-    debug_assert_eq!(traces.transaction_traces.len(), block.transactions.len());
-    block
+) -> Result<Vec<Checksum256>, ChainError> {
+    if traces.transaction_traces.len() != block.transactions.len() {
+        return Err(ChainError::ValidationFailed {
+            block_num: block.block_num(),
+            reason: format!(
+                "legacy block carries {} transaction traces for {} receipts",
+                traces.transaction_traces.len(),
+                block.transactions.len()
+            ),
+        });
+    }
+    Ok(block
         .transactions
         .iter()
         .zip(&traces.transaction_traces)
@@ -470,7 +480,7 @@ pub(super) fn included_trx_ids(
             antelope_primitives::TransactionReceiptTrx::Id(id) => *id,
             antelope_primitives::TransactionReceiptTrx::Packed(_) => trace.id,
         })
-        .collect()
+        .collect())
 }
 
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
@@ -1125,7 +1135,15 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let result = self.extend_state(block);
         let packed = match result {
             Ok((child, traces, deltas)) => {
-                let included_trx_ids = included_trx_ids(block, &traces);
+                let included_trx_ids = match included_trx_ids(block, &traces) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        let _ = self.state.pop_reversible_block();
+                        self.switch_to(old.2)?;
+                        self.failed = false;
+                        return Err(LocalApplyError(err.to_string()).into());
+                    }
+                };
                 let record = if let Some(ship) = &self.ship {
                     match ship.build_record(block, raw, child.block_id(), Some(traces), deltas) {
                         Ok(record) => Some(record),
@@ -1198,7 +1216,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
 
     fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<JoinedBlock> {
         let (child, traces, deltas) = self.extend_state(block)?;
-        let included_trx_ids = included_trx_ids(block, &traces);
+        let included_trx_ids = included_trx_ids(block, &traces)?;
         if let Some(ship) = &mut self.ship {
             let record = match ship.build_record(block, raw, child.block_id(), Some(traces), deltas)
             {
