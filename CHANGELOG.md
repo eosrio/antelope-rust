@@ -23,7 +23,7 @@ Chains still on legacy DPoS (before the Savanna switch) now get a working chain 
   - Speculative transaction traces carry no console output.
   - A transaction still pending across the Savanna switch is not yet covered by a test (#233).
 - **Transactions, on every chain:**
-  - A transaction that depends on an earlier one that is accepted but not yet in a block is rejected; Spring accepts it. Send it again once the first is in a block (#235).
+  - A transaction that depends on an earlier one that is accepted but not yet in a block is rejected, as on a Spring node in its default `read-mode = head`. A Spring node running `read-mode = speculative` accepts it; there is no equivalent mode here yet. Send the second transaction once the first is in a block (#235).
   - A transaction stopped by its CPU limit is answered with `408` `deadline_exception` (`3080006`); Spring answers `500` `tx_cpu_usage_exceeded` (`3080004`). Clients that tell the two apart will see the difference (#241).
   - CPU billed for a contract's first, uncached run can differ from Spring: the subjective bill for a successful transaction and the time of a fallback compile are counted differently (#237).
 
