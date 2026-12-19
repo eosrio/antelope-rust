@@ -1216,7 +1216,13 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
 
     fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<JoinedBlock> {
         let (child, traces, deltas) = self.extend_state(block)?;
-        let included_trx_ids = included_trx_ids(block, &traces)?;
+        let included_trx_ids = match included_trx_ids(block, &traces) {
+            Ok(ids) => ids,
+            Err(err) => {
+                let _ = self.state.pop_reversible_block();
+                return Err(err.into());
+            }
+        };
         if let Some(ship) = &mut self.ship {
             let record = match ship.build_record(block, raw, child.block_id(), Some(traces), deltas)
             {
