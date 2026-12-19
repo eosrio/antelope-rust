@@ -25,8 +25,7 @@ use antelope_state::types::UsageAccumulator;
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLookup, SystemAccounts,
-    lookup_minimum_permission_for_system, permission_satisfies, well_known_name,
+    Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLookup, SystemAccounts, well_known_name,
 };
 use crate::controller::ChainError;
 use crate::features::FeatureSet;
@@ -1766,83 +1765,40 @@ pub fn get_required_keys<B: FinalizedBackend>(
     )
 }
 
-/// Runtime-configurable variant of [`get_required_keys`] using `sys` (`sysio` vs `eosio`).
+/// Runtime-configurable variant of [`get_required_keys`].
+///
+/// Like Spring, this only checks that `available_keys` satisfy every declared authorization.
+/// It does not look up linked minimum permissions or reject actions without authorizations:
+/// those are transaction-validation rules that Spring applies when the transaction is pushed,
+/// not here. `features` and `sys` are kept for API stability and are not consulted.
 pub fn get_required_keys_for_system<B: FinalizedBackend>(
     state: &ChainState<B>,
-    features: &FeatureSet,
+    _features: &FeatureSet,
     trx: &Transaction,
     available_keys: &[WirePublicKey],
     head_block_num: u32,
-    sys: SystemAccounts,
+    _sys: SystemAccounts,
 ) -> Result<Vec<WirePublicKey>, ChainError> {
-    let cfg_depth = state
+    let max_authority_depth = state
         .get_global_property()?
         .map_or(6, |g| g.configuration.max_authority_depth);
-    let max_delay_sec = state
-        .get_global_property()?
-        .map_or(3_888_000, |g| g.configuration.max_transaction_delay);
-    let auth_cfg = AuthCheckConfig {
-        max_authority_depth: cfg_depth,
-        max_transaction_delay_sec: max_delay_sec,
-        provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
-        allow_unused_keys: true,
-        fix_linkauth_restriction_activated: features
-            .rule_flags()
-            .fix_linkauth_restriction_enabled(),
-        block_num: head_block_num,
-    };
+    let provided_delay_us = i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000);
 
     let lookup = StatePermissionLookup(state);
     let key_set: BTreeSet<WirePublicKey> = available_keys.iter().cloned().collect();
     let empty_perms = BTreeSet::new();
     let mut checker = AuthorityChecker::new(
         &lookup,
-        auth_cfg.max_authority_depth,
+        max_authority_depth,
         &key_set,
         &empty_perms,
-        auth_cfg.provided_delay_us,
+        provided_delay_us,
     );
 
-    let mut permissions_to_satisfy: Vec<PermissionLevel> = Vec::new();
-    for act in &trx.actions {
-        if act.authorization.is_empty() {
-            return Err(ChainError::ValidationFailed {
-                block_num: head_block_num,
-                reason: format!(
-                    "action {}::{} declares empty authorization",
-                    act.account, act.name
-                ),
-            });
-        }
-        for declared in &act.authorization {
-            let min_perm = lookup_minimum_permission_for_system(
-                &lookup,
-                declared.actor,
-                act.account,
-                act.name,
-                sys,
-            )?;
-            if let Some(min_name) = min_perm {
-                let min_level = PermissionLevel {
-                    actor: declared.actor,
-                    permission: min_name,
-                };
-                if !permission_satisfies(&lookup, *declared, min_level) {
-                    return Err(ChainError::ValidationFailed {
-                        block_num: head_block_num,
-                        reason: format!(
-                            "declared authorization {}@{} does not satisfy minimum permission {}@{}",
-                            declared.actor,
-                            declared.permission,
-                            min_level.actor,
-                            min_level.permission
-                        ),
-                    });
-                }
-            }
-            permissions_to_satisfy.push(*declared);
-        }
-    }
+    let permissions_to_satisfy = trx
+        .actions
+        .iter()
+        .flat_map(|act| act.authorization.iter().copied());
 
     for perm in permissions_to_satisfy {
         if lookup.find_permission(perm).is_none() {
@@ -2690,6 +2646,103 @@ mod tests {
             TableIndexKind::SecondaryI256
         );
         assert!(TableIndexKind::from_key_type(2, "bogus").is_err());
+    }
+
+    /// Spring's `authorization_manager::get_required_keys` checks only that the keys satisfy
+    /// each declared authorization. It does not look up linked minimum permissions, so it
+    /// answers for the unlinkable native actions (`updateauth`, `linkauth`, ...) and for a
+    /// declared permission below the linked minimum, and it skips actions without
+    /// authorizations. Pushing such a transaction may still fail; this query does not.
+    #[test]
+    fn get_required_keys_checks_only_declared_authorizations_like_spring() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let n = |s: &str| Name::from_str(s).unwrap();
+        let alice = n("alice");
+        let active_key = WirePublicKey::K1([5u8; 33]);
+        let claim_key = WirePublicKey::K1([6u8; 33]);
+        for (name, parent, key) in [
+            ("active", 0, &active_key),
+            ("claim", n("active").as_u64(), &claim_key),
+        ] {
+            put_chain_permission(
+                &mut state,
+                &ChainPermissionRow {
+                    parent,
+                    owner: alice.as_u64(),
+                    name: n(name).as_u64(),
+                    last_updated: 100,
+                    last_used: 100,
+                    auth: Authority {
+                        threshold: 1,
+                        keys: vec![KeyWeight {
+                            key: key.clone(),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    },
+                },
+            )
+            .unwrap();
+        }
+        let action = |account: &str, name: &str, auth: &[&str]| antelope_primitives::Action {
+            account: n(account),
+            name: n(name),
+            authorization: auth
+                .iter()
+                .map(|perm| PermissionLevel {
+                    actor: alice,
+                    permission: n(perm),
+                })
+                .collect(),
+            data: Vec::new(),
+        };
+        let trx = |actions: Vec<antelope_primitives::Action>| Transaction {
+            header: antelope_primitives::TransactionHeader {
+                expiration: 1000,
+                ref_block_num: 0,
+                ref_block_prefix: 0,
+                max_net_usage_words: antelope_primitives::VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: antelope_primitives::VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions,
+            transaction_extensions: Vec::new(),
+        };
+        let features = FeatureSet::all_savanna_active(1);
+        let keys = [active_key.clone(), claim_key.clone()];
+        let required = |t: &Transaction| get_required_keys(&state, &features, t, &keys, 10);
+
+        for native in [
+            "updateauth",
+            "deleteauth",
+            "linkauth",
+            "unlinkauth",
+            "canceldelay",
+        ] {
+            let t = trx(vec![action("eosio", native, &["active"])]);
+            assert_eq!(
+                required(&t).unwrap_or_else(|e| panic!("eosio::{native}: {e}")),
+                vec![active_key.clone()],
+                "eosio::{native}"
+            );
+        }
+
+        // alice@claim is below the default minimum (`active`) for eosio.token::transfer.
+        let below_minimum = trx(vec![action("eosio.token", "transfer", &["claim"])]);
+        assert_eq!(required(&below_minimum).unwrap(), vec![claim_key.clone()]);
+
+        // An action without authorizations adds no keys and is not an error here.
+        let no_auth = trx(vec![
+            action("eosio.token", "open", &[]),
+            action("eosio.token", "transfer", &["active"]),
+        ]);
+        assert_eq!(required(&no_auth).unwrap(), vec![active_key.clone()]);
+
+        // A permission that does not exist is still unsatisfied.
+        let missing = trx(vec![action("eosio.token", "transfer", &["nosuchperm"])]);
+        assert!(required(&missing).is_err());
     }
 
     #[test]
