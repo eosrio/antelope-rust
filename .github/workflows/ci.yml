@@ -42,8 +42,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
-  test:
-    name: Test Workspace
+  test-node:
+    name: Test Workspace (node)
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -53,10 +53,92 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - run: cargo test --workspace
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # `cargo test --workspace` built this worker as part of the wasmtime package's tests;
+      # node tests assert its `.aclr` output, so the per-package shard builds it explicitly.
+      - name: Build out-of-process Cranelift compiler
+        run: cargo build --locked -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler
+      - run: cargo test -p antelope-node
+      - name: Rotate the block log under a low file descriptor limit
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -eo pipefail
+          testbin=$(cargo test --locked -p antelope-node --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "antelope_node" and .profile.test and .executable != null) | .executable')
+          test -x "$testbin"
+          # Only constrain the test process. Cargo and the linker need more files.
+          (ulimit -Sn 48
+           "$testbin" --test-threads=1 --exact node_runtime::cold_read_tests::saturated_cold_reads_leave_descriptors_and_locks_available_for_rotation
+          ) | tee "$RUNNER_TEMP/cold-reads.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/cold-reads.log"
+
+  test-mpc:
+    name: Test Workspace (mpc)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p antelope-mpc
+
+  test-rest:
+    name: Test Workspace (rest)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --exclude antelope-node --exclude antelope-mpc
+
+  test-ruzstd:
+    name: Test Workspace (ruzstd fallback)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Pure-Rust ruzstd fallback codec parity (--no-default-features)
         run: |
           cargo test --locked -p antelope-node --no-default-features --lib -- zstd_segment:: ship_store_spring::prr061_reader_tests::zlib_rs_and_flate2_agree_on_valid_and_adversarial_corpus repack::tests::repack_zstd_level_frame_blocks_and_resume_promise_enforcement
+
+  test-step3-gates:
+    name: Test Workspace (Step 3 gates)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Step 3 Spring refactor gates and hot-path benchmark check
         shell: bash
         run: |
@@ -74,19 +156,21 @@ jobs:
           cargo test --locked -p antelope-profile-test-v0 --test spring_refactor_gate_with_test_v0
           cargo test --locked -p antelope-profile-test-v0 --test profile_registry_integration
           cargo check --locked -p antelope-node --example bench_step3_hotpaths
-      - name: Rotate the block log under a low file descriptor limit
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -eo pipefail
-          testbin=$(cargo test --locked -p antelope-node --lib --no-run --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .target.name == "antelope_node" and .profile.test and .executable != null) | .executable')
-          test -x "$testbin"
-          # Only constrain the test process. Cargo and the linker need more files.
-          (ulimit -Sn 48
-           "$testbin" --test-threads=1 --exact node_runtime::cold_read_tests::saturated_cold_reads_leave_descriptors_and_locks_available_for_rotation
-          ) | tee "$RUNNER_TEMP/cold-reads.log"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/cold-reads.log"
+
+  test-mcp-contract:
+    name: Test Workspace (MCP contract)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the documented contract through the local MCP server
         timeout-minutes: 3
         run: |
@@ -95,6 +179,33 @@ jobs:
             --bin target/debug/antelope-playground \
             .agents/skills/antelope-contracts/assets/tally.rs \
             .agents/skills/antelope-contracts/assets/tally.json
+
+  test:
+    name: Test Workspace
+    if: always()
+    needs:
+      - test-node
+      - test-mpc
+      - test-rest
+      - test-ruzstd
+      - test-step3-gates
+      - test-mcp-contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every Test Workspace shard to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for job in test-node test-mpc test-rest test-ruzstd test-step3-gates test-mcp-contract; do
+            result="$(jq -r --arg job "$job" '.[$job].result // "missing"' <<< "$NEEDS_JSON")"
+            echo "$job: $result"
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   windows-storage:
     name: Windows Storage
