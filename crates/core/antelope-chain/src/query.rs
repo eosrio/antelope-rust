@@ -1801,6 +1801,15 @@ pub fn get_required_keys_for_system<B: FinalizedBackend>(
         .flat_map(|act| act.authorization.iter().copied());
 
     for perm in permissions_to_satisfy {
+        // Spring's `find_permission` asserts both names are non-empty and throws
+        // `invalid_permission`. The authority checker catches only `permission_query_exception`,
+        // so that error reaches the client instead of `unsatisfied_authorization`.
+        if perm.actor.is_empty() || perm.permission.is_empty() {
+            return Err(ChainError::ValidationFailed {
+                block_num: head_block_num,
+                reason: format!("Invalid permission {}@{}", perm.actor, perm.permission),
+            });
+        }
         if lookup.find_permission(perm).is_none() {
             return Err(ChainError::ValidationFailed {
                 block_num: head_block_num,
@@ -2742,7 +2751,25 @@ mod tests {
 
         // A permission that does not exist is still unsatisfied.
         let missing = trx(vec![action("eosio.token", "transfer", &["nosuchperm"])]);
-        assert!(required(&missing).is_err());
+        let err = required(&missing).unwrap_err().to_string();
+        assert!(
+            err.contains("non-existent permission alice@nosuchperm"),
+            "{err}"
+        );
+
+        // An empty actor or permission name is `invalid_permission` in Spring, even when an
+        // earlier authorization of the same transaction is satisfied.
+        let level = |actor: Name, permission: Name| PermissionLevel { actor, permission };
+        for bad in [
+            level(alice, Name::EMPTY),
+            level(Name::EMPTY, n("active")),
+            level(Name::EMPTY, Name::EMPTY),
+        ] {
+            let mut act = action("eosio.token", "transfer", &["active"]);
+            act.authorization.push(bad);
+            let err = required(&trx(vec![act])).unwrap_err().to_string();
+            assert!(err.contains("Invalid permission"), "{bad:?}: {err}");
+        }
     }
 
     #[test]
