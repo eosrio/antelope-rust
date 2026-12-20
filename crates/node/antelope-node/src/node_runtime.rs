@@ -22867,7 +22867,7 @@ mod tests {
             let status = std::fs::read_to_string("/proc/self/status").ok()?;
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix(field) {
-                    let kb = rest.trim().split_whitespace().next()?.parse::<u64>().ok()?;
+                    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
                     return Some(kb);
                 }
             }
