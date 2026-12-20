@@ -3,6 +3,38 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.6] - 2026-12-20
+
+This release closes most of the remaining chain-API and transaction-execution gaps listed in `v0.2.0-beta.5`. Legacy DPoS `head`-mode reads now answer from the canonical reversible head (including on the `mem` backend) and support speculative `--contracts-console`, nodes gain an opt-in `read_mode = "speculative"` pending block for dependent pending transactions, CPU-limit stops return Spring v1.2.2 error codes at HTTP `500`, and cold WASM code reads and `wasmi` fallback compiles pause billing consistently across success and failure paths.
+
+### Upgrade & Operator Notes
+
+- **Legacy DPoS `head`-mode reads moved to the writer query lane (#251):** `head`-mode chain-state reads before the Savanna switch now serve canonical reversible head (matching Savanna) through the chain writer's API query lane across `mdbx`, `redb`, and `mem`, instead of off-writer LIB snapshots. Operators needing off-writer finalized concurrency should configure `[http] read_mode = "irreversible"`.
+- **Opt-in `read_mode = "speculative"` (#254):** strictly opt-in via `[http] read_mode = "speculative"` or `--http-read-mode speculative` (supported on `mdbx`, `redb`, and `mem`, on both Savanna and legacy DPoS). Default `read_mode = "head"` is unchanged on all nodes, including producing and HA nodes. When enabled, chain-state reads on that node (`get_account`, `get_table_rows`, `get_currency_balance`, and similar) return unconfirmed pending state that may never reach a block, while `get_info` still reports the canonical head.
+- **CPU-limit HTTP status & error codes (#252):** transactions stopped by chain, account, leeway, greylist, or block CPU limits now answer HTTP `500` with Spring's exact codes (`3080004` `tx_cpu_usage_exceeded`, `3080005` `block_cpu_usage_exceeded`, `3080008` `greylist_cpu_usage_exceeded`, `3081001` `leeway_deadline_exception`) and billed execution time. HTTP `408` / `3080006` (`deadline_exception`) is now reserved for node deadlines, cooperative cancellation, HTTP timeouts, and compiler busy/wait.
+
+### Known Limitations
+
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - The node does not produce legacy DPoS blocks.
+- **Transactions, on every chain:**
+  - `read_mode = "speculative"` is new in `v0.2.0-beta.6`. Do not enable it on producing or HA standby nodes in this release; keep those nodes on default `read_mode = "head"`. The node does not refuse the combination at startup. Spring-like kept writes inside an active production window are tracked in #255. Producing nodes in default `read_mode = "head"` still roll back speculative transactions, and on non-producing/API nodes with `read_mode = "speculative"` enabled, a dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (#254, #255).
+  - **Deliberate difference from Spring (#250, #237):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
+
+### Features
+
+- Opt-in speculative pending block (`[http] read_mode = "speculative"` / `--http-read-mode speculative`): accepted signed non-dry-run transactions are kept in a single pending speculative block session across `mdbx`, `redb`, and `mem` on both Savanna and legacy DPoS, so dependent pending transactions succeed and writer-lane HTTP reads observe pending writes while `get_info` continues reporting canonical head. Includes bounded yielding pending-block rebuilds without subjective double-billing, rolled-back queueing and P2P relay when the pending block is full, and rollback-only `compute_transaction` / `send_read_only_transaction` execution (#254).
+- Legacy DPoS chain API parity before the Savanna switch: `head`-mode chain-state reads now serve canonical reversible head (with atomic fork-switch visibility and live decayed `subjective_cpu_bill_limit.used`), the `mem` storage backend serves all chain-state read endpoints without `503`, and `--contracts-console` captures console output on legacy speculative transactions without affecting block replay or SHiP traces (#251).
+
+### Fixes
+
+- CPU-limit and execution-deadline error classification now matches Spring v1.2.2 `transaction_context::checktime()`: chain/account/user/node transaction CPU limits report `3080004` (`tx_cpu_usage_exceeded`), upgrading to `3080008` (`greylist_cpu_usage_exceeded`) when `cpu_limit_due_to_greylist` applies; block CPU exhaustion reports `3080005` (`block_cpu_usage_exceeded`); and account or greylist-capped leeway cutoffs report `3081001` (`leeway_deadline_exception`), all at HTTP `500` with billed time, while `3080006` (`deadline_exception`, HTTP `408`) is reserved for node deadlines, cooperative cancellation, and compiler busy/wait (#252).
+- Cold WASM compile billing: cold `state.get_code` bytecode reads and Wasmtime `wasmi` fallback compiles (short-stack and nested pool-exhaustion fallbacks) now run inside the billing pause window with deadline refresh, and subjective failure billing plus leeway debt now use the same pause-excluded elapsed time as subjective success billing; the remaining difference from Spring is documented above as deliberate (#250).
+
+### Tests
+
+- Legacy DPoS / Savanna transition coverage: end-to-end test verifying that pending transactions and per-account subjective billing ledgers survive the Savanna switch and settle cleanly on the first post-switch Savanna block, plus a spin-loop ordering assertion proving `db_store_i64` executes before deadline rollback (closes #233) (#249).
+
 ## [0.2.0-beta.5] - 2026-12-19
 
 Chains still on legacy DPoS (before the Savanna switch) now get a working chain API: state reads are served from the last irreversible block, and transactions are executed, answered and relayed as on a Savanna chain. An inbound peer that goes over the P2P message rate limit is now slowed down instead of disconnected, and a stopped node releases its data directory before it reports shutdown.
