@@ -19101,6 +19101,358 @@ custom_features = []
         run_legacy_multi_auth(45_000, 10_000, 1_048_576);
         run_legacy_multi_auth(200_000, 100, max_net);
     }
+
+    /// Issue #235 (canonical error-class & SHiP `except` parity):
+    /// When `BlockExecEnv::defer_block_budget_exhaustion == false` (block validation, scheduled
+    /// transactions, `eosio::onerror`, production, default `head` mode), a post-billing block CPU
+    /// or NET overrun in `ValidateScheduledBody` or `ValidateOnerror` MUST return
+    /// `TxExecError::Permanent(ChainError::ValidationFailed)` (taking the deterministic
+    /// soft/hard-fail path rather than rejecting the block!) with `main`'s exact `except` text:
+    /// - CPU: `"billed CPU time (<X> us) exceeds objective limit (<Y> us)"`
+    /// - NET: `"transaction net usage (<X> bytes) exceeds objective limit (<Y> bytes)"`
+    ///
+    /// Tested for both `ONLY_BILL_FIRST_AUTHORIZER` active and inactive.
+    #[test]
+    fn issue_235_scheduled_body_and_onerror_preserve_main_block_budget_error_class_and_text() {
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, DynamicGlobalPropertyRow, GlobalPropertyRow,
+            ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow,
+            ResourceUsageRow, UsageAccumulator,
+        };
+        use antelope_state::{ChainState, ReversibleLimits};
+
+        let chain_id = Checksum256([0xb5u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-235-sched-onerror".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let sys_accounts = SystemAccounts::from_identity(&spec.identity).unwrap();
+        let alice = well_known_name("alice");
+
+        for only_first in [false, true] {
+            let mut features = FeatureSet::empty();
+            if only_first {
+                features
+                    .activate(ProtocolFeature::OnlyBillFirstAuthorizer, 1)
+                    .unwrap();
+            }
+            let rule_flags = features.rule_flags();
+            assert_eq!(rule_flags.only_bill_first_authorizer_enabled(), only_first);
+
+            let run_case = |max_block_net: u64,
+                            pending_cpu: u64,
+                            initial_net: u64,
+                            with_rl_cfg: bool,
+                            billing_mode: TxCpuBillingMode<'_>|
+             -> TxExecError {
+                let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+                let mut blk = state.open_block_session().unwrap();
+                let wdef = WasmConfig::SPRING_DEFAULT;
+                let mut cfg = default_chain_config();
+                cfg.max_block_cpu_usage = 200_000;
+                cfg.max_transaction_cpu_usage = 150_000;
+                cfg.min_transaction_cpu_usage = 100;
+                cfg.max_block_net_usage = max_block_net;
+                cfg.max_transaction_net_usage = 524_288;
+                blk.put_global_property(&GlobalPropertyRow {
+                    chain_id: *chain_id.as_bytes(),
+                    configuration: cfg,
+                    wasm_configuration: antelope_state::types::WasmConfig {
+                        max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                        max_table_elements: wdef.max_table_elements,
+                        max_section_elements: wdef.max_section_elements,
+                        max_linear_memory_init: wdef.max_linear_memory_init,
+                        max_func_local_bytes: wdef.max_func_local_bytes,
+                        max_nested_structures: wdef.max_nested_structures,
+                        max_symbol_bytes: wdef.max_symbol_bytes,
+                        max_module_bytes: wdef.max_module_bytes,
+                        max_code_bytes: wdef.max_code_bytes,
+                        max_pages: wdef.max_pages,
+                        max_call_depth: wdef.max_call_depth,
+                    },
+                    ..GlobalPropertyRow::default()
+                })
+                .unwrap();
+                blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                    .unwrap();
+                blk.put_protocol_state(&ProtocolStateRow::default())
+                    .unwrap();
+                if with_rl_cfg {
+                    blk.put_resource_limits_config(&ResourceLimitsConfigRow {
+                        cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                            target: 20_000,
+                            max: 200_000,
+                            periods: 120,
+                            max_multiplier: 1_000,
+                            contract_rate: antelope_state::types::Ratio {
+                                numerator: 99,
+                                denominator: 100,
+                            },
+                            expand_rate: antelope_state::types::Ratio {
+                                numerator: 1_000,
+                                denominator: 999,
+                            },
+                        },
+                        net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                            target: 104_857,
+                            max: 1_048_576,
+                            periods: 120,
+                            max_multiplier: 1_000,
+                            contract_rate: antelope_state::types::Ratio {
+                                numerator: 99,
+                                denominator: 100,
+                            },
+                            expand_rate: antelope_state::types::Ratio {
+                                numerator: 1_000,
+                                denominator: 999,
+                            },
+                        },
+                        account_cpu_usage_average_window: 172_800,
+                        account_net_usage_average_window: 172_800,
+                    })
+                    .unwrap();
+                }
+                blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                    pending_cpu_usage: pending_cpu,
+                    pending_net_usage: 0,
+                    virtual_cpu_limit: 200_000,
+                    virtual_net_limit: 1_048_576,
+                    ..ResourceLimitsStateRow::default()
+                })
+                .unwrap();
+                for acct in [EOSIO_ACCOUNT, alice] {
+                    blk.put_account(&AccountRow {
+                        name: acct.as_u64(),
+                        creation_date: 0,
+                        abi: Vec::new(),
+                    })
+                    .unwrap();
+                    blk.put_account_metadata(&AccountMetadataRow {
+                        name: acct.as_u64(),
+                        recv_sequence: 0,
+                        auth_sequence: 0,
+                        code_sequence: 0,
+                        abi_sequence: 0,
+                        code_hash: [0u8; 32],
+                        last_code_update: 0,
+                        flags: if acct == EOSIO_ACCOUNT {
+                            ACCOUNT_FLAG_PRIVILEGED
+                        } else {
+                            0
+                        },
+                        vm_type: 0,
+                        vm_version: 0,
+                    })
+                    .unwrap();
+                    blk.put_resource_limits(&ResourceLimitsRow {
+                        owner: acct.as_u64(),
+                        net_weight: -1,
+                        cpu_weight: -1,
+                        ram_bytes: -1,
+                    })
+                    .unwrap();
+                    blk.put_resource_usage(&ResourceUsageRow {
+                        owner: acct.as_u64(),
+                        net_usage: UsageAccumulator::default(),
+                        cpu_usage: UsageAccumulator::default(),
+                        ram_usage: 0,
+                    })
+                    .unwrap();
+                }
+
+                let native_reg = NativeActionRegistry::spring_shared();
+                let admission_reg = ActionAdmissionRegistry::spring_shared();
+                let exec_env = BlockExecEnv::new(
+                    &spec,
+                    sys_accounts,
+                    &features,
+                    rule_flags,
+                    native_reg.as_ref(),
+                    admission_reg.as_ref(),
+                    &[],
+                    &[],
+                    0,
+                    101,
+                    BlockSlot(101),
+                    spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap(),
+                    false,
+                    150_000,
+                    false,
+                );
+                if !with_rl_cfg {
+                    exec_env.fallback_block_net.set(Some(524_288));
+                }
+                assert!(!exec_env.defer_block_budget_exhaustion);
+                let mut executor = LegacyBlockExecutor::new(
+                    ExecutionTier::Wasmi,
+                    &WasmConfig::SPRING_DEFAULT,
+                    None,
+                )
+                .unwrap();
+                let mut tx_session = blk
+                    .begin_undo_session(antelope_state::UndoLevel::Transaction)
+                    .unwrap();
+                let actions = if only_first {
+                    vec![Action {
+                        account: alice,
+                        name: well_known_name("noop"),
+                        authorization: vec![PermissionLevel {
+                            actor: alice,
+                            permission: well_known_name("active"),
+                        }],
+                        data: Vec::new(),
+                    }]
+                } else {
+                    // Two distinct authorizers so the `!only_first` pass exercises the multi-account
+                    // branch in `validate_and_bill_transaction_resources_cached`.
+                    vec![Action {
+                        account: alice,
+                        name: well_known_name("noop"),
+                        authorization: vec![
+                            PermissionLevel {
+                                actor: alice,
+                                permission: well_known_name("active"),
+                            },
+                            PermissionLevel {
+                                actor: EOSIO_ACCOUNT,
+                                permission: well_known_name("active"),
+                            },
+                        ],
+                        data: Vec::new(),
+                    }]
+                };
+                let trx = Transaction {
+                    header: TransactionHeader {
+                        expiration: 1_000_000,
+                        ref_block_num: 100,
+                        ref_block_prefix: 0,
+                        max_net_usage_words: VarUint32(0),
+                        max_cpu_usage_ms: 0,
+                        delay_sec: VarUint32(0),
+                    },
+                    context_free_actions: Vec::new(),
+                    actions,
+                    transaction_extensions: Vec::new(),
+                };
+                let is_onerror = matches!(billing_mode, TxCpuBillingMode::ValidateOnerror { .. });
+                match execute_transaction_body_with_overrides(
+                    &mut tx_session,
+                    &mut executor.wasm_cache,
+                    &exec_env,
+                    &trx,
+                    &[],
+                    Some(Checksum256([0x12; 32])),
+                    is_onerror,
+                    !is_onerror,
+                    false,
+                    initial_net,
+                    &mut TxDeadline::unbounded(),
+                    billing_mode,
+                    None,
+                    is_onerror.then_some(alice),
+                    None,
+                ) {
+                    Ok(_) => panic!("post-billing block-budget overrun must fail"),
+                    Err(err) => err,
+                }
+            };
+
+            // 1. ValidateScheduledBody — CPU block overrun (10000 us > remaining 5000 us).
+            match run_case(
+                1_048_576,
+                195_000,
+                0,
+                true,
+                TxCpuBillingMode::ValidateScheduledBody {
+                    cpu_usage_us: 10_000,
+                },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason, "billed CPU time (10000 us) exceeds objective limit (5000 us)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateScheduledBody CPU overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+
+            // 2. ValidateOnerror — CPU block overrun (10000 us > remaining 5000 us).
+            match run_case(
+                1_048_576,
+                195_000,
+                0,
+                true,
+                TxCpuBillingMode::ValidateOnerror {
+                    cpu_usage_us: 10_000,
+                },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason, "billed CPU time (10000 us) exceeds objective limit (5000 us)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateOnerror CPU overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+
+            // 3. ValidateScheduledBody — NET block overrun (128 bytes > max_block_net_usage 64 bytes).
+            match run_case(
+                64,
+                0,
+                128,
+                false,
+                TxCpuBillingMode::ValidateScheduledBody { cpu_usage_us: 200 },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason,
+                        "transaction net usage (128 bytes) exceeds objective limit (64 bytes)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateScheduledBody NET overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+
+            // 4. ValidateOnerror — NET block overrun (128 bytes > max_block_net_usage 64 bytes).
+            match run_case(
+                64,
+                0,
+                128,
+                false,
+                TxCpuBillingMode::ValidateOnerror { cpu_usage_us: 200 },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason,
+                        "transaction net usage (128 bytes) exceeds objective limit (64 bytes)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateOnerror NET overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

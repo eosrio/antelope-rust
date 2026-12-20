@@ -1174,22 +1174,17 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         }
         let net_limit = block_net_limit.min(non_block_net_limit);
         if rounded_net_usage > net_limit {
-            if rounded_net_usage <= non_block_net_limit {
-                return Err(ResourceBillingError::BlockBudgetExhausted(
-                    ChainError::ValidationFailed {
-                        block_num,
-                        reason: format!(
-                            "block NET budget exhausted ({rounded_net_usage} bytes > {block_net_limit} bytes)"
-                        ),
-                    },
-                ));
-            }
-            return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
+            let err = ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
                 ),
-            }));
+            };
+            return Err(if rounded_net_usage <= non_block_net_limit {
+                ResourceBillingError::BlockBudgetExhausted(err)
+            } else {
+                ResourceBillingError::Other(err)
+            });
         }
         if let Some(gl_net) = greylist_net_limit
             && rounded_net_usage > gl_net
@@ -1262,22 +1257,17 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             }
             let cpu_limit = block_cpu_limit.min(non_block_cpu_limit);
             if billed_cpu_us > cpu_limit {
-                if billed_cpu_us <= non_block_cpu_limit {
-                    return Err(ResourceBillingError::BlockBudgetExhausted(
-                        ChainError::ValidationFailed {
-                            block_num,
-                            reason: format!(
-                                "block CPU budget exhausted ({billed_cpu_us} us > {block_cpu_limit} us)"
-                            ),
-                        },
-                    ));
-                }
-                return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
+                let err = ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
                         "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
                     ),
-                }));
+                };
+                return Err(if billed_cpu_us <= non_block_cpu_limit {
+                    ResourceBillingError::BlockBudgetExhausted(err)
+                } else {
+                    ResourceBillingError::Other(err)
+                });
             }
             if let Some(gl_cpu) = greylist_cpu_limit
                 && billed_cpu_us > gl_cpu
@@ -1352,22 +1342,17 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
     }
     let net_limit = block_net_limit.min(non_block_net_limit);
     if rounded_net_usage > net_limit {
-        if rounded_net_usage <= non_block_net_limit {
-            return Err(ResourceBillingError::BlockBudgetExhausted(
-                ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!(
-                        "block NET budget exhausted ({rounded_net_usage} bytes > {block_net_limit} bytes)"
-                    ),
-                },
-            ));
-        }
-        return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
+        let err = ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
             ),
-        }));
+        };
+        return Err(if rounded_net_usage <= non_block_net_limit {
+            ResourceBillingError::BlockBudgetExhausted(err)
+        } else {
+            ResourceBillingError::Other(err)
+        });
     }
     if let Some((acct, gl_net)) = greylist_net_exceeded {
         return Err(ResourceBillingError::Other(
@@ -1419,22 +1404,17 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         }
         let cpu_limit = block_cpu_limit.min(non_block_cpu_limit);
         if billed_cpu_us > cpu_limit {
-            if billed_cpu_us <= non_block_cpu_limit {
-                return Err(ResourceBillingError::BlockBudgetExhausted(
-                    ChainError::ValidationFailed {
-                        block_num,
-                        reason: format!(
-                            "block CPU budget exhausted ({billed_cpu_us} us > {block_cpu_limit} us)"
-                        ),
-                    },
-                ));
-            }
-            return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
+            let err = ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
                 ),
-            }));
+            };
+            return Err(if billed_cpu_us <= non_block_cpu_limit {
+                ResourceBillingError::BlockBudgetExhausted(err)
+            } else {
+                ResourceBillingError::Other(err)
+            });
         }
         if let Some((acct, gl_cpu)) = greylist_cpu_exceeded {
             return Err(ResourceBillingError::Other(

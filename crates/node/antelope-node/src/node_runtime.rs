@@ -13532,6 +13532,9 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
                     && !packed_trx.signatures.is_empty()
                     && all_classical_recoverable_signatures(&packed_trx)
                 {
+                    // Key recovery only (non-classical/unknown signature types skip this precheck;
+                    // the real DoS bound against repeated rebuilds is zero-progress backoff, not
+                    // pre-rebuild authorization).
                     match PreRecoveredTx::recover(ctx.chain_id(), ctx.chain_spec(), &packed_trx) {
                         Ok(recovered) => {
                             pre_recovered = Some(recovered);
