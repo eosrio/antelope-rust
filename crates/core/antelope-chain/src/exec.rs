@@ -4644,16 +4644,11 @@ impl SpeculativeTrxEnv<'_> {
             let mut objective_budget = objective_cap;
             if account_cap_us <= objective_budget {
                 objective_budget = account_cap_us;
-                armed_limit = if leeway_us > 0 {
-                    DeadlineLimit::LeewayDeadlineExceeded {
-                        limit_us: account_cap_us,
-                    }
-                } else {
-                    DeadlineLimit::TxCpuUsageExceeded {
-                        reason: TxCpuLimitReason::AccountCpuLimit,
-                        limit_us: account_cap_us,
-                        subjective_cpu_us: None,
-                    }
+                // Spring `transaction_context.cpp:205-208`: any `(account_cpu_limit + leeway)`
+                // cap arms `leeway_deadline_exception` (`3081001`) regardless of whether
+                // `leeway_us == 0` or `> 0`.
+                armed_limit = DeadlineLimit::LeewayDeadlineExceeded {
+                    limit_us: account_cap_us,
                 };
             }
             let node_max_us = self
@@ -4679,11 +4674,13 @@ impl SpeculativeTrxEnv<'_> {
                     subjective_cpu_us: subjective_bill_us,
                 };
             }
+            // Spring `transaction_context.cpp:189-191, 205-208` folds greylist into
+            // `account_cpu_limit` and takes the same `leeway_deadline_exception` (`3081001`) arm.
             if let Some(gl_cpu) = greylist_cpu_limit {
                 let gl_cap = gl_cpu.saturating_add(leeway_us);
                 if gl_cap < budget {
                     budget = gl_cap;
-                    armed_limit = DeadlineLimit::GreylistCpuUsageExceeded { limit_us: gl_cap };
+                    armed_limit = DeadlineLimit::LeewayDeadlineExceeded { limit_us: gl_cap };
                 }
             }
             (
@@ -8012,7 +8009,10 @@ fn classify_deadline_err(
             && elapsed_us >= gl_cap
         {
             let limit = match tx_deadline.armed_limit {
-                Some(l @ DeadlineLimit::GreylistCpuUsageExceeded { .. }) => l,
+                Some(
+                    l @ (DeadlineLimit::LeewayDeadlineExceeded { .. }
+                    | DeadlineLimit::GreylistCpuUsageExceeded { .. }),
+                ) => l,
                 _ => DeadlineLimit::GreylistCpuUsageExceeded { limit_us: gl_cap },
             };
             return TxExecError::Permanent(format_deadline_chain_error(
@@ -9070,16 +9070,10 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     }
     if account_cap_us <= armed_budget {
         armed_budget = account_cap_us;
-        armed_limit = if leeway_us > 0 {
-            DeadlineLimit::LeewayDeadlineExceeded {
-                limit_us: account_cap_us,
-            }
-        } else {
-            DeadlineLimit::TxCpuUsageExceeded {
-                reason: TxCpuLimitReason::AccountCpuLimit,
-                limit_us: account_cap_us,
-                subjective_cpu_us: None,
-            }
+        // Spring `transaction_context.cpp:205-208`: any `(account_cpu_limit + leeway)` cap arms
+        // `leeway_deadline_exception` (`3081001`) regardless of whether `leeway_us == 0` or `> 0`.
+        armed_limit = DeadlineLimit::LeewayDeadlineExceeded {
+            limit_us: account_cap_us,
         };
     }
     if env.deadline_us <= armed_budget {
@@ -9102,6 +9096,8 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             subjective_cpu_us: subjective_bill_us,
         };
     }
+    // Spring `transaction_context.cpp:189-191, 205-208` folds greylist into `account_cpu_limit`
+    // and takes the same `leeway_deadline_exception` (`3081001`) arm.
     if let Some(gl_cpu) = greylist_cpu_limit {
         let gl_cap = gl_cpu.saturating_add(leeway_us);
         if gl_cap < armed_budget
@@ -9109,7 +9105,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
                 && matches!(armed_limit, DeadlineLimit::BlockCpuUsageExceeded { .. }))
         {
             armed_budget = gl_cap;
-            armed_limit = DeadlineLimit::GreylistCpuUsageExceeded { limit_us: gl_cap };
+            armed_limit = DeadlineLimit::LeewayDeadlineExceeded { limit_us: gl_cap };
         }
     }
     if let Some(cutoff) = production_deadline {
@@ -16339,9 +16335,9 @@ custom_features = []
     /// Issue #241 end-to-end controller test across every CPU/deadline limit type:
     /// - `3080004` (`TxCpuUsageExceeded`): on-chain `max_transaction_cpu_usage`, user
     ///   `trx.header.max_cpu_usage_ms` (signed + read-only), node `max_transaction_time_us` /
-    ///   `read_only_max_transaction_time_us`, account CPU limit (`leeway == 0`), subjective cap
-    /// - `3081001` (`LeewayDeadlineExceeded`): account CPU + non-zero `subjective_cpu_leeway_us`
-    /// - `3080008` (`GreylistCpuUsageExceeded`): greylisted account CPU cap (speculative + production)
+    ///   `read_only_max_transaction_time_us`, and subjective account CPU cap
+    /// - `3081001` (`LeewayDeadlineExceeded`): account CPU limit (`leeway == 0` and `leeway > 0`)
+    ///   and greylist-capped account CPU (speculative + production, `permanent == true`)
     /// - `3080005` (`BlockCpuUsageExceeded`): remaining block CPU budget in `produce_block`
     /// - `3080006` (`DeadlineExceeded`): node `hard_deadline`, cooperative `cancel`, `production_deadline`
     #[test]
@@ -16757,7 +16753,8 @@ custom_features = []
             );
         }
 
-        // 4. Account CPU limit (`leeway == 0`) -> 3080004 (`reached account cpu limit`).
+        // 4. Account CPU limit (`leeway == 0`) -> 3081001 (`LeewayDeadlineExceeded`), matching
+        //    Spring `transaction_context.cpp:205-208` (no `leeway > 0` guard).
         //    alice has 10% of virtual_cpu_limit (150_000) => 15_000us account CPU limit.
         {
             let mut ctrl = build_ctrl(50_000, 100, 150_000);
@@ -16771,8 +16768,9 @@ custom_features = []
                 .push_transaction_speculative(&make_spin(0, false, 6), false)
                 .expect_err("must hit account cpu limit");
             assert!(
-                matches!(err, ChainError::TxCpuUsageExceeded { ref reason, .. }
-                    if reason.contains("reached account cpu limit 15000us")),
+                matches!(err, ChainError::LeewayDeadlineExceeded { ref reason, .. }
+                    if reason.contains("the transaction was unable to complete by deadline")
+                        && reason.contains("15000us")),
                 "unexpected error: {err}"
             );
         }
@@ -16798,10 +16796,10 @@ custom_features = []
         }
 
         // 6. Subjective account CPU cap -> 3080004 (`with a subjective cpu of (... us) reached account cpu limit`).
-        //    alice has 10% of 200_000 = 20_000us; first failure bills >= 10_000us on API lane with leeway 0,
-        //    leaving subjective cap < 15_000us < node 50_000us.
+        //    alice has 10% of 350_000 = 35_000us; first failure (5ms user cap) bills >= 5_000us on
+        //    API lane with leeway 0, leaving plenty of CI headroom above min_cpu while < 35_000us < 50_000us.
         {
-            let mut ctrl = build_ctrl(50_000, 100, 200_000);
+            let mut ctrl = build_ctrl(50_000, 100, 350_000);
             ctrl.set_max_transaction_time_us(50_000);
             ctrl.set_subjective_billing_config(SubjectiveBillingConfig {
                 disable_subjective_billing: false,
@@ -16811,8 +16809,8 @@ custom_features = []
                 ..SubjectiveBillingConfig::default()
             })
             .unwrap();
-            // First spin limited to 10ms by user max_cpu_usage_ms records >=10ms subjective failure bill.
-            let _ = ctrl.push_transaction_speculative(&make_spin(10, false, 8), false);
+            // First spin limited to 5ms by user max_cpu_usage_ms records >=5ms subjective failure bill.
+            let _ = ctrl.push_transaction_speculative(&make_spin(5, false, 8), false);
             let err = ctrl
                 .push_transaction_speculative(&make_spin(0, false, 9), false)
                 .expect_err("second tx must hit subjective account cpu cap");
@@ -16824,8 +16822,9 @@ custom_features = []
             );
         }
 
-        // 7. Greylist CPU cap (`3080008`, both speculative and block production, `permanent == true`).
-        //    alice has 10% of 100_000 = 10_000us; greylist_limit = 500 scales virtual_cpu_limit -> 5_000us.
+        // 7. Greylist-capped account CPU (`3081001`, both speculative and block production,
+        //    `permanent == true`), matching Spring `transaction_context.cpp:189-191, 205-208`.
+        //    alice has 10% of 100_000 = 10_000us; greylist caps `eff_virtual` at 50_000 -> 5_000us.
         {
             let mut ctrl = build_ctrl(50_000, 100, 100_000);
             ctrl.set_max_transaction_time_us(50_000);
@@ -16840,11 +16839,11 @@ custom_features = []
 
             let err = ctrl
                 .push_transaction_speculative(&make_spin(0, false, 10), false)
-                .expect_err("greylisted account must hit GreylistCpuUsageExceeded");
+                .expect_err("greylisted account CPU stop must hit LeewayDeadlineExceeded");
             assert!(
-                matches!(err, ChainError::GreylistCpuUsageExceeded { ref reason, .. }
-                    if reason.starts_with("greylisted transaction ")
-                        && reason.contains("reached account cpu limit ")),
+                matches!(err, ChainError::LeewayDeadlineExceeded { ref reason, .. }
+                    if reason.contains("the transaction was unable to complete by deadline")
+                        && reason.contains("5000us")),
                 "unexpected greylist error: {err}"
             );
 
@@ -16872,10 +16871,11 @@ custom_features = []
             assert!(
                 produced.rejected_transactions[0]
                     .reason
-                    .contains("greylist cpu usage exceeded")
+                    .contains("leeway_deadline_exception")
                     && produced.rejected_transactions[0]
                         .reason
-                        .contains("greylisted transaction "),
+                        .contains("the transaction was unable to complete by deadline")
+                    && produced.rejected_transactions[0].reason.contains("5000us"),
                 "unexpected producing greylist reason: {}",
                 produced.rejected_transactions[0].reason
             );

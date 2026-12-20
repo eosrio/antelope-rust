@@ -1290,7 +1290,9 @@ fn a_raised_transaction_time_limit_lets_slow_calls_finish() {
     assert_ne!(refused.status, ExecutionStatus::Executed, "{refused:?}");
     let reason = format!("{:?} {:?}", refused.error, refused.diagnostics);
     assert!(
-        reason.contains("deadline") || reason.contains("CPU limit"),
+        reason.contains("tx_cpu_usage_exceeded")
+            || reason.contains("reached node configured max-transaction-time")
+            || reason.contains("CPU limit"),
         "refused for another reason: {reason}"
     );
     let finished = spin(&mut patient, rounds);
