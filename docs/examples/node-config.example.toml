@@ -150,7 +150,8 @@ enable_producer_api = false
 # max_response_time_ms = 15
 # Row cap for `get_currency_balance` and `get_currency_stats` (>= 1):
 # max_scanned_rows = 100000
-# HTTP chain read source & pending-block mode: "head" (default, writer query lane, rolls back speculative runs),
+# HTTP chain read source & pending-block mode: "head" (default, writer query lane; rolls back speculative runs
+# except strictly inside an active local production window),
 # "speculative" (writer query lane, keeps accepted pending writes applied for dependent transactions),
 # or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
 # read_mode = "head"
