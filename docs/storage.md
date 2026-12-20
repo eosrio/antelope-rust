@@ -154,6 +154,8 @@ All configuration sections enforce `#[serde(deny_unknown_fields)]`. See [`docs/e
 | `max_disk_usage_pct` | Float / Int (`0.0..<100.0`) | `98.0` | Maximum filesystem usage percentage before clean flush and non-zero shutdown (`0` disables). Matches GNU `df` `Use%` including ext4 root reserve. |
 | `min_free_disk_gb` | Float / Int (`>= 0.0`) | `4.0` | Minimum unprivileged free filesystem space floor in GiB (`2×` MDBX bulk growth step) before clean flush and non-zero shutdown (`0` disables). |
 | `disk_check_interval_secs` | Integer (`1..=3600`) | `10` | Background polling cadence in seconds for the proactive disk free-space shutdown guard. |
+| `evict_sealed_page_cache` | Bool | `true` | On Linux, advise `POSIX_FADV_DONTNEED` on durably synced, sealed block-log and SHiP archive segments older than `keep_recent_sealed_segments` (and on cross-filesystem cold archive copies after `sync_all()`). Compiled no-op on non-Linux targets; failures are debug-logged and ignored. |
+| `keep_recent_sealed_segments` | Integer (`usize`) | `2` | Number of most recently sealed archive segments per store kept warm in Linux page cache before eviction (`0` advises immediately upon sealing after `sync_all()`). |
 
 ##### L1 Hot-Row Cache (`[storage].hot_row_cache_mb`)
 
@@ -176,6 +178,15 @@ Enabled by default on `antelope-node run` (`max_disk_usage_pct = 98.0`, `min_fre
 - **GNU `df` ext4 root-reserve parity:** Unix probes (`rustix::fs::statvfs`, zero `unsafe`) compute unprivileged available space (`f_bavail * f_frsize`) and `Use% = used / (used + available)`, matching GNU `df` including ext4's 5% root reserve (Windows uses `GetDiskFreeSpaceExW` `free_bytes_available_to_caller`).
 - **ZFS & thin-provisioned LVM caveat:** On ZFS datasets, `statvfs` reports dataset-visible capacity (pool + quota/reservation), which can shift as sibling datasets grow — keeping `min_free_disk_gb` enabled protects against sudden pool shrinkage. On thin-provisioned LVM (`dm-thin`), backing thin-pool over-allocation is invisible to guest `statvfs` and must be monitored externally at the LVM thin-pool layer.
 - **CLI overrides & offline bulk commands:** `--max-disk-usage-pct <PCT>`, `--min-free-disk-gb <GB>`, and `--disk-check-interval-secs <SECS>` (same defaults: `98.0%`, `4.0 GiB`, `10s`; `0` disables a threshold) also guard `antelope-node replay`, `antelope-node ship backfill`, `antelope-node ship repack`, `antelope-node blocks repack`, and `antelope-node snapshot sign` — running bounded pre-flight before creating or truncating outputs and aborting cleanly mid-run if a destination mount fills up. Note that `antelope-node replay --export-snapshot` is checked immediately before export starts (and cannot be pre-empted mid-export), so operators must ensure the export destination volume has enough free space for a full snapshot before running.
+
+##### Sealed-Segment Linux Page-Cache Eviction (`[storage].evict_sealed_page_cache`, `keep_recent_sealed_segments`)
+
+Enabled by default on Linux (`evict_sealed_page_cache = true`, `keep_recent_sealed_segments = 2`; compiled no-op on non-Linux targets):
+
+- **Bounded page-cache footprint:** Write-once block-log and SHiP archive segments can otherwise accumulate tens of gigabytes of Linux `file` page cache under sustained traffic, pushing cgroup v2 `MemoryMax` limits into direct reclaim and evicting hot MDBX/redb state pages.
+- **Sealed + post-durable-sync only:** `POSIX_FADV_DONTNEED` is issued strictly **after** `sync_all()` completes and **only** on sealed rotated archive segments (and on cold cross-filesystem archive copies after `sync_all()`). Active/open segments, `*_tip.wal` files, MDBX/redb state files, and in-progress snapshots are never advised.
+- **Warm recency window:** Each store tracks its newest `keep_recent_sealed_segments` sealed segments in a bounded FIFO so SHiP clients reading recent history behind chain tip continue hitting warm page cache. Setting `keep_recent_sealed_segments = 0` advises each sealed segment immediately upon rotation before closing its file handles; setting `evict_sealed_page_cache = false` disables eviction completely.
+- **Fail-open:** Any open or `fadvise` failure (such as `ESPIPE` or `EINVAL` on unsupported descriptors or filesystems) is logged at `debug` and ignored without affecting writes, syncs, or durability.
 
 #### `[blocks]`
 

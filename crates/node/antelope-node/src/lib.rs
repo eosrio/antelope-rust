@@ -39,6 +39,7 @@ pub mod node_runtime;
 pub mod p2p;
 pub mod p2p_admission;
 pub mod p2p_server;
+pub mod page_cache;
 pub mod pq_tls;
 pub mod producer;
 pub mod profile_registry;

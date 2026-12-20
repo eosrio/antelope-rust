@@ -42,6 +42,7 @@ use crate::block_log::{
     BLOCK_LOG_MAGIC, BLOCK_LOG_REPAIR_HINT, BlockLogError, BlockLogStats, map_tail_error,
     pin_active_file,
 };
+use crate::page_cache::SealedPageCachePolicy;
 use crate::segment_catalog::{
     DEFAULT_FD_CACHE_CAP, DirLock, FdCacheStats, SegmentCatalog, SegmentCatalogConfig,
     SegmentCatalogError, SegmentMeta, read_exact_at, resolve_catalog_dir, resolve_optional_dir,
@@ -287,6 +288,8 @@ pub struct SpringBlockLogConfig {
     /// How far read-write crash recovery of the active `blocks.log` may truncate (default
     /// [`TailRecoveryMode::Bounded`]; see [`crate::tail_recovery`]).
     pub tail_recovery: TailRecoveryMode,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed segments.
+    pub page_cache: SealedPageCachePolicy,
 }
 
 impl SpringBlockLogConfig {
@@ -304,6 +307,7 @@ impl SpringBlockLogConfig {
             chain_id: None,
             genesis_bytes: None,
             tail_recovery: TailRecoveryMode::Bounded,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 
@@ -334,6 +338,7 @@ impl SpringBlockLogConfig {
             stride: self.stride,
             max_retained_files: self.max_retained_files,
             fd_cache_cap: self.fd_cache_cap,
+            page_cache: self.page_cache,
         }
     }
 }
@@ -4131,5 +4136,61 @@ mod prr057_tests {
                 "mismatch at block {bn}"
             );
         }
+    }
+
+    #[test]
+    fn spring_block_log_advises_only_sealed_segments_past_recency_window() {
+        use crate::page_cache::{reset_advice_log_for_test, take_advice_log_for_test};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_id = Checksum256([0x44; 32]);
+        let mut cfg = SpringBlockLogConfig::new(tmp.path()).with_chain_id(chain_id);
+        cfg.stride = 4;
+        cfg.page_cache = SealedPageCachePolicy {
+            evict_sealed_page_cache: true,
+            keep_recent_sealed_segments: 2,
+        };
+        let mut log = SpringBlockLog::open_rw(cfg).unwrap();
+
+        let mut prev = Checksum256([0x01; 32]);
+        prev.0[0..4].copy_from_slice(&1u32.to_be_bytes());
+        reset_advice_log_for_test();
+
+        // Blocks 2..=8 rotate segments [2..=4] and [5..=8]: both stay within N = 2 window.
+        for bn in 2u32..=8 {
+            let (bid, raw) = big_block(bn, prev);
+            log.append_raw(bn, bid, &raw).unwrap();
+            prev = bid;
+        }
+        assert!(take_advice_log_for_test().is_empty());
+
+        // Blocks 9..=12 rotate segment [9..=12]: segment [2..=4] ages out and is advised.
+        for bn in 9u32..=12 {
+            let (bid, raw) = big_block(bn, prev);
+            log.append_raw(bn, bid, &raw).unwrap();
+            prev = bid;
+        }
+        let advised = take_advice_log_for_test();
+        let names: Vec<String> = advised
+            .iter()
+            .map(|e| {
+                e.path
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["blocks-2-4.log", "blocks-2-4.index"]);
+
+        // Appending active blocks 13..=14 never advises active blocks.log / blocks.index.
+        for bn in 13u32..=14 {
+            let (bid, raw) = big_block(bn, prev);
+            log.append_raw(bn, bid, &raw).unwrap();
+            prev = bid;
+        }
+        assert!(take_advice_log_for_test().is_empty());
     }
 }

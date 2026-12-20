@@ -92,6 +92,9 @@ use thiserror::Error;
 
 use crate::block_log::pin_active_file;
 use crate::durability::{BATCHED_TIP_WAL_MAX_BLOCKS, BATCHED_TIP_WAL_MAX_BYTES, ZstdChunkSyncMode};
+use crate::page_cache::{
+    SealedPageCachePolicy, SealedSegmentEvictor, advise_dontneed_file, advise_dontneed_path,
+};
 use crate::segment_catalog::read_exact_at;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::tail_recovery::{
@@ -476,6 +479,8 @@ pub struct ZstdSegmentConfig {
     /// How far crash recovery of the active segment and `tip.wal` may truncate on open
     /// (default [`TailRecoveryMode::Bounded`]; see [`crate::tail_recovery`]).
     pub tail_recovery: TailRecoveryMode,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed segments.
+    pub page_cache: SealedPageCachePolicy,
 }
 
 impl ZstdSegmentConfig {
@@ -500,6 +505,7 @@ impl ZstdSegmentConfig {
             max_decompressed_stream_bytes: MAX_ZSTD_BLOCK_PAYLOAD_BYTES,
             read_only: false,
             tail_recovery: TailRecoveryMode::Bounded,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 
@@ -525,6 +531,7 @@ impl ZstdSegmentConfig {
             max_decompressed_stream_bytes: MAX_ZSTD_SHIP_PAYLOAD_BYTES,
             read_only: false,
             tail_recovery: TailRecoveryMode::Bounded,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 
@@ -3054,6 +3061,7 @@ pub struct ZstdSegmentStore {
 
     fd_cache: Mutex<SegmentFdCache>,
     reader: Arc<ChunkReader>,
+    page_cache_evictor: SealedSegmentEvictor,
     /// Set to `true` if a batched chunk `sync_data()` barrier fails after chunks were appended to
     /// `active.zseg`/`.zidx` and before `tip.wal` was trimmed. Fails closed on all subsequent
     /// writes/flushes so duplicate chunks can never be appended and `tip.wal` is never trimmed
@@ -3167,6 +3175,15 @@ impl ZstdSegmentStore {
         }
         let mut tip_state = recover_tip_wal(&tip_wal_path, &config, &mut truncated_tail_bytes)?;
 
+        let mut page_cache_evictor = SealedSegmentEvictor::new(config.page_cache);
+        if !config.read_only {
+            page_cache_evictor.seed_existing(
+                sealed_segments
+                    .iter()
+                    .map(|seg| vec![seg.data_path.clone(), seg.zidx_path.clone()]),
+            );
+        }
+
         let mut store = Self {
             dir,
             retained_dir,
@@ -3197,6 +3214,7 @@ impl ZstdSegmentStore {
             rebuilt_index_count,
             quarantined_tip_wal: None,
             fd_cache: Mutex::new(SegmentFdCache::new(config.max_open_segments)),
+            page_cache_evictor,
             sync_poisoned: false,
             #[cfg(test)]
             fsync_count: AtomicU64::new(0),
@@ -4351,6 +4369,8 @@ impl ZstdSegmentStore {
                 .sealed_segments
                 .pop_if(|seg| seg.first_block_num >= effective_cut)
             {
+                self.page_cache_evictor
+                    .remove_paths(&[seg.data_path.as_path(), seg.zidx_path.as_path()]);
                 remove_file_if_exists(&seg.data_path)?;
                 remove_file_if_exists(&seg.zidx_path)?;
             }
@@ -5138,6 +5158,14 @@ impl ZstdSegmentStore {
             frame_blocks: self.config.frame_blocks,
             codec: ZSEG_CODEC_ZSTD,
         };
+        let dst_data = self
+            .retained_dir
+            .join(self.config.kind.rotated_data_filename(first_bn, last_bn));
+        let dst_zidx = self
+            .retained_dir
+            .join(self.config.kind.rotated_index_filename(first_bn, last_bn));
+        let advise_now = self.page_cache_evictor.advises_immediately();
+
         // Always fsync completed sealed segments before `rename()` in every durability mode
         // (including `None`): stride rotations occur once per 1,000,000 blocks (~0% live overhead)
         // and syncing before rename prevents zero-filled sealed segments on disk after power loss.
@@ -5150,12 +5178,18 @@ impl ZstdSegmentStore {
             data_file.seek(SeekFrom::Start(0))?;
             data_file.write_all(&sealed_hdr.encode())?;
             data_file.sync_all()?;
+            if advise_now {
+                advise_dontneed_file(data_file, 0, 0, Some(&dst_data));
+            }
             active_zseg_bytes + (ZSEG_FOOTER_BYTES as u64)
         };
         let final_zidx_bytes = self.active_zidx_bytes;
         {
             let zidx_file = self.ensure_active_zidx_open()?;
             zidx_file.sync_all()?;
+            if advise_now {
+                advise_dontneed_file(zidx_file, 0, 0, Some(&dst_zidx));
+            }
         };
         self.record_fsync();
         self.record_fsync();
@@ -5168,15 +5202,9 @@ impl ZstdSegmentStore {
 
         // 3. Rename data file first, then `.zidx`, and fsync parent dir on Unix.
         fs::create_dir_all(&self.retained_dir)?;
-        let dst_data = self
-            .retained_dir
-            .join(self.config.kind.rotated_data_filename(first_bn, last_bn));
-        let dst_zidx = self
-            .retained_dir
-            .join(self.config.kind.rotated_index_filename(first_bn, last_bn));
 
-        move_file_cross_fs_safe(&self.active_data_path, &dst_data)?;
-        move_file_cross_fs_safe(&self.active_zidx_path, &dst_zidx)?;
+        move_file_cross_fs_safe(&self.active_data_path, &dst_data, advise_now)?;
+        move_file_cross_fs_safe(&self.active_zidx_path, &dst_zidx, advise_now)?;
         sync_parent_dir(&self.retained_dir)?;
         self.record_fsync();
         if self.retained_dir != self.dir {
@@ -5189,11 +5217,16 @@ impl ZstdSegmentStore {
             last_block_num: last_bn,
             total_chunks,
             stream_mask,
-            data_path: dst_data,
-            zidx_path: dst_zidx,
+            data_path: dst_data.clone(),
+            zidx_path: dst_zidx.clone(),
             data_bytes: final_data_bytes,
             zidx_bytes: final_zidx_bytes,
         });
+
+        if !advise_now {
+            self.page_cache_evictor
+                .record_sealed_paths(vec![dst_data, dst_zidx]);
+        }
 
         // 4. Reinitialize fresh empty active segment.
         self.reset_active_segment_empty()?;
@@ -5205,6 +5238,8 @@ impl ZstdSegmentStore {
         seg: SealedSegmentMeta,
     ) -> Result<(), ZstdSegmentError> {
         self.flush_bulk_write_buffers()?;
+        self.page_cache_evictor
+            .remove_paths(&[seg.data_path.as_path(), seg.zidx_path.as_path()]);
         self.active_data_file = None;
         self.active_zidx_file = None;
         self.clear_all_caches();
@@ -5236,8 +5271,8 @@ impl ZstdSegmentStore {
 
         remove_file_if_exists(&self.active_data_path)?;
         remove_file_if_exists(&self.active_zidx_path)?;
-        move_file_cross_fs_safe(&seg.data_path, &self.active_data_path)?;
-        move_file_cross_fs_safe(&seg.zidx_path, &self.active_zidx_path)?;
+        move_file_cross_fs_safe(&seg.data_path, &self.active_data_path, false)?;
+        move_file_cross_fs_safe(&seg.zidx_path, &self.active_zidx_path, false)?;
         sync_parent_dir(&self.dir)?;
 
         let data_file = open_rw_file(&self.active_data_path)?;
@@ -5539,6 +5574,9 @@ impl ZstdSegmentStore {
                 break;
             }
             let evicted = self.sealed_segments.remove(0);
+            let was_warm = self
+                .page_cache_evictor
+                .remove_paths(&[evicted.data_path.as_path(), evicted.zidx_path.as_path()]);
             self.evict_segment_from_caches(evicted.first_block_num);
             if let Some(arch_dir) = &self.archive_dir {
                 fs::create_dir_all(arch_dir)?;
@@ -5552,9 +5590,20 @@ impl ZstdSegmentStore {
                         .kind
                         .rotated_index_filename(evicted.first_block_num, evicted.last_block_num),
                 );
-                move_file_cross_fs_safe(&evicted.data_path, &dst_data)?;
-                move_file_cross_fs_safe(&evicted.zidx_path, &dst_zidx)?;
+                let advise_archive = self.page_cache_evictor.is_enabled();
+                let data_copied =
+                    move_file_cross_fs_safe(&evicted.data_path, &dst_data, advise_archive)?;
+                let zidx_copied =
+                    move_file_cross_fs_safe(&evicted.zidx_path, &dst_zidx, advise_archive)?;
                 sync_parent_dir(arch_dir)?;
+                if advise_archive && was_warm {
+                    if !data_copied {
+                        advise_dontneed_path(&dst_data);
+                    }
+                    if !zidx_copied {
+                        advise_dontneed_path(&dst_zidx);
+                    }
+                }
             } else {
                 // Unlink data segment first so an interrupted eviction never leaves an orphan
                 // data file without `.zidx`.
@@ -6514,9 +6563,17 @@ fn remove_file_if_exists(path: &Path) -> Result<(), ZstdSegmentError> {
 
 /// Moves `src` to `dst`, falling back to temp-copy -> `sync_all()` -> atomic `rename()` ->
 /// `remove_file()` when `src` and `dst` reside on different filesystems (`EXDEV` / `CrossesDevices`).
-fn move_file_cross_fs_safe(src: &Path, dst: &Path) -> Result<(), ZstdSegmentError> {
+///
+/// Returns `Ok(true)` when the cross-filesystem copy fallback executed, or `Ok(false)` on a
+/// same-filesystem rename. When `advise_on_cross_fs` is `true` and the fallback executes, advises
+/// `POSIX_FADV_DONTNEED` on the synced destination temp file and source file before closing them.
+fn move_file_cross_fs_safe(
+    src: &Path,
+    dst: &Path,
+    advise_on_cross_fs: bool,
+) -> Result<bool, ZstdSegmentError> {
     match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(false),
         Err(err) if is_cross_device_error(&err) => {
             let parent = dst.parent().unwrap_or_else(|| Path::new("."));
             let tmp_name = format!(
@@ -6533,11 +6590,15 @@ fn move_file_cross_fs_safe(src: &Path, dst: &Path) -> Result<(), ZstdSegmentErro
                     .open(&tmp_path)?;
                 io::copy(&mut reader, &mut writer)?;
                 writer.sync_all()?;
+                if advise_on_cross_fs {
+                    advise_dontneed_file(&writer, 0, 0, Some(dst));
+                    advise_dontneed_file(&reader, 0, 0, Some(src));
+                }
             }
             fs::rename(&tmp_path, dst)?;
             sync_parent_dir(parent)?;
             crate::segment_catalog::retire_moved_file(src)?;
-            Ok(())
+            Ok(true)
         }
         Err(err) => Err(ZstdSegmentError::Io(err)),
     }
@@ -6902,9 +6963,9 @@ fn recover_active_segment(
                     .kind
                     .rotated_index_filename(hdr.first_block_num, footer.last_bn),
             );
-            move_file_cross_fs_safe(active_data_path, &dst_data)?;
+            move_file_cross_fs_safe(active_data_path, &dst_data, false)?;
             if active_zidx_path.exists() {
-                move_file_cross_fs_safe(active_zidx_path, &dst_zidx)?;
+                move_file_cross_fs_safe(active_zidx_path, &dst_zidx, false)?;
             }
             let summary = verify_sealed_segment(&dst_data)?;
             let expected_zidx_bytes = summary.total_chunks * (ZIDX_ENTRY_BYTES as u64);
@@ -10613,6 +10674,201 @@ mod prr057_tests {
                 reopened.get_ship_block(bn).unwrap().unwrap().block_id,
                 make_id(bn, 0x51)
             );
+        }
+    }
+
+    #[test]
+    fn page_cache_advice_fires_only_for_sealed_segments_past_recency_window() {
+        use crate::page_cache::{reset_advice_log_for_test, take_advice_log_for_test};
+
+        let make_block_id = |bn: u32, salt: u8| -> Checksum256 {
+            let mut b = [salt; 32];
+            b[0..4].copy_from_slice(&bn.to_be_bytes());
+            Checksum256::from_bytes(b)
+        };
+        let make_payload = |bn: u32, salt: u8| -> Vec<u8> {
+            let mut buf = vec![salt; 256];
+            buf[0..4].copy_from_slice(&bn.to_le_bytes());
+            buf
+        };
+        let make_ship_rec = |bn: u32, salt: u8| -> ShipBlockRecord {
+            ShipBlockRecord {
+                block_num: bn,
+                block_id: make_block_id(bn, salt),
+                prev_block_id: (bn > 1).then(|| make_block_id(bn - 1, salt)),
+                raw_block: Some(make_payload(bn, salt)),
+                traces: Some(make_payload(bn, salt ^ 0x11)),
+                deltas: Some(make_payload(bn, salt ^ 0x22)),
+                finality_data: Some(make_payload(bn, salt ^ 0x33)),
+            }
+        };
+
+        let assert_no_active_or_wal = |log: &[crate::page_cache::RecordedAdvice]| {
+            for entry in log {
+                let name = entry
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                assert!(
+                    !name.contains("_active.") && !name.ends_with("_tip.wal"),
+                    "active segment or WAL must never be advised: {name}"
+                );
+                assert_eq!(entry.offset, 0);
+                assert_eq!(entry.len, 0);
+            }
+        };
+
+        // 1. N = 0 (immediate): advises segment 1 immediately on first seal (Blocks).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = ZstdSegmentConfig::blocks_default();
+            cfg.frame_blocks = 2;
+            cfg.stride = 4;
+            cfg.page_cache = SealedPageCachePolicy::immediate();
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+
+            reset_advice_log_for_test();
+            // Blocks 1..=3 stay in active/WAL -> zero advice.
+            for bn in 1u32..=3 {
+                let id = make_block_id(bn, 0xA1);
+                store
+                    .append_block(bn, id, &make_payload(bn, 0xA1), true)
+                    .unwrap();
+                store.flush_irreversible(bn).unwrap();
+            }
+            assert!(take_advice_log_for_test().is_empty());
+
+            // Block 4 hits stride boundary -> seals blocks-1-4 and advises immediately.
+            let id4 = make_block_id(4, 0xA1);
+            store
+                .append_block(4, id4, &make_payload(4, 0xA1), true)
+                .unwrap();
+            store.flush_irreversible(4).unwrap();
+            let log = take_advice_log_for_test();
+            assert_no_active_or_wal(&log);
+            let names: Vec<String> = log
+                .iter()
+                .map(|e| {
+                    e.path
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(names, vec!["blocks-1-4.zblk", "blocks-1-4.zidx"]);
+        }
+
+        // 2. N = 2 (default recency window): holds 2 newest sealed segments warm (SHiP),
+        //    advises segment 1 when segment 3 seals, and survives reopen cleanly.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = ZstdSegmentConfig::ship_default();
+            cfg.frame_blocks = 2;
+            cfg.stride = 4;
+            cfg.page_cache = SealedPageCachePolicy {
+                evict_sealed_page_cache: true,
+                keep_recent_sealed_segments: 2,
+            };
+
+            let append_ship_irrev = |store: &mut ZstdSegmentStore, bn: u32| {
+                let rec = make_ship_rec(bn, 0xB2);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                store.append_ship_record(&rec, lib, true).unwrap();
+                store.flush_irreversible(bn).unwrap();
+            };
+
+            {
+                let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+                reset_advice_log_for_test();
+                // Seal segments 1 (1..=4) and 2 (5..=8): both must remain warm (0 advice calls).
+                for bn in 1u32..=8 {
+                    append_ship_irrev(&mut store, bn);
+                }
+                assert!(
+                    take_advice_log_for_test().is_empty(),
+                    "in-window sealed segments 1 and 2 must remain warm"
+                );
+            }
+
+            // Reopen: seeding existing sealed segments on open must not issue advice.
+            reset_advice_log_for_test();
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            assert!(
+                take_advice_log_for_test().is_empty(),
+                "reopening store must not advise existing segments"
+            );
+
+            // Seal segment 3 (9..=12): segment 1 (1..=4) must now be advised; 2 & 3 stay warm.
+            for bn in 9u32..=12 {
+                append_ship_irrev(&mut store, bn);
+            }
+            let log3 = take_advice_log_for_test();
+            assert_no_active_or_wal(&log3);
+            let names3: Vec<String> = log3
+                .iter()
+                .map(|e| {
+                    e.path
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(names3, vec!["ship-1-4.zseg", "ship-1-4.zidx"]);
+
+            // Seal segment 4 (13..=16): segment 2 (5..=8) must now be advised; 3 & 4 stay warm.
+            for bn in 13u32..=16 {
+                append_ship_irrev(&mut store, bn);
+            }
+            let log4 = take_advice_log_for_test();
+            assert_no_active_or_wal(&log4);
+            let names4: Vec<String> = log4
+                .iter()
+                .map(|e| {
+                    e.path
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(names4, vec!["ship-5-8.zseg", "ship-5-8.zidx"]);
+
+            // Fork rewind across segment 4 (unrotates seg 4 back to active) must never advise seg 4.
+            store.truncate_from(14).unwrap();
+            assert!(take_advice_log_for_test().is_empty());
+        }
+
+        // 3. Disabled (`evict_sealed_page_cache = false`): zero advice calls across 4 seals.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = ZstdSegmentConfig::blocks_default();
+            cfg.frame_blocks = 2;
+            cfg.stride = 4;
+            cfg.page_cache = SealedPageCachePolicy::disabled();
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+
+            reset_advice_log_for_test();
+            for bn in 1u32..=16 {
+                let id = make_block_id(bn, 0xC3);
+                store
+                    .append_block(bn, id, &make_payload(bn, 0xC3), true)
+                    .unwrap();
+                store.flush_irreversible(bn).unwrap();
+            }
+            assert!(take_advice_log_for_test().is_empty());
         }
     }
 }
