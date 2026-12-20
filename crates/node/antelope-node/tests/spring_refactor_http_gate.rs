@@ -3773,6 +3773,33 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
             "tx_cpu_usage_exceeded",
         ),
         (
+            ChainError::BlockCpuUsageExceeded {
+                block_num: 100,
+                reason: "not enough time left in block to complete executing transaction 5000us (limit 4000us)".into(),
+            },
+            500,
+            3_080_005,
+            "block_cpu_usage_exceeded",
+        ),
+        (
+            ChainError::DeadlineExceeded {
+                block_num: 100,
+                reason: "deadline exceeded 5000us (limit 4000us)".into(),
+            },
+            408,
+            3_080_006,
+            "deadline_exception",
+        ),
+        (
+            ChainError::LeewayDeadlineExceeded {
+                block_num: 100,
+                reason: "the transaction was unable to complete by deadline, but it is possible it could have succeeded if it were allowed to run to completion 15000us (limit 12000us)".into(),
+            },
+            500,
+            3_081_001,
+            "leeway_deadline_exception",
+        ),
+        (
             ChainError::UnknownParent {
                 block_num: 100,
                 previous: Checksum256::ZERO,
@@ -4126,6 +4153,14 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
             "Transaction exceeded the current CPU usage limit imposed on the transaction",
         ),
         (
+            SpringRpcError::BlockCpuUsageExceeded("d".into()),
+            500,
+            "Internal Service Error",
+            3_080_005,
+            "block_cpu_usage_exceeded",
+            "Transaction CPU usage is too much for the remaining allowable usage of the current block",
+        ),
+        (
             SpringRpcError::DeadlineException("d".into()),
             408,
             "Request Timeout",
@@ -4148,6 +4183,14 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
             3_080_008,
             "greylist_cpu_usage_exceeded",
             "Transaction cpu usage is too high for greylisted account",
+        ),
+        (
+            SpringRpcError::LeewayDeadlineException("d".into()),
+            500,
+            "Internal Service Error",
+            3_081_001,
+            "leeway_deadline_exception",
+            "Transaction reached the deadline set due to leeway on account CPU limits",
         ),
         (
             SpringRpcError::TxDuplicateSig("d".into()),
@@ -4283,8 +4326,8 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
     ];
     assert_eq!(
         all_variants.len(),
-        51,
-        "all 51 SpringRpcError variants pinned"
+        53,
+        "all 53 SpringRpcError variants pinned"
     );
     for (variant, exp_http, exp_msg, exp_code, exp_name, exp_what) in all_variants {
         assert_eq!(variant.http_status(), exp_http);
