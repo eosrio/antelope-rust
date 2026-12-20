@@ -78,11 +78,18 @@ transition from the last legacy checkpoint. Manual and periodic snapshot exports
 resume once the first proper Savanna checkpoint commits.
 
 HTTP `head` mode (all backends, including `mem`, served from reversible head on the
-chain writer's query lane) and `irreversible` mode (`mdbx`/`redb`, served off-writer at
-LIB) both serve full chain-state reads and speculative transactions before the handoff
+chain writer's query lane), opt-in `speculative` mode (all backends, keeping accepted
+pending writes in the pending speculative block), and `irreversible` mode (`mdbx`/`redb`,
+served off-writer at LIB) all serve full chain-state reads and speculative transactions
+before the handoff
 (see [APIs & Monitoring](./apis-and-monitoring.md#writer-api-queue-abi-deadlines--finalized-read-mode)).
-Configured SHiP streams start with proper Savanna blocks, not legacy history; bootstrap
-an indexer from a snapshot if the stream has no initial state. Do not configure
+Starting from a plain legacy `genesis.json` or resuming with an existing populated
+on-disk SHiP archive records legacy DPoS SHiP history immediately (published at head on
+`native-v1`, `native-v2`, and `hybrid` archives and at LIB on `spring` archives) and
+continues across the Savanna handoff. Starting from a legacy snapshot with an empty or
+RAM-only SHiP store begins recording only once the node hands off to Savanna (writing
+`initial_state` on disk when `[ship].initial_state = "full"` and `chain_state_history = true`;
+bootstrap an indexer from a snapshot if the stream has no initial state). Do not configure
 production, finalizer keys, HA, indexing or WebTransport light proofs on a legacy start.
 
 ### `[node]`
