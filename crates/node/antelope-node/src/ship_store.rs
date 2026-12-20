@@ -53,6 +53,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::durability::ZstdChunkSyncMode;
+use crate::page_cache::SealedPageCachePolicy;
 use crate::ship_initial_state::{
     self as initial_state, ShipInitialState, ShipInitialStateLocation,
 };
@@ -536,6 +537,8 @@ pub struct ShipDiskStoreOptions {
     /// Optional canonical persisted chain/profile identity verified on open and stamped atomically
     /// to [`SHIP_IDENTITY_FILENAME`] on newly created or eligible unstamped Spring stores.
     pub expected_identity: Option<PersistedIdentity>,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed segments.
+    pub page_cache: SealedPageCachePolicy,
 }
 
 impl ShipDiskStoreOptions {
@@ -571,6 +574,7 @@ impl Default for ShipDiskStoreOptions {
             max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
             chunk_sync: ZstdChunkSyncMode::Strict,
             expected_identity: None,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 }
@@ -6547,6 +6551,7 @@ fn build_zstd_ship_config(options: &ShipDiskStoreOptions) -> ZstdSegmentConfig {
     cfg.sync_on_append = true;
     cfg.chunk_sync = options.chunk_sync;
     cfg.tail_recovery = options.tail_recovery;
+    cfg.page_cache = options.page_cache;
     cfg
 }
 
@@ -6566,6 +6571,7 @@ fn build_spring_ship_config(options: &ShipDiskStoreOptions) -> SpringShipStoreCo
             sync_on_append: options.sync_on_append,
             tail_recovery: options.tail_recovery,
             max_inline_payload_bytes: options.max_inline_payload_bytes,
+            page_cache: options.page_cache,
             ..SpringShipCatalogConfig::default()
         },
         store_traces: options.streams.traces,

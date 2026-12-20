@@ -44,6 +44,7 @@ use crate::block_log_spring::{
     SpringBlockLog, SpringBlockLogConfig,
 };
 use crate::durability::ZstdChunkSyncMode;
+use crate::page_cache::SealedPageCachePolicy;
 use crate::segment_catalog::{
     DirLock, SegmentCatalogError, parse_segment_filename, read_exact_at, resolve_catalog_dir,
     sync_dir,
@@ -238,6 +239,8 @@ pub struct BlockLogConfig {
     /// to [`BLOCK_IDENTITY_FILENAME`] in writable `blocks_dir` on newly created or eligible
     /// unstamped Spring block logs (`read_only == false`).
     pub expected_identity: Option<PersistedIdentity>,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed segments.
+    pub page_cache: SealedPageCachePolicy,
 }
 
 impl Default for BlockLogConfig {
@@ -260,6 +263,7 @@ impl Default for BlockLogConfig {
             tail_recovery: TailRecoveryMode::Bounded,
             chunk_sync: ZstdChunkSyncMode::Strict,
             expected_identity: None,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 }
@@ -400,6 +404,13 @@ impl BlockLogConfig {
     pub fn with_expected_identity(mut self, identity: PersistedIdentity) -> Self {
         self.chain_id = Some(identity.chain_id);
         self.expected_identity = Some(identity);
+        self
+    }
+
+    /// Sets [`Self::page_cache`] controlling Linux `POSIX_FADV_DONTNEED` advice on sealed segments.
+    #[must_use]
+    pub const fn with_page_cache(mut self, page_cache: SealedPageCachePolicy) -> Self {
+        self.page_cache = page_cache;
         self
     }
 }
@@ -1528,6 +1539,7 @@ impl NativeV2BlockLog {
         zcfg.read_only = config.read_only;
         zcfg.tail_recovery = config.tail_recovery;
         zcfg.chunk_sync = config.chunk_sync;
+        zcfg.page_cache = config.page_cache;
         zcfg
     }
 
@@ -1805,6 +1817,7 @@ impl SpringBlockLogBackend {
         scfg.chain_id = config.chain_id;
         scfg.genesis_bytes = config.genesis_bytes.clone();
         scfg.tail_recovery = config.tail_recovery;
+        scfg.page_cache = config.page_cache;
 
         let inner = if config.read_only {
             SpringBlockLog::open_ro(scfg)?

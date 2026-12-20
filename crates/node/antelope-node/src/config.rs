@@ -54,6 +54,10 @@ use crate::logging::{
 use crate::node_runtime::{DEFAULT_LIGHT_PROOF_CACHE_BLOCKS, MAX_LIGHT_PROOF_CACHE_BLOCKS};
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
+pub use crate::page_cache::{
+    DEFAULT_EVICT_SEALED_PAGE_CACHE, DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES,
+    DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, MIN_KEEP_RECENT_PAGE_CACHE_BYTES, SealedPageCachePolicy,
+};
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{
@@ -944,6 +948,19 @@ pub struct StorageConfigSection {
     /// Background polling interval in seconds for the disk free-space guard (`1..=3600`,
     /// default `10`).
     pub disk_check_interval_secs: Option<u64>,
+    /// Advise Linux `POSIX_FADV_DONTNEED` on durably synced block-log and SHiP data files
+    /// (active synced prefix behind `keep_recent_page_cache_bytes`, sealed segments older than
+    /// `keep_recent_sealed_segments`, and cold cross-filesystem archive copies; default `false`
+    /// opt-in; compiled zero-syscall no-op on non-Linux targets).
+    pub evict_sealed_page_cache: Option<bool>,
+    /// Number of most recently sealed archive segments per store kept warm in Linux page cache
+    /// before advising their remaining suffix (default `2`; `0` advises immediately upon seal
+    /// after `sync_all()`).
+    pub keep_recent_sealed_segments: Option<usize>,
+    /// Trailing byte window at the tip of each active block-log or SHiP data file kept warm in
+    /// Linux page cache before incrementally advising older durably synced pages (default
+    /// `67108864` = `64 MiB`; minimum `1048576` = `1 MiB`).
+    pub keep_recent_page_cache_bytes: Option<u64>,
 }
 
 /// Multi-format `[blocks]`, `[ship]`, and `[storage]` runtime storage configuration consumed by
@@ -1048,6 +1065,9 @@ pub struct NodeStorageConfig {
     /// in [`Self::default`] (programmatic callers/unit tests); `antelope-node run` populates
     /// [`DiskGuardConfig::default`] (`98.0%`, `4.0` GiB, `10` s) via `resolve_run_options`.
     pub disk_guard: DiskGuardConfig,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed block-log
+    /// and SHiP archive segments.
+    pub sealed_page_cache: SealedPageCachePolicy,
 }
 
 impl Default for NodeStorageConfig {
@@ -1095,6 +1115,7 @@ impl Default for NodeStorageConfig {
             hot_row_cache_max_entry_bytes: DEFAULT_L1_MAX_ENTRY_BYTES,
             hot_row_cache_negative_pct: DEFAULT_L1_NEGATIVE_PCT,
             disk_guard: DiskGuardConfig::disabled(),
+            sealed_page_cache: SealedPageCachePolicy::default(),
         }
     }
 }
@@ -2182,6 +2203,8 @@ pub struct ResolvedRunOptions {
     pub hot_row_cache_negative_pct: u8,
     /// Resolved `[storage]` proactive disk free-space shutdown guard configuration.
     pub disk_guard: DiskGuardConfig,
+    /// Resolved `[storage]` sealed-segment Linux page-cache eviction policy.
+    pub sealed_page_cache: SealedPageCachePolicy,
 }
 
 impl ResolvedRunOptions {
@@ -2232,6 +2255,7 @@ impl ResolvedRunOptions {
             hot_row_cache_max_entry_bytes: self.hot_row_cache_max_entry_bytes,
             hot_row_cache_negative_pct: self.hot_row_cache_negative_pct,
             disk_guard: self.disk_guard,
+            sealed_page_cache: self.sealed_page_cache,
         }
     }
 
@@ -2413,6 +2437,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.hot_row_cache_negative_pct,
             )
             .field("disk_guard", &self.disk_guard)
+            .field("sealed_page_cache", &self.sealed_page_cache)
             .finish()
     }
 }
@@ -3182,6 +3207,28 @@ pub fn resolve_run_options_with_registry(
     };
     disk_guard.validate()?;
 
+    let keep_recent_page_cache_bytes = cfg
+        .storage
+        .keep_recent_page_cache_bytes
+        .unwrap_or(DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES);
+    if keep_recent_page_cache_bytes < MIN_KEEP_RECENT_PAGE_CACHE_BYTES {
+        anyhow::bail!(
+            "[storage].keep_recent_page_cache_bytes must be >= {MIN_KEEP_RECENT_PAGE_CACHE_BYTES} \
+             (1 MiB); got {keep_recent_page_cache_bytes}"
+        );
+    }
+    let sealed_page_cache = SealedPageCachePolicy {
+        evict_sealed_page_cache: cfg
+            .storage
+            .evict_sealed_page_cache
+            .unwrap_or(DEFAULT_EVICT_SEALED_PAGE_CACHE),
+        keep_recent_sealed_segments: cfg
+            .storage
+            .keep_recent_sealed_segments
+            .unwrap_or(DEFAULT_KEEP_RECENT_SEALED_SEGMENTS),
+        keep_recent_page_cache_bytes,
+    };
+
     cfg.topology.validate()?;
     let bp = crate::bp_peering::BpOptions {
         mode: cfg.p2p.bp_auth_mode,
@@ -3408,6 +3455,7 @@ pub fn resolve_run_options_with_registry(
         hot_row_cache_max_entry_bytes,
         hot_row_cache_negative_pct,
         disk_guard,
+        sealed_page_cache,
     })
 }
 
@@ -7378,5 +7426,140 @@ signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
         assert_eq!(bp_ok.disk_guard.max_disk_usage_pct, 96.5);
         assert_eq!(bp_ok.disk_guard.min_free_disk_gb, 25.0);
         assert_eq!(bp_ok.disk_guard.check_interval_secs, 5);
+    }
+
+    #[test]
+    fn storage_sealed_page_cache_defaults_parsing_and_wiring() {
+        // 1. Default when `[storage]` is omitted: disabled (`false`) with recency windows
+        //    `2` sealed segments and `64 MiB` active tail.
+        let minimal = r#"
+[chain]
+spec = "specs/example.toml"
+"#;
+        let default_resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(minimal).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            default_resolved.sealed_page_cache,
+            SealedPageCachePolicy {
+                evict_sealed_page_cache: false,
+                keep_recent_sealed_segments: 2,
+                keep_recent_page_cache_bytes: 64 * 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            default_resolved.storage_config().sealed_page_cache,
+            default_resolved.sealed_page_cache
+        );
+        assert!(
+            !NodeStorageConfig::default()
+                .sealed_page_cache
+                .evict_sealed_page_cache
+        );
+
+        // 2. Explicit opt-in with custom recency windows (including 0 = immediate).
+        let custom_enabled = r#"
+[chain]
+spec = "specs/example.toml"
+
+[storage]
+evict_sealed_page_cache = true
+keep_recent_sealed_segments = 0
+keep_recent_page_cache_bytes = 16777216
+"#;
+        let resolved_enabled = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom_enabled).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(resolved_enabled.sealed_page_cache.evict_sealed_page_cache);
+        assert_eq!(
+            resolved_enabled
+                .sealed_page_cache
+                .keep_recent_sealed_segments,
+            0
+        );
+        assert_eq!(
+            resolved_enabled
+                .sealed_page_cache
+                .keep_recent_page_cache_bytes,
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            resolved_enabled.storage_config().sealed_page_cache,
+            resolved_enabled.sealed_page_cache
+        );
+
+        // 3. Custom recency windows allowed on producer/finalizer nodes as well.
+        let producer_custom = r#"
+[chain]
+spec = "specs/example.toml"
+
+[storage]
+evict_sealed_page_cache = true
+keep_recent_sealed_segments = 5
+keep_recent_page_cache_bytes = 134217728
+
+[producer]
+names = ["alice"]
+signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
+"#;
+        let resolved_prod = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(producer_custom).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(resolved_prod.sealed_page_cache.evict_sealed_page_cache);
+        assert_eq!(
+            resolved_prod.sealed_page_cache.keep_recent_sealed_segments,
+            5
+        );
+        assert_eq!(
+            resolved_prod.sealed_page_cache.keep_recent_page_cache_bytes,
+            128 * 1024 * 1024
+        );
+
+        // 4. Reject `keep_recent_page_cache_bytes` below the 1 MiB floor (`0` and `1 MiB - 1`),
+        //    and accept exact `1 MiB` (`1_048_576`).
+        for bad_bytes in [0u64, MIN_KEEP_RECENT_PAGE_CACHE_BYTES - 1] {
+            let bad_toml = format!(
+                "[chain]\nspec = \"specs/example.toml\"\n\n[storage]\nkeep_recent_page_cache_bytes = {bad_bytes}\n"
+            );
+            let err = resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(&bad_toml).unwrap()),
+                RunCliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("keep_recent_page_cache_bytes"),
+                "expected floor validation error for {bad_bytes}, got: {err}"
+            );
+        }
+        let exact_floor = format!(
+            "[chain]\nspec = \"specs/example.toml\"\n\n[storage]\nevict_sealed_page_cache = true\nkeep_recent_page_cache_bytes = {MIN_KEEP_RECENT_PAGE_CACHE_BYTES}\n"
+        );
+        let resolved_floor = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(&exact_floor).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_floor
+                .sealed_page_cache
+                .keep_recent_page_cache_bytes,
+            MIN_KEEP_RECENT_PAGE_CACHE_BYTES
+        );
+
+        // 5. Unknown keys in `[storage]` fail fast under `deny_unknown_fields`.
+        let unknown_key = r#"
+[chain]
+spec = "specs/example.toml"
+
+[storage]
+evict_sealed_page_cache_typo = true
+"#;
+        assert!(NodeConfigFile::from_toml_str(unknown_key).is_err());
     }
 }

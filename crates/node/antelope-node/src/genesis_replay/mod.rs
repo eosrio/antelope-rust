@@ -210,7 +210,8 @@ where
         BlockLogConfig::default()
             .with_retained_dir(blocks_retained_dir)
             .with_read_only(true)
-            .with_expected_identity(expected_identity.clone()),
+            .with_expected_identity(expected_identity.clone())
+            .with_page_cache(crate::page_cache::SealedPageCachePolicy::disabled()),
     )
     .with_context(|| format!("opening finalized block log at {}", blocks_dir.display()))?;
     ensure!(
@@ -252,6 +253,7 @@ where
             chain_id: Some(genesis.chain_id),
             streams,
             expected_identity: Some(expected_identity),
+            page_cache: crate::page_cache::SealedPageCachePolicy::disabled(),
             ..Default::default()
         },
     )?;

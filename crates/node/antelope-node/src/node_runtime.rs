@@ -10845,6 +10845,7 @@ fn runtime_block_log_config(
         hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
         chunk_sync: storage_cfg.durability.blocks.zstd_chunk_sync(),
         expected_identity: Some(expected_identity),
+        page_cache: storage_cfg.sealed_page_cache,
         ..BlockLogConfig::default()
     })
 }
@@ -10992,6 +10993,7 @@ pub(crate) fn open_runtime_ship_store(
         },
         chunk_sync: storage_cfg.durability.ship.zstd_chunk_sync(),
         expected_identity: Some(expected_identity),
+        page_cache: storage_cfg.sealed_page_cache,
         ..ShipDiskStoreOptions::default()
     };
     if let Some(lib) = initial_committed_lib {

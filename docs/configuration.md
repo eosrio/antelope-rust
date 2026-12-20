@@ -146,6 +146,22 @@ On hosts sharing disks with write-heavy services, per-checkpoint and per-chunk `
 >
 > **Producer & Finalizer Safety (`SB-04`):** `strict` is always the default. If a producer or active Savanna finalizer explicitly configures `"checkpoint"`, `"periodic"`, or `"none"`, startup emits a `WARN` describing crash-recovery implications. **`FileSafetyStore` (`safety.dat`, `SB-04` Savanna equivocation protection) and `[ha_mesh]` epoch fencing (`ha_state.dat`) are NEVER relaxed by `durability`** and always perform strict atomic `write-temp -> fsync -> rename -> parent-dir fsync` before every vote or block signature.
 
+### `[storage]`
+
+Storage caching, proactive disk free-space protection, and Linux OS page-cache eviction controls (see [`docs/storage.md`](./storage.md) for detailed behavior and tuning guidance).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hot_row_cache_mb` | Integer (`u64`) | `0` | CLI `--hot-row-cache-mb`. Hard RAM budget in MiB for the opt-in read-tier L1 hot-row cache (`0` = disabled; refused on producers/finalizers). |
+| `hot_row_cache_max_entry_bytes` | Integer (`usize`) | `65536` | CLI `--hot-row-cache-max-entry-bytes`. Maximum `key.len() + value.len()` in bytes eligible for L1 caching (`>= 1`). |
+| `hot_row_cache_negative_pct` | Integer (`u8`) | `15` | CLI `--hot-row-cache-negative-pct`. Maximum percentage (`0..=50`) of shard data budget usable for Ghost-gated negative entries (`0` disables). |
+| `max_disk_usage_pct` | Float / Int (`0.0..<100.0`) | `98.0` | CLI `--max-disk-usage-pct`. Maximum filesystem usage percentage before clean flush and non-zero shutdown (`0` disables). |
+| `min_free_disk_gb` | Float / Int (`>= 0.0`) | `4.0` | CLI `--min-free-disk-gb`. Minimum unprivileged free filesystem space floor in GiB before clean flush and non-zero shutdown (`0` disables). |
+| `disk_check_interval_secs` | Integer (`1..=3600`) | `10` | CLI `--disk-check-interval-secs`. Background polling interval in seconds for the disk free-space guard. |
+| `evict_sealed_page_cache` | Bool | `false` | TOML-only (opt-in, Linux-only). When `true`, issue best-effort `POSIX_FADV_DONTNEED` strictly after durable `sync_data()`/`sync_all()` on: (1) the already-synced, page-aligned immutable prefix of active block-log and SHiP data files behind `keep_recent_page_cache_bytes`, (2) the remaining unadvised suffix of sealed archive segments older than `keep_recent_sealed_segments`, and (3) cold cross-filesystem archive copies after `sync_all()`. Never touches `*_tip.wal`, tiny index files, state databases, or in-progress snapshots. Compiled zero-syscall no-op on non-Linux targets; errors are debug-logged and ignored. |
+| `keep_recent_sealed_segments` | Integer (`usize`) | `2` | TOML-only. Number of most recently sealed archive segments per store whose remaining unadvised suffix stays warm in Linux page cache (`0` advises the remaining suffix immediately upon sealing after `sync_all()`). |
+| `keep_recent_page_cache_bytes` | Integer (`u64`, `>= 1048576`) | `67108864` (`64 MiB`) | TOML-only. Trailing byte window at the tip of each active block-log and SHiP data file kept warm in Linux page cache so SHiP clients reading recent history behind tip avoid cold disk reads (minimum `1 MiB` / `1048576` bytes). |
+
 ### `[blocks]`
 
 Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) for format migration, cold tiering, and `antelope-node blocks repack` / `blocks repair`).
