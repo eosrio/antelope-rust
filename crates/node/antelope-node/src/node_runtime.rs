@@ -13881,11 +13881,6 @@ trait SpeculativeTrxHost {
     fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
         Ok(self.keeps_speculative_writes())
     }
-    /// Remaining wall-clock time until the start time of the next scheduled local production slot
-    /// (`None` when no local production slot is active/upcoming; `Some(Duration::ZERO)` when due).
-    fn production_time_until_next_slot(&self) -> Option<Duration> {
-        None
-    }
     /// Remaining wall-clock headroom before the guard window of the next scheduled local
     /// production slot (`None` when no local production slot is active/upcoming;
     /// `Some(Duration::ZERO)` when a local production slot is due or imminent).
@@ -13982,10 +13977,6 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 
     fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
         WriterContext::sync_speculative_write_mode(self)
-    }
-
-    fn production_time_until_next_slot(&self) -> Option<Duration> {
-        WriterContext::production_time_until_next_slot(self)
     }
 
     fn production_rebuild_headroom(&self) -> Option<Duration> {
@@ -14135,9 +14126,11 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
         Some(c) => (c.last_seq, c.skipped_transient, c.applied_any),
         None => (0, false, false),
     };
-    // Because newly pushed transactions run rolled back whenever a rebuild is incomplete, the
-    // pending block contains strictly the FIFO prefix `<= after_seq`, so continuing with
-    // `max_seq = None` replays remaining older candidates and tail pushes in exact FIFO order.
+    // Whenever a continuation cursor is active (an earlier pass stopped due to pass budget, slice
+    // cap, or priority yield — not pending-block budget exhaustion, which stops rebuild and clears
+    // the cursor), newly pushed transactions run rolled back so the pending block contains
+    // strictly the FIFO prefix `<= after_seq` and continuing with `max_seq = None` replays
+    // remaining older candidates and tail pushes in exact FIFO order.
     let (candidates, has_more_after_slice, _, _) = ctx.trx_pool().snapshot_rebuild_candidates(
         after_seq,
         None,
@@ -14593,15 +14586,6 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     // rebuild latency is never charged against P2P deadlines or peer-time accounting.
     let exec_started = Instant::now();
     let mut opts = build_opts(exec_started);
-    // When a local production slot is approaching on an actively producing node, cap the pushed
-    // transaction's hard deadline to the slot start time so even a freshly pushed transaction
-    // cannot overrun into the scheduled production slot.
-    if let Some(time_until_prod) = ctx.production_time_until_next_slot() {
-        let production_cutoff = exec_started + time_until_prod;
-        opts.hard_deadline = Some(opts.hard_deadline.map_or(production_cutoff, |existing| {
-            existing.min(production_cutoff)
-        }));
-    }
     let mut fallback_rolled_back = false;
     let must_roll_back_behind_incomplete_rebuild = queues
         && ctx.keeps_speculative_writes()
@@ -37231,15 +37215,18 @@ mod speculative_production_window_tests {
         Ok(())
     }
 
-    /// Push-in-flight when a production slot comes due:
-    /// 1. A valid push arriving inside the production guard window concurrently with the slot
-    ///    becoming due runs zero rebuild candidates, queues cleanly, and lets production fire on
-    ///    time with zero deadline overrun.
-    /// 2. A spinning WASM transaction (`hostile::spin`, which writes a row via `db_store_i64`
-    ///    before spinning to `max_transaction_time_ms`) already in flight on the writer thread
-    ///    when the production slot comes due rolls back its dirty write cleanly at its timeout,
-    ///    leaves `undo_depth == 0`, leaks zero state, and allows the queued `ProduceBlock` to
-    ///    produce on time with zero deadline overrun.
+    /// Push-in-flight when a production slot is due or coming due:
+    /// 1. A default-config producer (`speculative_pending_writes = false`) MUST still accept and
+    ///    queue (`202`) incoming pushes even when its production slot is already due (matching
+    ///    canonical `main` behavior — never shedding incoming pushes at a due slot).
+    /// 2. An active producer with `speculative_pending_writes = true` receiving a push inside the
+    ///    50 ms guard window concurrently with the slot becoming due runs zero rebuild candidates,
+    ///    accepts and queues (`202`) the push cleanly, and produces on time with zero deadline
+    ///    overrun and exact `undo_depth` invariant.
+    /// 3. A spinning WASM transaction (`hostile::spin`, which writes row 99 via `db_store_i64`
+    ///    before spinning until its normal `max_transaction_time`) arriving near slot 1003 rolls
+    ///    back its dirty write cleanly at its timeout, leaks zero rows, leaves `undo_depth == 0`,
+    ///    and lets slot 1003 produce on time with zero deadline overrun.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn speculative_production_window_push_in_flight_when_slot_comes_due() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -37255,13 +37242,28 @@ mod speculative_production_window_tests {
         let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
         let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
         let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+        let (clock_default_us, wall_clock_default) = make_atomic_clock(boot_us);
 
-        // Configure a long 200 ms per-transaction limit so the spinning push below proves its
-        // hard deadline is capped to the remaining production slot cutoff (~15 ms), not 200 ms.
         let runtime_options = ProducerRuntimeOptions {
-            max_transaction_time: 200,
+            max_transaction_time: 20,
             ..ProducerRuntimeOptions::default()
         };
+
+        let prod_default = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("push-inflight-default"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: wall_clock_default,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
 
         let prod = NodeRuntime::start_with_producer(
             make_runtime_cfg(tmp.path().join("push-inflight"), &fx, true),
@@ -37308,14 +37310,94 @@ mod speculative_production_window_tests {
             .await?
             .context("setup block #101")?;
         assert_eq!(setup_blk.signed_block.transactions.len(), 2);
+        prod_default
+            .apply_raw_block(setup_blk.raw_signed_block)
+            .await?;
 
         let client = reqwest::Client::new();
         let base = format!("http://{}/v1/chain", prod.http_local_addr().unwrap());
+        let default_base = format!(
+            "http://{}/v1/chain",
+            prod_default.http_local_addr().unwrap()
+        );
 
-        // 1. Concurrent valid push arriving inside the guard window right as slot 1002 comes due.
         let slot_1002 = BlockSlot::new(1_002);
         let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
         let head101 = prod.head_state().await?;
+
+        // 1. Default-config producer (`speculative_pending_writes = false`): even when its
+        //    production slot 1002 is already due (`now_us >= start_1002_us`), an incoming push is
+        //    accepted and queued (`202`), never shed by a pushed-tx production cutoff.
+        let (hold_entered_tx, hold_entered_rx) = oneshot::channel::<()>();
+        let (hold_release_tx, hold_release_rx) = std_mpsc::channel::<()>();
+        prod_default
+            .writer
+            .send_cmd_async(WriterCommand::BlockForTest {
+                entered: hold_entered_tx,
+                release: hold_release_rx,
+            })
+            .await?;
+        hold_entered_rx.await?;
+        clock_default_us.store(start_1002_us + 50_000, Ordering::SeqCst);
+        let default_due_tx = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "defdue", 120)?;
+        let default_push_task = {
+            let client = client.clone();
+            let base = default_base.clone();
+            let payload = packed_json(&default_due_tx)?;
+            tokio::spawn(async move {
+                post_chain_api(&client, &base, "send_transaction", payload).await
+            })
+        };
+        drop(hold_release_tx);
+        let (def_status, def_body) = default_push_task.await??;
+        assert_eq!(
+            def_status, 202,
+            "default-config producer must accept and queue push when slot is already due: {def_body}"
+        );
+        let started_def = Instant::now();
+        loop {
+            if prod_default.head_state().await?.slot >= slot_1002 {
+                break;
+            }
+            assert!(
+                started_def.elapsed() < Duration::from_secs(2),
+                "timed out waiting for default producer slot 1002"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // If `default_due_tx` landed right after slot 1002 produced, confirm it is queued in
+        // `PendingTrxPool` by producing slot 1003 and checking `defdue` exists canonically.
+        let (s_def_acct, _) = post_chain_api(
+            &client,
+            &default_base,
+            "get_account",
+            serde_json::json!({ "account_name": "defdue" }),
+        )
+        .await?;
+        if s_def_acct != 200 {
+            let _ = prod_default
+                .produce_block_for_slot(Some(BlockSlot::new(1_003)))
+                .await?
+                .context("default producer slot 1003")?;
+            let (s_def_after, def_after_body) = post_chain_api(
+                &client,
+                &default_base,
+                "get_account",
+                serde_json::json!({ "account_name": "defdue" }),
+            )
+            .await?;
+            assert_eq!(
+                s_def_after, 200,
+                "default-config due-slot push must have been queued and included: {def_after_body}"
+            );
+        }
+        let def_probe = prod_default.speculative_state_probe_for_test().await?;
+        assert!(!def_probe.has_speculative_block);
+        assert_eq!(def_probe.undo_depth, 0);
+
+        // 2. Active producer (`speculative_pending_writes = true`): concurrent valid push arriving
+        //    inside the 50 ms guard window right as slot 1002 comes due runs zero rebuild
+        //    candidates, is accepted and queued (`202`), and slot 1002 produces cleanly.
         let mut seeded = Vec::new();
         for i in 0..12u32 {
             let acct = format!("infl{}", (b'a' + (i as u8)) as char);
@@ -37338,10 +37420,9 @@ mod speculative_production_window_tests {
         // Immediately fire slot 1002 while the HTTP push is in flight.
         clock_us.store(start_1002_us, Ordering::SeqCst);
         let (push_status, push_body) = push_task.await??;
-        assert!(
-            push_status == 202
-                || (push_status == 500 && push_body.to_string().contains("deadline_exception")),
-            "concurrent push must either succeed cleanly or abort immediately at the production cutoff: status={push_status}, body={push_body}"
+        assert_eq!(
+            push_status, 202,
+            "concurrent valid push inside guard window must be accepted and queued: {push_body}"
         );
 
         let started_1002 = Instant::now();
@@ -37364,10 +37445,10 @@ mod speculative_production_window_tests {
             "exact undo_depth invariant must hold regardless of push/slot race order"
         );
 
-        // 2. Spinning WASM push arriving 15 ms before slot 1003 (with max_transaction_time = 200
-        //    ms): `production_time_until_next_slot` caps its hard deadline to ~15 ms so it aborts
-        //    and rolls back its dirty `db_store_i64` write before the production slot, and slot
-        //    1003 produces on time with zero deadline overrun and zero leaked state.
+        // 3. Spinning WASM push arriving inside the guard window before slot 1003 (normal
+        //    `max_transaction_time = 20 ms`): aborts and rolls back its dirty `db_store_i64` write
+        //    at its normal transaction timeout, leaks zero state, and slot 1003 produces cleanly
+        //    with `undo_depth == 0`, zero deadline overrun, and `inflok` + `aftersp` included.
         let slot_1003 = BlockSlot::new(1_003);
         let start_1003_us = production_round_block_start_time_us(&timing, effort_us, slot_1003)?;
         let head102 = prod.head_state().await?;
@@ -37376,17 +37457,11 @@ mod speculative_production_window_tests {
 
         clock_us.store(start_1003_us - 15_000, Ordering::SeqCst);
         let spin_tx = sign_action_trx(&fx, &sk, &head102, "hostile", "spin", "eosio", vec![], 120)?;
-        let spin_started = Instant::now();
         let (spin_status, spin_body) =
             post_chain_api(&client, &base, "send_transaction", packed_json(&spin_tx)?).await?;
-        let spin_elapsed = spin_started.elapsed();
         assert_ne!(
             spin_status, 202,
-            "spinning tx must abort at production cutoff: {spin_body}"
-        );
-        assert!(
-            spin_elapsed < Duration::from_millis(120),
-            "spinning tx hard deadline must be capped to ~15 ms production cutoff (not 200 ms); took {spin_elapsed:?}"
+            "spinning tx must abort at its transaction time limit: {spin_body}"
         );
         clock_us.store(start_1003_us, Ordering::SeqCst);
 
@@ -37404,23 +37479,26 @@ mod speculative_production_window_tests {
         let probe_1003 = prod.speculative_state_probe_for_test().await?;
         assert_eq!(
             probe_1003.produced_blocks_past_deadline_total, 0,
-            "in-flight spinning push must not cause block production to miss its deadline"
+            "spinning push must not cause block production to miss its deadline"
         );
         assert!(!probe_1003.has_speculative_block);
         assert_eq!(probe_1003.undo_depth, 0);
 
-        // Verify `aftersp` was canonically produced AND the rolled-back `spin` row 99 never leaked.
-        let (s_good, _) = post_chain_api(
-            &client,
-            &base,
-            "get_account",
-            serde_json::json!({ "account_name": "aftersp" }),
-        )
-        .await?;
-        assert_eq!(
-            s_good, 200,
-            "good_tx must be canonically included in slot 1003"
-        );
+        // Verify both `inflok` (queued during step 2) and `aftersp` were canonically produced,
+        // and the rolled-back `spin` row 99 never leaked.
+        for acct in ["inflok", "aftersp"] {
+            let (s_acct, acct_body) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                s_acct, 200,
+                "{acct} must be canonically included: {acct_body}"
+            );
+        }
         let (s_rows, rows_body) = post_chain_api(
             &client,
             &base,
@@ -37441,8 +37519,10 @@ mod speculative_production_window_tests {
             "rolled-back spin write must never leak into state: {rows_body}"
         );
 
-        prod.shutdown();
-        prod.wait_stopped().await?;
+        for node in [prod_default, prod] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
         Ok(())
     }
 
