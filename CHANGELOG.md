@@ -10,7 +10,7 @@ This release closes most of the remaining chain-API and transaction-execution ga
 ### Upgrade & Operator Notes
 
 - **Legacy DPoS `head`-mode reads moved to the writer query lane (#251):** `head`-mode chain-state reads before the Savanna switch now serve canonical reversible head (matching Savanna) through the chain writer's API query lane across `mdbx`, `redb`, and `mem`, instead of off-writer LIB snapshots. Operators needing off-writer finalized concurrency should configure `[http] read_mode = "irreversible"`.
-- **Opt-in `read_mode = "speculative"` (#254):** strictly opt-in via `[http] read_mode = "speculative"` or `--http-read-mode speculative` (supported on `mdbx`, `redb`, and `mem`, on both Savanna and legacy DPoS). Default `read_mode = "head"` is unchanged on all nodes, including producing and HA nodes.
+- **Opt-in `read_mode = "speculative"` (#254):** strictly opt-in via `[http] read_mode = "speculative"` or `--http-read-mode speculative` (supported on `mdbx`, `redb`, and `mem`, on both Savanna and legacy DPoS). Default `read_mode = "head"` is unchanged on all nodes, including producing and HA nodes. When enabled, chain-state reads on that node (`get_account`, `get_table_rows`, `get_currency_balance`, and similar) return unconfirmed pending state that may never reach a block, while `get_info` still reports the canonical head.
 - **CPU-limit HTTP status & error codes (#252):** transactions stopped by chain, account, leeway, greylist, or block CPU limits now answer HTTP `500` with Spring's exact codes (`3080004` `tx_cpu_usage_exceeded`, `3080005` `block_cpu_usage_exceeded`, `3080008` `greylist_cpu_usage_exceeded`, `3081001` `leeway_deadline_exception`) and billed execution time. HTTP `408` / `3080006` (`deadline_exception`) is now reserved for node deadlines, cooperative cancellation, HTTP timeouts, and compiler busy/wait.
 
 ### Known Limitations
@@ -18,7 +18,7 @@ This release closes most of the remaining chain-API and transaction-execution ga
 - **Chains still on legacy DPoS (before the Savanna switch):**
   - The node does not produce legacy DPoS blocks.
 - **Transactions, on every chain:**
-  - Producing nodes in default `read_mode = "head"` still roll back speculative transactions (keeping pending writes inside the active production window is tracked in #255). Non-producing and API nodes that need dependent pending transactions can enable opt-in `read_mode = "speculative"`; note that a dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (#254, #255).
+  - `read_mode = "speculative"` is new in `v0.2.0-beta.6` and is not supported on producing or HA standby nodes in this release (tracked in #255). Producing nodes in default `read_mode = "head"` still roll back speculative transactions, and on non-producing/API nodes with `read_mode = "speculative"` enabled, a dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (#254, #255).
   - **Deliberate difference from Spring (#250, #237):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
 
 ### Features
