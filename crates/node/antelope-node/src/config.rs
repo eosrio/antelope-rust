@@ -467,7 +467,6 @@ pub struct HttpConfigSection {
     /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `0..=100000`,
     /// `0` disables caching).
     pub light_proof_cache_blocks: Option<usize>,
-    pub allocator_trim_enabled: Option<bool>,
 }
 
 impl fmt::Debug for HttpConfigSection {
@@ -500,7 +499,6 @@ impl fmt::Debug for HttpConfigSection {
             .field("read_mode", &self.read_mode)
             .field("read_view_concurrency", &self.read_view_concurrency)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
-            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .finish()
     }
 }
@@ -4878,6 +4876,17 @@ finality_data_history = false
         .unwrap();
         assert!(cli_on.allocator_trim_enabled);
         assert!(cli_on.storage_config().allocator_trim_enabled);
+
+        // `allocator_trim_enabled` belongs under `[node]`, not `[http]`.
+        let wrong_section = resolve_toml(
+            "[http]\nallocator_trim_enabled = true\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{wrong_section:#}").contains("allocator_trim_enabled"),
+            "{wrong_section:#}"
+        );
     }
 
     /// PRR-074: `--delete-state-history` is the only SHiP wipe and is command line only;
