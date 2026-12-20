@@ -1703,7 +1703,12 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
         "5-action spinning read-only tx took {elapsed_ms}ms (must abort near 15ms, not 5 * 30s!)"
     );
     assert!(
-        ro_err.to_string().contains("DeadlineExceeded") || ro_err.to_string().contains("deadline"),
+        matches!(
+            ro_err,
+            antelope_chain::ChainError::TxCpuUsageExceeded { .. }
+        ) && ro_err
+            .to_string()
+            .contains("reached node configured max-transaction-time 15000us"),
         "unexpected error: {ro_err}"
     );
 
@@ -3134,10 +3139,11 @@ fn validate_receipt_block_apply_ignores_local_wall_clock_deadline() {
         .expect_err("speculative 1us limit must reject finite busy tx");
     let spec_msg = spec_err.to_string();
     assert!(
-        spec_msg.contains("deadline")
-            || spec_msg.contains("DeadlineExceeded")
-            || spec_msg.contains("exceeded max transaction time"),
-        "expected deadline/max-time rejection, got: {spec_msg}"
+        matches!(
+            spec_err,
+            antelope_chain::ChainError::TxCpuUsageExceeded { .. }
+        ) || spec_msg.contains("exceeded max transaction time"),
+        "expected tx_cpu_usage_exceeded/max-time rejection, got: {spec_msg}"
     );
 
     let applied = val
