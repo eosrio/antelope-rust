@@ -703,6 +703,19 @@ impl Transaction {
         None
     }
 
+    /// Every distinct authorizing actor of `self.actions`, sorted.
+    #[must_use]
+    pub fn authorizers(&self) -> Vec<Name> {
+        let mut actors: Vec<Name> = self
+            .actions
+            .iter()
+            .flat_map(|act| act.authorization.iter().map(|auth| auth.actor))
+            .collect();
+        actors.sort_unstable();
+        actors.dedup();
+        actors
+    }
+
     /// Total count of `context_free_actions` + `actions`.
     #[must_use]
     pub fn total_actions(&self) -> usize {

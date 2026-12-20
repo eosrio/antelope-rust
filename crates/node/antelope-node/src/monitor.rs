@@ -406,11 +406,13 @@ pub struct PriorityLaneTelemetry {
     pub blocks_total: u64,
     /// Lane transactions included in produced blocks.
     pub included_total: u64,
-    /// Lane transactions that failed after they started executing.
+    /// Lane transactions that failed in the lane through their own fault.
     pub failed_total: u64,
-    /// Lane transactions left for a later block.
+    /// Lane transactions sent back to FIFO.
+    pub demoted_total: u64,
+    /// Lane transactions the block itself turned away before the lane looked at them.
     pub deferred_total: u64,
-    /// CPU the lane used, failed and deferred attempts included.
+    /// CPU the lane used, failed and stopped attempts included.
     pub cpu_us_total: u64,
 }
 
@@ -966,6 +968,7 @@ impl TelemetryHub {
         t.blocks_total = t.blocks_total.saturating_add(1);
         t.included_total = t.included_total.saturating_add(u64::from(lane.included));
         t.failed_total = t.failed_total.saturating_add(u64::from(lane.failed));
+        t.demoted_total = t.demoted_total.saturating_add(u64::from(lane.demoted));
         t.deferred_total = t.deferred_total.saturating_add(u64::from(lane.deferred));
         t.cpu_us_total = t.cpu_us_total.saturating_add(lane.cpu_us);
     }
@@ -3237,12 +3240,13 @@ fn render_priority_lane_metrics(out: &mut String, lane: &PriorityLaneTelemetry) 
     );
     let _ = writeln!(
         out,
-        "# HELP antelope_priority_lane_trxs_total Priority lane transactions by outcome: included, failed after they started, or deferred to a later block."
+        "# HELP antelope_priority_lane_trxs_total Priority lane transactions by outcome: included, failed through their own fault, demoted back to FIFO, or deferred by the block before the lane saw them."
     );
     let _ = writeln!(out, "# TYPE antelope_priority_lane_trxs_total counter");
     for (outcome, total) in [
         ("included", lane.included_total),
         ("failed", lane.failed_total),
+        ("demoted", lane.demoted_total),
         ("deferred", lane.deferred_total),
     ] {
         let _ = writeln!(
@@ -3252,7 +3256,7 @@ fn render_priority_lane_metrics(out: &mut String, lane: &PriorityLaneTelemetry) 
     }
     let _ = writeln!(
         out,
-        "# HELP antelope_priority_lane_cpu_us_total CPU microseconds the priority lane used, failed and deferred attempts included."
+        "# HELP antelope_priority_lane_cpu_us_total CPU microseconds the priority lane used, failed and stopped attempts included."
     );
     let _ = writeln!(out, "# TYPE antelope_priority_lane_cpu_us_total counter");
     let _ = writeln!(
@@ -6313,7 +6317,8 @@ mod tests {
             candidates: 6,
             included: 3,
             failed: 1,
-            deferred: 2,
+            demoted: 1,
+            deferred: 1,
             cpu_us: 1_500,
             ..Default::default()
         };
@@ -6326,7 +6331,8 @@ mod tests {
         assert!(prom.contains("antelope_priority_lane_blocks_total 2"));
         assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"included\"} 6"));
         assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"failed\"} 2"));
-        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"deferred\"} 4"));
+        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"demoted\"} 2"));
+        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"deferred\"} 2"));
         assert!(prom.contains("antelope_priority_lane_cpu_us_total 3000"));
     }
 

@@ -41,7 +41,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::p2p::VoteMessage as WireVoteMessage;
-use crate::priority_lane::{PriorityRuleSet, TrxShape};
+use crate::priority_lane::{ActiveRules, PendingShape, TrxShape, effective_priorities};
 use crate::vote_processor::{VoteTarget, VoteTargetRegistry};
 
 /// Default maximum pending transactions held in [`PendingTrxPool`].
@@ -631,6 +631,20 @@ struct QueuedTrx {
     lane: antelope_chain::SubjectiveBillingLane,
     /// What the priority lane rules match on, kept only while the pool tracks shapes.
     shape: Option<TrxShape>,
+    /// The priority lane stopped it in an earlier block: it stays FIFO.
+    lane_stopped: bool,
+}
+
+/// Candidates for one block produced with a priority lane
+/// ([`PendingTrxPool::snapshot_candidates_with_priority_lane`]).
+#[derive(Debug)]
+pub struct LaneCandidates {
+    /// The lane candidates, then the FIFO candidates.
+    pub candidates: BlockCandidates,
+    /// Number of leading lane candidates.
+    pub lane_len: usize,
+    /// Arrival sequence of each candidate.
+    pub arrival: Vec<u64>,
 }
 
 /// Candidates for one block: wire transactions, their cached pre-recovery hints, and the
@@ -902,6 +916,7 @@ impl PendingTrxPool {
                 pre_recovered: validated_pre,
                 lane,
                 shape,
+                lane_stopped: false,
             },
         );
         if self.by_id.len() > MEMPOOL_SHRINK_STEADY_FLOOR
@@ -979,45 +994,65 @@ impl PendingTrxPool {
     }
 
     /// [`Self::snapshot_candidates_with_pre_recovered_and_lanes`] for a producer with a priority
-    /// lane: the transactions `rules` lift for block `block_num` come first, highest effective
-    /// priority first and in arrival order within one priority, then the rest in arrival order.
-    /// Also returns how many leading candidates form the lane. See
-    /// [`crate::priority_lane::effective_priorities`] for the per-account order and cap.
+    /// lane. The lane is up to `max_lane` transactions `rules` lift, highest effective priority
+    /// first and in arrival order within one priority. FIFO is up to `max_fifo` of the other
+    /// transactions, in arrival order, so a lifted backlog never crowds FIFO out of the block.
+    /// See [`crate::priority_lane::effective_priorities`] for the per-account order and cap.
     pub fn snapshot_candidates_with_priority_lane(
         &mut self,
-        max_count: usize,
+        max_lane: usize,
+        max_fifo: usize,
         now_sec: u32,
-        rules: &PriorityRuleSet,
-        block_num: u32,
+        rules: &ActiveRules,
         max_trxs_per_account: u32,
-    ) -> (BlockCandidates, usize) {
+    ) -> LaneCandidates {
         self.prune_expired(now_sec);
         let mut items: Vec<&QueuedTrx> = self.by_id.values().collect();
         items.sort_by_key(|q| q.received_seq);
-        if rules.is_empty() {
-            return (
-                collect_block_candidates(items.into_iter().take(max_count)),
-                0,
-            );
-        }
-        let priorities = crate::priority_lane::effective_priorities(
-            items.iter().map(|q| q.shape.as_ref()),
-            rules,
-            block_num,
-            max_trxs_per_account,
-        );
-        let mut ranked: Vec<(u64, &QueuedTrx)> = priorities.into_iter().zip(items).collect();
-        // Stable: arrival order is kept within one priority.
-        ranked.sort_by_key(|&(priority, _)| Reverse(priority));
-        ranked.truncate(max_count);
-        let lane_len = ranked
+        let priorities = if rules.is_empty() {
+            vec![0; items.len()]
+        } else {
+            effective_priorities(
+                items.iter().map(|q| PendingShape {
+                    shape: q.shape.as_ref(),
+                    may_lift: !q.lane_stopped,
+                }),
+                rules,
+                max_trxs_per_account,
+            )
+        };
+        let mut lifted: Vec<(u64, usize)> = priorities
             .iter()
-            .take_while(|&&(priority, _)| priority > 0)
-            .count();
-        (
-            collect_block_candidates(ranked.into_iter().map(|(_, q)| q)),
-            lane_len,
-        )
+            .enumerate()
+            .filter(|&(_, &priority)| priority > 0)
+            .map(|(idx, &priority)| (priority, idx))
+            .collect();
+        // Stable: arrival order is kept within one priority.
+        lifted.sort_by_key(|&(priority, _)| Reverse(priority));
+        lifted.truncate(max_lane);
+        let mut in_lane = vec![false; items.len()];
+        for &(_, idx) in &lifted {
+            in_lane[idx] = true;
+        }
+        let order: Vec<usize> = lifted
+            .iter()
+            .map(|&(_, idx)| idx)
+            .chain((0..items.len()).filter(|&idx| !in_lane[idx]).take(max_fifo))
+            .collect();
+        LaneCandidates {
+            candidates: collect_block_candidates(order.iter().map(|&idx| items[idx])),
+            lane_len: lifted.len(),
+            arrival: order.iter().map(|&idx| items[idx].received_seq).collect(),
+        }
+    }
+
+    /// The priority lane stopped these transactions in a block: they stay FIFO from now on.
+    pub fn mark_lane_stopped(&mut self, trx_ids: &[Checksum256]) {
+        for trx_id in trx_ids {
+            if let Some(queued) = self.by_id.get_mut(trx_id) {
+                queued.lane_stopped = true;
+            }
+        }
     }
 
     /// Returns up to `max_count` unexpired candidate transactions ordered deterministically by
@@ -4193,11 +4228,21 @@ pub(crate) mod tests {
         action: &str,
         actor: &str,
     ) -> PackedTransaction {
+        mk_action_tx_u32(exp_sec, u32::from(salt), account, action, actor)
+    }
+
+    fn mk_action_tx_u32(
+        exp_sec: u32,
+        salt: u32,
+        account: &str,
+        action: &str,
+        actor: &str,
+    ) -> PackedTransaction {
         let trx = Transaction {
             header: TransactionHeader {
                 expiration: exp_sec,
                 ref_block_num: 1,
-                ref_block_prefix: u32::from(salt),
+                ref_block_prefix: salt,
                 max_net_usage_words: VarUint32(0),
                 max_cpu_usage_ms: 0,
                 delay_sec: VarUint32(0),
@@ -4210,7 +4255,7 @@ pub(crate) mod tests {
                     actor: actor.parse().unwrap(),
                     permission: "active".parse().unwrap(),
                 }],
-                data: vec![salt; 16],
+                data: salt.to_le_bytes().to_vec(),
             }],
             transaction_extensions: Vec::new(),
         };
@@ -4229,33 +4274,40 @@ pub(crate) mod tests {
         packed.unpack_transaction().unwrap().id().unwrap()
     }
 
-    #[test]
-    fn priority_lane_snapshot_lifts_matching_trxs_and_keeps_the_rest_fifo() {
+    fn cancel_rules() -> crate::priority_lane::ActiveRules {
         use crate::priority_lane::{PriorityRule, PriorityRuleSet};
 
         let rule = PriorityRule {
             id: 1,
             actor: Name::EMPTY,
-            contract: "book".parse().unwrap(),
-            action: "cancel".parse().unwrap(),
+            contract: "dex.contract".parse().unwrap(),
+            action: "cancelorder".parse().unwrap(),
             priority: 10,
             until_block: 0,
             flags: 0,
         };
-        let row = rule.encode();
-        let rules = PriorityRuleSet::from_rows([(1, row.as_slice())], false, 256).unwrap();
+        PriorityRuleSet::from_table(
+            antelope_chain::FixedSizeRows::Rows(vec![(1, rule.encode())]),
+            256,
+        )
+        .unwrap()
+        .in_force(7)
+    }
 
+    #[test]
+    fn priority_lane_snapshot_lifts_matching_trxs_and_keeps_the_rest_fifo() {
+        let rules = cancel_rules();
         let mut pool = PendingTrxPool::new(16, 1024 * 1024);
         // Queued before tracking starts, as in a pool handed over from the legacy writer: it
         // gets its shape too and holds carol's later lifted cancel back.
-        let early_c = mk_action_tx(200, 1, "token", "transfer", "carol");
+        let early_c = mk_action_tx(200, 1, "eosio.token", "transfer", "carol");
         pool.insert(early_c.clone(), 50).unwrap();
         pool.track_trx_shapes();
-        let fifo_a = mk_action_tx(200, 2, "book", "place", "alice");
-        let lifted_b = mk_action_tx(200, 3, "book", "cancel", "bob");
+        let fifo_a = mk_action_tx(200, 2, "dex.contract", "postonly", "alice");
+        let lifted_b = mk_action_tx(200, 3, "dex.contract", "cancelorder", "bob");
         // alice's cancel arrived after her own FIFO trx: it may not pass it.
-        let held_a = mk_action_tx(200, 4, "book", "cancel", "alice");
-        let held_c = mk_action_tx(200, 5, "book", "cancel", "carol");
+        let held_a = mk_action_tx(200, 4, "dex.contract", "cancelorder", "alice");
+        let held_c = mk_action_tx(200, 5, "dex.contract", "cancelorder", "carol");
         for packed in [&fifo_a, &lifted_b, &held_a, &held_c] {
             pool.insert((*packed).clone(), 50).unwrap();
         }
@@ -4263,30 +4315,81 @@ pub(crate) mod tests {
             cands.iter().map(trx_id_of).collect()
         };
 
-        let ((cands, pre, lanes), lane_len) =
-            pool.snapshot_candidates_with_priority_lane(16, 50, &rules, 7, 16);
-        assert_eq!(lane_len, 1);
+        let snap = pool.snapshot_candidates_with_priority_lane(16, 16, 50, &rules, 16);
+        assert_eq!(snap.lane_len, 1);
         assert_eq!(
-            ids(&cands),
+            ids(&snap.candidates.0),
             [&lifted_b, &early_c, &fifo_a, &held_a, &held_c].map(trx_id_of)
         );
-        assert!(pre.is_empty());
-        assert_eq!(lanes.len(), cands.len());
+        assert_eq!(snap.arrival, vec![3, 1, 2, 4, 5]);
+        assert!(snap.candidates.1.is_empty());
+        assert_eq!(snap.candidates.2.len(), snap.candidates.0.len());
 
-        // `max_count` keeps the lane first.
-        let ((cands, _, _), lane_len) =
-            pool.snapshot_candidates_with_priority_lane(2, 50, &rules, 7, 16);
-        assert_eq!(lane_len, 1);
-        assert_eq!(ids(&cands), [&lifted_b, &early_c].map(trx_id_of));
-
-        // No usable rule: plain FIFO, no lane.
-        let ((cands, _, _), lane_len) =
-            pool.snapshot_candidates_with_priority_lane(16, 50, &PriorityRuleSet::default(), 7, 16);
-        assert_eq!(lane_len, 0);
+        // The FIFO window is counted apart from the lane.
+        let snap = pool.snapshot_candidates_with_priority_lane(16, 1, 50, &rules, 16);
+        assert_eq!(snap.lane_len, 1);
         assert_eq!(
-            ids(&cands),
+            ids(&snap.candidates.0),
+            [&lifted_b, &early_c].map(trx_id_of)
+        );
+
+        // No rule in force: plain FIFO, no lane.
+        let snap = pool.snapshot_candidates_with_priority_lane(
+            16,
+            16,
+            50,
+            &crate::priority_lane::ActiveRules::default(),
+            16,
+        );
+        assert_eq!(snap.lane_len, 0);
+        assert_eq!(
+            ids(&snap.candidates.0),
             [&early_c, &fifo_a, &lifted_b, &held_a, &held_c].map(trx_id_of)
         );
+
+        // Stopped by the lane once: FIFO from then on.
+        pool.mark_lane_stopped(&[trx_id_of(&lifted_b)]);
+        let snap = pool.snapshot_candidates_with_priority_lane(16, 16, 50, &rules, 16);
+        assert_eq!(snap.lane_len, 0);
+    }
+
+    #[test]
+    fn a_lifted_backlog_never_crowds_fifo_out_of_the_block() {
+        let rules = cancel_rules();
+        let mut pool = PendingTrxPool::new(4_096, 64 * 1024 * 1024);
+        pool.track_trx_shapes();
+        let accounts: Vec<String> = (0..40u8)
+            .map(|i| format!("acct{}{}", (b'a' + i / 5) as char, (b'1' + i % 5) as char))
+            .collect();
+        // 40 accounts x 16 lifted cancels = 640 lifted transactions, then FIFO ones.
+        let mut salt = 0u32;
+        for _ in 0..16 {
+            for account in &accounts {
+                salt += 1;
+                pool.insert(
+                    mk_action_tx_u32(200, salt, "dex.contract", "cancelorder", account),
+                    50,
+                )
+                .unwrap();
+            }
+        }
+        let fifo: Vec<PackedTransaction> = (0..8)
+            .map(|i| mk_action_tx_u32(200, 10_000 + i, "eosio.token", "transfer", "bob"))
+            .collect();
+        for packed in &fifo {
+            pool.insert(packed.clone(), 50).unwrap();
+        }
+        let snap = pool.snapshot_candidates_with_priority_lane(256, 512, 50, &rules, 16);
+        assert_eq!(snap.lane_len, 256);
+        // Every FIFO transaction is offered, behind the 384 lifted ones the lane left out.
+        let offered: std::collections::HashSet<Checksum256> =
+            snap.candidates.0.iter().map(trx_id_of).collect();
+        assert_eq!(snap.candidates.0.len(), 256 + 384 + 8);
+        for packed in &fifo {
+            assert!(offered.contains(&trx_id_of(packed)));
+        }
+        // FIFO candidates are in arrival order.
+        assert!(snap.arrival[256..].windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

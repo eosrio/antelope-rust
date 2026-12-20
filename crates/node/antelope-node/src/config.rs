@@ -4088,11 +4088,11 @@ initial_state = \"partial\"
         };
         assert_eq!(resolve("").unwrap().priority_lane, None);
 
-        let lane = resolve("[producer.priority_lane]\ncontract = \"prio.alcor\"\n")
+        let lane = resolve("[producer.priority_lane]\ncontract = \"prio.rules\"\n")
             .unwrap()
             .priority_lane
             .expect("section turns the lane on");
-        assert_eq!(lane.contract, Name::from_str("prio.alcor").unwrap());
+        assert_eq!(lane.contract, Name::from_str("prio.rules").unwrap());
         assert_eq!(lane.max_rules, DEFAULT_PRIORITY_MAX_RULES);
         assert_eq!(
             lane.max_trxs_per_account,
@@ -4106,7 +4106,7 @@ initial_state = \"partial\"
         );
 
         let custom = resolve(
-            "[producer.priority_lane]\ncontract = \"prio.alcor\"\nmax_rules = 1000\n\
+            "[producer.priority_lane]\ncontract = \"prio.rules\"\nmax_rules = 1000\n\
              cpu_share_pct = 50\nnet_share_pct = 10\nmax_trx_cpu_us = 800\n\
              max_trxs_per_account = 1\n",
         )
@@ -4120,26 +4120,26 @@ initial_state = \"partial\"
         for (extra, needle) in [
             ("", "contract is required"),
             ("contract = \"Not.A.Name\"\n", "priority_lane.contract"),
-            ("contract = \"prio.alcor\"\nmax_rules = 0\n", "max_rules"),
-            ("contract = \"prio.alcor\"\nmax_rules = 1001\n", "max_rules"),
+            ("contract = \"prio.rules\"\nmax_rules = 0\n", "max_rules"),
+            ("contract = \"prio.rules\"\nmax_rules = 1001\n", "max_rules"),
             (
-                "contract = \"prio.alcor\"\ncpu_share_pct = 51\n",
+                "contract = \"prio.rules\"\ncpu_share_pct = 51\n",
                 "cpu share",
             ),
             (
-                "contract = \"prio.alcor\"\nnet_share_pct = 0\n",
+                "contract = \"prio.rules\"\nnet_share_pct = 0\n",
                 "net share",
             ),
             (
-                "contract = \"prio.alcor\"\nmax_trx_cpu_us = 0\n",
-                "max_trx_cpu_us",
+                "contract = \"prio.rules\"\nmax_trx_cpu_us = 499\n",
+                "max_trx_cpu_us 499 must be >= 500",
             ),
             (
-                "contract = \"prio.alcor\"\nmax_trxs_per_account = 0\n",
+                "contract = \"prio.rules\"\nmax_trxs_per_account = 0\n",
                 "max_trxs_per_account",
             ),
             (
-                "contract = \"prio.alcor\"\nmatch = \"any\"\n",
+                "contract = \"prio.rules\"\nmatch = \"any\"\n",
                 "unknown field",
             ),
         ] {

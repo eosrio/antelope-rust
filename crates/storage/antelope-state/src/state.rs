@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::{Bound, Deref, DerefMut};
+use std::ops::{Bound, ControlFlow, Deref, DerefMut};
 use std::path::Path;
 
 use antelope_primitives::{
@@ -5166,6 +5166,46 @@ impl<B: FinalizedBackend> ChainState<B> {
             self.find_prev_le_slot(StorageSlot::KeyValue, &max_key)?,
             &prefix,
         )
+    }
+
+    /// Walks the rows of `(code, scope, table)` in primary-key order, handing `visit` each row's
+    /// primary key and data borrowed from storage, until `visit` breaks or the table ends. No
+    /// row is copied: `visit` decides what to keep.
+    pub fn kv_scan_primary(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        mut visit: impl FnMut(u64, &[u8]) -> ControlFlow<()>,
+    ) -> Result<(), StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let mut last_pk: Option<u64> = None;
+        loop {
+            let step = |k: &[u8], v: &[u8]| -> Result<Option<(u64, ControlFlow<()>)>, StateError> {
+                if k.len() != 32 || &k[..24] != prefix.as_slice() {
+                    return Ok(None);
+                }
+                let primary_key = u64::from_be_bytes(k[24..32].try_into().expect("8 bytes"));
+                let (_payer, data) = decode_kv_value(v)?;
+                Ok(Some((primary_key, visit(primary_key, data))))
+            };
+            let found = match last_pk {
+                None => self.with_lower_bound_slot(
+                    StorageSlot::KeyValue,
+                    &encode_primary_row_key_with_prefix(&prefix, 0),
+                    step,
+                )?,
+                Some(pk) => self.with_upper_bound_slot(
+                    StorageSlot::KeyValue,
+                    &encode_primary_row_key_with_prefix(&prefix, pk),
+                    step,
+                )?,
+            };
+            match found.flatten() {
+                Some((primary_key, ControlFlow::Continue(()))) => last_pk = Some(primary_key),
+                Some((_, ControlFlow::Break(()))) | None => return Ok(()),
+            }
+        }
     }
 
     /// First row with `primary_key >= target` inside `(code, scope, table)`.

@@ -149,16 +149,17 @@ use crate::p2p_server::{
     handshake_is_valid, idle_timeout_for_keepalive, is_transactions_only_address,
     min_blocks_distance, notice_peer_head, rehandshake_reply,
 };
-use crate::priority_lane::{PRIORITY_RULES_TABLE, PriorityRuleCache, RawRuleTable};
+use crate::priority_lane::{PRIORITY_RULE_ROW_BYTES, PRIORITY_RULES_TABLE, PriorityRuleCache};
 use crate::producer::{
-    BlockCandidates, BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
-    PendingTrxPool, PqSavannaForkTracker, ProducerDrainRequest, ProducerDrainState,
-    ProducerDrainStatus, ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate,
-    ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind, SavannaForkTree, VotePauseReason,
-    VotePauseStatus, WallClock, calculate_pending_block_slot, compute_producer_window,
-    current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
-    is_safe_to_drain_now, plan_wall_clock_production, production_round_block_start_time_us,
-    scheduled_producer_at, unix_us_to_slot, wire_vote_to_finality,
+    BlockCandidates, BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool,
+    ForkVoteOutcome, PendingTrxPool, PqSavannaForkTracker, ProducerDrainRequest,
+    ProducerDrainState, ProducerDrainStatus, ProducerNodeConfig, ProducerRuntimeOptions,
+    ProducerRuntimeOptionsUpdate, ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind,
+    SavannaForkTree, VotePauseReason, VotePauseStatus, WallClock, calculate_pending_block_slot,
+    compute_producer_window, current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire,
+    is_last_block_of_round, is_safe_to_drain_now, plan_wall_clock_production,
+    production_round_block_start_time_us, scheduled_producer_at, unix_us_to_slot,
+    wire_vote_to_finality,
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
@@ -18771,8 +18772,8 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         / 1_000_000) as u32;
     // Abort any open speculative pending block through the single canonical abort owner BEFORE
     // canonical block production so nothing speculative reaches a produced block except by
-    // re-execution from `PendingTrxPool` in canonical FIFO order, and the priority lane rules
-    // are read at canonical head.
+    // re-execution from `PendingTrxPool` in candidate order (FIFO, after the priority lane if
+    // one is on), and the priority lane rules are read at canonical head.
     if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(ctx) {
         if err.is_local_fault() {
             return Err(mark_writer_fatal(ctx, err.into()));
@@ -18780,7 +18781,13 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         return Err(err.into());
     }
     let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) =
-        snapshot_block_candidates(ctx, slot_sec, head.block_num.saturating_add(1));
+        match snapshot_block_candidates(ctx, slot_sec, head.block_num.saturating_add(1)) {
+            Ok(snapshot) => snapshot,
+            Err(err) if err.is_local_fault() => {
+                return Err(mark_writer_fatal(ctx, err.into()));
+            }
+            Err(err) => return Err(err.into()),
+        };
     if !pre_recovered_txs.is_empty() {
         ctx.fast_path_counters
             .prerecover_mempool_hints_supplied
@@ -18868,20 +18875,23 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     if let Some(deadline_us) = wall_clock_deadline_us {
         record_produced_block_timing(ctx, target_slot, start_us, deadline_us);
     }
-    if let Some(lane) = produced.priority_lane {
+    if let Some(lane) = produced.priority_lane.as_ref() {
         tracing::debug!(
             block_num = produced.detailed.outcome.block_num,
             candidates = lane.candidates,
             included = lane.included,
             failed = lane.failed,
+            demoted = lane.demoted,
             deferred = lane.deferred,
+            stopped = lane.stopped_trx_ids.len(),
             cpu_us = lane.cpu_us,
             cpu_budget_us = lane.cpu_budget_us,
             net_bytes = lane.net_bytes,
             net_budget_bytes = lane.net_budget_bytes,
             "PROD   priority lane"
         );
-        ctx.telemetry.record_priority_lane(&lane);
+        ctx.telemetry.record_priority_lane(lane);
+        ctx.mempool.mark_lane_stopped(&lane.stopped_trx_ids);
     }
     // Record the signature before anything that can still fail (PRR-041). Own blocks are never
     // bounded by the clock.
@@ -18990,79 +19000,57 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     Ok(Some(produced))
 }
 
-/// Most mempool transactions offered to one produced block.
+/// Most FIFO mempool transactions offered to one produced block.
 const MAX_BLOCK_CANDIDATES: usize = 512;
+/// Most priority lane transactions offered to one produced block, on top of the FIFO ones.
+const MAX_LANE_CANDIDATES: usize = 256;
 
 /// Mempool candidates for block `block_num`, which this node is about to produce at `slot_sec`.
 /// With `[producer.priority_lane]` on and a usable rules table, the transactions the rules lift
-/// come first and the returned [`PriorityLane`] covers them; otherwise the order is FIFO.
+/// come first and the returned [`PriorityLane`] covers them; otherwise the order is FIFO. The
+/// rules are read at the current state, so the caller drops the speculative block first. A
+/// failed read is a local fault.
 fn snapshot_block_candidates<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     slot_sec: u32,
     block_num: u32,
-) -> (BlockCandidates, Option<PriorityLane>) {
-    let fifo = |mempool: &mut PendingTrxPool| {
-        mempool.snapshot_candidates_with_pre_recovered_and_lanes(MAX_BLOCK_CANDIDATES, slot_sec)
-    };
+) -> Result<(BlockCandidates, Option<PriorityLane>), ChainError> {
     let Some(cache) = ctx.priority_rules.as_mut() else {
-        return (fifo(&mut ctx.mempool), None);
+        return Ok((
+            ctx.mempool
+                .snapshot_candidates_with_pre_recovered_and_lanes(MAX_BLOCK_CANDIDATES, slot_sec),
+            None,
+        ));
     };
     let config = *cache.config();
-    let ctrl = &mut ctx.ctrl;
-    let Some(rules) =
-        cache.rules(|max_rules| read_priority_rules(ctrl, config.contract, max_rules))
-    else {
-        ctx.telemetry.set_priority_lane_rules(None);
-        return (fifo(&mut ctx.mempool), None);
-    };
-    ctx.telemetry.set_priority_lane_rules(Some(rules.rows()));
-    let (candidates, len) = ctx.mempool.snapshot_candidates_with_priority_lane(
+    let ctrl = &ctx.ctrl;
+    let rules = cache
+        .rules(|max_rules| {
+            ctrl.read_fixed_size_rows(
+                config.contract,
+                config.contract.as_u64(),
+                PRIORITY_RULES_TABLE,
+                PRIORITY_RULE_ROW_BYTES,
+                max_rules as usize,
+            )
+        })?
+        .map(|set| (set.rows(), set.in_force(block_num)));
+    ctx.telemetry
+        .set_priority_lane_rules(rules.as_ref().map(|(rows, _)| *rows));
+    let active = rules.map(|(_, active)| active).unwrap_or_default();
+    let snap = ctx.mempool.snapshot_candidates_with_priority_lane(
+        MAX_LANE_CANDIDATES,
         MAX_BLOCK_CANDIDATES,
         slot_sec,
-        rules,
-        block_num,
+        &active,
         config.max_trxs_per_account,
     );
-    let lane = (len > 0).then_some(PriorityLane {
-        len,
+    let lane = (snap.lane_len > 0).then_some(PriorityLane {
+        len: snap.lane_len,
+        arrival: snap.arrival,
         limits: config.limits,
     });
-    (candidates, lane)
-}
-
-/// Reads the priority lane rules table of `contract` at head: at most `max_rules` rows in
-/// primary-key order, and whether more remain. Drops the speculative pending block first, as
-/// producing the block does anyway, so that no rule a transaction only ran speculatively
-/// is read.
-fn read_priority_rules<B: FinalizedBackend>(
-    ctrl: &mut SavannaChainController<B>,
-    contract: Name,
-    max_rules: u32,
-) -> Result<RawRuleTable, String> {
-    ctrl.abort_pending_speculative_block()
-        .map_err(|err| err.to_string())?;
-    let result = ctrl
-        .get_table_rows_raw(&TableRowsRequest {
-            code: contract,
-            scope: contract.as_u64(),
-            table: PRIORITY_RULES_TABLE,
-            index_position: 1,
-            index_kind: antelope_chain::TableIndexKind::Primary,
-            lower_bound: None,
-            upper_bound: None,
-            limit: max_rules,
-            reverse: false,
-            show_payer: false,
-        })
-        .map_err(|err| err.to_string())?;
-    Ok(RawRuleTable {
-        rows: result
-            .rows
-            .into_iter()
-            .map(|row| (row.primary_key, row.data))
-            .collect(),
-        more: result.more,
-    })
+    Ok((snap.candidates, lane))
 }
 
 /// The priority lane rules table can change only through an action its contract receives:

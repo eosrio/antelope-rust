@@ -313,11 +313,11 @@ listen = "127.0.0.1:9090"
 # [producer.priority_lane]
 # Opt-in producer priority lane (docs/priority-lane.md): this producer puts the transactions the
 # contract's `priorules` table lifts at the front of its blocks. Local policy only, never consensus.
-# contract = "prio.alcor"                            # Required when the section is present
+# contract = "prio.rules"                            # Required when the section is present
 # max_rules = 256                                    # Rows allowed in the table (1..=1000)
 # cpu_share_pct = 25                                 # Lane share of each block's CPU budget (1..=50)
 # net_share_pct = 25                                 # Lane share of each block's NET limit (1..=50)
-# max_trx_cpu_us = 5000                              # CPU cap of one lane transaction (>= 1)
+# max_trx_cpu_us = 5000                              # CPU cap of one lane transaction (>= 500)
 # max_trxs_per_account = 16                          # Lane transactions per account per block (>= 1)
 
 # [deep_api]

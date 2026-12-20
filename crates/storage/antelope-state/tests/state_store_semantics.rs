@@ -1251,3 +1251,55 @@ fn synthetic_25_section_v8_snapshot_load_export_and_compare_zero_diffs() {
         "expected explicit v7 rejection, got: {err}"
     );
 }
+
+#[test]
+fn kv_scan_primary_walks_one_table_in_key_order_across_overlay_and_backend() {
+    use std::ops::ControlFlow;
+
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let mut blk = state.open_block_session().unwrap();
+    blk.kv_store(7, 7, 9, 1, 1, b"one").unwrap();
+    blk.kv_store(7, 7, 9, 1, 3, b"three").unwrap();
+    // Neighbouring tables and scopes are never visited.
+    blk.kv_store(7, 7, 8, 1, 2, b"other table").unwrap();
+    blk.kv_store(7, 8, 9, 1, 2, b"other scope").unwrap();
+    blk.kv_store(7, 7, 10, 1, 0, b"next table").unwrap();
+    blk.commit_block(1, block_id_for(1)).unwrap();
+
+    let mut blk = state.open_block_session().unwrap();
+    blk.kv_store(7, 7, 9, 1, 2, b"two").unwrap();
+    let mut seen = Vec::new();
+    blk.kv_scan_primary(7, 7, 9, |pk, data| {
+        seen.push((pk, data.to_vec()));
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (1, b"one".to_vec()),
+            (2, b"two".to_vec()),
+            (3, b"three".to_vec())
+        ]
+    );
+
+    let mut visited = Vec::new();
+    blk.kv_scan_primary(7, 7, 9, |pk, _| {
+        visited.push(pk);
+        if pk == 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert_eq!(visited, vec![1, 2]);
+
+    let mut none = 0;
+    blk.kv_scan_primary(7, 7, 11, |_, _| {
+        none += 1;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(none, 0);
+}

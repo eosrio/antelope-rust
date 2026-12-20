@@ -108,7 +108,7 @@ use crate::native::{
 use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
 };
-use crate::priority_lane::{PriorityLane, PriorityLaneMeter, PriorityLaneOutcome};
+use crate::priority_lane::{CandidateOrder, PriorityLane, PriorityLaneMeter, PriorityLaneOutcome};
 use crate::query::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
     ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
@@ -4250,6 +4250,25 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         query_table_rows_raw(&self.state, req)
     }
 
+    /// Reads `(code, scope, table)` at the current state when it holds at most `max_rows` rows
+    /// of exactly `row_len` bytes ([`crate::query::read_fixed_size_rows`]). A storage read
+    /// failure is a [`ChainError::LocalFault`].
+    pub fn read_fixed_size_rows(
+        &self,
+        code: Name,
+        scope: u64,
+        table: Name,
+        row_len: usize,
+        max_rows: usize,
+    ) -> Result<crate::query::FixedSizeRows, ChainError> {
+        crate::query::read_fixed_size_rows(&self.state, code, scope, table, row_len, max_rows)
+            .map_err(|err| ChainError::LocalFault {
+                block_num: self.header_state.block_num(),
+                component: "fixed_size_table_read".to_owned(),
+                reason: format!("failed reading {code}/{scope}/{table}: {err}"),
+            })
+    }
+
     /// Budget-bounded variant of [`Self::get_table_rows_raw`] (`PRR-045`).
     pub fn get_table_rows_raw_budgeted(
         &self,
@@ -6259,10 +6278,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     }
 
     /// [`Self::produce_block_with_pre_recovered_and_lanes`] with a producer priority lane: the
-    /// first `priority_lane.len` candidates are attempted within the lane's CPU and NET shares
-    /// and per-transaction CPU cap, and a lane candidate the spent lane cannot take is left for
-    /// a later block. The remaining candidates fill the rest of the block in order, as without
-    /// a lane. Local production policy only: the produced block validates like any other.
+    /// first `priority_lane.len` candidates run first, within the lane's CPU and NET shares and
+    /// under its per-transaction CPU cap. A lane candidate the lane cannot or may no longer take
+    /// goes back among the FIFO candidates at its arrival rank, unbilled, with every later lane
+    /// candidate of its accounts; the FIFO part of the block runs it there. Local production
+    /// policy only: the produced block validates like any other.
+    ///
+    /// `priority_lane.arrival` must hold one rank per candidate, and `priority_lane.len` must
+    /// not exceed the candidate count.
     pub fn produce_block_with_priority_lane(
         &mut self,
         req: ProduceBlockRequest,
@@ -6272,6 +6295,18 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
+        let candidates = req.candidate_transactions.len();
+        if priority_lane.arrival.len() != candidates || priority_lane.len > candidates {
+            return Err(ChainError::LocalFault {
+                block_num: self.header_state.block_num().saturating_add(1),
+                component: "priority_lane".to_owned(),
+                reason: format!(
+                    "lane of {} with {} arrival ranks for {candidates} candidates",
+                    priority_lane.len,
+                    priority_lane.arrival.len()
+                ),
+            });
+        }
         self.produce_block_inner(
             req,
             None,
@@ -6637,8 +6672,26 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             Vec::with_capacity(req.candidate_transactions.len());
         let mut block_included_pending_us: BTreeMap<Name, u64> = BTreeMap::new();
         let mut rejected_transactions: Vec<RejectedMempoolTransaction> = Vec::new();
-        let mut lane_meter = priority_lane
-            .map(|lane| PriorityLaneMeter::new(lane, block_cpu_budget_us, cfg.max_block_net_usage));
+        let remaining_wall_us = req.production_deadline.map(|cutoff| {
+            u64::try_from(cutoff.saturating_duration_since(Instant::now()).as_micros())
+                .unwrap_or(u64::MAX)
+        });
+        let mut lane_meter = priority_lane.map(|lane| {
+            PriorityLaneMeter::new(
+                lane,
+                block_cpu_budget_us,
+                cfg.max_block_net_usage,
+                remaining_wall_us,
+            )
+        });
+        let mut order = CandidateOrder::new(
+            req.candidate_transactions.len(),
+            priority_lane.map_or(0, |lane| lane.len),
+            priority_lane.map_or(&[], |lane| lane.arrival.as_slice()),
+        );
+        // A lane candidate sent back to FIFO is tried again later in this block.
+        let mut candidates: Vec<Option<PackedTransaction>> =
+            req.candidate_transactions.into_iter().map(Some).collect();
 
         let spec_mask = spec_key_types_mask(&self.spec);
         let pre_by_digest: HashMap<Checksum256, usize> = if pre_recovered_txs.is_empty() {
@@ -6653,7 +6706,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             map
         };
 
-        for (tx_idx, packed) in req.candidate_transactions.into_iter().enumerate() {
+        while let Some((tx_idx, in_lane)) = order.next_candidate() {
+            let Some(packed) = candidates.get_mut(tx_idx).and_then(Option::take) else {
+                continue;
+            };
             let pre_digest = if pre_recovered_txs.is_empty() {
                 None
             } else {
@@ -6745,25 +6801,18 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 });
                 continue;
             }
-            // Producer priority lane: a lane candidate runs only while the lane is open and
-            // has a whole per-transaction cap of CPU left, and runs under that cap.
-            let lane = lane_meter.as_mut().filter(|meter| meter.covers(tx_idx));
-            let in_lane = lane.is_some();
-            if let Some(meter) = lane
-                && let Some(reason) = meter.refusal(initial_net)
+            // Producer priority lane: a lane candidate the lane cannot take goes back to FIFO
+            // at its arrival position, with every later lane candidate of its accounts.
+            let lane = lane_meter.as_mut().filter(|_| in_lane);
+            let lane_authorizers = lane.as_ref().map(|_| trx.authorizers());
+            if let (Some(meter), Some(authorizers)) = (lane, lane_authorizers.as_deref())
+                && meter.refusal(authorizers, initial_net).is_some()
             {
-                meter.record_refused();
-                rejected_transactions.push(RejectedMempoolTransaction {
-                    trx_id,
-                    reason,
-                    permanent: false,
-                });
+                meter.record_demoted(authorizers, None);
+                order.demote(tx_idx);
+                candidates[tx_idx] = Some(packed);
                 continue;
             }
-            let lane_trx_cap_us = lane_meter
-                .as_ref()
-                .filter(|_| in_lane)
-                .map(PriorityLaneMeter::max_trx_cpu_us);
 
             let tx_lane = candidate_lanes
                 .get(tx_idx)
@@ -6797,7 +6846,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
             let tx_t0 = Instant::now();
             let mut tx_session = blk.begin_transaction()?;
-            let remaining_block_cpu = block_cpu_budget_us.saturating_sub(used_cpu_us);
+            let mut remaining_block_cpu = block_cpu_budget_us.saturating_sub(used_cpu_us);
+            if in_lane && let Some(meter) = lane_meter.as_ref() {
+                // The lane cap is a limit of the block, not of the transaction: running past it
+                // stops the attempt like running out of block CPU, never fails it.
+                remaining_block_cpu = remaining_block_cpu.min(meter.max_trx_cpu_us());
+            }
             match execute_packed_input_transaction_producing(
                 &mut tx_session,
                 &mut self.wasm_cache,
@@ -6814,7 +6868,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 &self.subjective_billing,
                 tx_lane,
                 &block_included_pending_us,
-                lane_trx_cap_us,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits, input_ram_delta)) => {
                     let receipt_header = trace.receipt.unwrap_or(TransactionReceiptHeader {
@@ -6868,6 +6921,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
                         TxExecError::LocalFault(_) => unreachable!("handled above"),
                     };
+                    let attempt_us = failure.elapsed_us.max(u64::from(failure.min_cpu_us));
+                    if let (Some(meter), Some(authorizers)) =
+                        (lane_meter.as_mut(), lane_authorizers.as_deref())
+                    {
+                        if is_budget_deferral {
+                            // Stopped by a lane limit: undone, not billed, and back to FIFO.
+                            meter.record_demoted(authorizers, Some((trx_id, attempt_us)));
+                            order.demote(tx_idx);
+                            candidates[tx_idx] = Some(packed);
+                            continue;
+                        }
+                        meter.record_failed(attempt_us);
+                    }
                     let prod_deadline_hit = req
                         .production_deadline
                         .is_some_and(|cutoff| Instant::now() >= cutoff);
@@ -6898,12 +6964,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                                 failure.authorization_verified,
                             );
                         }
-                    }
-                    if in_lane && let Some(meter) = lane_meter.as_mut() {
-                        meter.record_rejected(
-                            failure.elapsed_us.max(u64::from(failure.min_cpu_us)),
-                            !is_budget_deferral,
-                        );
                     }
                     rejected_transactions.push(RejectedMempoolTransaction {
                         trx_id,
@@ -9396,7 +9456,6 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     subjective_billing: &SubjectiveBillingEngine,
     tx_lane: SubjectiveBillingLane,
     block_included_pending_us: &BTreeMap<Name, u64>,
-    lane_trx_cap_us: Option<u64>,
 ) -> Result<ExecutedTxOutput, ProducingTxFailure> {
     let tx_start = Instant::now();
     // SB-08: explicitly reset `authorization_verified = false` at the start of every attempt;
@@ -9531,10 +9590,9 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     // Compute per-transaction self cap (`min(max_transaction_time, max_transaction_cpu_usage,
     // trx.max_cpu_usage_ms, billed account CPU limit + leeway)`) vs transient block/slot limits
     // (PRR-039).
-    // A priority lane transaction is also held to the lane's per-transaction cap, a node limit
-    // like `max_transaction_time`: running past it fails the transaction.
-    let node_cap_us = lane_trx_cap_us.map_or(env.deadline_us, |cap| env.deadline_us.min(cap));
-    let mut tx_self_cap_us = node_cap_us.min(u64::from(cfg.max_transaction_cpu_usage));
+    let mut tx_self_cap_us = env
+        .deadline_us
+        .min(u64::from(cfg.max_transaction_cpu_usage));
     if trx.header.max_cpu_usage_ms > 0 {
         tx_self_cap_us =
             tx_self_cap_us.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
@@ -9742,11 +9800,11 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             limit_us: account_cap_us,
         };
     }
-    if node_cap_us <= armed_budget {
-        armed_budget = node_cap_us;
+    if env.deadline_us <= armed_budget {
+        armed_budget = env.deadline_us;
         armed_limit = DeadlineLimit::TxCpuUsageExceeded {
             reason: TxCpuLimitReason::NodeConfiguredMaxTransactionTime,
-            limit_us: node_cap_us,
+            limit_us: env.deadline_us,
             subjective_cpu_us: None,
         };
     }

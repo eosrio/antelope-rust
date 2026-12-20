@@ -72,6 +72,7 @@ antelope-host.workspace = true
 antelope-wasm-engine.workspace = true
 antelope-wasm-wasmtime.workspace = true
 antelope-light-wasm = { path = "../../tools/antelope-light-wasm" }
+wat.workspace = true
 
 [lints]
 workspace = true

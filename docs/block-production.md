@@ -59,7 +59,7 @@ Wall-clock production follows Spring `producer_plugin`'s round schedule:
 
 ### Candidate Order & Opt-In Priority Lane
 
-A producer tries up to 512 pending transactions per block in arrival (FIFO) order. With the opt-in `[producer.priority_lane]` section, transactions lifted by a contract's `priorules` table go first, within a bounded CPU and NET share of the block, and the rest keep FIFO order. Validation is unchanged. See [priority-lane.md](priority-lane.md).
+A producer tries up to 512 pending transactions per block in arrival (FIFO) order. With the opt-in `[producer.priority_lane]` section, up to 256 transactions lifted by a contract's `priorules` table go first, within a bounded CPU and NET share of the block, and up to 512 others follow in FIFO order; a lane transaction the lane cannot take goes back to FIFO. Validation is unchanged. See [priority-lane.md](priority-lane.md).
 
 ### Production Gates, Watermarks & Future-Block Protection
 

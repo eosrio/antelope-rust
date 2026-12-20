@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use antelope_chain::PriorityLaneLimits;
+use antelope_chain::{ChainError, FixedSizeRows, PriorityLaneLimits};
 use antelope_primitives::{Name, Transaction};
 
 /// Contract table holding the rules, read from the contract's own scope.
@@ -130,8 +130,6 @@ pub enum RuleTableError {
     BadRowSize { primary_key: u64, len: usize },
     /// A row's `id` differs from its primary key.
     IdMismatch { primary_key: u64, id: u64 },
-    /// Reading the table failed.
-    Read(String),
 }
 
 impl fmt::Display for RuleTableError {
@@ -147,19 +145,8 @@ impl fmt::Display for RuleTableError {
             Self::IdMismatch { primary_key, id } => {
                 write!(f, "row {primary_key} has id {id}")
             }
-            Self::Read(err) => write!(f, "read failed: {err}"),
         }
     }
-}
-
-/// The rules table as read from state: rows in primary-key order, and whether more remain
-/// past them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RawRuleTable {
-    /// `(primary_key, data)` of each row read.
-    pub rows: Vec<(u64, Vec<u8>)>,
-    /// The table holds rows past `rows`.
-    pub more: bool,
 }
 
 /// The rules of one table version, indexed by `(contract, action)`.
@@ -171,20 +158,25 @@ pub struct PriorityRuleSet {
 }
 
 impl PriorityRuleSet {
-    /// Builds the rule set from `(primary_key, data)` rows. `more` says the table holds rows
-    /// past those given, which makes it too large.
-    pub fn from_rows<'a>(
-        rows: impl IntoIterator<Item = (u64, &'a [u8])>,
-        more: bool,
-        max_rules: u32,
-    ) -> Result<Self, RuleTableError> {
-        let mut set = Self::default();
-        for (primary_key, data) in rows {
-            set.rows += 1;
-            if more || set.rows > max_rules as usize {
-                return Err(RuleTableError::TooManyRows { max_rules });
+    /// Builds the rule set from the table as [`antelope_chain::FixedSizeRows`] read it: at most
+    /// `max_rules` rows of exactly [`PRIORITY_RULE_ROW_BYTES`] bytes.
+    pub fn from_table(table: FixedSizeRows, max_rules: u32) -> Result<Self, RuleTableError> {
+        let rows = match table {
+            FixedSizeRows::Rows(rows) => rows,
+            FixedSizeRows::TooMany => return Err(RuleTableError::TooManyRows { max_rules }),
+            FixedSizeRows::WrongSize { primary_key, len } => {
+                return Err(RuleTableError::BadRowSize { primary_key, len });
             }
-            let rule = PriorityRule::decode(data).ok_or(RuleTableError::BadRowSize {
+        };
+        if rows.len() > max_rules as usize {
+            return Err(RuleTableError::TooManyRows { max_rules });
+        }
+        let mut set = Self {
+            rows: rows.len(),
+            ..Self::default()
+        };
+        for (primary_key, data) in rows {
+            let rule = PriorityRule::decode(&data).ok_or(RuleTableError::BadRowSize {
                 primary_key,
                 len: data.len(),
             })?;
@@ -201,9 +193,6 @@ impl PriorityRuleSet {
                     .push((rule.priority, rule.until_block));
             }
         }
-        if more {
-            return Err(RuleTableError::TooManyRows { max_rules });
-        }
         Ok(set)
     }
 
@@ -213,37 +202,53 @@ impl PriorityRuleSet {
         self.rows
     }
 
-    /// `true` iff no row applies: every transaction stays FIFO.
+    /// The rules in force in block `block_num`: the best priority of each `(contract, action)`.
+    /// Built once per produced block, in `O(rows)`.
+    #[must_use]
+    pub fn in_force(&self, block_num: u32) -> ActiveRules {
+        let by_action = self
+            .by_action
+            .iter()
+            .filter_map(|(&key, rules)| {
+                rules
+                    .iter()
+                    .filter(|&&(_, until)| until == 0 || block_num <= until)
+                    .map(|&(priority, _)| priority)
+                    .max()
+                    .map(|priority| (key, priority))
+            })
+            .collect();
+        ActiveRules { by_action }
+    }
+}
+
+/// The rules in force in one produced block ([`PriorityRuleSet::in_force`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveRules {
+    by_action: HashMap<(Name, Name), u64>,
+}
+
+impl ActiveRules {
+    /// `true` iff no rule is in force: every transaction stays FIFO.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_action.is_empty()
     }
 
-    /// Priority the rules give `shape` in block `block_num`: every top-level action must match
-    /// a rule in force, and the transaction gets the lowest of its actions' best priorities.
-    /// `0` (stays FIFO) for any transaction that does not qualify.
+    /// Priority the rules give `shape`: every top-level action must match a rule, and the
+    /// transaction gets the lowest of its actions' priorities. `0` (stays FIFO) for any
+    /// transaction that does not qualify.
     #[must_use]
-    pub fn priority_of(&self, shape: &TrxShape, block_num: u32) -> u64 {
+    pub fn priority_of(&self, shape: &TrxShape) -> u64 {
         if !shape.lane_eligible || shape.actions.is_empty() {
             return 0;
         }
-        let mut trx_priority = u64::MAX;
-        for key in &shape.actions {
-            let best = self
-                .by_action
-                .get(key)
-                .into_iter()
-                .flatten()
-                .filter(|&&(_, until)| until == 0 || block_num <= until)
-                .map(|&(priority, _)| priority)
-                .max()
-                .unwrap_or(0);
-            trx_priority = trx_priority.min(best);
-            if trx_priority == 0 {
-                return 0;
-            }
-        }
-        trx_priority
+        shape
+            .actions
+            .iter()
+            .map(|key| self.by_action.get(key).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0)
     }
 }
 
@@ -255,7 +260,7 @@ pub struct TrxShape {
     actions: Box<[(Name, Name)]>,
     /// Every distinct authorizing actor of the top-level actions, sorted.
     authorizers: Box<[Name]>,
-    /// No context-free actions, no `delay_sec`, no transaction extensions.
+    /// Authorized, and no context-free actions, no `delay_sec`, no transaction extensions.
     lane_eligible: bool,
 }
 
@@ -263,19 +268,14 @@ impl TrxShape {
     #[must_use]
     pub fn of(trx: &Transaction) -> Self {
         let actions = trx.actions.iter().map(|a| (a.account, a.name)).collect();
-        let mut authorizers: Vec<Name> = trx
-            .actions
-            .iter()
-            .flat_map(|a| a.authorization.iter().map(|p| p.actor))
-            .collect();
-        authorizers.sort_unstable();
-        authorizers.dedup();
+        let authorizers = trx.authorizers();
         Self {
             actions,
-            authorizers: authorizers.into_boxed_slice(),
-            lane_eligible: trx.context_free_actions.is_empty()
+            lane_eligible: !authorizers.is_empty()
+                && trx.context_free_actions.is_empty()
                 && trx.header.delay_sec.0 == 0
                 && trx.transaction_extensions.is_empty(),
+            authorizers: authorizers.into_boxed_slice(),
         }
     }
 
@@ -286,8 +286,16 @@ impl TrxShape {
     }
 }
 
-/// Effective lane priority of each pending transaction, given in arrival order (`None` for a
-/// transaction whose shape is unknown, which stays FIFO).
+/// One pending transaction, in arrival order, as [`effective_priorities`] sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingShape<'a> {
+    /// Its shape; `None` if the node could not take one, which keeps it FIFO.
+    pub shape: Option<&'a TrxShape>,
+    /// `false` once the lane stopped it in an earlier block: it stays FIFO.
+    pub may_lift: bool,
+}
+
+/// Effective lane priority of each pending transaction, given in arrival order.
 ///
 /// A transaction's effective priority is its rule priority, capped by the effective priority
 /// of every earlier pending transaction that shares an authorizer with it, so no transaction
@@ -295,20 +303,23 @@ impl TrxShape {
 /// first `max_trxs_per_account` lifted ones stay FIFO, and so do its later ones.
 #[must_use]
 pub fn effective_priorities<'a>(
-    arrival_order: impl IntoIterator<Item = Option<&'a TrxShape>>,
-    rules: &PriorityRuleSet,
-    block_num: u32,
+    arrival_order: impl IntoIterator<Item = PendingShape<'a>>,
+    rules: &ActiveRules,
     max_trxs_per_account: u32,
 ) -> Vec<u64> {
     let mut account_floor: HashMap<Name, u64> = HashMap::new();
     let mut account_lifted: HashMap<Name, u32> = HashMap::new();
     let mut out = Vec::new();
-    for shape in arrival_order {
-        let Some(shape) = shape else {
+    for pending in arrival_order {
+        let Some(shape) = pending.shape else {
             out.push(0);
             continue;
         };
-        let mut priority = rules.priority_of(shape, block_num);
+        let mut priority = if pending.may_lift {
+            rules.priority_of(shape)
+        } else {
+            0
+        };
         for actor in shape.authorizers() {
             if let Some(&floor) = account_floor.get(actor) {
                 priority = priority.min(floor);
@@ -368,42 +379,25 @@ impl PriorityRuleCache {
         self.stale
     }
 
-    /// The rules to order the next block by, or `None` when the table is unusable (FIFO).
-    /// Reloads them first with `read` if the table may have changed. `read` gets `max_rules`
-    /// and returns at most that many rows.
-    pub fn rules<F>(&mut self, read: F) -> Option<&PriorityRuleSet>
+    /// The rules to order the next block by, or `Ok(None)` when the table is unusable (FIFO
+    /// until it changes). Reloads them first with `read` if the table may have changed: `read`
+    /// gets `max_rules` and reads the table with [`antelope_chain::FixedSizeRows`] bounds. A
+    /// failed read is the caller's to handle (a local fault); the table is read again next
+    /// time.
+    pub fn rules<F>(&mut self, read: F) -> Result<Option<&PriorityRuleSet>, ChainError>
     where
-        F: FnOnce(u32) -> Result<RawRuleTable, String>,
+        F: FnOnce(u32) -> Result<FixedSizeRows, ChainError>,
     {
         if self.stale {
-            let failing_reads = matches!(self.rules, Err(RuleTableError::Read(_)));
             let max_rules = self.config.max_rules;
-            self.rules = read(max_rules)
-                .map_err(RuleTableError::Read)
-                .and_then(|table| {
-                    PriorityRuleSet::from_rows(
-                        table.rows.iter().map(|(pk, data)| (*pk, data.as_slice())),
-                        table.more,
-                        max_rules,
-                    )
-                });
-            // A table that could not be read is retried before the next block.
-            self.stale = matches!(self.rules, Err(RuleTableError::Read(_)));
+            self.rules = PriorityRuleSet::from_table(read(max_rules)?, max_rules);
+            self.stale = false;
             match &self.rules {
                 Ok(set) => tracing::info!(
                     contract = %self.config.contract,
                     rows = set.rows(),
                     "PROD   priority lane rules loaded"
                 ),
-                Err(err @ RuleTableError::Read(_)) => {
-                    if !failing_reads {
-                        tracing::warn!(
-                            contract = %self.config.contract,
-                            error = %err,
-                            "PROD   priority lane rules unreadable; producing in FIFO order and retrying every block"
-                        );
-                    }
-                }
                 Err(err) => tracing::warn!(
                     contract = %self.config.contract,
                     error = %err,
@@ -411,7 +405,7 @@ impl PriorityRuleCache {
                 ),
             }
         }
-        self.rules.as_ref().ok()
+        Ok(self.rules.as_ref().ok())
     }
 }
 
@@ -439,10 +433,16 @@ mod tests {
         }
     }
 
+    fn table(rules: &[PriorityRule]) -> FixedSizeRows {
+        FixedSizeRows::Rows(rules.iter().map(|r| (r.id, r.encode())).collect())
+    }
+
     fn set_of(rules: &[PriorityRule]) -> PriorityRuleSet {
-        let rows: Vec<(u64, Vec<u8>)> = rules.iter().map(|r| (r.id, r.encode())).collect();
-        PriorityRuleSet::from_rows(rows.iter().map(|(k, d)| (*k, d.as_slice())), false, 256)
-            .unwrap()
+        PriorityRuleSet::from_table(table(rules), 256).unwrap()
+    }
+
+    fn active(rules: &[PriorityRule]) -> ActiveRules {
+        set_of(rules).in_force(1)
     }
 
     fn trx(actions: &[(&str, &str, &str)]) -> Transaction {
@@ -476,12 +476,19 @@ mod tests {
         TrxShape::of(&trx(actions))
     }
 
+    fn pending(shape: &TrxShape) -> PendingShape<'_> {
+        PendingShape {
+            shape: Some(shape),
+            may_lift: true,
+        }
+    }
+
     #[test]
     fn rule_row_round_trips_and_refuses_other_sizes() {
         let r = PriorityRule {
             id: 7,
             actor: n("alice"),
-            contract: n("book.alcor"),
+            contract: n("dex.contract"),
             action: n("cancelorder"),
             priority: 1_000,
             until_block: 42,
@@ -498,164 +505,184 @@ mod tests {
 
     #[test]
     fn malformed_or_oversized_table_is_unusable() {
-        let good = rule(1, "book.alcor", "cancelorder", 10).encode();
-        let short = good[..40].to_vec();
+        let good = rule(1, "dex.contract", "cancelorder", 10);
         assert_eq!(
-            PriorityRuleSet::from_rows([(1, short.as_slice())], false, 8),
+            PriorityRuleSet::from_table(
+                FixedSizeRows::WrongSize {
+                    primary_key: 1,
+                    len: 40
+                },
+                8
+            ),
             Err(RuleTableError::BadRowSize {
                 primary_key: 1,
                 len: 40
             })
         );
         assert_eq!(
-            PriorityRuleSet::from_rows([(2, good.as_slice())], false, 8),
+            PriorityRuleSet::from_table(FixedSizeRows::Rows(vec![(2, good.encode())]), 8),
             Err(RuleTableError::IdMismatch {
                 primary_key: 2,
                 id: 1
             })
         );
         assert_eq!(
-            PriorityRuleSet::from_rows([(1, good.as_slice())], true, 8),
+            PriorityRuleSet::from_table(FixedSizeRows::TooMany, 8),
             Err(RuleTableError::TooManyRows { max_rules: 8 })
         );
-        let second = rule(2, "book.alcor", "cancelorder", 10).encode();
+        let second = rule(2, "dex.contract", "cancelorder", 10);
         assert_eq!(
-            PriorityRuleSet::from_rows([(1, good.as_slice()), (2, second.as_slice())], false, 1),
+            PriorityRuleSet::from_table(table(&[good, second]), 1),
             Err(RuleTableError::TooManyRows { max_rules: 1 })
-        );
-        assert_eq!(
-            PriorityRuleSet::from_rows(std::iter::empty(), true, 8),
-            Err(RuleTableError::TooManyRows { max_rules: 8 })
         );
     }
 
     #[test]
     fn phase1_ignores_actor_flags_wildcards_and_zero_priority() {
-        let mut with_actor = rule(1, "book.alcor", "cancelorder", 10);
+        let mut with_actor = rule(1, "dex.contract", "cancelorder", 10);
         with_actor.actor = n("alice");
-        let mut with_flags = rule(2, "book.alcor", "cancelorder", 10);
+        let mut with_flags = rule(2, "dex.contract", "cancelorder", 10);
         with_flags.flags = 1;
-        let any_action = rule(3, "book.alcor", "", 10);
+        let any_action = rule(3, "dex.contract", "", 10);
         let any_contract = rule(4, "", "cancelorder", 10);
-        let zero = rule(5, "book.alcor", "cancelorder", 0);
+        let zero = rule(5, "dex.contract", "cancelorder", 0);
         let set = set_of(&[with_actor, with_flags, any_action, any_contract, zero]);
         assert_eq!(set.rows(), 5);
-        assert!(set.is_empty());
-        let cancel = shape(&[("book.alcor", "cancelorder", "alice")]);
-        assert_eq!(set.priority_of(&cancel, 100), 0);
+        let rules = set.in_force(100);
+        assert!(rules.is_empty());
+        let cancel = shape(&[("dex.contract", "cancelorder", "alice")]);
+        assert_eq!(rules.priority_of(&cancel), 0);
     }
 
     #[test]
     fn every_action_must_match_and_the_lowest_best_priority_wins() {
-        let set = set_of(&[
-            rule(1, "book.alcor", "cancelorder", 10),
-            rule(2, "book.alcor", "cancelorder", 30),
-            rule(3, "book.alcor", "postonly", 20),
+        let rules = active(&[
+            rule(1, "dex.contract", "cancelorder", 10),
+            rule(2, "dex.contract", "cancelorder", 30),
+            rule(3, "dex.contract", "postonly", 20),
         ]);
-        let cancel = shape(&[("book.alcor", "cancelorder", "alice")]);
-        assert_eq!(set.priority_of(&cancel, 1), 30);
+        let cancel = shape(&[("dex.contract", "cancelorder", "alice")]);
+        assert_eq!(rules.priority_of(&cancel), 30);
         let both = shape(&[
-            ("book.alcor", "cancelorder", "alice"),
-            ("book.alcor", "postonly", "alice"),
+            ("dex.contract", "cancelorder", "alice"),
+            ("dex.contract", "postonly", "alice"),
         ]);
-        assert_eq!(set.priority_of(&both, 1), 20);
+        assert_eq!(rules.priority_of(&both), 20);
         let smuggled = shape(&[
-            ("book.alcor", "cancelorder", "alice"),
-            ("swap.alcor", "swap", "alice"),
+            ("dex.contract", "cancelorder", "alice"),
+            ("swap.app", "swap", "alice"),
         ]);
-        assert_eq!(set.priority_of(&smuggled, 1), 0);
-        assert_eq!(set.priority_of(&shape(&[]), 1), 0);
+        assert_eq!(rules.priority_of(&smuggled), 0);
+        assert_eq!(rules.priority_of(&shape(&[])), 0);
     }
 
     #[test]
     fn until_block_is_checked_for_the_block_being_produced() {
-        let mut timed = rule(1, "book.alcor", "cancelorder", 10);
+        let mut timed = rule(1, "dex.contract", "cancelorder", 10);
         timed.until_block = 100;
-        let set = set_of(&[timed]);
-        let cancel = shape(&[("book.alcor", "cancelorder", "alice")]);
-        assert_eq!(set.priority_of(&cancel, 100), 10);
-        assert_eq!(set.priority_of(&cancel, 101), 0);
+        let mut later = rule(2, "dex.contract", "cancelorder", 5);
+        later.until_block = 200;
+        let set = set_of(&[timed, later]);
+        let cancel = shape(&[("dex.contract", "cancelorder", "alice")]);
+        assert_eq!(set.in_force(100).priority_of(&cancel), 10);
+        assert_eq!(set.in_force(101).priority_of(&cancel), 5);
+        assert_eq!(set.in_force(201).priority_of(&cancel), 0);
     }
 
     #[test]
-    fn context_free_actions_delay_and_extensions_stay_fifo() {
-        let set = set_of(&[rule(1, "book.alcor", "cancelorder", 10)]);
-        let plain = trx(&[("book.alcor", "cancelorder", "alice")]);
-        assert_eq!(set.priority_of(&TrxShape::of(&plain), 1), 10);
+    fn unauthorized_context_free_delayed_and_extended_trxs_stay_fifo() {
+        let rules = active(&[rule(1, "dex.contract", "cancelorder", 10)]);
+        let plain = trx(&[("dex.contract", "cancelorder", "alice")]);
+        assert_eq!(rules.priority_of(&TrxShape::of(&plain)), 10);
+
+        let mut unauthorized = plain.clone();
+        unauthorized.actions[0].authorization.clear();
+        assert_eq!(rules.priority_of(&TrxShape::of(&unauthorized)), 0);
 
         let mut cfa = plain.clone();
         cfa.context_free_actions = vec![cfa.actions[0].clone()];
-        assert_eq!(set.priority_of(&TrxShape::of(&cfa), 1), 0);
+        assert_eq!(rules.priority_of(&TrxShape::of(&cfa)), 0);
 
         let mut delayed = plain.clone();
         delayed.header.delay_sec = VarUint32(1);
-        assert_eq!(set.priority_of(&TrxShape::of(&delayed), 1), 0);
+        assert_eq!(rules.priority_of(&TrxShape::of(&delayed)), 0);
 
         let mut extended = plain;
         extended.transaction_extensions = vec![antelope_primitives::Extension {
             kind: 1,
             data: vec![],
         }];
-        assert_eq!(set.priority_of(&TrxShape::of(&extended), 1), 0);
+        assert_eq!(rules.priority_of(&TrxShape::of(&extended)), 0);
     }
 
     #[test]
     fn no_transaction_overtakes_an_earlier_one_of_its_account() {
-        let set = set_of(&[
-            rule(1, "book.alcor", "cancelorder", 10),
-            rule(2, "book.alcor", "postonly", 50),
+        let rules = active(&[
+            rule(1, "dex.contract", "cancelorder", 10),
+            rule(2, "dex.contract", "postonly", 50),
         ]);
         let plain = shape(&[("eosio.token", "transfer", "alice")]);
-        let cancel = shape(&[("book.alcor", "cancelorder", "alice")]);
-        let post = shape(&[("book.alcor", "postonly", "alice")]);
-        let bob_cancel = shape(&[("book.alcor", "cancelorder", "bob")]);
+        let cancel = shape(&[("dex.contract", "cancelorder", "alice")]);
+        let post = shape(&[("dex.contract", "postonly", "alice")]);
+        let bob_cancel = shape(&[("dex.contract", "cancelorder", "bob")]);
         // A FIFO transaction holds every later transaction of its account in FIFO.
         assert_eq!(
             effective_priorities(
-                [Some(&plain), Some(&cancel), Some(&bob_cancel)],
-                &set,
-                1,
+                [pending(&plain), pending(&cancel), pending(&bob_cancel)],
+                &rules,
                 16
             ),
             vec![0, 0, 10]
         );
         // A later, higher-priority transaction never passes an earlier lifted one.
         assert_eq!(
-            effective_priorities([Some(&cancel), Some(&post)], &set, 1, 16),
+            effective_priorities([pending(&cancel), pending(&post)], &rules, 16),
             vec![10, 10]
         );
         // A shared authorizer links the accounts.
         let joint = shape(&[
-            ("book.alcor", "cancelorder", "alice"),
-            ("book.alcor", "cancelorder", "bob"),
+            ("dex.contract", "cancelorder", "alice"),
+            ("dex.contract", "cancelorder", "bob"),
         ]);
         assert_eq!(
-            effective_priorities([Some(&plain), Some(&joint)], &set, 1, 16),
+            effective_priorities([pending(&plain), pending(&joint)], &rules, 16),
             vec![0, 0]
         );
-        // A transaction of unknown shape stays FIFO but holds nobody.
+        // A transaction the lane stopped before stays FIFO and holds its account's later ones.
+        let stopped = PendingShape {
+            shape: Some(&cancel),
+            may_lift: false,
+        };
         assert_eq!(
-            effective_priorities([None, Some(&cancel)], &set, 1, 16),
+            effective_priorities([stopped, pending(&post), pending(&bob_cancel)], &rules, 16),
+            vec![0, 0, 10]
+        );
+        // A transaction of unknown shape stays FIFO but holds nobody.
+        let unknown = PendingShape {
+            shape: None,
+            may_lift: true,
+        };
+        assert_eq!(
+            effective_priorities([unknown, pending(&cancel)], &rules, 16),
             vec![0, 10]
         );
     }
 
     #[test]
     fn an_account_lifts_at_most_max_trxs_per_account_per_block() {
-        let set = set_of(&[rule(1, "book.alcor", "cancelorder", 10)]);
-        let cancel = shape(&[("book.alcor", "cancelorder", "alice")]);
-        let bob = shape(&[("book.alcor", "cancelorder", "bob")]);
+        let rules = active(&[rule(1, "dex.contract", "cancelorder", 10)]);
+        let cancel = shape(&[("dex.contract", "cancelorder", "alice")]);
+        let bob = shape(&[("dex.contract", "cancelorder", "bob")]);
         assert_eq!(
             effective_priorities(
                 [
-                    Some(&cancel),
-                    Some(&cancel),
-                    Some(&bob),
-                    Some(&cancel),
-                    Some(&bob)
+                    pending(&cancel),
+                    pending(&cancel),
+                    pending(&bob),
+                    pending(&cancel),
+                    pending(&bob)
                 ],
-                &set,
-                1,
+                &rules,
                 2,
             ),
             vec![10, 10, 10, 0, 10]
@@ -665,63 +692,57 @@ mod tests {
     #[test]
     fn cache_reloads_only_when_stale_and_falls_back_on_bad_tables() {
         let config = PriorityLaneConfig {
-            contract: n("prio.alcor"),
+            contract: n("prio.rules"),
             max_rules: 4,
             max_trxs_per_account: 16,
             limits: PriorityLaneLimits::new(25, 25, 5_000).unwrap(),
         };
         let mut cache = PriorityRuleCache::new(config);
-        let good = rule(1, "book.alcor", "cancelorder", 10);
+        let good = rule(1, "dex.contract", "cancelorder", 10);
+        let no_reload =
+            |_: u32| -> Result<FixedSizeRows, ChainError> { panic!("not stale: no reload") };
         let mut reads = 0;
         let rows = cache
             .rules(|max| {
                 reads += 1;
                 assert_eq!(max, 4);
-                Ok(RawRuleTable {
-                    rows: vec![(1, good.encode())],
-                    more: false,
-                })
+                Ok(table(&[good]))
             })
+            .unwrap()
             .map(PriorityRuleSet::rows);
         assert_eq!(rows, Some(1));
-        assert!(
-            cache
-                .rules(|_| -> Result<_, String> { panic!("not stale: no reload") })
-                .is_some()
-        );
+        assert!(cache.rules(no_reload).unwrap().is_some());
         assert_eq!(reads, 1);
 
+        // A failed read is the caller's (a local fault) and is tried again.
         cache.mark_stale();
-        assert!(cache.rules(|_| Err("state read failed".into())).is_none());
-        // A failed read is retried before the next block.
+        let fault = ChainError::LocalFault {
+            block_num: 1,
+            component: "test".into(),
+            reason: "disk".into(),
+        };
+        assert!(cache.rules(|_| Err(fault)).is_err());
         assert!(cache.is_stale());
-        assert_eq!(
-            cache
-                .rules(|_| Ok(RawRuleTable {
-                    rows: vec![(1, good.encode())],
-                    more: false,
-                }))
-                .map(PriorityRuleSet::rows),
-            Some(1)
-        );
-        cache.mark_stale();
-        assert!(
-            cache
-                .rules(|_| {
-                    Ok(RawRuleTable {
-                        rows: vec![(2, vec![0; 3])],
-                        more: false,
-                    })
-                })
-                .is_none()
-        );
+        assert!(cache.rules(|_| Ok(table(&[good]))).unwrap().is_some());
+
         // A malformed table stays off until the next change.
+        cache.mark_stale();
         assert!(
             cache
-                .rules(|_| -> Result<_, String> { panic!("not stale: no reload") })
+                .rules(|_| Ok(FixedSizeRows::WrongSize {
+                    primary_key: 2,
+                    len: 3
+                }))
+                .unwrap()
                 .is_none()
         );
+        assert!(cache.rules(no_reload).unwrap().is_none());
         cache.mark_stale();
-        assert!(cache.rules(|_| Ok(RawRuleTable::default())).is_some());
+        assert!(
+            cache
+                .rules(|_| Ok(FixedSizeRows::Rows(vec![])))
+                .unwrap()
+                .is_some()
+        );
     }
 }
