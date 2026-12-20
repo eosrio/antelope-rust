@@ -3,6 +3,44 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.7] - 2026-12-20
+
+This release adds opt-in kept pending writes inside an active local production window, speculative pending-block rebuild fairness and error parity, opt-in Linux page-cache eviction for synced archive segments, steady-state anonymous RSS tightening with clean light-proof cache disable, and Linux producer host tuning documentation. All new runtime tuning switches default to `false` so existing node behavior is unchanged unless explicitly enabled.
+
+### Upgrade & Operator Notes
+
+- **Opt-in active production-window speculative writes (`#263`, closes `#255`):** `[producer].speculative_pending_writes` / `--producer-speculative-pending-writes[=true|false]` defaults to `false` and is untested under load on a live producer. When enabled, a producer in default `[http].read_mode = "head"` keeps accepted pending writes inside its active local production window so dependent pending transactions enter the pool, and chain-state API reads on that producer (`get_account`, `get_table_rows`, `get_currency_balance`, `get_abi`, `get_required_keys`, and similar) return **unconfirmed state** during that window while `/v1/chain/get_info` stays on canonical head. `read_mode = "irreversible"` is excluded and never opens a speculative pending block even when `[producer].speculative_pending_writes = true`. `[http].read_mode = "speculative"` on a producer keeps pending writes regardless of `[producer].speculative_pending_writes` and remains not recommended on producers.
+- **Opt-in Linux archive page-cache eviction (`#261`, part of `#257`):** `[storage].evict_sealed_page_cache` defaults to `false` (Linux-only; compiled zero-syscall no-op off Linux) and is unmeasured under live Linux load; `#257` stays open until Linux cgroup `file` memory and recent-history read latency numbers are observed. Even with incremental post-sync active-prefix advice, a larger `fadvise` call can still run under the write lock in three cases: relaxed sync modes that skip per-append `sync_data()` until rotation, the first durable sync after reopen or unrotating a sealed segment back to active, and cross-filesystem cold archive copies.
+- **Opt-in off-writer allocator trimming (`#260`, closes `#258`):** `[node].allocator_trim_enabled` / `--allocator-trim-enabled[=true|false]` defaults to `false`, is unmeasured on production-size heaps, and is **not recommended on producing nodes** until real `antelope_allocator_trim_max_duration_us` numbers are observed on non-producing nodes.
+- **Disabling the light-proof cache (`#260`):** setting `[http].light_proof_cache_blocks = 0` (`--light-proof-cache-blocks 0`) disables light-proof caching cleanly (saving up to 64 MiB of retained payload memory on nodes that do not serve light-client proofs): light-proof and light-stream routes are omitted from `get_supported_apis`, light-stream endpoints return `404`, light-proof endpoints return `unsupported_feature` (`3100008`), and enabling `[light_webtransport]` with `light_proof_cache_blocks = 0` is rejected at startup.
+
+### Known Limitations
+
+- **Unmeasured opt-in runtime controls:** `[producer].speculative_pending_writes` (`#263`), `[storage].evict_sealed_page_cache` (`#261`, `#257`), and `[node].allocator_trim_enabled` (`#260`) are opt-in (`default = false`) and have not yet been benchmarked under live production load. Keep them off on production nodes until validated in staging.
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - The node does not produce legacy DPoS blocks.
+- **Transactions, on every chain:**
+  - `[http].read_mode = "speculative"` remains not recommended on producing or HA standby nodes, and on producing nodes it keeps pending writes regardless of `[producer].speculative_pending_writes`. A dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (`#254`, `#263`).
+  - **Deliberate difference from Spring (`#250`, `#237`):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
+
+### Features
+
+- Active production-window kept pending writes (`[producer].speculative_pending_writes`, default `false`): strictly inside an active local production window (wall-clock production loop enabled, unpaused, valid HA signing lease, no production gate holding, and pending slot assigned to a local producer), accepted signed non-dry-run transactions stay in a single pending block session in `read_mode = "head"` (excluded in `read_mode = "irreversible"`). Aborts immediately on leaving the window, pause, HA demotion/lease expiry, block apply, local block production, fork switch, LIB/finalize commit, snapshot export, or shutdown; enforces a 50 ms `production_rebuild_headroom` guard on speculative rebuilds and preserves FIFO non-overtaking rollback while an incomplete rebuild is in progress (`#263`, closes `#255`).
+
+### Performance
+
+- Opt-in Linux `POSIX_FADV_DONTNEED` page-cache eviction for block-log and SHiP archive files (`[storage].evict_sealed_page_cache`, default `false`; `[storage].keep_recent_page_cache_bytes`, default `64 MiB`, minimum `1 MiB`; `[storage].keep_recent_sealed_segments`, default `2`): incrementally advises aged, durably synced active-file prefixes behind the warm tip window, advises only the bounded remaining suffix after sealing/recency eviction (skipping WALs, tiny index files, state DBs, and in-progress snapshots), and fails open on `fadvise` errors (`#261`, part of `#257`).
+- Steady-state anonymous RSS tightening (`#260`, closes `#258`): commit-only hysteresis shrinking of transient buffers across `ChainState`, `PendingTrxPool`, and `SubjectiveBillingEngine`; clean disable of light-proof caching via `[http].light_proof_cache_blocks = 0` (stopping light-stream advertisement and rejecting `[light_webtransport]` at startup); and opt-in off-writer Linux/glibc `malloc_trim(0)` (`[node].allocator_trim_enabled`, default `false`) after quiet dwell with Prometheus metrics `antelope_allocator_trim_{runs_total,last_duration_us,max_duration_us,slow_total}`.
+
+### Fixes
+
+- Speculative pending-block rebuild polish (`#262`, part of `#255`): fair FIFO rebuild cursor pinned to a pending-block generation counter so multi-pass rebuilds resume without starving tail entries; narrowed permanent eviction to state-independent failures (expired, invalid TaPoS, duplicate, malformed/invalid classical signature, disallowed extensions); shared precheck error helpers with `exec.rs` for identical HTTP error payloads; and one bounded idle post-block rebuild pass gated on writer idleness.
+- Chain and node cleanup (`#259`): removed dead execution-deadline setters and propagated `ApiQueryHost::any_permission` lookup errors instead of falling back silently.
+
+### Documentation
+
+- Added Linux `performance` CPU frequency governor and deep C-state guidance in `docs/block-production.md`, and updated legacy DPoS and SHiP configuration notes in `docs/configuration.md` (`#259`).
+
 ## [0.2.0-beta.6] - 2026-12-20
 
 This release closes most of the remaining chain-API and transaction-execution gaps listed in `v0.2.0-beta.5`. Legacy DPoS `head`-mode reads now answer from the canonical reversible head (including on the `mem` backend) and support speculative `--contracts-console`, nodes gain an opt-in `read_mode = "speculative"` pending block for dependent pending transactions, CPU-limit stops return Spring v1.2.2 error codes at HTTP `500`, and cold WASM code reads and `wasmi` fallback compiles pause billing consistently across success and failure paths.
