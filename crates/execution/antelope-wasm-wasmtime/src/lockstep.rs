@@ -267,6 +267,10 @@ impl HostContext for RecordingHostProxy<'_> {
         self.inner.check_deadline()
     }
 
+    fn pause_billing_for(&mut self, duration: std::time::Duration) -> Option<u64> {
+        self.inner.pause_billing_for(duration)
+    }
+
     fn call_host(
         &mut self,
         symbol: &str,

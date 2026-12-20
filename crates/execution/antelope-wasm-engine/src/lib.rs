@@ -231,6 +231,18 @@ pub trait HostContext {
     fn exit_code(&self) -> Option<i32> {
         None
     }
+
+    /// Pauses the enclosing transaction's billing timer and extends its execution deadline by
+    /// `duration` (for example, when an engine lazily compiles a fallback runtime during
+    /// [`WasmEngine::execute`]).
+    ///
+    /// Implementations that track a transaction deadline return `Some(remaining_deadline_us)`
+    /// with the updated remaining engine deadline in microseconds so the engine can refresh
+    /// [`ApplyInvocation::deadline_us`] before continuing execution. The default no-op returns
+    /// `None`.
+    fn pause_billing_for(&mut self, _duration: std::time::Duration) -> Option<u64> {
+        None
+    }
 }
 
 /// Engine-prepared (parsed or compiled) contract module ready for repeated execution.

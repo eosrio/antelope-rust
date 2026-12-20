@@ -823,6 +823,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     state: &'a mut ChainState<B>,
     tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
     access_log: Option<&'a mut TxAccessCollector>,
+    tx_deadline: Option<&'a mut crate::exec::TxDeadline>,
     tx: TransactionHostContext<'a>,
     action: Option<ActionHostContext<'a>>,
     frame: ExecutionFrame<'a>,
@@ -1007,6 +1008,15 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Attaches a mutable reference to the enclosing transaction's [`crate::exec::TxDeadline`] so
+    /// both `check_deadline` and [`HostBackend::pause_billing_for`] observe and update the same
+    /// pause-adjusted deadline in place.
+    #[must_use]
+    pub(crate) fn with_tx_deadline(mut self, tx_deadline: &'a mut crate::exec::TxDeadline) -> Self {
+        self.tx_deadline = Some(tx_deadline);
+        self
+    }
+
     /// Attaches transaction-scoped and block-scoped pending `set_resource_limits` maps so
     /// quota updates remain pending until `finish_block` (`process_account_limit_updates`, PRR-002).
     #[must_use]
@@ -1102,6 +1112,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             state,
             tx_pending_limits,
             access_log: None,
+            tx_deadline: None,
             tx,
             action: None,
             frame: ExecutionFrame {
@@ -1255,6 +1266,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             state,
             tx_pending_limits: None,
             access_log: None,
+            tx_deadline: None,
             tx: TransactionHostContext {
                 features: params.features,
                 rule_flags: params.features.rule_flags(),
@@ -1629,6 +1641,13 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {
+        if let Some(tx_deadline) = self.tx_deadline.as_deref() {
+            return if tx_deadline.is_expired() {
+                Err(antelope_wasm_engine::TrapKind::DeadlineExceeded)
+            } else {
+                Ok(())
+            };
+        }
         if let Some(cancel) = self.tx.cancel_flag
             && cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -1640,6 +1659,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
         }
         Ok(())
+    }
+
+    fn pause_billing_for(&mut self, duration: std::time::Duration) -> Option<u64> {
+        let tx_deadline = self.tx_deadline.as_deref_mut()?;
+        tx_deadline.pause_for(duration);
+        Some(tx_deadline.remaining_engine_us())
     }
 
     fn contracts_console(&self) -> bool {

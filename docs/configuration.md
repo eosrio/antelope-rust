@@ -443,6 +443,8 @@ See [`docs/storage.md`](./storage.md) and [`docs/apis-and-monitoring.md`](./apis
 - `disable_subjective_billing = true` turns it off, and so does listing an account in `disable_subjective_account_billing`. The per-lane switches do not.
 - `get_subjective_billing` with `{ "account": "..." }` reports the current value as `leeway_debt_us`, and `clear_accounts` resets it together with the account's other state.
 
+**Cold WASM compile pause exclusion (local policy, differs from Spring).** Spring passes raw wall-clock `trace->elapsed` (including WASM instantiation/compilation pauses) into subjective billing. `antelope-rust` deliberately excludes paused cold-compile windows (cold bytecode storage reads, initial module compilation, software-bounds fallback recompilation, and first-use `wasmi` fallback preparation) from both subjective success billing and subjective failure billing (including leeway debt). This prevents locking out the first caller after a node restart or `setcode`, while bounding unbilled compilation to at most one compile per code hash. Consensus block validation and replay are unaffected.
+
 ### `[deep_api]`
 
 Opt-in `ADEP` v1 binary TCP server for pinned-LIB MVCC scans and gapless live delta streaming (see [`docs/deep-api.md`](./deep-api.md)). All keys except `listen` (CLI `--deep-api-listen`) are TOML-only.

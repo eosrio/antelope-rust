@@ -276,6 +276,12 @@ pub trait HostBackend {
         Ok(())
     }
 
+    /// Pauses the transaction's billing timer and extends its execution deadline by `duration`,
+    /// returning the updated remaining engine deadline in microseconds when tracked.
+    fn pause_billing_for(&mut self, _duration: std::time::Duration) -> Option<u64> {
+        None
+    }
+
     /// Returns `true` when contract console output capture is enabled.
     fn contracts_console(&self) -> bool {
         false

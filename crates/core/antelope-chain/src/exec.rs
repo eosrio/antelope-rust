@@ -2243,7 +2243,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
             0,     // initial_net_usage
             // Spring block validation (`explicit_billed_cpu_time == true`,
             // `transaction_context.cpp:243-263`): never fail consensus validation on local wall clock.
-            TxDeadline::unbounded(),
+            &mut TxDeadline::unbounded(),
             TxCpuBillingMode::ImplicitOnblock,
             None,
         ) {
@@ -2480,7 +2480,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         true,
                         false,
                         0,
-                        TxDeadline::unbounded(),
+                        &mut TxDeadline::unbounded(),
                         TxCpuBillingMode::ValidateScheduledBody {
                             cpu_usage_us: receipt.header.cpu_usage_us,
                         },
@@ -2627,7 +2627,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                     false, // not scheduled
                                     false, // not read-only
                                     0,
-                                    TxDeadline::unbounded(),
+                                    &mut TxDeadline::unbounded(),
                                     TxCpuBillingMode::ValidateOnerror {
                                         cpu_usage_us: receipt.header.cpu_usage_us,
                                     },
@@ -4633,7 +4633,7 @@ impl SpeculativeTrxEnv<'_> {
             exec_env =
                 exec_env.with_local_policy(Some(self.filter_lists), Some(self.resource_greylist));
         }
-        let tx_deadline = TxDeadline::from_budget_with_cancel(
+        let mut tx_deadline = TxDeadline::from_budget_with_cancel(
             tx_start,
             tx_budget_us,
             opts.hard_deadline,
@@ -4661,7 +4661,7 @@ impl SpeculativeTrxEnv<'_> {
             false,
             read_only,
             initial_net_usage,
-            tx_deadline,
+            &mut tx_deadline,
             billing_mode,
             None,
         );
@@ -4677,8 +4677,14 @@ impl SpeculativeTrxEnv<'_> {
                     && matches!(tx_err, TxExecError::Permanent(_))
                     && !hit_node_cutoff()
                 {
-                    let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
-                        .unwrap_or(u64::MAX)
+                    // Deliberate divergence from Spring: both subjective success and subjective
+                    // failure billing exclude paused cold-compile windows (via
+                    // `tx_deadline.billed_elapsed_us(tx_start)`), whereas Spring passes raw
+                    // `trace->elapsed` including instantiation pause. Excluding cold compile pause
+                    // avoids locking out the first caller after restart/`setcode`, and the
+                    // unbilled compile work is bounded to one compile per code hash.
+                    let elapsed_us = tx_deadline
+                        .billed_elapsed_us(tx_start)
                         .max(u64::from(cfg.min_transaction_cpu_usage))
                         .max(1);
                     self.subjective_billing.record_failure(
@@ -4708,6 +4714,10 @@ impl SpeculativeTrxEnv<'_> {
         };
 
         if !read_only && !dry_run && authorization_verified {
+            // Deliberate divergence from Spring: keep subjective success billing pause-excluded
+            // (`trace.receipt.cpu_usage_us`, derived from `tx_deadline.billed_elapsed_us`)
+            // consistently with subjective failure billing above, rather than charging cold
+            // compile pauses to the first caller after restart/`setcode`.
             let billed_cpu_us = trace
                 .receipt
                 .map_or(u64::from(cfg.min_transaction_cpu_usage), |r| {
@@ -5903,7 +5913,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 false, // scheduled
                 false, // read_only
                 0,
-                TxDeadline::unbounded(),
+                &mut TxDeadline::unbounded(),
                 TxCpuBillingMode::ImplicitOnblock,
                 None,
             ) {
@@ -7439,7 +7449,7 @@ const UNBOUNDED_ENGINE_DEADLINE_US: u64 = 365 * 24 * 3600 * 1_000_000;
 ///   (`prepare_on_miss` / `reprepare_software_bounds_fallback`) without ever extending past
 ///   any `hard_cap` (`production_deadline`).
 #[derive(Debug, Clone)]
-struct TxDeadline {
+pub(crate) struct TxDeadline {
     deadline: Option<Instant>,
     hard_cap: Option<Instant>,
     paused: Duration,
@@ -7492,12 +7502,7 @@ impl TxDeadline {
     }
 
     #[inline]
-    fn cancel_flag(&self) -> Option<&AtomicBool> {
-        self.cancel.as_deref()
-    }
-
-    #[inline]
-    fn is_expired(&self) -> bool {
+    pub(crate) fn is_expired(&self) -> bool {
         self.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
@@ -7533,12 +7538,7 @@ impl TxDeadline {
     }
 
     #[inline]
-    fn host_deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
-
-    #[inline]
-    fn remaining_engine_us(&self) -> u64 {
+    pub(crate) fn remaining_engine_us(&self) -> u64 {
         if self.is_cancelled() {
             return 0;
         }
@@ -7554,7 +7554,7 @@ impl TxDeadline {
     /// Pauses transaction billing and extends the active deadline by `dur` (clamped by
     /// `hard_cap`, matching Spring `pause_billing_timer` / `resume_billing_timer`).
     #[inline]
-    fn pause_for(&mut self, dur: Duration) {
+    pub(crate) fn pause_for(&mut self, dur: Duration) {
         self.paused = self.paused.saturating_add(dur);
         if let Some(ref mut d) = self.deadline {
             let extended = d.checked_add(dur).unwrap_or(*d);
@@ -8244,7 +8244,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         initial_net_usage,
         // Spring block validation (`explicit_billed_cpu_time == true`):
         // consensus validity never depends on local wall-clock speed.
-        TxDeadline::unbounded(),
+        &mut TxDeadline::unbounded(),
         TxCpuBillingMode::ValidateReceipt(expected_receipt),
         collector.as_mut(),
     )
@@ -8612,7 +8612,8 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .min(remaining_block_cpu_us)
         .min(remaining_prod_us)
         .max(1);
-    let tx_deadline = TxDeadline::from_budget(tx_start, effective_budget_us, production_deadline);
+    let mut tx_deadline =
+        TxDeadline::from_budget(tx_start, effective_budget_us, production_deadline);
 
     execute_transaction_body(
         state,
@@ -8625,7 +8626,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         false,
         false,
         initial_net_usage,
-        tx_deadline,
+        &mut tx_deadline,
         TxCpuBillingMode::Producing {
             tx_start,
             min_cpu_us: cfg.min_transaction_cpu_usage,
@@ -8638,7 +8639,15 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         },
         None,
     )
-    .map_err(|err| make_fail(err, authorization_verified, min_cpu_us))
+    .map_err(|err| ProducingTxFailure {
+        err,
+        authorization_verified,
+        // Deliberate divergence from Spring: exclude paused cold-compile windows on failure
+        // consistently with subjective success billing and `SpeculativeTrxEnv::run`.
+        elapsed_us: tx_deadline.billed_elapsed_us(tx_start),
+        min_cpu_us,
+        objective_account_cpu_limit_us: objective_account_cpu_limit_us.get(),
+    })
 }
 
 fn ship_extras_for_success(
@@ -8864,7 +8873,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
     is_scheduled: bool,
     read_only: bool,
     initial_net_usage: u64,
-    tx_deadline: TxDeadline,
+    tx_deadline: &mut TxDeadline,
     billing_mode: TxCpuBillingMode<'_>,
     access_log: Option<&mut TxAccessCollector>,
 ) -> Result<ExecutedTxOutput, TxExecError> {
@@ -8899,7 +8908,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     is_scheduled: bool,
     read_only: bool,
     initial_net_usage: u64,
-    mut tx_deadline: TxDeadline,
+    tx_deadline: &mut TxDeadline,
     billing_mode: TxCpuBillingMode<'_>,
     publication_time_us_override: Option<i64>,
     initial_receiver_override: Option<Name>,
@@ -8977,7 +8986,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             0,
             0,
             0,
-            &mut tx_deadline,
+            tx_deadline,
             &billing_mode,
             &mut action_traces,
             &mut receipt_digests,
@@ -9017,7 +9026,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             0,
             0,
             0,
-            &mut tx_deadline,
+            tx_deadline,
             &billing_mode,
             &mut action_traces,
             &mut receipt_digests,
@@ -9370,8 +9379,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     num_key_types: u32,
     notified_names: &[Name],
     tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
-    host_deadline: Option<Instant>,
-    cancel_flag: Option<&AtomicBool>,
+    tx_deadline: &mut TxDeadline,
     slot_idx: usize,
     code_hash: Checksum256,
     vm_type: u8,
@@ -9439,15 +9447,8 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     let backend = match packed_trx_id {
         Some(id) => backend.with_enclosing_transaction_id(id),
         None => backend,
-    };
-    let backend = match host_deadline {
-        Some(d) => backend.with_execution_deadline(d),
-        None => backend,
-    };
-    let backend = match cancel_flag {
-        Some(flag) => backend.with_cancel_flag(flag),
-        None => backend,
-    };
+    }
+    .with_tx_deadline(tx_deadline);
     let mut runtime = match wasm_cache.host_dispatch_table() {
         Some(tbl) => HostRuntime::new(backend).with_dispatch_table(Arc::clone(tbl)),
         None => HostRuntime::new(backend),
@@ -9912,19 +9913,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 ) {
                 (slot, savepoint, true)
             } else {
-                let code_row = state
-                    .get_code(
-                        &receiver_meta_post_native.code_hash,
-                        receiver_meta_post_native.vm_type,
-                        receiver_meta_post_native.vm_version,
-                    )?
-                    .ok_or_else(|| ChainError::ValidationFailed {
-                        block_num: env.block_num,
-                        reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
-                    })?;
-                let custom_refs = env.effective_custom_intrinsics();
-                // Not worth starting a compilation for: the check after it would fail the
-                // transaction in the same way.
+                // Not worth loading code or starting a compilation for: the check after it would
+                // fail the transaction in the same way.
                 if tx_deadline.is_expired() {
                     return Err(classify_deadline_err(
                         billing_mode,
@@ -9937,6 +9927,24 @@ fn execute_action_tree<B: FinalizedBackend>(
                     ));
                 }
                 let compile_t0 = Instant::now();
+                let code_row = match state.get_code(
+                    &receiver_meta_post_native.code_hash,
+                    receiver_meta_post_native.vm_type,
+                    receiver_meta_post_native.vm_version,
+                ) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
+                        tx_deadline.pause_for(compile_t0.elapsed());
+                        return Err(TxExecError::Permanent(ChainError::ValidationFailed {
+                            block_num: env.block_num,
+                            reason: format!(
+                                "missing code_object for {cur_receiver} hash={code_hash}"
+                            ),
+                        }));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let custom_refs = env.effective_custom_intrinsics();
                 // A transaction with a hard cap does not wait for a compilation past it.
                 // Speculative execution has one, and so does block production (its
                 // production deadline). Applying a block has none and is unchanged.
@@ -9946,8 +9954,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 } else {
                     Vec::new()
                 };
-                let prepared = env
-                    .with_whitelisted_intrinsics(state, |wl_refs| {
+                let prepared_res =
+                    env.with_whitelisted_intrinsics(state, |wl_refs| {
                         match wasm_cache.prepare_on_miss_until(
                             code_hash,
                             receiver_meta_post_native.vm_type,
@@ -9966,9 +9974,9 @@ fn execute_action_tree<B: FinalizedBackend>(
                             Err(PrepareMissError::Chain(error)) => Err(error),
                             Err(stopped) => Ok(Err(stopped)),
                         }
-                    })
-                    .map_err(TxExecError::NonDeterministic)?;
+                    });
                 tx_deadline.pause_for(compile_t0.elapsed());
+                let prepared = prepared_res.map_err(TxExecError::NonDeterministic)?;
                 let (slot, savepoint) = match prepared {
                     Ok(prepared) => prepared,
                     Err(stopped) => {
@@ -10037,8 +10045,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     num_key_types,
                     notified_names.as_slice(),
                     tx_pending_limits,
-                    tx_deadline.host_deadline(),
-                    tx_deadline.cancel_flag(),
+                    tx_deadline,
                     slot_idx,
                     code_hash,
                     receiver_meta_post_native.vm_type,
@@ -10072,25 +10079,43 @@ fn execute_action_tree<B: FinalizedBackend>(
             ) {
                 savepoint.rollback(state, Some(tx_pending_limits), Some(iterator_caches))?;
                 env.invalidate_all_caches();
-                let code_row = state
-                    .get_code(
-                        &receiver_meta_post_native.code_hash,
-                        receiver_meta_post_native.vm_type,
-                        receiver_meta_post_native.vm_version,
-                    )?
-                    .ok_or_else(|| ChainError::ValidationFailed {
-                        block_num: env.block_num,
-                        reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
-                    })?;
+                if tx_deadline.is_expired() {
+                    return Err(classify_deadline_err(
+                        billing_mode,
+                        tx_deadline,
+                        env.block_num,
+                        format!(
+                            "transaction deadline exceeded before fallback compile on {cur_receiver} <= {}::{}",
+                            act.account, act.name
+                        ),
+                    ));
+                }
+                let fb_compile_t0 = Instant::now();
+                let code_row = match state.get_code(
+                    &receiver_meta_post_native.code_hash,
+                    receiver_meta_post_native.vm_type,
+                    receiver_meta_post_native.vm_version,
+                ) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
+                        tx_deadline.pause_for(fb_compile_t0.elapsed());
+                        return Err(TxExecError::Permanent(ChainError::ValidationFailed {
+                            block_num: env.block_num,
+                            reason: format!(
+                                "missing code_object for {cur_receiver} hash={code_hash}"
+                            ),
+                        }));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 let custom_refs = env.effective_custom_intrinsics();
                 let active_feature_digests = if wasm_cache.has_module_host_functions() {
                     env.features.activated_digests()
                 } else {
                     Vec::new()
                 };
-                let fb_compile_t0 = Instant::now();
-                let fb_slot = env
-                    .with_whitelisted_intrinsics(state, |wl_refs| {
+                let fb_slot_res =
+                    env.with_whitelisted_intrinsics(state, |wl_refs| {
                         match wasm_cache.reprepare_software_bounds_fallback(
                             code_hash,
                             receiver_meta_post_native.vm_type,
@@ -10108,9 +10133,9 @@ fn execute_action_tree<B: FinalizedBackend>(
                             Err(PrepareMissError::Chain(error)) => Err(error),
                             Err(stopped) => Ok(Err(stopped)),
                         }
-                    })
-                    .map_err(TxExecError::NonDeterministic)?;
+                    });
                 tx_deadline.pause_for(fb_compile_t0.elapsed());
+                let fb_slot = fb_slot_res.map_err(TxExecError::NonDeterministic)?;
                 let fb_slot = match fb_slot {
                     Ok(slot) => slot,
                     Err(stopped) => {
@@ -10160,8 +10185,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     num_key_types,
                     notified_names.as_slice(),
                     tx_pending_limits,
-                    tx_deadline.host_deadline(),
-                    tx_deadline.cancel_flag(),
+                    tx_deadline,
                     fb_slot,
                     code_hash,
                     receiver_meta_post_native.vm_type,
@@ -14884,6 +14908,688 @@ custom_features = []
             "contracts_console=true must capture prints during legacy block execution"
         );
         assert_eq!(legacy_exec.wasm_cache_stats().lockstep_unverified_total, 1);
+    }
+
+    #[test]
+    fn issue_237_cold_get_code_delay_is_paused_and_expired_deadline_skips_storage_read() {
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::PrivateKey;
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType, FinalityExtension,
+            KeyWeight, SignedTransaction,
+        };
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, CodeRow,
+            DynamicGlobalPropertyRow, GlobalPropertyRow, KeyWeight as StateKeyWeight,
+            PermissionRow, ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
+        };
+        use antelope_state::{
+            ChainState, DurabilityMode, FinalizedBackend, KeyValuePair, MemBackend,
+            PersistedIdentity, ReversibleLimits, SlotMap, SlotVisitor, StateError, StorageSlot,
+            StorageWriteOp,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct DelayedCodeBackend {
+            inner: MemBackend,
+            delay_enabled: Arc<AtomicBool>,
+            code_delay: Duration,
+            code_get_calls: Arc<AtomicUsize>,
+            cancel_on_meta_read: Option<Arc<AtomicBool>>,
+        }
+
+        impl FinalizedBackend for DelayedCodeBackend {
+            fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+                if slot == StorageSlot::AccountMetadata
+                    && self.delay_enabled.load(Ordering::SeqCst)
+                    && let Some(ref cancel) = self.cancel_on_meta_read
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                if slot == StorageSlot::Code && self.delay_enabled.load(Ordering::SeqCst) {
+                    self.code_get_calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(self.code_delay);
+                }
+                self.inner.get(slot, key)
+            }
+
+            fn lower_bound(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.lower_bound(slot, target)
+            }
+
+            fn upper_bound(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.upper_bound(slot, target)
+            }
+
+            fn prev_before(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.prev_before(slot, target)
+            }
+
+            fn prev_le(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.prev_le(slot, target)
+            }
+
+            fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
+                self.inner.slot_len(slot)
+            }
+
+            fn for_each_in_slot(
+                &self,
+                slot: StorageSlot,
+                f: SlotVisitor<'_>,
+            ) -> Result<(), StateError> {
+                self.inner.for_each_in_slot(slot, f)
+            }
+
+            fn apply_batch(
+                &self,
+                ops: &[StorageWriteOp],
+                durability_override: Option<DurabilityMode>,
+            ) -> Result<(), StateError> {
+                self.inner.apply_batch(ops, durability_override)
+            }
+
+            fn clear_all(&self) -> Result<(), StateError> {
+                self.inner.clear_all()
+            }
+
+            fn sync(&self) -> Result<(), StateError> {
+                self.inner.sync()
+            }
+
+            fn disk_bytes(&self) -> u64 {
+                self.inner.disk_bytes()
+            }
+
+            fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+                self.inner.read_persisted_identity()
+            }
+
+            fn write_persisted_identity(
+                &self,
+                identity: &PersistedIdentity,
+            ) -> Result<(), StateError> {
+                self.inner.write_persisted_identity(identity)
+            }
+
+            fn is_empty_finalized(&self) -> Result<bool, StateError> {
+                self.inner.is_empty_finalized()
+            }
+
+            fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+                self.inner.has_non_empty_reserved_wire_slots()
+            }
+
+            fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+                self.inner.read_persisted_slot_map()
+            }
+
+            fn write_persisted_identity_and_slot_map(
+                &self,
+                identity: &PersistedIdentity,
+                slot_map: &SlotMap,
+            ) -> Result<(), StateError> {
+                self.inner
+                    .write_persisted_identity_and_slot_map(identity, slot_map)
+            }
+        }
+
+        let fail_act = well_known_name("fail").as_u64() as i64;
+        let contract_wasm = wat::parse_str(format!(
+            r#"(module
+                (import "env" "eosio_assert" (func $eosio_assert (param i32 i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "boom\00")
+                (func (export "apply") (param i64 i64 i64)
+                    (if (i64.eq (local.get 2) (i64.const {fail_act}))
+                        (then
+                            (call $eosio_assert (i32.const 0) (i32.const 0))))))"#
+        ))
+        .expect("parse contract wat");
+        let contract_hash = antelope_crypto::sha256(&contract_wasm);
+
+        let prod_a = well_known_name("proda");
+        let alice = well_known_name("alice");
+        let sk_a = PrivateKey::from_k1_bytes([0x61u8; 32]).unwrap();
+        let sk_alice = PrivateKey::from_k1_bytes([0x62u8; 32]).unwrap();
+        let fin_sk = BlsSecretKey::from_seed(&[0x63u8; 32]).unwrap();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-0".to_owned(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256::from_bytes([0x99u8; 32]);
+        let spec = antelope_primitives::ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-237-test".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_ctrl = |code_delay: Duration, cancel_on_meta_read: Option<Arc<AtomicBool>>| {
+            let delay_enabled = Arc::new(AtomicBool::new(false));
+            let code_get_calls = Arc::new(AtomicUsize::new(0));
+            let backend = DelayedCodeBackend {
+                inner: MemBackend::new(),
+                delay_enabled: Arc::clone(&delay_enabled),
+                code_delay,
+                code_get_calls: Arc::clone(&code_get_calls),
+                cancel_on_meta_read,
+            };
+            let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: default_chain_config(),
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            let rl_cfg = ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            };
+            blk.put_resource_limits_config(&rl_cfg).unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+            for (acct, key_opt, code_opt) in [
+                (EOSIO_ACCOUNT, None, None),
+                (well_known_name("eosio.prods"), None, None),
+                (prod_a, Some(sk_a.public_key()), None),
+                (
+                    alice,
+                    Some(sk_alice.public_key()),
+                    Some((contract_wasm.as_slice(), contract_hash)),
+                ),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                let (code_hash, code_seq) = match code_opt {
+                    Some((bytes, hash)) => {
+                        blk.put_code(&CodeRow {
+                            code_hash: *hash.as_bytes(),
+                            vm_type: 0,
+                            vm_version: 0,
+                            code: bytes.to_vec(),
+                            code_ref_count: 1,
+                            first_block_used: 100,
+                        })
+                        .unwrap();
+                        (*hash.as_bytes(), 1u64)
+                    }
+                    None => ([0u8; 32], 0u64),
+                };
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: code_seq,
+                    abi_sequence: 0,
+                    code_hash,
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: wire_pubkey_to_state(&pk),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+            delay_enabled.store(true, Ordering::SeqCst);
+
+            let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+                spec.clone(),
+                state,
+                ExecutionTier::Wasmi,
+                None,
+            )
+            .unwrap();
+            ctrl.set_max_transaction_time_us(50_000);
+            ctrl.set_subjective_billing_config(SubjectiveBillingConfig {
+                disable_subjective_billing: false,
+                disable_subjective_api_billing: false,
+                disable_subjective_p2p_billing: false,
+                subjective_account_max_failures_window_size: 10,
+                ..SubjectiveBillingConfig::default()
+            })
+            .unwrap();
+            (ctrl, code_get_calls)
+        };
+
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let sign_action = |act_name: &str| {
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: exp_sec,
+                    ref_block_num: 100,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: alice,
+                    name: well_known_name(act_name),
+                    authorization: vec![PermissionLevel {
+                        actor: alice,
+                        permission: well_known_name("active"),
+                    }],
+                    data: Vec::new(),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+            let sig = sk_alice.sign_digest(&digest).unwrap();
+            PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap()
+        };
+
+        let ok_packed = sign_action("ok");
+        let fail_packed = sign_action("fail");
+
+        // 1. Already-expired deadline MUST fail BEFORE `state.get_code(...)` is called.
+        //    Arm `cancel` on the `AccountMetadata` lookup immediately preceding the cold cache
+        //    miss so execution reaches `execute_action_tree` with `tx_deadline.is_expired() == true`.
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (mut ctrl, code_get_calls) =
+                build_ctrl(Duration::from_millis(120), Some(Arc::clone(&cancel)));
+            let err = ctrl
+                .push_transaction_speculative_with_options(
+                    &ok_packed,
+                    None,
+                    &SpeculativeTrxOptions {
+                        cancel: Some(cancel),
+                        ..SpeculativeTrxOptions::default()
+                    },
+                )
+                .expect_err("already-expired deadline must fail before reading code");
+            assert!(
+                err.to_string()
+                    .contains("deadline exceeded before compiling"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                code_get_calls.load(Ordering::SeqCst),
+                0,
+                "expired transaction must not invoke state.get_code"
+            );
+        }
+
+        // 2. Cold `state.get_code` delay (120 ms > 50 ms budget) sits inside the pause window:
+        //    succeeds without tripping the 50 ms budget, and both receipt CPU and subjective
+        //    success billing exclude the 120 ms cold read/compile pause.
+        {
+            let (mut ctrl, code_get_calls) = build_ctrl(Duration::from_millis(120), None);
+            let trace = ctrl
+                .push_transaction_speculative(&ok_packed, false)
+                .expect("cold get_code delay must be paused and not trip 50ms budget");
+            assert_eq!(code_get_calls.load(Ordering::SeqCst), 1);
+            let billed_us = trace.receipt.expect("receipt").cpu_usage_us;
+            assert!(
+                billed_us < 50_000,
+                "cold get_code delay must be excluded from billed CPU, got {billed_us}us"
+            );
+            let acct = ctrl
+                .subjective_billing_snapshot(Some(alice))
+                .account
+                .expect("subjective account status");
+            assert_eq!(
+                acct.pending_cpu_us,
+                u64::from(billed_us),
+                "subjective success billing must match pause-excluded receipt CPU"
+            );
+        }
+
+        // 3. Subjective failure billing on `SpeculativeTrxEnv::run` excludes cold `get_code` /
+        //    compile pause consistently with subjective success billing.
+        {
+            let (mut ctrl, code_get_calls) = build_ctrl(Duration::from_millis(120), None);
+            let err = ctrl
+                .push_transaction_speculative(&fail_packed, false)
+                .expect_err("fail action must abort");
+            assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+            assert_eq!(code_get_calls.load(Ordering::SeqCst), 1);
+            let acct = ctrl
+                .subjective_billing_snapshot(Some(alice))
+                .account
+                .expect("subjective account status after failure");
+            assert_eq!(acct.failures_in_window, 1);
+            assert!(
+                acct.decayed_failure_cpu_us < 50_000,
+                "subjective failure billing must exclude 120ms cold get_code/compile pause, got {}us",
+                acct.decayed_failure_cpu_us
+            );
+        }
+
+        // 4. Subjective failure billing on `produce_block` (`execute_packed_input_transaction_producing`)
+        //    likewise excludes the 120 ms cold `get_code`/compile pause.
+        {
+            let (mut ctrl, code_get_calls) = build_ctrl(Duration::from_millis(120), None);
+            let mut signer = antelope_crypto::LocalKeyStore::new();
+            signer.insert_block_key(sk_a);
+            let produced = ctrl
+                .produce_block(
+                    ProduceBlockRequest {
+                        slot: BlockSlot(101),
+                        expected_producer: Some(prod_a),
+                        qc: None,
+                        qc_proof: None,
+                        candidate_transactions: vec![fail_packed],
+                        additional_protocol_feature_activations: Vec::new(),
+                        max_block_cpu_budget_us: None,
+                        max_transaction_time_us: Some(50_000),
+                        production_deadline: None,
+                    },
+                    &signer,
+                    None,
+                )
+                .expect("produce_block");
+            assert_eq!(code_get_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(produced.rejected_transactions.len(), 1);
+            assert!(produced.rejected_transactions[0].permanent);
+            assert!(
+                produced.rejected_transactions[0].reason.contains("boom"),
+                "unexpected reject reason: {}",
+                produced.rejected_transactions[0].reason
+            );
+            let acct = ctrl
+                .subjective_billing_snapshot(Some(alice))
+                .account
+                .expect("subjective account status after producing failure");
+            assert_eq!(acct.failures_in_window, 1);
+            assert!(
+                acct.decayed_failure_cpu_us < 50_000,
+                "producing subjective failure billing must exclude 120ms cold get_code/compile pause, got {}us",
+                acct.decayed_failure_cpu_us
+            );
+        }
+    }
+
+    #[test]
+    fn issue_237_apply_host_backend_pause_billing_updates_tx_deadline_and_check_deadline() {
+        use antelope_state::{ChainState, ReversibleLimits};
+        use antelope_wasm_engine::{HostContext, TrapKind};
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let features = FeatureSet::default();
+        let act = Action {
+            account: well_known_name("alice"),
+            name: well_known_name("noop"),
+            authorization: Vec::new(),
+            data: Vec::new(),
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 0,
+                ref_block_num: 0,
+                ref_block_prefix: 0,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![act.clone()],
+            transaction_extensions: Vec::new(),
+        };
+        let tx_start = Instant::now();
+        let mut tx_deadline = TxDeadline::from_budget(tx_start, 20_000, None);
+        let backend = ApplyHostBackend::new(
+            &mut state,
+            ApplyActionParams {
+                features: &features,
+                timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+                active_producers: &[],
+                last_proposed_producers: &[],
+                next_proposer_version: 1,
+                receiver: well_known_name("alice"),
+                act: &act,
+                sender: Name::EMPTY,
+                context_free: false,
+                privileged: false,
+                read_only: false,
+                block_num: 1,
+                pending_block_time_us: 0,
+                publication_time_us: 0,
+                trx: &trx,
+                context_free_data: &[],
+                max_action_return_value_size: 256,
+                max_inline_action_size: 4096,
+                max_authority_depth: 6,
+                max_transaction_delay_sec: 0,
+                contracts_console: false,
+                is_speculative_block: true,
+                already_notified: BTreeSet::new(),
+            },
+        )
+        .with_tx_deadline(&mut tx_deadline);
+        let mut runtime = HostRuntime::new(backend);
+
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(runtime.check_deadline(), Err(TrapKind::DeadlineExceeded));
+
+        let remaining = runtime
+            .pause_billing_for(Duration::from_millis(80))
+            .expect("ApplyHostBackend with TxDeadline must return refreshed deadline_us");
+        assert!(
+            remaining > 0,
+            "pausing past the elapsed window must restore positive remaining deadline_us"
+        );
+        assert_eq!(
+            runtime.check_deadline(),
+            Ok(()),
+            "check_deadline must immediately observe the extended TxDeadline"
+        );
+        drop(runtime);
+        let billed_us = tx_deadline.billed_elapsed_us(tx_start);
+        assert!(
+            billed_us < 20_000,
+            "paused duration must be excluded from tx_deadline.billed_elapsed_us, got {billed_us}us"
+        );
     }
 }
 

@@ -36,6 +36,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use antelope_softfloat::INJECTED_MODULE_NAME;
 use antelope_wasm_engine::{
@@ -1083,7 +1084,11 @@ impl WasmtimePreparedModule {
     fn get_or_prepare_stack_fallback(
         &self,
         wasmi_engine: &WasmiEngine,
-    ) -> Result<&WasmiPreparedModule, EngineError> {
+    ) -> Result<(&WasmiPreparedModule, Option<Duration>), EngineError> {
+        if let Some(res) = self.stack_fallback_wasmi.get() {
+            return res.as_ref().map(|m| (m, None)).map_err(Clone::clone);
+        }
+        let t0 = Instant::now();
         let res = self.stack_fallback_wasmi.get_or_init(|| {
             let source = self
                 .stack_fallback_source
@@ -1095,7 +1100,8 @@ impl WasmtimePreparedModule {
                 })?;
             wasmi_engine.prepare(&source)
         });
-        res.as_ref().map_err(Clone::clone)
+        let dur = t0.elapsed();
+        res.as_ref().map(|m| (m, Some(dur))).map_err(Clone::clone)
     }
 
     /// Returns the number of currently pooled reusable `wasmtime::Store` instances for this
@@ -1589,6 +1595,24 @@ impl WasmtimeEngine {
             .as_ref()
             .map_or_else(TieredCompileStats::default, |worker| worker.stats())
     }
+
+    fn execute_via_wasmi_fallback(
+        &self,
+        module: &WasmtimePreparedModule,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, EngineError> {
+        let (wasmi_mod, compile_pause) =
+            module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
+        let mut effective_invocation = *invocation;
+        if let Some(dur) = compile_pause
+            && let Some(updated_deadline_us) = host.pause_billing_for(dur)
+        {
+            effective_invocation.deadline_us = updated_deadline_us;
+        }
+        self.wasmi_fallback
+            .execute(wasmi_mod, &effective_invocation, host)
+    }
 }
 
 impl WasmEngine for WasmtimeEngine {
@@ -2019,8 +2043,7 @@ impl WasmEngine for WasmtimeEngine {
                 return Err(stack_err);
             }
             self.stack_fallback_count.fetch_add(1, Ordering::Relaxed);
-            let wasmi_mod = module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
-            return self.wasmi_fallback.execute(wasmi_mod, invocation, host);
+            return self.execute_via_wasmi_fallback(module, invocation, host);
         }
 
         let (active, running_pre_promotion_winch) = match &*module.backend {
@@ -2131,9 +2154,7 @@ impl WasmEngine for WasmtimeEngine {
                                 *slot =
                                     Some(format!("nested depth {}: {reason}", exec_depth.depth));
                             }
-                            let wasmi_mod =
-                                module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
-                            return self.wasmi_fallback.execute(wasmi_mod, invocation, host);
+                            return self.execute_via_wasmi_fallback(module, invocation, host);
                         }
                     }
                 }
@@ -4725,5 +4746,299 @@ mod tests {
             })
             .expect("spawn test thread");
         handle.join().expect("nested pool exhaustion test thread");
+    }
+
+    #[test]
+    fn issue_237_stack_fallback_pauses_billing_and_refreshes_deadline_only_on_first_use() {
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let engine = WasmtimeEngine::winch(&cfg).expect("winch engine");
+
+        let mut module = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I64], []); // 0: env.printi
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "printi", EntityType::Function(0));
+        module.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        module.section(&funcs);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 1);
+        module.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        // Invoke a host call so `wasmi` checks `start_time.elapsed() >= deadline`
+        // against `effective_invocation.deadline_us`.
+        func.instruction(&Instruction::LocalGet(2));
+        func.instruction(&Instruction::Call(0));
+        func.instruction(&Instruction::End);
+        code.function(&func);
+        module.section(&code);
+        let wasm = module.finish();
+
+        let rewritten = antelope_wasm_frontend::WasmFrontend::for_in_module_softfloat()
+            .validate_and_rewrite(
+                antelope_crypto::sha256(&wasm),
+                &wasm,
+                antelope_wasm_frontend::ValidationMode::Apply,
+                &cfg,
+                &["printi"],
+            )
+            .expect("rewrite");
+        let prepared = engine.prepare(&rewritten).expect("prepare");
+
+        // Spawn a 2 MiB thread: comfortably large for debug-mode `wasmi` while strictly below
+        // `max_wasm_stack_bytes + MIN_EXEC_HOST_HEADROOM_BYTES` (6.5 MiB) so
+        // `verify_current_thread_stack()` triggers the lazy `wasmi_fallback` path deterministically.
+        let handle = std::thread::Builder::new()
+            .name("issue-237-stack-fallback-pause".to_owned())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+
+                struct PauseSpyHost {
+                    pause_calls: usize,
+                    paused_total: Duration,
+                    refreshed_deadline_us: u64,
+                    host_calls: usize,
+                }
+
+                impl HostContext for PauseSpyHost {
+                    fn receiver(&self) -> Name {
+                        Name::EMPTY
+                    }
+
+                    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+                        None
+                    }
+
+                    fn check_deadline(&self) -> Result<(), TrapKind> {
+                        Ok(())
+                    }
+
+                    fn call_host(
+                        &mut self,
+                        symbol: &str,
+                        _args: &[u64],
+                        _linear_memory: &mut [u8],
+                    ) -> Result<Option<u64>, TrapKind> {
+                        assert_eq!(symbol, "printi");
+                        self.host_calls += 1;
+                        Ok(None)
+                    }
+
+                    fn pause_billing_for(&mut self, duration: Duration) -> Option<u64> {
+                        self.pause_calls += 1;
+                        self.paused_total = self.paused_total.saturating_add(duration);
+                        Some(self.refreshed_deadline_us)
+                    }
+                }
+
+                // Pass initial `deadline_us = 0`: without `pause_billing_for` refreshing
+                // `invocation.deadline_us` before `wasmi_fallback.execute`, `wasmi` would
+                // deterministically trap with `DeadlineExceeded` on the `printi` host call.
+                let mut host = PauseSpyHost {
+                    pause_calls: 0,
+                    paused_total: Duration::ZERO,
+                    refreshed_deadline_us: 5_000_000,
+                    host_calls: 0,
+                };
+                let zero_inv = ApplyInvocation {
+                    receiver: Name::EMPTY,
+                    code: Name::EMPTY,
+                    action: Name::from_raw(1),
+                    max_pages: cfg.max_pages,
+                    max_call_depth: cfg.max_call_depth,
+                    deadline_us: 0,
+                };
+                let first_outcome = engine
+                    .execute(&prepared, &zero_inv, &mut host)
+                    .expect("first fallback execute");
+                assert_eq!(
+                    first_outcome,
+                    ExecutionOutcome::Completed,
+                    "refreshed deadline_us from pause_billing_for must allow wasmi execution to complete"
+                );
+                assert_eq!(engine.stack_fallback_count(), 1);
+                assert_eq!(host.pause_calls, 1, "first cold wasmi fallback must pause billing once");
+                assert_eq!(host.host_calls, 1);
+
+                // Second execution hits the warm `stack_fallback_wasmi` cache and must NOT
+                // invoke `pause_billing_for` again.
+                let warm_inv = ApplyInvocation {
+                    deadline_us: 5_000_000,
+                    ..zero_inv
+                };
+                let second_outcome = engine
+                    .execute(&prepared, &warm_inv, &mut host)
+                    .expect("second warm fallback execute");
+                assert_eq!(second_outcome, ExecutionOutcome::Completed);
+                assert_eq!(engine.stack_fallback_count(), 2);
+                assert_eq!(
+                    host.pause_calls, 1,
+                    "warm stack fallback must not pause billing again"
+                );
+                assert_eq!(host.host_calls, 2);
+            })
+            .expect("spawn small-stack test thread");
+        handle
+            .join()
+            .expect("issue-237 stack fallback pause test thread");
+    }
+
+    #[test]
+    fn issue_237_nested_pool_fallback_pauses_billing_only_on_first_use() {
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let stack_bytes = WinchConfig::required_os_thread_stack_bytes(&cfg).max(16 * 1024 * 1024);
+        let handle = std::thread::Builder::new()
+            .name("issue-237-pool-fallback-pause".to_owned())
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let engine = WasmtimeEngine::tiered(&cfg)
+                    .expect("tiered engine")
+                    .with_compiler_bin(PathBuf::from(
+                        "nonexistent-cranelift-compiler-bin-for-test",
+                    ));
+                assert_eq!(engine.winch_pooling.total_slots, LEAN_WINCH_POOL_SLOTS);
+
+                let mut module = EncModule::new();
+                let mut types = TypeSection::new();
+                types.ty().function([EncValType::I64], []); // 0: env.printi
+                types
+                    .ty()
+                    .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+                module.section(&types);
+
+                let mut imports = ImportSection::new();
+                imports.import("env", "printi", EntityType::Function(0));
+                module.section(&imports);
+
+                let mut funcs = FunctionSection::new();
+                funcs.function(1);
+                module.section(&funcs);
+
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 1);
+                module.section(&exports);
+
+                let mut code = CodeSection::new();
+                let mut func = Function::new([]);
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::Call(0));
+                func.instruction(&Instruction::End);
+                code.function(&func);
+                module.section(&code);
+                let wasm = module.finish();
+
+                let rewritten = antelope_wasm_frontend::WasmFrontend::for_in_module_softfloat()
+                    .validate_and_rewrite(
+                        antelope_crypto::sha256(&wasm),
+                        &wasm,
+                        antelope_wasm_frontend::ValidationMode::Apply,
+                        &cfg,
+                        &["printi"],
+                    )
+                    .expect("rewrite");
+                let prepared = engine.prepare(&rewritten).expect("prepare");
+
+                struct PoolPauseHost<'a> {
+                    engine: &'a WasmtimeEngine,
+                    module: &'a WasmtimePreparedModule,
+                    max_depth: u64,
+                    cfg: WasmConfig,
+                    pause_calls: usize,
+                }
+
+                impl HostContext for PoolPauseHost<'_> {
+                    fn receiver(&self) -> Name {
+                        Name::EMPTY
+                    }
+
+                    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+                        None
+                    }
+
+                    fn check_deadline(&self) -> Result<(), TrapKind> {
+                        Ok(())
+                    }
+
+                    fn pause_billing_for(&mut self, _duration: Duration) -> Option<u64> {
+                        self.pause_calls += 1;
+                        Some(5_000_000)
+                    }
+
+                    fn call_host(
+                        &mut self,
+                        symbol: &str,
+                        args: &[u64],
+                        _linear_memory: &mut [u8],
+                    ) -> Result<Option<u64>, TrapKind> {
+                        assert_eq!(symbol, "printi");
+                        let depth = args[0];
+                        if depth < self.max_depth {
+                            // First pool-fallback frame (`depth + 1 == LEAN_WINCH_POOL_SLOTS`)
+                            // starts with `deadline_us = 0` to verify `pause_billing_for`
+                            // refreshes `invocation.deadline_us` before entering `wasmi`.
+                            let deadline_us = if depth + 1 == LEAN_WINCH_POOL_SLOTS as u64 {
+                                0
+                            } else {
+                                5_000_000
+                            };
+                            let next_inv = ApplyInvocation {
+                                receiver: Name::EMPTY,
+                                code: Name::EMPTY,
+                                action: Name::from_raw(depth + 1),
+                                max_pages: self.cfg.max_pages,
+                                max_call_depth: self.cfg.max_call_depth,
+                                deadline_us,
+                            };
+                            let outcome = self
+                                .engine
+                                .execute(self.module, &next_inv, self)
+                                .expect("nested execute");
+                            assert_eq!(outcome, ExecutionOutcome::Completed);
+                        }
+                        Ok(None)
+                    }
+                }
+
+                let mut host = PoolPauseHost {
+                    engine: &engine,
+                    module: &prepared,
+                    max_depth: 8,
+                    cfg,
+                    pause_calls: 0,
+                };
+                let inv = ApplyInvocation {
+                    receiver: Name::EMPTY,
+                    code: Name::EMPTY,
+                    action: Name::from_raw(0),
+                    max_pages: cfg.max_pages,
+                    max_call_depth: cfg.max_call_depth,
+                    deadline_us: 5_000_000,
+                };
+                let outcome = engine.execute(&prepared, &inv, &mut host).expect("root");
+                assert_eq!(outcome, ExecutionOutcome::Completed);
+                assert_eq!(engine.stack_fallback_count(), 0);
+                assert_eq!(
+                    engine.pool_fallback_count(),
+                    (9 - LEAN_WINCH_POOL_SLOTS) as u64
+                );
+                assert_eq!(
+                    host.pause_calls, 1,
+                    "only the first pool-exhaustion frame compiles wasmi and pauses billing"
+                );
+            })
+            .expect("spawn pool fallback pause test thread");
+        handle
+            .join()
+            .expect("issue-237 pool fallback pause test thread");
     }
 }
