@@ -5787,6 +5787,7 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
         rebuild_backoff: Option<(u32, u64, usize)>,
         rebuild_cursor: Option<PendingRebuildCursor>,
         pass_budget: Duration,
+        pending_priority: bool,
         transient_override_ids: HashSet<Checksum256>,
         execute_calls: usize,
         halted: bool,
@@ -5861,7 +5862,7 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
                 })
         }
         fn has_pending_writer_command(&self) -> bool {
-            false
+            self.pending_priority
         }
         fn trx_time_limit_us(&self, read_only: bool) -> u64 {
             if read_only {
@@ -5945,6 +5946,7 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
             rebuild_backoff: None,
             rebuild_cursor: None,
             pass_budget: Duration::from_secs(5),
+            pending_priority: false,
             transient_override_ids: HashSet::new(),
             execute_calls: 0,
             halted: false,
@@ -6458,6 +6460,134 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
             err_sig_pre, err_sig_exec,
             "bad-signature pre-rebuild error must match exec.rs identically"
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Incomplete rebuild (cursor outstanding or priority-command yield at entry)
+    //    must execute newly pushed txs rolled back so they never overtake un-replayed
+    //    older FIFO candidates or open an inconsistent partial pending block.
+    // ------------------------------------------------------------------------
+    {
+        // 4a. Cursor outstanding: conflicting newer push must NOT overtake older queued tx
+        //     or cause false Permanent eviction when the cursor resumes.
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+        let tx_p1 = make_newaccount(&chain, &head, "eosio", "ovta", 30)?;
+        let tx_p2 = make_newaccount(&chain, &head, "eosio", "ovtb", 30)?;
+        let tx_conflict_old = make_newaccount(&chain, &head, "eosio", "clash", 30)?;
+        let old_id = tx_conflict_old.unpack_transaction()?.id()?;
+        let tx_conflict_new = make_newaccount(&chain, &head, "eosio", "clash", 45)?;
+        let new_id = tx_conflict_new.unpack_transaction()?.id()?;
+        assert_ne!(old_id, new_id);
+
+        for tx in [tx_p1, tx_p2, tx_conflict_old] {
+            host.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now,
+            )?;
+        }
+
+        host.pass_budget = Duration::from_nanos(1);
+        rebuild_pending_speculative_block(&mut host, None)?;
+        assert!(host.rebuild_cursor.is_some());
+
+        // Pushing `tx_conflict_new` advances the 1ns pass to `ovtb` while leaving `clash`
+        // (older) un-replayed; `tx_conflict_new` must run rolled back and queue at the tail.
+        let (_, queued_new) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_conflict_new, None, &api_opts)?;
+        assert!(queued_new);
+        assert!(
+            host.rebuild_cursor.is_some(),
+            "cursor must remain active before un-replayed tx_conflict_old"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("clash")?.as_u64())?
+                .is_none(),
+            "conflicting newer push must not overtake un-replayed older FIFO candidate"
+        );
+
+        // Restore budget and trigger final pass: older `tx_conflict_old` runs first, wins in
+        // strict FIFO order (NOT evicted), and newer `tx_conflict_new` is evicted instead.
+        host.pass_budget = Duration::from_secs(5);
+        let tx_tail = make_newaccount(&chain, &head, "eosio", "ovtc", 30)?;
+        let (_, queued_tail) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_tail, None, &api_opts)?;
+        assert!(queued_tail);
+        assert!(host.rebuild_cursor.is_none());
+
+        let (remaining, _, _, _) = host.pool.snapshot_rebuild_candidates(0, None, 64, now);
+        let remaining_ids: Vec<Checksum256> = remaining.iter().map(|c| c.trx_id).collect();
+        assert!(
+            remaining_ids.contains(&old_id),
+            "older conflicting tx must win in FIFO order and NOT be evicted"
+        );
+        assert!(
+            !remaining_ids.contains(&new_id),
+            "newer conflicting tx must lose in FIFO order and be evicted"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("clash")?.as_u64())?
+                .is_some()
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("ovtc")?.as_u64())?
+                .is_some()
+        );
+        assert_eq!(host.follower.state().undo_depth(), 1);
+    }
+
+    {
+        // 4b. Priority-command yield at entry: triggering push must run rolled back and must
+        //     NOT open an inconsistent partial pending block missing older queued candidates.
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+        let tx_old = make_newaccount(&chain, &head, "eosio", "prioold", 30)?;
+        host.pool.insert_with_pre_recovered_and_lane(
+            tx_old,
+            None,
+            SubjectiveBillingLane::Api,
+            now,
+        )?;
+        assert!(!host.follower.has_speculative_block());
+
+        host.pending_priority = true;
+        let tx_new = make_newaccount(&chain, &head, "eosio", "prionew", 30)?;
+        let (_, queued_new) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_new, None, &api_opts)?;
+        assert!(queued_new);
+        assert!(
+            !host.follower.has_speculative_block(),
+            "priority-command yield at entry must not open a partial pending block holding only the new push"
+        );
+        assert_eq!(host.follower.state().undo_depth(), 0);
+
+        host.pending_priority = false;
+        host.rebuild_backoff = None;
+        let tx_dep = make_newaccount(&chain, &head, "prioold", "priodp", 30)?;
+        let (_, queued_dep) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_dep, None, &api_opts)?;
+        assert!(queued_dep);
+        assert!(host.follower.has_speculative_block());
+        assert_eq!(host.follower.state().undo_depth(), 1);
+        for acct in ["prioold", "prionew", "priodp"] {
+            assert!(
+                host.follower
+                    .state()
+                    .get_account(Name::from_str(acct)?.as_u64())?
+                    .is_some(),
+                "{acct} must exist after FIFO rebuild completes"
+            );
+        }
     }
 
     Ok(())
