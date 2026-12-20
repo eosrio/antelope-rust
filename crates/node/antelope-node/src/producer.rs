@@ -160,6 +160,10 @@ pub struct ProducerNodeConfig {
     /// (matching Spring `--enable-stale-production`). Default `false` so live producers never
     /// fork onto a stale head while catching up or lagging behind P2P peers.
     pub enable_stale_production: bool,
+    /// Keep accepted signed non-dry-run speculative transaction writes in a single pending block
+    /// session (`undo_depth == 1`) strictly inside an active local production window in default
+    /// `read_mode = "head"` (never active in `read_mode = "irreversible"`). Default `false`.
+    pub speculative_pending_writes: bool,
     /// Spawn the automatic wall-clock slot production loop when `producer_names` is non-empty.
     /// Set to `false` in deterministic tests that step slots explicitly via
     /// [`crate::node_runtime::NodeRuntimeHandle::produce_block_for_slot`].
@@ -256,6 +260,10 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("subjective_billing", &self.subjective_billing)
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "speculative_pending_writes",
+                &self.speculative_pending_writes,
+            )
             .field("enable_production_loop", &self.enable_production_loop)
             .field("vote_only_when_live", &self.vote_only_when_live)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
@@ -304,6 +312,7 @@ impl Default for ProducerNodeConfig {
             subjective_billing: antelope_chain::SubjectiveBillingConfig::default(),
             start_paused: false,
             enable_stale_production: false,
+            speculative_pending_writes: false,
             enable_production_loop: true,
             vote_only_when_live: false,
             max_mempool_trxs: DEFAULT_MAX_MEMPOOL_TRXS,

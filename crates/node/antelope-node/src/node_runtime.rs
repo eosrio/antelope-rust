@@ -156,8 +156,8 @@ use crate::producer::{
     ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind, SavannaForkTree, VotePauseReason,
     VotePauseStatus, WallClock, calculate_pending_block_slot, compute_producer_window,
     current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
-    is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
-    wire_vote_to_finality,
+    is_safe_to_drain_now, plan_wall_clock_production, production_round_block_start_time_us,
+    scheduled_producer_at, unix_us_to_slot, wire_vote_to_finality,
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
@@ -1929,6 +1929,42 @@ enum WriterCommand {
         budget: Option<Duration>,
         reply: oneshot::Sender<()>,
     },
+    /// Test-only probe inspecting the writer's speculative pending-block and production-window
+    /// state (exact `undo_depth`, open pending block flag, kept-writes mode, and rebuild counter).
+    #[cfg(test)]
+    SpeculativeStateProbeForTest {
+        reply: oneshot::Sender<SpeculativeStateProbeForTest>,
+    },
+    /// Test-only hook replacing the writer's [`HaSigningGate`] and HA production floor lease TTL
+    /// so active-to-standby / lease-expiry transitions can be exercised deterministically.
+    #[cfg(test)]
+    InstallHaGateForTest {
+        gate: HaSigningGate,
+        lease_ttl_ms: u64,
+        reply: oneshot::Sender<()>,
+    },
+    /// Test-only hook inserting signed transactions directly into `PendingTrxPool` without
+    /// speculative execution, used to verify byte-identical block production with kept writes OFF.
+    #[cfg(test)]
+    SeedMempoolForTest {
+        trxs: Vec<PackedTransaction>,
+        reply: oneshot::Sender<usize>,
+    },
+}
+
+/// Reply of [`WriterCommand::SpeculativeStateProbeForTest`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpeculativeStateProbeForTest {
+    pub(crate) keeps_speculative_writes: bool,
+    pub(crate) has_speculative_block: bool,
+    pub(crate) undo_depth: usize,
+    pub(crate) speculative_rebuild_pending: bool,
+    pub(crate) has_rebuild_cursor: bool,
+    pub(crate) has_rebuild_backoff: bool,
+    pub(crate) speculative_rebuild_attempts: u64,
+    pub(crate) in_active_production_window: bool,
+    pub(crate) produced_blocks_past_deadline_total: u64,
 }
 
 /// Reply of [`WriterCommand::HandoffProbeForTest`].
@@ -2116,6 +2152,9 @@ fn is_priority_writer_command(cmd: &WriterCommand) -> bool {
             | WriterCommand::ProduceBlock { .. }
             | WriterCommand::IngestVote { .. }
             | WriterCommand::IngestPqVote { .. }
+            | WriterCommand::ProducerPauseSync { .. }
+            | WriterCommand::HaApplyRole { .. }
+            | WriterCommand::HaArmHandoff { .. }
             | WriterCommand::ExportSnapshotAsync { .. }
             | WriterCommand::ExportSnapshotSync { .. }
             | WriterCommand::Shutdown
@@ -4774,6 +4813,10 @@ pub struct NodeRuntimeHandle {
     /// provider and its block log lock) until the chain writer and its finalizer worker drop
     /// their vote senders, so [`Self::wait_stopped`] awaits it after joining the writer.
     local_vote_gossip_task: Option<JoinHandle<()>>,
+    /// Test-only switch to suppress periodic production-loop ticks without pausing the producer
+    /// or disabling `production_loop_enabled` on the writer.
+    #[cfg(test)]
+    suppress_production_ticks: Arc<AtomicBool>,
     vote_workers: VoteWorkers,
 }
 
@@ -5478,6 +5521,66 @@ impl NodeRuntimeHandle {
             .await?;
         rx.await
             .context("chain writer dropped SetRebuildPassBudgetForTest reply")
+    }
+
+    /// Test-only probe inspecting speculative pending-block and production-window state.
+    #[cfg(test)]
+    pub(crate) fn set_suppress_production_ticks_for_test(&self, suppress: bool) {
+        self.suppress_production_ticks
+            .store(suppress, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn speculative_state_probe_for_test(
+        &self,
+    ) -> Result<SpeculativeStateProbeForTest> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::SpeculativeStateProbeForTest { reply: tx })
+            .await?;
+        rx.await
+            .context("chain writer dropped SpeculativeStateProbeForTest reply")
+    }
+
+    /// Test-only hook replacing the writer's [`HaSigningGate`] and HA production floor lease TTL.
+    #[cfg(test)]
+    pub(crate) async fn install_ha_gate_for_test(
+        &self,
+        gate: HaSigningGate,
+        lease_ttl_ms: u64,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::InstallHaGateForTest {
+                gate,
+                lease_ttl_ms,
+                reply: tx,
+            })
+            .await?;
+        rx.await
+            .context("chain writer dropped InstallHaGateForTest reply")
+    }
+
+    /// Test-only hook applying an HA active/standby role transition directly on the chain writer.
+    #[cfg(test)]
+    pub(crate) async fn ha_apply_role_for_test(&self, active: bool, reason: String) -> Result<()> {
+        self.writer
+            .send_cmd_async(WriterCommand::HaApplyRole { active, reason })
+            .await
+    }
+
+    /// Test-only hook inserting signed transactions directly into the writer's mempool.
+    #[cfg(test)]
+    pub(crate) async fn seed_mempool_for_test(
+        &self,
+        trxs: Vec<PackedTransaction>,
+    ) -> Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::SeedMempoolForTest { trxs, reply: tx })
+            .await?;
+        rx.await
+            .context("chain writer dropped SeedMempoolForTest reply")
     }
 
     /// Highest block number currently stored in the node's block log (`0` when empty).
@@ -8788,6 +8891,8 @@ impl NodeRuntime {
         }
 
         // 5. Spawn scheduled wall-clock Savanna block production loop when producers configured.
+        #[cfg(test)]
+        let suppress_production_ticks = Arc::new(AtomicBool::new(false));
         if !producer_cfg.producer_names.is_empty() && producer_cfg.enable_production_loop {
             let prod_writer = writer_client.clone();
             let prod_gossip = gossip.clone();
@@ -8795,6 +8900,8 @@ impl NodeRuntime {
             let prod_timing = config.spec.timing;
             let prod_clock = Arc::clone(&producer_cfg.wall_clock);
             let mut prod_shutdown = shutdown_rx.clone();
+            #[cfg(test)]
+            let prod_suppress_ticks = Arc::clone(&suppress_production_ticks);
             // Poll at `block_interval / 40` (5 ms on 200 ms Alcor, 12 ms on 500 ms chains)
             // so blocks start close to their Spring start times (PRR-043); a late start only
             // shrinks the block, because its deadline stays anchored to the round.
@@ -8816,6 +8923,10 @@ impl NodeRuntime {
                             }
                         }
                         _ = ticker.tick() => {
+                            #[cfg(test)]
+                            if prod_suppress_ticks.load(Ordering::SeqCst) {
+                                continue;
+                            }
                             match prod_writer.produce_block(None).await {
                                 Ok(Some(produced)) => {
                                     idle_flush_counter = 0;
@@ -8995,6 +9106,8 @@ impl NodeRuntime {
             l1_cache_stats,
             finalizer_worker: startup.finalizer_worker,
             local_vote_gossip_task: local_vote_gossip_task.into_inner(),
+            #[cfg(test)]
+            suppress_production_ticks,
             vote_workers,
         })
     }
@@ -10527,9 +10640,18 @@ struct WriterContext<B: FinalizedBackend> {
     /// Set after a canonical block is applied with surviving pending transactions in speculative
     /// read mode so the writer runs one bounded rebuild pass once idle.
     speculative_rebuild_pending: bool,
+    /// Configured HTTP read mode (`head`, `speculative`, or `irreversible`).
+    http_read_mode: HttpReadMode,
+    /// Explicit `[producer].speculative_pending_writes` switch enabling kept pending writes
+    /// strictly inside an active local production window (even in default `read_mode = "head"`).
+    producer_speculative_pending_writes: bool,
     /// Test-only override for [`SpeculativeTrxHost::rebuild_pass_budget`].
     #[cfg(test)]
     rebuild_pass_budget_override: Option<Duration>,
+    /// Test-only counter incremented for each candidate attempted by a speculative pending-block
+    /// rebuild pass.
+    #[cfg(test)]
+    speculative_rebuild_attempts_for_test: u64,
     /// Number of queued/stashed priority writer commands waiting on the writer channel so
     /// bounded speculative rebuilds yield promptly to consensus/lifecycle work.
     pending_priority_commands: Arc<AtomicUsize>,
@@ -10676,6 +10798,200 @@ impl<B: FinalizedBackend> WriterContext<B> {
     /// Unix microseconds from the injected [`WallClock`] (the system clock in production).
     fn clock_now(&self) -> i64 {
         (self.clock)()
+    }
+
+    /// Returns `true` iff this node is currently inside an active local production window where
+    /// accepted signed non-dry-run transactions may keep their writes in a pending block session
+    /// so dependent pending transactions can enter `PendingTrxPool` ahead of the upcoming block.
+    ///
+    /// Returns `false` for non-producing nodes, paused/gated producers, HA standbys or expired
+    /// leases, slots blocked by startup ceiling / HA production floor / watermarks, and slots
+    /// scheduled to other producers.
+    fn is_in_active_production_window(&self) -> bool {
+        if self.http_read_mode == HttpReadMode::Irreversible
+            || !self.producer_speculative_pending_writes
+            || !self.production_loop_enabled
+            || self.paused
+            || self.producer_names.is_empty()
+        {
+            return false;
+        }
+        if !self.ha_gate.is_signing_allowed_now() {
+            return false;
+        }
+        let head = self.ctrl.head();
+        if max_reversible_production_blocked(
+            self.max_reversible_blocks,
+            head.block_num,
+            head.last_irreversible_block_num,
+        ) {
+            return false;
+        }
+        let now_us = self.clock_now();
+        if wall_clock_production_gate(self, head.slot, now_us).is_some() {
+            return false;
+        }
+        let pending_slot = calculate_pending_block_slot(now_us, head.slot, &self.timing);
+        if pending_slot <= head.slot {
+            return false;
+        }
+        if self
+            .startup_signed_slot_ceiling
+            .is_some_and(|ceiling| pending_slot <= ceiling)
+        {
+            return false;
+        }
+        if self.ha_gate.is_managed()
+            && !self.ha_production_floor.would_allow(
+                self.ha_gate.current_epoch(),
+                pending_slot,
+                now_us,
+                &self.timing,
+            )
+        {
+            return false;
+        }
+        let Ok(scheduled) =
+            scheduled_producer_at(self.ctrl.header_state(), pending_slot, &self.timing)
+        else {
+            return false;
+        };
+        if !self.producer_names.contains(&scheduled) {
+            return false;
+        }
+        if self
+            .producer_watermarks
+            .get(scheduled)
+            .is_some_and(|wm| pending_slot <= wm.slot)
+        {
+            return false;
+        }
+        let Ok(start_us) = production_round_block_start_time_us(
+            &self.timing,
+            self.produce_block_effort_us,
+            pending_slot,
+        ) else {
+            return false;
+        };
+        let max_lead_us = block_interval_us(&self.timing).saturating_add(
+            i64::from(self.runtime_options.produce_block_offset_ms).saturating_mul(1_000),
+        );
+        start_us.saturating_sub(now_us) <= max_lead_us
+    }
+
+    /// Returns `true` iff kept pending writes are currently active (either via opt-in
+    /// `read_mode = "speculative"` or strictly inside an active local production window).
+    fn effective_keeps_speculative_writes(&self) -> bool {
+        self.http_read_mode == HttpReadMode::Speculative || self.is_in_active_production_window()
+    }
+
+    /// Remaining wall-clock time until the Spring start time of the next scheduled local
+    /// production slot.
+    ///
+    /// Returns:
+    /// - `None` when local block production is not actively scheduled (non-producer, paused,
+    ///   HA standby/expired lease, production gate holding, or not in the active schedule).
+    /// - `Some(Duration::ZERO)` when the next local production slot is already due.
+    /// - `Some(remaining)` when the next local production slot starts in `remaining`.
+    fn production_time_until_next_slot(&self) -> Option<Duration> {
+        if !self.production_loop_enabled || self.paused || self.producer_names.is_empty() {
+            return None;
+        }
+        if !self.ha_gate.is_signing_allowed_now() {
+            return None;
+        }
+        let head = self.ctrl.head();
+        if max_reversible_production_blocked(
+            self.max_reversible_blocks,
+            head.block_num,
+            head.last_irreversible_block_num,
+        ) {
+            return None;
+        }
+        let now_us = self.clock_now();
+        if wall_clock_production_gate(self, head.slot, now_us).is_some() {
+            return None;
+        }
+        let pending_slot = calculate_pending_block_slot(now_us, head.slot, &self.timing);
+        let window = compute_producer_window(
+            self.ctrl.header_state(),
+            &self.producer_names,
+            pending_slot,
+            &self.timing,
+        );
+        let next_own_slot = if window.in_own_round {
+            pending_slot
+        } else {
+            let slots_until = window.slots_until_own_round?;
+            BlockSlot::new(pending_slot.as_u32().saturating_add(slots_until))
+        };
+        let Ok(next_start_us) = production_round_block_start_time_us(
+            &self.timing,
+            self.produce_block_effort_us,
+            next_own_slot,
+        ) else {
+            return Some(Duration::ZERO);
+        };
+        let time_until_prod_us = next_start_us.saturating_sub(now_us);
+        if time_until_prod_us <= 0 {
+            Some(Duration::ZERO)
+        } else {
+            Some(Duration::from_micros(
+                u64::try_from(time_until_prod_us).unwrap_or(u64::MAX),
+            ))
+        }
+    }
+
+    /// Remaining wall-clock headroom before the guard window of the next scheduled local
+    /// production slot.
+    ///
+    /// Returns:
+    /// - `None` when local block production is not actively scheduled (non-producer, paused,
+    ///   HA standby/expired lease, production gate holding, or not in the active schedule).
+    /// - `Some(Duration::ZERO)` when a local production slot is already due or within
+    ///   [`PRODUCTION_REBUILD_GUARD_US`] of starting (rebuilds and idle rebuilds must skip).
+    /// - `Some(headroom)` when a local production slot is further away, capping rebuild duration
+    ///   so no rebuild pass or candidate can overrun into the production slot.
+    fn production_rebuild_headroom(&self) -> Option<Duration> {
+        let time_until = self.production_time_until_next_slot()?;
+        let guard = Duration::from_micros(u64::try_from(PRODUCTION_REBUILD_GUARD_US).unwrap_or(0));
+        Some(time_until.saturating_sub(guard))
+    }
+
+    /// Returns `true` when an upcoming or due local production slot prohibits running a
+    /// speculative pending-block rebuild pass.
+    fn production_blocks_speculative_rebuild(&self) -> bool {
+        self.production_rebuild_headroom()
+            .is_some_and(|headroom| headroom.is_zero())
+    }
+
+    /// Synchronizes `ctrl.keep_speculative_writes` with [`Self::effective_keeps_speculative_writes`],
+    /// immediately aborting any open pending speculative block through the single canonical abort
+    /// owner whenever kept pending writes become inactive.
+    fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
+        let active = self.effective_keeps_speculative_writes();
+        if !active {
+            if self.ctrl.has_speculative_block() || self.speculative_rebuild_pending {
+                SpeculativeTrxHost::abort_pending_speculative_block(self)?;
+            }
+            if self.ctrl.keeps_speculative_writes() {
+                self.ctrl.set_keep_speculative_writes(false)?;
+            }
+        } else if !self.ctrl.keeps_speculative_writes() {
+            self.ctrl.set_keep_speculative_writes(true)?;
+        }
+        Ok(active)
+    }
+
+    /// Aborts any open pending speculative block immediately and synchronizes speculative write
+    /// mode after pausing production, losing HA leadership/signing permission, or handing off.
+    fn abort_and_sync_speculative_on_pause_or_demotion(&mut self) {
+        if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(self)
+            .and_then(|()| self.sync_speculative_write_mode().map(|_| ()))
+            && err.is_local_fault()
+        {
+            let _ = mark_writer_fatal(self, err.into());
+        }
     }
 }
 
@@ -12101,8 +12417,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             pending_block_rebuild_backoff: None,
             pending_block_rebuild_cursor: None,
             speculative_rebuild_pending: false,
+            http_read_mode: producer_cfg.http_read_mode,
+            producer_speculative_pending_writes: producer_cfg.speculative_pending_writes,
             #[cfg(test)]
             rebuild_pass_budget_override: legacy_rebuild_pass_budget_override,
+            #[cfg(test)]
+            speculative_rebuild_attempts_for_test: 0,
             pending_priority_commands: Arc::clone(&pending_priority_commands),
             mempool,
             finalizer_worker,
@@ -12483,6 +12803,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-075: a snapshot or block log replay may have installed a `wasm_config` larger than the
     // stack the writer was spawned with (sized before the state held a chain).
     check_writer_execution_stack(&mut ctx);
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        let msg = format!("failed synchronizing startup speculative write mode: {err}");
+        tracing::error!("{msg}");
+        critical_failure.record("antelope-chain-writer", msg);
+        api_queue.close();
+        return;
+    }
 
     publish_canonical_bp_authority(&ctx);
     if ready_tx.is_some_and(|ready| ready.send(Ok(startup)).is_err()) {
@@ -12557,6 +12884,56 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 ctx.pending_block_rebuild_backoff = None;
                 let _ = reply.send(());
             }
+            #[cfg(test)]
+            WriterCommand::SpeculativeStateProbeForTest { reply } => {
+                let _ = reply.send(SpeculativeStateProbeForTest {
+                    keeps_speculative_writes: ctx.ctrl.keeps_speculative_writes(),
+                    has_speculative_block: ctx.ctrl.has_speculative_block(),
+                    undo_depth: ctx.ctrl.state().undo_depth(),
+                    speculative_rebuild_pending: ctx.speculative_rebuild_pending,
+                    has_rebuild_cursor: ctx.pending_block_rebuild_cursor.is_some(),
+                    has_rebuild_backoff: ctx.pending_block_rebuild_backoff.is_some(),
+                    speculative_rebuild_attempts: ctx.speculative_rebuild_attempts_for_test,
+                    in_active_production_window: ctx.is_in_active_production_window(),
+                    produced_blocks_past_deadline_total: ctx
+                        .telemetry
+                        .snapshot(0, 0, 0)
+                        .produced_blocks_past_deadline_total,
+                });
+            }
+            #[cfg(test)]
+            WriterCommand::InstallHaGateForTest {
+                gate,
+                lease_ttl_ms,
+                reply,
+            } => {
+                ctx.ha_gate = gate;
+                ctx.ha_production_floor = HaProductionFloor::new(lease_ttl_ms);
+                if !ctx.ha_gate.is_signing_allowed_now() {
+                    ctx.abort_and_sync_speculative_on_pause_or_demotion();
+                } else if let Err(err) = ctx.sync_speculative_write_mode()
+                    && err.is_local_fault()
+                {
+                    let _ = mark_writer_fatal(&mut ctx, err.into());
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            WriterCommand::SeedMempoolForTest { trxs, reply } => {
+                let now_sec = pool_now_sec(&ctx);
+                let mut inserted = 0usize;
+                for packed in trxs {
+                    if let Ok(Some(_)) = ctx.mempool.insert_with_pre_recovered_and_lane(
+                        packed,
+                        None,
+                        SubjectiveBillingLane::Api,
+                        now_sec,
+                    ) {
+                        inserted += 1;
+                    }
+                }
+                let _ = reply.send(inserted);
+            }
             WriterCommand::LocalVotesReady => {}
             #[cfg(test)]
             WriterCommand::PanicForTest(msg) => {
@@ -12597,6 +12974,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 ctx.paused = true;
                 // The operator's pause: a drain cancel must not lift it.
                 ctx.drain_paused.production = false;
+                ctx.abort_and_sync_speculative_on_pause_or_demotion();
                 let _ = reply.send(());
             }
             WriterCommand::ProducerResumeSync { reply } => {
@@ -12605,6 +12983,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 // Spring `resume()`: an explicit resume also lifts a vote-timeout pause until
                 // the timeout elapses again (PRR-043 F1).
                 ctx.vote_pause.force_unpause();
+                if let Err(err) = ctx.sync_speculative_write_mode()
+                    && err.is_local_fault()
+                {
+                    let _ = mark_writer_fatal(&mut ctx, err.into());
+                }
                 let _ = reply.send(());
             }
             WriterCommand::ProducerPausedSync { reply } => {
@@ -12618,6 +13001,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ProducerUpdateOptionsSync { update, reply } => {
                 let res = update_producer_runtime_options(&mut ctx, &update);
+                if res.is_ok()
+                    && let Err(err) = ctx.sync_speculative_write_mode()
+                    && err.is_local_fault()
+                {
+                    let _ = mark_writer_fatal(&mut ctx, err.into());
+                }
                 let _ = reply.send(res);
             }
             WriterCommand::ProducerScheduleFeaturesSync { digests, reply } => {
@@ -12728,17 +13117,24 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         ctx.paused = true;
                         ctx.finalizer_paused = true;
                         ctx.ha_gate.revoke();
+                        ctx.abort_and_sync_speculative_on_pause_or_demotion();
                         continue;
                     }
                     ctx.ha_handoff_armed = None;
                     ctx.paused = false;
                     resume_local_finalizer_voting(&mut ctx);
+                    if let Err(err) = ctx.sync_speculative_write_mode()
+                        && err.is_local_fault()
+                    {
+                        let _ = mark_writer_fatal(&mut ctx, err.into());
+                    }
                     tracing::info!(target: "ha_mesh", "HA {reason}");
                     ctx.telemetry.record_event("info", "ha_mesh", reason);
                 } else {
                     ctx.paused = true;
                     ctx.finalizer_paused = true;
                     ctx.ha_handoff_armed = None;
+                    ctx.abort_and_sync_speculative_on_pause_or_demotion();
                     tracing::warn!(target: "ha_mesh", "HA {reason}");
                     ctx.telemetry.record_event("warn", "ha_mesh", reason);
                 }
@@ -12803,11 +13199,27 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 if head_changed {
                     ctx.pending_block_rebuild_cursor = None;
                     ctx.pending_block_rebuild_backoff = None;
-                    if ctx.ctrl.keeps_speculative_writes()
-                        && !ctx.ctrl.has_speculative_block()
-                        && !ctx.mempool.is_empty()
-                    {
-                        ctx.speculative_rebuild_pending = true;
+                    match ctx.sync_speculative_write_mode() {
+                        Ok(true) => {
+                            // Only arm post-block idle speculative rebuilds in explicit
+                            // `read_mode = "speculative"`, and never when a local production
+                            // slot is due or imminent.
+                            if ctx.http_read_mode == HttpReadMode::Speculative
+                                && !ctx.ctrl.has_speculative_block()
+                                && !ctx.mempool.is_empty()
+                                && !ctx.production_blocks_speculative_rebuild()
+                            {
+                                ctx.speculative_rebuild_pending = true;
+                            }
+                        }
+                        Ok(false) => {
+                            ctx.speculative_rebuild_pending = false;
+                        }
+                        Err(err) => {
+                            if err.is_local_fault() {
+                                let _ = mark_writer_fatal(&mut ctx, err.into());
+                            }
+                        }
                     }
                 }
                 let _ = reply.send(res);
@@ -12866,7 +13278,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let _ = reply.send(res);
             }
             WriterCommand::GetAbiSync { account, reply } => {
-                let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
+                if let Err(err) = ctx.sync_speculative_write_mode() {
+                    if err.is_local_fault() {
+                        let _ = mark_writer_fatal(&mut ctx, err.clone().into());
+                    }
+                    let _ = reply.send(Err(err));
+                } else {
+                    let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
+                }
             }
             WriterCommand::VerifyHybridCutoffs { reply } => {
                 let res = (|| -> Result<()> {
@@ -12941,7 +13360,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
     // at once instead of letting them wait out their deadline during the shutdown flush.
     api_queue.close();
-    if let Err(err) = ctx.ctrl.abort_pending_speculative_block() {
+    if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(&mut ctx) {
         let msg = format!("failed aborting pending speculative block on shutdown: {err}");
         tracing::error!("{msg}");
         critical_failure.record("antelope-chain-writer", msg.clone());
@@ -13420,20 +13839,34 @@ fn pool_now_sec<B: FinalizedBackend>(ctx: &WriterContext<B>) -> u32 {
 const SPECULATIVE_REBUILD_BUDGET: Duration = Duration::from_millis(25);
 /// Maximum queued transactions replayed during one speculative pending-block rebuild pass.
 const SPECULATIVE_REBUILD_MAX_CANDIDATES: usize = 64;
+/// Guard margin before a scheduled local production slot during which speculative pending-block
+/// rebuilds (idle or push-triggered) are skipped or cut off so rebuild work never delays block
+/// production.
+const PRODUCTION_REBUILD_GUARD_US: i64 = 50_000;
 
 /// Tracks incremental FIFO progression across bounded speculative pending-block rebuild passes so
 /// queued candidates beyond [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] (or past one pass budget) are
-/// never starved while preserving deterministic FIFO order and avoiding re-executing transactions
-/// inserted between passes.
+/// never starved while preserving strict deterministic FIFO order (while a cursor is active,
+/// newly pushed transactions execute rolled back and queue at the tail so they never overtake
+/// un-replayed older candidates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PendingRebuildCursor {
     head_block_num: u32,
     eviction_epoch: u64,
     pending_generation: u64,
     last_seq: u64,
-    end_seq: u64,
     skipped_transient: bool,
     applied_any: bool,
+}
+
+/// Outcome of one [`rebuild_pending_speculative_block`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildOutcome {
+    /// Reached the end of `PendingTrxPool` cleanly with no remaining un-replayed candidates.
+    Complete,
+    /// Stopped before finishing the pool (yielded at entry or mid-pass on budget / priority /
+    /// headroom / cancel, hit the per-pass candidate cap, or hit pending-block CPU/NET budget).
+    Incomplete,
 }
 
 /// The loop that owns the chain state, as transaction intake sees it: the Savanna writer, or
@@ -13459,8 +13892,24 @@ trait SpeculativeTrxHost {
     }
     fn trx_pool(&mut self) -> &mut PendingTrxPool;
     /// Whether accepted signed non-dry-run speculative transactions keep their writes applied in
-    /// a pending speculative block session (strictly opt-in `[http] read_mode = "speculative"`).
+    /// a pending speculative block session (opt-in `[http] read_mode = "speculative"` or strictly
+    /// inside an active local production window).
     fn keeps_speculative_writes(&self) -> bool;
+    /// Synchronizes whether kept pending writes are currently active (e.g. entering/leaving an
+    /// active local production window or losing HA signing permission), immediately aborting any
+    /// open speculative pending block when kept writes become inactive.
+    fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
+        Ok(self.keeps_speculative_writes())
+    }
+    /// Remaining wall-clock headroom before the guard window of the next scheduled local
+    /// production slot (`None` when no local production slot is active/upcoming;
+    /// `Some(Duration::ZERO)` when a local production slot is due or imminent).
+    fn production_rebuild_headroom(&self) -> Option<Duration> {
+        None
+    }
+    /// Test-only hook counting attempted candidates in speculative pending-block rebuild passes.
+    #[cfg(test)]
+    fn record_speculative_rebuild_attempt(&mut self) {}
     /// Whether a speculative pending block session is currently open on the underlying state.
     fn has_speculative_block(&self) -> bool;
     /// Monotonic generation counter bumped whenever the underlying controller opens, aborts, or
@@ -13544,6 +13993,20 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 
     fn keeps_speculative_writes(&self) -> bool {
         self.ctrl.keeps_speculative_writes()
+    }
+
+    fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
+        WriterContext::sync_speculative_write_mode(self)
+    }
+
+    fn production_rebuild_headroom(&self) -> Option<Duration> {
+        WriterContext::production_rebuild_headroom(self)
+    }
+
+    #[cfg(test)]
+    fn record_speculative_rebuild_attempt(&mut self) {
+        self.speculative_rebuild_attempts_for_test =
+            self.speculative_rebuild_attempts_for_test.saturating_add(1);
     }
 
     fn has_speculative_block(&self) -> bool {
@@ -13647,10 +14110,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     ctx: &mut H,
     cancel: Option<&Arc<AtomicBool>>,
-) -> Result<(), ChainError> {
+) -> Result<RebuildOutcome, ChainError> {
     if !ctx.keeps_speculative_writes() {
         ctx.abort_pending_speculative_block()?;
-        return Ok(());
+        return Ok(RebuildOutcome::Complete);
     }
     let head_bn = ctx.head_block_num();
     let now_sec = ctx.pool_now_sec();
@@ -13665,7 +14128,11 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     if continuing.is_none() {
         ctx.abort_pending_speculative_block()?;
     }
-    let pass_budget = ctx.rebuild_pass_budget();
+    let prod_headroom = ctx.production_rebuild_headroom();
+    let pass_budget = match prod_headroom {
+        Some(headroom) => ctx.rebuild_pass_budget().min(headroom),
+        None => ctx.rebuild_pass_budget(),
+    };
     if pass_budget.is_zero()
         || ctx.has_pending_writer_command()
         || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -13673,25 +14140,23 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
         let epoch = ctx.trx_pool().eviction_epoch();
         let pool_len = ctx.trx_pool().len();
         ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
-        return Ok(());
+        return Ok(RebuildOutcome::Incomplete);
     }
-    let (after_seq, max_seq, mut skipped_transient, mut applied_any) = match continuing {
-        Some(c) => (
-            c.last_seq,
-            Some(c.end_seq),
-            c.skipped_transient,
-            c.applied_any,
-        ),
-        None => (0, None, false, false),
+    let (after_seq, mut skipped_transient, mut applied_any) = match continuing {
+        Some(c) => (c.last_seq, c.skipped_transient, c.applied_any),
+        None => (0, false, false),
     };
-    let (candidates, has_more_after_slice, slice_end_seq, _) =
-        ctx.trx_pool().snapshot_rebuild_candidates(
-            after_seq,
-            max_seq,
-            SPECULATIVE_REBUILD_MAX_CANDIDATES,
-            now_sec,
-        );
-    let end_seq = max_seq.unwrap_or(slice_end_seq);
+    // Whenever a continuation cursor is active (an earlier pass stopped due to pass budget, slice
+    // cap, or priority yield — not pending-block budget exhaustion, which stops rebuild and clears
+    // the cursor), newly pushed transactions run rolled back so the pending block contains
+    // strictly the FIFO prefix `<= after_seq` and continuing with `max_seq = None` replays
+    // remaining older candidates and tail pushes in exact FIFO order.
+    let (candidates, has_more_after_slice, _, _) = ctx.trx_pool().snapshot_rebuild_candidates(
+        after_seq,
+        None,
+        SPECULATIVE_REBUILD_MAX_CANDIDATES,
+        now_sec,
+    );
     if candidates.is_empty() {
         let epoch = ctx.trx_pool().eviction_epoch();
         let pool_len = ctx.trx_pool().len();
@@ -13702,9 +14167,11 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
         } else {
             ctx.set_rebuild_backoff(None);
         }
-        return Ok(());
+        return Ok(RebuildOutcome::Complete);
     }
-    let pass_deadline = Instant::now() + pass_budget;
+    let pass_started = Instant::now();
+    let pass_deadline = pass_started + pass_budget;
+    let production_cutoff = prod_headroom.map(|headroom| pass_started + headroom);
     let per_tx_limit_us = ctx.trx_time_limit_us(false);
     let mut stale_ids = Vec::new();
     let mut last_attempted_seq = after_seq;
@@ -13714,21 +14181,29 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     for candidate in candidates {
         if (attempted > 0 && Instant::now() >= pass_deadline)
             || ctx.has_pending_writer_command()
+            || ctx
+                .production_rebuild_headroom()
+                .is_some_and(|h| h.is_zero())
             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
         {
             interrupted = true;
             break;
         }
         attempted += 1;
+        #[cfg(test)]
+        ctx.record_speculative_rebuild_attempt();
         last_attempted_seq = candidate.received_seq;
         // Preserve each candidate's normal admission per-tx deadline (not clamped under the pass
-        // budget) while checking `pass_deadline` between candidates.
+        // budget) while checking `pass_deadline` between candidates; when a local production slot
+        // is upcoming, also bound the candidate by `production_cutoff` so rebuild never overruns
+        // into the production slot.
+        let normal_deadline = push_trx_hard_deadline(Instant::now(), per_tx_limit_us, None);
+        let hard_deadline = match production_cutoff {
+            Some(cutoff) => normal_deadline.min(cutoff),
+            None => normal_deadline,
+        };
         let rebuild_opts = SpeculativeTrxOptions {
-            hard_deadline: Some(push_trx_hard_deadline(
-                Instant::now(),
-                per_tx_limit_us,
-                None,
-            )),
+            hard_deadline: Some(hard_deadline),
             cancel: cancel.cloned(),
             subjective_billing_lane: candidate.lane,
             skip_subjective_billing: true,
@@ -13786,7 +14261,6 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
                 eviction_epoch: epoch,
                 pending_generation: ctx.speculative_block_generation(),
                 last_seq: last_attempted_seq,
-                end_seq,
                 skipped_transient,
                 applied_any,
             }));
@@ -13802,16 +14276,29 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
             ctx.set_rebuild_backoff(None);
         }
     }
-    Ok(())
+    if more_remaining || block_budget_exhausted {
+        Ok(RebuildOutcome::Incomplete)
+    } else {
+        Ok(RebuildOutcome::Complete)
+    }
 }
 
 /// Runs one bounded speculative pending-block rebuild pass after a canonical block is applied
 /// once the writer is idle, so immediate speculative reads observe surviving pending transactions
 /// without delaying block apply, production, commit, export, or shutdown.
 fn maybe_rebuild_speculative_after_block<H: SpeculativeTrxHost>(ctx: &mut H) {
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            ctx.halt_on_local_fault(&err);
+        }
+        return;
+    }
     if !ctx.keeps_speculative_writes()
         || ctx.has_speculative_block()
         || ctx.has_pending_writer_command()
+        || ctx
+            .production_rebuild_headroom()
+            .is_some_and(|h| h.is_zero())
     {
         return;
     }
@@ -13893,6 +14380,12 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     build_opts: impl FnOnce(Instant) -> SpeculativeTrxOptions,
 ) -> (Result<(TransactionTrace, bool), ChainError>, Duration) {
     ctx.record_tx_intake_activity();
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            ctx.halt_on_local_fault(&err);
+        }
+        return (Err(err), Duration::ZERO);
+    }
     let queues = !read_only && !dry_run;
     let mut expired_during_checks = 0usize;
     let mut precheck_first_auth: Option<antelope_primitives::PermissionLevel> = None;
@@ -14002,6 +14495,7 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
             }
         }
     }
+    let mut rebuild_incomplete = false;
     if ctx.keeps_speculative_writes() {
         let now_sec = ctx.pool_now_sec();
         let expired = expired_during_checks + ctx.trx_pool().prune_expired(now_sec);
@@ -14084,11 +14578,17 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
                         }
                     }
                 }
-                if let Err(err) = rebuild_pending_speculative_block(ctx, cancel) {
-                    if err.is_local_fault() {
-                        ctx.halt_on_local_fault(&err);
+                match rebuild_pending_speculative_block(ctx, cancel) {
+                    Ok(RebuildOutcome::Complete) => {}
+                    Ok(RebuildOutcome::Incomplete) => {
+                        rebuild_incomplete = true;
                     }
-                    return (Err(err), Duration::ZERO);
+                    Err(err) => {
+                        if err.is_local_fault() {
+                            ctx.halt_on_local_fault(&err);
+                        }
+                        return (Err(err), Duration::ZERO);
+                    }
                 }
             }
         } else if epoch_changed {
@@ -14105,8 +14605,29 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     // Arm the caller's execution clock and P2P deadline AFTER any pending-block rebuild so
     // rebuild latency is never charged against P2P deadlines or peer-time accounting.
     let exec_started = Instant::now();
-    let opts = build_opts(exec_started);
+    let mut opts = build_opts(exec_started);
     let mut fallback_rolled_back = false;
+    let must_roll_back_behind_incomplete_rebuild = queues
+        && ctx.keeps_speculative_writes()
+        && (rebuild_incomplete
+            || ctx.rebuild_cursor().is_some()
+            || (!ctx.has_speculative_block()
+                && !ctx.trx_pool().is_empty()
+                && (ctx.has_pending_writer_command()
+                    || ctx.rebuild_pass_budget().is_zero()
+                    || ctx
+                        .production_rebuild_headroom()
+                        .is_some_and(|h| h.is_zero())
+                    || ctx.rebuild_backoff().is_some())));
+    if must_roll_back_behind_incomplete_rebuild {
+        // Whenever the pending-block rebuild did not finish (cursor outstanding, yielded on
+        // budget / priority command / production headroom / cancel, or pending-block budget
+        // exhausted), validate this pushed transaction rolled back and queue it at the tail so it
+        // never overtakes un-replayed older candidates or opens an inconsistent partial pending
+        // block.
+        opts.rollback_only_ignore_pending_block = true;
+        fallback_rolled_back = true;
+    }
     let trace = match ctx.execute_speculative_classified(&packed_trx, pre_recovered.as_ref(), &opts)
     {
         Ok(trace) => trace,
@@ -14215,11 +14736,17 @@ impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
     }
 
     fn has_pending_idle_speculative_rebuild(&self) -> bool {
-        self.speculative_rebuild_pending && self.fatal_error.is_none()
+        self.speculative_rebuild_pending
+            && self.fatal_error.is_none()
+            && !self.production_blocks_speculative_rebuild()
     }
 
     fn maybe_idle_speculative_rebuild(&mut self) {
         if !self.speculative_rebuild_pending || self.fatal_error.is_some() {
+            return;
+        }
+        if self.production_blocks_speculative_rebuild() {
+            self.speculative_rebuild_pending = false;
             return;
         }
         self.speculative_rebuild_pending = false;
@@ -14570,6 +15097,12 @@ fn run_api_job<B: FinalizedBackend, H: ApiQueryHost<B>>(
     envelope: ApiEnvelope<WriterApiJob>,
     window_end: Option<Instant>,
 ) {
+    if let Err(err) = host.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            host.halt_on_local_fault(&err);
+        }
+        return;
+    }
     let ApiEnvelope {
         job,
         deadline,
@@ -17588,6 +18121,25 @@ impl HaProductionFloor {
         }
     }
 
+    /// Read-only check matching [`Self::allows`] without advancing `self.epoch`, used when
+    /// evaluating whether `target_slot` lies inside an active local production window.
+    fn would_allow(
+        &self,
+        epoch: u64,
+        target_slot: BlockSlot,
+        now_us: i64,
+        timing: &TimingSpec,
+    ) -> bool {
+        if epoch == self.epoch {
+            target_slot > self.min_slot
+        } else {
+            let horizon_ms = self.lease_ttl_ms.saturating_add(timing.block_interval_ms);
+            let horizon_us = i64::try_from(horizon_ms.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let prospective_min_slot = unix_us_to_slot(now_us.saturating_add(horizon_us), timing);
+            target_slot > prospective_min_slot
+        }
+    }
+
     /// Whether wall-clock production may sign `target_slot` under lease `epoch` at `now_us`.
     fn allows(
         &mut self,
@@ -18070,6 +18622,12 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         maybe_resolve_deferred_fork_switch(ctx);
         ensure_writer_not_halted(ctx)?;
     }
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
     if ctx.paused || ctx.producer_names.is_empty() || !ctx.ha_gate.is_signing_allowed_now() {
         if ctx.paused && explicit_slot.is_none() && !ctx.producer_names.is_empty() {
             publish_production_gate(ctx, Some("paused"));
@@ -18216,34 +18774,48 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
     let additional_features = ctx.scheduled_features.clone();
     let prev_id = head.block_id;
+    // Abort any open speculative pending block through the single canonical abort owner BEFORE
+    // canonical block production so nothing speculative reaches a produced block except by
+    // re-execution from `PendingTrxPool` in canonical FIFO order.
+    if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(ctx) {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
     // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
     // (PRR-067): production can outlive the lease that was valid when it started. The core
     // signs before it commits the block, so a refusal leaves the chain state untouched.
-    let gated_signer = HaGatedBlockSigner::new(ctx.key_store.as_ref(), &ctx.ha_gate);
-    let block_signer: &dyn antelope_crypto::BlockSigner = if ctx.ha_gate.is_managed() {
-        &gated_signer
-    } else {
-        ctx.key_store.as_ref()
+    let (produce_res, ha_refused) = {
+        let gated_signer = HaGatedBlockSigner::new(ctx.key_store.as_ref(), &ctx.ha_gate);
+        let block_signer: &dyn antelope_crypto::BlockSigner = if ctx.ha_gate.is_managed() {
+            &gated_signer
+        } else {
+            ctx.key_store.as_ref()
+        };
+        let res = ctx.ctrl.produce_block_with_pre_recovered_and_lanes(
+            ProduceBlockRequest {
+                slot: target_slot,
+                expected_producer: Some(scheduled),
+                qc: qc.clone(),
+                qc_proof: qc_proof.clone(),
+                candidate_transactions: candidates,
+                additional_protocol_feature_activations: additional_features.clone(),
+                max_block_cpu_budget_us,
+                max_transaction_time_us,
+                production_deadline,
+            },
+            &pre_recovered_txs,
+            &candidate_lanes,
+            block_signer,
+            None,
+        );
+        (res, gated_signer.refused())
     };
-    let produced = match ctx.ctrl.produce_block_with_pre_recovered_and_lanes(
-        ProduceBlockRequest {
-            slot: target_slot,
-            expected_producer: Some(scheduled),
-            qc: qc.clone(),
-            qc_proof: qc_proof.clone(),
-            candidate_transactions: candidates,
-            additional_protocol_feature_activations: additional_features.clone(),
-            max_block_cpu_budget_us,
-            max_transaction_time_us,
-            production_deadline,
-        },
-        &pre_recovered_txs,
-        &candidate_lanes,
-        block_signer,
-        None,
-    ) {
+    let produced = match produce_res {
         Ok(produced) => produced,
-        Err(err) if gated_signer.refused() => {
+        Err(err) if ha_refused => {
+            ctx.abort_and_sync_speculative_on_pause_or_demotion();
             tracing::info!(
                 target: "ha_mesh",
                 slot = target_slot.as_u32(),
@@ -18358,6 +18930,13 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         complete_ha_handoff(ctx, target_id, min_quiet_seconds);
     }
 
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
+
     Ok(Some(produced))
 }
 
@@ -18408,6 +18987,7 @@ fn pause_for_drain<B: FinalizedBackend>(
         ctx.paused = true;
         ctx.drain_paused.production = true;
     }
+    ctx.abort_and_sync_speculative_on_pause_or_demotion();
     if !ctx.finalizer_paused {
         ctx.drain_paused.voting = true;
     }
@@ -18420,6 +19000,11 @@ fn undo_drain_pauses<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> DrainOw
     let owned = std::mem::take(&mut ctx.drain_paused);
     if owned.production {
         ctx.paused = false;
+        if let Err(err) = ctx.sync_speculative_write_mode()
+            && err.is_local_fault()
+        {
+            let _ = mark_writer_fatal(ctx, err.into());
+        }
     }
     if owned.voting {
         resume_local_finalizer_voting(ctx);
@@ -18506,6 +19091,7 @@ fn complete_ha_handoff<B: FinalizedBackend>(
     // must no longer resume them.
     ctx.drain_paused = DrainOwnedPauses::default();
     ctx.paused = true;
+    ctx.abort_and_sync_speculative_on_pause_or_demotion();
     let pause = pause_local_finalizer_voting(ctx);
     match signal_ha_handoff_ready(
         pause,
@@ -31697,6 +32283,17 @@ mod drain_handoff_wiring_tests {
         }
 
         pub(in crate::node_runtime) fn build(tmp_dir: &Path) -> Fixture {
+            build_with_options(tmp_dir, &["proda"], 100, false, "prr069-drain-v8.bin")
+        }
+
+        pub(in crate::node_runtime) fn build_with_options(
+            tmp_dir: &Path,
+            producer_names: &[&str],
+            min_transaction_cpu_usage: u32,
+            allow_deferred: bool,
+            snapshot_filename: &str,
+        ) -> Fixture {
+            assert!(!producer_names.is_empty(), "at least one producer required");
             let spec = ChainSpec {
                 network: NetworkSpec {
                     name: "prr069-drain-testnet".to_owned(),
@@ -31715,7 +32312,11 @@ mod drain_handoff_wiring_tests {
                 extensions: ForkExtensions::default(),
             };
             let genesis_slot = BlockSlot::new(1_000);
-            let producer: Name = "proda".parse().expect("producer name");
+            let parsed_producers: Vec<Name> = producer_names
+                .iter()
+                .map(|s| s.parse().expect("producer name"))
+                .collect();
+            let producer = parsed_producers[0];
             let prod_sk = PrivateKey::from_k1_bytes(scalar(0x69)).expect("producer key");
             let fin_sk = BlsSecretKey::from_seed(b"antelope-prr069-drain-finalizer-seed-padding")
                 .expect("finalizer key");
@@ -31732,16 +32333,19 @@ mod drain_handoff_wiring_tests {
                 proposal_time: genesis_slot,
                 proposer_schedule: ProducerAuthoritySchedule {
                     version: 1,
-                    producers: vec![ProducerAuthority {
-                        producer_name: producer,
-                        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
-                            threshold: 1,
-                            keys: vec![KeyWeight {
-                                key: prod_sk.public_key(),
-                                weight: 1,
-                            }],
-                        }),
-                    }],
+                    producers: parsed_producers
+                        .iter()
+                        .map(|&name| ProducerAuthority {
+                            producer_name: name,
+                            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                                threshold: 1,
+                                keys: vec![KeyWeight {
+                                    key: prod_sk.public_key(),
+                                    weight: 1,
+                                }],
+                            }),
+                        })
+                        .collect(),
                 },
             };
 
@@ -31772,6 +32376,14 @@ mod drain_handoff_wiring_tests {
             let genesis_id = header.block_id().expect("genesis id");
             let activated: BTreeSet<Checksum256> = ProtocolFeature::ALL
                 .iter()
+                .filter(|f| {
+                    !allow_deferred
+                        || !matches!(
+                            f,
+                            ProtocolFeature::DisableDeferredTrxsStage1
+                                | ProtocolFeature::DisableDeferredTrxsStage2
+                        )
+                })
                 .map(|f| f.default_digest())
                 .collect();
             let bootstrap = SavannaBootstrapState {
@@ -31820,7 +32432,7 @@ mod drain_handoff_wiring_tests {
                     max_block_cpu_usage: 200_000,
                     target_block_cpu_usage_pct: 1_000,
                     max_transaction_cpu_usage: 150_000,
-                    min_transaction_cpu_usage: 100,
+                    min_transaction_cpu_usage,
                     max_transaction_lifetime: 3_600,
                     deferred_trx_expiration_window: 600,
                     max_transaction_delay: 3_888_000,
@@ -31882,11 +32494,14 @@ mod drain_handoff_wiring_tests {
             .expect("resource limits state");
             blk.record_block_summary(GENESIS_BLOCK_NUM, *genesis_id.as_bytes())
                 .expect("block summary");
-            for (acct, flags) in [
+            let mut accounts_to_seed = vec![
                 (EOSIO_ACCOUNT, ACCOUNT_FLAG_PRIVILEGED),
                 (well_known_name("eosio.prods"), 0),
-                (producer, 0),
-            ] {
+            ];
+            for &p in &parsed_producers {
+                accounts_to_seed.push((p, 0));
+            }
+            for (acct, flags) in accounts_to_seed {
                 blk.put_account(&AccountRow {
                     name: acct.as_u64(),
                     creation_date: genesis_slot.as_u32(),
@@ -31961,7 +32576,7 @@ mod drain_handoff_wiring_tests {
             ctrl.state_mut()
                 .set_block_state_raw(raw_bs)
                 .expect("set block state");
-            let snapshot_path = tmp_dir.join("prr069-drain-v8.bin");
+            let snapshot_path = tmp_dir.join(snapshot_filename);
             ctrl.state()
                 .export_to_v8_snapshot_file(&snapshot_path)
                 .expect("export fixture snapshot");
@@ -34978,7 +35593,10 @@ mod issue_235_savanna_node_pool_tests {
         assert_eq!(s_a2, 200, "pass 2 must preserve pass 1 prefix speca");
         assert_eq!(s_b2, 200, "pass 2 must advance cursor to specb");
         assert_ne!(s_c2, 200, "1ns pass budget must yield before specc");
-        assert_eq!(s_y2, 200, "pushed tx specy must apply");
+        assert_ne!(
+            s_y2, 200,
+            "pushed tx specy must run rolled back while rebuild cursor is outstanding so it cannot overtake specc"
+        );
 
         // Restore normal budget, apply final block, verify all surviving txs rebuild cleanly and
         // canonical v8 snapshot SHA-256 stays bit-for-bit identical to the quiet follower.
@@ -35018,6 +35636,2128 @@ mod issue_235_savanna_node_pool_tests {
         );
 
         for node in [prod_head, prod_side, spec_node, quiet_node] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod speculative_production_window_tests {
+    use super::drain_handoff_wiring_tests::producing_fixture;
+    use super::*;
+    use crate::ha_mesh::ManualClock;
+    use antelope_crypto::PrivateKey;
+    use antelope_primitives::{
+        CompressionType, KeyWeight, PermissionLevel, SignedTransaction, TransactionHeader,
+        VarUint32,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+    use std::sync::atomic::AtomicI64;
+    use tempfile::TempDir;
+
+    async fn post_chain_api(
+        client: &reqwest::Client,
+        base: &str,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        let resp = client
+            .post(format!("{base}/{endpoint}"))
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        let parsed = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => serde_json::Value::String(text),
+        };
+        Ok((status, parsed))
+    }
+
+    fn packed_json(packed: &PackedTransaction) -> Result<serde_json::Value> {
+        let signatures = packed
+            .signatures
+            .iter()
+            .map(|sig| crate::http_api::format_wire_signature(sig).map_err(|e| anyhow!("{e:?}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "signatures": signatures,
+            "compression": "none",
+            "packed_context_free_data": "",
+            "packed_trx": hex::encode(&packed.packed_trx),
+        }))
+    }
+
+    fn make_runtime_cfg(
+        dir: PathBuf,
+        fx: &producing_fixture::Fixture,
+        with_http: bool,
+    ) -> NodeRuntimeConfig {
+        NodeRuntimeConfig {
+            chain_id: fx.spec.network.chain_id,
+            spec: fx.spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some(fx.snapshot_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir: dir.clone(),
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
+            http_listen: with_http.then_some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            ship_listen: None,
+            ship_dir: None,
+            monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
+            finality_data_history: false,
+            ship_retain_blocks: 0,
+            snapshot_dir: Some(dir.join("snapshots")),
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
+            vote_threads: 0,
+        }
+    }
+
+    fn sign_newaccount_trx(
+        fx: &producing_fixture::Fixture,
+        sk: &PrivateKey,
+        head: &HeadState,
+        creator: &str,
+        new_acct: &str,
+        exp_offset_sec: i64,
+    ) -> Result<PackedTransaction> {
+        let creator_name = Name::from_str(creator)?;
+        let auth = antelope_chain::Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: sk.public_key(),
+                weight: 1,
+            }],
+            accounts: Vec::new(),
+            waits: Vec::new(),
+        };
+        let mut data = creator_name.to_fc_bytes()?;
+        data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+        data.extend(auth.to_fc_bytes()?);
+        data.extend(auth.to_fc_bytes()?);
+        let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+        let ref_prefix = u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: (head_time_sec + exp_offset_sec) as u32,
+                ref_block_num: (head.block_num & 0xffff) as u16,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str("eosio")?,
+                name: Name::from_str("newaccount")?,
+                authorization: vec![PermissionLevel {
+                    actor: creator_name,
+                    permission: Name::from_str("active")?,
+                }],
+                data,
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+        let sig = sk.sign_digest(&digest)?;
+        Ok(PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )?)
+    }
+
+    fn fixture_private_key(fx: &producing_fixture::Fixture) -> Result<PrivateKey> {
+        let pvt_str = fx
+            .signature_provider
+            .split_once("=KEY:")
+            .context("fixture key")?
+            .1;
+        PrivateKey::parse_str(pvt_str).map_err(|e| anyhow!("{e:?}"))
+    }
+
+    fn make_atomic_clock(initial_us: i64) -> (Arc<AtomicI64>, WallClock) {
+        let now = Arc::new(AtomicI64::new(initial_us));
+        let reader = Arc::clone(&now);
+        let clock: WallClock = Arc::new(move || reader.load(Ordering::SeqCst));
+        (now, clock)
+    }
+
+    /// Producing a block with kept pending writes active inside the production window (in either
+    /// default `read_mode = "head"` or opt-in `read_mode = "speculative"`) MUST abort the open
+    /// pending block first and re-execute the pending transaction pool in canonical FIFO order,
+    /// yielding a byte-identical signed block (exact bytes, transaction order, receipts, block ID,
+    /// action Merkle root, and post-production v8 snapshot SHA-256) compared to producing from
+    /// the exact same pool with kept pending writes OFF.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_byte_identical_produced_block() -> Result<()> {
+        let tmp = TempDir::new()?;
+        // Use a 10 ms `min_transaction_cpu_usage` floor so native `newaccount` receipt CPU is
+        // completely deterministic across loaded CI hosts.
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda"],
+            10_000,
+            false,
+            "prod-window-byte-eq-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let target_slot = BlockSlot::new(1_001);
+        let start_1001_us = production_round_block_start_time_us(&timing, effort_us, target_slot)?;
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let (clock_head_us, clock_head) = make_atomic_clock(boot_us);
+        let (clock_spec_us, clock_spec) = make_atomic_clock(boot_us);
+
+        let prod_head_active = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-head-active"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prod_spec_active = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-spec-active"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Speculative,
+                wall_clock: clock_spec,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prod_off = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-off"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Advance active producers into slot 1001's production window (200 ms before start time,
+        // so the background production loop stays parked in WaitUntil while kept writes are ON).
+        clock_head_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+        clock_spec_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+
+        let head0 = prod_head_active.head_state().await?;
+        let tx0 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "alpha", 60)?;
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "dave", 60)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "dave", "erin", 60)?;
+
+        let client = reqwest::Client::new();
+        let head_base = format!(
+            "http://{}/v1/chain",
+            prod_head_active.http_local_addr().unwrap()
+        );
+        let spec_base = format!(
+            "http://{}/v1/chain",
+            prod_spec_active.http_local_addr().unwrap()
+        );
+
+        for (label, base) in [("head-active", &head_base), ("spec-active", &spec_base)] {
+            for (tx_name, tx) in [("tx0", &tx0), ("tx1", &tx1), ("tx2", &tx2)] {
+                let (status, body) =
+                    post_chain_api(&client, base, "send_transaction", packed_json(tx)?).await?;
+                assert_eq!(status, 202, "{label} {tx_name} failed: {body}");
+            }
+        }
+
+        let probe_head = prod_head_active.speculative_state_probe_for_test().await?;
+        assert!(probe_head.in_active_production_window);
+        assert!(probe_head.keeps_speculative_writes);
+        assert!(probe_head.has_speculative_block);
+        assert_eq!(probe_head.undo_depth, 1);
+
+        let probe_spec = prod_spec_active.speculative_state_probe_for_test().await?;
+        assert!(probe_spec.in_active_production_window);
+        assert!(probe_spec.keeps_speculative_writes);
+        assert!(probe_spec.has_speculative_block);
+        assert_eq!(probe_spec.undo_depth, 1);
+
+        // Mode-OFF producer receives the exact same pending pool without opening a pending block.
+        let seeded = prod_off
+            .seed_mempool_for_test(vec![tx0.clone(), tx1.clone(), tx2.clone()])
+            .await?;
+        assert_eq!(seeded, 3);
+        let probe_off = prod_off.speculative_state_probe_for_test().await?;
+        assert!(!probe_off.keeps_speculative_writes);
+        assert!(!probe_off.has_speculative_block);
+        assert_eq!(probe_off.undo_depth, 0);
+
+        let blk_head = prod_head_active
+            .produce_block_for_slot(Some(target_slot))
+            .await?
+            .context("prod_head_active must produce slot 1001")?;
+        let blk_spec = prod_spec_active
+            .produce_block_for_slot(Some(target_slot))
+            .await?
+            .context("prod_spec_active must produce slot 1001")?;
+        let blk_off = prod_off
+            .produce_block_for_slot(Some(target_slot))
+            .await?
+            .context("prod_off must produce slot 1001")?;
+
+        assert_eq!(blk_off.signed_block.transactions.len(), 3);
+        assert_eq!(
+            blk_head.signed_block.transactions, blk_off.signed_block.transactions,
+            "active-window head producer must pack identical tx order and receipts"
+        );
+        assert_eq!(
+            blk_spec.signed_block.transactions, blk_off.signed_block.transactions,
+            "active-window speculative producer must pack identical tx order and receipts"
+        );
+        assert_eq!(
+            blk_head.detailed.outcome.block_id,
+            blk_off.detailed.outcome.block_id
+        );
+        assert_eq!(
+            blk_head.detailed.outcome.action_mroot,
+            blk_off.detailed.outcome.action_mroot
+        );
+        assert_eq!(
+            blk_head.raw_signed_block, blk_off.raw_signed_block,
+            "active-window head producer must emit byte-identical signed block"
+        );
+        assert_eq!(
+            blk_spec.raw_signed_block, blk_off.raw_signed_block,
+            "active-window speculative producer must emit byte-identical signed block"
+        );
+
+        for (label, node) in [
+            ("head-active", &prod_head_active),
+            ("spec-active", &prod_spec_active),
+            ("off", &prod_off),
+        ] {
+            let post = node.speculative_state_probe_for_test().await?;
+            assert!(
+                !post.has_speculative_block,
+                "{label} must have no open pending block immediately after producing"
+            );
+            assert_eq!(post.undo_depth, 0, "{label} undo_depth must be 0");
+        }
+
+        let snap_head = prod_head_active
+            .export_snapshot_now(Some(tmp.path().join("byte_eq_head.bin")))
+            .await?;
+        let snap_spec = prod_spec_active
+            .export_snapshot_now(Some(tmp.path().join("byte_eq_spec.bin")))
+            .await?;
+        let snap_off = prod_off
+            .export_snapshot_now(Some(tmp.path().join("byte_eq_off.bin")))
+            .await?;
+        assert_eq!(snap_head.uncompressed_sha256, snap_off.uncompressed_sha256);
+        assert_eq!(snap_spec.uncompressed_sha256, snap_off.uncompressed_sha256);
+
+        for node in [prod_head_active, prod_spec_active, prod_off] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Production-deadline-first: neither a push-triggered rebuild due right at the start of the
+    /// production window nor an idle post-block rebuild armed right before a production slot may
+    /// execute rebuild candidates ahead of the scheduled production slot. Production fires on
+    /// time with zero rebuild attempts ahead of the slot and packs the full pool canonically.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_deadline_first_skips_push_and_idle_rebuilds_ahead_of_slot()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        // Two-producer schedule: `prodb` owns slots 996..=1007, `proda` owns slots 1008..=1019.
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda", "prodb"],
+            100,
+            false,
+            "prod-deadline-first-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let slot_1007 = BlockSlot::new(1_007);
+        let slot_1008 = BlockSlot::new(1_008);
+        let slot_1009 = BlockSlot::new(1_009);
+        let start_1008_us = production_round_block_start_time_us(&timing, effort_us, slot_1008)?;
+        let start_1009_us = production_round_block_start_time_us(&timing, effort_us, slot_1009)?;
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let prodb_helper = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prodb-helper"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("prodb")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        let blk_1007 = prodb_helper
+            .produce_block_for_slot(Some(slot_1007))
+            .await?
+            .context("prodb must produce slot 1007")?;
+
+        // 1. Push-triggered rebuild due right before slot 1008 on a `head`-mode producer.
+        let (clock_head_us, clock_head) = make_atomic_clock(boot_us);
+        let proda_head = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("proda-head-deadline"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("proda")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        proda_head
+            .apply_raw_block(blk_1007.raw_signed_block.clone())
+            .await?;
+
+        let head_1007 = proda_head.head_state().await?;
+        let mut seeded_trxs = Vec::new();
+        for i in 0..16u32 {
+            let acct = format!("pda{}", (b'a' + (i as u8)) as char);
+            seeded_trxs.push(sign_newaccount_trx(
+                &fx, &sk, &head_1007, "eosio", &acct, 60,
+            )?);
+        }
+        assert_eq!(
+            proda_head
+                .seed_mempool_for_test(seeded_trxs.clone())
+                .await?,
+            16
+        );
+
+        // Move clock to 10 ms before slot 1008's start (inside PRODUCTION_REBUILD_GUARD_US).
+        clock_head_us.store(start_1008_us - 10_000, Ordering::SeqCst);
+
+        let client = reqwest::Client::new();
+        let head_base = format!("http://{}/v1/chain", proda_head.http_local_addr().unwrap());
+        let extra_tx = sign_newaccount_trx(&fx, &sk, &head_1007, "eosio", "pdextra", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &head_base,
+            "send_transaction",
+            packed_json(&extra_tx)?,
+        )
+        .await?;
+        assert_eq!(
+            status, 202,
+            "extra_tx must still validate and queue: {body}"
+        );
+
+        let probe_before_prod = proda_head.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            probe_before_prod.speculative_rebuild_attempts, 0,
+            "push-triggered rebuild must not run ahead of an imminent production slot"
+        );
+        assert!(
+            !probe_before_prod.has_speculative_block,
+            "must not open a partial pending block missing skipped pool predecessors"
+        );
+        assert_eq!(probe_before_prod.undo_depth, 0);
+
+        // Fire slot 1008 right at its scheduled start time and verify it produces on time.
+        clock_head_us.store(start_1008_us, Ordering::SeqCst);
+        let prod_started = Instant::now();
+        let produced_1008 = loop {
+            let head = proda_head.head_state().await?;
+            if head.slot >= slot_1008 {
+                break head;
+            }
+            assert!(
+                prod_started.elapsed() < Duration::from_secs(2),
+                "timed out waiting for scheduled slot 1008 production"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(produced_1008.slot, slot_1008);
+        let probe_after_prod = proda_head.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            probe_after_prod.produced_blocks_past_deadline_total, 0,
+            "scheduled slot 1008 must not be delayed past its deadline"
+        );
+        assert_eq!(probe_after_prod.speculative_rebuild_attempts, 0);
+        assert_eq!(probe_after_prod.undo_depth, 0);
+        let (status, _) = post_chain_api(
+            &client,
+            &head_base,
+            "get_account",
+            serde_json::json!({ "account_name": "pdextra" }),
+        )
+        .await?;
+        assert_eq!(
+            status, 200,
+            "extra_tx must be canonically included in slot 1008"
+        );
+
+        // 2. Idle post-block rebuild on a `read_mode = "speculative"` producer must ALSO be
+        //    skipped when a local production slot is imminent/due (both when armed right before
+        //    the slot AND when armed earlier and the clock enters the guard window before idle).
+        let (clock_spec_us, clock_spec) = make_atomic_clock(boot_us);
+        let proda_spec = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("proda-spec-deadline"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("proda")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Speculative,
+                wall_clock: clock_spec,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        assert_eq!(proda_spec.seed_mempool_for_test(seeded_trxs).await?, 16);
+
+        // Hold the writer deterministically via `BlockForTest` while queuing `ApplyRawBlock` at
+        // T - 200ms, then advance the manual clock to T - 10ms (imminent!) before releasing so
+        // idle rebuild sees the 50 ms guard with zero wall-clock sleeps.
+        clock_spec_us.store(start_1008_us - 200_000, Ordering::SeqCst);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (hold_tx, hold_rx) = std_mpsc::channel::<()>();
+        proda_spec
+            .writer
+            .send_cmd_async(WriterCommand::BlockForTest {
+                entered: entered_tx,
+                release: hold_rx,
+            })
+            .await?;
+        entered_rx.await.context("writer entered BlockForTest")?;
+        let apply_fut = {
+            let raw = blk_1007.raw_signed_block.clone();
+            let writer = proda_spec.writer.clone();
+            tokio::spawn(async move { writer.apply_raw_block(raw).await })
+        };
+        clock_spec_us.store(start_1008_us - 10_000, Ordering::SeqCst);
+        drop(hold_tx);
+        apply_fut.await??;
+        // Round-trip a benign command so any idle turn in `ApiSchedule::next_command` has run.
+        let _ = proda_spec.head_state().await?;
+
+        let spec_probe = proda_spec.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            spec_probe.speculative_rebuild_attempts, 0,
+            "idle post-block rebuild must not execute ahead of an imminent production slot"
+        );
+        assert!(!spec_probe.has_speculative_block);
+        assert_eq!(spec_probe.undo_depth, 0);
+
+        // Advance to slot 1008 start time: production fires on time with zero past-deadline blocks.
+        clock_spec_us.store(start_1008_us, Ordering::SeqCst);
+        let started_spec = Instant::now();
+        loop {
+            if proda_spec.head_state().await?.slot >= slot_1008 {
+                break;
+            }
+            assert!(
+                started_spec.elapsed() < Duration::from_secs(2),
+                "timed out waiting for speculative producer slot 1008"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            proda_spec
+                .speculative_state_probe_for_test()
+                .await?
+                .produced_blocks_past_deadline_total,
+            0
+        );
+
+        // Verify that well outside the 50 ms guard (200 ms before slot 1009), kept writes and
+        // dependent pushes DO succeed cleanly inside the production window.
+        clock_spec_us.store(start_1009_us - 200_000, Ordering::SeqCst);
+        let head_1008 = proda_spec.head_state().await?;
+        let spec_base = format!("http://{}/v1/chain", proda_spec.http_local_addr().unwrap());
+        let dep1 = sign_newaccount_trx(&fx, &sk, &head_1008, "eosio", "pddepa", 60)?;
+        let dep2 = sign_newaccount_trx(&fx, &sk, &head_1008, "pddepa", "pddepb", 60)?;
+        let (s1, b1) =
+            post_chain_api(&client, &spec_base, "send_transaction", packed_json(&dep1)?).await?;
+        assert_eq!(s1, 202, "{b1}");
+        let (s2, b2) =
+            post_chain_api(&client, &spec_base, "send_transaction", packed_json(&dep2)?).await?;
+        assert_eq!(s2, 202, "{b2}");
+
+        for node in [prodb_helper, proda_head, proda_spec] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Standby / HA handoff, monotonic lease expiry, and operator pause with an open speculative
+    /// pending block MUST immediately abort the pending block, restore `undo_depth == 0`, leak
+    /// zero speculative writes to subsequent reads, and roll back subsequent pushes cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_ha_standby_demotion_lease_expiry_and_pause_abort_immediately()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+
+        let node = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("ha-prod"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                enable_producer_api: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let ha_clock = Arc::new(ManualClock::new(1_000));
+        let ha_gate = HaSigningGate::new_managed_standby_with_clock(
+            Arc::clone(&ha_clock) as Arc<dyn crate::ha_mesh::HaClock>
+        );
+        node.install_ha_gate_for_test(ha_gate.clone(), 0).await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+        let head0 = node.head_state().await?;
+
+        // 1. Standby HA node in default `head` mode: kept writes OFF, dependent tx2 rejected.
+        let start_1002_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_002))?;
+        clock_us.store(start_1002_us - 200_000, Ordering::SeqCst);
+        let probe_standby = node.speculative_state_probe_for_test().await?;
+        assert!(!probe_standby.in_active_production_window);
+        assert!(!probe_standby.keeps_speculative_writes);
+        assert!(!probe_standby.has_speculative_block);
+        assert_eq!(probe_standby.undo_depth, 0);
+
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "standa", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "standa", "standb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "standa" }),
+        )
+        .await?;
+        assert_ne!(
+            s, 200,
+            "standby producer must not expose speculative writes"
+        );
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(s, 202, "standby producer must reject dependent tx2: {b}");
+
+        // 2. Promote to HA active leader (epoch 1), pass the epoch-1 HA production floor, and
+        //    open a speculative pending block inside the active production window.
+        let floor_latch_us = timing.slot_to_timestamp_us(BlockSlot::new(1_000))?;
+        clock_us.store(floor_latch_us, Ordering::SeqCst);
+        ha_gate.grant_lease(1, 10_000);
+        node.ha_apply_role_for_test(true, "promoted to active".to_owned())
+            .await?;
+        // Latch HA floor for epoch 1 at T(1000) -> min_slot = 1001, then produce slot 1002 so
+        // head_slot = 1002 and pending_slot = 1003 (> min_slot) sits parked in WaitUntil.
+        let _ = node.produce_block_for_slot(None).await?;
+        let blk_1002 = node
+            .produce_block_for_slot(Some(BlockSlot::new(1_002)))
+            .await?
+            .context("active HA producer must produce slot 1002")?;
+        assert_eq!(blk_1002.detailed.outcome.slot, BlockSlot::new(1_002));
+        let start_1003_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_003))?;
+        clock_us.store(start_1003_us - 200_000, Ordering::SeqCst);
+        let head_1002 = node.head_state().await?;
+
+        let tx3 = sign_newaccount_trx(&fx, &sk, &head_1002, "eosio", "actva", 120)?;
+        let tx4 = sign_newaccount_trx(&fx, &sk, &head_1002, "actva", "actvb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx3)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open = node.speculative_state_probe_for_test().await?;
+        assert!(probe_open.in_active_production_window);
+        assert!(probe_open.keeps_speculative_writes);
+        assert!(probe_open.has_speculative_block);
+        assert_eq!(probe_open.undo_depth, 1);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "actva" }),
+        )
+        .await?;
+        assert_eq!(s, 200);
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_eq!(s, 202, "active HA producer must accept dependent tx4: {b}");
+
+        // 3. HA demotion to standby while pending block is open -> IMMEDIATE abort.
+        ha_gate.revoke();
+        node.ha_apply_role_for_test(false, "demoted to standby".to_owned())
+            .await?;
+        let probe_demoted = node.speculative_state_probe_for_test().await?;
+        assert!(
+            !probe_demoted.has_speculative_block,
+            "HA demotion must immediately abort open pending block"
+        );
+        assert_eq!(probe_demoted.undo_depth, 0);
+        assert!(!probe_demoted.keeps_speculative_writes);
+        assert!(!probe_demoted.in_active_production_window);
+
+        for acct in ["actva", "actvb"] {
+            let (s, _) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_ne!(s, 200, "demoted standby must leak zero writes for {acct}");
+        }
+        let tx5 = sign_newaccount_trx(&fx, &sk, &head_1002, "eosio", "demota", 120)?;
+        let tx6 = sign_newaccount_trx(&fx, &sk, &head_1002, "demota", "demotb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx5)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx6)?).await?;
+        assert_ne!(s, 202, "demoted standby must reject dependent tx6: {b}");
+
+        // 4. Monotonic HA lease expiry WITHOUT `HaApplyRole` -> immediate abort before next read.
+        clock_us.store(
+            timing.slot_to_timestamp_us(BlockSlot::new(1_002))?,
+            Ordering::SeqCst,
+        );
+        ha_gate.grant_lease(2, 20_000);
+        node.ha_apply_role_for_test(true, "re-promoted epoch 2".to_owned())
+            .await?;
+        // Latch HA floor for epoch 2 at T(1002) -> min_slot = 1003, then produce slot 1004 so
+        // head_slot = 1004 and pending_slot = 1005 (> min_slot) sits parked in WaitUntil.
+        let _ = node.produce_block_for_slot(None).await?;
+        let blk_1004 = node
+            .produce_block_for_slot(Some(BlockSlot::new(1_004)))
+            .await?
+            .context("re-promoted HA producer must produce slot 1004")?;
+        assert_eq!(blk_1004.detailed.outcome.slot, BlockSlot::new(1_004));
+        let start_1005_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_005))?;
+        clock_us.store(start_1005_us - 200_000, Ordering::SeqCst);
+        let head_1004 = node.head_state().await?;
+
+        let tx7 = sign_newaccount_trx(&fx, &sk, &head_1004, "eosio", "leasea", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx7)?).await?;
+        assert_eq!(s, 202, "{b}");
+        assert!(
+            node.speculative_state_probe_for_test()
+                .await?
+                .has_speculative_block
+        );
+
+        // Expire the monotonic lease without delivering HaApplyRole.
+        ha_clock.set(25_000);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "leasea" }),
+        )
+        .await?;
+        assert_ne!(
+            s, 200,
+            "expired HA lease must abort pending block before serving reads"
+        );
+        let probe_expired = node.speculative_state_probe_for_test().await?;
+        assert!(!probe_expired.has_speculative_block);
+        assert_eq!(probe_expired.undo_depth, 0);
+        assert!(!probe_expired.keeps_speculative_writes);
+
+        // 5. Operator pause with open pending block -> immediate abort, then clean resume.
+        ha_gate.grant_lease(2, 50_000);
+        let tx8 = sign_newaccount_trx(&fx, &sk, &head_1004, "eosio", "pausa", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx8)?).await?;
+        assert_eq!(s, 202, "{b}");
+        assert!(
+            node.speculative_state_probe_for_test()
+                .await?
+                .has_speculative_block
+        );
+
+        node.pause_production().await?;
+        let probe_paused = node.speculative_state_probe_for_test().await?;
+        assert!(!probe_paused.has_speculative_block);
+        assert_eq!(probe_paused.undo_depth, 0);
+        assert!(!probe_paused.keeps_speculative_writes);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "pausa" }),
+        )
+        .await?;
+        assert_ne!(s, 200, "paused producer must not leak pending writes");
+        let tx9 = sign_newaccount_trx(&fx, &sk, &head_1004, "pausa", "pausb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx9)?).await?;
+        assert_ne!(s, 202, "paused producer must reject dependent tx9: {b}");
+
+        node.resume_production().await?;
+        let tx10 = sign_newaccount_trx(&fx, &sk, &head_1004, "eosio", "resuma", 120)?;
+        let tx11 = sign_newaccount_trx(&fx, &sk, &head_1004, "resuma", "resumb", 120)?;
+        let (s, b) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx10)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx11)?).await?;
+        assert_eq!(
+            s, 202,
+            "resumed producer in window must accept dependent tx11: {b}"
+        );
+
+        node.shutdown();
+        node.wait_stopped().await?;
+        Ok(())
+    }
+
+    /// Two-producer schedule gating in default `read_mode = "head"`: kept pending writes are OFF
+    /// while another producer owns the schedule, activate cleanly upon entering the local
+    /// producer's window (accepting dependent transactions), and abort immediately upon leaving
+    /// the local production window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_two_producer_schedule_gating() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda", "prodb"],
+            100,
+            false,
+            "prod-two-bp-window-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+
+        let proda = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("proda-2bp"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("proda")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prodb = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prodb-2bp"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("prodb")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", proda.http_local_addr().unwrap());
+
+        // 1. Outside proda's window (`prodb` owns slots 996..=1007): dependent tx2 rejected.
+        clock_us.store(
+            timing.slot_to_timestamp_us(BlockSlot::new(1_000))? + 100_000,
+            Ordering::SeqCst,
+        );
+        let head0 = proda.head_state().await?;
+        let probe_out = proda.speculative_state_probe_for_test().await?;
+        assert!(!probe_out.in_active_production_window);
+        assert!(!probe_out.keeps_speculative_writes);
+        assert!(!probe_out.has_speculative_block);
+        assert_eq!(probe_out.undo_depth, 0);
+
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "outa", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "outa", "outb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "outa" }),
+        )
+        .await?;
+        assert_ne!(s, 200, "outside production window must roll back tx1");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(
+            s, 202,
+            "outside production window must reject dependent tx2: {b}"
+        );
+
+        // 2. Enter proda's active production window (`prodb` finishes slot 1007 -> pending slot
+        //    1008 belongs to `proda`).
+        let blk_1007 = prodb
+            .produce_block_for_slot(Some(BlockSlot::new(1_007)))
+            .await?
+            .context("prodb must produce slot 1007")?;
+        let start_1008_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_008))?;
+        clock_us.store(start_1008_us - 200_000, Ordering::SeqCst);
+        proda.apply_raw_block(blk_1007.raw_signed_block).await?;
+
+        let head_1007 = proda.head_state().await?;
+        let probe_in = proda.speculative_state_probe_for_test().await?;
+        assert!(probe_in.in_active_production_window);
+        assert!(probe_in.keeps_speculative_writes);
+
+        let tx3 = sign_newaccount_trx(&fx, &sk, &head_1007, "eosio", "inwina", 120)?;
+        let tx4 = sign_newaccount_trx(&fx, &sk, &head_1007, "inwina", "inwinb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx3)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open = proda.speculative_state_probe_for_test().await?;
+        assert!(probe_open.has_speculative_block);
+        assert_eq!(probe_open.undo_depth, 1);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "inwina" }),
+        )
+        .await?;
+        assert_eq!(s, 200);
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_eq!(
+            s, 202,
+            "inside active production window must accept dependent tx4: {b}"
+        );
+
+        // 3. Leave proda's window (clock advances into prodb's next round 1020..=1031):
+        //    pending block is immediately aborted and zero writes leak.
+        clock_us.store(
+            timing.slot_to_timestamp_us(BlockSlot::new(1_019))? + 100_000,
+            Ordering::SeqCst,
+        );
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "inwina" }),
+        )
+        .await?;
+        assert_ne!(
+            s, 200,
+            "leaving production window must abort pending block before serving reads"
+        );
+        let probe_left = proda.speculative_state_probe_for_test().await?;
+        assert!(!probe_left.in_active_production_window);
+        assert!(!probe_left.keeps_speculative_writes);
+        assert!(!probe_left.has_speculative_block);
+        assert_eq!(probe_left.undo_depth, 0);
+
+        let tx5 = sign_newaccount_trx(&fx, &sk, &head_1007, "eosio", "lefta", 120)?;
+        let tx6 = sign_newaccount_trx(&fx, &sk, &head_1007, "lefta", "leftb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx5)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx6)?).await?;
+        assert_ne!(
+            s, 202,
+            "after leaving window must reject dependent tx6: {b}"
+        );
+
+        for node in [proda, prodb] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    fn write_uleb128(mut v: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_sleb128_i64(mut v: i64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && byte & 0x40 == 0) || (v == -1 && byte & 0x40 != 0);
+            out.push(if done { byte } else { byte | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_wasm_section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        write_uleb128(body.len(), out);
+        out.extend_from_slice(body);
+    }
+
+    fn push_i64_const(val: i64, out: &mut Vec<u8>) {
+        out.push(0x42);
+        write_sleb128_i64(val, out);
+    }
+
+    fn push_i32_const(val: i32, out: &mut Vec<u8>) {
+        out.push(0x41);
+        write_sleb128_i64(i64::from(val), out);
+    }
+
+    /// Minimal self-contained WASM contract used by the hostile-pool and push-in-flight tests:
+    /// - `store`: stores an 8-byte row at primary key 1 paid by `eosio`.
+    /// - `repay`: finds row 1 (asserting `itr >= 0`), updates it to 16 bytes, and changes its
+    ///   RAM payer from `eosio` to `dave`.
+    /// - `sched`: notifies `erin` via `require_recipient` and schedules a deferred transaction
+    ///   whose serialized `Transaction` bytes are carried in the action data (`payer = eosio`,
+    ///   `sender_id = 42`, `replace_existing = 1`).
+    /// - `spin`: writes an 8-byte row at primary key 99 paid by `eosio`, then spins forever until
+    ///   the execution deadline aborts and rolls it back.
+    /// - `noop` (or any notification where `receiver != code`): returns immediately.
+    fn hostile_contract_wasm() -> Vec<u8> {
+        const I32: u8 = 0x7f;
+        const I64: u8 = 0x7e;
+        let name_i64 = |s: &str| Name::from_str(s).expect("valid name").as_u64() as i64;
+
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+
+        // Section 1: Types (9 types, indices 0..=8).
+        let types: &[u8] = &[
+            9, // 0: apply(i64, i64, i64) -> ()
+            0x60, 3, I64, I64, I64, 0,
+            // 1: db_store_i64(i64, i64, i64, i64, i32, i32) -> i32
+            0x60, 6, I64, I64, I64, I64, I32, I32, 1, I32,
+            // 2: db_find_i64(i64, i64, i64, i64) -> i32
+            0x60, 4, I64, I64, I64, I64, 1, I32,
+            // 3: db_update_i64(i32, i64, i32, i32) -> ()
+            0x60, 4, I32, I64, I32, I32, 0, // 4: require_recipient(i64) -> ()
+            0x60, 1, I64, 0, // 5: action_data_size() -> i32
+            0x60, 0, 1, I32, // 6: read_action_data(i32, i32) -> i32
+            0x60, 2, I32, I32, 1, I32, // 7: send_deferred(i32, i64, i32, i32, i32) -> ()
+            0x60, 5, I32, I64, I32, I32, I32, 0, // 8: eosio_assert(i32, i32) -> ()
+            0x60, 2, I32, I32, 0,
+        ];
+        push_wasm_section(1, types, &mut module);
+
+        // Section 2: Imports (funcs 0..=7).
+        let import_defs: &[(&str, u8)] = &[
+            ("db_store_i64", 1),
+            ("db_find_i64", 2),
+            ("db_update_i64", 3),
+            ("require_recipient", 4),
+            ("action_data_size", 5),
+            ("read_action_data", 6),
+            ("send_deferred", 7),
+            ("eosio_assert", 8),
+        ];
+        let mut imports = vec![import_defs.len() as u8];
+        for &(func_name, type_idx) in import_defs {
+            imports.push(3);
+            imports.extend_from_slice(b"env");
+            write_uleb128(func_name.len(), &mut imports);
+            imports.extend_from_slice(func_name.as_bytes());
+            imports.push(0); // func import
+            imports.push(type_idx);
+        }
+        push_wasm_section(2, &imports, &mut module);
+
+        // Section 3: Function 8 = apply (type 0).
+        push_wasm_section(3, &[1, 0], &mut module);
+        // Section 5: 1 page linear memory.
+        push_wasm_section(5, &[1, 0, 1], &mut module);
+        // Section 7: Exports ("memory" = mem 0, "apply" = func 8).
+        let mut exports = vec![2, 6];
+        exports.extend_from_slice(b"memory");
+        exports.extend_from_slice(&[2, 0, 5]);
+        exports.extend_from_slice(b"apply");
+        exports.extend_from_slice(&[0, 8]);
+        push_wasm_section(7, &exports, &mut module);
+
+        // Section 10: Code for `apply` (locals: 1 x i32 at index 3).
+        let mut body = vec![1, 1, I32];
+
+        // if receiver != code { return; }
+        body.extend_from_slice(&[0x20, 0, 0x20, 1, 0x52, 0x04, 0x40, 0x0f, 0x0b]);
+
+        // if action == "store" { db_store_i64(code, code, eosio, 1, 16, 8); return; }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("store"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40, 0x20, 1, 0x20, 1]);
+        push_i64_const(name_i64("eosio"), &mut body);
+        push_i64_const(1, &mut body);
+        push_i32_const(16, &mut body);
+        push_i32_const(8, &mut body);
+        body.extend_from_slice(&[0x10, 0, 0x1a, 0x0f, 0x0b]);
+
+        // if action == "repay" {
+        //   let itr = db_find_i64(code, code, code, 1);
+        //   eosio_assert(itr >= 0, 512);
+        //   db_update_i64(itr, dave, 16, 16);
+        //   return;
+        // }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("repay"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40, 0x20, 1, 0x20, 1, 0x20, 1]);
+        push_i64_const(1, &mut body);
+        body.extend_from_slice(&[0x10, 1, 0x22, 3]);
+        push_i32_const(0, &mut body);
+        body.push(0x4e); // i32.ge_s
+        push_i32_const(512, &mut body);
+        body.extend_from_slice(&[0x10, 7, 0x20, 3]);
+        push_i64_const(name_i64("dave"), &mut body);
+        push_i32_const(16, &mut body);
+        push_i32_const(16, &mut body);
+        body.extend_from_slice(&[0x10, 2, 0x0f, 0x0b]);
+
+        // if action == "sched" {
+        //   require_recipient(erin);
+        //   mem[16..24] = 42u64;
+        //   let n = action_data_size();
+        //   read_action_data(32, n);
+        //   send_deferred(16, eosio, 32, n, 1);
+        //   return;
+        // }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("sched"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40]);
+        push_i64_const(name_i64("erin"), &mut body);
+        body.extend_from_slice(&[0x10, 3]);
+        push_i32_const(16, &mut body);
+        push_i64_const(42, &mut body);
+        body.extend_from_slice(&[0x37, 0x00, 0x00, 0x10, 4, 0x21, 3]);
+        push_i32_const(32, &mut body);
+        body.extend_from_slice(&[0x20, 3, 0x10, 5, 0x1a]);
+        push_i32_const(16, &mut body);
+        push_i64_const(name_i64("eosio"), &mut body);
+        push_i32_const(32, &mut body);
+        body.extend_from_slice(&[0x20, 3]);
+        push_i32_const(1, &mut body);
+        body.extend_from_slice(&[0x10, 6, 0x0f, 0x0b]);
+
+        // if action == "spin" { db_store_i64(code, code, eosio, 99, 16, 8); loop {} }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("spin"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40, 0x20, 1, 0x20, 1]);
+        push_i64_const(name_i64("eosio"), &mut body);
+        push_i64_const(99, &mut body);
+        push_i32_const(16, &mut body);
+        push_i32_const(8, &mut body);
+        body.extend_from_slice(&[0x10, 0, 0x1a, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b]);
+
+        body.push(0x0b); // end apply
+
+        let mut code_sec = vec![1];
+        write_uleb128(body.len(), &mut code_sec);
+        code_sec.extend_from_slice(&body);
+        push_wasm_section(10, &code_sec, &mut module);
+        module
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_action_trx(
+        fx: &producing_fixture::Fixture,
+        sk: &PrivateKey,
+        head: &HeadState,
+        account: &str,
+        action_name: &str,
+        actor: &str,
+        data: Vec<u8>,
+        exp_offset_sec: i64,
+    ) -> Result<PackedTransaction> {
+        let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+        let ref_prefix = u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: (head_time_sec + exp_offset_sec) as u32,
+                ref_block_num: (head.block_num & 0xffff) as u16,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str(account)?,
+                name: Name::from_str(action_name)?,
+                authorization: vec![PermissionLevel {
+                    actor: Name::from_str(actor)?,
+                    permission: Name::from_str("active")?,
+                }],
+                data,
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+        let sig = sk.sign_digest(&digest)?;
+        Ok(PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )?)
+    }
+
+    /// Hostile-pool byte-identical block production test:
+    /// Exercises a pool combining:
+    /// 1. Default-OFF switch verification (`speculative_pending_writes: false` keeps an active
+    ///    producer inside its window on per-tx rollback, rejecting `tx2` without `tx1`).
+    /// 2. Dependent account-creation pair (`tx1: eosio->dave`, `tx2: dave->erin`), where `tx2`
+    ///    is explicitly verified to fail without `tx1`.
+    /// 3. Contract row creation (`tx3: hostile::store`, payer `eosio`) followed by a RAM-payer
+    ///    change + payload growth (`tx4: hostile::repay`, changing payer `eosio -> dave`, which
+    ///    fails without both `tx1` and `tx3`).
+    /// 4. Inline notification (`require_recipient(erin)`) + real deferred transaction scheduling
+    ///    (`send_deferred` in `tx5: hostile::sched`, storing a generated transaction object and
+    ///    billing `eosio` RAM in block #102).
+    /// 5. Full-block CPU cap boundary (`min_transaction_cpu_usage = 30_000`, `max_block_cpu_usage
+    ///    = 200_000`): `tx1..tx5` fill block #102 alongside `onblock`, while `tx6` and `tx7`
+    ///    spill cleanly (and `tx7` also exercises speculative full-block fallback) into block #103.
+    ///
+    /// Asserts exact byte-for-byte identity of `raw_signed_block`, transaction receipts, block
+    /// IDs, action Merkle roots, RAM-payer account usage, and exported v8 snapshot SHA-256 across
+    /// BOTH block #102 and block #103 vs `speculative_pending_writes = false`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_hostile_pool_byte_identical_produced_block() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        // 30 ms min tx CPU vs 200 ms block CPU cap -> onblock (30ms) + 5 txs (150ms) = 180ms
+        // fit in one block; 6th+ txs spill cleanly to the next block with deterministic receipt CPU.
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda"],
+            30_000,
+            true,
+            "prod-hostile-pool-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let (clock_on_us, clock_on) = make_atomic_clock(boot_us);
+        let (clock_default_off_us, clock_default_off) = make_atomic_clock(boot_us);
+
+        let prod_on = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("hostile-on"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_on,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Active producer with default `speculative_pending_writes: false`: proves the switch
+        // defaults OFF even inside the active production window, and produces the reference
+        // blocks from the exact same seeded pool.
+        let prod_off = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("hostile-off"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_default_off,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Setup block #101 (slot 1001): create `hostile`, grant `hostile@eosio.code` on its
+        // `active` permission (so `send_deferred` can authorize `hostile@active`), and deploy
+        // `hostile_contract_wasm` identically on both nodes.
+        let head0 = prod_on.head_state().await?;
+        let create_hostile = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "hostile", 120)?;
+        let hostile_active_auth = antelope_chain::Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: sk.public_key(),
+                weight: 1,
+            }],
+            accounts: vec![antelope_chain::PermissionLevelWeight {
+                permission: PermissionLevel {
+                    actor: Name::from_str("hostile")?,
+                    permission: Name::from_str("eosio.code")?,
+                },
+                weight: 1,
+            }],
+            waits: Vec::new(),
+        };
+        let mut updateauth_data = Name::from_str("hostile")?.to_fc_bytes()?;
+        updateauth_data.extend(Name::from_str("active")?.to_fc_bytes()?);
+        updateauth_data.extend(Name::from_str("owner")?.to_fc_bytes()?);
+        updateauth_data.extend(hostile_active_auth.to_fc_bytes()?);
+        let grant_code_auth = sign_action_trx(
+            &fx,
+            &sk,
+            &head0,
+            "eosio",
+            "updateauth",
+            "hostile",
+            updateauth_data,
+            120,
+        )?;
+        let wasm = hostile_contract_wasm();
+        let mut setcode_data = Name::from_str("hostile")?.to_fc_bytes()?;
+        setcode_data.extend_from_slice(&[0u8, 0u8]);
+        setcode_data.extend(VarUint32(wasm.len() as u32).to_fc_bytes()?);
+        setcode_data.extend(wasm);
+        let deploy_hostile = sign_action_trx(
+            &fx,
+            &sk,
+            &head0,
+            "eosio",
+            "setcode",
+            "hostile",
+            setcode_data,
+            120,
+        )?;
+        assert_eq!(
+            prod_on
+                .seed_mempool_for_test(vec![create_hostile, grant_code_auth, deploy_hostile])
+                .await?,
+            3
+        );
+        let setup_blk = prod_on
+            .produce_block_for_slot(Some(BlockSlot::new(1_001)))
+            .await?
+            .context("setup block #101")?;
+        assert_eq!(setup_blk.signed_block.transactions.len(), 3);
+        prod_off.apply_raw_block(setup_blk.raw_signed_block).await?;
+
+        // Park both nodes inside slot 1002's production window (200 ms before start time).
+        let slot_1002 = BlockSlot::new(1_002);
+        let slot_1003 = BlockSlot::new(1_003);
+        let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
+        clock_on_us.store(start_1002_us - 200_000, Ordering::SeqCst);
+        clock_default_off_us.store(start_1002_us - 200_000, Ordering::SeqCst);
+
+        let head101 = prod_on.head_state().await?;
+        let head101_sec = timing.slot_to_timestamp_us(head101.slot)? / 1_000_000;
+        let ref_prefix = u32::from_le_bytes(head101.block_id.as_bytes()[8..12].try_into().unwrap());
+
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "dave", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head101, "dave", "erin", 120)?;
+        let tx3 = sign_action_trx(&fx, &sk, &head101, "hostile", "store", "eosio", vec![], 120)?;
+        let tx4 = sign_action_trx(&fx, &sk, &head101, "hostile", "repay", "dave", vec![], 120)?;
+        let deferred_inner = Transaction {
+            header: TransactionHeader {
+                expiration: (head101_sec + 120) as u32,
+                ref_block_num: (head101.block_num & 0xffff) as u16,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str("hostile")?,
+                name: Name::from_str("noop")?,
+                authorization: vec![PermissionLevel {
+                    actor: Name::from_str("hostile")?,
+                    permission: Name::from_str("active")?,
+                }],
+                data: Vec::new(),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let tx5 = sign_action_trx(
+            &fx,
+            &sk,
+            &head101,
+            "hostile",
+            "sched",
+            "eosio",
+            deferred_inner.to_fc_bytes()?,
+            120,
+        )?;
+        let tx6 = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "spilla", 120)?;
+        let tx7 = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "spillb", 120)?;
+
+        let client = reqwest::Client::new();
+        let on_base = format!("http://{}/v1/chain", prod_on.http_local_addr().unwrap());
+        let off_base = format!("http://{}/v1/chain", prod_off.http_local_addr().unwrap());
+
+        // Verify failure-only-without-predecessor: both `tx2` and `tx4` fail on `prod_off`
+        // (default `speculative_pending_writes: false`) without their predecessors.
+        let (s_tx2_no_pred, _) =
+            post_chain_api(&client, &off_base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(s_tx2_no_pred, 202, "tx2 must fail without predecessor tx1");
+        let (s_tx4_no_pred, _) =
+            post_chain_api(&client, &off_base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_ne!(
+            s_tx4_no_pred, 202,
+            "tx4 must fail without predecessors tx1+tx3"
+        );
+        let probe_off_before = prod_off.speculative_state_probe_for_test().await?;
+        assert!(
+            !probe_off_before.keeps_speculative_writes && !probe_off_before.has_speculative_block,
+            "default speculative_pending_writes = false must keep writes off even inside window"
+        );
+
+        // Push the entire hostile pool [tx1..=tx7] over HTTP to `prod_on`:
+        // - tx1..tx6 keep writes in the speculative pending block (6 * 30ms = 180ms <= 200ms)
+        // - tx7 hits speculative full-block CPU exhaustion (210ms > 200ms) and queues via
+        //   rolled-back fallback!
+        let hostile_pool = vec![
+            tx1.clone(),
+            tx2.clone(),
+            tx3.clone(),
+            tx4.clone(),
+            tx5.clone(),
+            tx6.clone(),
+            tx7.clone(),
+        ];
+        for (idx, tx) in hostile_pool.iter().enumerate() {
+            let (status, body) =
+                post_chain_api(&client, &on_base, "send_transaction", packed_json(tx)?).await?;
+            assert_eq!(status, 202, "prod_on tx{} rejected: {body}", idx + 1);
+        }
+        let probe_on_open = prod_on.speculative_state_probe_for_test().await?;
+        assert!(probe_on_open.has_speculative_block);
+        assert_eq!(probe_on_open.undo_depth, 1);
+
+        // Seed the exact same hostile pool into `prod_off` (switch OFF, no pending block open).
+        assert_eq!(prod_off.seed_mempool_for_test(hostile_pool).await?, 7);
+        let probe_off_seeded = prod_off.speculative_state_probe_for_test().await?;
+        assert!(!probe_off_seeded.has_speculative_block);
+        assert_eq!(probe_off_seeded.undo_depth, 0);
+
+        // Produce block #102 (slot 1002): onblock (30ms) + tx1..tx5 (150ms) = 180ms fit;
+        // tx6 and tx7 hit the full-block CPU boundary and spill cleanly.
+        let blk102_on = prod_on
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("prod_on block #102")?;
+        let blk102_off = prod_off
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("prod_off block #102")?;
+
+        assert_eq!(
+            blk102_on.signed_block.transactions.len(),
+            5,
+            "block #102 must pack tx1..tx5 and spill tx6+tx7 at the block CPU boundary"
+        );
+        assert_eq!(
+            blk102_on.signed_block.transactions,
+            blk102_off.signed_block.transactions
+        );
+        assert_eq!(
+            blk102_on.detailed.outcome.block_id,
+            blk102_off.detailed.outcome.block_id
+        );
+        assert_eq!(
+            blk102_on.detailed.outcome.action_mroot,
+            blk102_off.detailed.outcome.action_mroot
+        );
+        assert_eq!(
+            blk102_on.raw_signed_block, blk102_off.raw_signed_block,
+            "hostile-pool block #102 must be byte-identical with switch ON vs OFF"
+        );
+
+        // Verify RAM-payer change (`eosio -> dave`) matches identically across both nodes.
+        for acct in ["eosio", "dave"] {
+            let (s_on, b_on) = post_chain_api(
+                &client,
+                &on_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            let (s_off, b_off) = post_chain_api(
+                &client,
+                &off_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(s_on, 200);
+            assert_eq!(s_off, 200);
+            assert_eq!(
+                b_on["ram_usage"], b_off["ram_usage"],
+                "RAM usage for {acct} after RAM-payer change must match identically"
+            );
+            if acct == "dave" {
+                let ram = b_on["ram_usage"].as_u64().unwrap_or(0);
+                assert!(
+                    ram > 0,
+                    "dave must be billed RAM for the updated row after RAM-payer change"
+                );
+            }
+        }
+
+        let snap102_on = prod_on
+            .export_snapshot_now(Some(tmp.path().join("hostile_102_on.bin")))
+            .await?;
+        let snap102_off = prod_off
+            .export_snapshot_now(Some(tmp.path().join("hostile_102_off.bin")))
+            .await?;
+        assert_eq!(
+            snap102_on.uncompressed_sha256,
+            snap102_off.uncompressed_sha256
+        );
+
+        // Produce block #103 (slot 1003): executes the spilled `tx6` and `tx7` cleanly.
+        let blk103_on = prod_on
+            .produce_block_for_slot(Some(slot_1003))
+            .await?
+            .context("prod_on block #103")?;
+        let blk103_off = prod_off
+            .produce_block_for_slot(Some(slot_1003))
+            .await?
+            .context("prod_off block #103")?;
+
+        assert_eq!(
+            blk103_on.signed_block.transactions.len(),
+            2,
+            "block #103 must include spilled tx6 + tx7"
+        );
+        assert_eq!(
+            blk103_on.signed_block.transactions,
+            blk103_off.signed_block.transactions
+        );
+        assert_eq!(
+            blk103_on.raw_signed_block, blk103_off.raw_signed_block,
+            "spill block #103 must be byte-identical with switch ON vs OFF"
+        );
+
+        let snap103_on = prod_on
+            .export_snapshot_now(Some(tmp.path().join("hostile_103_on.bin")))
+            .await?;
+        let snap103_off = prod_off
+            .export_snapshot_now(Some(tmp.path().join("hostile_103_off.bin")))
+            .await?;
+        assert_eq!(
+            snap103_on.uncompressed_sha256,
+            snap103_off.uncompressed_sha256
+        );
+
+        for node in [&prod_on, &prod_off] {
+            let post = node.speculative_state_probe_for_test().await?;
+            assert!(!post.has_speculative_block);
+            assert_eq!(post.undo_depth, 0);
+        }
+
+        for node in [prod_on, prod_off] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Push-in-flight when a production slot is due or coming due:
+    /// 1. A default-config producer (`speculative_pending_writes = false`) MUST still accept and
+    ///    queue (`202`) incoming pushes even when its production slot is already due (matching
+    ///    canonical `main` behavior — never shedding incoming pushes at a due slot).
+    /// 2. An active producer with `speculative_pending_writes = true` receiving a push inside the
+    ///    50 ms guard window concurrently with the slot becoming due runs zero rebuild candidates,
+    ///    accepts and queues (`202`) the push cleanly, and produces on time with zero deadline
+    ///    overrun and exact `undo_depth` invariant.
+    /// 3. A spinning WASM transaction (`hostile::spin`, which writes row 99 via `db_store_i64`
+    ///    before spinning until its normal `max_transaction_time`) arriving near slot 1003 rolls
+    ///    back its dirty write cleanly at its timeout, leaks zero rows, leaves `undo_depth == 0`,
+    ///    and lets slot 1003 produce on time with zero deadline overrun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_push_in_flight_when_slot_comes_due() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda"],
+            100,
+            false,
+            "prod-push-inflight-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+        let (clock_default_us, wall_clock_default) = make_atomic_clock(boot_us);
+
+        let runtime_options = ProducerRuntimeOptions {
+            max_transaction_time: 20,
+            ..ProducerRuntimeOptions::default()
+        };
+
+        let prod_default = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("push-inflight-default"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: wall_clock_default,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        // Suppress periodic background ticks on `prod_default` while keeping
+        // `production_loop_enabled = true` and `paused = false` on the writer, so step 1
+        // deterministically executes `defdue` while slot 1002 is already due and unproduced.
+        prod_default.set_suppress_production_ticks_for_test(true);
+
+        let prod = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("push-inflight"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                runtime_options,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Setup block #101 (slot 1001): create `hostile` and deploy `hostile_contract_wasm`.
+        let head0 = prod.head_state().await?;
+        let create_hostile = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "hostile", 120)?;
+        let wasm = hostile_contract_wasm();
+        let mut setcode_data = Name::from_str("hostile")?.to_fc_bytes()?;
+        setcode_data.extend_from_slice(&[0u8, 0u8]);
+        setcode_data.extend(VarUint32(wasm.len() as u32).to_fc_bytes()?);
+        setcode_data.extend(wasm);
+        let deploy_hostile = sign_action_trx(
+            &fx,
+            &sk,
+            &head0,
+            "eosio",
+            "setcode",
+            "hostile",
+            setcode_data,
+            120,
+        )?;
+        assert_eq!(
+            prod.seed_mempool_for_test(vec![create_hostile, deploy_hostile])
+                .await?,
+            2
+        );
+        let setup_blk = prod
+            .produce_block_for_slot(Some(BlockSlot::new(1_001)))
+            .await?
+            .context("setup block #101")?;
+        assert_eq!(setup_blk.signed_block.transactions.len(), 2);
+        prod_default
+            .apply_raw_block(setup_blk.raw_signed_block)
+            .await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", prod.http_local_addr().unwrap());
+        let default_base = format!(
+            "http://{}/v1/chain",
+            prod_default.http_local_addr().unwrap()
+        );
+
+        let slot_1002 = BlockSlot::new(1_002);
+        let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
+        let head101 = prod.head_state().await?;
+
+        // 1. Default-config producer (`speculative_pending_writes = false`,
+        //    `production_loop_enabled = true`, unpaused): even when its production slot 1002 is
+        //    already due (`now_us >= start_1002_us`) and STILL unproduced (`head_block_num ==
+        //    101`, `head_slot == 1001`), an incoming push is accepted and queued (`202`), never
+        //    shed by a pushed-tx production cutoff, and then lands in block #102.
+        clock_default_us.store(start_1002_us + 50_000, Ordering::SeqCst);
+        let head_def_before = prod_default.head_state().await?;
+        assert_eq!(head_def_before.block_num, 101);
+        assert_eq!(head_def_before.slot, BlockSlot::new(1_001));
+        let default_due_tx = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "defdue", 120)?;
+        let (def_status, def_body) = post_chain_api(
+            &client,
+            &default_base,
+            "send_transaction",
+            packed_json(&default_due_tx)?,
+        )
+        .await?;
+        assert_eq!(
+            def_status, 202,
+            "default-config producer must accept and queue push when slot is already due: {def_body}"
+        );
+        // Confirm slot 1002 was STILL unproduced when `defdue` executed (zero race with
+        // background production and no fallback to slot 1003).
+        let head_def_after_push = prod_default.head_state().await?;
+        assert_eq!(
+            head_def_after_push.block_num, 101,
+            "slot 1002 must still be unproduced immediately after defdue returns 202"
+        );
+        assert_eq!(head_def_after_push.slot, BlockSlot::new(1_001));
+        let blk102_def = prod_default
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("default producer slot 1002")?;
+        assert_eq!(blk102_def.detailed.outcome.block_num, 102);
+        assert_eq!(
+            blk102_def.signed_block.transactions.len(),
+            1,
+            "defdue must be canonically included in block #102"
+        );
+        let (s_def_acct, def_acct_body) = post_chain_api(
+            &client,
+            &default_base,
+            "get_account",
+            serde_json::json!({ "account_name": "defdue" }),
+        )
+        .await?;
+        assert_eq!(
+            s_def_acct, 200,
+            "defdue must exist canonically after block #102: {def_acct_body}"
+        );
+        let def_probe = prod_default.speculative_state_probe_for_test().await?;
+        assert!(!def_probe.has_speculative_block);
+        assert_eq!(def_probe.undo_depth, 0);
+
+        // 2. Active producer (`speculative_pending_writes = true`): concurrent valid push arriving
+        //    inside the 50 ms guard window right as slot 1002 comes due runs zero rebuild
+        //    candidates, is accepted and queued (`202`), and slot 1002 produces cleanly.
+        let mut seeded = Vec::new();
+        for i in 0..12u32 {
+            let acct = format!("infl{}", (b'a' + (i as u8)) as char);
+            seeded.push(sign_newaccount_trx(
+                &fx, &sk, &head101, "eosio", &acct, 120,
+            )?);
+        }
+        assert_eq!(prod.seed_mempool_for_test(seeded).await?, 12);
+
+        clock_us.store(start_1002_us - 5_000, Ordering::SeqCst);
+        let inflight_tx = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "inflok", 120)?;
+        let push_task = {
+            let client = client.clone();
+            let base = base.clone();
+            let payload = packed_json(&inflight_tx)?;
+            tokio::spawn(async move {
+                post_chain_api(&client, &base, "send_transaction", payload).await
+            })
+        };
+        // Immediately fire slot 1002 while the HTTP push is in flight.
+        clock_us.store(start_1002_us, Ordering::SeqCst);
+        let (push_status, push_body) = push_task.await??;
+        assert_eq!(
+            push_status, 202,
+            "concurrent valid push inside guard window must be accepted and queued: {push_body}"
+        );
+
+        let started_1002 = Instant::now();
+        loop {
+            if prod.head_state().await?.slot >= slot_1002 {
+                break;
+            }
+            assert!(
+                started_1002.elapsed() < Duration::from_secs(2),
+                "timed out waiting for slot 1002 production"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let probe_1002 = prod.speculative_state_probe_for_test().await?;
+        assert_eq!(probe_1002.speculative_rebuild_attempts, 0);
+        assert_eq!(probe_1002.produced_blocks_past_deadline_total, 0);
+        assert_eq!(
+            probe_1002.undo_depth,
+            usize::from(probe_1002.has_speculative_block),
+            "exact undo_depth invariant must hold regardless of push/slot race order"
+        );
+
+        // 3. Spinning WASM push arriving inside the guard window before slot 1003 (normal
+        //    `max_transaction_time = 20 ms`): aborts and rolls back its dirty `db_store_i64` write
+        //    at its normal transaction timeout, leaks zero state, and slot 1003 produces cleanly
+        //    with `undo_depth == 0`, zero deadline overrun, and `inflok` + `aftersp` included.
+        let slot_1003 = BlockSlot::new(1_003);
+        let start_1003_us = production_round_block_start_time_us(&timing, effort_us, slot_1003)?;
+        let head102 = prod.head_state().await?;
+        let good_tx = sign_newaccount_trx(&fx, &sk, &head102, "eosio", "aftersp", 120)?;
+        assert_eq!(prod.seed_mempool_for_test(vec![good_tx]).await?, 1);
+
+        clock_us.store(start_1003_us - 15_000, Ordering::SeqCst);
+        let spin_tx = sign_action_trx(&fx, &sk, &head102, "hostile", "spin", "eosio", vec![], 120)?;
+        let (spin_status, spin_body) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&spin_tx)?).await?;
+        assert_ne!(
+            spin_status, 202,
+            "spinning tx must abort at its transaction time limit: {spin_body}"
+        );
+        clock_us.store(start_1003_us, Ordering::SeqCst);
+
+        let started_1003 = Instant::now();
+        loop {
+            if prod.head_state().await?.slot >= slot_1003 {
+                break;
+            }
+            assert!(
+                started_1003.elapsed() < Duration::from_secs(2),
+                "timed out waiting for slot 1003 production after spinning push"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let probe_1003 = prod.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            probe_1003.produced_blocks_past_deadline_total, 0,
+            "spinning push must not cause block production to miss its deadline"
+        );
+        assert!(!probe_1003.has_speculative_block);
+        assert_eq!(probe_1003.undo_depth, 0);
+
+        // Verify both `inflok` (queued during step 2) and `aftersp` were canonically produced,
+        // and the rolled-back `spin` row 99 never leaked.
+        for acct in ["inflok", "aftersp"] {
+            let (s_acct, acct_body) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                s_acct, 200,
+                "{acct} must be canonically included: {acct_body}"
+            );
+        }
+        let (s_rows, rows_body) = post_chain_api(
+            &client,
+            &base,
+            "get_table_rows",
+            serde_json::json!({
+                "code": "hostile",
+                "scope": "hostile",
+                "table": "hostile",
+                "json": false,
+                "limit": 10
+            }),
+        )
+        .await?;
+        assert_eq!(s_rows, 200, "{rows_body}");
+        assert_eq!(
+            rows_body["rows"].as_array().map(Vec::len),
+            Some(0),
+            "rolled-back spin write must never leak into state: {rows_body}"
+        );
+
+        for node in [prod_default, prod] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Verifies:
+    /// 1. Live timer-driven production (without manual explicit-slot calls) with an open
+    ///    speculative pending block aborts cleanly and includes dependent transactions.
+    /// 2. Consecutive blocks in one round (`slot 1001` -> `slot 1002`) keep pending writes
+    ///    between blocks so dependent pairs pushed mid-round land cleanly in the consecutive block.
+    /// 3. Host-abort regression check: `produce_block_in_writer` clears host-side
+    ///    `pending_block_rebuild_cursor` / `pending_block_rebuild_backoff` /
+    ///    `speculative_rebuild_pending` (which the controller's own abort alone does not clear).
+    /// 4. `read_mode = "irreversible"` NEVER opens a speculative pending block even on an active
+    ///    producer with `[producer].speculative_pending_writes = true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_timer_driven_consecutive_blocks_host_abort_and_irreversible_exclusion()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+        let prod = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("timer-consec"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // `read_mode = "irreversible"` producer with `speculative_pending_writes: true` must
+        // NEVER keep speculative writes or open a pending block.
+        let (clock_irr_us, clock_irr) = make_atomic_clock(boot_us);
+        let prod_irr = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-irreversible"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Irreversible,
+                wall_clock: clock_irr,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let slot_1001 = BlockSlot::new(1_001);
+        let slot_1002 = BlockSlot::new(1_002);
+        let slot_1003 = BlockSlot::new(1_003);
+        let start_1001_us = production_round_block_start_time_us(&timing, effort_us, slot_1001)?;
+        let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
+        let start_1003_us = production_round_block_start_time_us(&timing, effort_us, slot_1003)?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", prod.http_local_addr().unwrap());
+        let irr_base = format!("http://{}/v1/chain", prod_irr.http_local_addr().unwrap());
+
+        // Check irreversible exclusion inside the active slot 1001 window.
+        clock_irr_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+        let head_irr = prod_irr.head_state().await?;
+        let irr_tx1 = sign_newaccount_trx(&fx, &sk, &head_irr, "eosio", "irra", 120)?;
+        let irr_tx2 = sign_newaccount_trx(&fx, &sk, &head_irr, "irra", "irrb", 120)?;
+        let (s1, b1) = post_chain_api(
+            &client,
+            &irr_base,
+            "send_transaction",
+            packed_json(&irr_tx1)?,
+        )
+        .await?;
+        assert_eq!(s1, 202, "{b1}");
+        let (s2, b2) = post_chain_api(
+            &client,
+            &irr_base,
+            "send_transaction",
+            packed_json(&irr_tx2)?,
+        )
+        .await?;
+        assert_ne!(
+            s2, 202,
+            "irreversible read_mode must never keep pending writes: {b2}"
+        );
+        let probe_irr = prod_irr.speculative_state_probe_for_test().await?;
+        assert!(!probe_irr.in_active_production_window);
+        assert!(!probe_irr.keeps_speculative_writes);
+        assert!(!probe_irr.has_speculative_block);
+        assert_eq!(probe_irr.undo_depth, 0);
+
+        // 1. Timer-driven block 1001 with an open pending block (dependent pair consec1 -> consec2).
+        clock_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+        let head0 = prod.head_state().await?;
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "consec1", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "consec1", "consec2", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open_1 = prod.speculative_state_probe_for_test().await?;
+        assert!(probe_open_1.has_speculative_block);
+        assert_eq!(probe_open_1.undo_depth, 1);
+
+        // Advance clock to slot 1001 start time -> live production timer fires automatically.
+        clock_us.store(start_1001_us, Ordering::SeqCst);
+        let deadline_1 = Instant::now() + Duration::from_secs(2);
+        while prod.head_state().await?.slot < slot_1001 {
+            assert!(
+                Instant::now() < deadline_1,
+                "timer did not produce slot 1001"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(prod.head_state().await?.slot, slot_1001);
+        let probe_after_1 = prod.speculative_state_probe_for_test().await?;
+        assert!(!probe_after_1.has_speculative_block);
+        assert_eq!(probe_after_1.undo_depth, 0);
+        assert!(
+            probe_after_1.keeps_speculative_writes,
+            "producer stays in active production window for consecutive slot 1002"
+        );
+        for acct in ["consec1", "consec2"] {
+            let (s, _) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(s, 200, "{acct} must be canonically included in slot 1001");
+        }
+
+        // 2. Consecutive block 1002 in the same round: push dependent pair (consec2 -> consec3
+        //    -> consec4) while parked between slot 1001 and slot 1002, then let timer produce 1002.
+        let head1 = prod.head_state().await?;
+        let tx3 = sign_newaccount_trx(&fx, &sk, &head1, "consec2", "consec3", 120)?;
+        let tx4 = sign_newaccount_trx(&fx, &sk, &head1, "consec3", "consec4", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx3)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open_2 = prod.speculative_state_probe_for_test().await?;
+        assert!(probe_open_2.has_speculative_block);
+        assert_eq!(probe_open_2.undo_depth, 1);
+
+        clock_us.store(start_1002_us, Ordering::SeqCst);
+        let deadline_2 = Instant::now() + Duration::from_secs(2);
+        while prod.head_state().await?.slot < slot_1002 {
+            assert!(
+                Instant::now() < deadline_2,
+                "timer did not produce slot 1002"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(prod.head_state().await?.slot, slot_1002);
+        for acct in ["consec3", "consec4"] {
+            let (s, _) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(s, 200, "{acct} must be canonically included in slot 1002");
+        }
+
+        // 3. Host-abort regression check: leave a live `pending_block_rebuild_cursor` on the
+        //    writer before slot 1003 fires, then assert `produce_block_in_writer` clears host-side
+        //    cursor & backoff state (controller abort alone would leave `has_rebuild_cursor == true`).
+        let head2 = prod.head_state().await?;
+        let seed_a = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcura", 120)?;
+        let seed_b = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcurb", 120)?;
+        let seed_c = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcurc", 120)?;
+        assert_eq!(
+            prod.seed_mempool_for_test(vec![seed_a, seed_b, seed_c])
+                .await?,
+            3
+        );
+        prod.set_rebuild_pass_budget_for_test(Some(Duration::from_nanos(1)))
+            .await?;
+        let trig = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcurd", 120)?;
+        let (s, b) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&trig)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_with_cursor = prod.speculative_state_probe_for_test().await?;
+        assert!(
+            probe_with_cursor.has_rebuild_cursor,
+            "1ns pass budget must arm host-side pending_block_rebuild_cursor before production"
+        );
+        assert!(probe_with_cursor.has_speculative_block);
+
+        // Fire slot 1003 via the live timer: host abort must clear cursor, backoff, and pending block.
+        prod.set_rebuild_pass_budget_for_test(None).await?;
+        clock_us.store(start_1003_us, Ordering::SeqCst);
+        let deadline_3 = Instant::now() + Duration::from_secs(2);
+        while prod.head_state().await?.slot < slot_1003 {
+            assert!(
+                Instant::now() < deadline_3,
+                "timer did not produce slot 1003"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let probe_after_3 = prod.speculative_state_probe_for_test().await?;
+        assert!(
+            !probe_after_3.has_rebuild_cursor,
+            "produce_block_in_writer host abort must clear pending_block_rebuild_cursor"
+        );
+        assert!(
+            !probe_after_3.has_rebuild_backoff,
+            "produce_block_in_writer host abort must clear pending_block_rebuild_backoff"
+        );
+        assert!(!probe_after_3.speculative_rebuild_pending);
+        assert!(!probe_after_3.has_speculative_block);
+        assert_eq!(probe_after_3.undo_depth, 0);
+        assert_eq!(probe_after_3.produced_blocks_past_deadline_total, 0);
+
+        for node in [prod, prod_irr] {
             node.shutdown();
             node.wait_stopped().await?;
         }

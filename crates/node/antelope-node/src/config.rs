@@ -1547,6 +1547,10 @@ pub struct ProducerConfigSection {
     /// Allow block production even when head is stale or trailing peers (Spring
     /// `enable-stale-production`; default `false`).
     pub enable_stale_production: Option<bool>,
+    /// Keep accepted signed pending transaction writes strictly inside an active local production
+    /// window so dependent pending transactions enter the pool even in default
+    /// `[http].read_mode = "head"` (default `false`).
+    pub speculative_pending_writes: Option<bool>,
     /// Maximum pending transactions retained in the mempool.
     pub max_mempool_trxs: Option<usize>,
     /// Spring `produce-block-offset-ms` (default `450`): the last block of a round is released
@@ -1619,6 +1623,10 @@ impl fmt::Debug for ProducerConfigSection {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "speculative_pending_writes",
+                &self.speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -1822,6 +1830,7 @@ pub struct RunCliOverrides {
     pub producer_api_token: Option<String>,
     pub start_paused: Option<bool>,
     pub enable_stale_production: Option<bool>,
+    pub producer_speculative_pending_writes: Option<bool>,
     pub max_mempool_trxs: Option<usize>,
     pub produce_block_offset_ms: Option<u32>,
     pub production_pause_vote_timeout_ms: Option<u32>,
@@ -1953,6 +1962,10 @@ impl fmt::Debug for RunCliOverrides {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "producer_speculative_pending_writes",
+                &self.producer_speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -2140,6 +2153,7 @@ pub struct ResolvedRunOptions {
     pub producer_api_token: Option<String>,
     pub start_paused: bool,
     pub enable_stale_production: bool,
+    pub producer_speculative_pending_writes: bool,
     pub max_mempool_trxs: usize,
     pub produce_block_offset_ms: u32,
     pub production_pause_vote_timeout_ms: u32,
@@ -2379,6 +2393,10 @@ impl fmt::Debug for ResolvedRunOptions {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "producer_speculative_pending_writes",
+                &self.producer_speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -3371,6 +3389,10 @@ pub fn resolve_run_options_with_registry(
         enable_stale_production: cli
             .enable_stale_production
             .or(cfg.producer.enable_stale_production)
+            .unwrap_or(false),
+        producer_speculative_pending_writes: cli
+            .producer_speculative_pending_writes
+            .or(cfg.producer.speculative_pending_writes)
             .unwrap_or(false),
         max_mempool_trxs: cli
             .max_mempool_trxs
@@ -4736,6 +4758,36 @@ finality_data_history = false
     /// and the whole-scope scan cap (default 100000, 0 rejected); CLI wins over TOML.
     /// PRR-045 phase 2: `[http] read_mode` defaults to `head`, takes Spring's `irreversible`
     /// from TOML or `--http-read-mode`, and `read_view_concurrency` is bounded.
+    #[test]
+    fn producer_speculative_pending_writes_defaults_false_and_cli_overrides_toml() {
+        let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!resolved.producer_speculative_pending_writes);
+
+        let toml = "[producer]\nspeculative_pending_writes = true\n";
+        let resolved = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert!(resolved.producer_speculative_pending_writes);
+
+        let cli_off = RunCliOverrides {
+            producer_speculative_pending_writes: Some(false),
+            ..RunCliOverrides::default()
+        };
+        assert!(
+            !resolve_toml(toml, cli_off)
+                .unwrap()
+                .producer_speculative_pending_writes
+        );
+
+        let cli_on = RunCliOverrides {
+            producer_speculative_pending_writes: Some(true),
+            ..RunCliOverrides::default()
+        };
+        assert!(
+            resolve_toml("", cli_on)
+                .unwrap()
+                .producer_speculative_pending_writes
+        );
+    }
+
     #[test]
     fn prr045_read_mode_and_read_view_concurrency_resolution() {
         use crate::read_view::HttpReadMode;

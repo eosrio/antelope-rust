@@ -150,7 +150,8 @@ enable_producer_api = false
 # max_response_time_ms = 15
 # Row cap for `get_currency_balance` and `get_currency_stats` (>= 1):
 # max_scanned_rows = 100000
-# HTTP chain read source & pending-block mode: "head" (default, writer query lane, rolls back speculative runs),
+# HTTP chain read source & pending-block mode: "head" (default, writer query lane; rolls back speculative runs
+# unless [producer].speculative_pending_writes = true inside an active local production window),
 # "speculative" (writer query lane, keeps accepted pending writes applied for dependent transactions),
 # or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
 # read_mode = "head"
@@ -275,6 +276,9 @@ listen = "127.0.0.1:9090"
 # max_mempool_trxs = 4096
 # Pause local production (never validation) while `head - LIB` exceeds this count (0 disables):
 # max_reversible_blocks = 3600
+# Keep accepted signed pending transaction writes strictly inside an active local production window
+# (default false; even in read_mode = "head" when enabled, never on idle/paused/HA-standby producers):
+# speculative_pending_writes = false
 # Speculative transaction time limit in ms (Spring `max-transaction-time`; negative = unlimited; 0 rejected):
 # max_transaction_time_ms = 30
 # Spring `produce-block-offset-ms`: release the last block of a round this many ms before its timestamp:

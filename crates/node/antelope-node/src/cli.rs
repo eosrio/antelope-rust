@@ -1731,6 +1731,17 @@ pub struct RunNodeArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub enable_stale_production: Option<bool>,
 
+    /// Keep accepted signed pending transaction writes strictly inside an active local production
+    /// window so dependent pending transactions enter the pool even in default `read_mode = "head"`
+    /// (default: false).
+    #[arg(
+        long = "producer-speculative-pending-writes",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub producer_speculative_pending_writes: Option<bool>,
+
     /// Maximum pending transactions retained in the mempool.
     #[arg(long, value_name = "N")]
     pub max_mempool_trxs: Option<usize>,
@@ -2006,6 +2017,7 @@ impl RunNodeArgs {
             producer_api_token: std::env::var(crate::config::PRODUCER_API_TOKEN_ENV).ok(),
             start_paused: self.start_paused,
             enable_stale_production: self.enable_stale_production,
+            producer_speculative_pending_writes: self.producer_speculative_pending_writes,
             max_mempool_trxs: self.max_mempool_trxs,
             produce_block_offset_ms: self.produce_block_offset_ms,
             production_pause_vote_timeout_ms: self.production_pause_vote_timeout_ms,
@@ -2169,6 +2181,10 @@ impl std::fmt::Debug for RunNodeArgs {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "producer_speculative_pending_writes",
+                &self.producer_speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -2862,6 +2878,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         subjective_billing: opts.subjective_billing,
         start_paused: opts.start_paused,
         enable_stale_production: opts.enable_stale_production,
+        speculative_pending_writes: opts.producer_speculative_pending_writes,
         enable_production_loop: true,
         vote_only_when_live: true,
         max_mempool_trxs: opts.max_mempool_trxs,
@@ -4963,6 +4980,16 @@ mod tests {
         assert_eq!(
             spec_mode.http_read_mode,
             Some(crate::read_view::HttpReadMode::Speculative)
+        );
+        assert_eq!(none.producer_speculative_pending_writes, None);
+        let prod_spec_on =
+            parse(&["--producer-speculative-pending-writes"]).expect("bare producer spec flag");
+        assert_eq!(prod_spec_on.producer_speculative_pending_writes, Some(true));
+        let prod_spec_off = parse(&["--producer-speculative-pending-writes=false"])
+            .expect("explicit false producer spec flag");
+        assert_eq!(
+            prod_spec_off.producer_speculative_pending_writes,
+            Some(false)
         );
         assert!(parse(&["--http-read-mode", "unknown"]).is_err());
 
