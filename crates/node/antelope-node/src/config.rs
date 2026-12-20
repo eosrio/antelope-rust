@@ -953,8 +953,7 @@ pub struct StorageConfigSection {
     pub keep_recent_sealed_segments: Option<usize>,
     /// Trailing byte window at the tip of each active block-log or SHiP data file kept warm in
     /// Linux page cache before incrementally advising older durably synced pages (default
-    /// `67108864` = `64 MiB`; `0` advises all page-aligned synced bytes past the header page
-    /// immediately after durable sync).
+    /// `67108864` = `64 MiB`; minimum `1048576` = `1 MiB`).
     pub keep_recent_page_cache_bytes: Option<u64>,
 }
 

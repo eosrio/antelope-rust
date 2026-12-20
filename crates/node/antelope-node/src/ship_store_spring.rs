@@ -9156,6 +9156,7 @@ mod prr061_reader_tests {
 
             let active_log_path = tmp.path().join("trace_history.log");
             reset_advice_log_for_test();
+            let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
             // Unsynced appends (`sync = false`) must emit ZERO advice before `sync_all()`.
             for bn in 1u32..=6 {
                 let mut bid_bytes = [bn as u8; 32];
@@ -9165,8 +9166,10 @@ mod prr061_reader_tests {
                     .unwrap();
             }
             assert!(take_advice_log_for_test().is_empty());
-            let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
-            assert_eq!(syncs_before, 0);
+            assert_eq!(
+                durable_sync_count_for_path_for_test(&active_log_path),
+                syncs_before
+            );
 
             cat.sync_all().unwrap();
             let sync_log = take_advice_log_for_test();

@@ -623,6 +623,7 @@ fn record_advice_for_test(file: &File, offset: u64, len: u64, path_hint: Option<
 #[cfg(test)]
 pub(crate) fn reset_advice_log_for_test() {
     ADVICE_LOG.with(|log| log.borrow_mut().clear());
+    DURABLE_SYNC_COUNTS.with(|counts| counts.borrow_mut().clear());
 }
 
 #[cfg(test)]
@@ -893,29 +894,31 @@ mod tests {
         advise_dontneed_file(&pipe_file, 0, 0, None);
         assert_eq!(take_advice_log_for_test().len(), 1);
 
-        // 3. Invalid negative `loff_t` offset (> i64::MAX): on Linux `posix_fadvise` returns
-        //    `EINVAL`; helper must debug-log and ignore cleanly without panicking.
-        let reg_path = tmp.path().join("invalid-offset.zblk");
+        // 3. Invalid negative `loff_t` length (> i64::MAX): on Linux `ksys_fadvise64_64` checks
+        //    `if (len < 0) return -EINVAL;`; helper must debug-log and ignore cleanly without
+        //    panicking.
+        let reg_path = tmp.path().join("invalid-len.zblk");
         fs::write(&reg_path, b"einval-fail-open").unwrap();
         let reg_file = File::open(&reg_path).unwrap();
-        let invalid_offset = (i64::MAX as u64) + 1;
+        let invalid_len = (i64::MAX as u64) + 1;
 
         #[cfg(target_os = "linux")]
         {
             let err = rustix::fs::fadvise(
                 &reg_file,
-                invalid_offset,
-                None,
+                0,
+                std::num::NonZeroU64::new(invalid_len),
                 rustix::fs::Advice::DontNeed,
             )
-            .expect_err("Linux posix_fadvise with negative loff_t offset must return EINVAL");
+            .expect_err("Linux posix_fadvise with negative loff_t len must return EINVAL");
             assert_eq!(err, rustix::io::Errno::INVAL);
         }
 
         reset_advice_log_for_test();
-        advise_dontneed_file(&reg_file, invalid_offset, 0, Some(&reg_path));
+        advise_dontneed_file(&reg_file, 0, invalid_len, Some(&reg_path));
         let log = take_advice_log_for_test();
         assert_eq!(log.len(), 1);
-        assert_eq!(log[0].offset, invalid_offset);
+        assert_eq!(log[0].offset, 0);
+        assert_eq!(log[0].len, invalid_len);
     }
 }
