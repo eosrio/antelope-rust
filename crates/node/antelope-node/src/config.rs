@@ -56,7 +56,7 @@ use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
 pub use crate::page_cache::{
     DEFAULT_EVICT_SEALED_PAGE_CACHE, DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES,
-    DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, SealedPageCachePolicy,
+    DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, MIN_KEEP_RECENT_PAGE_CACHE_BYTES, SealedPageCachePolicy,
 };
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
@@ -3185,6 +3185,16 @@ pub fn resolve_run_options_with_registry(
     };
     disk_guard.validate()?;
 
+    let keep_recent_page_cache_bytes = cfg
+        .storage
+        .keep_recent_page_cache_bytes
+        .unwrap_or(DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES);
+    if keep_recent_page_cache_bytes < MIN_KEEP_RECENT_PAGE_CACHE_BYTES {
+        anyhow::bail!(
+            "[storage].keep_recent_page_cache_bytes must be >= {MIN_KEEP_RECENT_PAGE_CACHE_BYTES} \
+             (1 MiB); got {keep_recent_page_cache_bytes}"
+        );
+    }
     let sealed_page_cache = SealedPageCachePolicy {
         evict_sealed_page_cache: cfg
             .storage
@@ -3194,10 +3204,7 @@ pub fn resolve_run_options_with_registry(
             .storage
             .keep_recent_sealed_segments
             .unwrap_or(DEFAULT_KEEP_RECENT_SEALED_SEGMENTS),
-        keep_recent_page_cache_bytes: cfg
-            .storage
-            .keep_recent_page_cache_bytes
-            .unwrap_or(DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES),
+        keep_recent_page_cache_bytes,
     };
 
     cfg.topology.validate()?;
@@ -7411,7 +7418,38 @@ signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
             128 * 1024 * 1024
         );
 
-        // 4. Unknown keys in `[storage]` fail fast under `deny_unknown_fields`.
+        // 4. Reject `keep_recent_page_cache_bytes` below the 1 MiB floor (`0` and `1 MiB - 1`),
+        //    and accept exact `1 MiB` (`1_048_576`).
+        for bad_bytes in [0u64, MIN_KEEP_RECENT_PAGE_CACHE_BYTES - 1] {
+            let bad_toml = format!(
+                "[chain]\nspec = \"specs/example.toml\"\n\n[storage]\nkeep_recent_page_cache_bytes = {bad_bytes}\n"
+            );
+            let err = resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(&bad_toml).unwrap()),
+                RunCliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("keep_recent_page_cache_bytes"),
+                "expected floor validation error for {bad_bytes}, got: {err}"
+            );
+        }
+        let exact_floor = format!(
+            "[chain]\nspec = \"specs/example.toml\"\n\n[storage]\nevict_sealed_page_cache = true\nkeep_recent_page_cache_bytes = {MIN_KEEP_RECENT_PAGE_CACHE_BYTES}\n"
+        );
+        let resolved_floor = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(&exact_floor).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_floor
+                .sealed_page_cache
+                .keep_recent_page_cache_bytes,
+            MIN_KEEP_RECENT_PAGE_CACHE_BYTES
+        );
+
+        // 5. Unknown keys in `[storage]` fail fast under `deny_unknown_fields`.
         let unknown_key = r#"
 [chain]
 spec = "specs/example.toml"

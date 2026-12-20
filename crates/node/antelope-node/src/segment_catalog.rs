@@ -433,7 +433,7 @@ pub(crate) fn copy_sync_rename_unlink_with_advice(
             .open(&tmp_path)?;
         io::copy(&mut src_file, &mut tmp_file)?;
         tmp_file.sync_all()?;
-        record_durable_sync_for_test();
+        record_durable_sync_for_test(&tmp_file);
         if advise_dontneed {
             advise_dontneed_file(&tmp_file, 0, 0, Some(dst));
             advise_dontneed_file(&src_file, 0, 0, Some(src));
@@ -768,8 +768,12 @@ impl SegmentCatalog {
         }
 
         self.segments = discovered;
-        self.page_cache_evictor
-            .seed_existing(self.segments.iter().map(|seg| seg.log_path.clone()));
+        self.page_cache_evictor.seed_existing(
+            self.segments
+                .iter()
+                .map(|seg| (seg.log_path.clone(), seg.log_bytes)),
+            crate::page_cache::PAGE_CACHE_ALIGN_BYTES,
+        );
         Ok(())
     }
 
@@ -1006,7 +1010,7 @@ impl SegmentCatalog {
 
         // 1. Flush active log and index durably.
         active_log_file.sync_all()?;
-        record_durable_sync_for_test();
+        record_durable_sync_for_test(&active_log_file);
         active_index_file.sync_all()?;
         if advise_now {
             advise_remaining_file(&active_log_file, remaining_seal, Some(&dst_log));
@@ -1470,7 +1474,7 @@ mod tests {
     #[test]
     fn segment_catalog_page_cache_advice_recency_window_and_cross_fs_copy() {
         use crate::page_cache::{
-            durable_sync_epoch_for_test, file_identity_of_path, reset_advice_log_for_test,
+            durable_sync_count_for_path_for_test, file_identity_of_path, reset_advice_log_for_test,
             take_advice_log_for_test,
         };
 
@@ -1505,8 +1509,8 @@ mod tests {
             let active_idx = tmp.path().join("blocks.index");
 
             reset_advice_log_for_test();
-            let epoch_before = durable_sync_epoch_for_test();
             let (lf, idxf) = make_active(&active_log, &active_idx, 1);
+            let syncs_before = durable_sync_count_for_path_for_test(&active_log);
             catalog
                 .rotate_active_files(lf, idxf, &active_log, &active_idx, 1, 4)
                 .unwrap();
@@ -1516,7 +1520,7 @@ mod tests {
                 log[0].file_id,
                 file_identity_of_path(&tmp.path().join("blocks-1-4.log"))
             );
-            assert!(log[0].sync_epoch > epoch_before);
+            assert_eq!(log[0].file_sync_count, syncs_before + 1);
         }
 
         // 2. N = 2: holds 2 newest sealed segments warm, advises seg 1 when seg 3 rotates,
@@ -1566,14 +1570,15 @@ mod tests {
             let src_id = file_identity_of_path(&src);
 
             reset_advice_log_for_test();
-            let epoch_before = durable_sync_epoch_for_test();
             copy_sync_rename_unlink_with_advice(&src, &dst, true).unwrap();
             let log = take_advice_log_for_test();
             assert_eq!(log.len(), 2);
             assert_eq!(log[0].file_id, file_identity_of_path(&dst));
             assert_eq!(log[1].file_id, src_id);
-            assert!(log[0].sync_epoch > epoch_before);
-            assert!(log[1].sync_epoch > epoch_before);
+            assert_eq!(
+                log[0].file_sync_count, 1,
+                "destination temp file must be durably synced before advising"
+            );
         }
     }
 }

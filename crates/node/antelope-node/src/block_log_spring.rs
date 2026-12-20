@@ -921,7 +921,6 @@ impl SpringBlockLog {
             self.active = Some(active);
         }
 
-        let active_log_path = self.dir.join("blocks.log");
         let active = self.active.as_mut().expect("active initialized");
         let record_offset = active.end_of_block_pos;
 
@@ -935,12 +934,15 @@ impl SpringBlockLog {
         active.log_file.write_all(&framed)?;
         if sync {
             active.log_file.sync_data()?;
-            record_durable_sync_for_test();
-            self.active_prefix_evictor.advise_synced_prefix(
-                &active.log_file,
-                new_end_pos,
-                Some(&active_log_path),
-            );
+            record_durable_sync_for_test(&active.log_file);
+            if self.active_prefix_evictor.is_enabled() {
+                let active_log_path = self.dir.join("blocks.log");
+                self.active_prefix_evictor.advise_synced_prefix(
+                    &active.log_file,
+                    new_end_pos,
+                    Some(&active_log_path),
+                );
+            }
         }
 
         let idx_file = active.index_file.as_mut().ok_or_else(|| {
@@ -1021,13 +1023,15 @@ impl SpringBlockLog {
         }
         if let Some(active) = &self.active {
             active.log_file.sync_all()?;
-            record_durable_sync_for_test();
-            let active_log_path = self.dir.join("blocks.log");
-            self.active_prefix_evictor.advise_synced_prefix(
-                &active.log_file,
-                active.log_bytes,
-                Some(&active_log_path),
-            );
+            record_durable_sync_for_test(&active.log_file);
+            if self.active_prefix_evictor.is_enabled() {
+                let active_log_path = self.dir.join("blocks.log");
+                self.active_prefix_evictor.advise_synced_prefix(
+                    &active.log_file,
+                    active.log_bytes,
+                    Some(&active_log_path),
+                );
+            }
             if let Some(idx) = &active.index_file {
                 idx.sync_all()?;
             }
@@ -4168,7 +4172,7 @@ mod prr057_tests {
     #[test]
     fn spring_block_log_advises_only_sealed_segments_past_recency_window() {
         use crate::page_cache::{
-            PAGE_CACHE_ALIGN_BYTES, durable_sync_epoch_for_test, file_identity_of_path,
+            PAGE_CACHE_ALIGN_BYTES, durable_sync_count_for_path_for_test, file_identity_of_path,
             reset_advice_log_for_test, take_advice_log_for_test,
         };
 
@@ -4222,17 +4226,12 @@ mod prr057_tests {
             let chain_id = Checksum256([0x45; 32]);
             let mut cfg = SpringBlockLogConfig::new(tmp.path()).with_chain_id(chain_id);
             cfg.stride = 100;
-            cfg.page_cache = SealedPageCachePolicy {
-                evict_sealed_page_cache: true,
-                keep_recent_sealed_segments: 2,
-                keep_recent_page_cache_bytes: 8 * 1024,
-            };
+            cfg.page_cache = SealedPageCachePolicy::enabled_with_tail_for_test(2, 8 * 1024);
             let mut log = SpringBlockLog::open_rw(cfg).unwrap();
 
             let mut prev = Checksum256([0x01; 32]);
             prev.0[0..4].copy_from_slice(&1u32.to_be_bytes());
             reset_advice_log_for_test();
-            let epoch_before = durable_sync_epoch_for_test();
 
             // Unsynced appends (`sync = false`) must never issue advice before `sync_all()`.
             for bn in 2u32..=8 {
@@ -4242,20 +4241,75 @@ mod prr057_tests {
             }
             assert!(take_advice_log_for_test().is_empty());
 
-            // Durable `sync_all()` advances sync_epoch and advises page-aligned synced prefix
-            // past page 0 preamble while preserving trailing 8 KiB warm.
+            let active_log_path = tmp.path().join("blocks.log");
+            let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
+
+            // Durable `sync_all()` advances THIS file's sync count and advises page-aligned
+            // synced prefix past page 0 preamble while preserving trailing 8 KiB warm.
             log.sync_all().unwrap();
             let advised = take_advice_log_for_test();
             assert_eq!(advised.len(), 1);
-            assert_eq!(
-                advised[0].file_id,
-                file_identity_of_path(&tmp.path().join("blocks.log"))
-            );
+            assert_eq!(advised[0].file_id, file_identity_of_path(&active_log_path));
             assert!(advised[0].offset >= PAGE_CACHE_ALIGN_BYTES);
             assert_eq!(advised[0].offset % PAGE_CACHE_ALIGN_BYTES, 0);
             assert_eq!(advised[0].len % PAGE_CACHE_ALIGN_BYTES, 0);
             assert!(advised[0].len > 0);
-            assert!(advised[0].sync_epoch > epoch_before);
+            let active_bytes = log.active.as_ref().unwrap().log_bytes;
+            assert!(advised[0].offset + advised[0].len <= active_bytes.saturating_sub(8 * 1024));
+            assert_eq!(advised[0].file_sync_count, syncs_before + 1);
         }
+    }
+
+    #[test]
+    fn spring_block_log_live_append_advises_synced_active_prefix_per_file_sync() {
+        use crate::page_cache::{
+            PAGE_CACHE_ALIGN_BYTES, durable_sync_count_for_path_for_test, file_identity_of_path,
+            reset_advice_log_for_test, take_advice_log_for_test,
+        };
+
+        const TAIL: u64 = 256 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_id = Checksum256([0x46; 32]);
+        let mut cfg = SpringBlockLogConfig::new(tmp.path()).with_chain_id(chain_id);
+        cfg.stride = 100;
+        cfg.page_cache = SealedPageCachePolicy::enabled_with_tail_for_test(2, TAIL);
+        let mut log = SpringBlockLog::open_rw(cfg).unwrap();
+
+        let active_log_path = tmp.path().join("blocks.log");
+        let mut prev = Checksum256([0x01; 32]);
+        prev.0[0..4].copy_from_slice(&1u32.to_be_bytes());
+        let mut expected_offset = PAGE_CACHE_ALIGN_BYTES;
+        let mut advice_events = 0usize;
+
+        reset_advice_log_for_test();
+        for bn in 2u32..=6 {
+            let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
+            let (bid, raw) = big_block(bn, prev);
+            log.append_raw(bn, bid, &raw).unwrap();
+            prev = bid;
+
+            let active_id = file_identity_of_path(&active_log_path);
+            let active_bytes = log.active.as_ref().unwrap().log_bytes;
+            let syncs_after = durable_sync_count_for_path_for_test(&active_log_path);
+            assert_eq!(syncs_after, syncs_before + 1);
+
+            let advised = take_advice_log_for_test();
+            assert_eq!(advised.len(), 1);
+            assert_eq!(advised[0].file_id, active_id);
+            assert_eq!(advised[0].offset, expected_offset);
+            assert!(advised[0].len >= PAGE_CACHE_ALIGN_BYTES);
+            assert_eq!(advised[0].len % PAGE_CACHE_ALIGN_BYTES, 0);
+            assert!(
+                advised[0].offset + advised[0].len <= active_bytes.saturating_sub(TAIL),
+                "advised end {} must stay <= synced_len {} - tail {}",
+                advised[0].offset + advised[0].len,
+                active_bytes,
+                TAIL
+            );
+            assert_eq!(advised[0].file_sync_count, syncs_before + 1);
+            expected_offset += advised[0].len;
+            advice_events += 1;
+        }
+        assert_eq!(advice_events, 5);
     }
 }

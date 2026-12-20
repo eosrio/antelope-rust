@@ -40,6 +40,10 @@ pub const DEFAULT_KEEP_RECENT_SEALED_SEGMENTS: usize = 2;
 /// reads.
 pub const DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Minimum allowed operator-configured value for `[storage].keep_recent_page_cache_bytes`
+/// (`1 MiB`), preventing misconfiguration from evicting the live tip working set.
+pub const MIN_KEEP_RECENT_PAGE_CACHE_BYTES: u64 = 1024 * 1024;
+
 /// Page-alignment granularity (`4 KiB`) used to align incremental active-prefix advice ranges so
 /// partial pages overlapping the file header or warm tip window are never evicted prematurely.
 pub const PAGE_CACHE_ALIGN_BYTES: u64 = 4096;
@@ -58,8 +62,7 @@ pub struct SealedPageCachePolicy {
     /// their remaining suffix (`0` advises immediately upon seal after `sync_all()`; default `2`).
     pub keep_recent_sealed_segments: usize,
     /// Trailing byte window at the tip of each active data file kept warm in Linux page cache
-    /// before incrementally advising older synced pages (default `64 MiB`; `0` advises all
-    /// page-aligned synced bytes past the protected header page immediately after durable sync).
+    /// before incrementally advising older synced pages (default `64 MiB`, config floor `1 MiB`).
     pub keep_recent_page_cache_bytes: u64,
 }
 
@@ -108,6 +111,21 @@ impl SealedPageCachePolicy {
     pub const fn advises_immediately(self) -> bool {
         self.evict_sealed_page_cache && self.keep_recent_sealed_segments == 0
     }
+
+    /// Test-only constructor allowing small active tail windows (below the `1 MiB` operator config
+    /// floor) so unit tests can exercise incremental synced-prefix eviction on compact fixtures.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn enabled_with_tail_for_test(
+        keep_recent_sealed_segments: usize,
+        keep_recent_page_cache_bytes: u64,
+    ) -> Self {
+        Self {
+            evict_sealed_page_cache: true,
+            keep_recent_sealed_segments,
+            keep_recent_page_cache_bytes,
+        }
+    }
 }
 
 /// Rounds `bytes` up to the next multiple of [`PAGE_CACHE_ALIGN_BYTES`] (`0` stays `0`).
@@ -146,6 +164,29 @@ impl RemainingSealRange {
         Self {
             protected_prefix: 0,
             suffix_offset: 0,
+        }
+    }
+
+    /// Reconstructs a bounded remaining seal range for a pre-existing sealed file discovered on
+    /// store reopen, covering only the protected header page (if any) plus the trailing
+    /// `<= tail_window_bytes` suffix so post-restart FIFO eviction never triggers a multi-GB
+    /// whole-file `fadvise` under the writer lock.
+    #[must_use]
+    pub(crate) const fn bounded_for_existing_file(
+        file_len: u64,
+        protected_prefix_bytes: u64,
+        tail_window_bytes: u64,
+    ) -> Self {
+        let protected_prefix = align_up_page(protected_prefix_bytes);
+        let raw_suffix = align_down_page(file_len.saturating_sub(tail_window_bytes));
+        let suffix_offset = if raw_suffix > protected_prefix {
+            raw_suffix
+        } else {
+            protected_prefix
+        };
+        Self {
+            protected_prefix,
+            suffix_offset,
         }
     }
 }
@@ -266,6 +307,12 @@ impl ActivePrefixEvictor {
             protected_prefix: AtomicU64::new(protected),
             advised_end: AtomicU64::new(protected),
         }
+    }
+
+    /// Returns `true` when active-prefix page-cache eviction is enabled.
+    #[must_use]
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.policy.evict_sealed_page_cache
     }
 
     /// Updates the protected leading prefix (e.g. when a new active Spring `blocks.log` preamble
@@ -389,24 +436,34 @@ impl SealedSegmentEvictor {
         self.policy.advises_immediately()
     }
 
-    /// Seeds the FIFO with the newest `min(paths.len(), keep_recent_sealed_segments)` pre-existing
-    /// sealed data files discovered at store open without issuing any I/O.
-    pub(crate) fn seed_existing<I>(&mut self, paths: I)
+    /// Seeds the FIFO with the newest `min(entries.len(), keep_recent_sealed_segments)`
+    /// pre-existing sealed data files discovered at store open without issuing any I/O.
+    ///
+    /// Each `(path, file_len)` entry is paired with a bounded [`RemainingSealRange`] computed from
+    /// `file_len`, `protected_prefix_bytes`, and `policy.keep_recent_page_cache_bytes` so post-open
+    /// FIFO eviction advises at most the header page plus the trailing tail window (never a
+    /// multi-GB whole-file `fadvise`).
+    pub(crate) fn seed_existing<I>(&mut self, entries: I, protected_prefix_bytes: u64)
     where
-        I: IntoIterator<Item = PathBuf>,
+        I: IntoIterator<Item = (PathBuf, u64)>,
     {
         self.recent.clear();
         if !self.policy.evict_sealed_page_cache || self.policy.keep_recent_sealed_segments == 0 {
             return;
         }
         let keep = self.policy.keep_recent_sealed_segments;
-        for path in paths {
+        let tail = self.policy.keep_recent_page_cache_bytes;
+        for (path, file_len) in entries {
             if self.recent.len() == keep {
                 self.recent.pop_front();
             }
             self.recent.push_back(QueuedSealedFile {
                 path,
-                remaining: RemainingSealRange::whole_file(),
+                remaining: RemainingSealRange::bounded_for_existing_file(
+                    file_len,
+                    protected_prefix_bytes,
+                    tail,
+                ),
             });
         }
     }
@@ -451,20 +508,16 @@ impl SealedSegmentEvictor {
 }
 
 /// Real OS file identity captured from an open `&File` handle in tests (independent of any
-/// caller-supplied path string).
+/// caller-supplied path string, and invariant across appends, truncates, and renames).
 #[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FileIdentity {
     #[cfg(unix)]
     Unix { dev: u64, ino: u64 },
     #[cfg(windows)]
-    Windows {
-        creation_time: u64,
-        file_size: u64,
-        is_file: bool,
-    },
+    Windows { creation_time: u64, is_file: bool },
     #[cfg(not(any(unix, windows)))]
-    Other { file_size: u64, is_file: bool },
+    Other { is_file: bool },
 }
 
 #[cfg(test)]
@@ -483,14 +536,12 @@ pub(crate) fn file_identity_of_file(file: &File) -> Option<FileIdentity> {
         use std::os::windows::fs::MetadataExt as _;
         Some(FileIdentity::Windows {
             creation_time: meta.creation_time(),
-            file_size: meta.file_size(),
             is_file: meta.is_file(),
         })
     }
     #[cfg(not(any(unix, windows)))]
     {
         Some(FileIdentity::Other {
-            file_size: meta.len(),
             is_file: meta.is_file(),
         })
     }
@@ -513,45 +564,58 @@ pub(crate) struct RecordedAdvice {
     pub(crate) offset: u64,
     /// Exact byte length passed to `posix_fadvise` (`0` = through EOF).
     pub(crate) len: u64,
-    /// Thread-local durable sync epoch observed at the moment advice was invoked.
-    pub(crate) sync_epoch: u64,
+    /// Per-file durable `sync_data`/`sync_all` count recorded for `file_id` at the moment advice
+    /// was invoked (syncs on other files do not increment this counter).
+    pub(crate) file_sync_count: u64,
 }
 
 #[cfg(test)]
 thread_local! {
     static ADVICE_LOG: std::cell::RefCell<Vec<RecordedAdvice>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static DURABLE_SYNC_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DURABLE_SYNC_COUNTS: std::cell::RefCell<std::collections::HashMap<FileIdentity, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Records that a durable `sync_data()` / `sync_all()` just completed on the calling thread.
-/// Compiled away in non-test builds.
+/// Records that a durable `sync_data()` / `sync_all()` just completed on `file` (keyed strictly
+/// by that exact file's OS identity). Compiled away in non-test builds.
 #[cfg(test)]
 #[inline]
-pub(crate) fn record_durable_sync_for_test() {
-    DURABLE_SYNC_EPOCH.with(|epoch| epoch.set(epoch.get().saturating_add(1)));
+pub(crate) fn record_durable_sync_for_test(file: &File) {
+    if let Some(id) = file_identity_of_file(file) {
+        DURABLE_SYNC_COUNTS.with(|counts| {
+            let mut map = counts.borrow_mut();
+            let entry = map.entry(id).or_insert(0);
+            *entry = entry.saturating_add(1);
+        });
+    }
 }
 
 #[cfg(not(test))]
 #[inline]
-pub(crate) fn record_durable_sync_for_test() {}
+pub(crate) fn record_durable_sync_for_test(_file: &File) {}
 
 #[cfg(test)]
-pub(crate) fn durable_sync_epoch_for_test() -> u64 {
-    DURABLE_SYNC_EPOCH.with(std::cell::Cell::get)
+pub(crate) fn durable_sync_count_for_file_id_for_test(id: FileIdentity) -> u64 {
+    DURABLE_SYNC_COUNTS.with(|counts| counts.borrow().get(&id).copied().unwrap_or(0))
+}
+
+#[cfg(test)]
+pub(crate) fn durable_sync_count_for_path_for_test(path: &Path) -> u64 {
+    file_identity_of_path(path).map_or(0, durable_sync_count_for_file_id_for_test)
 }
 
 #[cfg(test)]
 fn record_advice_for_test(file: &File, offset: u64, len: u64, path_hint: Option<&Path>) {
     let file_id = file_identity_of_file(file);
-    let sync_epoch = durable_sync_epoch_for_test();
+    let file_sync_count = file_id.map_or(0, durable_sync_count_for_file_id_for_test);
     ADVICE_LOG.with(|log| {
         log.borrow_mut().push(RecordedAdvice {
             file_id,
             path: path_hint.map(Path::to_path_buf),
             offset,
             len,
-            sync_epoch,
+            file_sync_count,
         });
     });
 }
@@ -617,41 +681,55 @@ mod tests {
         let expected_id = file_identity_of_file(&file);
 
         // Policy enabled with 8 KiB tail window and 32-byte header (protected to 4 KiB page 0).
-        let policy = SealedPageCachePolicy {
-            evict_sealed_page_cache: true,
-            keep_recent_sealed_segments: 2,
-            keep_recent_page_cache_bytes: 8 * 1024,
-        };
+        let policy = SealedPageCachePolicy::enabled_with_tail_for_test(2, 8 * 1024);
         let evictor = ActivePrefixEvictor::new(policy, 32);
+
+        // Create a distinct sibling file whose syncs must NEVER bump `file`'s per-file sync count.
+        let other_path = tmp.path().join("other.wal");
+        let other_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&other_path)
+            .unwrap();
+        let other_id = file_identity_of_file(&other_file);
+        #[cfg(unix)]
+        assert_ne!(other_id, expected_id);
+        record_durable_sync_for_test(&other_file);
+        if other_id != expected_id {
+            assert_eq!(durable_sync_count_for_path_for_test(&path), 0);
+        }
 
         // 1. Below protected (4 KiB) + tail (8 KiB) = 12 KiB -> zero advice.
         reset_advice_log_for_test();
-        record_durable_sync_for_test();
+        record_durable_sync_for_test(&file);
         evictor.advise_synced_prefix(&file, 12 * 1024, Some(&path));
         assert!(take_advice_log_for_test().is_empty());
 
         // 2. Synced to 16 KiB + 500 B -> target aligns down to 8 KiB -> advises [4096, 8192).
-        let epoch1 = durable_sync_epoch_for_test();
-        record_durable_sync_for_test();
+        let syncs_before = durable_sync_count_for_path_for_test(&path);
+        record_durable_sync_for_test(&file);
         evictor.advise_synced_prefix(&file, 16 * 1024 + 500, Some(&path));
         let log1 = take_advice_log_for_test();
         assert_eq!(log1.len(), 1);
         assert_eq!(log1[0].file_id, expected_id);
         assert_eq!(log1[0].offset, 4096);
         assert_eq!(log1[0].len, 4096);
-        assert_eq!(log1[0].sync_epoch, epoch1 + 1);
+        assert_eq!(log1[0].file_sync_count, syncs_before + 1);
 
         // 3. Repeat same synced_len -> zero redundant advice.
         evictor.advise_synced_prefix(&file, 16 * 1024 + 500, Some(&path));
         assert!(take_advice_log_for_test().is_empty());
 
         // 4. Synced to 28 KiB -> target 20 KiB -> advises contiguous delta [8192, 20480) (len 12288).
-        record_durable_sync_for_test();
+        record_durable_sync_for_test(&file);
         evictor.advise_synced_prefix(&file, 28 * 1024, Some(&path));
         let log2 = take_advice_log_for_test();
         assert_eq!(log2.len(), 1);
         assert_eq!(log2[0].offset, 8192);
         assert_eq!(log2[0].len, 12 * 1024);
+        assert_eq!(log2[0].file_sync_count, syncs_before + 2);
 
         // 5. Remaining seal range only covers tiny header [0, 4096) + suffix [20480, EOF),
         //    never re-advising [4096, 20480).
@@ -752,30 +830,38 @@ mod tests {
     }
 
     #[test]
-    fn seed_existing_does_zero_io_and_evicts_oldest_on_next_seal() {
+    fn seed_existing_does_zero_io_and_evicts_bounded_range_on_next_seal() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let make = |idx: u32| -> PathBuf {
+        let make = |idx: u32, len: usize| -> (PathBuf, u64) {
             let p = tmp.path().join(format!("seed-{idx}.log"));
-            fs::write(&p, format!("data-{idx}").as_bytes()).unwrap();
-            p
+            fs::write(&p, vec![idx as u8; len]).unwrap();
+            (p, len as u64)
         };
-        let s1 = make(1);
-        let s2 = make(2);
-        let s3 = make(3);
-        let s4 = make(4);
+        let s1 = make(1, 32 * 1024);
+        let s2 = make(2, 32 * 1024);
+        let s3 = make(3, 4 * 1024);
+        let s4 = make(4, 32 * 1024);
 
         reset_advice_log_for_test();
-        let mut evictor = SealedSegmentEvictor::new(SealedPageCachePolicy::enabled());
-        evictor.seed_existing([s1, s2.clone(), s3]);
+        let mut evictor = SealedSegmentEvictor::new(
+            SealedPageCachePolicy::enabled_with_tail_for_test(2, 8 * 1024),
+        );
+        evictor.seed_existing([s1, s2.clone(), s3], 32);
         assert!(
             take_advice_log_for_test().is_empty(),
             "seeding existing segments on open must not issue advice"
         );
 
-        evictor.record_sealed_file(s4, RemainingSealRange::whole_file());
+        // Next seal evicts `s2` (32 KiB) using its bounded range: header [0, 4096) + suffix [24576, EOF).
+        evictor.record_sealed_file(s4.0, RemainingSealRange::whole_file());
         let log = take_advice_log_for_test();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].file_id, file_identity_of_path(&s2));
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].file_id, file_identity_of_path(&s2.0));
+        assert_eq!(log[0].offset, 0);
+        assert_eq!(log[0].len, PAGE_CACHE_ALIGN_BYTES);
+        assert_eq!(log[1].file_id, file_identity_of_path(&s2.0));
+        assert_eq!(log[1].offset, 24 * 1024);
+        assert_eq!(log[1].len, 0);
     }
 
     #[test]
@@ -783,12 +869,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing = tmp.path().join("does-not-exist.zblk");
 
-        // Missing path must fail open cleanly (debug-logged and ignored).
+        // 1. Missing path must fail open cleanly (debug-logged and ignored).
         reset_advice_log_for_test();
         advise_dontneed_path(&missing);
         assert!(take_advice_log_for_test().is_empty());
 
-        // Pipe fd: on Linux `posix_fadvise` returns `ESPIPE`; helper must ignore it cleanly.
+        // 2. Pipe fd: on Linux `posix_fadvise` returns `ESPIPE`; helper must ignore it cleanly.
         let (pipe_reader, _pipe_writer) = std::io::pipe().expect("create OS pipe");
         #[cfg(unix)]
         let pipe_file = File::from(std::os::fd::OwnedFd::from(pipe_reader));
@@ -806,5 +892,30 @@ mod tests {
         reset_advice_log_for_test();
         advise_dontneed_file(&pipe_file, 0, 0, None);
         assert_eq!(take_advice_log_for_test().len(), 1);
+
+        // 3. Invalid negative `loff_t` offset (> i64::MAX): on Linux `posix_fadvise` returns
+        //    `EINVAL`; helper must debug-log and ignore cleanly without panicking.
+        let reg_path = tmp.path().join("invalid-offset.zblk");
+        fs::write(&reg_path, b"einval-fail-open").unwrap();
+        let reg_file = File::open(&reg_path).unwrap();
+        let invalid_offset = (i64::MAX as u64) + 1;
+
+        #[cfg(target_os = "linux")]
+        {
+            let err = rustix::fs::fadvise(
+                &reg_file,
+                invalid_offset,
+                None,
+                rustix::fs::Advice::DontNeed,
+            )
+            .expect_err("Linux posix_fadvise with negative loff_t offset must return EINVAL");
+            assert_eq!(err, rustix::io::Errno::INVAL);
+        }
+
+        reset_advice_log_for_test();
+        advise_dontneed_file(&reg_file, invalid_offset, 0, Some(&reg_path));
+        let log = take_advice_log_for_test();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].offset, invalid_offset);
     }
 }
