@@ -2092,6 +2092,38 @@ fn is_priority_writer_command(cmd: &WriterCommand) -> bool {
     )
 }
 
+/// RAII guard for `pending_priority_commands`: increments on creation when armed, transfers
+/// ownership to [`ApiSchedule::finish_command`] via [`Self::disarm`], and automatically
+/// decrements on drop if enqueueing fails, panics, or `spawn_blocking` unwinds.
+struct PriorityCommandGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl PriorityCommandGuard {
+    fn new_if(is_priority: bool, counter: &Arc<AtomicUsize>) -> Self {
+        if is_priority {
+            counter.fetch_add(1, Ordering::Release);
+            Self {
+                counter: Some(Arc::clone(counter)),
+            }
+        } else {
+            Self { counter: None }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.counter = None;
+    }
+}
+
+impl Drop for PriorityCommandGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// `/v1/chain/get_info` snapshot the chain writer republishes with every new head, so the
 /// HTTP API serves `get_info` without a writer round trip (PRR-045, Spring `get_info_db`).
 /// `None` until the writer finishes startup.
@@ -2552,33 +2584,33 @@ impl WriterClient {
         {
             bail!("legacy DPoS is follower-only: this operation requires Savanna");
         }
-        let is_priority = is_priority_writer_command(&cmd);
-        if is_priority {
-            self.pending_priority_commands
-                .fetch_add(1, Ordering::Release);
-        }
+        let mut guard = PriorityCommandGuard::new_if(
+            is_priority_writer_command(&cmd),
+            &self.pending_priority_commands,
+        );
         match self.tx.try_send(cmd) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                guard.disarm();
+                Ok(())
+            }
             Err(std_mpsc::TrySendError::Full(cmd)) => {
                 let tx = self.tx.clone();
-                let sent = tokio::task::spawn_blocking(move || tx.send(cmd).is_ok())
-                    .await
-                    .map_err(|e| anyhow!("writer dispatch join error: {e}"))?;
+                let sent = tokio::task::spawn_blocking(move || {
+                    let ok = tx.send(cmd).is_ok();
+                    if ok {
+                        guard.disarm();
+                    }
+                    ok
+                })
+                .await
+                .map_err(|e| anyhow!("writer dispatch join error: {e}"))?;
                 if sent {
                     Ok(())
                 } else {
-                    if is_priority {
-                        self.pending_priority_commands
-                            .fetch_sub(1, Ordering::AcqRel);
-                    }
                     Err(WriterUnavailableError("chain writer thread has stopped".to_owned()).into())
                 }
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
-                if is_priority {
-                    self.pending_priority_commands
-                        .fetch_sub(1, Ordering::AcqRel);
-                }
                 Err(WriterUnavailableError("chain writer thread has stopped".to_owned()).into())
             }
         }
@@ -3467,22 +3499,16 @@ impl RuntimeChainApiService {
     ) -> Result<T, ApiError> {
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         let cmd = build(reply_tx);
-        let is_priority = is_priority_writer_command(&cmd);
-        if is_priority {
-            self.writer
-                .pending_priority_commands
-                .fetch_add(1, Ordering::Release);
-        }
+        let mut guard = PriorityCommandGuard::new_if(
+            is_priority_writer_command(&cmd),
+            &self.writer.pending_priority_commands,
+        );
         if self.writer.tx.send(cmd).is_err() {
-            if is_priority {
-                self.writer
-                    .pending_priority_commands
-                    .fetch_sub(1, Ordering::AcqRel);
-            }
             return Err(ApiError::Internal(
                 "chain writer thread is not running".into(),
             ));
         }
+        guard.disarm();
         // An HTTP request stops waiting at its deadline, so a busy writer does not pin the
         // blocking worker after the request has answered 408 (PRR-012).
         let Some(ctx) = crate::http_api::current_request_context() else {
@@ -5556,13 +5582,9 @@ impl NodeRuntimeHandle {
         if let Some(ha) = &self.ha_mesh {
             ha.shutdown();
         }
-        self.writer
-            .pending_priority_commands
-            .fetch_add(1, Ordering::Release);
-        if self.writer.tx.try_send(WriterCommand::Shutdown).is_err() {
-            self.writer
-                .pending_priority_commands
-                .fetch_sub(1, Ordering::AcqRel);
+        let mut guard = PriorityCommandGuard::new_if(true, &self.writer.pending_priority_commands);
+        if self.writer.tx.try_send(WriterCommand::Shutdown).is_ok() {
+            guard.disarm();
         }
     }
 
@@ -10240,6 +10262,8 @@ struct WriterContext<B: FinalizedBackend> {
     mempool: PendingTrxPool,
     /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
     pending_block_eviction_epoch: u64,
+    /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
+    pending_block_rebuild_backoff: Option<(u32, u64, usize)>,
     /// Number of queued/stashed priority writer commands waiting on the writer channel so
     /// bounded speculative rebuilds yield promptly to consensus/lifecycle work.
     pending_priority_commands: Arc<AtomicUsize>,
@@ -11798,6 +11822,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             fork_tree,
             pq_fork_tracker: PqSavannaForkTracker::new(),
             pending_block_eviction_epoch: mempool.eviction_epoch(),
+            pending_block_rebuild_backoff: None,
             pending_priority_commands: Arc::clone(&pending_priority_commands),
             mempool,
             finalizer_worker,
@@ -13118,6 +13143,15 @@ trait SpeculativeTrxHost {
     fn pending_block_eviction_epoch(&self) -> u64;
     /// Records the `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
     fn set_pending_block_eviction_epoch(&mut self, epoch: u64);
+    /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
+    fn rebuild_backoff(&self) -> Option<(u32, u64, usize)>;
+    /// Updates the zero-progress rebuild backoff key.
+    fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>);
+    /// Wall-clock budget between candidates for one pending-block rebuild pass (injectable for
+    /// deterministic tests; defaults to [`SPECULATIVE_REBUILD_BUDGET`]).
+    fn rebuild_pass_budget(&self) -> Duration {
+        SPECULATIVE_REBUILD_BUDGET
+    }
     /// Single canonical abort entry point for any open speculative pending block session.
     fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError>;
     /// Returns `true` when a priority consensus/lifecycle command (block apply, produce, vote,
@@ -13174,8 +13208,17 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
         self.pending_block_eviction_epoch = epoch;
     }
 
+    fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+        self.pending_block_rebuild_backoff
+    }
+
+    fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>) {
+        self.pending_block_rebuild_backoff = key;
+    }
+
     fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
         self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.pending_block_rebuild_backoff = None;
         self.ctrl.abort_pending_speculative_block()
     }
 
@@ -13207,15 +13250,19 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 }
 
 /// Aborts any stale speculative pending block and cleanly rebuilds up to
-/// [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] FIFO transactions within
-/// [`SPECULATIVE_REBUILD_BUDGET`], yielding immediately when a priority writer command or
-/// caller cancellation arrives.
+/// [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] FIFO transactions, checking the pass budget
+/// (`ctx.rebuild_pass_budget()`), priority writer commands, and cancellation between candidates.
 ///
-/// Replayed transactions skip subjective billing (`skip_subjective_billing = true`) so no
-/// transaction is ever charged twice. Only [`antelope_chain::SpeculativeExecError::Permanent`]
-/// failures are evicted from `PendingTrxPool`; transient deferrals (pending block CPU/NET cap,
-/// subjective throttle, rebuild deadline, cancellation) stop the rebuild pass without evicting
-/// the candidate or any later dependents.
+/// Each replayed transaction receives its normal admission per-transaction hard deadline (never
+/// clamped under the pass budget) and skips subjective billing (`skip_subjective_billing = true`)
+/// so no transaction is ever charged twice:
+/// - `BlockBudgetExhausted`: stops the pass without evicting remaining queued transactions.
+/// - `Transient` (per-tx subjective cap/throttle/deadline): skips past the candidate without
+///   head-of-line blocking later FIFO candidates (and suppresses eviction of later failures so a
+///   dependent of the transiently skipped candidate is never falsely evicted).
+/// - `Permanent`: evicted from `PendingTrxPool` (when no earlier candidate was transiently skipped).
+/// - Zero-progress backoff: if the pass applies 0 transactions, records `(head, epoch, pool_len)`
+///   so subsequent pushes at the same head and pool skip repeated zero-progress passes.
 fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     ctx: &mut H,
     cancel: Option<&Arc<AtomicBool>>,
@@ -13224,7 +13271,15 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     if !ctx.keeps_speculative_writes() {
         return Ok(());
     }
-    if ctx.has_pending_writer_command() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    let head_bn = ctx.head_block_num();
+    let pass_budget = ctx.rebuild_pass_budget();
+    if pass_budget.is_zero()
+        || ctx.has_pending_writer_command()
+        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        let epoch = ctx.trx_pool().eviction_epoch();
+        let pool_len = ctx.trx_pool().len();
+        ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
         return Ok(());
     }
     let now_sec = ctx.pool_now_sec();
@@ -13237,37 +13292,57 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     if candidates.is_empty() {
         let epoch = ctx.trx_pool().eviction_epoch();
         ctx.set_pending_block_eviction_epoch(epoch);
+        ctx.set_rebuild_backoff(None);
         return Ok(());
     }
-    let rebuild_deadline = Instant::now() + SPECULATIVE_REBUILD_BUDGET;
+    let pass_deadline = Instant::now() + pass_budget;
+    let per_tx_limit_us = ctx.trx_time_limit_us(false);
     let mut stale_ids = Vec::new();
+    let mut applied = 0usize;
+    let mut skipped_transient = false;
     for (trx_id, packed, pre_recovered, lane) in candidates {
-        if Instant::now() >= rebuild_deadline
+        if Instant::now() >= pass_deadline
             || ctx.has_pending_writer_command()
             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
         {
             break;
         }
+        // Preserve each candidate's normal admission per-tx deadline (not clamped under the pass
+        // budget) while checking `pass_deadline` between candidates.
         let rebuild_opts = SpeculativeTrxOptions {
-            hard_deadline: Some(rebuild_deadline),
+            hard_deadline: Some(push_trx_hard_deadline(
+                Instant::now(),
+                per_tx_limit_us,
+                None,
+            )),
             cancel: cancel.cloned(),
             subjective_billing_lane: lane,
             skip_subjective_billing: true,
             ..SpeculativeTrxOptions::default()
         };
         match ctx.execute_speculative_classified(&packed, pre_recovered.as_ref(), &rebuild_opts) {
-            Ok(_) => {}
+            Ok(_) => {
+                applied += 1;
+            }
             Err(antelope_chain::SpeculativeExecError::LocalFault(err)) => {
                 ctx.halt_on_local_fault(&err);
                 return Err(err);
             }
-            Err(antelope_chain::SpeculativeExecError::Permanent(_)) => {
-                stale_ids.push(trx_id);
+            Err(antelope_chain::SpeculativeExecError::BlockBudgetExhausted(_)) => {
+                // Pending block CPU/NET budget is full: stop replaying further FIFO candidates
+                // without evicting them from the pool.
+                break;
             }
             Err(antelope_chain::SpeculativeExecError::Transient(_)) => {
-                // Pending block CPU/NET budget exhausted, subjective throttle, rebuild deadline,
-                // or cancellation: keep this candidate and any later dependents in the pool.
-                break;
+                // Per-transaction transient deferral (subjective cap/throttle or single-tx
+                // deadline): skip past it so later independent FIFO candidates are not blocked.
+                skipped_transient = true;
+                continue;
+            }
+            Err(antelope_chain::SpeculativeExecError::Permanent(_)) => {
+                if !skipped_transient {
+                    stale_ids.push(trx_id);
+                }
             }
         }
     }
@@ -13275,8 +13350,30 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
         ctx.trx_pool().evict_permanent(&stale_ids);
     }
     let epoch = ctx.trx_pool().eviction_epoch();
+    let pool_len = ctx.trx_pool().len();
     ctx.set_pending_block_eviction_epoch(epoch);
+    if applied == 0 {
+        ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+    } else {
+        ctx.set_rebuild_backoff(None);
+    }
     Ok(())
+}
+
+/// Returns `true` when every signature in `packed` uses a classical recoverable key scheme
+/// supported by [`PreRecoveredTx::recover`] (so signature verification can run before triggering
+/// a speculative pending-block rebuild).
+fn all_classical_recoverable_signatures(packed: &PackedTransaction) -> bool {
+    packed.signatures.iter().all(|sig| {
+        matches!(
+            sig,
+            antelope_primitives::WireSignature::K1(_)
+                | antelope_primitives::WireSignature::R1(_)
+                | antelope_primitives::WireSignature::WebAuthn(_)
+                | antelope_primitives::WireSignature::Em(_)
+                | antelope_primitives::WireSignature::Ed(_)
+        )
+    })
 }
 
 /// Executes a speculative transaction with core's [`SpeculativeTrxOptions`] (PRR-012):
@@ -13312,7 +13409,7 @@ fn handle_push_trx_in_writer_with_options<H: SpeculativeTrxHost>(
 fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     ctx: &mut H,
     packed_trx: PackedTransaction,
-    pre_recovered: Option<PreRecoveredTx>,
+    mut pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
     dry_run: bool,
     cancel: Option<&Arc<AtomicBool>>,
@@ -13321,8 +13418,11 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
 ) -> (Result<(TransactionTrace, bool), ChainError>, Duration) {
     let queues = !read_only && !dry_run;
     let mut expired_during_checks = 0usize;
-    // Cheap pre-execution deduplication and room checks run BEFORE any pending-block rebuild so
-    // duplicate P2P/HTTP relays, full-pool rejections, read-only calls, and dry-run calls never
+    let mut precheck_needs_sig = false;
+    let mut precheck_expiration = u32::MAX;
+    // Cheap pre-execution deduplication, room checks, and signature/expiration prechecks run
+    // BEFORE any pending-block rebuild so duplicate P2P/HTTP relays, full-pool rejections,
+    // unsigned/malformed-signature junk, expired txs, read-only calls, and dry-run calls never
     // trigger a speculative pending-block rebuild.
     if queues {
         let precheck_started = Instant::now();
@@ -13330,6 +13430,12 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
         let trx_id = if let Some(ref pre) = pre_recovered
             && pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx)
         {
+            precheck_needs_sig = pre
+                .transaction()
+                .actions
+                .iter()
+                .any(|a| !a.authorization.is_empty());
+            precheck_expiration = pre.transaction().header.expiration;
             pre.tx_id()
         } else {
             let trx = match packed_trx.unpack_transaction() {
@@ -13342,6 +13448,8 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
                     return (Err(error), precheck_started.elapsed());
                 }
             };
+            precheck_needs_sig = trx.actions.iter().any(|a| !a.authorization.is_empty());
+            precheck_expiration = trx.header.expiration;
             match trx.id() {
                 Ok(id) => id,
                 Err(e) => {
@@ -13391,13 +13499,54 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
         let epoch_changed = ctx.has_speculative_block()
             && (expired > 0 || pool_epoch != ctx.pending_block_eviction_epoch());
         if queues {
-            let needs_rebuild =
-                epoch_changed || (!ctx.has_speculative_block() && !ctx.trx_pool().is_empty());
-            if needs_rebuild && let Err(err) = rebuild_pending_speculative_block(ctx, cancel) {
-                if err.is_local_fault() {
-                    ctx.halt_on_local_fault(&err);
+            let backoff_key = (ctx.head_block_num(), pool_epoch, ctx.trx_pool().len());
+            let backed_off = ctx.rebuild_backoff() == Some(backoff_key);
+            let needs_rebuild = !backed_off
+                && (epoch_changed || (!ctx.has_speculative_block() && !ctx.trx_pool().is_empty()));
+            if needs_rebuild {
+                // Verify expiration and cryptographic signatures BEFORE a push can trigger a
+                // pending-block rebuild, so unsigned/malformed/expired junk can never cause a
+                // rebuild pass. Recovered keys are reused by `execute_speculative_classified`.
+                let verify_started = Instant::now();
+                let head_bn = ctx.head_block_num();
+                if precheck_expiration <= now_sec {
+                    let error = ChainError::ValidationFailed {
+                        block_num: head_bn,
+                        reason: format!(
+                            "transaction expired (expiration {precheck_expiration} <= head {now_sec})"
+                        ),
+                    };
+                    return (Err(error), verify_started.elapsed());
                 }
-                return (Err(err), Duration::ZERO);
+                if precheck_needs_sig && packed_trx.signatures.is_empty() {
+                    let error = ChainError::ValidationFailed {
+                        block_num: head_bn,
+                        reason: "transaction is missing required signatures".to_string(),
+                    };
+                    return (Err(error), verify_started.elapsed());
+                }
+                let already_recovered = pre_recovered
+                    .as_ref()
+                    .is_some_and(|pre| pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx));
+                if !already_recovered
+                    && !packed_trx.signatures.is_empty()
+                    && all_classical_recoverable_signatures(&packed_trx)
+                {
+                    match PreRecoveredTx::recover(ctx.chain_id(), ctx.chain_spec(), &packed_trx) {
+                        Ok(recovered) => {
+                            pre_recovered = Some(recovered);
+                        }
+                        Err(err) => {
+                            return (Err(err), verify_started.elapsed());
+                        }
+                    }
+                }
+                if let Err(err) = rebuild_pending_speculative_block(ctx, cancel) {
+                    if err.is_local_fault() {
+                        ctx.halt_on_local_fault(&err);
+                    }
+                    return (Err(err), Duration::ZERO);
+                }
             }
         } else if epoch_changed {
             // Read-only and dry-run calls never trigger a rebuild, but an O(dirty_keys) abort
@@ -13410,13 +13559,44 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
             }
         }
     }
-    // Arm the caller's execution clock and deadline AFTER any pending-block rebuild so rebuild
-    // latency is never charged against this transaction's deadline or P2P peer-time accounting.
+    // Arm the caller's execution clock and P2P deadline AFTER any pending-block rebuild so
+    // rebuild latency is never charged against P2P deadlines or peer-time accounting.
     let exec_started = Instant::now();
     let opts = build_opts(exec_started);
+    let mut fallback_rolled_back = false;
     let trace = match ctx.execute_speculative_classified(&packed_trx, pre_recovered.as_ref(), &opts)
     {
         Ok(trace) => trace,
+        Err(antelope_chain::SpeculativeExecError::BlockBudgetExhausted(_))
+            if queues && ctx.keeps_speculative_writes() =>
+        {
+            // Pending speculative block CPU/NET is full (not an error in this transaction):
+            // validate the signed transaction rolled back ignoring accumulated pending-block
+            // usage so valid transactions are still queued in `PendingTrxPool` and relayed
+            // without erroring the sender or charging peer failure budgets (leaving the full
+            // pending block intact).
+            let fallback_opts = SpeculativeTrxOptions {
+                rollback_only_ignore_pending_block: true,
+                ..opts.clone()
+            };
+            match ctx.execute_speculative_classified(
+                &packed_trx,
+                pre_recovered.as_ref(),
+                &fallback_opts,
+            ) {
+                Ok(trace) => {
+                    fallback_rolled_back = true;
+                    trace
+                }
+                Err(error) => {
+                    let error = error.into_chain_error();
+                    if error.is_local_fault() {
+                        ctx.halt_on_local_fault(&error);
+                    }
+                    return (Err(error), exec_started.elapsed());
+                }
+            }
+        }
         Err(error) => {
             let error = error.into_chain_error();
             if error.is_local_fault() {
@@ -13446,6 +13626,7 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
                 // Defensive guard: a transaction that could not enter the pool must never remain
                 // squashed inside the speculative pending block.
                 if ctx.keeps_speculative_writes()
+                    && !fallback_rolled_back
                     && let Err(err) = ctx.abort_pending_speculative_block()
                 {
                     if err.is_local_fault() {
@@ -13961,6 +14142,7 @@ fn api_trx_options(
         cancel: Some(cancel),
         subjective_billing_lane: SubjectiveBillingLane::Api,
         skip_subjective_billing: false,
+        rollback_only_ignore_pending_block: false,
     }
 }
 

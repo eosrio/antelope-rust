@@ -22,6 +22,8 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     mempool: PendingTrxPool,
     /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
     pending_block_eviction_epoch: u64,
+    /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
+    pending_block_rebuild_backoff: Option<(u32, u64, usize)>,
     /// Number of queued/stashed priority writer commands (blocks, votes, snapshots, shutdown)
     /// waiting on the writer channel so speculative rebuilds yield promptly.
     pending_priority_commands: Arc<AtomicUsize>,
@@ -427,6 +429,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             spec: config.spec.clone(),
             mempool: PendingTrxPool::default(),
             pending_block_eviction_epoch: 0,
+            pending_block_rebuild_backoff: None,
             pending_priority_commands: Arc::new(AtomicUsize::new(0)),
             trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
             critical_failure: None,
@@ -470,6 +473,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             producer_cfg.max_mempool_bytes,
         );
         self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.pending_block_rebuild_backoff = None;
         self.follower.set_keep_speculative_writes(
             producer_cfg.http_read_mode == HttpReadMode::Speculative,
         )?;
@@ -932,8 +936,17 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
         self.pending_block_eviction_epoch = epoch;
     }
 
+    fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+        self.pending_block_rebuild_backoff
+    }
+
+    fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>) {
+        self.pending_block_rebuild_backoff = key;
+    }
+
     fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
         self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.pending_block_rebuild_backoff = None;
         self.follower
             .abort_pending_speculative_block()
             .map_err(|err| {

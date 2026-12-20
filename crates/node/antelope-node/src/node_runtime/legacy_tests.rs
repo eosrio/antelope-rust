@@ -5108,6 +5108,10 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         spec: antelope_primitives::ChainSpec,
         pool: PendingTrxPool,
         eviction_epoch: u64,
+        rebuild_backoff: Option<(u32, u64, usize)>,
+        pass_budget: Duration,
+        transient_override_ids: HashSet<Checksum256>,
+        execute_calls: usize,
         pending_priority: bool,
         halted: bool,
     }
@@ -5145,8 +5149,18 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         fn set_pending_block_eviction_epoch(&mut self, epoch: u64) {
             self.eviction_epoch = epoch;
         }
+        fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+            self.rebuild_backoff
+        }
+        fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>) {
+            self.rebuild_backoff = key;
+        }
+        fn rebuild_pass_budget(&self) -> Duration {
+            self.pass_budget
+        }
         fn abort_pending_speculative_block(&mut self) -> std::result::Result<(), ChainError> {
             self.eviction_epoch = self.pool.eviction_epoch();
+            self.rebuild_backoff = None;
             self.follower
                 .abort_pending_speculative_block()
                 .map_err(|e| ChainError::LocalFault {
@@ -5171,6 +5185,19 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
             pre_recovered: Option<&antelope_chain::PreRecoveredTx>,
             opts: &antelope_chain::SpeculativeTrxOptions,
         ) -> std::result::Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+            self.execute_calls += 1;
+            if !self.transient_override_ids.is_empty()
+                && let Ok(trx) = packed_trx.unpack_transaction()
+                && let Ok(id) = trx.id()
+                && self.transient_override_ids.contains(&id)
+            {
+                return Err(antelope_chain::SpeculativeExecError::Transient(
+                    ChainError::TxCpuUsageExceeded {
+                        block_num: self.head_block_num(),
+                        reason: "injected per-tx transient deferral".into(),
+                    },
+                ));
+            }
             self.follower.push_transaction_speculative_classified(
                 &mut self.policy,
                 packed_trx,
@@ -5234,6 +5261,10 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         spec: chain.spec.clone(),
         pool: PendingTrxPool::default(),
         eviction_epoch: 0,
+        rebuild_backoff: None,
+        pass_budget: SPECULATIVE_REBUILD_BUDGET,
+        transient_override_ids: HashSet::new(),
+        execute_calls: 0,
         pending_priority: false,
         halted: false,
     };
@@ -5355,15 +5386,70 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         "duplicate tx must not trigger pending-block rebuild"
     );
 
-    // 3. When a priority consensus/lifecycle command is waiting, rebuild yields immediately.
+    // 2b. Unsigned and malformed-signature junk MUST be rejected BEFORE triggering any rebuild!
+    let mut unsigned_junk = newaccount_by(&head0, "eosio", "junka")?;
+    unsigned_junk.signatures.clear();
+    let calls_before_junk = host.execute_calls;
+    assert!(
+        handle_push_trx_in_writer_with_options(&mut host, unsigned_junk, None, &api_opts).is_err(),
+        "unsigned transaction must be rejected before rebuild"
+    );
+    assert_eq!(
+        host.execute_calls, calls_before_junk,
+        "unsigned junk must execute 0 rebuild or tx runs"
+    );
+    assert!(!host.follower.has_speculative_block());
+
+    let mut bad_sig_junk = newaccount_by(&head0, "eosio", "junkb")?;
+    bad_sig_junk.signatures = vec![antelope_primitives::WireSignature::K1([0x00; 65])];
+    assert!(
+        handle_push_trx_in_writer_with_options(&mut host, bad_sig_junk, None, &api_opts).is_err(),
+        "malformed signature must be rejected before rebuild"
+    );
+    assert_eq!(
+        host.execute_calls, calls_before_junk,
+        "malformed-signature junk must execute 0 rebuild or tx runs"
+    );
+    assert!(!host.follower.has_speculative_block());
+
+    // 3. When a priority consensus/lifecycle command is waiting (or pass budget is zero),
+    //    rebuild yields with 0 progress AND sets zero-progress backoff so subsequent pushes at
+    //    the same `(head, epoch, pool_len)` do NOT repeatedly trigger zero-progress passes!
     host.pending_priority = true;
     rebuild_pending_speculative_block(&mut host, None)?;
     assert!(
         !host.follower.has_speculative_block(),
         "rebuild must yield immediately when a priority writer command is waiting"
     );
+    assert!(
+        host.rebuild_backoff.is_some(),
+        "zero-progress rebuild must arm backoff"
+    );
     assert_eq!(host.pool.len(), 2);
     host.pending_priority = false;
+
+    // While backed off at the same `(head, epoch, pool_len)`, pushing `tx_dep` (signed by missing
+    // `dave`) fails directly without running a rebuild pass (`execute_calls` increments by 1, not 3).
+    let calls_before_backed_off = host.execute_calls;
+    let tx_missing = newaccount_by(&head0, "keeper", "bkoft")?;
+    assert!(
+        handle_push_trx_in_writer_with_options(&mut host, tx_missing, None, &api_opts).is_err(),
+        "backed-off push runs against head without re-running zero-progress rebuild"
+    );
+    assert_eq!(
+        host.execute_calls,
+        calls_before_backed_off + 1,
+        "zero-progress backoff must skip rebuild pass (only 1 tx execution, not rebuild)"
+    );
+    host.rebuild_backoff = None;
+
+    // 3b. Injectable zero pass budget deterministically stops rebuild with 0 progress.
+    host.pass_budget = Duration::ZERO;
+    rebuild_pending_speculative_block(&mut host, None)?;
+    assert!(!host.follower.has_speculative_block());
+    assert!(host.rebuild_backoff.is_some());
+    host.pass_budget = SPECULATIVE_REBUILD_BUDGET;
+    host.rebuild_backoff = None;
 
     // 4. Next genuine signed non-duplicate transaction (`keeper` creates `kchild`) triggers
     //    rebuild: `tx_keep` is replayed (skipping subjective billing), `tx_dep` fails permanently
@@ -5488,9 +5574,14 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
             spec: chain2.spec.clone(),
             pool: PendingTrxPool::default(),
             eviction_epoch: 0,
+            rebuild_backoff: None,
+            pass_budget: SPECULATIVE_REBUILD_BUDGET,
+            transient_override_ids: HashSet::new(),
+            execute_calls: 0,
             pending_priority: false,
             halted: false,
         };
+        let head2 = host2.follower.head().clone();
         let make_tx2 = |creator: &str, new_acct: &str| -> Result<PackedTransaction> {
             let creator_name = Name::from_str(creator)?;
             let auth = antelope_chain::Authority {
@@ -5518,7 +5609,7 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
             signed_trx(
                 chain2.chain_id(),
                 &chain2.spec.timing,
-                host2.follower.head(),
+                &head2,
                 &chain2.key,
                 vec![act],
                 30,
@@ -5584,6 +5675,73 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
             6,
             "6 valid txs stay queued; only tx_bad evicted"
         );
+
+        // 6. Full pending block queues & relays valid new transactions (Fix C): pushing a valid
+        //    signed transaction when the pending block is already CPU-full MUST succeed (`Ok`,
+        //    `newly_queued == true`, inserted into pool for P2P relay) via rolled-back validation
+        //    while leaving the full pending block intact (`undo_depth == 1`).
+        let tx_extra = make_tx2("eosio", "extra")?;
+        let tx_extra_id = tx_extra.unpack_transaction()?.id()?;
+        let (_, extra_queued) =
+            handle_push_trx_in_writer_with_options(&mut host2, tx_extra, None, &api_opts)?;
+        assert!(
+            extra_queued,
+            "valid signed tx pushed onto full pending block MUST queue and relay"
+        );
+        assert!(host2.pool.contains_or_recent(&tx_extra_id));
+        assert!(
+            host2
+                .follower
+                .state()
+                .get_account(Name::from_str("extra")?.as_u64())?
+                .is_none(),
+            "overflow tx validated rolled back must NOT squash into full pending block"
+        );
+        assert!(
+            host2
+                .follower
+                .state()
+                .get_account(Name::from_str("fill4")?.as_u64())?
+                .is_some(),
+            "existing full pending block writes must stay intact"
+        );
+        assert_eq!(host2.follower.state().undo_depth(), 1);
+
+        // 7. Per-transaction `Transient` deferral at the FIFO head MUST be skipped without
+        //    head-of-line blocking later independent candidates in `PendingTrxPool` (Fix B)!
+        let (first_id, _, _, _) = host2
+            .pool
+            .snapshot_candidates_with_ids_pre_recovered_and_lanes(1, now2)
+            .0
+            .into_iter()
+            .next()
+            .context("expected first candidate")?;
+        host2.transient_override_ids.insert(first_id);
+        rebuild_pending_speculative_block(&mut host2, None)?;
+        host2.transient_override_ids.clear();
+        assert!(
+            host2.pool.contains_or_recent(&first_id),
+            "transiently deferred FIFO head must NOT be evicted"
+        );
+        assert!(
+            host2
+                .follower
+                .state()
+                .get_account(Name::from_str("fill1")?.as_u64())?
+                .is_none(),
+            "transiently skipped fill1 was not applied"
+        );
+        for later_name in ["fill2", "fill3", "fill4", "ovfla"] {
+            assert!(
+                host2
+                    .follower
+                    .state()
+                    .get_account(Name::from_str(later_name)?.as_u64())?
+                    .is_some(),
+                "independent FIFO candidate {later_name} after per-tx transient MUST still replay"
+            );
+        }
+        assert_eq!(host2.follower.state().undo_depth(), 1);
     }
     Ok(())
 }

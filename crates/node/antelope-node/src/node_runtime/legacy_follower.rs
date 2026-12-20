@@ -1138,6 +1138,11 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     head_block_num: self.head().block_num(),
                 })?;
             context.precheck_block(block)?;
+        } else if self.has_speculative_block() {
+            // When an opt-in speculative pending block is open, verify the linear child's header
+            // and producer signature before aborting pending writes so a forged block extending
+            // head cannot wipe the pending block.
+            self.tip().signing_context().precheck_block(block)?;
         }
         // Abort any open speculative pending block only after stateless wire/budget/header
         // checks succeed, immediately before mutating or switching `self.state`.
@@ -4285,6 +4290,25 @@ mod tests {
             );
 
             run_dependent_pair_and_non_squashing(&mut busy, &mut policy)?;
+        }
+
+        // 1b. A forged linear block (`previous == head`, invalid signature) MUST be rejected by
+        //     cheap header precheck WITHOUT aborting `busy`'s open speculative pending block.
+        {
+            let mut forged = branch_a.clone().next(round + 3, 0)?;
+            let wrong_key = PrivateKey::from_k1_bytes([0xee; 32])?;
+            forged.signed_header.producer_signature =
+                wrong_key.sign_digest(&Checksum256([0x33; 32]))?;
+            assert!(
+                reversible(&mut busy, &forged).is_err(),
+                "forged linear block must be rejected"
+            );
+            assert!(
+                busy.has_speculative_block(),
+                "forged linear block must NOT abort open speculative pending block"
+            );
+            assert_eq!(busy.state().undo_depth(), 1);
+            assert!(busy.state().get_account(erin.as_u64())?.is_some());
         }
 
         // 2. Fork switch while `busy` has an active pending speculative block (`dave` + `erin`)!

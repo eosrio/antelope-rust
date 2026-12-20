@@ -1059,6 +1059,14 @@ pub(crate) enum ResourceBillingError {
     Other(ChainError),
 }
 
+impl ResourceBillingError {
+    pub(crate) fn into_chain_error(self) -> ChainError {
+        match self {
+            Self::BlockBudgetExhausted(e) | Self::Other(e) => e,
+        }
+    }
+}
+
 impl From<ChainError> for ResourceBillingError {
     fn from(err: ChainError) -> Self {
         Self::Other(err)
@@ -1439,7 +1447,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             ));
         }
     }
-    add_transaction_resource_usage_with_limits(
+    add_transaction_resource_usage_with_limits_opts(
         state,
         billed_accounts,
         billed_cpu_us,
@@ -1447,8 +1455,8 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         pending_slot,
         block_num,
         get_rl_limits,
+        ignore_pending_block_usage,
     )
-    .map_err(ResourceBillingError::Other)
 }
 
 /// Decays the CPU/NET usage of `accounts` to `time_slot` without billing anything, as Spring
@@ -1519,12 +1527,39 @@ pub(crate) fn add_transaction_resource_usage_with_limits<B: FinalizedBackend>(
     net_usage_bytes: u64,
     time_slot: u32,
     block_num: u32,
+    get_limits: impl FnMut(
+        &ChainState<B>,
+        u64,
+    ) -> Result<Option<antelope_state::types::ResourceLimitsRow>, ChainError>,
+) -> Result<(), ChainError> {
+    add_transaction_resource_usage_with_limits_opts(
+        state,
+        billed_accounts,
+        cpu_usage_us,
+        net_usage_bytes,
+        time_slot,
+        block_num,
+        get_limits,
+        false,
+    )
+    .map_err(ResourceBillingError::into_chain_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_transaction_resource_usage_with_limits_opts<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    billed_accounts: &[Name],
+    cpu_usage_us: u64,
+    net_usage_bytes: u64,
+    time_slot: u32,
+    block_num: u32,
     mut get_limits: impl FnMut(
         &ChainState<B>,
         u64,
     )
         -> Result<Option<antelope_state::types::ResourceLimitsRow>, ChainError>,
-) -> Result<(), ChainError> {
+    ignore_pending_block_usage: bool,
+) -> Result<(), ResourceBillingError> {
     let Some(cfg) = state.get_resource_limits_config()? else {
         return Ok(());
     };
@@ -1597,29 +1632,57 @@ pub(crate) fn add_transaction_resource_usage_with_limits<B: FinalizedBackend>(
     }
 
     if let Some(rls) = &mut limits_state {
-        let charge_block = |resource: &str, pending: u64, charge: u64, max: u64| {
-            pending
-                .checked_add(charge)
-                .filter(|&usage| usage <= max)
-                .ok_or_else(|| ChainError::ValidationFailed {
+        if ignore_pending_block_usage {
+            if cpu_usage_us > cfg.cpu_limit_parameters.max {
+                return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
-                        "block {resource} usage ({pending} + {charge}) exceeds limit ({max})"
+                        "block CPU usage (0 + {cpu_usage_us}) exceeds limit ({})",
+                        cfg.cpu_limit_parameters.max
                     ),
-                })
-        };
-        rls.pending_cpu_usage = charge_block(
-            "CPU",
-            rls.pending_cpu_usage,
-            cpu_usage_us,
-            cfg.cpu_limit_parameters.max,
-        )?;
-        rls.pending_net_usage = charge_block(
-            "NET",
-            rls.pending_net_usage,
-            net_usage_bytes,
-            cfg.net_limit_parameters.max,
-        )?;
+                }));
+            }
+            if net_usage_bytes > cfg.net_limit_parameters.max {
+                return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "block NET usage (0 + {net_usage_bytes}) exceeds limit ({})",
+                        cfg.net_limit_parameters.max
+                    ),
+                }));
+            }
+        } else {
+            let charge_block = |resource: &str, pending: u64, charge: u64, max: u64| {
+                pending
+                    .checked_add(charge)
+                    .filter(|&usage| usage <= max)
+                    .ok_or_else(|| {
+                        let err = ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!(
+                                "block {resource} usage ({pending} + {charge}) exceeds limit ({max})"
+                            ),
+                        };
+                        if charge <= max {
+                            ResourceBillingError::BlockBudgetExhausted(err)
+                        } else {
+                            ResourceBillingError::Other(err)
+                        }
+                    })
+            };
+            rls.pending_cpu_usage = charge_block(
+                "CPU",
+                rls.pending_cpu_usage,
+                cpu_usage_us,
+                cfg.cpu_limit_parameters.max,
+            )?;
+            rls.pending_net_usage = charge_block(
+                "NET",
+                rls.pending_net_usage,
+                net_usage_bytes,
+                cfg.net_limit_parameters.max,
+            )?;
+        }
     }
     // An over-budget receipt must leave all payer rows and block counters intact.
     for usage in updated {
