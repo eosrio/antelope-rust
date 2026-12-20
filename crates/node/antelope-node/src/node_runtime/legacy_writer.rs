@@ -876,6 +876,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     reply,
                     ..
                 } => {
+                    let prev_head_id = self.follower.id();
                     let result = self.apply(raw_signed_block, parsed_block);
                     if let Err(error) = &result
                         && (self.follower.failed() || error.is::<PublicationFailure>())
@@ -883,13 +884,13 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                         let _ = reply.send(Err(anyhow!("legacy writer halted: {error:#}")));
                         return result.map(|_| ());
                     }
-                    let newly_applied = result.as_ref().is_ok_and(|r| r.newly_applied);
-                    if newly_applied {
+                    let head_changed = self.follower.id() != prev_head_id;
+                    if head_changed {
                         self.pending_block_rebuild_cursor = None;
                         self.pending_block_rebuild_backoff = None;
                     }
                     let arm_idle_rebuild = !self.ready()
-                        && newly_applied
+                        && head_changed
                         && self.follower.keeps_speculative_writes()
                         && !self.follower.has_speculative_block()
                         && !self.mempool.is_empty();
@@ -926,6 +927,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             if let Some(msg) = &self.fatal {
                 bail!("legacy writer halted: {msg}");
             }
+        }
+        if let Some(msg) = &self.fatal {
+            bail!("legacy writer halted: {msg}");
         }
         self.provider.sync_block_log()?;
         self.follower.flush()
@@ -973,6 +977,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
 
     fn has_speculative_block(&self) -> bool {
         self.follower.has_speculative_block()
+    }
+
+    fn speculative_block_generation(&self) -> u64 {
+        self.follower.speculative_block_generation()
     }
 
     fn pending_block_eviction_epoch(&self) -> u64 {

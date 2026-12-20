@@ -12794,9 +12794,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 pre_recovered,
                 reply,
             } => {
+                let prev_head_id = ctx.ctrl.head().block_id;
                 let res =
                     apply_block_in_writer(&mut ctx, raw_signed_block, parsed_block, pre_recovered);
-                if res.as_ref().is_ok_and(|r| r.newly_applied) {
+                let head_changed = ctx.ctrl.head().block_id != prev_head_id;
+                if head_changed {
                     ctx.pending_block_rebuild_cursor = None;
                     ctx.pending_block_rebuild_backoff = None;
                     if ctx.ctrl.keeps_speculative_writes()
@@ -13425,6 +13427,7 @@ const SPECULATIVE_REBUILD_MAX_CANDIDATES: usize = 64;
 pub(super) struct PendingRebuildCursor {
     head_block_num: u32,
     eviction_epoch: u64,
+    pending_generation: u64,
     last_seq: u64,
     end_seq: u64,
     skipped_transient: bool,
@@ -13458,6 +13461,10 @@ trait SpeculativeTrxHost {
     fn keeps_speculative_writes(&self) -> bool;
     /// Whether a speculative pending block session is currently open on the underlying state.
     fn has_speculative_block(&self) -> bool;
+    /// Monotonic generation counter bumped whenever the underlying controller opens, aborts, or
+    /// clears a speculative pending block session, so direct controller aborts invalidate stale
+    /// [`PendingRebuildCursor`] entries.
+    fn speculative_block_generation(&self) -> u64;
     /// Last `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
     fn pending_block_eviction_epoch(&self) -> u64;
     /// Records the `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
@@ -13541,6 +13548,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
         self.ctrl.has_speculative_block()
     }
 
+    fn speculative_block_generation(&self) -> u64 {
+        self.ctrl.speculative_block_generation()
+    }
+
     fn pending_block_eviction_epoch(&self) -> u64 {
         self.pending_block_eviction_epoch
     }
@@ -13618,11 +13629,12 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 /// - `Transient` (per-tx subjective cap/throttle/deadline): skips past the candidate without
 ///   head-of-line blocking later FIFO candidates (and suppresses eviction of later state-dependent
 ///   failures so a dependent of the transiently skipped candidate is never falsely evicted).
-/// - `PermanentStateIndependent` (expired, invalid TaPoS, duplicate, malformed/invalid classical
-///   signature, disallowed extensions): always evicted from `PendingTrxPool`, even after an
-///   earlier candidate was transiently skipped.
-/// - `Permanent` (state-dependent): evicted from `PendingTrxPool` when no earlier candidate was
-///   transiently skipped, otherwise kept queued.
+/// - `PermanentStateIndependent` (unpack failure, disallowed extensions, delay rules,
+///   malformed/invalid classical signature, past expiration): always evicted from
+///   `PendingTrxPool`, even after an earlier candidate was transiently skipped.
+/// - `Permanent` (state-dependent, including duplicate, TaPoS, and expiration too far in future):
+///   evicted from `PendingTrxPool` when no earlier candidate was transiently skipped, otherwise
+///   kept queued.
 /// - Incremental cursor: if a pass stops at [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] or yields on
 ///   pass budget/priority/cancellation with more candidates remaining in the rebuild range, saves
 ///   [`PendingRebuildCursor`] so the next pass advances without starving candidates beyond the
@@ -13645,6 +13657,7 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     let continuing = ctx.rebuild_cursor().filter(|c| {
         c.head_block_num == head_bn
             && c.eviction_epoch == pool_epoch
+            && c.pending_generation == ctx.speculative_block_generation()
             && (!c.applied_any || ctx.has_speculative_block())
     });
     if continuing.is_none() {
@@ -13745,9 +13758,9 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
                 continue;
             }
             Err(antelope_chain::SpeculativeExecError::PermanentStateIndependent(_)) => {
-                // State-independent permanent failures (expired, invalid TaPoS, duplicate,
-                // malformed/bad signature, etc.) can never succeed regardless of any earlier
-                // transiently skipped candidate.
+                // State-independent permanent failures (unpack failure, disallowed extensions,
+                // delay rules, malformed/invalid classical signature, past expiration) can never
+                // succeed regardless of any earlier transiently skipped candidate.
                 stale_ids.push(candidate.trx_id);
             }
             Err(antelope_chain::SpeculativeExecError::Permanent(_)) => {
@@ -13769,6 +13782,7 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
             ctx.set_rebuild_cursor(Some(PendingRebuildCursor {
                 head_block_num: head_bn,
                 eviction_epoch: epoch,
+                pending_generation: ctx.speculative_block_generation(),
                 last_seq: last_attempted_seq,
                 end_seq,
                 skipped_transient,
@@ -14290,11 +14304,11 @@ impl ApiSchedule {
                 );
                 self.rearm |= api_queue.has_drain_work();
             }
-            if self.rearm && self.command_since_drain {
-                self.drain(runner, cmd_rx, api_queue, false);
-                if runner.halted() {
-                    return None;
-                }
+            if self.rearm
+                && self.command_since_drain
+                && self.drain(runner, cmd_rx, api_queue, false)
+            {
+                return None;
             }
             if let Some(cmd) = self.stashed.take() {
                 return Some(self.finish_command(cmd));
@@ -14303,8 +14317,7 @@ impl ApiSchedule {
                 Ok(cmd) => return Some(self.finish_command(cmd)),
                 Err(std_mpsc::TryRecvError::Disconnected) => return None,
                 Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
-                    self.drain(runner, cmd_rx, api_queue, true);
-                    if runner.halted() {
+                    if self.drain(runner, cmd_rx, api_queue, true) {
                         return None;
                     }
                 }
@@ -14356,19 +14369,23 @@ impl ApiSchedule {
     }
 
     /// One slice of API work (`idle`: the command channel was empty).
+    ///
+    /// Returns `true` ONLY when an idle speculative pending-block rebuild ran and halted the
+    /// writer with a local fault (never `true` on non-speculative nodes, preserving their exact
+    /// control flow).
     fn drain<R: ApiJobRunner>(
         &mut self,
         runner: &mut R,
         cmd_rx: &std_mpsc::Receiver<WriterCommand>,
         api_queue: &WriterApiQueue,
         idle: bool,
-    ) {
+    ) -> bool {
         if runner.has_pending_idle_speculative_rebuild()
             && self.is_idle_for_speculative_rebuild(cmd_rx, api_queue)
         {
             runner.maybe_idle_speculative_rebuild();
             if runner.halted() {
-                return;
+                return true;
             }
         }
         let mut host = WriterApiHost {
@@ -14380,6 +14397,7 @@ impl ApiSchedule {
         crate::api_queue::drain_slice(api_queue, &mut host, &mut self.read_window, idle);
         self.rearm = api_queue.has_drain_work();
         self.command_since_drain = false;
+        false
     }
 }
 
@@ -34338,6 +34356,9 @@ mod issue_235_savanna_node_pool_tests {
             fn has_speculative_block(&self) -> bool {
                 false
             }
+            fn speculative_block_generation(&self) -> u64 {
+                0
+            }
             fn pending_block_eviction_epoch(&self) -> u64 {
                 0
             }
@@ -34468,14 +34489,15 @@ mod issue_235_savanna_node_pool_tests {
         );
     }
 
-    /// Issue #255 Part B (node-level Savanna integration proof):
+    /// Node-level Savanna integration proof for speculative pending-block rebuild polish:
     /// 1. Post-`ApplyRawBlock` idle speculative rebuild exposes surviving pending transactions to
     ///    immediate HTTP reads without requiring a subsequent `send_transaction`, while never
     ///    affecting canonical snapshot state parity against a quiet follower.
     /// 2. Injectable `rebuild_pass_budget` (`set_rebuild_pass_budget_for_test`) deterministically
     ///    controls bounded rebuild yielding on a real `NodeRuntime` (`Duration::ZERO` yields with
     ///    zero progress; `Duration::from_nanos(1)` advances one FIFO candidate per pass via the
-    ///    continuation cursor without losing earlier prefix writes).
+    ///    continuation cursor without losing earlier prefix writes, invalidates the cursor on
+    ///    direct controller abort, and preserves the cursor across non-head side-branch blocks).
     /// 3. Pre-rebuild HTTP rejection payloads (status code + full JSON error body) for expired,
     ///    unsigned, and malformed-signature transactions match normal `exec.rs` rejection payloads
     ///    identically at the same head block.
@@ -34555,6 +34577,20 @@ mod issue_235_savanna_node_pool_tests {
             make_cfg("spec-node", true),
             ProducerNodeConfig {
                 http_read_mode: HttpReadMode::Speculative,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prod_side = NodeRuntime::start_with_producer(
+            make_cfg("prod-side", false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
                 ..ProducerNodeConfig::default()
             },
         )
@@ -34646,6 +34682,9 @@ mod issue_235_savanna_node_pool_tests {
         spec_node
             .apply_raw_block(blk1.raw_signed_block.clone())
             .await?;
+        prod_side
+            .apply_raw_block(blk1.raw_signed_block.clone())
+            .await?;
         quiet_node.apply_raw_block(blk1.raw_signed_block).await?;
 
         for acct in ["speca", "specb", "specc"] {
@@ -34673,6 +34712,9 @@ mod issue_235_savanna_node_pool_tests {
             .context("expected blk2")?;
         next_slot += 1;
         spec_node
+            .apply_raw_block(blk2.raw_signed_block.clone())
+            .await?;
+        prod_side
             .apply_raw_block(blk2.raw_signed_block.clone())
             .await?;
         quiet_node.apply_raw_block(blk2.raw_signed_block).await?;
@@ -34792,17 +34834,28 @@ mod issue_235_savanna_node_pool_tests {
         spec_node
             .set_rebuild_pass_budget_for_test(Some(Duration::from_nanos(1)))
             .await?;
+        let side_slot = next_slot;
         let blk3 = prod_head
-            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot + 1)))
             .await?
             .context("expected blk3")?;
-        next_slot += 1;
+        let blk3_child = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot + 2)))
+            .await?
+            .context("expected blk3_child")?;
+        next_slot += 3;
         spec_node
             .apply_raw_block(blk3.raw_signed_block.clone())
             .await?;
+        spec_node
+            .apply_raw_block(blk3_child.raw_signed_block.clone())
+            .await?;
         quiet_node.apply_raw_block(blk3.raw_signed_block).await?;
+        quiet_node
+            .apply_raw_block(blk3_child.raw_signed_block)
+            .await?;
 
-        // Pass 1 (idle after blk3) applies ONLY the first FIFO candidate (`speca`), yielding before `specb`.
+        // Pass 1 (idle after blk3_child) applies ONLY the first FIFO candidate (`speca`), yielding before `specb`.
         let (s_a, _) = post_chain_api(
             &client,
             &spec_base,
@@ -34826,8 +34879,61 @@ mod issue_235_savanna_node_pool_tests {
             "1ns pass budget must yield before second candidate specb"
         );
 
-        // Next valid push triggers continuation Pass 2: advances cursor by 1 (`specb`) while
-        // preserving `speca`, and applies the pushed tx (`specy`), still yielding before `specc`!
+        // 3b. Direct controller abort via snapshot export while a continuation cursor is active
+        //     must bump `speculative_block_generation` and invalidate the stale cursor so
+        //     subsequent pushes replay the prefix (`speca`) rather than skipping it.
+        let _mid_snap = spec_node
+            .export_snapshot_now(Some(tmp.path().join("issue_255_mid_abort.bin")))
+            .await?;
+        let head_post_abort = spec_node.head_state().await?;
+        let tx_after_abort_1 = newaccount_trx(&head_post_abort, "eosio", "specz", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_after_abort_1)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+        let (s_a_after_abort, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        assert_eq!(
+            s_a_after_abort, 200,
+            "generation mismatch after direct snapshot abort must replay prefix speca"
+        );
+
+        // 3c. Non-head side-branch block (`newly_applied == true` with unchanged canonical head)
+        //     between rebuild passes must NOT clear `pending_block_rebuild_cursor`!
+        let blk3_side = prod_side
+            .produce_block_for_slot(Some(BlockSlot::new(side_slot)))
+            .await?
+            .context("expected blk3_side")?;
+        let head_before_side = spec_node.head_state().await?;
+        let side_outcome = spec_node
+            .apply_raw_block(blk3_side.raw_signed_block)
+            .await?;
+        assert_ne!(
+            blk3_side.detailed.outcome.block_id,
+            head_before_side.block_id
+        );
+        assert_eq!(
+            side_outcome.block_id, head_before_side.block_id,
+            "shorter lower-slot side-branch block must stay non-head"
+        );
+        assert_eq!(
+            spec_node.head_state().await?.block_id,
+            head_before_side.block_id,
+            "shorter side-branch block must leave canonical head unchanged"
+        );
+
+        // Next valid push triggers continuation Pass 2: because `blk3_side` did NOT clear the
+        // cursor, Pass 2 advances from `speca` to `specb` (keeping `speca`) rather than resetting
+        // back to `speca` and starving `specb`!
         let head_yield = spec_node.head_state().await?;
         let tx_next = newaccount_trx(&head_yield, "eosio", "specy", 60)?;
         let (status, body) = post_chain_api(
@@ -34884,7 +34990,7 @@ mod issue_235_savanna_node_pool_tests {
             .await?;
         quiet_node.apply_raw_block(blk4.raw_signed_block).await?;
 
-        for acct in ["speca", "specb", "specc", "specx", "specy"] {
+        for acct in ["speca", "specb", "specc", "specx", "specy", "specz"] {
             let (status, body) = post_chain_api(
                 &client,
                 &spec_base,
@@ -34909,7 +35015,7 @@ mod issue_235_savanna_node_pool_tests {
             "canonical snapshot digest must stay bit-for-bit identical to quiet follower"
         );
 
-        for node in [prod_head, spec_node, quiet_node] {
+        for node in [prod_head, prod_side, spec_node, quiet_node] {
             node.shutdown();
             node.wait_stopped().await?;
         }

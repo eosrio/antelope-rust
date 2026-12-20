@@ -5149,6 +5149,9 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         fn has_speculative_block(&self) -> bool {
             self.follower.has_speculative_block()
         }
+        fn speculative_block_generation(&self) -> u64 {
+            self.follower.speculative_block_generation()
+        }
         fn pending_block_eviction_epoch(&self) -> u64 {
             self.eviction_epoch
         }
@@ -5761,13 +5764,15 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
     Ok(())
 }
 
-/// Issue #255 Part B unit tests covering:
-/// 1. State-independent permanent eviction (`PermanentStateIndependent`: expired, invalid TaPoS,
-///    malformed/bad signature) even when `skipped_transient == true`, while state-dependent
-///    permanent failures stay queued.
+/// Unit tests for speculative pending-block rebuild polish covering:
+/// 1. State-independent permanent eviction (`PermanentStateIndependent`: past expiration and
+///    malformed/invalid classical signature) even when `skipped_transient == true`, while
+///    state-dependent permanent failures (including TaPoS, duplicate, and too-far expiration)
+///    stay queued.
 /// 2. Fair FIFO cursor progression across passes when more than `SPECULATIVE_REBUILD_MAX_CANDIDATES`
 ///    (64) transactions are queued (both behind 64 transient heads and across 70 valid txs) without
-///    starving tail candidates, losing already-rebuilt prefix writes, or re-executing newly pushed txs.
+///    starving tail candidates, losing already-rebuilt prefix writes, or re-executing newly pushed txs,
+///    plus generation-counter invalidation across direct controller aborts.
 /// 3. Exact `ChainError` and HTTP error classification parity between pre-rebuild rejections and
 ///    normal `exec.rs` rejections (expired, unsigned, malformed signature).
 #[test]
@@ -5818,6 +5823,9 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
         }
         fn has_speculative_block(&self) -> bool {
             self.follower.has_speculative_block()
+        }
+        fn speculative_block_generation(&self) -> u64 {
+            self.follower.speculative_block_generation()
         }
         fn pending_block_eviction_epoch(&self) -> u64 {
             self.eviction_epoch
@@ -6030,17 +6038,45 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
         let tx_valid = make_newaccount(&chain, &head, "eosio", "okafta", 30)?;
         let tx_valid_id = tx_valid.unpack_transaction()?.id()?;
 
-        // Also verify expired tx classifies as PermanentStateIndependent directly.
+        // Expiration too far in the future depends on head time / chain lifetime config, so it
+        // must classify as state-dependent `Permanent` (NOT evicted after a transient skip).
+        let tx_too_far = make_newaccount(&chain, &head, "eosio", "toofar", 100_000)?;
+        let tx_too_far_id = tx_too_far.unpack_transaction()?.id()?;
+
+        // Verify error classification directly:
+        // - past expiration -> PermanentStateIndependent
+        // - too-far expiration & TaPoS -> state-dependent Permanent (NOT PermanentStateIndependent)
         let tx_expired = make_newaccount(&chain, &head, "eosio", "expira", -10)?;
         let exp_err = host
             .execute_speculative_classified(&tx_expired, None, &api_opts)
             .expect_err("expired tx must fail");
         assert!(
             exp_err.is_state_independent_permanent(),
-            "expired tx must classify as PermanentStateIndependent, got {exp_err:?}"
+            "past-expired tx must classify as PermanentStateIndependent, got {exp_err:?}"
+        );
+        let too_far_err = host
+            .execute_speculative_classified(&tx_too_far, None, &api_opts)
+            .expect_err("too-far expiration tx must fail");
+        assert!(
+            too_far_err.is_permanent() && !too_far_err.is_state_independent_permanent(),
+            "too-far expiration must classify as state-dependent Permanent, got {too_far_err:?}"
+        );
+        let tapos_err = host
+            .execute_speculative_classified(&tx_bad_tapos, None, &api_opts)
+            .expect_err("bad TaPoS tx must fail");
+        assert!(
+            tapos_err.is_permanent() && !tapos_err.is_state_independent_permanent(),
+            "invalid TaPoS must classify as state-dependent Permanent, got {tapos_err:?}"
         );
 
-        for tx in [tx_trans, tx_dep_state, tx_bad_sig, tx_bad_tapos, tx_valid] {
+        for tx in [
+            tx_trans,
+            tx_dep_state,
+            tx_bad_sig,
+            tx_bad_tapos,
+            tx_too_far,
+            tx_valid.clone(),
+        ] {
             host.pool.insert_with_pre_recovered_and_lane(
                 tx,
                 None,
@@ -6051,6 +6087,15 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
         host.transient_override_ids.insert(tx_trans_id);
         rebuild_pending_speculative_block(&mut host, None)?;
         host.transient_override_ids.clear();
+
+        // Duplicate transaction depends on pending-block state -> state-dependent Permanent.
+        let dup_err = host
+            .execute_speculative_classified(&tx_valid, None, &api_opts)
+            .expect_err("duplicate tx must fail");
+        assert!(
+            dup_err.is_permanent() && !dup_err.is_state_independent_permanent(),
+            "duplicate tx must classify as state-dependent Permanent, got {dup_err:?}"
+        );
 
         assert!(
             host.pool.contains_or_recent(&tx_trans_id),
@@ -6065,8 +6110,12 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
             "bad-signature permanent failure MUST be evicted even when skipped_transient == true"
         );
         assert!(
-            !host.pool.contains_or_recent(&tx_bad_tapos_id),
-            "invalid-TaPoS permanent failure MUST be evicted even when skipped_transient == true"
+            host.pool.contains_or_recent(&tx_bad_tapos_id),
+            "invalid-TaPoS failure is branch-dependent and MUST stay queued when skipped_transient == true"
+        );
+        assert!(
+            host.pool.contains_or_recent(&tx_too_far_id),
+            "too-far-expiration failure is head-time-dependent and MUST stay queued when skipped_transient == true"
         );
         assert!(
             host.pool.contains_or_recent(&tx_valid_id),
@@ -6229,6 +6278,114 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
             host.follower
                 .state()
                 .get_account(Name::from_str("depall")?.as_u64())?
+                .is_some()
+        );
+        assert_eq!(host.follower.state().undo_depth(), 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2c. Direct controller abort invalidates a saved `PendingRebuildCursor` via
+    //     `speculative_block_generation`: cursor saved -> direct controller abort ->
+    //     two pushes -> NO false eviction of tail dependents and the prefix IS replayed!
+    // ------------------------------------------------------------------------
+    {
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+        let prefix_count = SPECULATIVE_REBUILD_MAX_CANDIDATES;
+        for i in 0..prefix_count {
+            let tx = make_newaccount(&chain, &head, "eosio", &indexed_acct("pref", i), 30)?;
+            host.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now,
+            )?;
+        }
+        // Queue a tail transaction beyond index 64 that DEPENDS on `prefaa` (index 0!).
+        let tx_tail_dep = make_newaccount(&chain, &head, &indexed_acct("pref", 0), "tailok", 30)?;
+        let tx_tail_dep_id = tx_tail_dep.unpack_transaction()?.id()?;
+        host.pool.insert_with_pre_recovered_and_lane(
+            tx_tail_dep,
+            None,
+            SubjectiveBillingLane::Api,
+            now,
+        )?;
+
+        // Pass 1 replays 1..=64 and saves `PendingRebuildCursor` pinned to generation G1.
+        rebuild_pending_speculative_block(&mut host, None)?;
+        let saved_cursor = host
+            .rebuild_cursor
+            .expect("pass 1 must save continuation cursor");
+        let gen_after_p1 = host.speculative_block_generation();
+        assert_eq!(saved_cursor.pending_generation, gen_after_p1);
+
+        // Simulate a direct controller abort (bypassing `SpeculativeTrxHost::abort_pending_speculative_block`),
+        // then simulate a 1st push opening a fresh pending block directly on the controller so
+        // `has_speculative_block() == true` again WITHOUT the prefix `1..=64`!
+        host.follower.abort_pending_speculative_block()?;
+        assert_ne!(host.speculative_block_generation(), gen_after_p1);
+        let tx_direct_open = make_newaccount(&chain, &head, "eosio", "diropn", 30)?;
+        host.follower
+            .push_transaction_speculative_classified(
+                &mut host.policy,
+                &tx_direct_open,
+                None,
+                &api_opts,
+            )
+            .map_err(antelope_chain::SpeculativeExecError::into_chain_error)?;
+        assert!(host.follower.has_speculative_block());
+        assert_ne!(host.speculative_block_generation(), gen_after_p1);
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str(&indexed_acct("pref", 0))?.as_u64())?
+                .is_none(),
+            "fresh pending block after direct abort does not have prefix yet"
+        );
+
+        // Now push two normal transactions through `handle_push_trx_in_writer_with_options`:
+        // - Push 1 detects `pending_generation` mismatch, aborts the prefix-less pending block,
+        //   and replays the prefix `1..=64` (NO stale cursor skip!).
+        // - Push 2 continues from `64` and replays `tx_tail_dep` on top of rebuilt `prefaa`!
+        let tx_push_1 = make_newaccount(&chain, &head, "eosio", "push1a", 30)?;
+        let (_, q1) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_push_1, None, &api_opts)?;
+        assert!(q1);
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str(&indexed_acct("pref", 0))?.as_u64())?
+                .is_some(),
+            "push 1 after direct abort must replay prefix prefaa instead of skipping via stale cursor"
+        );
+        assert!(
+            host.pool.contains_or_recent(&tx_tail_dep_id),
+            "tail dependent must NOT be falsely evicted"
+        );
+
+        let tx_push_2 = make_newaccount(&chain, &head, "tailok", "push2a", 30)?;
+        let (_, q2) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_push_2, None, &api_opts)?;
+        assert!(
+            q2,
+            "push 2 depending on rebuilt tail dependent must succeed"
+        );
+        assert!(host.rebuild_cursor.is_none());
+        assert!(
+            host.pool.contains_or_recent(&tx_tail_dep_id),
+            "tail dependent must remain queued and applied"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("tailok")?.as_u64())?
+                .is_some()
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("push2a")?.as_u64())?
                 .is_some()
         );
         assert_eq!(host.follower.state().undo_depth(), 1);

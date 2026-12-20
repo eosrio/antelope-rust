@@ -1724,10 +1724,10 @@ pub enum SpeculativeExecError {
     /// Deterministic transaction/auth/resource-limit rejection that may depend on pending-block
     /// state mutations (e.g., missing account/permission or contract assertion).
     Permanent(ChainError),
-    /// Deterministic transaction rejection that is independent of pending-block state mutations
-    /// (expired, invalid TaPoS, duplicate, malformed/invalid classical signature, disallowed
-    /// extensions, or disallowed delayed transaction). Safe to evict from the pending pool even
-    /// after an earlier FIFO candidate was transiently skipped.
+    /// Deterministic transaction rejection that is independent of pending-block or fork-branch
+    /// state (unpack failures, disallowed extensions, delay rules, malformed/invalid classical
+    /// signatures, and past expiration). Safe to evict from the pending pool even after an
+    /// earlier FIFO candidate was transiently skipped.
     PermanentStateIndependent(ChainError),
     /// Opt-in speculative pending block CPU or NET budget is full (not a failure of the
     /// transaction itself): zero subjective failure billing, stops FIFO pending-block rebuild
@@ -1778,8 +1778,9 @@ impl SpeculativeExecError {
     }
 
     /// Returns `true` iff this failure is a state-independent deterministic permanent rejection
-    /// (expired, invalid TaPoS, duplicate, malformed/invalid signature, disallowed extensions)
-    /// that is safe to evict even when an earlier FIFO candidate was transiently skipped.
+    /// (unpack failure, disallowed extensions, delay rules, malformed/invalid classical
+    /// signature, or past expiration) that is safe to evict even when an earlier FIFO candidate
+    /// was transiently skipped.
     #[must_use]
     pub const fn is_state_independent_permanent(&self) -> bool {
         matches!(self, Self::PermanentStateIndependent(_))
@@ -3666,6 +3667,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.state.has_speculative_block()
     }
 
+    /// Monotonic generation counter bumped whenever the underlying [`ChainState`] opens, aborts,
+    /// or clears a speculative pending block session.
+    #[must_use]
+    pub const fn speculative_block_generation(&self) -> u64 {
+        self.state.speculative_block_generation()
+    }
+
     /// Enforces the exact undo-depth invariant on this controller's [`ChainState`]:
     /// `undo_depth == 1` iff `state.has_speculative_block()` is `true`, and `undo_depth == 0`
     /// otherwise. Any other depth is a fatal local fault.
@@ -4786,17 +4794,20 @@ impl SpeculativeTrxEnv<'_> {
                     },
                 ));
             }
-            validate_transaction_expiration(
-                trx,
+            crate::state_adapter::check_transaction_not_expired(
+                trx.header.expiration,
                 pending_block_time_us,
-                cfg.max_transaction_lifetime,
                 block_num,
             )
             .map_err(permanent_state_independent)?;
-            validate_transaction_tapos(&tx_session, trx, block_num)
-                .map_err(permanent_state_independent)?;
-            record_input_transaction(&mut tx_session, &trx_id, trx.header.expiration, block_num)
-                .map_err(permanent_state_independent)?;
+            crate::state_adapter::check_transaction_expiration_not_too_far(
+                trx.header.expiration,
+                pending_block_time_us,
+                cfg.max_transaction_lifetime,
+                block_num,
+            )?;
+            validate_transaction_tapos(&tx_session, trx, block_num)?;
+            record_input_transaction(&mut tx_session, &trx_id, trx.header.expiration, block_num)?;
             validate_referenced_accounts(&tx_session, trx, false, block_num)?;
 
             // Enforce local-policy Spring filter lists on speculative signed transactions
