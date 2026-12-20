@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Features
+
+- Opt-in producer priority lane, Phase 1 (`[producer.priority_lane]`, `docs/priority-lane.md`): a producer orders the blocks it produces by `(contract, action)` rules read from one contract's `priorules` table. Lifted transactions go first within a CPU and NET share of the block (at most 50% each, failed and deferred attempts included) and a per-transaction CPU cap. Every top-level action must match a rule, context-free actions, `delay_sec` and extensions are never lifted, priorities only lift, an account lifts at most `max_trxs_per_account` transactions per block and never passes its own earlier transaction, and an unusable table means plain FIFO. Local production policy only: validation, P2P relay and API admission are unchanged, and the default is off.
+
 ### Changed
 
 - HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.

@@ -16,6 +16,7 @@ pub mod host_adapter;
 pub mod legacy_dpos;
 pub mod native;
 pub mod prerecover;
+pub mod priority_lane;
 pub mod query;
 pub mod ship;
 pub mod ship_registry;
@@ -94,6 +95,10 @@ pub use native::{
 pub use prerecover::{
     DEFAULT_MAX_PRE_RECOVERY_WORKERS, MAX_PRE_RECOVERY_WORKERS, PreRecoveredBlock, PreRecoveredTx,
     PreRecoveryPool, packed_transaction_sha256, speculative_advance_header_state,
+};
+pub use priority_lane::{
+    MAX_PRIORITY_LANE_SHARE_PCT, PriorityLane, PriorityLaneLimits, PriorityLaneLimitsError,
+    PriorityLaneOutcome,
 };
 pub use query::{
     AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, AccountsByAuthorizersCursor,

@@ -310,6 +310,16 @@ listen = "127.0.0.1:9090"
 # subjective_account_max_failures_window_size = 1    # Failure throttle window in blocks (>= 1)
 # subjective_account_decay_time_minutes = 1440       # Subjective bill decay horizon in minutes (>= 1, default 24h)
 
+# [producer.priority_lane]
+# Opt-in producer priority lane (docs/priority-lane.md): this producer puts the transactions the
+# contract's `priorules` table lifts at the front of its blocks. Local policy only, never consensus.
+# contract = "prio.alcor"                            # Required when the section is present
+# max_rules = 256                                    # Rows allowed in the table (1..=1000)
+# cpu_share_pct = 25                                 # Lane share of each block's CPU budget (1..=50)
+# net_share_pct = 25                                 # Lane share of each block's NET limit (1..=50)
+# max_trx_cpu_us = 5000                              # CPU cap of one lane transaction (>= 1)
+# max_trxs_per_account = 16                          # Lane transactions per account per block (>= 1)
+
 # [deep_api]
 # Opt-in generic ADEP v1 binary TCP server for pinned-LIB MVCC bulk scanning + gapless live delta streaming.
 # Non-loopback `listen` without `auth_token` refuses startup unless `allow_unauthenticated_remote = true`.

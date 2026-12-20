@@ -472,6 +472,19 @@ See [`docs/storage.md`](./storage.md) and [`docs/apis-and-monitoring.md`](./apis
 
 **Cold WASM compile pause exclusion (local policy, differs from Spring).** Spring passes raw wall-clock `trace->elapsed` (including WASM instantiation/compilation pauses) into subjective billing. `antelope-rust` deliberately excludes paused cold-compile windows (cold bytecode storage reads, initial module compilation, software-bounds fallback recompilation, and first-use `wasmi` fallback preparation) from both subjective success billing and subjective failure billing (including leeway debt). This prevents locking out the first caller after a node restart or `setcode`, while bounding unbilled compilation to at most one compile per code hash. Consensus block validation and replay are unaffected.
 
+### `[producer.priority_lane]`
+
+Opt-in producer priority lane, Phase 1 (see [priority-lane.md](priority-lane.md)). The section's presence turns it on; without it block production is plain FIFO. Local production policy only: never consensus, P2P relay or API admission. TOML-only.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `contract` | String | Required | Account whose `priorules` table (scope = the account) holds the rules. |
+| `max_rules` | Integer (`u32`) | `256` | `1..=1000`. A table with more rows is ignored and blocks are produced in FIFO order until it changes. |
+| `cpu_share_pct` | Integer (`u8`) | `25` | `1..=50`. Share of each produced block's CPU budget the lane may take, failed and deferred attempts included. |
+| `net_share_pct` | Integer (`u8`) | `25` | `1..=50`. Share of each produced block's NET limit the lane may take. |
+| `max_trx_cpu_us` | Integer (`u64`) | `5000` | `>= 1`. CPU cap of one lane transaction; running past it fails the transaction like `max_transaction_time`. A lane transaction starts only with this much lane CPU left, so keep it well below `cpu_share_pct` of the block CPU budget. |
+| `max_trxs_per_account` | Integer (`u32`) | `16` | `>= 1`. Lane transactions one authorizing account may have in one block. |
+
 ### `[deep_api]`
 
 Opt-in `ADEP` v1 binary TCP server for pinned-LIB MVCC scans and gapless live delta streaming (see [`docs/deep-api.md`](./deep-api.md)). All keys except `listen` (CLI `--deep-api-listen`) are TOML-only.

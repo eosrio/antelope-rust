@@ -41,6 +41,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::p2p::VoteMessage as WireVoteMessage;
+use crate::priority_lane::{PriorityRuleSet, TrxShape};
 use crate::vote_processor::{VoteTarget, VoteTargetRegistry};
 
 /// Default maximum pending transactions held in [`PendingTrxPool`].
@@ -179,6 +180,9 @@ pub struct ProducerNodeConfig {
     pub max_mempool_bytes: usize,
     /// Initial Spring-compatible producer runtime options.
     pub runtime_options: ProducerRuntimeOptions,
+    /// Opt-in producer priority lane (`[producer.priority_lane]`); `None` produces in FIFO
+    /// order.
+    pub priority_lane: Option<crate::priority_lane::PriorityLaneConfig>,
     /// Optional Track P5 `[ha_mesh]` active/standby quorum failover & `safety.dat` replication config.
     pub ha_mesh: Option<crate::ha_mesh::HaMeshConfig>,
     /// Pause local block production (never validation) while `head - LIB` exceeds this many
@@ -269,6 +273,7 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("max_mempool_bytes", &self.max_mempool_bytes)
             .field("runtime_options", &self.runtime_options)
+            .field("priority_lane", &self.priority_lane)
             .field("ha_mesh", &self.ha_mesh)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
             .field("enable_account_queries", &self.enable_account_queries)
@@ -318,6 +323,7 @@ impl Default for ProducerNodeConfig {
             max_mempool_trxs: DEFAULT_MAX_MEMPOOL_TRXS,
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             runtime_options: ProducerRuntimeOptions::default(),
+            priority_lane: None,
             ha_mesh: None,
             max_reversible_blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS,
             wall_clock: system_wall_clock(),
@@ -623,7 +629,17 @@ struct QueuedTrx {
     packed: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     lane: antelope_chain::SubjectiveBillingLane,
+    /// What the priority lane rules match on, kept only while the pool tracks shapes.
+    shape: Option<TrxShape>,
 }
+
+/// Candidates for one block: wire transactions, their cached pre-recovery hints, and the
+/// subjective billing lane of each.
+pub type BlockCandidates = (
+    Vec<PackedTransaction>,
+    Vec<PreRecoveredTx>,
+    Vec<antelope_chain::SubjectiveBillingLane>,
+);
 
 /// Bounded, deduplicated, expiration-pruned transaction mempool feeding block production.
 #[derive(Debug)]
@@ -647,6 +663,8 @@ pub struct PendingTrxPool {
     /// Consecutive quiet block/drain ticks observed while `by_id` capacity exceeded
     /// [`MEMPOOL_SHRINK_HIGH_WATER`] and occupancy stayed empty or far below capacity.
     quiet_shrink_ticks: u32,
+    /// Record each new transaction's [`TrxShape`] for the producer priority lane.
+    track_trx_shapes: bool,
     #[cfg(test)]
     by_id_shrink_count: usize,
 }
@@ -672,8 +690,29 @@ impl PendingTrxPool {
             pruned_at_sec: None,
             eviction_epoch: 0,
             quiet_shrink_ticks: 0,
+            track_trx_shapes: false,
             #[cfg(test)]
             by_id_shrink_count: 0,
+        }
+    }
+
+    /// Records the [`TrxShape`] of every queued transaction, those already queued included, for
+    /// [`Self::snapshot_candidates_with_priority_lane`]. A transaction without a shape stays
+    /// FIFO and does not hold its accounts' later transactions back, so none may lack one.
+    pub fn track_trx_shapes(&mut self) {
+        self.track_trx_shapes = true;
+        for queued in self.by_id.values_mut() {
+            if queued.shape.is_some() {
+                continue;
+            }
+            queued.shape = match &queued.pre_recovered {
+                Some(pre) => Some(TrxShape::of(pre.transaction())),
+                None => queued
+                    .packed
+                    .unpack_transaction()
+                    .ok()
+                    .map(|trx| TrxShape::of(&trx)),
+            };
         }
     }
 
@@ -814,8 +853,12 @@ impl PendingTrxPool {
         let validated_pre = pre_recovered.filter(|pre| {
             packed_transaction_sha256(&packed).is_ok_and(|digest| digest == pre.packed_trx_sha256())
         });
-        let (trx_id, expiration_sec) = if let Some(ref pre) = validated_pre {
-            (pre.tx_id(), pre.transaction().header.expiration)
+        let shape_of = |trx: &antelope_primitives::Transaction| {
+            self.track_trx_shapes.then(|| TrxShape::of(trx))
+        };
+        let (trx_id, expiration_sec, shape) = if let Some(ref pre) = validated_pre {
+            let trx = pre.transaction();
+            (pre.tx_id(), trx.header.expiration, shape_of(trx))
         } else {
             let trx = packed
                 .unpack_transaction()
@@ -823,7 +866,7 @@ impl PendingTrxPool {
             let trx_id = trx
                 .id()
                 .map_err(|e| anyhow::anyhow!("compute transaction id failed: {e}"))?;
-            (trx_id, trx.header.expiration)
+            (trx_id, trx.header.expiration, shape_of(&trx))
         };
         if expiration_sec <= now_sec {
             bail!("transaction {trx_id} expired (exp={expiration_sec} <= now={now_sec})");
@@ -858,6 +901,7 @@ impl PendingTrxPool {
                 packed,
                 pre_recovered: validated_pre,
                 lane,
+                shape,
             },
         );
         if self.by_id.len() > MEMPOOL_SHRINK_STEADY_FLOOR
@@ -927,26 +971,53 @@ impl PendingTrxPool {
         &mut self,
         max_count: usize,
         now_sec: u32,
-    ) -> (
-        Vec<PackedTransaction>,
-        Vec<PreRecoveredTx>,
-        Vec<antelope_chain::SubjectiveBillingLane>,
-    ) {
+    ) -> BlockCandidates {
         self.prune_expired(now_sec);
         let mut items: Vec<&QueuedTrx> = self.by_id.values().collect();
         items.sort_by_key(|q| q.received_seq);
-        let take_len = items.len().min(max_count);
-        let mut packed_out = Vec::with_capacity(take_len);
-        let mut pre_out = Vec::new();
-        let mut lanes_out = Vec::with_capacity(take_len);
-        for q in items.into_iter().take(max_count) {
-            packed_out.push(q.packed.clone());
-            lanes_out.push(q.lane);
-            if let Some(ref pre) = q.pre_recovered {
-                pre_out.push(pre.clone());
-            }
+        collect_block_candidates(items.into_iter().take(max_count))
+    }
+
+    /// [`Self::snapshot_candidates_with_pre_recovered_and_lanes`] for a producer with a priority
+    /// lane: the transactions `rules` lift for block `block_num` come first, highest effective
+    /// priority first and in arrival order within one priority, then the rest in arrival order.
+    /// Also returns how many leading candidates form the lane. See
+    /// [`crate::priority_lane::effective_priorities`] for the per-account order and cap.
+    pub fn snapshot_candidates_with_priority_lane(
+        &mut self,
+        max_count: usize,
+        now_sec: u32,
+        rules: &PriorityRuleSet,
+        block_num: u32,
+        max_trxs_per_account: u32,
+    ) -> (BlockCandidates, usize) {
+        self.prune_expired(now_sec);
+        let mut items: Vec<&QueuedTrx> = self.by_id.values().collect();
+        items.sort_by_key(|q| q.received_seq);
+        if rules.is_empty() {
+            return (
+                collect_block_candidates(items.into_iter().take(max_count)),
+                0,
+            );
         }
-        (packed_out, pre_out, lanes_out)
+        let priorities = crate::priority_lane::effective_priorities(
+            items.iter().map(|q| q.shape.as_ref()),
+            rules,
+            block_num,
+            max_trxs_per_account,
+        );
+        let mut ranked: Vec<(u64, &QueuedTrx)> = priorities.into_iter().zip(items).collect();
+        // Stable: arrival order is kept within one priority.
+        ranked.sort_by_key(|&(priority, _)| Reverse(priority));
+        ranked.truncate(max_count);
+        let lane_len = ranked
+            .iter()
+            .take_while(|&&(priority, _)| priority > 0)
+            .count();
+        (
+            collect_block_candidates(ranked.into_iter().map(|(_, q)| q)),
+            lane_len,
+        )
     }
 
     /// Returns up to `max_count` unexpired candidate transactions ordered deterministically by
@@ -1105,6 +1176,22 @@ impl PendingTrxPool {
             }
         }
     }
+}
+
+fn collect_block_candidates<'a>(
+    items: impl ExactSizeIterator<Item = &'a QueuedTrx>,
+) -> BlockCandidates {
+    let mut packed_out = Vec::with_capacity(items.len());
+    let mut pre_out = Vec::new();
+    let mut lanes_out = Vec::with_capacity(items.len());
+    for q in items {
+        packed_out.push(q.packed.clone());
+        lanes_out.push(q.lane);
+        if let Some(ref pre) = q.pre_recovered {
+            pre_out.push(pre.clone());
+        }
+    }
+    (packed_out, pre_out, lanes_out)
 }
 
 // ============================================================================
@@ -4096,6 +4183,110 @@ pub(crate) mod tests {
             CompressionType::None,
         )
         .unwrap()
+    }
+
+    /// `account::action` by `actor`, unsigned (the pool does not check signatures).
+    fn mk_action_tx(
+        exp_sec: u32,
+        salt: u8,
+        account: &str,
+        action: &str,
+        actor: &str,
+    ) -> PackedTransaction {
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: exp_sec,
+                ref_block_num: 1,
+                ref_block_prefix: u32::from(salt),
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: account.parse().unwrap(),
+                name: action.parse().unwrap(),
+                authorization: vec![PermissionLevel {
+                    actor: actor.parse().unwrap(),
+                    permission: "active".parse().unwrap(),
+                }],
+                data: vec![salt; 16],
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: Vec::new(),
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap()
+    }
+
+    fn trx_id_of(packed: &PackedTransaction) -> Checksum256 {
+        packed.unpack_transaction().unwrap().id().unwrap()
+    }
+
+    #[test]
+    fn priority_lane_snapshot_lifts_matching_trxs_and_keeps_the_rest_fifo() {
+        use crate::priority_lane::{PriorityRule, PriorityRuleSet};
+
+        let rule = PriorityRule {
+            id: 1,
+            actor: Name::EMPTY,
+            contract: "book".parse().unwrap(),
+            action: "cancel".parse().unwrap(),
+            priority: 10,
+            until_block: 0,
+            flags: 0,
+        };
+        let row = rule.encode();
+        let rules = PriorityRuleSet::from_rows([(1, row.as_slice())], false, 256).unwrap();
+
+        let mut pool = PendingTrxPool::new(16, 1024 * 1024);
+        // Queued before tracking starts, as in a pool handed over from the legacy writer: it
+        // gets its shape too and holds carol's later lifted cancel back.
+        let early_c = mk_action_tx(200, 1, "token", "transfer", "carol");
+        pool.insert(early_c.clone(), 50).unwrap();
+        pool.track_trx_shapes();
+        let fifo_a = mk_action_tx(200, 2, "book", "place", "alice");
+        let lifted_b = mk_action_tx(200, 3, "book", "cancel", "bob");
+        // alice's cancel arrived after her own FIFO trx: it may not pass it.
+        let held_a = mk_action_tx(200, 4, "book", "cancel", "alice");
+        let held_c = mk_action_tx(200, 5, "book", "cancel", "carol");
+        for packed in [&fifo_a, &lifted_b, &held_a, &held_c] {
+            pool.insert((*packed).clone(), 50).unwrap();
+        }
+        let ids = |cands: &[PackedTransaction]| -> Vec<Checksum256> {
+            cands.iter().map(trx_id_of).collect()
+        };
+
+        let ((cands, pre, lanes), lane_len) =
+            pool.snapshot_candidates_with_priority_lane(16, 50, &rules, 7, 16);
+        assert_eq!(lane_len, 1);
+        assert_eq!(
+            ids(&cands),
+            [&lifted_b, &early_c, &fifo_a, &held_a, &held_c].map(trx_id_of)
+        );
+        assert!(pre.is_empty());
+        assert_eq!(lanes.len(), cands.len());
+
+        // `max_count` keeps the lane first.
+        let ((cands, _, _), lane_len) =
+            pool.snapshot_candidates_with_priority_lane(2, 50, &rules, 7, 16);
+        assert_eq!(lane_len, 1);
+        assert_eq!(ids(&cands), [&lifted_b, &early_c].map(trx_id_of));
+
+        // No usable rule: plain FIFO, no lane.
+        let ((cands, _, _), lane_len) =
+            pool.snapshot_candidates_with_priority_lane(16, 50, &PriorityRuleSet::default(), 7, 16);
+        assert_eq!(lane_len, 0);
+        assert_eq!(
+            ids(&cands),
+            [&early_c, &fifo_a, &lifted_b, &held_a, &held_c].map(trx_id_of)
+        );
     }
 
     #[test]
