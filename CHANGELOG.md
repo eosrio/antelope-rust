@@ -18,7 +18,7 @@ This release closes most of the remaining chain-API and transaction-execution ga
 - **Chains still on legacy DPoS (before the Savanna switch):**
   - The node does not produce legacy DPoS blocks.
 - **Transactions, on every chain:**
-  - `read_mode = "speculative"` is new in `v0.2.0-beta.6` and is not supported on producing or HA standby nodes in this release (tracked in #255). Producing nodes in default `read_mode = "head"` still roll back speculative transactions, and on non-producing/API nodes with `read_mode = "speculative"` enabled, a dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (#254, #255).
+  - `read_mode = "speculative"` is new in `v0.2.0-beta.6`. Do not enable it on producing or HA standby nodes in this release; keep those nodes on default `read_mode = "head"`. The node does not refuse the combination at startup. Spring-like kept writes inside an active production window are tracked in #255. Producing nodes in default `read_mode = "head"` still roll back speculative transactions, and on non-producing/API nodes with `read_mode = "speculative"` enabled, a dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (#254, #255).
   - **Deliberate difference from Spring (#250, #237):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
 
 ### Features
