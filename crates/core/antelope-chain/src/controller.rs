@@ -174,6 +174,41 @@ pub enum ChainError {
         /// Diagnostic failure detail.
         reason: String,
     },
+    /// Transaction exceeded the CPU left in the current block (`3080005`).
+    ///
+    /// Only emitted during speculative transaction admission and local block production;
+    /// NEVER emitted during peer block validation, fork switches, or replay.
+    #[error("block_cpu_usage_exceeded at height {block_num}: {reason}")]
+    BlockCpuUsageExceeded {
+        /// Pending block height.
+        block_num: u32,
+        /// Diagnostic failure detail.
+        reason: String,
+    },
+    /// Transaction reached the node-imposed wall-clock block deadline (`3080006`, Spring
+    /// `deadline_exception`).
+    ///
+    /// Only emitted during speculative transaction admission and local block production;
+    /// NEVER emitted during peer block validation, fork switches, or replay.
+    #[error("deadline_exceeded at height {block_num}: {reason}")]
+    DeadlineExceeded {
+        /// Pending block height.
+        block_num: u32,
+        /// Diagnostic failure detail.
+        reason: String,
+    },
+    /// Transaction reached the deadline set by the billed account CPU limit plus leeway
+    /// (`3081001`, Spring `leeway_deadline_exception`).
+    ///
+    /// Only emitted during speculative transaction admission and local block production;
+    /// NEVER emitted during peer block validation, fork switches, or replay.
+    #[error("leeway_deadline_exception at height {block_num}: {reason}")]
+    LeewayDeadlineException {
+        /// Pending block height.
+        block_num: u32,
+        /// Diagnostic failure detail.
+        reason: String,
+    },
     /// Unrecoverable node-local fault (for example a panic caught inside a profile module
     /// native action override).
     ///

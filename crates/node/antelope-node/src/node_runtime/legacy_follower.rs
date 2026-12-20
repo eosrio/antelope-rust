@@ -2389,7 +2389,13 @@ mod tests {
             hurried.set_max_transaction_time_us(20_000);
             let error = speculate(&mut pair.busy, &mut hurried, &trx)
                 .expect_err("the contract never returns");
-            assert!(error.to_string().contains("DeadlineExceeded"), "{error}");
+            assert!(
+                error.to_string().contains("tx_cpu_usage_exceeded")
+                    && error
+                        .to_string()
+                        .contains("reached node configured max-transaction-time 20000us"),
+                "{error}"
+            );
             assert!(!pair.busy.failed());
             assert_eq!(
                 pair.busy

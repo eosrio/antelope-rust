@@ -4333,6 +4333,9 @@ impl SpeculativeTrxEnv<'_> {
         } else {
             collect_billed_accounts(trx, rule_flags.only_bill_first_authorizer_enabled())
         };
+        let max_cpu_usage_ms = (trx.header.max_cpu_usage_ms > 0)
+            .then(|| u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
+        let read_only_time_limit_us = self.read_only_max_transaction_time_us;
         let (
             initial_net_usage,
             tx_budget_us,
@@ -4340,17 +4343,38 @@ impl SpeculativeTrxEnv<'_> {
             greylist_cpu_cap_us,
             subjective_cpu_cap_us,
             objective_account_cpu_limit_us,
+            deadline_limit,
+            deadline_limit_us,
+            greylisted,
+            subjective_bill_us,
         ) = if read_only {
             validate_referenced_accounts(&tx_session, trx, true, block_num)?;
-            let mut budget = self
-                .read_only_max_transaction_time_us
-                .min(u64::from(cfg.max_transaction_cpu_usage))
+            let cfg_tx_cpu_us = u64::from(cfg.max_transaction_cpu_usage);
+            let mut budget = read_only_time_limit_us
+                .min(cfg_tx_cpu_us)
                 .min(self.validation_deadline_us);
-            if trx.header.max_cpu_usage_ms > 0 {
-                budget = budget.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
+            if let Some(trx_cpu) = max_cpu_usage_ms {
+                budget = budget.min(trx_cpu);
             }
+            // Spring maps the read-only transaction time limit to
+            // `tx_cpu_usage_exceeded` with `reached node configured max-transaction-time`
+            // (`transaction_context.cpp:212-217`).
+            let (limit, limit_us) = select_deadline_limit(
+                cfg_tx_cpu_us,
+                DeadlineLimit::OnChainMaxTransactionCpuUsage,
+                cfg_tx_cpu_us,
+                max_cpu_usage_ms,
+                u64::MAX,
+                read_only_time_limit_us,
+                self.validation_deadline_us,
+                opts.hard_deadline.map(|cap| {
+                    u64::try_from(cap.saturating_duration_since(tx_start).as_micros())
+                        .unwrap_or(u64::MAX)
+                }),
+                None,
+            );
             let b = budget.max(1);
-            (0, b, b, None, None, None)
+            (0, b, b, None, None, None, limit, limit_us, false, 0)
         } else {
             if !dry_run {
                 if let Some((throttled_acct, count)) = self
@@ -4492,23 +4516,28 @@ impl SpeculativeTrxEnv<'_> {
                 objective_cap =
                     objective_cap.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
             }
-            let (acct_cpu_limit, greylist_cpu_limit, subjective_cpu_limit) =
-                compute_min_billed_account_cpu_limit(
-                    &tx_session,
-                    rule_flags,
-                    trx,
-                    pending_slot.as_u32(),
-                    block_num,
-                    &BTreeMap::new(),
-                    Some(self.resource_greylist),
-                    (!dry_run).then_some(SubjectiveCpuQuery {
-                        engine: self.subjective_billing,
-                        lane,
-                        now_us: pending_block_time_us,
-                        exclude_trx_id: None,
-                        already_included_pending_us: None,
-                    }),
-                )?;
+            let BilledAccountCpuLimits {
+                objective_us: acct_cpu_limit,
+                greylist_us: greylist_cpu_limit,
+                subjective_us: subjective_cpu_limit,
+                subjective_bill_us: subjective_bill_for_msg,
+                greylist_capped,
+            } = compute_min_billed_account_cpu_limit(
+                &tx_session,
+                rule_flags,
+                trx,
+                pending_slot.as_u32(),
+                block_num,
+                &BTreeMap::new(),
+                Some(self.resource_greylist),
+                (!dry_run).then_some(SubjectiveCpuQuery {
+                    engine: self.subjective_billing,
+                    lane,
+                    now_us: pending_block_time_us,
+                    exclude_trx_id: None,
+                    already_included_pending_us: None,
+                }),
+            )?;
             let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(objective_cap));
             let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
             // Spring checks the billed accounts up front with the subjective leeway added
@@ -4526,6 +4555,13 @@ impl SpeculativeTrxEnv<'_> {
                 .subjective_cpu_leeway_us()
                 .saturating_sub(leeway_us);
             let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
+            // Spring `max_bandwidth_billed_accounts_can_pay` caps the account limit at the
+            // greylist multiplier; the capped value arms the leeway deadline.
+            let greylist_capped_us =
+                greylist_cpu_limit.map_or(u64::MAX, |gl_cpu| gl_cpu.min(acct_cpu_limit));
+            let leeway_cap_us = greylist_capped_us
+                .min(acct_cpu_limit)
+                .saturating_add(leeway_us);
             if account_cap_us < min_cpu {
                 if !dry_run && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
@@ -4600,11 +4636,25 @@ impl SpeculativeTrxEnv<'_> {
                     ),
                 });
             }
+            // Spring `transaction_context.cpp:127`: `_deadline` starts at the CPU left in the
+            // block (`get_block_cpu_limit()`), which also arms `block_cpu_usage_exceeded`.
+            let block_cpu_left_us = {
+                let rl_cfg = tx_session.get_resource_limits_config()?;
+                let rls = tx_session.get_resource_limits_state()?;
+                match (rl_cfg, rls) {
+                    (Some(rc), Some(s)) if rc.cpu_limit_parameters.max > 0 => rc
+                        .cpu_limit_parameters
+                        .max
+                        .saturating_sub(s.pending_cpu_usage),
+                    _ => u64::from(cfg.max_block_cpu_usage),
+                }
+            };
             let objective_budget = self
                 .max_speculative_transaction_time_us
                 .min(objective_cap)
                 .min(account_cap_us)
-                .min(self.validation_deadline_us);
+                .min(self.validation_deadline_us)
+                .min(block_cpu_left_us);
             let mut budget = objective_budget;
             // `effective_subjective_cap` already includes `+ leeway_us` (Spring transaction_context.cpp:229).
             if let Some(sub_cap) = effective_subjective_cap {
@@ -4613,6 +4663,26 @@ impl SpeculativeTrxEnv<'_> {
             if let Some(gl_cpu) = greylist_cpu_limit {
                 budget = budget.min(gl_cpu.saturating_add(leeway_us));
             }
+            let cfg_tx_cpu_us = u64::from(cfg.max_transaction_cpu_usage);
+            let subjective_cap_for_limit = if subjective_bill_for_msg.is_some() {
+                effective_subjective_cap
+            } else {
+                None
+            };
+            let (limit, limit_us) = select_deadline_limit(
+                block_cpu_left_us,
+                DeadlineLimit::BlockCpuUsageLimit,
+                cfg_tx_cpu_us,
+                max_cpu_usage_ms,
+                leeway_cap_us,
+                self.max_speculative_transaction_time_us,
+                self.validation_deadline_us,
+                opts.hard_deadline.map(|cap| {
+                    u64::try_from(cap.saturating_duration_since(tx_start).as_micros())
+                        .unwrap_or(u64::MAX)
+                }),
+                subjective_cap_for_limit,
+            );
             (
                 net_usage,
                 budget.max(1),
@@ -4620,6 +4690,10 @@ impl SpeculativeTrxEnv<'_> {
                 greylist_cpu_limit,
                 effective_subjective_cap,
                 Some(acct_cpu_limit),
+                limit,
+                limit_us,
+                greylist_capped,
+                subjective_bill_for_msg.unwrap_or(0),
             )
         };
 
@@ -4648,12 +4722,17 @@ impl SpeculativeTrxEnv<'_> {
             exec_env =
                 exec_env.with_local_policy(Some(self.filter_lists), Some(self.resource_greylist));
         }
-        let mut tx_deadline = TxDeadline::from_budget_with_cancel(
+        let mut tx_deadline = TxDeadline::from_budget_with_cancel_limited(
             tx_start,
             tx_budget_us,
             opts.hard_deadline,
             opts.cancel.clone(),
-        );
+            deadline_limit,
+            deadline_limit_us,
+        )
+        .with_trx_id(trx_id)
+        .with_subjective_cpu_bill_us(subjective_bill_us)
+        .with_greylisted(greylisted);
         let billing_mode = if read_only {
             TxCpuBillingMode::ReadOnly
         } else {
@@ -5870,10 +5949,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 reason: e.to_string(),
             })?;
 
-        let tx_deadline_us = req
+        let node_tx_time_limit_us = req
             .max_transaction_time_us
-            .unwrap_or(self.max_speculative_transaction_time_us)
-            .min(self.validation_deadline_us);
+            .unwrap_or(self.max_speculative_transaction_time_us);
+        let tx_deadline_us = node_tx_time_limit_us.min(self.validation_deadline_us);
 
         // Spring block production runs under `block_status::incomplete` (`is_speculative_block == true`,
         // `controller.cpp:5150`, PRR-040) so producer-side `mod_exp` caps, local filter lists, and
@@ -5895,7 +5974,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             tx_deadline_us,
             true,
         )
-        .with_local_policy(Some(&self.filter_lists), Some(&self.resource_greylist));
+        .with_local_policy(Some(&self.filter_lists), Some(&self.resource_greylist))
+        .with_tx_time_limits(node_tx_time_limit_us, self.validation_deadline_us);
 
         let mut block_action_receipt_digests: Vec<Checksum256> = Vec::new();
         let mut total_actions_executed = 0u32;
@@ -6816,6 +6896,11 @@ struct BlockExecEnv<'a> {
     pending_block_time_us: i64,
     contracts_console: bool,
     deadline_us: u64,
+    /// The node's configured `max-transaction-time` for the transaction being produced
+    /// (before the validation safety deadline is applied), and the deadline's limit kind.
+    node_tx_time_limit_us: u64,
+    /// The node's validation safety deadline (Spring has no equivalent; a wall-clock cutoff).
+    validation_deadline_us: u64,
     is_speculative_block: bool,
     allow_modern_profile: bool,
     legacy_producer_proposals: Option<std::cell::Cell<bool>>,
@@ -6938,6 +7023,8 @@ impl<'a> BlockExecEnv<'a> {
             pending_block_time_us,
             contracts_console,
             deadline_us,
+            node_tx_time_limit_us: deadline_us,
+            validation_deadline_us: deadline_us,
             is_speculative_block,
             allow_modern_profile,
             legacy_producer_proposals: None,
@@ -6964,6 +7051,18 @@ impl<'a> BlockExecEnv<'a> {
     ) -> Self {
         self.filter_lists = filter_lists;
         self.resource_greylist = resource_greylist;
+        self
+    }
+
+    /// Records the node's configured transaction time limit and validation safety deadline
+    /// separately, so block production can classify a stop by the limit that armed it.
+    fn with_tx_time_limits(
+        mut self,
+        node_tx_time_limit_us: u64,
+        validation_deadline_us: u64,
+    ) -> Self {
+        self.node_tx_time_limit_us = node_tx_time_limit_us;
+        self.validation_deadline_us = validation_deadline_us;
         self
     }
 
@@ -7463,12 +7562,54 @@ const UNBOUNDED_ENGINE_DEADLINE_US: u64 = 365 * 24 * 3600 * 1_000_000;
 ///   deadline and supports pausing the billing clock across one-time cold WASM compilation
 ///   (`prepare_on_miss` / `reprepare_software_bounds_fallback`) without ever extending past
 ///   any `hard_cap` (`production_deadline`).
+///
+/// The limit that armed a transaction's deadline (`PRR-012` / issue #241).
+///
+/// Spring `transaction_context::init` records the same choice as `deadline_exception_code`
+/// and `tx_cpu_usage_reason` (`transaction_context.cpp:138-248`); `checktime` reports the
+/// exception that belongs to that limit, not one inferred from the clock afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlineLimit {
+    /// `cfg.max_transaction_cpu_usage` (Spring `on_chain_consensus_max_transaction_cpu_usage`).
+    OnChainMaxTransactionCpuUsage,
+    /// `trx.max_cpu_usage_ms` (Spring `user_specified_trx_max_cpu_usage_ms`).
+    TrxMaxCpuUsageMs,
+    /// The billed account CPU limit plus leeway (Spring `leeway_deadline_exception`).
+    Leeway,
+    /// The billed account CPU limit after its subjective failure bill (Spring `account_cpu_limit`).
+    AccountCpuLimit,
+    /// `max_transaction_time` or the read-only transaction time limit
+    /// (Spring `node_configured_max_transaction_time`).
+    NodeMaxTransactionTime,
+    /// The CPU left in the block (Spring `block_cpu_usage_exceeded`).
+    BlockCpuUsageLimit,
+    /// The caller's wall-clock block deadline: HTTP request window, read window, or
+    /// production cutoff (Spring `deadline_exception`).
+    BlockDeadline,
+    /// Only the node's validation safety deadline armed it.
+    ValidationDeadline,
+    /// No deadline is armed (block validation, implicit onblock, scheduled execution).
+    Unbounded,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TxDeadline {
     deadline: Option<Instant>,
     hard_cap: Option<Instant>,
     paused: Duration,
     cancel: Option<Arc<AtomicBool>>,
+    /// Wall-clock start of the transaction, for the billed time in Spring messages.
+    started: Instant,
+    /// Transaction id reported in Spring `tx_cpu_usage_exceeded` messages.
+    trx_id: Checksum256,
+    /// Subjective CPU bill reported in Spring `tx_cpu_usage_exceeded` messages.
+    subjective_cpu_bill_us: u64,
+    /// Whether the billed accounts are greylisted (`cpu_limit_due_to_greylist`).
+    greylisted: bool,
+    /// The limit that armed the deadline, and the limit value Spring's reason suffix
+    /// reports for it.
+    limit: DeadlineLimit,
+    limit_us: u64,
 }
 
 impl TxDeadline {
@@ -7479,14 +7620,29 @@ impl TxDeadline {
             hard_cap: None,
             paused: Duration::ZERO,
             cancel: None,
+            started: Instant::now(),
+            trx_id: Checksum256::ZERO,
+            subjective_cpu_bill_us: 0,
+            greylisted: false,
+            limit: DeadlineLimit::Unbounded,
+            limit_us: 0,
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn from_budget(start: Instant, budget_us: u64, hard_cap: Option<Instant>) -> Self {
-        Self::from_budget_with_cancel(start, budget_us, hard_cap, None)
+        Self::from_budget_with_cancel_limited(
+            start,
+            budget_us,
+            hard_cap,
+            None,
+            DeadlineLimit::OnChainMaxTransactionCpuUsage,
+            budget_us,
+        )
     }
 
+    #[cfg(test)]
     #[inline]
     fn from_budget_with_cancel(
         start: Instant,
@@ -7494,19 +7650,69 @@ impl TxDeadline {
         hard_cap: Option<Instant>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
+        Self::from_budget_with_cancel_limited(
+            start,
+            budget_us,
+            hard_cap,
+            cancel,
+            DeadlineLimit::OnChainMaxTransactionCpuUsage,
+            budget_us,
+        )
+    }
+
+    /// Arms the deadline from `budget_us` and records the limit that set it.
+    ///
+    /// `hard_cap`, when earlier than `start + budget_us`, is the block deadline Spring
+    /// records as `deadline_exception` (`transaction_context.cpp:220-223`).
+    #[inline]
+    fn from_budget_with_cancel_limited(
+        start: Instant,
+        budget_us: u64,
+        hard_cap: Option<Instant>,
+        cancel: Option<Arc<AtomicBool>>,
+        limit: DeadlineLimit,
+        limit_us: u64,
+    ) -> Self {
         let raw = start
             .checked_add(Duration::from_micros(budget_us))
             .unwrap_or(start + Duration::from_secs(86_400));
-        let deadline = match hard_cap {
-            Some(cap) => raw.min(cap),
-            None => raw,
+        let (deadline, limit, limit_us) = match hard_cap {
+            Some(cap) if cap < raw => (cap, DeadlineLimit::BlockDeadline, budget_us),
+            _ => (raw, limit, limit_us),
         };
         Self {
             deadline: Some(deadline),
             hard_cap,
             paused: Duration::ZERO,
             cancel,
+            started: start,
+            trx_id: Checksum256::ZERO,
+            subjective_cpu_bill_us: 0,
+            greylisted: false,
+            limit,
+            limit_us,
         }
+    }
+
+    /// Records the transaction ID reported in Spring `tx_cpu_usage_exceeded` messages.
+    #[inline]
+    fn with_trx_id(mut self, trx_id: Checksum256) -> Self {
+        self.trx_id = trx_id;
+        self
+    }
+
+    /// Records the subjective CPU bill reported in Spring `tx_cpu_usage_exceeded` messages.
+    #[inline]
+    fn with_subjective_cpu_bill_us(mut self, subjective_cpu_bill_us: u64) -> Self {
+        self.subjective_cpu_bill_us = subjective_cpu_bill_us;
+        self
+    }
+
+    /// Records whether the billed accounts are resource-greylisted (`cpu_limit_due_to_greylist`).
+    #[inline]
+    fn with_greylisted(mut self, greylisted: bool) -> Self {
+        self.greylisted = greylisted;
+        self
     }
 
     #[inline]
@@ -7571,12 +7777,18 @@ impl TxDeadline {
     #[inline]
     pub(crate) fn pause_for(&mut self, dur: Duration) {
         self.paused = self.paused.saturating_add(dur);
-        if let Some(ref mut d) = self.deadline {
-            let extended = d.checked_add(dur).unwrap_or(*d);
-            *d = match self.hard_cap {
-                Some(cap) => extended.min(cap),
-                None => extended,
-            };
+        if let Some(mut d) = self.deadline {
+            let extended = d.checked_add(dur).unwrap_or(d);
+            match self.hard_cap {
+                Some(cap) if cap < extended => {
+                    // Spring `resume_billing_timer`: a pause never extends past the block
+                    // deadline; the deadline exception code becomes `deadline_exception`.
+                    self.limit = DeadlineLimit::BlockDeadline;
+                    d = cap;
+                }
+                _ => d = extended,
+            }
+            self.deadline = Some(d);
         }
     }
 
@@ -7586,6 +7798,267 @@ impl TxDeadline {
         let active = tx_start.elapsed().saturating_sub(self.paused).as_micros();
         u64::try_from(active).unwrap_or(u64::MAX)
     }
+
+    /// Spring `checktime`'s `${billing_timer}`: active (unpaused) execution time in microseconds.
+    #[inline]
+    fn spring_billing_timer_us(&self) -> u64 {
+        self.billed_elapsed_us(self.started)
+    }
+
+    /// Spring `checktime`: `deadline_exception` message (`transaction_context.cpp:512`).
+    fn spring_deadline_reason(&self) -> String {
+        format!("deadline exceeded {}us", self.spring_billing_timer_us())
+    }
+
+    /// Spring `checktime`: `block_cpu_usage_exceeded` message (`transaction_context.cpp:515-516`).
+    fn spring_block_cpu_reason(&self) -> String {
+        format!(
+            "not enough time left in block to complete executing transaction {}us",
+            self.spring_billing_timer_us()
+        )
+    }
+
+    /// Spring `checktime`: `leeway_deadline_exception` message (`transaction_context.cpp:534-537`).
+    fn spring_leeway_reason(&self) -> String {
+        format!(
+            "the transaction was unable to complete by deadline, but it is possible it could have succeeded if it were allowed to run to completion {}",
+            self.spring_billing_timer_us()
+        )
+    }
+
+    /// Spring `get_tx_cpu_usage_exceeded_reason_msg` (`transaction_context.cpp:481-500`).
+    fn spring_tx_cpu_reason_suffix(&self, limit: DeadlineLimit, limit_us: u64) -> String {
+        match limit {
+            DeadlineLimit::OnChainMaxTransactionCpuUsage => {
+                format!(" reached on chain max_transaction_cpu_usage {limit_us}us")
+            }
+            DeadlineLimit::TrxMaxCpuUsageMs => {
+                format!(" reached trx specified max_cpu_usage_ms {limit_us}us")
+            }
+            DeadlineLimit::AccountCpuLimit => {
+                format!(" reached account cpu limit {limit_us}us")
+            }
+            DeadlineLimit::NodeMaxTransactionTime => {
+                format!(" reached node configured max-transaction-time {limit_us}us")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Spring `checktime`: `"transaction ${id} was executing for too long ${billing_timer}us"`
+    /// plus the optional subjective bill and the reason suffix for `limit`
+    /// (`transaction_context.cpp:518-532`). `limit_us` is the configured value for the limit
+    /// in Spring's message: the objective duration limit for `account_cpu_limit`, and the
+    /// node's `max-transaction-time` for the node limit (which may differ from the value
+    /// that actually won the deadline).
+    fn spring_tx_cpu_message(&self) -> String {
+        let mut msg = format!(
+            "transaction {} was executing for too long {}us",
+            self.trx_id,
+            self.spring_billing_timer_us()
+        );
+        if self.subjective_cpu_bill_us > 0 {
+            msg.push_str(&format!(
+                " with a subjective cpu of ({} us)",
+                self.subjective_cpu_bill_us
+            ));
+        }
+        msg.push_str(&self.spring_tx_cpu_reason_suffix(self.limit, self.limit_us));
+        msg
+    }
+
+    /// Builds the Spring exception for the limit this deadline was armed from
+    /// (`transaction_context.cpp:502-540`, `exceptions.hpp:374-381`).
+    fn spring_checktime_error(&self, block_num: u32) -> ChainError {
+        if self.is_cancelled() {
+            return ChainError::DeadlineExceeded {
+                block_num,
+                reason: self.spring_deadline_reason(),
+            };
+        }
+        match self.limit {
+            DeadlineLimit::BlockDeadline
+            | DeadlineLimit::ValidationDeadline
+            | DeadlineLimit::Unbounded => ChainError::DeadlineExceeded {
+                block_num,
+                reason: self.spring_deadline_reason(),
+            },
+            DeadlineLimit::BlockCpuUsageLimit => ChainError::BlockCpuUsageExceeded {
+                block_num,
+                reason: self.spring_block_cpu_reason(),
+            },
+            DeadlineLimit::Leeway => ChainError::LeewayDeadlineException {
+                block_num,
+                reason: self.spring_leeway_reason(),
+            },
+            DeadlineLimit::OnChainMaxTransactionCpuUsage
+            | DeadlineLimit::TrxMaxCpuUsageMs
+            | DeadlineLimit::AccountCpuLimit
+            | DeadlineLimit::NodeMaxTransactionTime => {
+                let msg = self.spring_tx_cpu_message();
+                if self.greylisted {
+                    ChainError::GreylistCpuUsageExceeded {
+                        block_num,
+                        reason: format!("greylisted {msg}"),
+                    }
+                } else {
+                    ChainError::TxCpuUsageExceeded {
+                        block_num,
+                        reason: msg,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spring `validate_account_cpu_usage` (`transaction_context.cpp:583-618`): a
+    /// transaction that finished over the CPU it was allowed to bill.
+    ///
+    /// The message carries the billed time and the armed limit; greylist attribution
+    /// follows Spring's `cpu_limit_due_to_greylist && cpu_limited_by_account`.
+    fn spring_billed_error(&self, block_num: u32, billed_us: u64) -> ChainError {
+        match self.limit {
+            DeadlineLimit::BlockDeadline
+            | DeadlineLimit::ValidationDeadline
+            | DeadlineLimit::Unbounded => ChainError::DeadlineExceeded {
+                block_num,
+                reason: self.spring_deadline_reason(),
+            },
+            DeadlineLimit::BlockCpuUsageLimit => ChainError::BlockCpuUsageExceeded {
+                block_num,
+                reason: format!(
+                    "billed CPU time ({billed_us} us) is greater than the billable CPU time left in the block ({} us)",
+                    self.limit_us
+                ),
+            },
+            DeadlineLimit::Leeway
+            | DeadlineLimit::OnChainMaxTransactionCpuUsage
+            | DeadlineLimit::TrxMaxCpuUsageMs
+            | DeadlineLimit::AccountCpuLimit
+            | DeadlineLimit::NodeMaxTransactionTime => {
+                let msg = format!(
+                    "billed CPU time ({billed_us} us) is greater than the maximum{} billable CPU time for the transaction ({} us)",
+                    if self.greylisted { " greylisted" } else { "" },
+                    self.limit_us
+                );
+                let mut msg = msg;
+                if self.subjective_cpu_bill_us > 0 {
+                    msg.push_str(&format!(
+                        " with a subjective cpu of ({} us)",
+                        self.subjective_cpu_bill_us
+                    ));
+                }
+                let suffix_limit = match self.limit {
+                    DeadlineLimit::Leeway => DeadlineLimit::AccountCpuLimit,
+                    other => other,
+                };
+                msg.push_str(&self.spring_tx_cpu_reason_suffix(suffix_limit, self.limit_us));
+                if self.greylisted
+                    && matches!(
+                        self.limit,
+                        DeadlineLimit::Leeway | DeadlineLimit::AccountCpuLimit
+                    )
+                {
+                    ChainError::GreylistCpuUsageExceeded {
+                        block_num,
+                        reason: msg,
+                    }
+                } else {
+                    ChainError::TxCpuUsageExceeded {
+                        block_num,
+                        reason: msg,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Picks the limit that arms a transaction's deadline, in Spring
+/// `transaction_context::init` order (`transaction_context.cpp:127-233`).
+///
+/// Candidates are applied in Spring's order; a later candidate replaces an earlier one on a
+/// tie for the non-strict `<=` checks and only when strictly smaller for the strict checks.
+/// Returns `(limit, limit_us)`: the winning limit, and the limit value Spring's reason suffix
+/// reports for it (`objective_duration_limit` for `account_cpu_limit`, the configured node
+/// limit for `node_configured_max_transaction_time`).
+#[allow(clippy::too_many_arguments)]
+fn select_deadline_limit(
+    start_value: u64,
+    start_limit: DeadlineLimit,
+    cfg_tx_cpu_us: u64,
+    trx_max_cpu_us: Option<u64>,
+    leeway_cap_us: u64,
+    node_max_us: u64,
+    validation_us: u64,
+    cutoff_us: Option<u64>,
+    subjective_cap_us: Option<u64>,
+) -> (DeadlineLimit, u64) {
+    let mut value = start_value;
+    let mut limit = start_limit;
+    let mut limit_us = start_value;
+    // Spring `transaction_context.cpp:138-162`: the consensus and transaction-header limits
+    // lower `objective_duration_limit` (`<=`).
+    if cfg_tx_cpu_us <= value {
+        value = cfg_tx_cpu_us;
+        limit = DeadlineLimit::OnChainMaxTransactionCpuUsage;
+        limit_us = cfg_tx_cpu_us;
+    }
+    if let Some(trx_cpu) = trx_max_cpu_us
+        && trx_cpu <= value
+    {
+        value = trx_cpu;
+        limit = DeadlineLimit::TrxMaxCpuUsageMs;
+        limit_us = trx_cpu;
+    }
+    // Spring `transaction_context.cpp:164`: `objective_duration_limit` is fixed here and is
+    // what `account_cpu_limit` messages report.
+    let objective_limit_us = value;
+    let mut consider = |cand: u64, cand_limit: DeadlineLimit, cand_limit_us: u64, strict: bool| {
+        if (strict && cand < value) || (!strict && cand <= value) {
+            value = cand;
+            limit = cand_limit;
+            limit_us = cand_limit_us;
+        }
+    };
+    // Spring `transaction_context.cpp:205`: `account_cpu_limit + leeway <= _deadline - start`.
+    // A `leeway_deadline_exception` leaves `tx_cpu_usage_reason` at its default
+    // (`account_cpu_limit`), whose message reports `objective_duration_limit`.
+    consider(
+        leeway_cap_us,
+        DeadlineLimit::Leeway,
+        objective_limit_us,
+        false,
+    );
+    // Spring `transaction_context.cpp:212`: `start + max_transaction_time <= _deadline`.
+    consider(
+        node_max_us,
+        DeadlineLimit::NodeMaxTransactionTime,
+        node_max_us,
+        false,
+    );
+    // The node's validation safety deadline is local; a tie goes to the transaction's limit.
+    consider(
+        validation_us,
+        DeadlineLimit::ValidationDeadline,
+        validation_us,
+        true,
+    );
+    // Spring `transaction_context.cpp:220`: the caller's block deadline replaces the armed
+    // limit only when it is strictly earlier.
+    if let Some(cutoff_us) = cutoff_us {
+        consider(cutoff_us, DeadlineLimit::BlockDeadline, cutoff_us, true);
+    }
+    // Spring `transaction_context.cpp:229`: `start + validate_account_cpu_limit < _deadline`.
+    if let Some(sub_cap) = subjective_cap_us {
+        consider(
+            sub_cap,
+            DeadlineLimit::AccountCpuLimit,
+            objective_limit_us,
+            true,
+        );
+    }
+    (limit, limit_us)
 }
 
 /// Why [`PreparedCache::prepare_on_miss_until`] or
@@ -7627,17 +8100,16 @@ impl PrepareMissError {
         };
         // Not a failure of the transaction's own making: block production defers it
         // unless it has used up its own CPU cap.
-        classify_deadline_err(billing_mode, tx_deadline, block_num, reason)
+        classify_compile_stop(billing_mode, tx_deadline, block_num, reason)
     }
 }
 
-impl From<ChainError> for PrepareMissError {
-    fn from(error: ChainError) -> Self {
-        Self::Chain(error)
-    }
-}
-
-fn classify_deadline_err(
+/// Classifies a transaction that stopped waiting for a contract compilation.
+///
+/// A busy compiler or a wait limit is a local, retryable condition, not a limit of the
+/// transaction; the reason text is kept for the HTTP classifier, while block production
+/// defers the transaction unless it has used up its own CPU cap (PRR-039).
+fn classify_compile_stop(
     billing_mode: &TxCpuBillingMode<'_>,
     tx_deadline: &TxDeadline,
     block_num: u32,
@@ -7653,10 +8125,6 @@ fn classify_deadline_err(
         ..
     } = billing_mode
     {
-        // A limit of the block, not of the transaction, comes first: the production cutoff
-        // or the CPU left in the block. The transaction is deferred however late it was
-        // stopped. Spring reports the limit its timer was armed from in the same way
-        // (`deadline_exception_code`), and on a tie the transaction's own limit wins.
         if tx_deadline.node_cutoff_binds(*tx_start, *own_budget_us)
             || *remaining_block_cpu_us < *own_budget_us
         {
@@ -7729,6 +8197,57 @@ fn classify_deadline_err(
         }
     }
     TxExecError::Permanent(ChainError::ValidationFailed { block_num, reason })
+}
+
+impl From<ChainError> for PrepareMissError {
+    fn from(error: ChainError) -> Self {
+        Self::Chain(error)
+    }
+}
+
+fn classify_deadline_err(
+    billing_mode: &TxCpuBillingMode<'_>,
+    tx_deadline: &TxDeadline,
+    block_num: u32,
+    reason: String,
+) -> TxExecError {
+    let error = tx_deadline.spring_checktime_error(block_num);
+    match billing_mode {
+        TxCpuBillingMode::Producing {
+            tx_start,
+            own_budget_us,
+            remaining_block_cpu_us,
+            ..
+        } => {
+            // A limit of the block, not of the transaction, comes first: the production cutoff
+            // or the CPU left in the block. The transaction is deferred however late it was
+            // stopped. Spring reports the limit its timer was armed from in the same way
+            // (`deadline_exception_code`), and on a tie the transaction's own limit wins.
+            // A tie between the block's CPU and a strict transaction limit (the subjective
+            // cap, which only replaces the deadline when strictly earlier) keeps
+            // `block_cpu_usage_exceeded`, which Spring treats as an exhausted block.
+            if tx_deadline.node_cutoff_binds(*tx_start, *own_budget_us)
+                || *remaining_block_cpu_us < *own_budget_us
+                || (*remaining_block_cpu_us == *own_budget_us
+                    && matches!(error, ChainError::BlockCpuUsageExceeded { .. }))
+            {
+                TxExecError::TransientBudget(error)
+            } else {
+                TxExecError::Permanent(error)
+            }
+        }
+        TxCpuBillingMode::SpeculativeSigned { .. } => {
+            // Spring `exception_is_exhausted`: a transaction out of block CPU is retried, not
+            // counted as a failure of the account.
+            if matches!(error, ChainError::BlockCpuUsageExceeded { .. }) {
+                TxExecError::TransientBudget(error)
+            } else {
+                TxExecError::Permanent(error)
+            }
+        }
+        TxCpuBillingMode::ReadOnly => TxExecError::Permanent(error),
+        _ => TxExecError::Permanent(ChainError::ValidationFailed { block_num, reason }),
+    }
 }
 
 /// Typed transaction execution failure distinguishing deterministic consensus rejections,
@@ -7997,6 +8516,22 @@ struct SubjectiveCpuQuery<'a> {
     already_included_pending_us: Option<&'a BTreeMap<Name, u64>>,
 }
 
+/// Billed account CPU limits of a transaction, and the facts Spring's `checktime` and
+/// `validate_account_cpu_usage` messages report for them.
+struct BilledAccountCpuLimits {
+    /// Objective CPU the billed accounts can pay (`u64::MAX` for unlimited accounts).
+    objective_us: u64,
+    /// Greylist-capped CPU limit, when an active greylist applies to a billed account.
+    greylist_us: Option<u64>,
+    /// CPU left after the accounts' subjective bills plus leeway, when a bill applies.
+    subjective_us: Option<u64>,
+    /// The subjective bill of the account that set `subjective_us`, for the Spring message.
+    subjective_bill_us: Option<u64>,
+    /// Whether the greylist multiplier capped the block's virtual CPU
+    /// (Spring `cpu_limit_due_to_greylist`).
+    greylist_capped: bool,
+}
+
 /// Computes the minimum objective available CPU budget (microseconds) across all accounts billed
 /// by `trx`, honoring block-pending `set_resource_limits` rows (`PRR-002`, `PRR-012`, `PRR-039`),
 /// plus an optional greylist-capped CPU limit when `greylist` is active for a billed account,
@@ -8014,11 +8549,26 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
     block_pending_limits: &BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
     greylist: Option<&ResourceGreylist>,
     subjective: Option<SubjectiveCpuQuery<'_>>,
-) -> Result<(u64, Option<u64>, Option<u64>), ChainError> {
+) -> Result<BilledAccountCpuLimits, ChainError> {
     let active_greylist = greylist.filter(|gl| gl.is_active());
     let mut min_avail = u64::MAX;
     let mut min_greylist_avail: Option<u64> = None;
     let mut min_subjective_avail: Option<u64> = None;
+    let mut subjective_bill_for_msg: Option<u64> = None;
+    let mut greylist_capped = false;
+    let gl_limits = if active_greylist.is_some() {
+        match (
+            state.get_resource_limits_state()?,
+            state.get_resource_limits_config()?,
+        ) {
+            (Some(rls), Some(rl_cfg)) => {
+                Some((rls.virtual_cpu_limit, rl_cfg.cpu_limit_parameters.max))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let resolve_row =
         |owner: u64| -> Result<Option<antelope_state::types::ResourceLimitsRow>, ChainError> {
             if let Some(&row) = block_pending_limits.get(&owner) {
@@ -8052,6 +8602,9 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
                     let after_sub_with_leeway =
                         (i128::from(avail) - i128::from(sub_bill) + i128::from(leeway)).max(0);
                     let capped = u64::try_from(after_sub_with_leeway).unwrap_or(u64::MAX);
+                    if min_subjective_avail.is_none_or(|prev| capped < prev) {
+                        subjective_bill_for_msg = Some(sub_bill);
+                    }
                     min_subjective_avail =
                         Some(min_subjective_avail.map_or(capped, |prev| prev.min(capped)));
                 }
@@ -8068,6 +8621,11 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
                 gl_mult,
             )?
         {
+            if let Some((virtual_cpu_limit, block_max)) = gl_limits
+                && (u128::from(block_max) * u128::from(gl_mult)) < u128::from(virtual_cpu_limit)
+            {
+                greylist_capped = true;
+            }
             min_greylist_avail =
                 Some(min_greylist_avail.map_or(gl_avail, |prev| prev.min(gl_avail)));
         }
@@ -8087,7 +8645,13 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
             }
         }
     }
-    Ok((min_avail, min_greylist_avail, min_subjective_avail))
+    Ok(BilledAccountCpuLimits {
+        objective_us: min_avail,
+        greylist_us: min_greylist_avail,
+        subjective_us: min_subjective_avail,
+        subjective_bill_us: subjective_bill_for_msg,
+        greylist_capped,
+    })
 }
 
 /// Receipt leaves in execution order (which can differ from action ordinal order).
@@ -8458,25 +9022,30 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         tx_self_cap_us =
             tx_self_cap_us.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
     }
-    let (acct_cpu_limit, greylist_cpu_limit, subjective_cpu_limit) =
-        compute_min_billed_account_cpu_limit(
-            state,
-            env.rule_flags,
-            trx,
-            env.pending_slot.as_u32(),
-            env.block_num,
-            &env.block_pending_limits.borrow(),
-            env.resource_greylist,
-            Some(SubjectiveCpuQuery {
-                engine: subjective_billing,
-                lane: tx_lane,
-                now_us: env.pending_block_time_us,
-                exclude_trx_id: Some(trx_id),
-                already_included_pending_us: (!block_included_pending_us.is_empty())
-                    .then_some(block_included_pending_us),
-            }),
-        )
-        .map_err(|e| make_fail(e.into(), authorization_verified, min_cpu_us))?;
+    let BilledAccountCpuLimits {
+        objective_us: acct_cpu_limit,
+        greylist_us: greylist_cpu_limit,
+        subjective_us: subjective_cpu_limit,
+        subjective_bill_us: subjective_bill_for_msg,
+        greylist_capped,
+    } = compute_min_billed_account_cpu_limit(
+        state,
+        env.rule_flags,
+        trx,
+        env.pending_slot.as_u32(),
+        env.block_num,
+        &env.block_pending_limits.borrow(),
+        env.resource_greylist,
+        Some(SubjectiveCpuQuery {
+            engine: subjective_billing,
+            lane: tx_lane,
+            now_us: env.pending_block_time_us,
+            exclude_trx_id: Some(trx_id),
+            already_included_pending_us: (!block_included_pending_us.is_empty())
+                .then_some(block_included_pending_us),
+        }),
+    )
+    .map_err(|e| make_fail(e.into(), authorization_verified, min_cpu_us))?;
     objective_account_cpu_limit_us.set(Some(acct_cpu_limit));
     let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(tx_self_cap_us));
     let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
@@ -8495,6 +9064,13 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .subjective_cpu_leeway_us()
         .saturating_sub(leeway_us);
     let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
+    // Spring `max_bandwidth_billed_accounts_can_pay` caps the account limit at the
+    // greylist multiplier; the capped value arms the leeway deadline.
+    let greylist_capped_us =
+        greylist_cpu_limit.map_or(u64::MAX, |gl_cpu| gl_cpu.min(acct_cpu_limit));
+    let leeway_cap_us = greylist_capped_us
+        .min(acct_cpu_limit)
+        .saturating_add(leeway_us);
     if account_cap_us < min_cpu {
         return Err(make_fail(
             TxExecError::Permanent(ChainError::ValidationFailed {
@@ -8627,8 +9203,40 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .min(remaining_block_cpu_us)
         .min(remaining_prod_us)
         .max(1);
-    let mut tx_deadline =
-        TxDeadline::from_budget(tx_start, effective_budget_us, production_deadline);
+    // The limit that armed the deadline, in Spring `transaction_context::init` order
+    // (`transaction_context.cpp:127-233`). Used only to report the right Spring error.
+    let max_cpu_usage_ms = (trx.header.max_cpu_usage_ms > 0)
+        .then(|| u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
+    let subjective_cap_for_limit = if subjective_bill_for_msg.is_some() {
+        effective_subjective_cap
+    } else {
+        None
+    };
+    let (limit, limit_us) = select_deadline_limit(
+        remaining_block_cpu_us,
+        DeadlineLimit::BlockCpuUsageLimit,
+        u64::from(cfg.max_transaction_cpu_usage),
+        max_cpu_usage_ms,
+        leeway_cap_us,
+        env.node_tx_time_limit_us,
+        env.validation_deadline_us,
+        production_deadline.map(|cutoff| {
+            u64::try_from(cutoff.saturating_duration_since(tx_start).as_micros())
+                .unwrap_or(u64::MAX)
+        }),
+        subjective_cap_for_limit,
+    );
+    let mut tx_deadline = TxDeadline::from_budget_with_cancel_limited(
+        tx_start,
+        effective_budget_us,
+        production_deadline,
+        None,
+        limit,
+        limit_us,
+    )
+    .with_trx_id(trx_id)
+    .with_subjective_cpu_bill_us(subjective_bill_for_msg.unwrap_or(0))
+    .with_greylisted(greylist_capped);
 
     execute_transaction_body(
         state,
@@ -9156,35 +9764,22 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             let cfg = env.chain_config(state)?;
             let elapsed_us = tx_deadline.billed_elapsed_us(tx_start);
             let billed_us = elapsed_us.max(u64::from(cfg.min_transaction_cpu_usage));
-            if billed_us > max_time_us {
-                return Err(TxExecError::Permanent(ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "speculative transaction {trx_id} exceeded max transaction time ({billed_us}us > {max_time_us}us)"
-                    ),
-                }));
-            }
-            if let Some(sub_cap) = subjective_cpu_cap_us
-                && billed_us > sub_cap
+            // Spring `validate_account_cpu_usage`: the transaction finished over the limit
+            // its deadline was armed from (`transaction_context.cpp:583-618`).
+            if billed_us > max_time_us
+                || subjective_cpu_cap_us.is_some_and(|cap| billed_us > cap)
+                || greylist_cpu_cap_us.is_some_and(|cap| billed_us > cap)
             {
-                return Err(TxExecError::Permanent(ChainError::TxCpuUsageExceeded {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "speculative transaction {trx_id} exceeded subjective CPU limit ({billed_us}us > {sub_cap}us)"
-                    ),
-                }));
-            }
-            if let Some(gl_cap) = greylist_cpu_cap_us
-                && billed_us > gl_cap
-            {
-                return Err(TxExecError::Permanent(
-                    ChainError::GreylistCpuUsageExceeded {
-                        block_num: env.block_num,
-                        reason: format!(
-                            "speculative transaction {trx_id} exceeded greylist CPU limit ({billed_us}us > {gl_cap}us)"
-                        ),
+                let error = tx_deadline.spring_billed_error(env.block_num, billed_us);
+                // Spring `exception_is_exhausted`: a transaction out of block CPU is retried,
+                // not counted as a failure of its account.
+                return Err(
+                    if matches!(error, ChainError::BlockCpuUsageExceeded { .. }) {
+                        TxExecError::TransientBudget(error)
+                    } else {
+                        TxExecError::Permanent(error)
                     },
-                ));
+                );
             }
             let billed_u32 =
                 u32::try_from(billed_us).map_err(|_| ChainError::ValidationFailed {
@@ -9222,49 +9817,28 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         } => {
             let elapsed_us = tx_deadline.billed_elapsed_us(tx_start);
             let billed_us = elapsed_us.max(u64::from(min_cpu_us));
-            if billed_us > tx_self_cap_us {
-                return Err(TxExecError::Permanent(ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "transaction {trx_id} exceeded per-transaction CPU limit ({billed_us}us > {tx_self_cap_us}us)"
-                    ),
-                }));
-            }
-            if let Some(sub_cap) = subjective_cpu_cap_us
-                && billed_us > sub_cap
+            if billed_us > tx_self_cap_us
+                || subjective_cpu_cap_us.is_some_and(|cap| billed_us > cap)
+                || greylist_cpu_cap_us.is_some_and(|cap| billed_us > cap)
             {
-                return Err(TxExecError::Permanent(ChainError::TxCpuUsageExceeded {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "transaction {trx_id} exceeded subjective CPU limit ({billed_us}us > {sub_cap}us)"
-                    ),
-                }));
-            }
-            if let Some(gl_cap) = greylist_cpu_cap_us
-                && billed_us > gl_cap
-            {
-                return Err(TxExecError::Permanent(
-                    ChainError::GreylistCpuUsageExceeded {
-                        block_num: env.block_num,
-                        reason: format!(
-                            "transaction {trx_id} exceeded greylist CPU limit ({billed_us}us > {gl_cap}us)"
-                        ),
+                let error = tx_deadline.spring_billed_error(env.block_num, billed_us);
+                return Err(
+                    if matches!(error, ChainError::BlockCpuUsageExceeded { .. }) {
+                        TxExecError::TransientBudget(error)
+                    } else {
+                        TxExecError::Permanent(error)
                     },
-                ));
+                );
             }
             if billed_us > remaining_block_cpu_us {
-                return Err(TxExecError::TransientBudget(ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "transaction {trx_id} exceeded remaining block CPU budget ({billed_us}us > {remaining_block_cpu_us}us)"
-                    ),
-                }));
+                return Err(TxExecError::TransientBudget(
+                    tx_deadline.spring_billed_error(env.block_num, billed_us),
+                ));
             }
             if production_deadline.is_some_and(|cutoff| Instant::now() >= cutoff) {
-                return Err(TxExecError::TransientBudget(ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!("transaction {trx_id} reached block production deadline"),
-                }));
+                return Err(TxExecError::TransientBudget(
+                    tx_deadline.spring_billed_error(env.block_num, billed_us),
+                ));
             }
             let billed_u32 =
                 u32::try_from(billed_us).map_err(|_| ChainError::ValidationFailed {
@@ -10621,9 +11195,18 @@ mod tests {
         }
         // Greylist CPU cap expiry during block production MUST classify as Permanent
         // GreylistCpuUsageExceeded (3080008), NEVER TransientBudget (prevents mempool retry loop).
+        let greylisted_deadline = TxDeadline::from_budget_with_cancel_limited(
+            start,
+            1_000_000,
+            None,
+            None,
+            DeadlineLimit::AccountCpuLimit,
+            0,
+        )
+        .with_greylisted(true);
         match classify_deadline_err(
             &producing_greylisted,
-            &deadline,
+            &greylisted_deadline,
             7,
             "greylisted tx deadline exceeded".into(),
         ) {
@@ -10736,6 +11319,184 @@ mod tests {
             &producing(10_000, Some(10_000), 1_000_000, None),
             &deadline
         )));
+    }
+
+    /// Issue #241: `checktime` reports the Spring exception that belongs to the limit that
+    /// armed the deadline, with the billed time and the limit in the message.
+    #[test]
+    fn checktime_classifies_each_deadline_limit_like_spring() {
+        let start = Instant::now();
+        let trx_id = Checksum256::from_bytes([0x5a; 32]);
+
+        let deadline = |limit, limit_us| {
+            TxDeadline::from_budget_with_cancel_limited(start, 50_000, None, None, limit, limit_us)
+                .with_trx_id(trx_id)
+        };
+
+        // An on-chain `max_transaction_cpu_usage` stop is `tx_cpu_usage_exceeded`.
+        let err = deadline(DeadlineLimit::OnChainMaxTransactionCpuUsage, 50_000)
+            .spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("was executing for too long"), "{msg}");
+        assert!(
+            msg.contains("reached on chain max_transaction_cpu_usage 50000us"),
+            "{msg}"
+        );
+
+        // A header `max_cpu_usage_ms` stop is `tx_cpu_usage_exceeded`.
+        let err = deadline(DeadlineLimit::TrxMaxCpuUsageMs, 20_000).spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("reached trx specified max_cpu_usage_ms 20000us"),
+            "{err}"
+        );
+
+        // The billed account CPU limit is `tx_cpu_usage_exceeded`, reporting the objective limit.
+        let err = deadline(DeadlineLimit::AccountCpuLimit, 40_000).spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("reached account cpu limit 40000us"),
+            "{err}"
+        );
+
+        // The node's `max-transaction-time` is `tx_cpu_usage_exceeded` too.
+        let err = deadline(DeadlineLimit::NodeMaxTransactionTime, 30_000).spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("reached node configured max-transaction-time 30000us"),
+            "{err}"
+        );
+
+        // The CPU left in the block is `block_cpu_usage_exceeded` (`3080005`).
+        let err = deadline(DeadlineLimit::BlockCpuUsageLimit, 12_000).spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::BlockCpuUsageExceeded { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("not enough time left in block to complete executing transaction"),
+            "{err}"
+        );
+
+        // The account CPU limit plus leeway is `leeway_deadline_exception` (`3081001`).
+        let err = deadline(DeadlineLimit::Leeway, 40_000).spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::LeewayDeadlineException { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains(
+                "unable to complete by deadline, but it is possible it could have succeeded"
+            ),
+            "{err}"
+        );
+
+        // Only the caller's wall-clock block deadline is `deadline_exception` (`3080006`).
+        for limit in [
+            DeadlineLimit::BlockDeadline,
+            DeadlineLimit::ValidationDeadline,
+            DeadlineLimit::Unbounded,
+        ] {
+            let err = deadline(limit, 1_000_000).spring_checktime_error(7);
+            assert!(
+                matches!(err, ChainError::DeadlineExceeded { .. }),
+                "{limit:?}: {err}"
+            );
+            assert!(err.to_string().contains("deadline exceeded"), "{err}");
+        }
+
+        // A greylisted account's `tx_cpu_usage_exceeded` stop is `greylist_cpu_usage_exceeded`.
+        let err = deadline(DeadlineLimit::OnChainMaxTransactionCpuUsage, 50_000)
+            .with_greylisted(true)
+            .spring_checktime_error(7);
+        assert!(
+            matches!(err, ChainError::GreylistCpuUsageExceeded { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("greylisted transaction"), "{err}");
+    }
+
+    /// Issue #241: `select_deadline_limit` picks the limit in Spring `transaction_context::init`
+    /// order and only a strictly earlier block deadline replaces the transaction's own limit.
+    #[test]
+    fn select_deadline_limit_matches_spring_init_order() {
+        // Block CPU left starts the deadline; neither transaction cap binds below it.
+        assert_eq!(
+            select_deadline_limit(
+                200_000,
+                DeadlineLimit::BlockCpuUsageLimit,
+                150_000,
+                None,
+                100_000,
+                30_000,
+                30_000_000,
+                None,
+                None,
+            ),
+            (DeadlineLimit::NodeMaxTransactionTime, 30_000)
+        );
+        // Ties favor the later non-strict check, as Spring applies `<=` in order.
+        assert_eq!(
+            select_deadline_limit(
+                200_000,
+                DeadlineLimit::BlockCpuUsageLimit,
+                150_000,
+                Some(150_000),
+                200_000,
+                30_000_000,
+                30_000_000,
+                None,
+                None,
+            ),
+            (DeadlineLimit::TrxMaxCpuUsageMs, 150_000)
+        );
+        // An earlier block deadline wins.
+        assert_eq!(
+            select_deadline_limit(
+                200_000,
+                DeadlineLimit::BlockCpuUsageLimit,
+                150_000,
+                None,
+                100_000,
+                30_000,
+                30_000_000,
+                Some(10_000),
+                None,
+            ),
+            (DeadlineLimit::BlockDeadline, 10_000)
+        );
+        // The leeway limit reports the objective duration limit in its message.
+        assert_eq!(
+            select_deadline_limit(
+                200_000,
+                DeadlineLimit::BlockCpuUsageLimit,
+                150_000,
+                None,
+                100_000,
+                30_000_000,
+                30_000_000,
+                None,
+                None,
+            ),
+            (DeadlineLimit::Leeway, 150_000)
+        );
     }
 
     #[test]
@@ -14350,8 +15111,9 @@ custom_features = []
                 "{label}: timeout must NEVER be reported as lockstep divergence: {msg}"
             );
             assert!(
-                msg.contains("DeadlineExceeded") || msg.contains("deadline"),
-                "{label}: expected deadline error, got: {msg}"
+                msg.contains("tx_cpu_usage_exceeded")
+                    && msg.contains("reached node configured max-transaction-time 20000us"),
+                "{label}: expected node max-transaction-time error, got: {msg}"
             );
             let snap = ctrl.subjective_billing_snapshot(Some(alice));
             let acct = snap
@@ -15424,8 +16186,8 @@ custom_features = []
                 )
                 .expect_err("already-expired deadline must fail before reading code");
             assert!(
-                err.to_string()
-                    .contains("deadline exceeded before compiling"),
+                err.to_string().contains("deadline_exceeded")
+                    && err.to_string().contains("deadline exceeded"),
                 "unexpected error: {err}"
             );
             assert_eq!(

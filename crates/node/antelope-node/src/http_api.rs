@@ -596,8 +596,12 @@ pub enum SpringRpcError {
     TxNetUsageExceeded(String),
     /// `3080004` (`tx_cpu_usage_exceeded`, HTTP `500`) — transaction exceeded current CPU usage limit.
     TxCpuUsageExceeded(String),
+    /// `3080005` (`block_cpu_usage_exceeded`, HTTP `500`) — transaction CPU usage exceeded the remaining block CPU limit.
+    BlockCpuUsageExceeded(String),
     /// `3080006` (`deadline_exception`, HTTP `408`) — HTTP request or transaction execution deadline exceeded.
     DeadlineException(String),
+    /// `3081001` (`leeway_deadline_exception`, HTTP `500`) — transaction reached the deadline set by the account CPU limit plus leeway.
+    LeewayDeadlineException(String),
     /// `3080007` (`greylist_net_usage_exceeded`, HTTP `500`) — transaction NET usage exceeded greylisted account limit.
     GreylistNetUsageExceeded(String),
     /// `3080008` (`greylist_cpu_usage_exceeded`, HTTP `500`) — transaction CPU usage exceeded greylisted account limit.
@@ -682,7 +686,9 @@ impl SpringRpcError {
             Self::RamUsageExceeded(_) => 3_080_001,
             Self::TxNetUsageExceeded(_) => 3_080_002,
             Self::TxCpuUsageExceeded(_) => 3_080_004,
+            Self::BlockCpuUsageExceeded(_) => 3_080_005,
             Self::DeadlineException(_) => 3_080_006,
+            Self::LeewayDeadlineException(_) => 3_081_001,
             Self::GreylistNetUsageExceeded(_) => 3_080_007,
             Self::GreylistCpuUsageExceeded(_) => 3_080_008,
             Self::TxDuplicateSig(_) => 3_090_001,
@@ -742,7 +748,9 @@ impl SpringRpcError {
             Self::RamUsageExceeded(_) => "ram_usage_exceeded",
             Self::TxNetUsageExceeded(_) => "tx_net_usage_exceeded",
             Self::TxCpuUsageExceeded(_) => "tx_cpu_usage_exceeded",
+            Self::BlockCpuUsageExceeded(_) => "block_cpu_usage_exceeded",
             Self::DeadlineException(_) => "deadline_exception",
+            Self::LeewayDeadlineException(_) => "leeway_deadline_exception",
             Self::GreylistNetUsageExceeded(_) => "greylist_net_usage_exceeded",
             Self::GreylistCpuUsageExceeded(_) => "greylist_cpu_usage_exceeded",
             Self::TxDuplicateSig(_) => "tx_duplicate_sig",
@@ -810,7 +818,13 @@ impl SpringRpcError {
             Self::TxCpuUsageExceeded(_) => {
                 "Transaction exceeded the current CPU usage limit imposed on the transaction"
             }
+            Self::BlockCpuUsageExceeded(_) => {
+                "Transaction CPU usage is too much for the remaining allowable usage of the current block"
+            }
             Self::DeadlineException(_) => "Transaction took too long",
+            Self::LeewayDeadlineException(_) => {
+                "Transaction reached the deadline set due to leeway on account CPU limits"
+            }
             Self::GreylistNetUsageExceeded(_) => {
                 "Transaction net usage is too high for greylisted account"
             }
@@ -886,6 +900,8 @@ impl SpringRpcError {
             | Self::RamUsageExceeded(_)
             | Self::TxNetUsageExceeded(_)
             | Self::TxCpuUsageExceeded(_)
+            | Self::BlockCpuUsageExceeded(_)
+            | Self::LeewayDeadlineException(_)
             | Self::GreylistNetUsageExceeded(_)
             | Self::GreylistCpuUsageExceeded(_)
             | Self::TxDuplicateSig(_)
@@ -947,7 +963,9 @@ impl SpringRpcError {
             | Self::RamUsageExceeded(m)
             | Self::TxNetUsageExceeded(m)
             | Self::TxCpuUsageExceeded(m)
+            | Self::BlockCpuUsageExceeded(m)
             | Self::DeadlineException(m)
+            | Self::LeewayDeadlineException(m)
             | Self::GreylistNetUsageExceeded(m)
             | Self::GreylistCpuUsageExceeded(m)
             | Self::TxDuplicateSig(m)
@@ -1042,6 +1060,13 @@ impl SpringRpcError {
             }
             ChainError::TxCpuUsageExceeded { reason, .. } => {
                 Self::TxCpuUsageExceeded(reason.clone())
+            }
+            ChainError::BlockCpuUsageExceeded { reason, .. } => {
+                Self::BlockCpuUsageExceeded(reason.clone())
+            }
+            ChainError::DeadlineExceeded { reason, .. } => Self::DeadlineException(reason.clone()),
+            ChainError::LeewayDeadlineException { reason, .. } => {
+                Self::LeewayDeadlineException(reason.clone())
             }
             ChainError::UnknownParent {
                 block_num,
@@ -1271,6 +1296,23 @@ fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
         || lower.contains("network usage limit")
     {
         return SpringRpcError::TxNetUsageExceeded(owned);
+    }
+    if lower.contains("leeway_deadline_exception")
+        || (lower.contains("unable to complete by deadline")
+            && lower.contains("allowed to run to completion"))
+    {
+        return SpringRpcError::LeewayDeadlineException(owned);
+    }
+    if lower.contains("block_cpu_usage_exceeded")
+        || lower.contains("not enough time left in block to complete executing transaction")
+    {
+        return SpringRpcError::BlockCpuUsageExceeded(owned);
+    }
+    if lower.contains("was executing for too long") {
+        if lower.contains("greylisted ") {
+            return SpringRpcError::GreylistCpuUsageExceeded(owned);
+        }
+        return SpringRpcError::TxCpuUsageExceeded(owned);
     }
     if (lower.contains("billed cpu time") && lower.contains("exceeds"))
         || lower.contains("exceeds remaining block cpu")

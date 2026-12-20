@@ -31,7 +31,7 @@ use antelope_chain::state_adapter::{
     verify_account_ram_usage_with_pending,
 };
 use antelope_chain::{
-    ApplyActionParams, ApplyHostBackend, ChainController, ExecutionTier, FeatureSet,
+    ApplyActionParams, ApplyHostBackend, ChainController, ChainError, ExecutionTier, FeatureSet,
     ProduceBlockRequest, ProtocolFeature, SavannaChainController, ScheduledHostEvent,
 };
 use antelope_crypto::{
@@ -1703,7 +1703,10 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
         "5-action spinning read-only tx took {elapsed_ms}ms (must abort near 15ms, not 5 * 30s!)"
     );
     assert!(
-        ro_err.to_string().contains("DeadlineExceeded") || ro_err.to_string().contains("deadline"),
+        ro_err.to_string().contains("tx_cpu_usage_exceeded")
+            && ro_err
+                .to_string()
+                .contains("reached node configured max-transaction-time 15000us"),
         "unexpected error: {ro_err}"
     );
 
@@ -1748,6 +1751,195 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
         prod.rejected_transactions[0].permanent,
         "PRR-039: self-budget deadline overrun must be PERMANENT, not infinitely retried! got {:?}",
         prod.rejected_transactions[0]
+    );
+}
+
+/// Issue #241: a speculative transaction stopped by its deadline reports the Spring exception
+/// that belongs to the limit that armed the deadline, with the billed time and the limit.
+#[test]
+fn issue_241_deadline_errors_follow_the_limit_that_armed_them() {
+    use antelope_chain::SpeculativeTrxOptions;
+
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut env.ctrl, n("alice"), &build_spin_contract());
+    let spin_action = |max_cpu_usage_ms: u8| {
+        let mut header = TransactionHeader {
+            expiration: (env
+                .spec
+                .timing
+                .slot_to_timestamp_us(env.genesis_slot)
+                .unwrap()
+                / 1_000_000) as u32
+                + 600,
+            ref_block_num: 0,
+            ref_block_prefix: 0,
+            max_net_usage_words: VarUint32(0),
+            max_cpu_usage_ms,
+            delay_sec: VarUint32(0),
+        };
+        header.set_reference_block(&env.genesis_id);
+        let trx = Transaction {
+            header,
+            context_free_actions: vec![],
+            actions: vec![Action {
+                account: n("alice"),
+                name: n("spin"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data: vec![],
+            }],
+            transaction_extensions: vec![],
+        };
+        let digest = trx.sig_digest(&env.chain_id, &[]).unwrap();
+        let stx = SignedTransaction {
+            transaction: trx,
+            signatures: vec![WireSignature::K1(
+                sign_k1_compact(&env.alice_sk, &digest).unwrap(),
+            )],
+            context_free_data: vec![],
+        };
+        PackedTransaction::from_signed_transaction(&stx, CompressionType::None).unwrap()
+    };
+
+    // Header `max_cpu_usage_ms` wins over the node limit: `tx_cpu_usage_exceeded` reports it.
+    env.ctrl.set_max_transaction_time_us(150_000);
+    let header_limited = spin_action(5);
+    let err = env
+        .ctrl
+        .push_transaction_speculative(&header_limited, false)
+        .expect_err("header max_cpu_usage_ms must stop the spinning transaction");
+    assert!(
+        matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "{err}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("was executing for too long"), "{msg}");
+    assert!(
+        msg.contains("reached trx specified max_cpu_usage_ms 5000us"),
+        "{msg}"
+    );
+
+    // The node's `max-transaction-time` is also `tx_cpu_usage_exceeded`.
+    env.ctrl.set_max_transaction_time_us(5_000);
+    let node_limited = spin_action(0);
+    let err = env
+        .ctrl
+        .push_transaction_speculative(&node_limited, false)
+        .expect_err("node max-transaction-time must stop the spinning transaction");
+    assert!(
+        matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "{err}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("reached node configured max-transaction-time 5000us"),
+        "{msg}"
+    );
+
+    // A zero-CPU account runs on its leeway; exhausting it is `leeway_deadline_exception`.
+    env.ctrl.set_max_transaction_time_us(150_000);
+    env.ctrl.set_subjective_cpu_leeway_us(5_000).unwrap();
+    let leeway_limited = sign_pack_trx(&env, vec![zero_cpu_spin_action(9)], &[env.zero_cpu_sk]);
+    let err = env
+        .ctrl
+        .push_transaction_speculative(&leeway_limited, false)
+        .expect_err("leeway must stop the zero-CPU account's spinning transaction");
+    assert!(
+        matches!(err, ChainError::LeewayDeadlineException { .. }),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("unable to complete by deadline, but it is possible it could have succeeded"),
+        "{err}"
+    );
+
+    // A caller's wall-clock deadline is `deadline_exception`.
+    env.ctrl
+        .update_subjective_billing(&antelope_chain::SubjectiveBillingUpdate {
+            clear_accounts: vec![n("zerocpu")],
+            ..antelope_chain::SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+    let alice_limited = spin_action(0);
+    let live_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_flag = std::sync::Arc::clone(&live_cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let err = env
+        .ctrl
+        .push_transaction_speculative_with_options(
+            &alice_limited,
+            None,
+            &SpeculativeTrxOptions {
+                cancel: Some(live_cancel),
+                ..SpeculativeTrxOptions::default()
+            },
+        )
+        .expect_err("a cancelled transaction must stop on the caller's deadline");
+    trigger.join().unwrap();
+    assert!(matches!(err, ChainError::DeadlineExceeded { .. }), "{err}");
+
+    // The on-chain `max_transaction_cpu_usage` is `tx_cpu_usage_exceeded` reporting that limit.
+    let mut gp = env.ctrl.state().get_global_property().unwrap().unwrap();
+    gp.configuration.max_transaction_cpu_usage = 5_000;
+    env.ctrl.state_mut().put_global_property(&gp).unwrap();
+    let on_chain_limited = spin_action(0);
+    let err = env
+        .ctrl
+        .push_transaction_speculative(&on_chain_limited, false)
+        .expect_err("on-chain max_transaction_cpu_usage must stop the spinning transaction");
+    assert!(
+        matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("reached on chain max_transaction_cpu_usage 5000us"),
+        "{err}"
+    );
+    gp.configuration.max_transaction_cpu_usage = 150_000;
+    env.ctrl.state_mut().put_global_property(&gp).unwrap();
+
+    // The CPU left in the block is `block_cpu_usage_exceeded`, deferred by block production.
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+    let block_limited = spin_action(0);
+    let produced = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![block_limited],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: Some(5_000),
+                max_transaction_time_us: Some(150_000),
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .expect("produce_block");
+    assert!(produced.included_trx_ids.is_empty());
+    assert_eq!(produced.rejected_transactions.len(), 1);
+    let rejected = &produced.rejected_transactions[0];
+    assert!(!rejected.permanent, "{rejected:?}");
+    assert!(
+        rejected.reason.contains("block_cpu_usage_exceeded"),
+        "{rejected:?}"
+    );
+    assert!(
+        rejected
+            .reason
+            .contains("not enough time left in block to complete executing transaction"),
+        "{rejected:?}"
     );
 }
 
@@ -3134,10 +3326,9 @@ fn validate_receipt_block_apply_ignores_local_wall_clock_deadline() {
         .expect_err("speculative 1us limit must reject finite busy tx");
     let spec_msg = spec_err.to_string();
     assert!(
-        spec_msg.contains("deadline")
-            || spec_msg.contains("DeadlineExceeded")
-            || spec_msg.contains("exceeded max transaction time"),
-        "expected deadline/max-time rejection, got: {spec_msg}"
+        spec_msg.contains("tx_cpu_usage_exceeded")
+            && spec_msg.contains("reached node configured max-transaction-time 1us"),
+        "expected node max-transaction-time rejection, got: {spec_msg}"
     );
 
     let applied = val
@@ -4673,7 +4864,7 @@ fn cold_contract_compile_does_not_hold_a_transaction_past_its_hard_deadline() {
             Err(e) => {
                 let reason = e.to_string();
                 assert!(
-                    reason.contains("deadline"),
+                    reason.contains("deadline exceeded"),
                     "a transaction out of time must fail on its deadline: {reason}"
                 );
                 wait = wait * 3 / 2 + Duration::from_millis(1);
@@ -4805,7 +4996,7 @@ fn fallback_recompile_does_not_hold_a_transaction_past_its_hard_deadline() {
             Err(e) => {
                 let reason = e.to_string();
                 assert!(
-                    reason.contains("deadline") || reason.ends_with(": DeadlineExceeded"),
+                    reason.contains("deadline exceeded") || reason.contains("DeadlineExceeded"),
                     "a transaction out of time must fail on its deadline: {reason}"
                 );
                 wait = wait * 3 / 2 + Duration::from_millis(1);

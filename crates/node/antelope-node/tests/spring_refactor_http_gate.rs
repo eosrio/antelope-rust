@@ -3416,6 +3416,39 @@ fn gate_exhaustive_classify_chain_validation_error_branches_and_anti_spoofing() 
             "tx_cpu_usage_exceeded",
             "Transaction exceeded the current CPU usage limit imposed on the transaction",
         ),
+        // Spring `checktime` messages, classified by the limit that armed the deadline (#241).
+        (
+            "transaction 0123456789abcdef was executing for too long 100us reached node configured max-transaction-time 5000us",
+            500,
+            "Internal Service Error",
+            3_080_004,
+            "tx_cpu_usage_exceeded",
+            "Transaction exceeded the current CPU usage limit imposed on the transaction",
+        ),
+        (
+            "greylisted transaction 0123456789abcdef was executing for too long 100us reached on chain max_transaction_cpu_usage 50000us",
+            500,
+            "Internal Service Error",
+            3_080_008,
+            "greylist_cpu_usage_exceeded",
+            "Transaction cpu usage is too high for greylisted account",
+        ),
+        (
+            "not enough time left in block to complete executing transaction 100us",
+            500,
+            "Internal Service Error",
+            3_080_005,
+            "block_cpu_usage_exceeded",
+            "Transaction CPU usage is too much for the remaining allowable usage of the current block",
+        ),
+        (
+            "the transaction was unable to complete by deadline, but it is possible it could have succeeded if it were allowed to run to completion 100",
+            500,
+            "Internal Service Error",
+            3_081_001,
+            "leeway_deadline_exception",
+            "Transaction reached the deadline set due to leeway on account CPU limits",
+        ),
         (
             "execution deadline exceeded",
             408,
@@ -3773,6 +3806,33 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
             "tx_cpu_usage_exceeded",
         ),
         (
+            ChainError::BlockCpuUsageExceeded {
+                block_num: 100,
+                reason: "block cap".into(),
+            },
+            500,
+            3_080_005,
+            "block_cpu_usage_exceeded",
+        ),
+        (
+            ChainError::DeadlineExceeded {
+                block_num: 100,
+                reason: "wall clock".into(),
+            },
+            408,
+            3_080_006,
+            "deadline_exception",
+        ),
+        (
+            ChainError::LeewayDeadlineException {
+                block_num: 100,
+                reason: "leeway cap".into(),
+            },
+            500,
+            3_081_001,
+            "leeway_deadline_exception",
+        ),
+        (
             ChainError::UnknownParent {
                 block_num: 100,
                 previous: Checksum256::ZERO,
@@ -4126,12 +4186,28 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
             "Transaction exceeded the current CPU usage limit imposed on the transaction",
         ),
         (
+            SpringRpcError::BlockCpuUsageExceeded("d".into()),
+            500,
+            "Internal Service Error",
+            3_080_005,
+            "block_cpu_usage_exceeded",
+            "Transaction CPU usage is too much for the remaining allowable usage of the current block",
+        ),
+        (
             SpringRpcError::DeadlineException("d".into()),
             408,
             "Request Timeout",
             3_080_006,
             "deadline_exception",
             "Transaction took too long",
+        ),
+        (
+            SpringRpcError::LeewayDeadlineException("d".into()),
+            500,
+            "Internal Service Error",
+            3_081_001,
+            "leeway_deadline_exception",
+            "Transaction reached the deadline set due to leeway on account CPU limits",
         ),
         (
             SpringRpcError::GreylistNetUsageExceeded("d".into()),
@@ -4283,8 +4359,8 @@ fn gate_chain_spec_state_filter_and_all_spring_rpc_error_variants() {
     ];
     assert_eq!(
         all_variants.len(),
-        51,
-        "all 51 SpringRpcError variants pinned"
+        53,
+        "all 53 SpringRpcError variants pinned"
     );
     for (variant, exp_http, exp_msg, exp_code, exp_name, exp_what) in all_variants {
         assert_eq!(variant.http_status(), exp_http);
