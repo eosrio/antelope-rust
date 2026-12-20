@@ -831,7 +831,7 @@ pub(crate) struct RuntimeBlockProvider {
     cache: RwLock<ReversibleBlockCache>,
     has_borrowed_blocks: AtomicBool,
     missing_reversible_backing: AtomicUsize,
-    light_cache: RwLock<LightProofCache>,
+    light_cache: Option<RwLock<LightProofCache>>,
     finalized_tip: watch::Sender<u32>,
     block_log: RwLock<BlockLog>,
     cold_reads: cold_reads::ColdReads,
@@ -885,10 +885,13 @@ impl RuntimeBlockProvider {
         initial_bootstrap: Option<SavannaBootstrapState>,
         light_proof_cache_blocks: usize,
     ) -> Self {
-        let mut light_cache = LightProofCache::with_capacity(light_proof_cache_blocks);
-        if let Some(seed) = initial_bootstrap {
-            light_cache.record_block(initial_head, seed, None);
-        }
+        let light_cache = (light_proof_cache_blocks > 0).then(|| {
+            let mut cache = LightProofCache::with_capacity(light_proof_cache_blocks);
+            if let Some(seed) = initial_bootstrap {
+                cache.record_block(initial_head, seed, None);
+            }
+            RwLock::new(cache)
+        });
         let durable_tip = block_log.last_block_num().unwrap_or(0);
         Self {
             chain_id,
@@ -896,7 +899,7 @@ impl RuntimeBlockProvider {
             cache: RwLock::new(ReversibleBlockCache::new(initial_head)),
             has_borrowed_blocks: AtomicBool::new(false),
             missing_reversible_backing: AtomicUsize::new(0),
-            light_cache: RwLock::new(light_cache),
+            light_cache,
             finalized_tip: watch::channel(initial_head.lib_block_num).0,
             block_log: RwLock::new(block_log),
             cold_reads: cold_reads::ColdReads::default(),
@@ -1101,14 +1104,21 @@ impl RuntimeBlockProvider {
         }
     }
 
+    #[inline]
+    fn light_proof_cache_enabled(&self) -> bool {
+        self.light_cache.is_some()
+    }
+
     fn record_light_proof(
         &self,
         new_head: ChainHeadInfo,
         bootstrap: SavannaBootstrapState,
         proof_record: BlockActionProofRecord,
     ) {
-        let mut guard = self
-            .light_cache
+        let Some(light_cache) = &self.light_cache else {
+            return;
+        };
+        let mut guard = light_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.record_block(new_head, bootstrap, Some(proof_record));
@@ -1132,13 +1142,18 @@ impl RuntimeBlockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (resident, borrowed) = (recent.retained_bytes(), recent.borrowed_bytes);
         drop(recent);
-        let light = self
-            .light_cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (bootstrap_bytes, action_proof_bytes) = match &self.light_cache {
+            Some(light_cache) => {
+                let light = light_cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (light.bootstraps.bytes, light.action_proofs.bytes)
+            }
+            None => (0, 0),
+        };
         telemetry.record_cache_bytes(
-            light.bootstraps.bytes,
-            light.action_proofs.bytes,
+            bootstrap_bytes,
+            action_proof_bytes,
             resident,
             borrowed,
             self.missing_reversible_backing.load(Ordering::Relaxed),
@@ -1150,8 +1165,12 @@ impl RuntimeBlockProvider {
         lookup: LightBootstrapLookup,
         timing_spec: TimingSpec,
     ) -> Result<LightBootstrapResponse, ApiError> {
-        let guard = self
-            .light_cache
+        let Some(light_cache) = &self.light_cache else {
+            return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                "light-client proof cache is disabled (light_proof_cache_blocks = 0)".into(),
+            )));
+        };
+        let guard = light_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (block_num, block_id, rec) = guard.lookup_bootstrap(lookup)?;
@@ -1195,8 +1214,12 @@ impl RuntimeBlockProvider {
                 Ok(())
             }
         };
-        let guard = self
-            .light_cache
+        let Some(light_cache) = &self.light_cache else {
+            return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                "light-client proof cache is disabled (light_proof_cache_blocks = 0)".into(),
+            )));
+        };
+        let guard = light_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Pin one immutable record, never the writer's lock during predicate
@@ -3701,6 +3724,11 @@ fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
 impl ChainApiService for RuntimeChainApiService {
     fn supports_light_stream(&self) -> bool {
         self.writer.latest_header_state.get().is_some()
+            && self.writer.provider.light_proof_cache_enabled()
+    }
+
+    fn supports_light_proofs(&self) -> bool {
+        self.writer.provider.light_proof_cache_enabled()
     }
 
     fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
@@ -4869,6 +4897,181 @@ fn trigger_disk_guard_trip(
     telemetry.record_critical_failure("disk-space-guard", &msg);
     critical_failure.record("disk-space-guard", msg);
     let _ = shutdown_tx.send(true);
+}
+
+/// Polling interval for the off-writer allocator-trim maintenance task (`15s`).
+const ALLOCATOR_TRIM_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Minimum interval between consecutive `malloc_trim(0)` invocations (`60s`).
+const ALLOCATOR_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Quiet dwell window after burst drain before triggering `malloc_trim(0)` (`60s`).
+const ALLOCATOR_TRIM_IDLE_DELAY: Duration = Duration::from_secs(60);
+
+/// Periodic ceiling between trims under continuous low steady-state traffic (`300s`).
+const ALLOCATOR_TRIM_PERIODIC_CEILING: Duration = Duration::from_secs(300);
+
+/// Transaction activity delta per poll window classified as active burst traffic.
+const ALLOCATOR_TRIM_BURST_TX_DELTA: u64 = 64;
+
+/// Pending mempool length threshold classified as active burst traffic.
+const ALLOCATOR_TRIM_BURST_MEMPOOL_LEN: usize = 16;
+
+/// Duration threshold above which an off-writer allocator arena trim logs a warning (`5 ms`).
+const ALLOCATOR_TRIM_WARN_THRESHOLD: Duration = Duration::from_millis(5);
+
+/// Rate-limited idle/post-burst scheduler for off-writer Linux/glibc `malloc_trim(0)`.
+///
+/// Guarantees:
+/// - Never trims when no transaction activity occurred since startup or the previous trim.
+/// - Never trims while a burst is actively in progress (`mempool_len > 0` or high tx delta).
+/// - Never trims more frequently than `min_interval` (`>= 60s`).
+/// - Trims once after a burst drains and stays quiet for `idle_delay` (`60s`), including when low
+///   steady-state traffic continues after the burst.
+#[derive(Debug)]
+struct AllocatorTrimScheduler {
+    min_interval: Duration,
+    idle_delay: Duration,
+    periodic_ceiling: Duration,
+    last_observed_tx: u64,
+    last_trimmed_tx: u64,
+    first_untrimmed_activity_at: Option<Instant>,
+    last_activity_at: Option<Instant>,
+    last_burst_at: Option<Instant>,
+    last_trim_at: Option<Instant>,
+    saw_burst_since_trim: bool,
+}
+
+impl AllocatorTrimScheduler {
+    fn new() -> Self {
+        Self::with_timings(
+            ALLOCATOR_TRIM_MIN_INTERVAL,
+            ALLOCATOR_TRIM_IDLE_DELAY,
+            ALLOCATOR_TRIM_PERIODIC_CEILING,
+        )
+    }
+
+    fn with_timings(
+        min_interval: Duration,
+        idle_delay: Duration,
+        periodic_ceiling: Duration,
+    ) -> Self {
+        Self {
+            min_interval: min_interval.max(ALLOCATOR_TRIM_MIN_INTERVAL),
+            idle_delay,
+            periodic_ceiling: periodic_ceiling.max(ALLOCATOR_TRIM_MIN_INTERVAL),
+            last_observed_tx: 0,
+            last_trimmed_tx: 0,
+            first_untrimmed_activity_at: None,
+            last_activity_at: None,
+            last_burst_at: None,
+            last_trim_at: None,
+            saw_burst_since_trim: false,
+        }
+    }
+
+    fn should_trim(&mut self, now: Instant, tx_activity_total: u64, mempool_len: usize) -> bool {
+        let delta = tx_activity_total.saturating_sub(self.last_observed_tx);
+        self.last_observed_tx = tx_activity_total;
+
+        if delta > 0 || mempool_len > 0 {
+            self.last_activity_at = Some(now);
+            self.first_untrimmed_activity_at.get_or_insert(now);
+        }
+        if delta >= ALLOCATOR_TRIM_BURST_TX_DELTA || mempool_len >= ALLOCATOR_TRIM_BURST_MEMPOOL_LEN
+        {
+            self.saw_burst_since_trim = true;
+            self.last_burst_at = Some(now);
+        }
+
+        if tx_activity_total == self.last_trimmed_tx && !self.saw_burst_since_trim {
+            return false;
+        }
+        if mempool_len > 0 || delta >= ALLOCATOR_TRIM_BURST_TX_DELTA {
+            return false;
+        }
+        if let Some(last_trim) = self.last_trim_at
+            && now.saturating_duration_since(last_trim) < self.min_interval
+        {
+            return false;
+        }
+
+        let burst_drained = self.saw_burst_since_trim
+            && self
+                .last_burst_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_delay);
+        let idle_quiet = delta == 0
+            && self
+                .last_activity_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_delay);
+        let periodic_due = !self.saw_burst_since_trim
+            && self
+                .first_untrimmed_activity_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.periodic_ceiling);
+
+        if burst_drained || idle_quiet || periodic_due {
+            self.last_trim_at = Some(now);
+            self.last_trimmed_tx = tx_activity_total;
+            self.saw_burst_since_trim = false;
+            self.first_untrimmed_activity_at = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// Spawns a strictly off-writer background maintenance task that invokes Linux/glibc
+/// `malloc_trim(0)` via `tokio::task::spawn_blocking` on a rate-limited idle/post-burst cadence
+/// (`>= 60s`). Never runs on the chain writer thread, never inside block apply, and never inside
+/// block production.
+fn spawn_allocator_trim_task(
+    telemetry: Arc<TelemetryHub>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let mut ticker = tokio::time::interval(ALLOCATOR_TRIM_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate first tick so startup does not poll immediately.
+        ticker.tick().await;
+        let mut scheduler = AllocatorTrimScheduler::new();
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let (tx_activity, mempool_len) = telemetry.allocator_trim_activity();
+                    if scheduler.should_trim(Instant::now(), tx_activity, mempool_len)
+                        && let Ok(elapsed) = tokio::task::spawn_blocking(|| {
+                            let started = Instant::now();
+                            antelope_state::release_allocator_arenas();
+                            started.elapsed()
+                        })
+                        .await
+                    {
+                        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                        let warn_us = u64::try_from(ALLOCATOR_TRIM_WARN_THRESHOLD.as_micros())
+                            .unwrap_or(5_000);
+                        telemetry.record_allocator_trim(elapsed_us, warn_us);
+                        if elapsed > ALLOCATOR_TRIM_WARN_THRESHOLD {
+                            tracing::warn!(
+                                target: "node",
+                                duration_us = elapsed_us,
+                                duration_ms = elapsed.as_secs_f64() * 1_000.0,
+                                "off-writer allocator arena trim exceeded warning threshold"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Periodically probes every deduplicated storage mount concurrently via bounded per-mount
@@ -6695,6 +6898,11 @@ impl NodeRuntime {
         crate::http_api::validate_light_stream_origin(
             producer_cfg.light_stream_allowed_origin.as_deref(),
         )?;
+        anyhow::ensure!(
+            !(storage_cfg.light_proof_cache_blocks == 0
+                && producer_cfg.light_webtransport.is_some()),
+            "[light_webtransport] cannot be enabled when [http] light_proof_cache_blocks = 0"
+        );
         // Validate discovery and bind the QUIC TLS listener before starting any node tasks.
         let webtransport = producer_cfg
             .light_webtransport
@@ -6896,8 +7104,8 @@ impl NodeRuntime {
         let http_max_scanned_rows =
             usize::try_from(producer_cfg.http_max_scanned_rows).unwrap_or(usize::MAX);
         anyhow::ensure!(
-            (1..=MAX_LIGHT_PROOF_CACHE_BLOCKS).contains(&storage_cfg.light_proof_cache_blocks),
-            "[http] light_proof_cache_blocks ({}) must be in 1..={MAX_LIGHT_PROOF_CACHE_BLOCKS}",
+            storage_cfg.light_proof_cache_blocks <= MAX_LIGHT_PROOF_CACHE_BLOCKS,
+            "[http] light_proof_cache_blocks ({}) must be in 0..={MAX_LIGHT_PROOF_CACHE_BLOCKS}",
             storage_cfg.light_proof_cache_blocks
         );
         // PRR-045 phase 2: `irreversible` read mode reads finalized state from pinned backend
@@ -7720,6 +7928,12 @@ impl NodeRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
+        if storage_cfg.allocator_trim_enabled {
+            background_tasks.push(spawn_allocator_trim_task(
+                Arc::clone(&telemetry),
+                shutdown_rx.clone(),
+            ));
+        }
 
         // PRR-044: seed the authorizer index from the finalized state on its own thread, now
         // that any snapshot import and the startup replay are done. The endpoint answers 503
@@ -9951,15 +10165,19 @@ fn topology_billed_cpu_us(telemetry: &TelemetryHub, block: &SignedBlock) -> Opti
     })
 }
 
-struct SideEffectDetailed {
-    billed_cpu_us: Option<u64>,
-    outcome: BlockApplyOutcome,
-    qc_verified: bool,
+struct SideEffectLightProof {
     finality_leaf: FinalityLeafNode,
     validation_mroot: Checksum256,
     pre_validation_tree: IncrementalMerkleTree,
     action_receipt_digests: Vec<Checksum256>,
     action_details: CachedActionDetails,
+}
+
+struct SideEffectDetailed {
+    billed_cpu_us: Option<u64>,
+    outcome: BlockApplyOutcome,
+    qc_verified: bool,
+    light_proof: Option<SideEffectLightProof>,
     profile: BlockExecutionProfile,
     included_ids: Vec<Checksum256>,
     action_samples: Vec<ActionSample>,
@@ -10114,6 +10332,7 @@ impl SideEffectDetailed {
         action_samples
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_owned(
         detailed: DetailedBlockOutcome,
         need_ship: bool,
@@ -10122,6 +10341,7 @@ impl SideEffectDetailed {
         need_finality: bool,
         billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
+        light_cache_enabled: bool,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
@@ -10131,15 +10351,24 @@ impl SideEffectDetailed {
             detailed.outcome.actions_executed,
             monitor_enabled,
         );
-        let action_details = Self::collect_action_details(
-            detailed.onblock_trace.as_ref(),
-            &detailed.transaction_traces,
-            &detailed.action_receipt_digests,
-            BlockActionProofRecord::base_bytes(
-                detailed.action_receipt_digests.capacity(),
-                detailed.pre_validation_tree.trees.capacity(),
-            ),
-        );
+        let light_proof = light_cache_enabled.then(|| {
+            let action_details = Self::collect_action_details(
+                detailed.onblock_trace.as_ref(),
+                &detailed.transaction_traces,
+                &detailed.action_receipt_digests,
+                BlockActionProofRecord::base_bytes(
+                    detailed.action_receipt_digests.capacity(),
+                    detailed.pre_validation_tree.trees.capacity(),
+                ),
+            );
+            SideEffectLightProof {
+                finality_leaf: detailed.finality_leaf,
+                validation_mroot: detailed.validation_mroot,
+                pre_validation_tree: detailed.pre_validation_tree,
+                action_receipt_digests: detailed.action_receipt_digests,
+                action_details,
+            }
+        });
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
             onblock_trace: if need_traces {
                 detailed.onblock_trace
@@ -10167,11 +10396,7 @@ impl SideEffectDetailed {
         Self {
             outcome: detailed.outcome,
             qc_verified: detailed.qc_verified,
-            finality_leaf: detailed.finality_leaf,
-            validation_mroot: detailed.validation_mroot,
-            pre_validation_tree: detailed.pre_validation_tree,
-            action_receipt_digests: detailed.action_receipt_digests,
-            action_details,
+            light_proof,
             billed_cpu_us,
             profile: detailed.profile,
             included_ids,
@@ -10181,6 +10406,7 @@ impl SideEffectDetailed {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_borrowed(
         detailed: &DetailedBlockOutcome,
         need_ship: bool,
@@ -10189,6 +10415,7 @@ impl SideEffectDetailed {
         need_finality: bool,
         billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
+        light_cache_enabled: bool,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
@@ -10198,16 +10425,25 @@ impl SideEffectDetailed {
             detailed.outcome.actions_executed,
             monitor_enabled,
         );
-        let action_details = Self::collect_action_details(
-            detailed.onblock_trace.as_ref(),
-            &detailed.transaction_traces,
-            &detailed.action_receipt_digests,
-            // Cloning the borrowed vectors below retains only initialized elements.
-            BlockActionProofRecord::base_bytes(
-                detailed.action_receipt_digests.len(),
-                detailed.pre_validation_tree.trees.len(),
-            ),
-        );
+        let light_proof = light_cache_enabled.then(|| {
+            let action_details = Self::collect_action_details(
+                detailed.onblock_trace.as_ref(),
+                &detailed.transaction_traces,
+                &detailed.action_receipt_digests,
+                // Cloning the borrowed vectors below retains only initialized elements.
+                BlockActionProofRecord::base_bytes(
+                    detailed.action_receipt_digests.len(),
+                    detailed.pre_validation_tree.trees.len(),
+                ),
+            );
+            SideEffectLightProof {
+                finality_leaf: detailed.finality_leaf,
+                validation_mroot: detailed.validation_mroot,
+                pre_validation_tree: detailed.pre_validation_tree.clone(),
+                action_receipt_digests: detailed.action_receipt_digests.clone(),
+                action_details,
+            }
+        });
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
             onblock_trace: if need_traces {
                 detailed.onblock_trace.clone()
@@ -10235,11 +10471,7 @@ impl SideEffectDetailed {
         Self {
             outcome: detailed.outcome.clone(),
             qc_verified: detailed.qc_verified,
-            finality_leaf: detailed.finality_leaf,
-            validation_mroot: detailed.validation_mroot,
-            pre_validation_tree: detailed.pre_validation_tree.clone(),
-            action_receipt_digests: detailed.action_receipt_digests.clone(),
-            action_details,
+            light_proof,
             billed_cpu_us,
             profile: detailed.profile,
             included_ids,
@@ -11531,11 +11763,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             // PRR-054: the block log must continue exactly where the committed state is, before
             // `fork_db` is pruned: repair a lost block log tail from `fork_db.dat`, or fail fast.
             reconcile_block_log_with_state(&mut block_log, &fork_db, block_log_base)?;
+            let initial_bootstrap = (storage_cfg.light_proof_cache_blocks > 0)
+                .then(|| ctrl.header_state().to_bootstrap());
             let provider = Arc::new(RuntimeBlockProvider::new_with_light_cache_capacity(
                 config.chain_id,
                 block_log,
                 head_info,
-                Some(ctrl.header_state().to_bootstrap()),
+                initial_bootstrap,
                 storage_cfg.light_proof_cache_blocks,
             ));
             provider.set_block_log_base(block_log_base.block_num);
@@ -13169,6 +13403,9 @@ trait SpeculativeTrxHost {
     ) -> Result<TransactionTrace, antelope_chain::SpeculativeExecError>;
     /// Stops the loop after a node-local fault (see [`ChainError::is_local_fault`]).
     fn halt_on_local_fault(&mut self, error: &ChainError);
+    /// Records transaction intake activity (HTTP or P2P) for the opt-in off-writer allocator trim
+    /// scheduler.
+    fn record_tx_intake_activity(&self) {}
 }
 
 impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
@@ -13190,6 +13427,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 
     fn trx_pool(&mut self) -> &mut PendingTrxPool {
         &mut self.mempool
+    }
+
+    fn record_tx_intake_activity(&self) {
+        self.telemetry.record_tx_intake_activity();
     }
 
     fn keeps_speculative_writes(&self) -> bool {
@@ -13416,6 +13657,7 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     refuse_when_full: bool,
     build_opts: impl FnOnce(Instant) -> SpeculativeTrxOptions,
 ) -> (Result<(TransactionTrace, bool), ChainError>, Duration) {
+    ctx.record_tx_intake_activity();
     let queues = !read_only && !dry_run;
     let mut expired_during_checks = 0usize;
     let mut precheck_needs_sig = false;
@@ -14987,7 +15229,10 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
 
     // Extract bootstrap & publish active proposer schedule before moving `header_state` into
     // `ctx.fork_tree` (eliminates redundant deep clones on the writer hot path).
-    let light_bootstrap = header_state.to_bootstrap();
+    let light_bootstrap = ctx
+        .provider
+        .light_proof_cache_enabled()
+        .then(|| header_state.to_bootstrap());
     sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
 
     // Prune any scheduled protocol feature activations that were already activated by this block
@@ -15029,10 +15274,9 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     )?;
     record_drained_votes_for_pause(ctx, &drained_votes);
 
-    // 2. Mark included transaction IDs in the mempool.
-    if !detailed.included_ids.is_empty() {
-        ctx.mempool.mark_included(&detailed.included_ids);
-    }
+    // 2. Mark included transaction IDs in the mempool (and tick post-burst shrink hysteresis even
+    //    on empty blocks).
+    ctx.mempool.mark_included(&detailed.included_ids);
 
     // 3. Update reversible ForkDbStore and flush contiguous canonical finalized blocks into BlockLog.
     if let Err(err) = ctx.fork_db.insert(ForkDbEntry {
@@ -15234,20 +15478,22 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         }
         ctx.provider.block_gate.record_accepted(block_id);
     }
-    ctx.provider.record_light_proof(
-        new_head_info,
-        light_bootstrap,
-        BlockActionProofRecord {
-            block_num,
-            block_id,
-            action_mroot: detailed.finality_leaf.action_mroot,
-            finality_mroot: detailed.validation_mroot,
-            finality_leaf: detailed.finality_leaf,
-            pre_validation_tree: detailed.pre_validation_tree,
-            action_receipt_digests: detailed.action_receipt_digests,
-            action_details: detailed.action_details,
-        },
-    );
+    if let (Some(light_bootstrap), Some(light_proof)) = (light_bootstrap, detailed.light_proof) {
+        ctx.provider.record_light_proof(
+            new_head_info,
+            light_bootstrap,
+            BlockActionProofRecord {
+                block_num,
+                block_id,
+                action_mroot: light_proof.finality_leaf.action_mroot,
+                finality_mroot: light_proof.validation_mroot,
+                finality_leaf: light_proof.finality_leaf,
+                pre_validation_tree: light_proof.pre_validation_tree,
+                action_receipt_digests: light_proof.action_receipt_digests,
+                action_details: light_proof.action_details,
+            },
+        );
+    }
     // The stream watches a high-water mark, not individual events. Readers
     // drain consecutive headers up to that height. Wake them only after the
     // winning raw index and all its proof records have been published.
@@ -15842,6 +16088,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             ctx.ship_finality_data_history,
             topology_billed_cpu_us(&ctx.telemetry, &parsed),
             ctx.monitor_enabled,
+            ctx.provider.light_proof_cache_enabled(),
         );
         let block_num = parsed.block_num();
         let block_producer = parsed.signed_header.header.producer;
@@ -16233,6 +16480,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     ctx.ship_finality_data_history,
                     entry.billed_cpu_us,
                     ctx.monitor_enabled,
+                    ctx.provider.light_proof_cache_enabled(),
                 );
                 let entry_num = side_effects.outcome.block_num;
                 match record_canonical_block_side_effects(
@@ -16311,6 +16559,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
             ctx.ship_finality_data_history,
             entry.billed_cpu_us,
             ctx.monitor_enabled,
+            ctx.provider.light_proof_cache_enabled(),
         );
         let (outcome, votes) = record_canonical_block_side_effects(
             ctx,
@@ -17683,6 +17932,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         ctx.ship_finality_data_history,
         topology_billed_cpu_us(&ctx.telemetry, &produced.signed_block),
         ctx.monitor_enabled,
+        ctx.provider.light_proof_cache_enabled(),
     );
     // The local vote on the block is deferred until after the reply (PRR-069).
     let (_, drained_votes) = record_canonical_block_side_effects(
@@ -21887,7 +22137,12 @@ mod tests {
             });
             paused_rx.recv().expect("scan stopped before cancellation");
             assert!(
-                provider.light_cache.try_write().is_ok(),
+                provider
+                    .light_cache
+                    .as_ref()
+                    .expect("light_cache enabled")
+                    .try_write()
+                    .is_ok(),
                 "reader still holds the cache"
             );
             provider.record_light_proof(
@@ -22293,7 +22548,12 @@ mod tests {
                 synthetic_record(bn, 0x0B),
             );
         }
-        let guard = provider.light_cache.read().expect("light_cache read");
+        let guard = provider
+            .light_cache
+            .as_ref()
+            .expect("light_cache enabled")
+            .read()
+            .expect("light_cache read");
         assert_eq!(guard.bootstraps.entries.len(), test_cap);
         assert_eq!(guard.bootstraps.ids.len(), test_cap);
         assert_eq!(guard.action_proofs.entries.len(), test_cap);
@@ -22331,6 +22591,338 @@ mod tests {
             )
             .expect("clamped after eviction");
         assert_eq!(oldest_clamped.block_num, earliest);
+    }
+
+    #[test]
+    fn light_proof_cache_disabled_mode_uses_zero_bytes_and_never_panics() {
+        let tmp = TempDir::new().unwrap();
+        let blog = BlockLog::open(tmp.path()).unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            synthetic_id(1, 0x01),
+            blog,
+            synthetic_head(100, 0x0A),
+            Some(synthetic_bootstrap(100, 0x0A)),
+            0,
+        );
+        assert!(!provider.light_proof_cache_enabled());
+        assert!(provider.light_cache.is_none());
+
+        // Recording blocks when disabled must be a clean no-op with zero retained bytes.
+        for bn in 101..=105 {
+            provider.record_light_proof(
+                synthetic_head(bn, 0x0A),
+                synthetic_bootstrap(bn, 0x0A),
+                synthetic_record(bn, 0x0A),
+            );
+        }
+
+        // Direct `LightProofCache::with_capacity(0)` must also stay empty and never panic.
+        let mut direct = LightProofCache::with_capacity(0);
+        direct.record_block(
+            synthetic_head(101, 0x0A),
+            synthetic_bootstrap(101, 0x0A),
+            Some(synthetic_record(101, 0x0A)),
+        );
+        assert_eq!(direct.bootstraps.bytes, 0);
+        assert_eq!(direct.action_proofs.bytes, 0);
+        assert!(direct.bootstraps.entries.is_empty());
+        assert!(direct.action_proofs.entries.is_empty());
+
+        // Every bootstrap lookup mode must return a distinct `UnsupportedFeature` error (no panic).
+        for lookup in [
+            LightBootstrapLookup::Default,
+            LightBootstrapLookup::Block(BlockLookup::Num(100)),
+            LightBootstrapLookup::Block(BlockLookup::Id(synthetic_id(101, 0x0A))),
+            LightBootstrapLookup::BlocksBehindHead(5),
+        ] {
+            assert!(matches!(
+                provider.get_light_bootstrap(lookup, TimingSpec::ANTELOPE_500MS),
+                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(_)))
+            ));
+        }
+
+        // Every action proof selector mode must return a distinct `UnsupportedFeature` error (no panic).
+        for lookup in [
+            BlockLookup::Num(101),
+            BlockLookup::Id(synthetic_id(101, 0x0A)),
+        ] {
+            assert!(matches!(
+                provider.get_action_proof(lookup, ActionProofSelector::Index(0)),
+                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn allocator_trim_scheduler_enforces_idle_drain_and_60s_rate_limit() {
+        let mut sched = AllocatorTrimScheduler::new();
+        let t0 = Instant::now();
+
+        // 1. Completely idle node with zero transaction activity never trims.
+        for secs in (15..=600).step_by(15) {
+            assert!(!sched.should_trim(t0 + Duration::from_secs(secs), 0, 0));
+        }
+
+        // 2. Active burst (8,400 txs + non-empty mempool) suppresses trim while active.
+        assert!(!sched.should_trim(t0 + Duration::from_secs(615), 4_200, 1_024));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(630), 8_400, 512));
+        // Burst finishes draining at t0 + 645s (delta=0, mempool=0), still < 60s since last burst.
+        assert!(!sched.should_trim(t0 + Duration::from_secs(645), 8_400, 0));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(675), 8_400, 0));
+        // At t0 + 690s (60s after last burst poll at 630s), trims exactly once.
+        assert!(sched.should_trim(t0 + Duration::from_secs(690), 8_400, 0));
+        // Subsequent idle polls must NOT keep trimming.
+        for secs in (705..=1_200).step_by(15) {
+            assert!(!sched.should_trim(t0 + Duration::from_secs(secs), 8_400, 0));
+        }
+
+        // 3. Burst followed by steady low trickle (e.g. 2 TPS = 30 txs/15s, mempool=0) still trims
+        //    once after 60s post-burst drain.
+        assert!(!sched.should_trim(t0 + Duration::from_secs(1_215), 10_000, 200));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(1_230), 10_030, 0));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(1_260), 10_090, 0));
+        assert!(sched.should_trim(t0 + Duration::from_secs(1_275), 10_120, 0));
+
+        // 4. Hard >= 60s minimum interval prevents back-to-back trims even with shorter idle_delay.
+        let mut fast_idle = AllocatorTrimScheduler::with_timings(
+            Duration::from_secs(10), // must be clamped up to 60s!
+            Duration::from_secs(15),
+            Duration::from_secs(300),
+        );
+        assert!(!fast_idle.should_trim(t0, 500, 100));
+        assert!(fast_idle.should_trim(t0 + Duration::from_secs(15), 500, 0));
+        assert!(!fast_idle.should_trim(t0 + Duration::from_secs(30), 1_000, 100));
+        assert!(!fast_idle.should_trim(t0 + Duration::from_secs(45), 1_000, 0));
+        assert!(!fast_idle.should_trim(t0 + Duration::from_secs(74), 1_000, 0));
+        assert!(fast_idle.should_trim(t0 + Duration::from_secs(75), 1_000, 0));
+    }
+
+    #[test]
+    fn synthetic_burst_steady_state_memory_footprint_measurement() {
+        use antelope_chain::{
+            SubjectiveBillingConfig, SubjectiveBillingEngine, SubjectiveBillingLane,
+        };
+        use antelope_primitives::{
+            Action, CompressionType, Name, PackedTransaction, SignedTransaction, Transaction,
+            TransactionHeader, VarUint32,
+        };
+        use antelope_state::{
+            ChainState, ChainbaseTable, ReversibleLimits, UndoLevel, UndoSession, encode_u64_key,
+        };
+        use std::str::FromStr;
+
+        // 1. ChainState transient buffers under an 8,400-mutation burst block.
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        {
+            let mut blk = state.open_block_session().unwrap();
+            let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+            for k in 1..=8_400u64 {
+                tx.put(
+                    ChainbaseTable::Account,
+                    &encode_u64_key(k),
+                    &k.to_le_bytes(),
+                )
+                .unwrap();
+            }
+            tx.squash().unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+        let state_before_bytes = state.transient_buffer_allocated_bytes();
+        let state_before_caps = (
+            state.undo_journal_capacity(),
+            state.dirty_entries_capacity(),
+            state.dirty_index_total_capacity(),
+        );
+        for bn in 2u32..=17u32 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"idle")
+                .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        let state_after_bytes = state.transient_buffer_allocated_bytes();
+        let state_after_caps = (
+            state.undo_journal_capacity(),
+            state.dirty_entries_capacity(),
+            state.dirty_index_total_capacity(),
+        );
+        assert!(state_after_bytes < state_before_bytes);
+
+        // 2. PendingTrxPool::by_id under a 4,096-tx peak mempool burst (from an 8,400-tx load).
+        let mut pool = PendingTrxPool::default();
+        let mut ids = Vec::with_capacity(crate::producer::DEFAULT_MAX_MEMPOOL_TRXS);
+        for i in 0..crate::producer::DEFAULT_MAX_MEMPOOL_TRXS {
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: 10_000,
+                    ref_block_num: 1,
+                    ref_block_prefix: i as u32 + 1,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("alice").unwrap(),
+                    name: Name::from_str("ping").unwrap(),
+                    authorization: vec![antelope_primitives::PermissionLevel {
+                        actor: Name::from_str("alice").unwrap(),
+                        permission: Name::from_str("active").unwrap(),
+                    }],
+                    data: (i as u32).to_le_bytes().repeat(4),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let packed = PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap();
+            ids.push(pool.insert(packed, 100).unwrap().unwrap());
+        }
+        pool.mark_included(&ids);
+        let pool_before_cap = pool.by_id_capacity();
+        let pool_before_bytes = pool.by_id_allocated_bytes();
+        for _ in 0..16 {
+            pool.mark_included(&[]);
+        }
+        let pool_after_cap = pool.by_id_capacity();
+        let pool_after_bytes = pool.by_id_allocated_bytes();
+        assert!(pool_after_bytes < pool_before_bytes);
+
+        // 3. SubjectiveBillingEngine::pending_trxs under an 8,400-tx speculative burst.
+        let mut sb = SubjectiveBillingEngine::with_limits(
+            SubjectiveBillingConfig {
+                disable_subjective_api_billing: false,
+                ..SubjectiveBillingConfig::default()
+            },
+            1_024,
+            10_000,
+        );
+        let alice = Name::from_str("alice").unwrap();
+        let t0 = 1_000_000_000_i64;
+        let mut sb_ids = Vec::with_capacity(8_400);
+        for i in 0..8_400u64 {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i + 1).to_le_bytes());
+            let id = Checksum256::from_bytes(b);
+            sb.record_speculative_success(
+                SubjectiveBillingLane::Api,
+                id,
+                t0 + 60_000_000,
+                &[alice],
+                100,
+                t0,
+                1,
+            )
+            .unwrap();
+            sb_ids.push(id);
+        }
+        sb.on_block_committed(&sb_ids, 2, t0 + 500_000);
+        let sb_before_cap = sb.pending_trxs_capacity();
+        let sb_before_bytes = sb.pending_trxs_allocated_bytes();
+        for blk in 3u32..=18u32 {
+            sb.on_block_committed(&[], blk, t0 + i64::from(blk) * 500_000);
+        }
+        let sb_after_cap = sb.pending_trxs_capacity();
+        let sb_after_bytes = sb.pending_trxs_allocated_bytes();
+        assert!(sb_after_bytes < sb_before_bytes);
+
+        // 4. Separate config choice check: `LightProofCache` default (18,000 blocks) vs disabled
+        //    (`light_proof_cache_blocks = 0`) over 2,000 synthetic blocks.
+        let mut cache_enabled = LightProofCache::default();
+        let mut cache_disabled = LightProofCache::with_capacity(0);
+        for bn in 1u32..=2_000u32 {
+            let head = synthetic_head(bn, 0x0A);
+            let bs = synthetic_bootstrap(bn, 0x0A);
+            let rec = synthetic_record(bn, 0x0A);
+            cache_enabled.record_block(head, bs.clone(), Some(rec.clone()));
+            cache_disabled.record_block(head, bs, Some(rec));
+        }
+        let light_default_bytes =
+            cache_enabled.bootstraps.bytes + cache_enabled.action_proofs.bytes;
+        let light_disabled_bytes =
+            cache_disabled.bootstraps.bytes + cache_disabled.action_proofs.bytes;
+        assert!(light_default_bytes > 0);
+        assert_eq!(light_disabled_bytes, 0);
+
+        eprintln!(
+            "CAPACITY_CHECK chain_state_peak={state_before_bytes}B caps={state_before_caps:?} \
+             chain_state_post_shrink={state_after_bytes}B caps={state_after_caps:?} \
+             mempool_peak={pool_before_bytes}B (cap={pool_before_cap}) \
+             mempool_post_shrink={pool_after_bytes}B (cap={pool_after_cap}) \
+             subjective_peak={sb_before_bytes}B (cap={sb_before_cap}) \
+             subjective_post_shrink={sb_after_bytes}B (cap={sb_after_cap}) \
+             light_cache_config_default_2000blk={light_default_bytes}B \
+             light_cache_config_disabled={light_disabled_bytes}B"
+        );
+    }
+
+    #[test]
+    fn linux_rss_anon_and_malloc_trim_duration_measurement() {
+        #[cfg(target_os = "linux")]
+        fn read_proc_status_kb(field: &str) -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix(field) {
+                    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    return Some(kb);
+                }
+            }
+            None
+        }
+
+        // Simulate multi-threaded burst allocations across worker threads (like signature recovery
+        // or concurrent HTTP/P2P intake) followed by full drop so per-thread glibc arenas retain
+        // freed chunks before `malloc_trim(0)`.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            handles.push(std::thread::spawn(move || {
+                let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(2_048);
+                for i in 0..2_048usize {
+                    let mut buf = vec![(tid ^ i) as u8; 4_096];
+                    buf[0] = (i & 0xFF) as u8;
+                    chunks.push(buf);
+                }
+                std::hint::black_box(&chunks);
+                drop(chunks);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker burst thread");
+        }
+
+        #[cfg(target_os = "linux")]
+        let before_rss_anon_kb = read_proc_status_kb("RssAnon:");
+        #[cfg(target_os = "linux")]
+        let before_vm_rss_kb = read_proc_status_kb("VmRSS:");
+
+        let started = Instant::now();
+        antelope_state::release_allocator_arenas();
+        let trim_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        #[cfg(target_os = "linux")]
+        {
+            let after_rss_anon_kb = read_proc_status_kb("RssAnon:");
+            let after_vm_rss_kb = read_proc_status_kb("VmRSS:");
+            eprintln!(
+                "LINUX_RSS_TRIM before_rss_anon_kb={before_rss_anon_kb:?} \
+                 after_rss_anon_kb={after_rss_anon_kb:?} \
+                 before_vm_rss_kb={before_vm_rss_kb:?} \
+                 after_vm_rss_kb={after_vm_rss_kb:?} \
+                 trim_us={trim_us}"
+            );
+            assert!(before_rss_anon_kb.is_some());
+            assert!(after_rss_anon_kb.is_some());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("LINUX_RSS_TRIM platform=non-linux trim_noop_us={trim_us}");
+        }
     }
 
     #[tokio::test]

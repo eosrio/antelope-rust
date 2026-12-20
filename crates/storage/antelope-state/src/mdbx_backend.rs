@@ -190,6 +190,16 @@ fn dir_disk_bytes(dir: &Path) -> u64 {
     total
 }
 
+/// Releases free top-of-heap and per-thread glibc `malloc` arena pages back to the OS on
+/// Linux/glibc (`malloc_trim(0)`). No-op on non-glibc platforms.
+///
+/// Thread-safe, but intended for off-critical-path maintenance (e.g., after bulk snapshot import or
+/// from an off-writer background maintenance task after traffic bursts drain) — never inside
+/// consensus block apply or block production.
+pub fn release_allocator_arenas() {
+    ffi_bridge::release_allocator_arenas();
+}
+
 /// Isolated minimal FFI bridge encapsulating the ONLY `#[allow(unsafe_code)]` boundary in
 /// `antelope-state` (for the two `libmdbx 0.9` capabilities omitted from its safe API):
 /// 1. Permanent `prime_for_permaopen` DBI caching (`NUM_STORAGE_SLOTS` handles) tied to a

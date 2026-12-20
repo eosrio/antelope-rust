@@ -56,6 +56,17 @@ pub const DEFAULT_MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum recently included transaction IDs remembered to suppress immediate re-gossip.
 const RECENT_INCLUDED_CACHE_CAP: usize = 4_096;
 
+/// High-water capacity threshold above which an idle `PendingTrxPool::by_id` becomes eligible to
+/// shrink back toward [`MEMPOOL_SHRINK_STEADY_FLOOR`].
+const MEMPOOL_SHRINK_HIGH_WATER: usize = 512;
+
+/// Steady-state floor capacity retained when shrinking an oversized `PendingTrxPool::by_id`.
+const MEMPOOL_SHRINK_STEADY_FLOOR: usize = 64;
+
+/// Consecutive quiet drain/block ticks required after a burst before shrinking `by_id`.
+/// Prevents per-block reallocation churn during sustained bursts or alternating burst/empty blocks.
+const MEMPOOL_SHRINK_QUIET_TICKS: u32 = 16;
+
 /// Maximum unknown block IDs buffered in the early-vote cache (bounds memory against floods).
 const MAX_EARLY_VOTE_BLOCKS: usize = 256;
 
@@ -609,6 +620,11 @@ pub struct PendingTrxPool {
     /// compare against this epoch so an evicted or expired predecessor can never leave stale
     /// writes applied.
     eviction_epoch: u64,
+    /// Consecutive quiet block/drain ticks observed while `by_id` capacity exceeded
+    /// [`MEMPOOL_SHRINK_HIGH_WATER`] and occupancy stayed empty or far below capacity.
+    quiet_shrink_ticks: u32,
+    #[cfg(test)]
+    by_id_shrink_count: usize,
 }
 
 impl Default for PendingTrxPool {
@@ -631,6 +647,9 @@ impl PendingTrxPool {
             recent_included_order: VecDeque::new(),
             pruned_at_sec: None,
             eviction_epoch: 0,
+            quiet_shrink_ticks: 0,
+            #[cfg(test)]
+            by_id_shrink_count: 0,
         }
     }
 
@@ -657,6 +676,20 @@ impl PendingTrxPool {
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    /// Returns the allocated bucket capacity of the internal `by_id` mempool map.
+    #[must_use]
+    pub fn by_id_capacity(&self) -> usize {
+        self.by_id.capacity()
+    }
+
+    /// Returns a conservative allocated byte estimate for the internal `by_id` hash table.
+    #[must_use]
+    pub fn by_id_allocated_bytes(&self) -> usize {
+        self.by_id
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Checksum256>() + std::mem::size_of::<QueuedTrx>())
     }
 
     /// Returns `true` iff `trx_id` is already queued in the mempool or was recently included in a
@@ -803,6 +836,11 @@ impl PendingTrxPool {
                 lane,
             },
         );
+        if self.by_id.len() > MEMPOOL_SHRINK_STEADY_FLOOR
+            || self.by_id.len().saturating_mul(8) > self.by_id.capacity()
+        {
+            self.quiet_shrink_ticks = 0;
+        }
         Ok(Some(trx_id))
     }
 
@@ -936,6 +974,36 @@ impl PendingTrxPool {
         }
         if removed {
             self.eviction_epoch = self.eviction_epoch.saturating_add(1);
+        }
+        if trx_ids.is_empty() {
+            self.maybe_shrink_by_id();
+        } else if trx_ids.len() > MEMPOOL_SHRINK_STEADY_FLOOR
+            || self.by_id.len().saturating_mul(8) > self.by_id.capacity()
+        {
+            self.quiet_shrink_ticks = 0;
+        }
+    }
+
+    /// Shrinks an oversized `by_id` hash table back toward [`MEMPOOL_SHRINK_STEADY_FLOOR`] only
+    /// after [`MEMPOOL_SHRINK_QUIET_TICKS`] consecutive empty-block `mark_included(&[])` ticks
+    /// where occupancy remained empty or far below capacity (`len * 8 <= capacity`), avoiding
+    /// per-block reallocation churn.
+    fn maybe_shrink_by_id(&mut self) {
+        let cap = self.by_id.capacity();
+        let len = self.by_id.len();
+        if cap <= MEMPOOL_SHRINK_HIGH_WATER || len.saturating_mul(8) > cap {
+            self.quiet_shrink_ticks = 0;
+            return;
+        }
+        self.quiet_shrink_ticks = self.quiet_shrink_ticks.saturating_add(1);
+        if self.quiet_shrink_ticks >= MEMPOOL_SHRINK_QUIET_TICKS {
+            let target = len.saturating_mul(2).max(MEMPOOL_SHRINK_STEADY_FLOOR);
+            self.by_id.shrink_to(target);
+            self.quiet_shrink_ticks = 0;
+            #[cfg(test)]
+            {
+                self.by_id_shrink_count += 1;
+            }
         }
     }
 
@@ -4036,6 +4104,148 @@ pub(crate) mod tests {
         assert_eq!(pool.prune_expired(150), 1);
         assert!(pool.is_empty());
         assert_eq!(pool.total_bytes(), 0);
+    }
+
+    fn mk_dummy_packed_tx_u32(exp_sec: u32, salt: u32) -> PackedTransaction {
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: exp_sec,
+                ref_block_num: 1,
+                ref_block_prefix: salt,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: "alice".parse().unwrap(),
+                name: "ping".parse().unwrap(),
+                authorization: vec![PermissionLevel {
+                    actor: "alice".parse().unwrap(),
+                    permission: "active".parse().unwrap(),
+                }],
+                data: salt.to_le_bytes().repeat(4),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: Vec::new(),
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mempool_by_id_shrinks_after_burst_drain_with_hysteresis_and_preserves_fifo_and_caps() {
+        let mut pool = PendingTrxPool::default();
+
+        // 1. Burst to full default cap (4,096 concurrent pending transactions).
+        let mut burst_ids = Vec::with_capacity(DEFAULT_MAX_MEMPOOL_TRXS);
+        for i in 0..DEFAULT_MAX_MEMPOOL_TRXS {
+            let id = pool
+                .insert(mk_dummy_packed_tx_u32(1_000, i as u32 + 1), 100)
+                .unwrap()
+                .expect("queued");
+            burst_ids.push(id);
+        }
+        // Cap enforcement must remain exact at `DEFAULT_MAX_MEMPOOL_TRXS`.
+        assert!(
+            pool.insert(mk_dummy_packed_tx_u32(1_000, 999_999), 100)
+                .is_err()
+        );
+        let peak_cap = pool.by_id_capacity();
+        let peak_bytes = pool.by_id_allocated_bytes();
+        assert!(peak_cap > MEMPOOL_SHRINK_HIGH_WATER);
+
+        // Drain via block inclusion (non-empty block -> must NOT tick quiet dwell or shrink).
+        pool.mark_included(&burst_ids);
+        assert!(pool.is_empty());
+        assert_eq!(pool.total_bytes(), 0);
+        assert_eq!(pool.by_id_shrink_count, 0);
+        assert!(pool.by_id_capacity() > peak_cap / 2);
+
+        // Repeated `prune_expired` and `evict_permanent` calls must NOT tick quiet dwell either.
+        for step in 0u32..(MEMPOOL_SHRINK_QUIET_TICKS * 2) {
+            let id = pool
+                .insert(mk_dummy_packed_tx_u32(200 + step, 70_000 + step), 100)
+                .unwrap()
+                .expect("queued");
+            if step % 2 == 0 {
+                assert_eq!(pool.evict_permanent(&[id]), 1);
+            } else {
+                assert_eq!(pool.prune_expired(200 + step), 1);
+            }
+        }
+        assert_eq!(pool.by_id_shrink_count, 0);
+        assert!(pool.by_id_capacity() > MEMPOOL_SHRINK_HIGH_WATER);
+        let epoch_after_drain = pool.eviction_epoch();
+
+        // 2. Adversarial alternating burst/quiet pattern must NOT trigger per-block shrink churn,
+        //    and empty `mark_included(&[])` ticks must NOT bump `eviction_epoch`.
+        for round in 0..3u32 {
+            for _ in 0..(MEMPOOL_SHRINK_QUIET_TICKS - 2) {
+                pool.mark_included(&[]);
+            }
+            assert_eq!(pool.eviction_epoch(), epoch_after_drain + u64::from(round));
+            assert_eq!(pool.by_id_shrink_count, 0);
+            assert!(pool.by_id_capacity() > MEMPOOL_SHRINK_HIGH_WATER);
+
+            let mut round_ids = Vec::new();
+            for j in 0..(MEMPOOL_SHRINK_STEADY_FLOOR as u32 + 8) {
+                let id = pool
+                    .insert(
+                        mk_dummy_packed_tx_u32(1_000, 100_000 + round * 1_000 + j),
+                        100,
+                    )
+                    .unwrap()
+                    .expect("queued");
+                round_ids.push(id);
+            }
+            pool.mark_included(&round_ids);
+        }
+        assert_eq!(pool.by_id_shrink_count, 0);
+        assert!(pool.by_id_capacity() > MEMPOOL_SHRINK_HIGH_WATER);
+
+        // 3. After `MEMPOOL_SHRINK_QUIET_TICKS` consecutive quiet blocks, `by_id` shrinks cleanly.
+        for _ in 0..MEMPOOL_SHRINK_QUIET_TICKS {
+            pool.mark_included(&[]);
+        }
+        assert_eq!(pool.by_id_shrink_count, 1);
+        let shrunk_cap = pool.by_id_capacity();
+        let shrunk_bytes = pool.by_id_allocated_bytes();
+        assert!(shrunk_cap < peak_cap);
+        assert!(shrunk_cap <= MEMPOOL_SHRINK_HIGH_WATER);
+        assert!(shrunk_bytes < peak_bytes / 4);
+
+        // 4. Steady traffic below high-water never shrinks on every block and preserves FIFO order.
+        let mut expected_fifo_ids = Vec::new();
+        for j in 0..16u32 {
+            let id = pool
+                .insert(mk_dummy_packed_tx_u32(2_000, 500_000 + j), 100)
+                .unwrap()
+                .expect("queued");
+            expected_fifo_ids.push(id);
+        }
+        let (cands, _) = pool.snapshot_candidates_with_ids_pre_recovered_and_lanes(16, 100);
+        let actual_fifo_ids: Vec<Checksum256> = cands.iter().map(|(id, _, _, _)| *id).collect();
+        assert_eq!(actual_fifo_ids, expected_fifo_ids);
+        pool.mark_included(&expected_fifo_ids);
+        for _ in 0..(MEMPOOL_SHRINK_QUIET_TICKS * 2) {
+            let id = pool
+                .insert(
+                    mk_dummy_packed_tx_u32(2_000, 600_000 + pool.eviction_epoch() as u32),
+                    100,
+                )
+                .unwrap()
+                .expect("queued");
+            pool.mark_included(&[id]);
+            assert_eq!(pool.by_id_shrink_count, 1);
+            assert!(pool.by_id_capacity() <= MEMPOOL_SHRINK_HIGH_WATER);
+        }
     }
 
     pub(crate) fn build_genesis_state() -> (

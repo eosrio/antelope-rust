@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -490,6 +490,14 @@ pub struct MonitorSnapshot {
     pub recent_block_borrowed_bytes: usize,
     #[serde(skip_serializing)]
     pub missing_reversible_backing: usize,
+    #[serde(skip_serializing)]
+    pub allocator_trim_runs_total: u64,
+    #[serde(skip_serializing)]
+    pub allocator_trim_last_duration_us: u64,
+    #[serde(skip_serializing)]
+    pub allocator_trim_max_duration_us: u64,
+    #[serde(skip_serializing)]
+    pub allocator_trim_slow_total: u64,
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
     pub savanna_votes: SavannaVotesView,
@@ -708,6 +716,15 @@ pub struct TelemetryHub {
     recent_block_cache_bytes: AtomicUsize,
     recent_block_borrowed_bytes: AtomicUsize,
     missing_reversible_backing: AtomicUsize,
+    /// Lock-free monotonic transaction/admission activity counter sampled by the off-writer
+    /// periodic allocator-trim maintenance task.
+    tx_activity_total: AtomicU64,
+    /// Lock-free mirror of the latest observed mempool length for off-writer idle detection.
+    mempool_len_atomic: AtomicUsize,
+    allocator_trim_runs_total: AtomicU64,
+    allocator_trim_last_duration_us: AtomicU64,
+    allocator_trim_max_duration_us: AtomicU64,
+    allocator_trim_slow_total: AtomicU64,
 }
 
 impl TelemetryHub {
@@ -762,6 +779,12 @@ impl TelemetryHub {
             recent_block_cache_bytes: AtomicUsize::new(0),
             recent_block_borrowed_bytes: AtomicUsize::new(0),
             missing_reversible_backing: AtomicUsize::new(0),
+            tx_activity_total: AtomicU64::new(0),
+            mempool_len_atomic: AtomicUsize::new(0),
+            allocator_trim_runs_total: AtomicU64::new(0),
+            allocator_trim_last_duration_us: AtomicU64::new(0),
+            allocator_trim_max_duration_us: AtomicU64::new(0),
+            allocator_trim_slow_total: AtomicU64::new(0),
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
                 boot_mode_label: init_boot_label,
@@ -1318,11 +1341,48 @@ impl TelemetryHub {
         self.record_block_with_billing(input, None);
     }
 
+    /// Lock-free activity snapshot `(tx_activity_total, mempool_len)` used by the off-writer
+    /// periodic allocator-trim maintenance task.
+    #[must_use]
+    pub(crate) fn allocator_trim_activity(&self) -> (u64, usize) {
+        (
+            self.tx_activity_total.load(Ordering::Relaxed),
+            self.mempool_len_atomic.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Records non-block transaction intake activity (e.g. HTTP/P2P transaction push) so bursts
+    /// of transactions that do not enter canonical blocks still schedule an off-writer idle trim.
+    pub(crate) fn record_tx_intake_activity(&self) {
+        self.tx_activity_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one completed off-writer allocator arena trim (`malloc_trim(0)`) duration in
+    /// microseconds, incrementing the slow-trim counter when `duration_us > warn_threshold_us`.
+    pub(crate) fn record_allocator_trim(&self, duration_us: u64, warn_threshold_us: u64) {
+        self.allocator_trim_runs_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.allocator_trim_last_duration_us
+            .store(duration_us, Ordering::Relaxed);
+        self.allocator_trim_max_duration_us
+            .fetch_max(duration_us, Ordering::Relaxed);
+        if duration_us > warn_threshold_us {
+            self.allocator_trim_slow_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn record_block_with_billing(
         &self,
         input: BlockTelemetryInput,
         billed_cpu_us: Option<u64>,
     ) {
+        if input.transactions > 0 {
+            self.tx_activity_total
+                .fetch_add(u64::from(input.transactions), Ordering::Relaxed);
+        }
+        self.mempool_len_atomic
+            .store(input.mempool_len, Ordering::Relaxed);
         if let Some(topology) = self.topology.get() {
             topology.record_apply(input.profile.total_us, billed_cpu_us);
         }
@@ -1970,6 +2030,12 @@ impl TelemetryHub {
         let recent_block_cache_bytes = self.recent_block_cache_bytes.load(Ordering::Relaxed);
         let recent_block_borrowed_bytes = self.recent_block_borrowed_bytes.load(Ordering::Relaxed);
         let missing_reversible_backing = self.missing_reversible_backing.load(Ordering::Relaxed);
+        let allocator_trim_runs_total = self.allocator_trim_runs_total.load(Ordering::Relaxed);
+        let allocator_trim_last_duration_us =
+            self.allocator_trim_last_duration_us.load(Ordering::Relaxed);
+        let allocator_trim_max_duration_us =
+            self.allocator_trim_max_duration_us.load(Ordering::Relaxed);
+        let allocator_trim_slow_total = self.allocator_trim_slow_total.load(Ordering::Relaxed);
         let g = self
             .inner
             .lock()
@@ -2135,6 +2201,10 @@ impl TelemetryHub {
             recent_block_cache_bytes,
             recent_block_borrowed_bytes,
             missing_reversible_backing,
+            allocator_trim_runs_total,
+            allocator_trim_last_duration_us,
+            allocator_trim_max_duration_us,
+            allocator_trim_slow_total,
             storage: StorageView {
                 backend: self.init.backend.to_owned(),
                 state_bytes: g.disk_sizes.state_bytes,
@@ -3741,6 +3811,47 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
             "antelope_cache_payload_cap_bytes{{cache=\"{cache}\"}} {cap}"
         );
     }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_runs_total Total off-writer allocator arena trim invocations."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_runs_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_runs_total {}",
+        s.allocator_trim_runs_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_last_duration_us Duration in microseconds of the most recent off-writer allocator arena trim."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_last_duration_us gauge");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_last_duration_us {}",
+        s.allocator_trim_last_duration_us
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_max_duration_us Maximum observed duration in microseconds of an off-writer allocator arena trim."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_max_duration_us gauge");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_max_duration_us {}",
+        s.allocator_trim_max_duration_us
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_slow_total Total off-writer allocator arena trims exceeding the warning duration threshold."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_slow_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_slow_total {}",
+        s.allocator_trim_slow_total
+    );
 
     let _ = writeln!(
         out,
@@ -5520,6 +5631,14 @@ mod tests {
                 "antelope_cache_payload_cap_bytes{{cache=\"{cache}\"}} {cap}\n"
             )));
         }
+
+        hub.record_allocator_trim(1_200, 5_000);
+        hub.record_allocator_trim(7_500, 5_000);
+        let prom_trim = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom_trim.contains("antelope_allocator_trim_runs_total 2\n"));
+        assert!(prom_trim.contains("antelope_allocator_trim_last_duration_us 7500\n"));
+        assert!(prom_trim.contains("antelope_allocator_trim_max_duration_us 7500\n"));
+        assert!(prom_trim.contains("antelope_allocator_trim_slow_total 1\n"));
     }
 
     #[test]

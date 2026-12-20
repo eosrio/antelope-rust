@@ -54,6 +54,15 @@ pub const MAX_SUBJECTIVE_BILLING_ACCOUNTS: usize = 65_536;
 /// Upper bound on pending speculative transactions tracked simultaneously.
 pub const MAX_SUBJECTIVE_PENDING_TRXS: usize = 65_536;
 
+/// High-water capacity threshold above which an idle `pending_trxs` map becomes eligible to shrink.
+const PENDING_TRXS_SHRINK_HIGH_WATER: usize = 512;
+
+/// Steady-state floor capacity retained when shrinking an oversized `pending_trxs` map.
+const PENDING_TRXS_SHRINK_STEADY_FLOOR: usize = 64;
+
+/// Consecutive quiet blocks required after a burst before shrinking `pending_trxs`.
+const PENDING_TRXS_SHRINK_QUIET_BLOCKS: u32 = 16;
+
 /// Maximum allowed `subjective_account_max_failures_window_size` (24h of 500 ms blocks).
 pub const MAX_SUBJECTIVE_FAILURES_WINDOW_SIZE: u32 = 172_800;
 
@@ -464,6 +473,9 @@ pub struct SubjectiveBillingEngine {
     pending_trxs: HashMap<Checksum256, PendingSubjectiveTx>,
     max_accounts: usize,
     max_pending_trxs: usize,
+    pending_trxs_quiet_blocks: u32,
+    #[cfg(test)]
+    pending_trxs_shrink_count: usize,
 }
 
 impl Default for SubjectiveBillingEngine {
@@ -482,6 +494,9 @@ impl SubjectiveBillingEngine {
             pending_trxs: HashMap::new(),
             max_accounts: MAX_SUBJECTIVE_BILLING_ACCOUNTS,
             max_pending_trxs: MAX_SUBJECTIVE_PENDING_TRXS,
+            pending_trxs_quiet_blocks: 0,
+            #[cfg(test)]
+            pending_trxs_shrink_count: 0,
         }
     }
 
@@ -499,6 +514,9 @@ impl SubjectiveBillingEngine {
             pending_trxs: HashMap::new(),
             max_accounts: max_accounts.max(1),
             max_pending_trxs: max_pending_trxs.max(1),
+            pending_trxs_quiet_blocks: 0,
+            #[cfg(test)]
+            pending_trxs_shrink_count: 0,
         }
     }
 
@@ -973,6 +991,11 @@ impl SubjectiveBillingEngine {
                 expiration_us,
             },
         );
+        if self.pending_trxs.len() > PENDING_TRXS_SHRINK_STEADY_FLOOR
+            || self.pending_trxs.len().saturating_mul(8) > self.pending_trxs.capacity()
+        {
+            self.pending_trxs_quiet_blocks = 0;
+        }
         self.enforce_account_cap(block_num, now_us);
         Ok(())
     }
@@ -998,6 +1021,29 @@ impl SubjectiveBillingEngine {
         }
         self.expire_pending_trxs(block_time_us, block_num);
         self.prune_decayed_accounts(block_num, block_time_us);
+        self.maybe_shrink_pending_trxs();
+    }
+
+    /// Shrinks an oversized `pending_trxs` hash table back toward [`PENDING_TRXS_SHRINK_STEADY_FLOOR`]
+    /// only after [`PENDING_TRXS_SHRINK_QUIET_BLOCKS`] consecutive quiet blocks where occupancy
+    /// remained empty or far below capacity (`len * 8 <= capacity`), avoiding per-block churn.
+    fn maybe_shrink_pending_trxs(&mut self) {
+        let cap = self.pending_trxs.capacity();
+        let len = self.pending_trxs.len();
+        if cap <= PENDING_TRXS_SHRINK_HIGH_WATER || len.saturating_mul(8) > cap {
+            self.pending_trxs_quiet_blocks = 0;
+            return;
+        }
+        self.pending_trxs_quiet_blocks = self.pending_trxs_quiet_blocks.saturating_add(1);
+        if self.pending_trxs_quiet_blocks >= PENDING_TRXS_SHRINK_QUIET_BLOCKS {
+            let target = len.saturating_mul(2).max(PENDING_TRXS_SHRINK_STEADY_FLOOR);
+            self.pending_trxs.shrink_to(target);
+            self.pending_trxs_quiet_blocks = 0;
+            #[cfg(test)]
+            {
+                self.pending_trxs_shrink_count += 1;
+            }
+        }
     }
 
     /// Transitions pending speculative transactions with `expiration_us <= now_us` into the decaying
@@ -1076,6 +1122,20 @@ impl SubjectiveBillingEngine {
     #[must_use]
     pub fn pending_transaction_count(&self) -> usize {
         self.pending_trxs.len()
+    }
+
+    /// Returns the allocated bucket capacity of the `pending_trxs` hash map.
+    #[must_use]
+    pub fn pending_trxs_capacity(&self) -> usize {
+        self.pending_trxs.capacity()
+    }
+
+    /// Returns a conservative allocated byte estimate for the `pending_trxs` hash table.
+    #[must_use]
+    pub fn pending_trxs_allocated_bytes(&self) -> usize {
+        self.pending_trxs.capacity().saturating_mul(
+            std::mem::size_of::<Checksum256>() + std::mem::size_of::<PendingSubjectiveTx>(),
+        )
     }
 
     /// Builds a [`SubjectiveBillingSnapshot`] for `/v1/producer/get_subjective_billing`.
@@ -1685,5 +1745,169 @@ mod tests {
         })
         .unwrap();
         assert_eq!(eng.effective_leeway_us(&[alice], t0 + 100), leeway);
+    }
+
+    fn synthetic_trx_id(seed: u64) -> Checksum256 {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    #[test]
+    fn pending_trxs_shrinks_after_burst_drain_with_hysteresis_and_preserves_caps() {
+        let mut eng = SubjectiveBillingEngine::with_limits(
+            SubjectiveBillingConfig {
+                disable_subjective_api_billing: false,
+                ..SubjectiveBillingConfig::default()
+            },
+            1_024,
+            10_000,
+        );
+        let alice = n("alice");
+        let t0 = 1_000_000_000_i64;
+
+        // 1. Burst 8,400 pending speculative transactions and drain them on block commit.
+        let mut burst_ids = Vec::with_capacity(8_400);
+        for i in 0..8_400u64 {
+            let id = synthetic_trx_id(i + 1);
+            eng.record_speculative_success(
+                SubjectiveBillingLane::Api,
+                id,
+                t0 + 60_000_000,
+                &[alice],
+                100,
+                t0,
+                1,
+            )
+            .unwrap();
+            burst_ids.push(id);
+        }
+        let peak_cap = eng.pending_trxs_capacity();
+        let peak_bytes = eng.pending_trxs_allocated_bytes();
+        assert!(peak_cap > PENDING_TRXS_SHRINK_HIGH_WATER);
+
+        // Drain all 8,400 transactions in block 2 (1 quiet block so far -> must NOT shrink yet).
+        eng.on_block_committed(&burst_ids, 2, t0 + 500_000);
+        assert_eq!(eng.pending_transaction_count(), 0);
+        assert_eq!(eng.pending_trxs_shrink_count, 0);
+        assert!(eng.pending_trxs_capacity() > peak_cap / 2);
+
+        // 2. Adversarial alternating burst/drain must NOT cause per-block shrink churn.
+        let mut blk = 3u32;
+        for round in 0..3u64 {
+            for _ in 0..(PENDING_TRXS_SHRINK_QUIET_BLOCKS - 2) {
+                eng.on_block_committed(&[], blk, t0 + i64::from(blk) * 500_000);
+                blk += 1;
+            }
+            assert_eq!(eng.pending_trxs_shrink_count, 0);
+            assert!(eng.pending_trxs_capacity() > PENDING_TRXS_SHRINK_HIGH_WATER);
+
+            // Push enough entries to exceed steady floor and reset quiet counter.
+            let mut round_ids = Vec::new();
+            for j in 0..(PENDING_TRXS_SHRINK_STEADY_FLOOR as u64 + 8) {
+                let id = synthetic_trx_id(100_000 + round * 1_000 + j);
+                eng.record_speculative_success(
+                    SubjectiveBillingLane::Api,
+                    id,
+                    t0 + 600_000_000,
+                    &[alice],
+                    50,
+                    t0 + i64::from(blk) * 500_000,
+                    blk,
+                )
+                .unwrap();
+                round_ids.push(id);
+            }
+            eng.on_block_committed(&round_ids, blk, t0 + i64::from(blk) * 500_000);
+            blk += 1;
+        }
+        assert_eq!(eng.pending_trxs_shrink_count, 0);
+        assert!(eng.pending_trxs_capacity() > PENDING_TRXS_SHRINK_HIGH_WATER);
+
+        // 3. After `PENDING_TRXS_SHRINK_QUIET_BLOCKS` consecutive quiet blocks, capacity shrinks.
+        for _ in 0..PENDING_TRXS_SHRINK_QUIET_BLOCKS {
+            eng.on_block_committed(&[], blk, t0 + i64::from(blk) * 500_000);
+            blk += 1;
+        }
+        assert_eq!(eng.pending_trxs_shrink_count, 1);
+        let shrunk_cap = eng.pending_trxs_capacity();
+        let shrunk_bytes = eng.pending_trxs_allocated_bytes();
+        assert!(shrunk_cap < peak_cap);
+        assert!(shrunk_cap <= PENDING_TRXS_SHRINK_HIGH_WATER);
+        assert!(shrunk_bytes < peak_bytes / 4);
+
+        // 4. Steady traffic below high-water never shrinks every block.
+        for i in 0..32u64 {
+            let id = synthetic_trx_id(500_000 + i);
+            eng.record_speculative_success(
+                SubjectiveBillingLane::Api,
+                id,
+                t0 + 600_000_000,
+                &[alice],
+                50,
+                t0 + i64::from(blk) * 500_000,
+                blk,
+            )
+            .unwrap();
+            eng.on_block_committed(&[id], blk, t0 + i64::from(blk) * 500_000);
+            blk += 1;
+            assert_eq!(eng.pending_trxs_shrink_count, 1);
+            assert!(eng.pending_trxs_capacity() <= PENDING_TRXS_SHRINK_HIGH_WATER);
+        }
+
+        // 5. Pending-cap refusal and oldest-inactive account eviction remain strictly preserved.
+        let mut capped = SubjectiveBillingEngine::with_limits(
+            SubjectiveBillingConfig {
+                disable_subjective_api_billing: false,
+                ..SubjectiveBillingConfig::default()
+            },
+            2,
+            2,
+        );
+        let bob = n("bob");
+        let carol = n("carol");
+        capped
+            .record_speculative_success(
+                SubjectiveBillingLane::Api,
+                synthetic_trx_id(1),
+                t0 + 60_000_000,
+                &[alice],
+                100,
+                t0,
+                1,
+            )
+            .unwrap();
+        capped
+            .record_speculative_success(
+                SubjectiveBillingLane::Api,
+                synthetic_trx_id(2),
+                t0 + 60_000_000,
+                &[bob],
+                100,
+                t0 + 1,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            capped.record_speculative_success(
+                SubjectiveBillingLane::Api,
+                synthetic_trx_id(3),
+                t0 + 60_000_000,
+                &[carol],
+                100,
+                t0 + 2,
+                1,
+            ),
+            Err(SubjectiveBillingError::PendingLedgerFull { limit: 2 })
+        ));
+        // Evict bob's pending tx so bob becomes inactive (pending_cpu_us == 0), then add carol:
+        // bob must be evicted first because alice still has pending_cpu_us > 0.
+        capped.on_block_committed(&[synthetic_trx_id(2)], 2, t0 + 10);
+        capped.record_failure(SubjectiveBillingLane::Api, &[bob], 25, t0 + 11, 2, true);
+        capped.record_failure(SubjectiveBillingLane::Api, &[carol], 25, t0 + 12, 2, true);
+        assert_eq!(capped.tracked_account_count(), 2);
+        assert!(capped.get_raw_subjective_bill(alice, t0 + 12) > 0);
+        assert_eq!(capped.get_raw_subjective_bill(bob, t0 + 12), 0);
+        assert!(capped.get_raw_subjective_bill(carol, t0 + 12) > 0);
     }
 }

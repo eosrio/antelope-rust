@@ -505,9 +505,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     /// settled, as the Savanna writer does for each block it applies. The ids are the ones
     /// the block execution produced, so no transaction is unpacked again here.
     fn settle_included(&mut self, joined: &JoinedBlock) {
-        if !joined.included_trx_ids.is_empty() {
-            self.mempool.mark_included(&joined.included_trx_ids);
-        }
+        self.mempool.mark_included(&joined.included_trx_ids);
         let block_time_us = self.timing.slot_to_timestamp_us(joined.slot).unwrap_or(0);
         self.trx_policy.on_block_committed(
             &joined.included_trx_ids,
@@ -918,6 +916,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
 
     fn trx_pool(&mut self) -> &mut PendingTrxPool {
         &mut self.mempool
+    }
+
+    fn record_tx_intake_activity(&self) {
+        self.telemetry.record_tx_intake_activity();
     }
 
     fn keeps_speculative_writes(&self) -> bool {
