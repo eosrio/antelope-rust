@@ -1721,8 +1721,14 @@ pub struct SpeculativeTrxOptions {
 /// transient deferrals, and fatal node-local faults.
 #[derive(Debug)]
 pub enum SpeculativeExecError {
-    /// Deterministic transaction/auth/resource-limit rejection.
+    /// Deterministic transaction/auth/resource-limit rejection that may depend on pending-block
+    /// state mutations (e.g., missing account/permission or contract assertion).
     Permanent(ChainError),
+    /// Deterministic transaction rejection that is independent of pending-block or fork-branch
+    /// state (unpack failures, disallowed extensions, delay rules, malformed/invalid classical
+    /// signatures, and past expiration). Safe to evict from the pending pool even after an
+    /// earlier FIFO candidate was transiently skipped.
+    PermanentStateIndependent(ChainError),
     /// Opt-in speculative pending block CPU or NET budget is full (not a failure of the
     /// transaction itself): zero subjective failure billing, stops FIFO pending-block rebuild
     /// without evicting queued transactions, and lets new pushes fall back to rolled-back
@@ -1742,6 +1748,7 @@ impl SpeculativeExecError {
     pub fn into_chain_error(self) -> ChainError {
         match self {
             Self::Permanent(e)
+            | Self::PermanentStateIndependent(e)
             | Self::BlockBudgetExhausted(e)
             | Self::Transient(e)
             | Self::LocalFault(e) => e,
@@ -1764,7 +1771,19 @@ impl SpeculativeExecError {
     /// Returns `true` iff this failure is a deterministic permanent rejection.
     #[must_use]
     pub const fn is_permanent(&self) -> bool {
-        matches!(self, Self::Permanent(_))
+        matches!(
+            self,
+            Self::Permanent(_) | Self::PermanentStateIndependent(_)
+        )
+    }
+
+    /// Returns `true` iff this failure is a state-independent deterministic permanent rejection
+    /// (unpack failure, disallowed extensions, delay rules, malformed/invalid classical
+    /// signature, or past expiration) that is safe to evict even when an earlier FIFO candidate
+    /// was transiently skipped.
+    #[must_use]
+    pub const fn is_state_independent_permanent(&self) -> bool {
+        matches!(self, Self::PermanentStateIndependent(_))
     }
 
     /// Returns `true` iff this failure is a node-stopping local fault.
@@ -1772,6 +1791,27 @@ impl SpeculativeExecError {
     pub const fn is_local_fault(&self) -> bool {
         matches!(self, Self::LocalFault(_))
     }
+}
+
+fn permanent_state_independent(err: ChainError) -> SpeculativeExecError {
+    match err {
+        ChainError::LocalFault { .. } => SpeculativeExecError::LocalFault(err),
+        ChainError::State(_) | ChainError::Spec(_) => SpeculativeExecError::Transient(err),
+        other => SpeculativeExecError::PermanentStateIndependent(other),
+    }
+}
+
+fn has_pq_wire_signatures(signatures: &[WireSignature]) -> bool {
+    signatures.iter().any(|sig| {
+        matches!(
+            sig,
+            WireSignature::MlDsa { .. }
+                | WireSignature::MlDsa65 { .. }
+                | WireSignature::FnDsa512 { .. }
+                | WireSignature::FnDsa1024 { .. }
+                | WireSignature::Lms { .. }
+        )
+    })
 }
 
 impl From<ChainError> for SpeculativeExecError {
@@ -3627,6 +3667,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.state.has_speculative_block()
     }
 
+    /// Monotonic generation counter bumped whenever the underlying [`ChainState`] opens, aborts,
+    /// or clears a speculative pending block session.
+    #[must_use]
+    pub const fn speculative_block_generation(&self) -> u64 {
+        self.state.speculative_block_generation()
+    }
+
     /// Enforces the exact undo-depth invariant on this controller's [`ChainState`]:
     /// `undo_depth == 1` iff `state.has_speculative_block()` is `true`, and `undo_depth == 0`
     /// otherwise. Any other depth is a fatal local fault.
@@ -4593,22 +4640,23 @@ impl SpeculativeTrxEnv<'_> {
         let matched_pre =
             pre_recovered.filter(|pre| pre.matches(&self.chain_id, self.spec, packed_trx));
         let sync_unpacked = if matched_pre.is_none() {
-            let trx =
-                packed_trx
-                    .unpack_transaction()
-                    .map_err(|e| ChainError::ValidationFailed {
-                        block_num,
-                        reason: format!("failed unpacking packed_transaction: {e}"),
-                    })?;
+            let trx = packed_trx.unpack_transaction().map_err(|e| {
+                SpeculativeExecError::PermanentStateIndependent(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("failed unpacking packed_transaction: {e}"),
+                })
+            })?;
             let context_free_data = packed_trx.unpack_context_free_data().map_err(|e| {
-                ChainError::ValidationFailed {
+                SpeculativeExecError::PermanentStateIndependent(ChainError::ValidationFailed {
                     block_num,
                     reason: format!("failed unpacking packed_context_free_data: {e}"),
-                }
+                })
             })?;
-            let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: format!("failed computing transaction id: {e}"),
+            let trx_id = trx.id().map_err(|e| {
+                SpeculativeExecError::PermanentStateIndependent(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("failed computing transaction id: {e}"),
+                })
             })?;
             Some((trx, context_free_data, trx_id))
         } else {
@@ -4623,7 +4671,7 @@ impl SpeculativeTrxEnv<'_> {
         // Spring treats read-only and dry-run requests as transient.
         // A signed speculative push can still simulate delayed input before stage 1.
         if (read_only || dry_run) && trx.header.delay_sec.0 != 0 {
-            return Err(SpeculativeExecError::Permanent(
+            return Err(SpeculativeExecError::PermanentStateIndependent(
                 ChainError::ValidationFailed {
                     block_num,
                     reason: "transaction cannot be delayed".into(),
@@ -4631,7 +4679,7 @@ impl SpeculativeTrxEnv<'_> {
             ));
         }
         if !trx.transaction_extensions.is_empty() {
-            return Err(SpeculativeExecError::Permanent(
+            return Err(SpeculativeExecError::PermanentStateIndependent(
                 ChainError::ValidationFailed {
                     block_num,
                     reason: format!("disallowed transaction extensions on {trx_id}"),
@@ -4737,7 +4785,7 @@ impl SpeculativeTrxEnv<'_> {
                     })?;
             }
             if rule_flags.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
-                return Err(SpeculativeExecError::Permanent(
+                return Err(SpeculativeExecError::PermanentStateIndependent(
                     ChainError::ValidationFailed {
                         block_num,
                         reason: format!(
@@ -4746,8 +4794,14 @@ impl SpeculativeTrxEnv<'_> {
                     },
                 ));
             }
-            validate_transaction_expiration(
-                trx,
+            crate::state_adapter::check_transaction_not_expired(
+                trx.header.expiration,
+                pending_block_time_us,
+                block_num,
+            )
+            .map_err(permanent_state_independent)?;
+            crate::state_adapter::check_transaction_expiration_not_too_far(
+                trx.header.expiration,
                 pending_block_time_us,
                 cfg.max_transaction_lifetime,
                 block_num,
@@ -4769,6 +4823,7 @@ impl SpeculativeTrxEnv<'_> {
             {
                 pre.recovered_keys()
             } else {
+                let pq_sigs = has_pq_wire_signatures(&packed_trx.signatures);
                 sync_recovered_keys = resolve_transaction_keys_for_spec(
                     &lookup,
                     trx,
@@ -4779,7 +4834,14 @@ impl SpeculativeTrxEnv<'_> {
                     cfg.max_authority_depth,
                     self.spec,
                     block_num,
-                )?;
+                )
+                .map_err(|err| {
+                    if !pq_sigs {
+                        permanent_state_independent(err)
+                    } else {
+                        SpeculativeExecError::from(err)
+                    }
+                })?;
                 &sync_recovered_keys
             };
             let auth_cfg = AuthCheckConfig {

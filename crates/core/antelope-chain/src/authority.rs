@@ -671,16 +671,37 @@ fn require_permission(
 
 /// The `invalid_permission` assertion shared by Spring `find_permission` and
 /// `get_permission` (`authorization_manager.cpp:267-277`).
+/// Formats the canonical `invalid_permission` validation error for an empty actor or permission.
+#[must_use]
+pub fn format_invalid_permission_error(level: PermissionLevel, block_num: u32) -> ChainError {
+    ChainError::ValidationFailed {
+        block_num,
+        reason: format!("Invalid permission {}@{}", level.actor, level.permission),
+    }
+}
+
+/// Formats the canonical `unsatisfied_authorization` validation error for a declared permission.
+#[must_use]
+pub fn format_unsatisfied_authorization_error(
+    level: PermissionLevel,
+    block_num: u32,
+) -> ChainError {
+    ChainError::ValidationFailed {
+        block_num,
+        reason: format!(
+            "unsatisfied authorization {}@{}",
+            level.actor, level.permission
+        ),
+    }
+}
+
 fn ensure_valid_permission_level(
     level: PermissionLevel,
     block_num: u32,
 ) -> Result<(), AuthCheckError> {
     if level.actor.is_empty() || level.permission.is_empty() {
         return Err(AuthCheckError::Authorization(
-            ChainError::ValidationFailed {
-                block_num,
-                reason: format!("Invalid permission {}@{}", level.actor, level.permission),
-            },
+            format_invalid_permission_error(level, block_num),
         ));
     }
     Ok(())
@@ -1293,13 +1314,7 @@ fn check_actions_authorization_classified(
             && !checker.satisfied_permission_with_delay(declared, effective_delay_us)
         {
             return Err(AuthCheckError::Authorization(
-                ChainError::ValidationFailed {
-                    block_num: cfg.block_num,
-                    reason: format!(
-                        "unsatisfied authorization {}@{}",
-                        declared.actor, declared.permission
-                    ),
-                },
+                format_unsatisfied_authorization_error(declared, cfg.block_num),
             ));
         }
         if !check_but_dont_fail && !cfg.allow_unused_keys && !checker.all_keys_used() {
@@ -1412,13 +1427,7 @@ fn check_actions_authorization_classified(
     for (perm, delay_us) in permissions_to_satisfy {
         if !checker.satisfied_permission_with_delay(perm, delay_us) && !check_but_dont_fail {
             return Err(AuthCheckError::Authorization(
-                ChainError::ValidationFailed {
-                    block_num: cfg.block_num,
-                    reason: format!(
-                        "unsatisfied authorization {}@{}",
-                        perm.actor, perm.permission
-                    ),
-                },
+                format_unsatisfied_authorization_error(perm, cfg.block_num),
             ));
         }
     }

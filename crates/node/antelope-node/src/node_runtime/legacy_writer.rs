@@ -24,6 +24,14 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     pending_block_eviction_epoch: u64,
     /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
     pending_block_rebuild_backoff: Option<(u32, u64, usize)>,
+    /// Incremental FIFO continuation cursor for multi-pass speculative pending-block rebuilds.
+    pending_block_rebuild_cursor: Option<PendingRebuildCursor>,
+    /// Set after a canonical block is applied with surviving pending transactions in speculative
+    /// read mode so the writer runs one bounded rebuild pass once idle.
+    speculative_rebuild_pending: bool,
+    /// Test-only override for [`SpeculativeTrxHost::rebuild_pass_budget`].
+    #[cfg(test)]
+    rebuild_pass_budget_override: Option<Duration>,
     /// Number of queued/stashed priority writer commands (blocks, votes, snapshots, shutdown)
     /// waiting on the writer channel so speculative rebuilds yield promptly.
     pending_priority_commands: Arc<AtomicUsize>,
@@ -430,6 +438,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             mempool: PendingTrxPool::default(),
             pending_block_eviction_epoch: 0,
             pending_block_rebuild_backoff: None,
+            pending_block_rebuild_cursor: None,
+            speculative_rebuild_pending: false,
+            #[cfg(test)]
+            rebuild_pass_budget_override: None,
             pending_priority_commands: Arc::new(AtomicUsize::new(0)),
             trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
             critical_failure: None,
@@ -474,6 +486,8 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         );
         self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
         self.pending_block_rebuild_backoff = None;
+        self.pending_block_rebuild_cursor = None;
+        self.speculative_rebuild_pending = false;
         self.follower.set_keep_speculative_writes(
             producer_cfg.http_read_mode == HttpReadMode::Speculative,
         )?;
@@ -766,6 +780,11 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         self.follower.ready()
     }
 
+    #[cfg(test)]
+    pub(super) fn rebuild_pass_budget_override(&self) -> Option<Duration> {
+        self.rebuild_pass_budget_override
+    }
+
     /// Hands over to the Savanna writer. The transaction pool and the subjective billing
     /// ledger go with the state: a transaction accepted before the switch stays a known
     /// duplicate after it, and its accounts keep what they were billed.
@@ -857,6 +876,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     reply,
                     ..
                 } => {
+                    let prev_head_id = self.follower.id();
                     let result = self.apply(raw_signed_block, parsed_block);
                     if let Err(error) = &result
                         && (self.follower.failed() || error.is::<PublicationFailure>())
@@ -864,10 +884,30 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                         let _ = reply.send(Err(anyhow!("legacy writer halted: {error:#}")));
                         return result.map(|_| ());
                     }
+                    let head_changed = self.follower.id() != prev_head_id;
+                    if head_changed {
+                        self.pending_block_rebuild_cursor = None;
+                        self.pending_block_rebuild_backoff = None;
+                    }
+                    let arm_idle_rebuild = !self.ready()
+                        && head_changed
+                        && self.follower.keeps_speculative_writes()
+                        && !self.follower.has_speculative_block()
+                        && !self.mempool.is_empty();
                     let _ = reply.send(result);
                     if self.ready() {
+                        self.speculative_rebuild_pending = false;
                         break;
                     }
+                    if arm_idle_rebuild {
+                        self.speculative_rebuild_pending = true;
+                    }
+                }
+                #[cfg(test)]
+                WriterCommand::SetRebuildPassBudgetForTest { budget, reply } => {
+                    self.rebuild_pass_budget_override = budget;
+                    self.pending_block_rebuild_backoff = None;
+                    let _ = reply.send(());
                 }
                 WriterCommand::ExportSnapshotAsync { output_path, reply } => {
                     let _ = reply.send(self.export(output_path).map(|(snapshot, _)| snapshot));
@@ -887,6 +927,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             if let Some(msg) = &self.fatal {
                 bail!("legacy writer halted: {msg}");
             }
+        }
+        if let Some(msg) = &self.fatal {
+            bail!("legacy writer halted: {msg}");
         }
         self.provider.sync_block_log()?;
         self.follower.flush()
@@ -914,6 +957,12 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
             / 1_000_000) as u32
     }
 
+    fn pending_block_time_us(&self) -> Option<i64> {
+        let pending_slot =
+            BlockSlot::new(self.follower.head().timestamp.as_u32().saturating_add(1));
+        self.timing.slot_to_timestamp_us(pending_slot).ok()
+    }
+
     fn trx_pool(&mut self) -> &mut PendingTrxPool {
         &mut self.mempool
     }
@@ -928,6 +977,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
 
     fn has_speculative_block(&self) -> bool {
         self.follower.has_speculative_block()
+    }
+
+    fn speculative_block_generation(&self) -> u64 {
+        self.follower.speculative_block_generation()
     }
 
     fn pending_block_eviction_epoch(&self) -> u64 {
@@ -946,9 +999,25 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
         self.pending_block_rebuild_backoff = key;
     }
 
+    fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+        self.pending_block_rebuild_cursor
+    }
+
+    fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>) {
+        self.pending_block_rebuild_cursor = cursor;
+    }
+
+    #[cfg(test)]
+    fn rebuild_pass_budget(&self) -> Duration {
+        self.rebuild_pass_budget_override
+            .unwrap_or(SPECULATIVE_REBUILD_BUDGET)
+    }
+
     fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
         self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
         self.pending_block_rebuild_backoff = None;
+        self.pending_block_rebuild_cursor = None;
+        self.speculative_rebuild_pending = false;
         self.follower
             .abort_pending_speculative_block()
             .map_err(|err| {
@@ -1071,6 +1140,18 @@ impl<B: FinalizedBackend> ApiJobRunner for LegacyWriter<B> {
 
     fn read_only_trx_budget(&self) -> Duration {
         Duration::from_micros(self.trx_policy.read_only_max_transaction_time_us())
+    }
+
+    fn has_pending_idle_speculative_rebuild(&self) -> bool {
+        self.speculative_rebuild_pending && self.fatal.is_none()
+    }
+
+    fn maybe_idle_speculative_rebuild(&mut self) {
+        if !self.speculative_rebuild_pending || self.fatal.is_some() {
+            return;
+        }
+        self.speculative_rebuild_pending = false;
+        maybe_rebuild_speculative_after_block(self);
     }
 }
 

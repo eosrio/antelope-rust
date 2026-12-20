@@ -402,6 +402,9 @@ pub struct ChainState<B: FinalizedBackend> {
     /// Whether an explicit speculative pending block session (`UndoLevel::Block` at depth 1) is
     /// currently held open across speculative transaction calls.
     speculative_block_open: bool,
+    /// Monotonic generation counter bumped whenever a speculative pending block session is opened,
+    /// aborted, or cleared, so multi-pass rebuild cursors detect any direct controller abort.
+    speculative_block_generation: u64,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
     dirty_index: Box<[HashMap<StackKey, usize, RandomState>; NUM_STORAGE_SLOTS]>,
@@ -736,6 +739,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             peak_live_overlay_bytes: 0,
             undo_frames: Vec::with_capacity(8),
             speculative_block_open: false,
+            speculative_block_generation: 0,
             undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
             dirty_index: Box::new(std::array::from_fn(|_| {
@@ -1454,6 +1458,14 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.speculative_block_open
     }
 
+    /// Monotonic generation counter bumped whenever a speculative pending block is opened,
+    /// aborted, or cleared. Multi-pass rebuild cursors compare against this counter so any direct
+    /// controller abort invalidates stale continuation state.
+    #[must_use]
+    pub const fn speculative_block_generation(&self) -> u64 {
+        self.speculative_block_generation
+    }
+
     /// Opens an unborrowed root [`UndoLevel::Block`] undo session (depth 1) for speculative
     /// pending-block transactions without pinning a long-lived backend MVCC read scope.
     ///
@@ -1474,6 +1486,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
         self.start_session(UndoLevel::Block);
         self.speculative_block_open = true;
+        self.speculative_block_generation = self.speculative_block_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -1514,6 +1527,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
             self.undo_session()?;
             self.speculative_block_open = false;
+            self.speculative_block_generation = self.speculative_block_generation.wrapping_add(1);
             if !self.undo_frames.is_empty() {
                 return Err(StateError::InvalidOperation(format!(
                     "speculative block abort left {} undo session(s) open",
@@ -1527,6 +1541,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 self.undo_frames.len()
             )))
         } else {
+            self.speculative_block_generation = self.speculative_block_generation.wrapping_add(1);
             Ok(())
         }
     }
@@ -3506,6 +3521,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.peak_live_overlay_bytes = 0;
         self.undo_frames.clear();
         self.speculative_block_open = false;
+        self.speculative_block_generation = self.speculative_block_generation.wrapping_add(1);
         self.clear_block_transient_buffers(0, false, true);
         self.reversible.clear()?;
         self.committed_lib = 0;

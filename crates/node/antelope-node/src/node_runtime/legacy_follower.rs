@@ -1511,6 +1511,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.state.has_speculative_block()
     }
 
+    pub(super) const fn speculative_block_generation(&self) -> u64 {
+        self.state.speculative_block_generation()
+    }
+
     /// Single canonical abort entry point for any open speculative pending block session on
     /// this legacy follower.
     ///
