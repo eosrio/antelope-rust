@@ -252,6 +252,7 @@ where
             chain_id: Some(genesis.chain_id),
             streams,
             expected_identity: Some(expected_identity),
+            page_cache: crate::page_cache::SealedPageCachePolicy::disabled(),
             ..Default::default()
         },
     )?;

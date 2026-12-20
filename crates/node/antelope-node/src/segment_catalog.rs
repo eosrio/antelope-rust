@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 use crate::page_cache::{
-    SealedPageCachePolicy, SealedSegmentEvictor, advise_dontneed_file, advise_dontneed_path,
+    RemainingSealRange, SealedPageCachePolicy, SealedSegmentEvictor, advise_dontneed_file,
+    advise_remaining_file, advise_remaining_path, record_durable_sync_for_test,
 };
 
 /// Default maximum number of open read-only segment OS file handles cached simultaneously.
@@ -432,6 +433,7 @@ pub(crate) fn copy_sync_rename_unlink_with_advice(
             .open(&tmp_path)?;
         io::copy(&mut src_file, &mut tmp_file)?;
         tmp_file.sync_all()?;
+        record_durable_sync_for_test();
         if advise_dontneed {
             advise_dontneed_file(&tmp_file, 0, 0, Some(dst));
             advise_dontneed_file(&src_file, 0, 0, Some(src));
@@ -767,13 +769,7 @@ impl SegmentCatalog {
 
         self.segments = discovered;
         self.page_cache_evictor
-            .seed_existing(self.segments.iter().map(|seg| {
-                let mut paths = vec![seg.log_path.clone()];
-                if seg.has_index {
-                    paths.push(seg.index_path.clone());
-                }
-                paths
-            }));
+            .seed_existing(self.segments.iter().map(|seg| seg.log_path.clone()));
         Ok(())
     }
 
@@ -949,6 +945,28 @@ impl SegmentCatalog {
         first_block_num: u32,
         last_block_num: u32,
     ) -> Result<RotationOutcome, SegmentCatalogError> {
+        self.rotate_active_files_with_remaining(
+            active_log_file,
+            active_index_file,
+            active_log_path,
+            active_index_path,
+            first_block_num,
+            last_block_num,
+            RemainingSealRange::whole_file(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rotate_active_files_with_remaining(
+        &mut self,
+        active_log_file: File,
+        active_index_file: File,
+        active_log_path: &Path,
+        active_index_path: &Path,
+        first_block_num: u32,
+        last_block_num: u32,
+        remaining_seal: RemainingSealRange,
+    ) -> Result<RotationOutcome, SegmentCatalogError> {
         if first_block_num == 0 || first_block_num > last_block_num {
             return Err(SegmentCatalogError::InvalidRange {
                 first: first_block_num,
@@ -988,10 +1006,10 @@ impl SegmentCatalog {
 
         // 1. Flush active log and index durably.
         active_log_file.sync_all()?;
+        record_durable_sync_for_test();
         active_index_file.sync_all()?;
         if advise_now {
-            advise_dontneed_file(&active_log_file, 0, 0, Some(&dst_log));
-            advise_dontneed_file(&active_index_file, 0, 0, Some(&dst_idx));
+            advise_remaining_file(&active_log_file, remaining_seal, Some(&dst_log));
         }
 
         // 2. Explicitly close both handles BEFORE renaming (mandatory on Windows!).
@@ -1008,7 +1026,7 @@ impl SegmentCatalog {
 
         // 3. Move `.log` FIRST, then `.index` SECOND.
         move_file_atomic_or_cross_fs_with_advice(active_log_path, &dst_log, advise_now)?;
-        move_file_atomic_or_cross_fs_with_advice(active_index_path, &dst_idx, advise_now)?;
+        move_file_atomic_or_cross_fs_with_advice(active_index_path, &dst_idx, false)?;
 
         let log_bytes = fs::metadata(&dst_log)?.len();
         let index_bytes = fs::metadata(&dst_idx)?.len();
@@ -1016,7 +1034,7 @@ impl SegmentCatalog {
             first_block_num,
             last_block_num,
             log_path: dst_log.clone(),
-            index_path: dst_idx.clone(),
+            index_path: dst_idx,
             log_bytes,
             index_bytes,
             has_index: true,
@@ -1024,7 +1042,7 @@ impl SegmentCatalog {
         self.segments.insert(insert_pos, rotated.clone());
         if !advise_now {
             self.page_cache_evictor
-                .record_sealed_paths(vec![dst_log, dst_idx]);
+                .record_sealed_file(dst_log, remaining_seal);
         }
 
         // 4. Enforce `max_retained_files` (evict oldest to `archive_dir` or unlink).
@@ -1058,9 +1076,7 @@ impl SegmentCatalog {
             return Ok(None);
         }
         let seg = self.segments[0].clone();
-        let was_warm = self
-            .page_cache_evictor
-            .remove_paths(&[seg.log_path.as_path(), seg.index_path.as_path()]);
+        let remaining_warm = self.page_cache_evictor.remove_path(&seg.log_path);
 
         // Always close cached handles BEFORE renaming or unlinking (mandatory on Windows!).
         self.fd_cache.evict_path(&seg.log_path);
@@ -1080,8 +1096,11 @@ impl SegmentCatalog {
                 &archive_log_path,
                 advise_archive,
             )?;
-            if advise_archive && was_warm && move_method == MoveMethod::AtomicRename {
-                advise_dontneed_path(&archive_log_path);
+            if advise_archive
+                && move_method == MoveMethod::AtomicRename
+                && let Some(remaining) = remaining_warm
+            {
+                advise_remaining_path(&archive_log_path, remaining);
             }
 
             let archive_index_path = if seg.index_path.exists() {
@@ -1091,14 +1110,7 @@ impl SegmentCatalog {
                     seg.last_block_num,
                     &self.config.idx_ext,
                 ));
-                let idx_method = move_file_atomic_or_cross_fs_with_advice(
-                    &seg.index_path,
-                    &dst_idx,
-                    advise_archive,
-                )?;
-                if advise_archive && was_warm && idx_method == MoveMethod::AtomicRename {
-                    advise_dontneed_path(&dst_idx);
-                }
+                move_file_atomic_or_cross_fs_with_advice(&seg.index_path, &dst_idx, false)?;
                 Some(dst_idx)
             } else {
                 None
@@ -1130,8 +1142,7 @@ impl SegmentCatalog {
         let Some(seg) = self.segments.last().cloned() else {
             return Ok(None);
         };
-        self.page_cache_evictor
-            .remove_paths(&[seg.log_path.as_path(), seg.index_path.as_path()]);
+        let _ = self.page_cache_evictor.remove_path(&seg.log_path);
         self.fd_cache.evict_path(&seg.log_path);
         self.fd_cache.evict_path(&seg.index_path);
         self.fd_cache.evict_path(active_log_path);
@@ -1458,7 +1469,10 @@ mod tests {
 
     #[test]
     fn segment_catalog_page_cache_advice_recency_window_and_cross_fs_copy() {
-        use crate::page_cache::{reset_advice_log_for_test, take_advice_log_for_test};
+        use crate::page_cache::{
+            durable_sync_epoch_for_test, file_identity_of_path, reset_advice_log_for_test,
+            take_advice_log_for_test,
+        };
 
         let make_active = |active_log: &Path, active_idx: &Path, tag: u32| -> (File, File) {
             let mut lf = OpenOptions::new()
@@ -1480,7 +1494,7 @@ mod tests {
             (lf, idxf)
         };
 
-        // 1. N = 0: advises immediately on first rotation; active names never advised.
+        // 1. N = 0: advises data file immediately post-sync (tiny .index skipped).
         {
             let tmp = tempfile::tempdir().unwrap();
             let mut cfg = SegmentCatalogConfig::spring_blocks(tmp.path());
@@ -1491,22 +1505,18 @@ mod tests {
             let active_idx = tmp.path().join("blocks.index");
 
             reset_advice_log_for_test();
+            let epoch_before = durable_sync_epoch_for_test();
             let (lf, idxf) = make_active(&active_log, &active_idx, 1);
             catalog
                 .rotate_active_files(lf, idxf, &active_log, &active_idx, 1, 4)
                 .unwrap();
-            let names: Vec<String> = take_advice_log_for_test()
-                .into_iter()
-                .map(|e| {
-                    e.path
-                        .unwrap()
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
-            assert_eq!(names, vec!["blocks-1-4.log", "blocks-1-4.index"]);
+            let log = take_advice_log_for_test();
+            assert_eq!(log.len(), 1);
+            assert_eq!(
+                log[0].file_id,
+                file_identity_of_path(&tmp.path().join("blocks-1-4.log"))
+            );
+            assert!(log[0].sync_epoch > epoch_before);
         }
 
         // 2. N = 2: holds 2 newest sealed segments warm, advises seg 1 when seg 3 rotates,
@@ -1515,10 +1525,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let mut cfg = SegmentCatalogConfig::spring_blocks(tmp.path());
             cfg.stride = 4;
-            cfg.page_cache = SealedPageCachePolicy {
-                evict_sealed_page_cache: true,
-                keep_recent_sealed_segments: 2,
-            };
+            cfg.page_cache = SealedPageCachePolicy::enabled();
             let mut catalog = SegmentCatalog::open(cfg).unwrap();
             let active_log = tmp.path().join("blocks.log");
             let active_idx = tmp.path().join("blocks.index");
@@ -1538,18 +1545,12 @@ mod tests {
             catalog
                 .rotate_active_files(lf3, idxf3, &active_log, &active_idx, 9, 12)
                 .unwrap();
-            let names3: Vec<String> = take_advice_log_for_test()
-                .into_iter()
-                .map(|e| {
-                    e.path
-                        .unwrap()
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
-            assert_eq!(names3, vec!["blocks-1-4.log", "blocks-1-4.index"]);
+            let log3 = take_advice_log_for_test();
+            assert_eq!(log3.len(), 1);
+            assert_eq!(
+                log3[0].file_id,
+                file_identity_of_path(&tmp.path().join("blocks-1-4.log"))
+            );
 
             // Unrotate seg 3 back to active: must not advise active files.
             catalog.unrotate_newest(&active_log, &active_idx).unwrap();
@@ -1562,13 +1563,17 @@ mod tests {
             let src = tmp.path().join("blocks-1-4.log");
             let dst = tmp.path().join("archive").join("blocks-1-4.log");
             fs::write(&src, b"cross-fs-archive-data").unwrap();
+            let src_id = file_identity_of_path(&src);
 
             reset_advice_log_for_test();
+            let epoch_before = durable_sync_epoch_for_test();
             copy_sync_rename_unlink_with_advice(&src, &dst, true).unwrap();
             let log = take_advice_log_for_test();
             assert_eq!(log.len(), 2);
-            assert_eq!(log[0].path.as_deref(), Some(dst.as_path()));
-            assert_eq!(log[1].path.as_deref(), Some(src.as_path()));
+            assert_eq!(log[0].file_id, file_identity_of_path(&dst));
+            assert_eq!(log[1].file_id, src_id);
+            assert!(log[0].sync_epoch > epoch_before);
+            assert!(log[1].sync_epoch > epoch_before);
         }
     }
 }

@@ -170,10 +170,12 @@ enable_producer_api = false
 # max_disk_usage_pct = 98.0               # Max filesystem Use% matching GNU df incl. ext4 root reserve (0.0..<100.0; 0 disables)
 # min_free_disk_gb = 4.0                  # Minimum free GiB floor (2x MDBX bulk growth step; >= 0.0; 0 disables)
 # disk_check_interval_secs = 10           # Background probe interval in seconds (1..=3600)
-# Best-effort Linux POSIX_FADV_DONTNEED eviction for durably synced sealed block-log & SHiP segments
-# (keeps the newest N sealed segments warm in page cache; never touches active files, WAL, or state DB):
-# evict_sealed_page_cache = true          # Enable sealed-segment page-cache eviction on Linux (no-op on non-Linux)
-# keep_recent_sealed_segments = 2         # Newest sealed segments per store kept warm (0 = advise immediately on seal)
+# Opt-in Linux POSIX_FADV_DONTNEED eviction for durably synced block-log & SHiP data files
+# (incrementally evicts synced active prefix behind tip tail window and sealed suffixes past N;
+# never touches WAL, index files, state DB, or snapshots; compiled zero-syscall no-op off Linux):
+# evict_sealed_page_cache = false         # Opt-in Linux page-cache eviction (default: false)
+# keep_recent_page_cache_bytes = 67108864 # Warm active tip tail window in bytes (64 MiB)
+# keep_recent_sealed_segments = 2         # Newest sealed segments per store kept warm (0 = immediate on seal)
 
 # [blocks]
 # Multi-TB block log storage (`docs/storage.md`).

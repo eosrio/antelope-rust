@@ -4724,6 +4724,7 @@ impl BlocksSink {
                 cfg.compression_level = opts.zstd_level;
                 cfg.sync_on_append = false;
                 cfg.chunk_sync = chunk_sync;
+                cfg.page_cache = crate::page_cache::SealedPageCachePolicy::disabled();
                 Ok(Self::NativeV2(Box::new(ZstdSegmentStore::open(
                     &opts.dst_dir,
                     cfg,
@@ -4870,6 +4871,7 @@ fn build_spring_blocks_dst_config(
     cfg.stride = opts.stride;
     cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
     cfg.archive_dir = opts.archive_dir.clone();
+    cfg.page_cache = crate::page_cache::SealedPageCachePolicy::disabled();
 
     let src_cid = src
         .chain_id()
@@ -6406,6 +6408,7 @@ impl ShipSink {
                 };
                 cfg.sync_on_append = false;
                 cfg.chunk_sync = chunk_sync;
+                cfg.page_cache = crate::page_cache::SealedPageCachePolicy::disabled();
                 Ok(Self::NativeV2(Box::new(ZstdSegmentStore::open(
                     &opts.dst_dir,
                     cfg,
@@ -6423,6 +6426,7 @@ impl ShipSink {
                         sync_on_append: false,
                         max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
                         tail_recovery: crate::tail_recovery::TailRecoveryMode::Bounded,
+                        page_cache: crate::page_cache::SealedPageCachePolicy::disabled(),
                         ..SpringShipCatalogConfig::default()
                     },
                     store_traces: true,

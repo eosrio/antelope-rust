@@ -55,7 +55,8 @@ use crate::node_runtime::{DEFAULT_LIGHT_PROOF_CACHE_BLOCKS, MAX_LIGHT_PROOF_CACH
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
 pub use crate::page_cache::{
-    DEFAULT_EVICT_SEALED_PAGE_CACHE, DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, SealedPageCachePolicy,
+    DEFAULT_EVICT_SEALED_PAGE_CACHE, DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES,
+    DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, SealedPageCachePolicy,
 };
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
@@ -941,13 +942,20 @@ pub struct StorageConfigSection {
     /// Background polling interval in seconds for the disk free-space guard (`1..=3600`,
     /// default `10`).
     pub disk_check_interval_secs: Option<u64>,
-    /// Advise Linux `POSIX_FADV_DONTNEED` on durably synced sealed block-log and SHiP archive
-    /// segments older than `keep_recent_sealed_segments` (default `true`; no-op on non-Linux).
+    /// Advise Linux `POSIX_FADV_DONTNEED` on durably synced block-log and SHiP data files
+    /// (active synced prefix behind `keep_recent_page_cache_bytes`, sealed segments older than
+    /// `keep_recent_sealed_segments`, and cold cross-filesystem archive copies; default `false`
+    /// opt-in; compiled zero-syscall no-op on non-Linux targets).
     pub evict_sealed_page_cache: Option<bool>,
     /// Number of most recently sealed archive segments per store kept warm in Linux page cache
-    /// before advising `POSIX_FADV_DONTNEED` (default `2`; `0` advises immediately upon seal
+    /// before advising their remaining suffix (default `2`; `0` advises immediately upon seal
     /// after `sync_all()`).
     pub keep_recent_sealed_segments: Option<usize>,
+    /// Trailing byte window at the tip of each active block-log or SHiP data file kept warm in
+    /// Linux page cache before incrementally advising older durably synced pages (default
+    /// `67108864` = `64 MiB`; `0` advises all page-aligned synced bytes past the header page
+    /// immediately after durable sync).
+    pub keep_recent_page_cache_bytes: Option<u64>,
 }
 
 /// Multi-format `[blocks]`, `[ship]`, and `[storage]` runtime storage configuration consumed by
@@ -3186,6 +3194,10 @@ pub fn resolve_run_options_with_registry(
             .storage
             .keep_recent_sealed_segments
             .unwrap_or(DEFAULT_KEEP_RECENT_SEALED_SEGMENTS),
+        keep_recent_page_cache_bytes: cfg
+            .storage
+            .keep_recent_page_cache_bytes
+            .unwrap_or(DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES),
     };
 
     cfg.topology.validate()?;
@@ -7308,7 +7320,8 @@ signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
 
     #[test]
     fn storage_sealed_page_cache_defaults_parsing_and_wiring() {
-        // 1. Default when `[storage]` is omitted: enabled with recency window = 2.
+        // 1. Default when `[storage]` is omitted: disabled (`false`) with recency windows
+        //    `2` sealed segments and `64 MiB` active tail.
         let minimal = r#"
 [chain]
 spec = "specs/example.toml"
@@ -7321,42 +7334,55 @@ spec = "specs/example.toml"
         assert_eq!(
             default_resolved.sealed_page_cache,
             SealedPageCachePolicy {
-                evict_sealed_page_cache: true,
+                evict_sealed_page_cache: false,
                 keep_recent_sealed_segments: 2,
+                keep_recent_page_cache_bytes: 64 * 1024 * 1024,
             }
         );
         assert_eq!(
             default_resolved.storage_config().sealed_page_cache,
             default_resolved.sealed_page_cache
         );
+        assert!(
+            !NodeStorageConfig::default()
+                .sealed_page_cache
+                .evict_sealed_page_cache
+        );
 
-        // 2. Explicit disable and custom recency window (including 0 = immediate).
-        let custom_disabled = r#"
+        // 2. Explicit opt-in with custom recency windows (including 0 = immediate).
+        let custom_enabled = r#"
 [chain]
 spec = "specs/example.toml"
 
 [storage]
-evict_sealed_page_cache = false
+evict_sealed_page_cache = true
 keep_recent_sealed_segments = 0
+keep_recent_page_cache_bytes = 16777216
 "#;
-        let resolved_disabled = resolve_run_options(
-            Some(NodeConfigFile::from_toml_str(custom_disabled).unwrap()),
+        let resolved_enabled = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom_enabled).unwrap()),
             RunCliOverrides::default(),
         )
         .unwrap();
-        assert!(!resolved_disabled.sealed_page_cache.evict_sealed_page_cache);
+        assert!(resolved_enabled.sealed_page_cache.evict_sealed_page_cache);
         assert_eq!(
-            resolved_disabled
+            resolved_enabled
                 .sealed_page_cache
                 .keep_recent_sealed_segments,
             0
         );
         assert_eq!(
-            resolved_disabled.storage_config().sealed_page_cache,
-            resolved_disabled.sealed_page_cache
+            resolved_enabled
+                .sealed_page_cache
+                .keep_recent_page_cache_bytes,
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            resolved_enabled.storage_config().sealed_page_cache,
+            resolved_enabled.sealed_page_cache
         );
 
-        // 3. Custom recency window allowed on producer/finalizer nodes as well.
+        // 3. Custom recency windows allowed on producer/finalizer nodes as well.
         let producer_custom = r#"
 [chain]
 spec = "specs/example.toml"
@@ -7364,6 +7390,7 @@ spec = "specs/example.toml"
 [storage]
 evict_sealed_page_cache = true
 keep_recent_sealed_segments = 5
+keep_recent_page_cache_bytes = 134217728
 
 [producer]
 names = ["alice"]
@@ -7378,6 +7405,10 @@ signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
         assert_eq!(
             resolved_prod.sealed_page_cache.keep_recent_sealed_segments,
             5
+        );
+        assert_eq!(
+            resolved_prod.sealed_page_cache.keep_recent_page_cache_bytes,
+            128 * 1024 * 1024
         );
 
         // 4. Unknown keys in `[storage]` fail fast under `deny_unknown_fields`.

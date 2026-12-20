@@ -61,7 +61,8 @@ use flate2::write::ZlibEncoder;
 use thiserror::Error;
 
 use crate::page_cache::{
-    SealedPageCachePolicy, SealedSegmentEvictor, advise_dontneed_file, advise_dontneed_path,
+    ActivePrefixEvictor, SealedPageCachePolicy, SealedSegmentEvictor, advise_dontneed_file,
+    advise_remaining_file, advise_remaining_path, record_durable_sync_for_test,
 };
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store::{SHIP_REPAIR_HINT, ShipStoreError};
@@ -1012,6 +1013,7 @@ fn move_file_cross_fs_copy_with_advice(
             writer.write_all(&buf[..n])?;
         }
         writer.sync_all()?;
+        record_durable_sync_for_test();
         if advise_dontneed {
             advise_dontneed_file(&writer, 0, 0, Some(dst));
             advise_dontneed_file(&reader, 0, 0, Some(src));
@@ -2163,6 +2165,8 @@ pub struct SpringShipCatalog {
     max_inline_payload_bytes: usize,
     /// Counted uncompressed lengths of Leap 3 / EOSIO 2.0 entries (PRR-061).
     entry_len_cache: Arc<Mutex<EntryLenCache>>,
+    /// Lock-free incremental synced-prefix tracker for active `<stream>.log`.
+    active_prefix_evictor: ActivePrefixEvictor,
     /// Per-catalog bounded FIFO advising `POSIX_FADV_DONTNEED` on sealed segments past recency.
     page_cache_evictor: SealedSegmentEvictor,
     /// Test-only failpoint: the next append of this block number fails before writing.
@@ -2263,13 +2267,10 @@ impl SpringShipCatalog {
             }
         }
 
+        let active_prefix_evictor = ActivePrefixEvictor::new(config.page_cache, 0);
         let mut page_cache_evictor = SealedSegmentEvictor::new(config.page_cache);
         if !read_only {
-            page_cache_evictor.seed_existing(
-                sealed
-                    .iter()
-                    .map(|seg| vec![seg.log_path.clone(), seg.index_path.clone()]),
-            );
+            page_cache_evictor.seed_existing(sealed.iter().map(|seg| seg.log_path.clone()));
         }
 
         let mut catalog = Self {
@@ -2301,6 +2302,7 @@ impl SpringShipCatalog {
             index_rebuilt,
             max_inline_payload_bytes: config.max_inline_payload_bytes,
             entry_len_cache: Arc::new(Mutex::new(EntryLenCache::default())),
+            active_prefix_evictor,
             page_cache_evictor,
             #[cfg(test)]
             fail_append_at: None,
@@ -2578,13 +2580,23 @@ impl SpringShipCatalog {
         record_buf.extend_from_slice(&entry_start_offset.to_le_bytes());
 
         // Single buffered write to `.log`, optional sync_data, then 8B `.index` write.
+        let new_log_end = entry_start_offset + (total_entry_len as u64);
+        let active_log_path = self.dir.join(self.stream.active_log_filename());
         {
             let log_file = self.active_log_mut()?;
             log_file.seek(SeekFrom::Start(entry_start_offset))?;
             log_file.write_all(&record_buf)?;
             if sync {
                 log_file.sync_data()?;
+                record_durable_sync_for_test();
             }
+        }
+        if sync && let Some(log_file) = self.active_log.as_ref() {
+            self.active_prefix_evictor.advise_synced_prefix(
+                log_file,
+                new_log_end,
+                Some(&active_log_path),
+            );
         }
         self.commit_written_entry(block_num, entry_start_offset, total_entry_len as u64, sync)
     }
@@ -2656,6 +2668,7 @@ impl SpringShipCatalog {
             log_file.write_all(&entry_start_offset.to_le_bytes())?;
             if sync {
                 log_file.sync_data()?;
+                record_durable_sync_for_test();
             }
             Ok((uncompressed, payload_size))
         })();
@@ -2668,6 +2681,18 @@ impl SpringShipCatalog {
                 return Err(err);
             }
         };
+        if sync && let Some(log_file) = self.active_log.as_ref() {
+            let new_log_end = entry_start_offset
+                + (SPRING_LOG_HEADER_BYTES as u64)
+                + payload_size
+                + (SPRING_INDEX_ENTRY_BYTES as u64);
+            let active_log_path = self.dir.join(self.stream.active_log_filename());
+            self.active_prefix_evictor.advise_synced_prefix(
+                log_file,
+                new_log_end,
+                Some(&active_log_path),
+            );
+        }
         let entry_len =
             SPRING_LOG_HEADER_BYTES as u64 + payload_size + SPRING_ENTRY_TRAILER_BYTES as u64;
         self.commit_written_entry(block_num, entry_start_offset, entry_len, sync)?;
@@ -2881,6 +2906,13 @@ impl SpringShipCatalog {
     pub fn sync_all(&self) -> Result<(), SpringShipError> {
         if let Some(log) = self.active_log.as_ref() {
             log.sync_all()?;
+            record_durable_sync_for_test();
+            let active_log_path = self.dir.join(self.stream.active_log_filename());
+            self.active_prefix_evictor.advise_synced_prefix(
+                log,
+                self.active_log_bytes,
+                Some(&active_log_path),
+            );
         }
         if let Some(idx) = self.active_index.as_ref() {
             idx.sync_all()?;
@@ -3617,19 +3649,18 @@ impl SpringShipCatalog {
             "index",
         ));
         let advise_now = self.page_cache_evictor.advises_immediately();
+        let remaining_seal = self.active_prefix_evictor.remaining_range_for_seal();
 
         // Durable flush before closing handles.
         if let Some(log) = self.active_log.as_ref() {
             log.sync_all()?;
+            record_durable_sync_for_test();
             if advise_now {
-                advise_dontneed_file(log, 0, 0, Some(&dst_log_path));
+                advise_remaining_file(log, remaining_seal, Some(&dst_log_path));
             }
         }
         if let Some(idx) = self.active_index.as_ref() {
             idx.sync_all()?;
-            if advise_now {
-                advise_dontneed_file(idx, 0, 0, Some(&dst_index_path));
-            }
         }
 
         // CRITICAL (Windows): drop active handles BEFORE renaming.
@@ -3638,7 +3669,7 @@ impl SpringShipCatalog {
 
         // Crash-safe rename order: `.log` first, then `.index`.
         move_file_with_cross_fs_fallback(&active_log_path, &dst_log_path, advise_now)?;
-        move_file_with_cross_fs_fallback(&active_index_path, &dst_index_path, advise_now)?;
+        move_file_with_cross_fs_fallback(&active_index_path, &dst_index_path, false)?;
 
         // Open fresh empty active handles.
         let new_log = open_rw_file(&active_log_path)?;
@@ -3651,12 +3682,13 @@ impl SpringShipCatalog {
         self.active_log_bytes = 0;
         self.active_index_bytes = 0;
         self.active_fallback_offsets = None;
+        self.active_prefix_evictor.reset();
 
         self.sealed.push(SealedSegmentMeta {
             start_block: start,
             end_block: end,
             log_path: dst_log_path.clone(),
-            index_path: dst_index_path.clone(),
+            index_path: dst_index_path,
             log_bytes,
             index_bytes,
             is_pruned: false,
@@ -3665,7 +3697,7 @@ impl SpringShipCatalog {
         });
         if !advise_now {
             self.page_cache_evictor
-                .record_sealed_paths(vec![dst_log_path, dst_index_path]);
+                .record_sealed_file(dst_log_path, remaining_seal);
         }
         Ok(())
     }
@@ -3694,9 +3726,7 @@ impl SpringShipCatalog {
     }
 
     fn evict_sealed_segment(&mut self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
-        let was_warm = self
-            .page_cache_evictor
-            .remove_paths(&[seg.log_path.as_path(), seg.index_path.as_path()]);
+        let remaining_warm = self.page_cache_evictor.remove_path(&seg.log_path);
         {
             let mut pool = self
                 .fd_pool
@@ -3721,15 +3751,14 @@ impl SpringShipCatalog {
             let advise_archive = self.page_cache_evictor.is_enabled();
             let log_copied =
                 move_file_with_cross_fs_fallback(&seg.log_path, &dst_log, advise_archive)?;
-            if advise_archive && was_warm && !log_copied {
-                advise_dontneed_path(&dst_log);
+            if advise_archive
+                && !log_copied
+                && let Some(remaining) = remaining_warm
+            {
+                advise_remaining_path(&dst_log, remaining);
             }
             if seg.index_path.exists() {
-                let idx_copied =
-                    move_file_with_cross_fs_fallback(&seg.index_path, &dst_index, advise_archive)?;
-                if advise_archive && was_warm && !idx_copied {
-                    advise_dontneed_path(&dst_index);
-                }
+                let _ = move_file_with_cross_fs_fallback(&seg.index_path, &dst_index, false)?;
             }
         } else {
             remove_file_if_exists(&seg.log_path)?;
@@ -3740,8 +3769,7 @@ impl SpringShipCatalog {
     }
 
     fn evict_and_delete_sealed(&mut self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
-        self.page_cache_evictor
-            .remove_paths(&[seg.log_path.as_path(), seg.index_path.as_path()]);
+        let _ = self.page_cache_evictor.remove_path(&seg.log_path);
         {
             let mut pool = self
                 .fd_pool
@@ -3759,13 +3787,13 @@ impl SpringShipCatalog {
         &mut self,
         seg: SealedSegmentMeta,
     ) -> Result<(), SpringShipError> {
+        let _ = self.page_cache_evictor.remove_path(&seg.log_path);
         if seg.is_pruned {
             return Err(SpringShipError::ReadOnly(
                 "cannot un-rotate a pruned sealed segment into writable active log",
             ));
         }
-        self.page_cache_evictor
-            .remove_paths(&[seg.log_path.as_path(), seg.index_path.as_path()]);
+        self.active_prefix_evictor.reset();
         {
             let mut pool = self
                 .fd_pool
@@ -3815,6 +3843,7 @@ impl SpringShipCatalog {
         self.active_log_bytes = 0;
         self.active_index_bytes = 0;
         self.active_fallback_offsets = None;
+        self.active_prefix_evictor.reset();
         Ok(())
     }
 
@@ -3879,6 +3908,7 @@ impl SpringShipCatalog {
                 idx.sync_all()?;
             }
             self.active_log_bytes = new_last_end;
+            self.active_prefix_evictor.clamp_on_truncate(new_last_end);
         } else {
             // Non-monotonic Spring fork log fallback: resize `.index` only; dead fork bytes remain.
             let idx = self.active_index_mut()?;
@@ -9004,7 +9034,10 @@ mod prr061_reader_tests {
 
     #[test]
     fn spring_ship_page_cache_advice_respects_recency_window_and_cross_fs_copy() {
-        use crate::page_cache::{reset_advice_log_for_test, take_advice_log_for_test};
+        use crate::page_cache::{
+            PAGE_CACHE_ALIGN_BYTES, durable_sync_epoch_for_test, file_identity_of_path,
+            reset_advice_log_for_test, take_advice_log_for_test,
+        };
 
         let append_range = |cat: &mut SpringShipCatalog, start: u32, end: u32| {
             for bn in start..=end {
@@ -9016,7 +9049,24 @@ mod prr061_reader_tests {
             }
         };
 
-        // 1. N = 0: advises first sealed segment immediately; active log/index never advised.
+        // 0. Default config is disabled: zero advice calls.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 4,
+                ..SpringShipCatalogConfig::default()
+            };
+            assert!(!cfg.page_cache.evict_sealed_page_cache);
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::FinalityDataHistory, cfg)
+                    .unwrap();
+
+            reset_advice_log_for_test();
+            append_range(&mut cat, 1, 16);
+            assert!(take_advice_log_for_test().is_empty());
+        }
+
+        // 1. N = 0: advises first sealed segment data file immediately post-sync (tiny .index skipped).
         {
             let tmp = tempfile::tempdir().unwrap();
             let cfg = SpringShipCatalogConfig {
@@ -9032,22 +9082,15 @@ mod prr061_reader_tests {
             append_range(&mut cat, 1, 3);
             assert!(take_advice_log_for_test().is_empty());
 
+            let epoch_before = durable_sync_epoch_for_test();
             append_range(&mut cat, 4, 4);
-            let names: Vec<String> = take_advice_log_for_test()
-                .into_iter()
-                .map(|e| {
-                    e.path
-                        .unwrap()
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
+            let log = take_advice_log_for_test();
+            assert_eq!(log.len(), 1);
             assert_eq!(
-                names,
-                vec!["trace_history-1-4.log", "trace_history-1-4.index"]
+                log[0].file_id,
+                file_identity_of_path(&tmp.path().join("retained").join("trace_history-1-4.log"))
             );
+            assert!(log[0].sync_epoch > epoch_before);
         }
 
         // 2. N = 2: holds 2 newest sealed segments warm and advises seg 1 when seg 3 rotates.
@@ -9055,10 +9098,7 @@ mod prr061_reader_tests {
             let tmp = tempfile::tempdir().unwrap();
             let cfg = SpringShipCatalogConfig {
                 stride: 4,
-                page_cache: SealedPageCachePolicy {
-                    evict_sealed_page_cache: true,
-                    keep_recent_sealed_segments: 2,
-                },
+                page_cache: SealedPageCachePolicy::enabled(),
                 ..SpringShipCatalogConfig::default()
             };
             let mut cat =
@@ -9070,23 +9110,15 @@ mod prr061_reader_tests {
             assert!(take_advice_log_for_test().is_empty());
 
             append_range(&mut cat, 9, 12);
-            let names: Vec<String> = take_advice_log_for_test()
-                .into_iter()
-                .map(|e| {
-                    e.path
-                        .unwrap()
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
+            let log = take_advice_log_for_test();
+            assert_eq!(log.len(), 1);
             assert_eq!(
-                names,
-                vec![
-                    "chain_state_history-1-4.log",
-                    "chain_state_history-1-4.index"
-                ]
+                log[0].file_id,
+                file_identity_of_path(
+                    &tmp.path()
+                        .join("retained")
+                        .join("chain_state_history-1-4.log")
+                )
             );
 
             // Unrotate seg 3 via truncate_from: active files must never be advised.
@@ -9094,21 +9126,56 @@ mod prr061_reader_tests {
             assert!(take_advice_log_for_test().is_empty());
         }
 
-        // 3. Disabled: zero advice calls.
+        // 3. Active synced-prefix incremental advice + tail window + truncate clamp + bounded
+        //    rotation suffix on headerless Spring SHiP `.log`.
         {
             let tmp = tempfile::tempdir().unwrap();
             let cfg = SpringShipCatalogConfig {
-                stride: 4,
-                page_cache: SealedPageCachePolicy::disabled(),
+                stride: 10,
+                compression_level: 0, // stored uncompressed for predictable entry sizes
+                page_cache: SealedPageCachePolicy {
+                    evict_sealed_page_cache: true,
+                    keep_recent_sealed_segments: 0,
+                    keep_recent_page_cache_bytes: 8 * 1024,
+                },
                 ..SpringShipCatalogConfig::default()
             };
             let mut cat =
-                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::FinalityDataHistory, cfg)
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg)
                     .unwrap();
 
             reset_advice_log_for_test();
-            append_range(&mut cat, 1, 16);
+            let epoch_before = durable_sync_epoch_for_test();
+            // Unsynced appends (`sync = false`) must emit ZERO advice before `sync_all()`.
+            for bn in 1u32..=6 {
+                let mut bid_bytes = [bn as u8; 32];
+                bid_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let bid = Checksum256::from_bytes(bid_bytes);
+                cat.append_with_sync(bn, bid, &vec![bn as u8; 4 * 1024], false)
+                    .unwrap();
+            }
             assert!(take_advice_log_for_test().is_empty());
+
+            cat.sync_all().unwrap();
+            let active_log_path = tmp.path().join("trace_history.log");
+            let sync_log = take_advice_log_for_test();
+            assert_eq!(sync_log.len(), 1);
+            assert_eq!(sync_log[0].file_id, file_identity_of_path(&active_log_path));
+            assert_eq!(sync_log[0].offset, 0);
+            assert_eq!(sync_log[0].len % PAGE_CACHE_ALIGN_BYTES, 0);
+            assert!(sync_log[0].len >= 12 * 1024);
+            assert!(sync_log[0].sync_epoch > epoch_before);
+            let advised_end = sync_log[0].len;
+
+            // Truncate back to block 3 clamps `advised_end` cleanly without advising.
+            cat.truncate_from(3).unwrap();
+            assert!(take_advice_log_for_test().is_empty());
+            assert!(
+                cat.active_prefix_evictor
+                    .remaining_range_for_seal()
+                    .suffix_offset
+                    < advised_end
+            );
         }
 
         // 4. Cross-FS copy helper with advice enabled advises destination and source post-sync.
@@ -9117,13 +9184,17 @@ mod prr061_reader_tests {
             let src = tmp.path().join("trace_history-1-4.log");
             let dst = tmp.path().join("archive").join("trace_history-1-4.log");
             fs::write(&src, b"cross-fs-ship-archive").unwrap();
+            let src_id = file_identity_of_path(&src);
 
             reset_advice_log_for_test();
+            let epoch_before = durable_sync_epoch_for_test();
             move_file_cross_fs_copy_with_advice(&src, &dst, true).unwrap();
             let log = take_advice_log_for_test();
             assert_eq!(log.len(), 2);
-            assert_eq!(log[0].path.as_deref(), Some(dst.as_path()));
-            assert_eq!(log[1].path.as_deref(), Some(src.as_path()));
+            assert_eq!(log[0].file_id, file_identity_of_path(&dst));
+            assert_eq!(log[1].file_id, src_id);
+            assert!(log[0].sync_epoch > epoch_before);
+            assert!(log[1].sync_epoch > epoch_before);
         }
     }
 }
