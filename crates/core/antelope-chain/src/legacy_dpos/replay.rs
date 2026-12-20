@@ -591,12 +591,40 @@ impl LegacyReplayState {
         keep_speculative_writes: bool,
         pending_block: Option<&mut crate::SpeculativePendingBlockState>,
     ) -> Result<TransactionTrace, ChainError> {
+        self.push_transaction_speculative_classified(
+            state,
+            executor,
+            policy,
+            packed_trx,
+            pre_recovered,
+            opts,
+            keep_speculative_writes,
+            pending_block,
+        )
+        .map_err(crate::SpeculativeExecError::into_chain_error)
+    }
+
+    /// Classified variant of [`Self::push_transaction_speculative_with_pending`] returning
+    /// [`crate::SpeculativeExecError`] so pending-block rebuild distinguishes permanent rejections
+    /// from transient block-budget / deadline / cancel deferrals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_transaction_speculative_classified<B: FinalizedBackend>(
+        &self,
+        state: &mut ChainState<B>,
+        executor: &mut LegacyBlockExecutor,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+        keep_speculative_writes: bool,
+        pending_block: Option<&mut crate::SpeculativePendingBlockState>,
+    ) -> Result<TransactionTrace, crate::SpeculativeExecError> {
         let height = self.legacy.block_num().saturating_add(1);
         if self.is_ready_for_savanna() {
-            return Err(invalid(
+            return Err(crate::SpeculativeExecError::Permanent(invalid(
                 height,
                 "proper Savanna requires a completed legacy handoff",
-            ));
+            )));
         }
         verify_execution_head(state, self.legacy.block_num(), self.block_id())?;
         let global = state

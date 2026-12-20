@@ -958,7 +958,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if self.known(&id) {
             return Ok(false);
         }
-        self.abort_pending_speculative_block()?;
         let height = block.block_num();
         if self.refused.contains(&id) {
             return Err(Self::over_budget(height));
@@ -1037,7 +1036,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if self.known(&id) {
             return Ok(false);
         }
-        self.abort_pending_speculative_block()?;
         let height = block.block_num();
         ensure!(
             height > self.logged_transition,
@@ -1141,6 +1139,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 })?;
             context.precheck_block(block)?;
         }
+        // Abort any open speculative pending block only after stateless wire/budget/header
+        // checks succeed, immediately before mutating or switching `self.state`.
+        self.abort_pending_speculative_block()?;
         let old = rank(self.tip());
         self.failed = true;
         let mut joined = self.switch_to(parent)?;
@@ -1564,6 +1565,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     /// Enforces the exact undo-depth invariant after every run: `undo_depth == 1` iff a
     /// speculative pending block session is open, `0` otherwise; any other depth marks the
     /// follower failed and returns a fail-stop [`ChainError::LocalFault`].
+    #[cfg(test)]
     pub(super) fn push_transaction_speculative(
         &mut self,
         policy: &mut SpeculativeTrxPolicy,
@@ -1571,15 +1573,30 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
     ) -> std::result::Result<TransactionTrace, ChainError> {
+        self.push_transaction_speculative_classified(policy, packed_trx, pre_recovered, opts)
+            .map_err(antelope_chain::SpeculativeExecError::into_chain_error)
+    }
+
+    /// Classified variant of [`Self::push_transaction_speculative`] that distinguishes permanent
+    /// rejection from transient capacity/deadline deferral and node-local faults.
+    pub(super) fn push_transaction_speculative_classified(
+        &mut self,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> std::result::Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
         if self.failed {
-            return Err(ChainError::LocalFault {
-                block_num: self.head().block_num(),
-                component: "legacy_speculative_pending_block".to_owned(),
-                reason: "legacy follower requires restart after storage failure".into(),
-            });
+            return Err(antelope_chain::SpeculativeExecError::LocalFault(
+                ChainError::LocalFault {
+                    block_num: self.head().block_num(),
+                    component: "legacy_speculative_pending_block".to_owned(),
+                    reason: "legacy follower requires restart after storage failure".into(),
+                },
+            ));
         }
         let tip = self.path.back().expect("durable anchor");
-        let result = tip.push_transaction_speculative_with_pending(
+        let result = tip.push_transaction_speculative_classified(
             &mut self.state,
             &mut self.executor,
             policy,
@@ -1589,7 +1606,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             self.keep_speculative_writes,
             Some(&mut self.speculative_pending),
         );
-        self.verify_undo_depth_invariant()?;
+        if let Err(err) = self.verify_undo_depth_invariant() {
+            return Err(antelope_chain::SpeculativeExecError::LocalFault(err));
+        }
         result
     }
 
@@ -4292,27 +4311,43 @@ mod tests {
             run_dependent_pair_and_non_squashing(&mut busy, &mut policy)?;
         }
 
-        // 3. Shutdown flush + restart while a dependent pending pair is open on `busy`:
-        //    `flush()` must abort the pending block, leaving `undo_depth == 0`, and reopen
-        //    must match `quiet`'s canonical head and state digest 100%.
+        // 3. Abrupt crash-restart (NO `flush()`) while a dependent pending pair is open on
+        //    `busy` (`has_speculative_block() == true`, `undo_depth == 1`): dropping `busy`
+        //    unflushed MUST discard the in-memory pending writes, and reopening from disk MUST
+        //    recover the exact canonical head and state digest of `quiet` bit-for-bit.
         assert!(busy.has_speculative_block());
         assert_eq!(busy.state().undo_depth(), 1);
-        busy.flush()?;
-        assert!(!busy.has_speculative_block());
-        assert_eq!(busy.state().undo_depth(), 0);
+        assert!(busy.state().get_account(dave.as_u64())?.is_some());
+        assert!(busy.state().get_account(erin.as_u64())?.is_some());
         let expected_head = quiet.id();
         let expected_digest = state_digest(&quiet, scratch.path())?;
-        assert_eq!(state_digest(&busy, scratch.path())?, expected_digest);
         drop(busy);
 
-        let busy_restarted = busy_fixture.open()?;
+        let mut busy_restarted = busy_fixture.open()?;
         assert_eq!(busy_restarted.id(), expected_head);
+        assert!(!busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 0);
+        assert!(busy_restarted.state().get_account(dave.as_u64())?.is_none());
+        assert!(busy_restarted.state().get_account(erin.as_u64())?.is_none());
+        assert_eq!(
+            state_digest(&busy_restarted, scratch.path())?,
+            expected_digest,
+            "crash-restarted speculative follower must match quiet follower bit-for-bit"
+        );
+
+        // 4. Also verify graceful shutdown `flush()` aborts an open speculative pending block
+        //    cleanly (`undo_depth == 0`) and matches `quiet`'s state digest.
+        busy_restarted.set_keep_speculative_writes(true)?;
+        run_dependent_pair_and_non_squashing(&mut busy_restarted, &mut policy)?;
+        assert!(busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 1);
+        busy_restarted.flush()?;
         assert!(!busy_restarted.has_speculative_block());
         assert_eq!(busy_restarted.state().undo_depth(), 0);
         assert_eq!(
             state_digest(&busy_restarted, scratch.path())?,
             expected_digest,
-            "restarted speculative follower must match quiet follower bit-for-bit"
+            "gracefully flushed speculative follower must match quiet follower bit-for-bit"
         );
         Ok(())
     }

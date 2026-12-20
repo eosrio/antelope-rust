@@ -4963,18 +4963,20 @@ async fn issue_235_http_read_mode_speculative_dependent_trxs_pool_eviction_and_n
     );
 
     // Clear previous pending pool by advancing past the 30s expiration of tx1/tx2 (65 blocks = 32.5s),
-    // or simply use fresh accounts `shorty` (expires in 1s) and `keeper` (expires in 30s):
-    // First advance 65 blocks (32.5s) so earlier tx1/tx2 expire cleanly.
+    // then push `tx_keep` (`eosio` creates `keeper`, exp +30s) followed by `tx_short` (`keeper`
+    // creates `shorty`, exp +1s). Because `eosio` ONLY authorizes `tx_keep` (which survives),
+    // `eosio`'s subjective CPU bill MUST remain strictly identical (`used_after == used_before`)
+    // across the pending-block rebuild after `tx_short` expires!
     chain
         .advance(&[&head_node, &spec_node, &capped_node, &quiet_node], 65)
         .await?;
-    let tx_short = newaccount_by(&chain, "eosio", "shorty", 1)?;
     let tx_keep = newaccount_by(&chain, "eosio", "keeper", 30)?;
+    let tx_short = newaccount_by(&chain, "keeper", "shorty", 1)?;
     let (status, body) = post_chain_api(
         &client,
         &spec_base,
         "send_transaction",
-        packed_json(&tx_short)?,
+        packed_json(&tx_keep)?,
     )
     .await?;
     assert_eq!(status, 202, "{body}");
@@ -4982,7 +4984,7 @@ async fn issue_235_http_read_mode_speculative_dependent_trxs_pool_eviction_and_n
         &client,
         &spec_base,
         "send_transaction",
-        packed_json(&tx_keep)?,
+        packed_json(&tx_short)?,
     )
     .await?;
     assert_eq!(status, 202, "{body}");
@@ -5022,7 +5024,7 @@ async fn issue_235_http_read_mode_speculative_dependent_trxs_pool_eviction_and_n
         "dependent tx_dep must succeed after rebuild of tx_keep: {body}"
     );
 
-    // Expired predecessor `shorty` MUST NOT exist; surviving `keeper` & `kchild` MUST exist.
+    // Expired `shorty` MUST NOT exist; surviving `keeper` & `kchild` MUST exist.
     let (status, _) = post_chain_api(
         &client,
         &spec_base,
@@ -5030,10 +5032,7 @@ async fn issue_235_http_read_mode_speculative_dependent_trxs_pool_eviction_and_n
         serde_json::json!({ "account_name": "shorty" }),
     )
     .await?;
-    assert_ne!(
-        status, 200,
-        "expired predecessor shorty must not remain applied"
-    );
+    assert_ne!(status, 200, "expired shorty must not remain applied");
     let (status, _) = post_chain_api(
         &client,
         &spec_base,
@@ -5051,7 +5050,7 @@ async fn issue_235_http_read_mode_speculative_dependent_trxs_pool_eviction_and_n
     .await?;
     assert_eq!(status, 200, "dependent tx_dep must be applied");
 
-    // Subjective billing for `eosio` MUST NOT have increased (no double-charge on rebuild of tx_keep)!
+    // Subjective billing for `eosio` MUST be strictly identical (no double-charge on rebuild)!
     let (status, eosio_after) = post_chain_api(
         &client,
         &spec_base,
@@ -5063,8 +5062,8 @@ async fn issue_235_http_read_mode_speculative_dependent_trxs_pool_eviction_and_n
     let used_after = eosio_after["subjective_cpu_bill_limit"]["used"]
         .as_u64()
         .context("missing subjective_cpu_bill_limit.used after rebuild")?;
-    assert!(
-        used_after <= used_before,
+    assert_eq!(
+        used_after, used_before,
         "rebuilding tx_keep must NOT double-charge eosio subjective billing (before={used_before}, after={used_after})"
     );
 
@@ -5109,6 +5108,7 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         spec: antelope_primitives::ChainSpec,
         pool: PendingTrxPool,
         eviction_epoch: u64,
+        pending_priority: bool,
         halted: bool,
     }
 
@@ -5155,6 +5155,9 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
                     reason: e.to_string(),
                 })
         }
+        fn has_pending_writer_command(&self) -> bool {
+            self.pending_priority
+        }
         fn trx_time_limit_us(&self, read_only: bool) -> u64 {
             if read_only {
                 self.policy.read_only_max_transaction_time_us()
@@ -5162,13 +5165,13 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
                 self.policy.max_transaction_time_us()
             }
         }
-        fn execute_speculative(
+        fn execute_speculative_classified(
             &mut self,
             packed_trx: &PackedTransaction,
             pre_recovered: Option<&antelope_chain::PreRecoveredTx>,
             opts: &antelope_chain::SpeculativeTrxOptions,
-        ) -> std::result::Result<TransactionTrace, ChainError> {
-            self.follower.push_transaction_speculative(
+        ) -> std::result::Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+            self.follower.push_transaction_speculative_classified(
                 &mut self.policy,
                 packed_trx,
                 pre_recovered,
@@ -5231,47 +5234,50 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         spec: chain.spec.clone(),
         pool: PendingTrxPool::default(),
         eviction_epoch: 0,
+        pending_priority: false,
         halted: false,
     };
 
-    let newaccount_by = |creator: &str, new_acct: &str| -> Result<PackedTransaction> {
-        let creator_name = Name::from_str(creator)?;
-        let auth = antelope_chain::Authority {
-            threshold: 1,
-            keys: vec![antelope_primitives::KeyWeight {
-                key: chain.key.public_key(),
-                weight: 1,
-            }],
-            accounts: Vec::new(),
-            waits: Vec::new(),
+    let newaccount_by =
+        |head: &BlockHeader, creator: &str, new_acct: &str| -> Result<PackedTransaction> {
+            let creator_name = Name::from_str(creator)?;
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![antelope_primitives::KeyWeight {
+                    key: chain.key.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator_name.to_fc_bytes()?;
+            data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let act = antelope_primitives::Action {
+                account: Name::from_str("eosio")?,
+                name: Name::from_str("newaccount")?,
+                authorization: vec![antelope_primitives::PermissionLevel {
+                    actor: creator_name,
+                    permission: Name::from_str("active")?,
+                }],
+                data,
+            };
+            signed_trx(
+                chain.chain_id(),
+                &chain.spec.timing,
+                head,
+                &chain.key,
+                vec![act],
+                30,
+            )
         };
-        let mut data = creator_name.to_fc_bytes()?;
-        data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
-        data.extend(auth.to_fc_bytes()?);
-        data.extend(auth.to_fc_bytes()?);
-        let act = antelope_primitives::Action {
-            account: Name::from_str("eosio")?,
-            name: Name::from_str("newaccount")?,
-            authorization: vec![antelope_primitives::PermissionLevel {
-                actor: creator_name,
-                permission: Name::from_str("active")?,
-            }],
-            data,
-        };
-        signed_trx(
-            chain.chain_id(),
-            &chain.spec.timing,
-            host.follower.head(),
-            &chain.key,
-            vec![act],
-            30,
-        )
-    };
 
-    let tx_pred = newaccount_by("eosio", "dave")?;
+    let head0 = host.follower.head().clone();
+    let tx_pred = newaccount_by(&head0, "eosio", "dave")?;
     let tx_pred_id = tx_pred.unpack_transaction()?.id()?;
-    let tx_keep = newaccount_by("eosio", "keeper")?;
-    let tx_dep = newaccount_by("dave", "erin")?;
+    let tx_keep = newaccount_by(&head0, "eosio", "keeper")?;
+    let tx_dep = newaccount_by(&head0, "dave", "erin")?;
     let tx_ro = chain.read_only_trx(vec![antelope_primitives::Action {
         account: Name::from_str("eosio")?,
         name: Name::from_str("hello")?,
@@ -5286,7 +5292,8 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
     };
 
     let (_, queued1) = handle_push_trx_in_writer_with_options(&mut host, tx_pred, None, &api_opts)?;
-    let (_, queued2) = handle_push_trx_in_writer_with_options(&mut host, tx_keep, None, &api_opts)?;
+    let (_, queued2) =
+        handle_push_trx_in_writer_with_options(&mut host, tx_keep.clone(), None, &api_opts)?;
     let (_, queued3) = handle_push_trx_in_writer_with_options(&mut host, tx_dep, None, &api_opts)?;
     assert!(queued1 && queued2 && queued3);
     assert_eq!(host.pool.len(), 3);
@@ -5307,14 +5314,69 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
     // Evict predecessor `tx_pred` directly from `PendingTrxPool`.
     assert_eq!(host.pool.evict_permanent(&[tx_pred_id]), 1);
 
-    // Next writer call detects the pool eviction epoch change and rebuilds pending state cleanly.
+    // 1. Read-only calls NEVER trigger a pending-block rebuild; they only abort the stale
+    //    pending block (O(dirty_keys)) so evicted predecessor writes are never exposed.
     let (_, queued_ro) = handle_push_trx_in_writer_with_options(&mut host, tx_ro, None, &ro_opts)?;
     assert!(!queued_ro);
+    assert!(!host.halted);
+    assert!(
+        !host.follower.has_speculative_block(),
+        "read-only tx must abort stale pending block without triggering a rebuild"
+    );
+    assert_eq!(host.follower.state().undo_depth(), 0);
+    assert_eq!(
+        host.pool.len(),
+        2,
+        "read-only tx must not run rebuild or evict tx_dep yet"
+    );
+    assert!(
+        host.follower
+            .state()
+            .get_account(Name::from_str("dave")?.as_u64())?
+            .is_none(),
+        "evicted predecessor write must not remain applied"
+    );
+
+    // 2. Duplicate signed transaction returns immediately with Duration::ZERO and NEVER rebuilds.
+    let (dup_res, dup_elapsed) = push_trx_in_writer_timed(
+        &mut host,
+        tx_keep.clone(),
+        None,
+        false,
+        false,
+        None,
+        true,
+        |_| api_opts.clone(),
+    );
+    assert!(dup_res.is_err(), "duplicate tx_keep must be rejected");
+    assert_eq!(dup_elapsed, Duration::ZERO);
+    assert!(
+        !host.follower.has_speculative_block(),
+        "duplicate tx must not trigger pending-block rebuild"
+    );
+
+    // 3. When a priority consensus/lifecycle command is waiting, rebuild yields immediately.
+    host.pending_priority = true;
+    rebuild_pending_speculative_block(&mut host, None)?;
+    assert!(
+        !host.follower.has_speculative_block(),
+        "rebuild must yield immediately when a priority writer command is waiting"
+    );
+    assert_eq!(host.pool.len(), 2);
+    host.pending_priority = false;
+
+    // 4. Next genuine signed non-duplicate transaction (`keeper` creates `kchild`) triggers
+    //    rebuild: `tx_keep` is replayed (skipping subjective billing), `tx_dep` fails permanently
+    //    and is evicted, and `kchild` succeeds on top of rebuilt `keeper`!
+    let tx_trigger = newaccount_by(&head0, "keeper", "kchild")?;
+    let (_, queued_trig) =
+        handle_push_trx_in_writer_with_options(&mut host, tx_trigger, None, &api_opts)?;
+    assert!(queued_trig);
     assert!(!host.halted);
     assert!(host.follower.has_speculative_block());
     assert_eq!(host.follower.state().undo_depth(), 1);
 
-    // Evicted predecessor (`dave`) and its dependent (`erin`) MUST be gone; `keeper` MUST remain.
+    // Evicted predecessor (`dave`) and its dependent (`erin`) MUST be gone; `keeper` & `kchild` MUST exist.
     assert!(
         host.follower
             .state()
@@ -5336,7 +5398,18 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
             .is_some(),
         "surviving unrelated transaction must be cleanly rebuilt"
     );
-    assert_eq!(host.pool.len(), 1, "only surviving tx_keep remains in pool");
+    assert!(
+        host.follower
+            .state()
+            .get_account(Name::from_str("kchild")?.as_u64())?
+            .is_some(),
+        "new signed tx depending on rebuilt keeper must succeed"
+    );
+    assert_eq!(
+        host.pool.len(),
+        2,
+        "only surviving tx_keep + tx_trigger remain in pool (tx_dep evicted)"
+    );
 
     // Subjective billing for `eosio` MUST NOT double-charge on rebuild (exact equality!).
     let bill_after = host
@@ -5347,5 +5420,170 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         bill_after, bill_before,
         "rebuilding pending state after pool eviction must NOT double-charge subjective billing"
     );
+
+    // 5. Rebuild when queued transactions exceed 1 block's CPU cap: permanent failures ARE
+    //    evicted, while overflow transactions past the block cap are NOT evicted (Transient).
+    {
+        let tmp2 = tempfile::tempdir()?;
+        let mut chain2 = OwnChain::new()?;
+        let mut state2 = ChainState::open_mdbx(
+            tmp2.path().join("state"),
+            Default::default(),
+            antelope_state::ReversibleLimits::default(),
+        )?;
+        let genesis2 = resolve_legacy_spring_genesis(&chain2.genesis_json, &chain2.spec, None)?;
+        crate::genesis::seed_legacy_genesis_chain_state(&mut state2, &chain2.spec, &genesis2)?;
+        // Tighten block CPU limit so exactly 4 transactions (4 * 10_000 us <= 45_000 us) fit.
+        {
+            let mut blk = state2.open_block_session()?;
+            let mut gp = blk
+                .get_global_property()?
+                .context("missing global property")?;
+            gp.configuration.min_transaction_cpu_usage = 10_000;
+            gp.configuration.max_block_cpu_usage = 45_000;
+            blk.put_global_property(&gp)?;
+            let mut rc = blk
+                .get_resource_limits_config()?
+                .context("missing resource limits config")?;
+            rc.cpu_limit_parameters.max = 45_000;
+            rc.cpu_limit_parameters.target = 22_500;
+            blk.put_resource_limits_config(&rc)?;
+            let mut rls = blk
+                .get_resource_limits_state()?
+                .context("missing resource limits state")?;
+            rls.virtual_cpu_limit = 45_000;
+            blk.put_resource_limits_state(&rls)?;
+            blk.commit_block(1, genesis2.header.block_id()?)?;
+            state2.commit_irreversible_with_sync(1, true)?;
+        }
+        let replay2 = antelope_chain::legacy_dpos::LegacyReplayState::from_genesis(
+            chain2.spec.clone(),
+            genesis2.header.timestamp,
+            chain2.key.public_key(),
+        )?;
+        let mut executor2 = antelope_chain::exec::LegacyBlockExecutor::new(
+            ExecutionTier::Wasmi,
+            &antelope_wasm_frontend::WasmConfig::SPRING_DEFAULT,
+            None,
+        )?;
+        let block2 = chain2.block_with_receipts(1, &[], &[])?;
+        let _ = replay2.apply_block(&mut state2, &mut executor2, &block2)?;
+        state2.commit_irreversible_with_sync(block2.block_num(), true)?;
+        let forks2 = ForkDbStore::open(tmp2.path().join("fork_db.dat"))?;
+        let mut log2 = BlockLog::open(tmp2.path().join("blocks"))?;
+        let mut follower2 = LegacyFollower::open(
+            state2,
+            chain2.spec.clone(),
+            ExecutionTier::Wasmi,
+            None,
+            forks2,
+            &mut log2,
+            &mut |_, _, _| Ok(()),
+        )?;
+        follower2.set_keep_speculative_writes(true)?;
+
+        let mut host2 = LocalLegacyHost {
+            follower: follower2,
+            policy: antelope_chain::SpeculativeTrxPolicy::default(),
+            spec: chain2.spec.clone(),
+            pool: PendingTrxPool::default(),
+            eviction_epoch: 0,
+            pending_priority: false,
+            halted: false,
+        };
+        let make_tx2 = |creator: &str, new_acct: &str| -> Result<PackedTransaction> {
+            let creator_name = Name::from_str(creator)?;
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![antelope_primitives::KeyWeight {
+                    key: chain2.key.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator_name.to_fc_bytes()?;
+            data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let act = antelope_primitives::Action {
+                account: Name::from_str("eosio")?,
+                name: Name::from_str("newaccount")?,
+                authorization: vec![antelope_primitives::PermissionLevel {
+                    actor: creator_name,
+                    permission: Name::from_str("active")?,
+                }],
+                data,
+            };
+            signed_trx(
+                chain2.chain_id(),
+                &chain2.spec.timing,
+                host2.follower.head(),
+                &chain2.key,
+                vec![act],
+                30,
+            )
+        };
+        let now2 = host2.pool_now_sec();
+        let tx_f1 = make_tx2("eosio", "fill1")?;
+        let tx_bad = make_tx2("dave", "baddp")?; // missing creator `dave` -> permanent failure
+        let tx_bad_id = tx_bad.unpack_transaction()?.id()?;
+        let tx_f2 = make_tx2("eosio", "fill2")?;
+        let tx_f3 = make_tx2("eosio", "fill3")?;
+        let tx_f4 = make_tx2("eosio", "fill4")?;
+        let tx_ov5 = make_tx2("eosio", "ovfla")?;
+        let tx_ov5_id = tx_ov5.unpack_transaction()?.id()?;
+        let tx_ov6 = make_tx2("eosio", "ovflb")?;
+        let tx_ov6_id = tx_ov6.unpack_transaction()?.id()?;
+        for tx in [tx_f1, tx_bad, tx_f2, tx_f3, tx_f4, tx_ov5, tx_ov6] {
+            host2.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now2,
+            )?;
+        }
+        assert_eq!(host2.pool.len(), 7);
+
+        rebuild_pending_speculative_block(&mut host2, None)?;
+        assert!(!host2.halted);
+        assert!(host2.follower.has_speculative_block());
+        assert_eq!(host2.follower.state().undo_depth(), 1);
+        for ok_name in ["fill1", "fill2", "fill3", "fill4"] {
+            assert!(
+                host2
+                    .follower
+                    .state()
+                    .get_account(Name::from_str(ok_name)?.as_u64())?
+                    .is_some(),
+                "{ok_name} must be rebuilt in pending block"
+            );
+        }
+        assert!(
+            host2
+                .follower
+                .state()
+                .get_account(Name::from_str("ovfla")?.as_u64())?
+                .is_none(),
+            "overflow tx5 must not be applied once pending block CPU cap is reached"
+        );
+        assert!(
+            !host2.pool.contains_or_recent(&tx_bad_id),
+            "permanent-failing dependent tx_bad MUST be evicted on rebuild"
+        );
+        assert!(
+            host2.pool.contains_or_recent(&tx_ov5_id),
+            "transiently overflowing tx5 MUST stay queued in pool (NOT evicted)"
+        );
+        assert!(
+            host2.pool.contains_or_recent(&tx_ov6_id),
+            "tx6 queued after transient overflow MUST stay queued in pool (NOT evicted)"
+        );
+        assert_eq!(
+            host2.pool.len(),
+            6,
+            "6 valid txs stay queued; only tx_bad evicted"
+        );
+    }
     Ok(())
 }

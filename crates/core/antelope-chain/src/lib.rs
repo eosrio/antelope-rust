@@ -54,8 +54,8 @@ pub use exec::{
     BlockExecutionProfile, DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
     DEFAULT_SPECULATIVE_TRX_TIME_US, DetailedBlockOutcome, ExecutionTier,
     MAX_NATIVE_WASM_STACK_BYTES, ProduceBlockRequest, ProducedBlockOutcome,
-    RejectedMempoolTransaction, SavannaChainController, SpeculativePendingBlockState,
-    SpeculativeTrxOptions, SpeculativeTrxPolicy, WasmCacheStats,
+    RejectedMempoolTransaction, SavannaChainController, SpeculativeExecError,
+    SpeculativePendingBlockState, SpeculativeTrxOptions, SpeculativeTrxPolicy, WasmCacheStats,
     current_thread_stack_remaining_bytes, required_execution_thread_stack_bytes,
     verify_block_body_integrity,
 };

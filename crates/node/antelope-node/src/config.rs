@@ -447,11 +447,11 @@ pub struct HttpConfigSection {
     /// Rows `get_currency_balance` and `get_currency_stats` may scan in one request (default
     /// `100000`, must be `>= 1`; PRR-045). `get_accounts_by_authorizers` uses an index (PRR-044).
     pub max_scanned_rows: Option<u64>,
-    /// Where HTTP chain reads come from and whether non-producing nodes keep accepted pending
-    /// transaction writes applied: `"head"` (default, head state on the chain writer; rolls back
-    /// speculative runs), `"speculative"` (Spring `read-mode = speculative`: keeps accepted
-    /// pending writes applied for dependent transactions and serves HTTP reads from the pending
-    /// block), or `"irreversible"` (Spring `read-mode = irreversible` for API reads: finalized
+    /// Where HTTP chain reads come from and whether accepted pending transaction writes stay
+    /// applied: `"head"` (default, head state on the chain writer; rolls back speculative runs),
+    /// `"speculative"` (strictly opt-in Spring `read-mode = speculative`: keeps accepted pending
+    /// writes applied for dependent transactions and serves HTTP reads from the pending block), or
+    /// `"irreversible"` (Spring `read-mode = irreversible` for API reads: finalized
     /// state, off the chain writer; needs the mdbx or redb backend; PRR-045).
     pub read_mode: Option<crate::read_view::HttpReadMode>,
     /// Reads that may hold a pinned finalized snapshot at once in `irreversible` read mode

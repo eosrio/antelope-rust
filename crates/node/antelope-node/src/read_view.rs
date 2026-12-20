@@ -67,8 +67,8 @@ const BUDGET_CHECK_INTERVAL: u64 = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HttpReadMode {
-    /// Head state, read on the chain writer's API query lane (default; non-producing nodes roll
-    /// back every speculative transaction after execution).
+    /// Head state, read on the chain writer's API query lane (default; rolls back every
+    /// speculative transaction after execution).
     #[default]
     Head,
     /// Speculative pending-block state, read on the chain writer's API query lane (Spring

@@ -22,6 +22,9 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     mempool: PendingTrxPool,
     /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
     pending_block_eviction_epoch: u64,
+    /// Number of queued/stashed priority writer commands (blocks, votes, snapshots, shutdown)
+    /// waiting on the writer channel so speculative rebuilds yield promptly.
+    pending_priority_commands: Arc<AtomicUsize>,
     /// Local policy and limits of speculative execution (never read by block application).
     trx_policy: antelope_chain::SpeculativeTrxPolicy,
     critical_failure: Option<Arc<CriticalFailureSlot>>,
@@ -424,6 +427,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             spec: config.spec.clone(),
             mempool: PendingTrxPool::default(),
             pending_block_eviction_epoch: 0,
+            pending_priority_commands: Arc::new(AtomicUsize::new(0)),
             trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
             critical_failure: None,
             fatal: None,
@@ -457,8 +461,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         producer_cfg: &ProducerNodeConfig,
         contracts_console: bool,
         critical_failure: Arc<CriticalFailureSlot>,
+        pending_priority_commands: Arc<AtomicUsize>,
     ) -> Result<()> {
         self.critical_failure = Some(critical_failure);
+        self.pending_priority_commands = pending_priority_commands;
         self.mempool = PendingTrxPool::new(
             producer_cfg.max_mempool_trxs,
             producer_cfg.max_mempool_bytes,
@@ -940,6 +946,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
             })
     }
 
+    fn has_pending_writer_command(&self) -> bool {
+        self.pending_priority_commands.load(Ordering::Acquire) > 0
+    }
+
     fn trx_time_limit_us(&self, read_only: bool) -> u64 {
         if read_only {
             self.trx_policy.read_only_max_transaction_time_us()
@@ -948,13 +958,13 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
         }
     }
 
-    fn execute_speculative(
+    fn execute_speculative_classified(
         &mut self,
         packed_trx: &PackedTransaction,
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
-    ) -> Result<TransactionTrace, ChainError> {
-        let result = self.follower.push_transaction_speculative(
+    ) -> Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+        let result = self.follower.push_transaction_speculative_classified(
             &mut self.trx_policy,
             packed_trx,
             pre_recovered,

@@ -1800,11 +1800,11 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "ROWS")]
     pub http_max_scanned_rows: Option<u64>,
 
-    /// Where HTTP chain reads come from and whether non-producing nodes keep accepted pending
-    /// transaction writes applied: `head` (default, head state on the chain writer; rolls back
-    /// speculative writes), `speculative` (Spring `read-mode = speculative`: keeps accepted
-    /// pending writes applied for dependent transactions and serves HTTP reads from the pending
-    /// block), or `irreversible` (finalized state off the chain writer, as Spring's
+    /// Where HTTP chain reads come from and whether accepted pending transaction writes stay
+    /// applied: `head` (default, head state on the chain writer; rolls back speculative writes),
+    /// `speculative` (strictly opt-in Spring `read-mode = speculative`: keeps accepted pending
+    /// writes applied for dependent transactions and serves HTTP reads from the pending block), or
+    /// `irreversible` (finalized state off the chain writer, as Spring's
     /// `read-mode = irreversible` reports it; needs the mdbx or redb backend).
     #[arg(long, value_name = "MODE")]
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
