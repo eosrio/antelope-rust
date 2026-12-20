@@ -13893,10 +13893,10 @@ trait ApiQueryHost<B: FinalizedBackend>: SpeculativeTrxHost {
     fn timing(&self) -> TimingSpec {
         self.chain_spec().timing
     }
-    fn any_permission(&self) -> Name {
-        antelope_chain::SystemAccounts::from_identity(&self.chain_spec().identity).map_or_else(
-            |_| antelope_chain::SystemAccounts::eosio_default().any_permission,
-            |s| s.any_permission,
+    fn any_permission(&self) -> Result<Name, ChainError> {
+        Ok(
+            antelope_chain::SystemAccounts::from_identity(&self.chain_spec().identity)?
+                .any_permission,
         )
     }
     fn subjective_cpu_bill_for_account(&self, account: Name) -> u64;
@@ -13988,16 +13988,18 @@ fn run_api_job<B: FinalizedBackend, H: ApiQueryHost<B>>(
         WriterApiJob::GetAccountDetails { query, reply } => {
             let head = host.read_head();
             let timing = host.timing();
-            let any_permission = host.any_permission();
-            let subjective_used = host.subjective_cpu_bill_for_account(query.account);
-            let _ = reply.send(Ok(read_account_details_with_billing(
-                host.chain_state(),
-                &query,
-                head,
-                timing,
-                any_permission,
-                subjective_used,
-            )));
+            let result = host.any_permission().and_then(|any_permission| {
+                let subjective_used = host.subjective_cpu_bill_for_account(query.account);
+                read_account_details_with_billing(
+                    host.chain_state(),
+                    &query,
+                    head,
+                    timing,
+                    any_permission,
+                    subjective_used,
+                )
+            });
+            let _ = reply.send(Ok(result));
         }
         WriterApiJob::GetAbi { account, reply } => {
             let block_num = host.read_head().block_num;
@@ -33363,5 +33365,161 @@ mod issue_235_savanna_node_pool_tests {
             node.wait_stopped().await?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn api_query_host_any_permission_rejects_invalid_identity_without_fallback() {
+        struct StubApiQueryHost {
+            spec: ChainSpec,
+            state: ChainState<MemBackend>,
+            pool: PendingTrxPool,
+        }
+
+        impl SpeculativeTrxHost for StubApiQueryHost {
+            fn head_block_num(&self) -> u32 {
+                1
+            }
+            fn chain_id(&self) -> Checksum256 {
+                Checksum256::ZERO
+            }
+            fn chain_spec(&self) -> &ChainSpec {
+                &self.spec
+            }
+            fn pool_now_sec(&self) -> u32 {
+                0
+            }
+            fn trx_pool(&mut self) -> &mut PendingTrxPool {
+                &mut self.pool
+            }
+            fn keeps_speculative_writes(&self) -> bool {
+                false
+            }
+            fn has_speculative_block(&self) -> bool {
+                false
+            }
+            fn pending_block_eviction_epoch(&self) -> u64 {
+                0
+            }
+            fn set_pending_block_eviction_epoch(&mut self, _epoch: u64) {}
+            fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+                None
+            }
+            fn set_rebuild_backoff(&mut self, _key: Option<(u32, u64, usize)>) {}
+            fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
+                Ok(())
+            }
+            fn has_pending_writer_command(&self) -> bool {
+                false
+            }
+            fn trx_time_limit_us(&self, _read_only: bool) -> u64 {
+                30_000
+            }
+            fn execute_speculative_classified(
+                &mut self,
+                _packed_trx: &PackedTransaction,
+                _pre_recovered: Option<&PreRecoveredTx>,
+                _opts: &SpeculativeTrxOptions,
+            ) -> Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+            fn halt_on_local_fault(&mut self, _error: &ChainError) {}
+        }
+
+        impl ApiQueryHost<MemBackend> for StubApiQueryHost {
+            fn chain_state(&self) -> &ChainState<MemBackend> {
+                &self.state
+            }
+            fn read_head(&self) -> AccountReadHead {
+                AccountReadHead {
+                    block_num: 1,
+                    slot: BlockSlot::new(1),
+                    time_us: 0,
+                }
+            }
+            fn subjective_cpu_bill_for_account(&self, _account: Name) -> u64 {
+                0
+            }
+            fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+            fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+            fn get_required_keys(
+                &self,
+                _trx: &Transaction,
+                _available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ChainError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+        }
+
+        let make_host = |system_account: Name, system_account_prefix: &str| {
+            let spec = ChainSpec {
+                network: antelope_primitives::NetworkSpec {
+                    name: "unit-test-chain".to_owned(),
+                    chain_id: Checksum256::from_bytes([0x11; 32]),
+                },
+                timing: TimingSpec::ANTELOPE_500MS,
+                identity: antelope_primitives::IdentitySpec {
+                    system_account,
+                    system_account_prefix: system_account_prefix.to_owned(),
+                    default_key_prefix: "EOS".to_owned(),
+                },
+                extensions: antelope_primitives::ForkExtensions::default(),
+            };
+            StubApiQueryHost {
+                spec,
+                state: ChainState::new_in_memory(antelope_state::ReversibleLimits::default()),
+                pool: PendingTrxPool::default(),
+            }
+        };
+
+        let default_host = make_host(Name::from_str("eosio").unwrap(), "eosio.");
+        assert_eq!(
+            default_host.any_permission().unwrap(),
+            Name::from_str("eosio.any").unwrap()
+        );
+
+        let custom_host = make_host(Name::from_str("sysacc").unwrap(), "sysacc.");
+        assert_eq!(
+            custom_host.any_permission().unwrap(),
+            Name::from_str("sysacc.any").unwrap()
+        );
+
+        let conflicting_host = make_host(Name::from_str("eosio").unwrap(), "other.");
+        assert!(
+            matches!(conflicting_host.any_permission(), Err(ChainError::Spec(_))),
+            "conflicting system_account_prefix must return ChainError::Spec instead of falling back to eosio.any"
+        );
+
+        let mut invalid_host = make_host(Name::from_raw(0), "eosio.");
+        assert!(
+            matches!(invalid_host.any_permission(), Err(ChainError::Spec(_))),
+            "empty system_account must return ChainError::Spec instead of falling back to eosio.any"
+        );
+
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let envelope = ApiEnvelope {
+            job: WriterApiJob::GetAccountDetails {
+                query: AccountDetailsQuery {
+                    account: Name::from_str("alice").unwrap(),
+                    expected_core_symbol: None,
+                },
+                reply: reply_tx,
+            },
+            enqueued: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        run_api_job(&mut invalid_host, envelope, None);
+        let response = reply_rx
+            .try_recv()
+            .expect("GetAccountDetails job must send a reply")
+            .expect("job should not be skipped");
+        assert!(
+            matches!(response, Err(ChainError::Spec(_))),
+            "GetAccountDetails must propagate ChainError::Spec on invalid chain identity, got {response:?}"
+        );
     }
 }

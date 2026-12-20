@@ -573,8 +573,6 @@ pub(crate) struct TransactionHostContext<'a> {
     pub(crate) max_transaction_delay_sec: u32,
     pub(crate) contracts_console: bool,
     pub(crate) is_speculative_block: bool,
-    pub(crate) execution_deadline: Option<std::time::Instant>,
-    pub(crate) cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     pub(crate) cached_num_supported_key_types: Option<u32>,
     pub(crate) ed25519_verify_enabled: bool,
     pub(crate) custom_intrinsics: &'a [String],
@@ -1015,22 +1013,6 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
-    /// Attaches an absolute per-transaction execution deadline checked by `checktime` and
-    /// long-running host intrinsics like interruptible `mod_exp` (`PRR-012` / `PRR-039` / `PRR-040`).
-    #[must_use]
-    pub const fn with_execution_deadline(mut self, deadline: std::time::Instant) -> Self {
-        self.tx.execution_deadline = Some(deadline);
-        self
-    }
-
-    /// Attaches an optional cooperative cancellation flag checked alongside `execution_deadline`
-    /// in [`HostBackend::check_deadline`] (`PRR-012`).
-    #[must_use]
-    pub const fn with_cancel_flag(mut self, cancel: &'a std::sync::atomic::AtomicBool) -> Self {
-        self.tx.cancel_flag = Some(cancel);
-        self
-    }
-
     /// Attaches a mutable reference to the enclosing transaction's [`crate::exec::TxDeadline`] so
     /// both `check_deadline` and [`HostBackend::pause_billing_for`] observe and update the same
     /// pause-adjusted deadline in place.
@@ -1311,8 +1293,6 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 max_transaction_delay_sec: params.max_transaction_delay_sec,
                 contracts_console: params.contracts_console,
                 is_speculative_block: params.is_speculative_block,
-                execution_deadline: None,
-                cancel_flag: None,
                 cached_num_supported_key_types: None,
                 ed25519_verify_enabled: false,
                 custom_intrinsics: &[],
@@ -1664,20 +1644,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {
-        if let Some(tx_deadline) = self.tx_deadline.as_deref() {
-            return if tx_deadline.is_expired() {
-                Err(antelope_wasm_engine::TrapKind::DeadlineExceeded)
-            } else {
-                Ok(())
-            };
-        }
-        if let Some(cancel) = self.tx.cancel_flag
-            && cancel.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
-        }
-        if let Some(deadline) = self.tx.execution_deadline
-            && std::time::Instant::now() >= deadline
+        if let Some(tx_deadline) = self.tx_deadline.as_deref()
+            && tx_deadline.is_expired()
         {
             return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
         }

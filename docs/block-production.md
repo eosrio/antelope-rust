@@ -87,6 +87,33 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 ```
 
+### Linux Host CPU Frequency Governor & Deep C-State Latency
+
+Block producers often run at a low average duty cycle between scheduled rounds and between blocks. Under power-saving frequency scaling (`powersave`, `ondemand`, or `schedutil`) and deep processor sleep states (such as `C6`), idle cores drop to low clock frequencies and enter deep sleep between slots; waking a core for a scheduled block, inbound peer block, or finalizer vote can introduce sporadic multi-millisecond scheduling and execution spikes that cut into the per-block budget (`produce_block_offset_ms`) and add vote jitter.
+
+On dedicated Linux producer hosts, lock the CPU frequency governor to `performance` and cap deep C-states:
+
+```bash
+# Lock all cores to the performance frequency governor (persist via cpupower/systemd):
+sudo cpupower frequency-set -g performance
+
+# Inspect idle states and disable deep C-states with exit latency above 10 us at runtime:
+cpupower idle-info
+sudo cpupower idle-set -D 10
+```
+
+To cap deep C-states persistently across reboots, add kernel boot parameters in GRUB (`GRUB_CMDLINE_LINUX_DEFAULT`) and regenerate the boot configuration:
+
+```text
+# Intel CPUs (limits both intel_idle and ACPI C-states to C1):
+intel_idle.max_cstate=1 processor.max_cstate=1
+
+# AMD / ACPI-idle CPUs:
+processor.max_cstate=1
+```
+
+Capping C-states increases idle power consumption and can reduce single-core boost headroom on some processors; verify cooling and monitor `antelope_produced_block_lead_ms` and `antelope_produced_blocks_past_deadline_total` before and after tuning.
+
 ## 3. Savanna Finalizer Safety (`SB-04`), Live-Only Guard & Async Finalizer Worker
 
 Savanna finality requires strict equivocation prevention: a finalizer must never cast conflicting votes across restarts or forks.
