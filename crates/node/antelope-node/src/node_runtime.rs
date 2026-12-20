@@ -4813,6 +4813,10 @@ pub struct NodeRuntimeHandle {
     /// provider and its block log lock) until the chain writer and its finalizer worker drop
     /// their vote senders, so [`Self::wait_stopped`] awaits it after joining the writer.
     local_vote_gossip_task: Option<JoinHandle<()>>,
+    /// Test-only switch to suppress periodic production-loop ticks without pausing the producer
+    /// or disabling `production_loop_enabled` on the writer.
+    #[cfg(test)]
+    suppress_production_ticks: Arc<AtomicBool>,
     vote_workers: VoteWorkers,
 }
 
@@ -5520,6 +5524,12 @@ impl NodeRuntimeHandle {
     }
 
     /// Test-only probe inspecting speculative pending-block and production-window state.
+    #[cfg(test)]
+    pub(crate) fn set_suppress_production_ticks_for_test(&self, suppress: bool) {
+        self.suppress_production_ticks
+            .store(suppress, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) async fn speculative_state_probe_for_test(
         &self,
@@ -8881,6 +8891,8 @@ impl NodeRuntime {
         }
 
         // 5. Spawn scheduled wall-clock Savanna block production loop when producers configured.
+        #[cfg(test)]
+        let suppress_production_ticks = Arc::new(AtomicBool::new(false));
         if !producer_cfg.producer_names.is_empty() && producer_cfg.enable_production_loop {
             let prod_writer = writer_client.clone();
             let prod_gossip = gossip.clone();
@@ -8888,6 +8900,8 @@ impl NodeRuntime {
             let prod_timing = config.spec.timing;
             let prod_clock = Arc::clone(&producer_cfg.wall_clock);
             let mut prod_shutdown = shutdown_rx.clone();
+            #[cfg(test)]
+            let prod_suppress_ticks = Arc::clone(&suppress_production_ticks);
             // Poll at `block_interval / 40` (5 ms on 200 ms Alcor, 12 ms on 500 ms chains)
             // so blocks start close to their Spring start times (PRR-043); a late start only
             // shrinks the block, because its deadline stays anchored to the round.
@@ -8909,6 +8923,10 @@ impl NodeRuntime {
                             }
                         }
                         _ = ticker.tick() => {
+                            #[cfg(test)]
+                            if prod_suppress_ticks.load(Ordering::SeqCst) {
+                                continue;
+                            }
                             match prod_writer.produce_block(None).await {
                                 Ok(Some(produced)) => {
                                     idle_flush_counter = 0;
@@ -9088,6 +9106,8 @@ impl NodeRuntime {
             l1_cache_stats,
             finalizer_worker: startup.finalizer_worker,
             local_vote_gossip_task: local_vote_gossip_task.into_inner(),
+            #[cfg(test)]
+            suppress_production_ticks,
             vote_workers,
         })
     }
@@ -37264,6 +37284,10 @@ mod speculative_production_window_tests {
             },
         )
         .await?;
+        // Suppress periodic background ticks on `prod_default` while keeping
+        // `production_loop_enabled = true` and `paused = false` on the writer, so step 1
+        // deterministically executes `defdue` while slot 1002 is already due and unproduced.
+        prod_default.set_suppress_production_ticks_for_test(true);
 
         let prod = NodeRuntime::start_with_producer(
             make_runtime_cfg(tmp.path().join("push-inflight"), &fx, true),
@@ -37325,72 +37349,56 @@ mod speculative_production_window_tests {
         let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
         let head101 = prod.head_state().await?;
 
-        // 1. Default-config producer (`speculative_pending_writes = false`): even when its
-        //    production slot 1002 is already due (`now_us >= start_1002_us`), an incoming push is
-        //    accepted and queued (`202`), never shed by a pushed-tx production cutoff.
-        let (hold_entered_tx, hold_entered_rx) = oneshot::channel::<()>();
-        let (hold_release_tx, hold_release_rx) = std_mpsc::channel::<()>();
-        prod_default
-            .writer
-            .send_cmd_async(WriterCommand::BlockForTest {
-                entered: hold_entered_tx,
-                release: hold_release_rx,
-            })
-            .await?;
-        hold_entered_rx.await?;
+        // 1. Default-config producer (`speculative_pending_writes = false`,
+        //    `production_loop_enabled = true`, unpaused): even when its production slot 1002 is
+        //    already due (`now_us >= start_1002_us`) and STILL unproduced (`head_block_num ==
+        //    101`, `head_slot == 1001`), an incoming push is accepted and queued (`202`), never
+        //    shed by a pushed-tx production cutoff, and then lands in block #102.
         clock_default_us.store(start_1002_us + 50_000, Ordering::SeqCst);
+        let head_def_before = prod_default.head_state().await?;
+        assert_eq!(head_def_before.block_num, 101);
+        assert_eq!(head_def_before.slot, BlockSlot::new(1_001));
         let default_due_tx = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "defdue", 120)?;
-        let default_push_task = {
-            let client = client.clone();
-            let base = default_base.clone();
-            let payload = packed_json(&default_due_tx)?;
-            tokio::spawn(async move {
-                post_chain_api(&client, &base, "send_transaction", payload).await
-            })
-        };
-        drop(hold_release_tx);
-        let (def_status, def_body) = default_push_task.await??;
+        let (def_status, def_body) = post_chain_api(
+            &client,
+            &default_base,
+            "send_transaction",
+            packed_json(&default_due_tx)?,
+        )
+        .await?;
         assert_eq!(
             def_status, 202,
             "default-config producer must accept and queue push when slot is already due: {def_body}"
         );
-        let started_def = Instant::now();
-        loop {
-            if prod_default.head_state().await?.slot >= slot_1002 {
-                break;
-            }
-            assert!(
-                started_def.elapsed() < Duration::from_secs(2),
-                "timed out waiting for default producer slot 1002"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // If `default_due_tx` landed right after slot 1002 produced, confirm it is queued in
-        // `PendingTrxPool` by producing slot 1003 and checking `defdue` exists canonically.
-        let (s_def_acct, _) = post_chain_api(
+        // Confirm slot 1002 was STILL unproduced when `defdue` executed (zero race with
+        // background production and no fallback to slot 1003).
+        let head_def_after_push = prod_default.head_state().await?;
+        assert_eq!(
+            head_def_after_push.block_num, 101,
+            "slot 1002 must still be unproduced immediately after defdue returns 202"
+        );
+        assert_eq!(head_def_after_push.slot, BlockSlot::new(1_001));
+        let blk102_def = prod_default
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("default producer slot 1002")?;
+        assert_eq!(blk102_def.detailed.outcome.block_num, 102);
+        assert_eq!(
+            blk102_def.signed_block.transactions.len(),
+            1,
+            "defdue must be canonically included in block #102"
+        );
+        let (s_def_acct, def_acct_body) = post_chain_api(
             &client,
             &default_base,
             "get_account",
             serde_json::json!({ "account_name": "defdue" }),
         )
         .await?;
-        if s_def_acct != 200 {
-            let _ = prod_default
-                .produce_block_for_slot(Some(BlockSlot::new(1_003)))
-                .await?
-                .context("default producer slot 1003")?;
-            let (s_def_after, def_after_body) = post_chain_api(
-                &client,
-                &default_base,
-                "get_account",
-                serde_json::json!({ "account_name": "defdue" }),
-            )
-            .await?;
-            assert_eq!(
-                s_def_after, 200,
-                "default-config due-slot push must have been queued and included: {def_after_body}"
-            );
-        }
+        assert_eq!(
+            s_def_acct, 200,
+            "defdue must exist canonically after block #102: {def_acct_body}"
+        );
         let def_probe = prod_default.speculative_state_probe_for_test().await?;
         assert!(!def_probe.has_speculative_block);
         assert_eq!(def_probe.undo_depth, 0);
