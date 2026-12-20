@@ -130,7 +130,7 @@ use crate::query::{
 use crate::ship::{BlockFinalityData, ShipBlockDeltas, ShipTraceExtras};
 use crate::ship_registry::ShipTableRegistry;
 use crate::state_adapter::{
-    ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
+    ACCOUNT_FLAG_PRIVILEGED, ResourceBillingError, StatePermissionLookup, add_pending_ram_usage,
     add_transaction_resource_usage_with_limits, apply_protocol_feature_activations_checked,
     compute_account_cpu_limit_with_row, compute_account_cpu_limit_with_row_and_greylist_limit,
     compute_account_net_limit_with_row, compute_account_net_limit_with_row_and_greylist_limit,
@@ -1703,6 +1703,115 @@ pub struct SpeculativeTrxOptions {
     /// Origin lane for Spring subjective billing (`Api` by default; `P2p` for P2P gossip).
     /// Ignored when `read_only == true` or `dry_run == true`.
     pub subjective_billing_lane: SubjectiveBillingLane,
+    /// When `true`, skips charging `SubjectiveBillingEngine` (and excludes this transaction's own
+    /// prior pending bill from its CPU check). Used when rebuilding an open speculative pending
+    /// block from already-billed mempool transactions after an eviction, expiry, block, or fork
+    /// switch so no transaction is ever billed twice.
+    pub skip_subjective_billing: bool,
+    /// When `true`, runs full signed validation (signature/auth verification, filter lists,
+    /// greylist, subjective billing) against current state while ignoring accumulated pending
+    /// block CPU/NET usage and always rolling back its writes (leaving any open speculative
+    /// pending block intact). Used when a newly pushed valid transaction encounters an already
+    /// full speculative pending block so it can still be validated, queued, and relayed.
+    pub rollback_only_ignore_pending_block: bool,
+}
+
+/// Classified failure from speculative transaction execution, distinguishing permanent
+/// deterministic rejections, full speculative pending-block capacity deferrals, per-transaction
+/// transient deferrals, and fatal node-local faults.
+#[derive(Debug)]
+pub enum SpeculativeExecError {
+    /// Deterministic transaction/auth/resource-limit rejection.
+    Permanent(ChainError),
+    /// Opt-in speculative pending block CPU or NET budget is full (not a failure of the
+    /// transaction itself): zero subjective failure billing, stops FIFO pending-block rebuild
+    /// without evicting queued transactions, and lets new pushes fall back to rolled-back
+    /// validation so valid transactions still queue and relay.
+    BlockBudgetExhausted(ChainError),
+    /// Per-transaction transient deferral (subjective cap/throttle, hard deadline, cancellation,
+    /// or non-deterministic runtime/storage error): zero subjective failure billing and never
+    /// evicts queued transactions on rebuild.
+    Transient(ChainError),
+    /// Unrecoverable node-local fault (must fail-stop the writer).
+    LocalFault(ChainError),
+}
+
+impl SpeculativeExecError {
+    /// Unwraps the underlying [`ChainError`].
+    #[must_use]
+    pub fn into_chain_error(self) -> ChainError {
+        match self {
+            Self::Permanent(e)
+            | Self::BlockBudgetExhausted(e)
+            | Self::Transient(e)
+            | Self::LocalFault(e) => e,
+        }
+    }
+
+    /// Returns `true` iff this failure is due to the speculative pending block CPU/NET budget
+    /// being exhausted.
+    #[must_use]
+    pub const fn is_block_budget_exhausted(&self) -> bool {
+        matches!(self, Self::BlockBudgetExhausted(_))
+    }
+
+    /// Returns `true` iff this failure is transient (must not evict from the pending pool).
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::BlockBudgetExhausted(_) | Self::Transient(_))
+    }
+
+    /// Returns `true` iff this failure is a deterministic permanent rejection.
+    #[must_use]
+    pub const fn is_permanent(&self) -> bool {
+        matches!(self, Self::Permanent(_))
+    }
+
+    /// Returns `true` iff this failure is a node-stopping local fault.
+    #[must_use]
+    pub const fn is_local_fault(&self) -> bool {
+        matches!(self, Self::LocalFault(_))
+    }
+}
+
+impl From<ChainError> for SpeculativeExecError {
+    fn from(err: ChainError) -> Self {
+        match err {
+            ChainError::LocalFault { .. } => Self::LocalFault(err),
+            ChainError::State(_) | ChainError::Spec(_) => Self::Transient(err),
+            other => Self::Permanent(other),
+        }
+    }
+}
+
+impl From<antelope_state::StateError> for SpeculativeExecError {
+    fn from(err: antelope_state::StateError) -> Self {
+        Self::Transient(ChainError::from(err))
+    }
+}
+
+/// Per-owner tracking state for the currently open speculative pending block session
+/// (`UndoLevel::Block` at depth 1 in [`ChainState`]).
+///
+/// Cleared atomically whenever the single abort function aborts the pending speculative block.
+#[derive(Debug, Default)]
+pub struct SpeculativePendingBlockState {
+    /// Per-account pending subjective CPU (µs) of transactions already squashed into the open
+    /// speculative block (and therefore already reflected in `ResourceUsageRow` inside
+    /// [`ChainState`]), so subsequent transactions in the same speculative block do not
+    /// double-count that CPU against both `ResourceUsageRow` and `SubjectiveBillingEngine`.
+    included_pending_us: BTreeMap<Name, u64>,
+    /// Block-scoped `set_resource_limits` updates from transactions squashed into the open
+    /// speculative block.
+    pending_limits: BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
+}
+
+impl SpeculativePendingBlockState {
+    /// Clears all pending-block tracking state (called atomically on speculative block abort).
+    pub fn clear(&mut self) {
+        self.included_pending_us.clear();
+        self.pending_limits.clear();
+    }
 }
 
 /// Complete output of producing, signing, and committing one Proper Savanna Block.
@@ -2019,7 +2128,9 @@ impl LegacyBlockExecutor {
         packed_trx: &PackedTransaction,
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
-    ) -> Result<TransactionTrace, ChainError> {
+        keep_speculative_writes: bool,
+        pending_block: Option<&mut SpeculativePendingBlockState>,
+    ) -> Result<TransactionTrace, SpeculativeExecError> {
         let block_num = head.block_num().saturating_add(1);
         self.wasm_cache
             .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
@@ -2052,6 +2163,8 @@ impl LegacyBlockExecutor {
             resource_greylist: &policy.resource_greylist,
             subjective_billing: &mut policy.subjective_billing,
             wasm_cache: &mut self.wasm_cache,
+            keep_speculative_writes,
+            pending_block,
         }
         .run(state, packed_trx, pre_recovered, opts)
     }
@@ -2552,7 +2665,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     }
                     Err(TxExecError::LocalFault(e))
                     | Err(TxExecError::NonDeterministic(e))
-                    | Err(TxExecError::TransientBudget(e)) => {
+                    | Err(TxExecError::TransientBudget(e))
+                    | Err(TxExecError::SpeculativeBlockFull(e)) => {
                         return Err(e);
                     }
                     Err(TxExecError::Permanent(exec_err)) => {
@@ -2707,7 +2821,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                 }
                                 Err(TxExecError::LocalFault(e))
                                 | Err(TxExecError::NonDeterministic(e))
-                                | Err(TxExecError::TransientBudget(e)) => {
+                                | Err(TxExecError::TransientBudget(e))
+                                | Err(TxExecError::SpeculativeBlockFull(e)) => {
                                     return Err(e);
                                 }
                                 Err(TxExecError::Permanent(onerror_err)) => {
@@ -2899,6 +3014,13 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     /// Local-policy Spring subjective CPU billing engine with SB-08 auth guard
     /// (speculative admission & local block production ONLY).
     subjective_billing: SubjectiveBillingEngine,
+    /// When `true` (strictly opt-in `[http] read_mode = "speculative"`), accepted signed
+    /// non-dry-run speculative transactions squash into one controller-owned pending speculative
+    /// block session (`undo_depth == 1`) until [`Self::abort_pending_speculative_block`] runs.
+    /// Defaults to `false` (`head` mode: every speculative run is rolled back).
+    keep_speculative_writes: bool,
+    /// Tracking state for the currently open speculative pending block session.
+    speculative_pending: SpeculativePendingBlockState,
 }
 
 impl<B: FinalizedBackend> SavannaChainController<B> {
@@ -3120,6 +3242,17 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         allow_implicit_snapshot_features: bool,
         feature_registry: Arc<ProtocolFeatureRegistry>,
     ) -> Result<Self, ChainError> {
+        if state.has_speculative_block() || state.undo_depth() != 0 {
+            return Err(ChainError::LocalFault {
+                block_num: header_state.block_num(),
+                component: "speculative_pending_block".to_owned(),
+                reason: format!(
+                    "cannot initialize SavannaChainController with open undo sessions (has_speculative_block={}, undo_depth={})",
+                    state.has_speculative_block(),
+                    state.undo_depth()
+                ),
+            });
+        }
         let system_accounts = SystemAccounts::from_identity(&spec.identity)?;
         let gp = state.get_global_property()?;
         let chain_id = gp
@@ -3209,6 +3342,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             filter_lists: TransactionFilterLists::default(),
             resource_greylist: ResourceGreylist::default(),
             subjective_billing: SubjectiveBillingEngine::default(),
+            keep_speculative_writes: false,
+            speculative_pending: SpeculativePendingBlockState::default(),
         })
     }
 
@@ -3467,9 +3602,86 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Pops the current reversible head block atomically across `ChainState`,
     /// `SavannaBlockHeaderState`, `SavannaValidState`, and `FeatureSet`.
     ///
+    /// Returns `true` iff accepted signed non-dry-run speculative transactions squash into a
+    /// pending speculative block session (Spring `read-mode = speculative` or producing mode).
+    #[must_use]
+    pub const fn keeps_speculative_writes(&self) -> bool {
+        self.keep_speculative_writes
+    }
+
+    /// Enables or disables keeping speculative transaction writes in a pending block session.
+    ///
+    /// Disabling while a pending speculative block is open aborts it immediately via
+    /// [`Self::abort_pending_speculative_block`].
+    pub fn set_keep_speculative_writes(&mut self, enabled: bool) -> Result<(), ChainError> {
+        self.keep_speculative_writes = enabled;
+        if !enabled && self.state.has_speculative_block() {
+            self.abort_pending_speculative_block()?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff a speculative pending block session (`undo_depth == 1`) is currently open.
+    #[must_use]
+    pub const fn has_speculative_block(&self) -> bool {
+        self.state.has_speculative_block()
+    }
+
+    /// Enforces the exact undo-depth invariant on this controller's [`ChainState`]:
+    /// `undo_depth == 1` iff `state.has_speculative_block()` is `true`, and `undo_depth == 0`
+    /// otherwise. Any other depth is a fatal local fault.
+    pub fn verify_undo_depth_invariant(&self) -> Result<(), ChainError> {
+        let has_spec = self.state.has_speculative_block();
+        let expected = usize::from(has_spec);
+        let actual = self.state.undo_depth();
+        if actual != expected {
+            return Err(ChainError::LocalFault {
+                block_num: self.header_state.block_num(),
+                component: "speculative_pending_block".to_owned(),
+                reason: format!(
+                    "undo-depth invariant violated on SavannaChainController: expected {expected} (has_speculative_block={has_spec}), found {actual}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Single canonical abort entry point for any open speculative pending block session on this
+    /// controller.
+    ///
+    /// Clears pending-block tracking metadata, rolls back the pending [`UndoLevel::Block`] undo
+    /// session on `self.state`, and verifies exact post-abort `undo_depth == 0` (fail-stopping
+    /// with [`ChainError::LocalFault`] on any violation).
+    ///
+    /// MUST be called before every block apply, local block production, fork switch
+    /// (`pop_head_block`), LIB/finalize commit, snapshot export, or shutdown.
+    pub fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
+        self.speculative_pending.clear();
+        if let Err(err) = self.state.abort_speculative_block() {
+            return Err(ChainError::LocalFault {
+                block_num: self.header_state.block_num(),
+                component: "speculative_pending_block".to_owned(),
+                reason: format!("failed aborting pending speculative block: {err}"),
+            });
+        }
+        if self.state.has_speculative_block() || self.state.undo_depth() != 0 {
+            return Err(ChainError::LocalFault {
+                block_num: self.header_state.block_num(),
+                component: "speculative_pending_block".to_owned(),
+                reason: format!(
+                    "post-abort undo-depth invariant violated: expected 0, found {} (has_speculative_block={})",
+                    self.state.undo_depth(),
+                    self.state.has_speculative_block()
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Returns `Ok(None)` when the head block is already irreversible (LIB) or no reversible
     /// history exists above the bootstrap snapshot.
     pub fn pop_head_block(&mut self) -> Result<Option<(u32, Checksum256)>, ChainError> {
+        self.abort_pending_speculative_block()?;
         let Some(top) = self.reversible_history.last() else {
             return Ok(None);
         };
@@ -3788,6 +4000,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         target_lib: u32,
         force_sync: bool,
     ) -> Result<u32, ChainError> {
+        self.abort_pending_speculative_block()?;
         let clamped_lib = target_lib.min(self.header_state.last_final_block_num());
         if clamped_lib > self.state.committed_lib_block_num() {
             self.state
@@ -3799,6 +4012,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Commits any deferred finalized blocks up to the current LIB and syncs the finalized
     /// backend durably to disk (called on graceful shutdown and prior to snapshot exports).
     pub fn flush_irreversible(&mut self) -> Result<(), ChainError> {
+        self.abort_pending_speculative_block()?;
         let lib = self.header_state.last_final_block_num();
         if lib > self.state.committed_lib_block_num() {
             self.state.commit_irreversible_with_sync(lib, true)?;
@@ -4144,7 +4358,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
     ) -> Result<TransactionTrace, ChainError> {
-        SpeculativeTrxEnv {
+        self.push_transaction_speculative_classified(packed_trx, pre_recovered, opts)
+            .map_err(SpeculativeExecError::into_chain_error)
+    }
+
+    /// Classified variant of [`Self::push_transaction_speculative_with_options`] returning
+    /// [`SpeculativeExecError`] so pending-block rebuild callers distinguish permanent rejections
+    /// from transient block-budget / deadline / cancel deferrals without string matching.
+    pub fn push_transaction_speculative_classified(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, SpeculativeExecError> {
+        let result = SpeculativeTrxEnv {
             spec: &self.spec,
             system_accounts: self.system_accounts,
             chain_id: self.chain_id,
@@ -4178,8 +4405,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             resource_greylist: &self.resource_greylist,
             subjective_billing: &mut self.subjective_billing,
             wasm_cache: &mut self.wasm_cache,
+            keep_speculative_writes: self.keep_speculative_writes,
+            pending_block: Some(&mut self.speculative_pending),
         }
-        .run(&mut self.state, packed_trx, pre_recovered, opts)
+        .run(&mut self.state, packed_trx, pre_recovered, opts);
+        if let Err(err) = self.verify_undo_depth_invariant() {
+            return Err(SpeculativeExecError::LocalFault(err));
+        }
+        result
     }
 }
 
@@ -4212,19 +4445,31 @@ struct SpeculativeTrxEnv<'a> {
     resource_greylist: &'a ResourceGreylist,
     subjective_billing: &'a mut SubjectiveBillingEngine,
     wasm_cache: &'a mut PreparedCache,
+    /// Whether successful signed non-dry-run transactions squash into an open speculative
+    /// pending block session (`UndoLevel::Block` at depth 1) instead of rolling back.
+    keep_speculative_writes: bool,
+    /// Pending-block tracking state for the open speculative pending block session.
+    pending_block: Option<&'a mut SpeculativePendingBlockState>,
 }
 
 impl SpeculativeTrxEnv<'_> {
-    /// Executes `packed_trx` on top of `state`'s head inside a block session and a
-    /// transaction session of its own. Both are rolled back before this returns, on every
-    /// path, so no write of the transaction reaches `state`.
+    /// Executes `packed_trx` speculatively on top of `state`'s head (or open speculative
+    /// pending block).
+    ///
+    /// - When `keep_speculative_writes == false` (default `head` mode on a non-producer), opens a
+    ///   throwaway block session and rolls both the transaction and block sessions back on every
+    ///   path so zero writes reach `state`.
+    /// - When `keep_speculative_writes == true` (`speculative` read mode or producing mode),
+    ///   squashes successful signed non-dry-run transactions into the open speculative pending
+    ///   block (`undo_depth == 1`). Failed, `read_only`, and `dry_run` transactions ALWAYS undo
+    ///   their nested transaction session and never mutate pending state.
     fn run<B: FinalizedBackend>(
-        self,
+        mut self,
         state: &mut ChainState<B>,
         packed_trx: &PackedTransaction,
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
-    ) -> Result<TransactionTrace, ChainError> {
+    ) -> Result<TransactionTrace, SpeculativeExecError> {
         let block_num = self.head_block_num.saturating_add(1);
         self.action_admission_registry
             .verify_dispatch_allowed_for_spec_at(
@@ -4236,23 +4481,32 @@ impl SpeculativeTrxEnv<'_> {
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
-            return Err(ChainError::DeadlineExceeded {
-                block_num,
-                reason: "deadline exceeded 0us: speculative transaction cancelled before execution"
-                    .into(),
-            });
+            return Err(SpeculativeExecError::Transient(
+                ChainError::DeadlineExceeded {
+                    block_num,
+                    reason:
+                        "deadline exceeded 0us: speculative transaction cancelled before execution"
+                            .into(),
+                },
+            ));
         }
         if opts.hard_deadline.is_some_and(|cap| Instant::now() >= cap) {
-            return Err(ChainError::DeadlineExceeded {
-                block_num,
-                reason:
-                    "deadline exceeded 0us: speculative transaction hard deadline already expired"
-                        .into(),
-            });
+            return Err(SpeculativeExecError::Transient(
+                ChainError::DeadlineExceeded {
+                    block_num,
+                    reason:
+                        "deadline exceeded 0us: speculative transaction hard deadline already expired"
+                            .into(),
+                },
+            ));
         }
 
         let read_only = opts.read_only;
         let dry_run = !read_only && opts.dry_run;
+        let keep_writes = self.keep_speculative_writes
+            && !read_only
+            && !dry_run
+            && !opts.rollback_only_ignore_pending_block;
         let pending_slot = BlockSlot::new(self.head_slot.as_u32().saturating_add(1));
         let pending_block_time_us = self
             .spec
@@ -4263,13 +4517,78 @@ impl SpeculativeTrxEnv<'_> {
                 reason: format!("slot_to_timestamp_us conversion failed: {e}"),
             })?;
 
+        if state.has_speculative_block() || keep_writes {
+            let opened_here = !state.has_speculative_block();
+            if opened_here {
+                state.begin_speculative_block()?;
+            }
+            let result = (|| -> Result<TransactionTrace, SpeculativeExecError> {
+                let _read_scope = state.begin_read_scope()?;
+                let tx_session = state.begin_speculative_transaction().map_err(|e| {
+                    SpeculativeExecError::LocalFault(ChainError::LocalFault {
+                        block_num,
+                        component: "speculative_pending_block".to_owned(),
+                        reason: format!("failed opening speculative transaction session: {e}"),
+                    })
+                })?;
+                self.run_in_tx_session(
+                    tx_session,
+                    packed_trx,
+                    pre_recovered,
+                    opts,
+                    block_num,
+                    pending_slot,
+                    pending_block_time_us,
+                    keep_writes,
+                )
+            })();
+            if result.is_err() && opened_here {
+                if let Some(pending) = self.pending_block.as_deref_mut() {
+                    pending.clear();
+                }
+                let _ = state.abort_speculative_block();
+            }
+            result
+        } else {
+            let mut blk = state.open_block_session()?;
+            let tx_session = blk.begin_transaction()?;
+            let res = self.run_in_tx_session(
+                tx_session,
+                packed_trx,
+                pre_recovered,
+                opts,
+                block_num,
+                pending_slot,
+                pending_block_time_us,
+                false,
+            );
+            drop(blk);
+            res
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_tx_session<B: FinalizedBackend>(
+        &mut self,
+        mut tx_session: antelope_state::StateUndoSession<'_, B>,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+        block_num: u32,
+        pending_slot: BlockSlot,
+        pending_block_time_us: i64,
+        keep_writes: bool,
+    ) -> Result<TransactionTrace, SpeculativeExecError> {
+        let read_only = opts.read_only;
+        let dry_run = !read_only && opts.dry_run;
+        let ignore_pending = read_only || dry_run || opts.rollback_only_ignore_pending_block;
+        let bill_subjective = !read_only && !dry_run && !opts.skip_subjective_billing;
+
         let active_producers = self.active_producers;
         let last_proposed_producers = self.last_proposed_producers;
         let next_proposer_version = self.next_proposer_version;
 
         let tx_start = Instant::now();
-        let mut blk = state.open_block_session()?;
-        let mut tx_session = blk.begin_transaction()?;
 
         let matched_pre =
             pre_recovered.filter(|pre| pre.matches(&self.chain_id, self.spec, packed_trx));
@@ -4304,16 +4623,20 @@ impl SpeculativeTrxEnv<'_> {
         // Spring treats read-only and dry-run requests as transient.
         // A signed speculative push can still simulate delayed input before stage 1.
         if (read_only || dry_run) && trx.header.delay_sec.0 != 0 {
-            return Err(ChainError::ValidationFailed {
-                block_num,
-                reason: "transaction cannot be delayed".into(),
-            });
+            return Err(SpeculativeExecError::Permanent(
+                ChainError::ValidationFailed {
+                    block_num,
+                    reason: "transaction cannot be delayed".into(),
+                },
+            ));
         }
         if !trx.transaction_extensions.is_empty() {
-            return Err(ChainError::ValidationFailed {
-                block_num,
-                reason: format!("disallowed transaction extensions on {trx_id}"),
-            });
+            return Err(SpeculativeExecError::Permanent(
+                ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("disallowed transaction extensions on {trx_id}"),
+                },
+            ));
         }
 
         let cfg = load_chain_config(&tx_session)?;
@@ -4336,6 +4659,7 @@ impl SpeculativeTrxEnv<'_> {
         } else {
             collect_billed_accounts(trx, rule_flags.only_bill_first_authorizer_enabled())
         };
+        let empty_limits = BTreeMap::new();
         let (
             initial_net_usage,
             tx_budget_us,
@@ -4345,6 +4669,7 @@ impl SpeculativeTrxEnv<'_> {
             objective_account_cpu_limit_us,
             armed_limit,
             cpu_limit_due_to_greylist,
+            pending_cpu_used,
         ) = if read_only {
             validate_referenced_accounts(&tx_session, trx, true, block_num)?;
             let mut budget = u64::from(cfg.max_transaction_cpu_usage);
@@ -4376,22 +4701,24 @@ impl SpeculativeTrxEnv<'_> {
                 };
             }
             let b = budget.max(1);
-            (0, b, b, None, None, None, armed_limit, false)
+            (0, b, b, None, None, None, armed_limit, false, 0)
         } else {
-            if !dry_run {
+            if bill_subjective {
                 if let Some((throttled_acct, count)) = self
                     .subjective_billing
                     .check_failure_throttle(lane, &billed_accounts, block_num)
                 {
-                    return Err(ChainError::TxCpuUsageExceeded {
-                        block_num,
-                        reason: format!(
-                            "account {throttled_acct} exceeded subjective_account_max_failures ({count} >= {})",
-                            self.subjective_billing
-                                .config()
-                                .subjective_account_max_failures
-                        ),
-                    });
+                    return Err(SpeculativeExecError::Transient(
+                        ChainError::TxCpuUsageExceeded {
+                            block_num,
+                            reason: format!(
+                                "account {throttled_acct} exceeded subjective_account_max_failures ({count} >= {})",
+                                self.subjective_billing
+                                    .config()
+                                    .subjective_account_max_failures
+                            ),
+                        },
+                    ));
                 }
                 // Refuse speculative admission rather than silently admitting unbilled transactions
                 // if the pending subjective billing ledger remains at capacity after pruning.
@@ -4402,18 +4729,22 @@ impl SpeculativeTrxEnv<'_> {
                         pending_block_time_us,
                         block_num,
                     )
-                    .map_err(|e| ChainError::ValidationFailed {
-                        block_num,
-                        reason: e.to_string(),
+                    .map_err(|e| {
+                        SpeculativeExecError::Transient(ChainError::ValidationFailed {
+                            block_num,
+                            reason: e.to_string(),
+                        })
                     })?;
             }
             if rule_flags.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
-                return Err(ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!(
-                        "delayed transaction {trx_id} disallowed after DISABLE_DEFERRED_TRXS_STAGE_1"
-                    ),
-                });
+                return Err(SpeculativeExecError::Permanent(
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "delayed transaction {trx_id} disallowed after DISABLE_DEFERRED_TRXS_STAGE_1"
+                        ),
+                    },
+                ));
             }
             validate_transaction_expiration(
                 trx,
@@ -4493,7 +4824,7 @@ impl SpeculativeTrxEnv<'_> {
             {
                 Ok(n) => n,
                 Err(err) => {
-                    if !dry_run && authorization_verified && !hit_node_cutoff() {
+                    if bill_subjective && authorization_verified && !hit_node_cutoff() {
                         let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                             .unwrap_or(u64::MAX)
                             .max(u64::from(cfg.min_transaction_cpu_usage))
@@ -4507,24 +4838,46 @@ impl SpeculativeTrxEnv<'_> {
                             authorization_verified,
                         );
                     }
-                    return Err(err);
+                    return Err(SpeculativeExecError::Permanent(err));
                 }
             };
 
             // Enforce per-transaction CPU deadline and reject, up front, accounts that cannot pay
             // even with the leeway (PRR-012):
-            // Start from remaining block CPU matching Spring `transaction_context.cpp:123-130`.
-            let block_cpu_limit = match (
+            // Start from remaining block CPU matching Spring `transaction_context.cpp:123-130`,
+            // ignoring accumulated pending-block CPU when `ignore_pending` is set (`dry_run`,
+            // `read_only`, or full-block rolled-back fallback validation).
+            let (block_cpu_limit, pending_cpu_used) = match (
                 tx_session.get_resource_limits_state()?,
                 tx_session.get_resource_limits_config()?,
             ) {
-                (Some(rls), Some(rc)) => rc
-                    .cpu_limit_parameters
-                    .max
-                    .saturating_sub(rls.pending_cpu_usage)
-                    .min(u64::from(cfg.max_block_cpu_usage)),
-                _ => u64::from(cfg.max_block_cpu_usage),
+                (Some(rls), Some(rc)) => {
+                    let pending = if ignore_pending {
+                        0
+                    } else {
+                        rls.pending_cpu_usage
+                    };
+                    (
+                        rc.cpu_limit_parameters
+                            .max
+                            .saturating_sub(pending)
+                            .min(u64::from(cfg.max_block_cpu_usage)),
+                        pending,
+                    )
+                }
+                _ => (u64::from(cfg.max_block_cpu_usage), 0),
             };
+            let min_cpu_precheck = u64::from(cfg.min_transaction_cpu_usage);
+            if keep_writes && pending_cpu_used > 0 && block_cpu_limit < min_cpu_precheck {
+                return Err(SpeculativeExecError::BlockBudgetExhausted(
+                    ChainError::BlockCpuUsageExceeded {
+                        block_num,
+                        reason: format!(
+                            "block CPU budget exhausted ({min_cpu_precheck} us > {block_cpu_limit} us)"
+                        ),
+                    },
+                ));
+            }
             let mut objective_cap = block_cpu_limit;
             let mut armed_limit = DeadlineLimit::BlockCpuUsageExceeded {
                 limit_us: block_cpu_limit,
@@ -4549,6 +4902,15 @@ impl SpeculativeTrxEnv<'_> {
                     };
                 }
             }
+            let block_pending_limits = self
+                .pending_block
+                .as_deref()
+                .map_or(&empty_limits, |p| &p.pending_limits);
+            let already_included_pending_us = self
+                .pending_block
+                .as_deref()
+                .filter(|p| !p.included_pending_us.is_empty())
+                .map(|p| &p.included_pending_us);
             let BilledAccountCpuLimits {
                 account_cpu_limit: acct_cpu_limit,
                 greylist_cpu_limit,
@@ -4560,14 +4922,14 @@ impl SpeculativeTrxEnv<'_> {
                 trx,
                 pending_slot.as_u32(),
                 block_num,
-                &BTreeMap::new(),
+                block_pending_limits,
                 Some(self.resource_greylist),
                 (!dry_run).then_some(SubjectiveCpuQuery {
                     engine: self.subjective_billing,
                     lane,
                     now_us: pending_block_time_us,
-                    exclude_trx_id: None,
-                    already_included_pending_us: None,
+                    exclude_trx_id: opts.skip_subjective_billing.then_some(trx_id),
+                    already_included_pending_us,
                 }),
             )?;
             let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(objective_cap));
@@ -4588,7 +4950,7 @@ impl SpeculativeTrxEnv<'_> {
                 .saturating_sub(leeway_us);
             let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
             if account_cap_us < min_cpu {
-                if !dry_run && authorization_verified && !hit_node_cutoff() {
+                if bill_subjective && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(min_cpu)
@@ -4602,21 +4964,23 @@ impl SpeculativeTrxEnv<'_> {
                         authorization_verified,
                     );
                 }
-                return Err(ChainError::ValidationFailed {
-                    block_num,
-                    reason: leeway_refusal_reason(
-                        trx_id,
-                        acct_cpu_limit,
-                        leeway_us,
-                        leeway_debt_us,
-                        min_cpu,
-                    ),
-                });
+                return Err(SpeculativeExecError::Transient(
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: leeway_refusal_reason(
+                            trx_id,
+                            acct_cpu_limit,
+                            leeway_us,
+                            leeway_debt_us,
+                            min_cpu,
+                        ),
+                    },
+                ));
             }
             if let Some(sub_cpu) = effective_subjective_cap
                 && sub_cpu < min_cpu
             {
-                if !dry_run && authorization_verified && !hit_node_cutoff() {
+                if bill_subjective && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(min_cpu)
@@ -4630,17 +4994,19 @@ impl SpeculativeTrxEnv<'_> {
                         authorization_verified,
                     );
                 }
-                return Err(ChainError::TxCpuUsageExceeded {
-                    block_num,
-                    reason: format!(
-                        "transaction {trx_id} account CPU limit after subjective billing ({sub_cpu}us) is below minimum ({min_cpu}us)"
-                    ),
-                });
+                return Err(SpeculativeExecError::Transient(
+                    ChainError::TxCpuUsageExceeded {
+                        block_num,
+                        reason: format!(
+                            "transaction {trx_id} account CPU limit after subjective billing ({sub_cpu}us) is below minimum ({min_cpu}us)"
+                        ),
+                    },
+                ));
             }
             if let Some(gl_cpu) = greylist_cpu_limit
                 && gl_cpu < min_cpu
             {
-                if !dry_run && authorization_verified && !hit_node_cutoff() {
+                if bill_subjective && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(min_cpu)
@@ -4654,12 +5020,14 @@ impl SpeculativeTrxEnv<'_> {
                         authorization_verified,
                     );
                 }
-                return Err(ChainError::GreylistCpuUsageExceeded {
-                    block_num,
-                    reason: format!(
-                        "transaction {trx_id} greylisted account CPU limit ({gl_cpu}us) is below minimum ({min_cpu}us)"
-                    ),
-                });
+                return Err(SpeculativeExecError::Transient(
+                    ChainError::GreylistCpuUsageExceeded {
+                        block_num,
+                        reason: format!(
+                            "transaction {trx_id} greylisted account CPU limit ({gl_cpu}us) is below minimum ({min_cpu}us)"
+                        ),
+                    },
+                ));
             }
             let mut objective_budget = objective_cap;
             if account_cap_us <= objective_budget {
@@ -4714,6 +5082,7 @@ impl SpeculativeTrxEnv<'_> {
                 Some(acct_cpu_limit),
                 armed_limit,
                 cpu_limit_due_to_greylist,
+                pending_cpu_used,
             )
         };
 
@@ -4734,10 +5103,23 @@ impl SpeculativeTrxEnv<'_> {
             tx_budget_us,
             true,
         );
+        if let Some(pending) = self.pending_block.as_deref()
+            && !pending.pending_limits.is_empty()
+        {
+            exec_env.merge_pending_limits(pending.pending_limits.clone());
+        }
         // On a legacy DPoS head `set_proposed_producers` follows the legacy rules, as block
         // replay does (`LegacyBlockExecutor::execute`).
         exec_env.legacy_producer_proposals =
             self.legacy_producer_proposals.map(std::cell::Cell::new);
+        // Transient `compute_transaction` (`dry_run`), `send_read_only_transaction` (`read_only`),
+        // and full-block rolled-back fallback validation never enter the pending block and must
+        // ignore accumulated `pending_cpu_usage` / `pending_net_usage`.
+        exec_env.ignore_pending_block_usage = ignore_pending;
+        // ONLY opt-in kept speculative execution classifies pending-block CPU/NET exhaustion as
+        // `SpeculativeBlockFull`; block validation, scheduled txs, `onerror`, production, and
+        // default `head` mode keep exact canonical/head error classification unchanged.
+        exec_env.defer_block_budget_exhaustion = keep_writes;
         if !read_only {
             exec_env =
                 exec_env.with_local_policy(Some(self.filter_lists), Some(self.resource_greylist));
@@ -4777,14 +5159,13 @@ impl SpeculativeTrxEnv<'_> {
             billing_mode,
             None,
         );
-        let (trace, _digests, _proposals, _tx_pending_limits, _) = match exec_res {
+        let (trace, _digests, _proposals, tx_pending_limits, _) = match exec_res {
             Ok(out) => out,
             Err(tx_err) => {
                 // SB-08 + Spring parity: never charge subjective failure CPU or increment failure
                 // counts on unverified auth, node-caused hard-deadline/cancellation cutoffs,
                 // transient budget deferrals, or non-deterministic runtime/storage errors.
-                if !read_only
-                    && !dry_run
+                if bill_subjective
                     && authorization_verified
                     && matches!(tx_err, TxExecError::Permanent(_))
                     && !hit_node_cutoff()
@@ -4821,11 +5202,25 @@ impl SpeculativeTrxEnv<'_> {
                         );
                     }
                 }
-                return Err(tx_err.into_chain_error());
+                return Err(match tx_err {
+                    TxExecError::Permanent(e) => SpeculativeExecError::Permanent(e),
+                    TxExecError::SpeculativeBlockFull(e) => {
+                        SpeculativeExecError::BlockBudgetExhausted(e)
+                    }
+                    TxExecError::TransientBudget(e @ ChainError::BlockCpuUsageExceeded { .. })
+                        if keep_writes && pending_cpu_used > 0 =>
+                    {
+                        SpeculativeExecError::BlockBudgetExhausted(e)
+                    }
+                    TxExecError::TransientBudget(e) | TxExecError::NonDeterministic(e) => {
+                        SpeculativeExecError::Transient(e)
+                    }
+                    TxExecError::LocalFault(e) => SpeculativeExecError::LocalFault(e),
+                });
             }
         };
 
-        if !read_only && !dry_run && authorization_verified {
+        if bill_subjective && authorization_verified {
             // Deliberate divergence from Spring: keep subjective success billing pause-excluded
             // (`trace.receipt.cpu_usage_us`, derived from `tx_deadline.billed_elapsed_us`)
             // consistently with subjective failure billing above, rather than charging cold
@@ -4846,17 +5241,32 @@ impl SpeculativeTrxEnv<'_> {
                 block_num,
             ) {
                 tx_session.undo()?;
-                drop(blk);
-                return Err(ChainError::ValidationFailed {
-                    block_num,
-                    reason: e.to_string(),
-                });
+                return Err(SpeculativeExecError::Transient(
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: e.to_string(),
+                    },
+                ));
             }
         }
 
-        // Explicitly roll back transaction & speculative block session so zero mutations escape.
-        tx_session.undo()?;
-        drop(blk);
+        if keep_writes {
+            tx_session.squash()?;
+            if let Some(pending) = self.pending_block.as_deref_mut() {
+                for (owner, row) in tx_pending_limits {
+                    pending.pending_limits.insert(owner, row);
+                }
+                if let Some((accts, billed_us)) = self.subjective_billing.pending_tx_bill(&trx_id) {
+                    for &acct in accts {
+                        let entry = pending.included_pending_us.entry(acct).or_insert(0);
+                        *entry = entry.saturating_add(billed_us);
+                    }
+                }
+            }
+        } else {
+            // Read-only, dry-run, and default `head` mode on non-producing nodes ALWAYS undo.
+            tx_session.undo()?;
+        }
         Ok(trace)
     }
 }
@@ -5047,6 +5457,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let wasm_before = self.wasm_cache.stats();
 
         // 1. Verify block signatures & `transaction_mroot` (`controller.cpp:4289`).
+        //    Run these cheap, stateless header checks BEFORE aborting any open speculative
+        //    pending block so invalid peer headers do not force unnecessary pending rebuilds.
         let block_num = block.block_num();
         self.action_admission_registry
             .verify_dispatch_allowed_for_spec_at(
@@ -5083,6 +5495,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 block_num,
                 reason: format!("slot_to_timestamp_us conversion failed: {e}"),
             })?;
+
+        // Abort any open speculative pending block BEFORE reading `self.state` or opening the
+        // canonical block session.
+        self.abort_pending_speculative_block()?;
 
         // 2. Verify Savanna block header, producer ECDSA sigs, BLS12-381 QC, protocol feature
         //    activations (`controller.cpp:3692-3742, 4295-4304`, `block_header_state.cpp:514`),
@@ -5764,6 +6180,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
+        self.abort_pending_speculative_block()?;
         let block_t0 = Instant::now();
         let wasm_before = self.wasm_cache.stats();
         let block_num = self
@@ -6301,7 +6718,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
-                        TxExecError::TransientBudget(e) => (e, true),
+                        TxExecError::TransientBudget(e) | TxExecError::SpeculativeBlockFull(e) => {
+                            (e, true)
+                        }
                         TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
                         TxExecError::LocalFault(_) => unreachable!("handled above"),
                     };
@@ -6914,6 +7333,15 @@ struct BlockExecEnv<'a> {
     contracts_console: bool,
     deadline_us: u64,
     is_speculative_block: bool,
+    /// When `true` (`dry_run` / `read_only` / full-block fallback validation), ignore accumulated
+    /// `pending_cpu_usage` / `pending_net_usage` on `resource_limits_state` so transient
+    /// simulations are not blocked by an already-full speculative pending block.
+    ignore_pending_block_usage: bool,
+    /// When `true` (ONLY opt-in kept speculative execution), map remaining-block CPU/NET
+    /// exhaustion to [`TxExecError::SpeculativeBlockFull`] instead of [`TxExecError::Permanent`].
+    /// Always `false` for block validation, scheduled transactions, `onerror`, production, and
+    /// default `head` mode.
+    defer_block_budget_exhaustion: bool,
     allow_modern_profile: bool,
     legacy_producer_proposals: Option<std::cell::Cell<bool>>,
     cached_global_props: std::cell::RefCell<Option<(ChainConfig, WasmConfig)>>,
@@ -7036,6 +7464,8 @@ impl<'a> BlockExecEnv<'a> {
             contracts_console,
             deadline_us,
             is_speculative_block,
+            ignore_pending_block_usage: false,
+            defer_block_budget_exhaustion: false,
             allow_modern_profile,
             legacy_producer_proposals: None,
             cached_global_props: std::cell::RefCell::new(None),
@@ -8206,6 +8636,9 @@ fn classify_deadline_err(
 enum TxExecError {
     Permanent(ChainError),
     TransientBudget(ChainError),
+    /// Opt-in speculative pending block CPU/NET budget exhausted (never produced during block
+    /// validation, scheduled transactions, `onerror`, block production, or default `head` mode).
+    SpeculativeBlockFull(ChainError),
     NonDeterministic(ChainError),
     /// Node-stopping local fault (e.g. panic caught inside a profile module override).
     LocalFault(ChainError),
@@ -8216,6 +8649,7 @@ impl TxExecError {
         match self {
             Self::Permanent(e)
             | Self::TransientBudget(e)
+            | Self::SpeculativeBlockFull(e)
             | Self::NonDeterministic(e)
             | Self::LocalFault(e) => e,
         }
@@ -8246,6 +8680,7 @@ struct TransactionNetUsage {
     eager_limit: u64,
     greylist_eager_limit: Option<u64>,
     due_to_block: bool,
+    defer_speculative_block_full: bool,
 }
 
 impl TransactionNetUsage {
@@ -8259,10 +8694,15 @@ impl TransactionNetUsage {
     ) -> Result<Self, ChainError> {
         let rl_state = state.get_resource_limits_state()?;
         let block_remaining = match (rl_state, env.rl_config(state)?) {
-            (Some(rls), Some(rc)) => rc
-                .net_limit_parameters
-                .max
-                .saturating_sub(rls.pending_net_usage),
+            (Some(rls), Some(rc)) => {
+                if env.ignore_pending_block_usage {
+                    rc.net_limit_parameters.max
+                } else {
+                    rc.net_limit_parameters
+                        .max
+                        .saturating_sub(rls.pending_net_usage)
+                }
+            }
             _ => {
                 let remaining = env
                     .fallback_block_net
@@ -8329,6 +8769,7 @@ impl TransactionNetUsage {
             eager_limit,
             greylist_eager_limit,
             due_to_block,
+            defer_speculative_block_full: env.defer_block_budget_exhaustion,
         })
     }
 
@@ -8355,13 +8796,15 @@ impl TransactionNetUsage {
             let err = ChainError::ValidationFailed { block_num, reason };
             // Subjective block exhaustion must bypass both scheduled failure
             // handlers. The implicit onblock call has its own rejection rules.
-            return Err(
-                if self.due_to_block && !matches!(billing_mode, TxCpuBillingMode::ImplicitOnblock) {
-                    TxExecError::TransientBudget(err)
-                } else {
-                    TxExecError::Permanent(err)
-                },
-            );
+            return Err(if self.due_to_block && self.defer_speculative_block_full {
+                TxExecError::SpeculativeBlockFull(err)
+            } else if self.due_to_block
+                && !matches!(billing_mode, TxCpuBillingMode::ImplicitOnblock)
+            {
+                TxExecError::TransientBudget(err)
+            } else {
+                TxExecError::Permanent(err)
+            });
         }
         if let Some(gl_limit) = self.greylist_eager_limit {
             let attempted = self.used.saturating_add(bytes);
@@ -9867,6 +10310,14 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             }
             env.rl_limits_cached(st, owner)
         };
+        let map_billing_err = |err: ResourceBillingError| match err {
+            ResourceBillingError::BlockBudgetExhausted(e) if env.defer_block_budget_exhaustion => {
+                TxExecError::SpeculativeBlockFull(e)
+            }
+            ResourceBillingError::BlockBudgetExhausted(e) | ResourceBillingError::Other(e) => {
+                TxExecError::from(e)
+            }
+        };
         if env.rule_flags.only_bill_first_authorizer_enabled() {
             let billed_arr: [Name; 1];
             let billed_slice: &[Name] = if let Some(first) = trx.first_authorizer() {
@@ -9888,7 +10339,9 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                 env.pending_slot.as_u32(),
                 env.block_num,
                 active_greylist,
-            )?;
+                env.ignore_pending_block_usage,
+            )
+            .map_err(map_billing_err)?;
         } else {
             let mut set = BTreeSet::new();
             for act in &trx.actions {
@@ -9910,7 +10363,9 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                 env.pending_slot.as_u32(),
                 env.block_num,
                 active_greylist,
-            )?;
+                env.ignore_pending_block_usage,
+            )
+            .map_err(map_billing_err)?;
         }
         if let Some(remaining) = env.fallback_block_net.get() {
             env.fallback_block_net
@@ -17147,6 +17602,1855 @@ custom_features = []
                 "unexpected production_deadline reason: {}",
                 produced.rejected_transactions[0].reason
             );
+        }
+    }
+
+    /// Issue #235: Savanna controller dependent pending transactions (opt-in `speculative` /
+    /// producing mode), default `head` mode rollback, `dry_run` / `read_only` non-squash,
+    /// single-abort-function before `apply_block` / `produce_block` / `pop_head_block` /
+    /// `commit_irreversible_up_to`, exact undo-depth invariant (`0` vs `1`), and zero
+    /// subjective billing double-charge on rebuild.
+    #[test]
+    fn issue_235_savanna_dependent_pending_pair_abort_undo_depth_and_subjective_billing() {
+        use crate::authority::Authority;
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType, FinalityExtension,
+            FinalityLeafNode, KeyWeight, SignedTransaction,
+        };
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, DynamicGlobalPropertyRow,
+            GlobalPropertyRow, KeyWeight as StateKeyWeight, PermissionRow, ProtocolStateRow,
+            ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+            UsageAccumulator,
+        };
+        use antelope_state::{ChainState, MemBackend, ReversibleLimits, StorageSlot};
+
+        let sk_a = PrivateKey::from_k1_bytes([0x41u8; 32]).unwrap();
+        let sk_eosio = PrivateKey::from_k1_bytes([0x42u8; 32]).unwrap();
+        let sk_dave = PrivateKey::from_k1_bytes([0x43u8; 32]).unwrap();
+        let fin_sk = BlsSecretKey::from_seed(&[0x44u8; 32]).unwrap();
+        let prod_a = well_known_name("proda");
+        let dave = well_known_name("dave");
+        let erin = well_known_name("erin");
+        let frank = well_known_name("frank");
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+        let fin_policy = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin1".into(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_policy).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256::from_bytes([0x88u8; 32]);
+        let spec = antelope_primitives::ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-235-savanna-test".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_ctrl = || {
+            let mut state =
+                ChainState::with_backend(MemBackend::new(), ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: default_chain_config(),
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            blk.put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            })
+            .unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+            for (acct, key_opt) in [
+                (EOSIO_ACCOUNT, Some(sk_eosio.public_key())),
+                (well_known_name("eosio.prods"), None),
+                (prod_a, Some(sk_a.public_key())),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: wire_pubkey_to_state(&pk),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+
+            let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+                spec.clone(),
+                state,
+                ExecutionTier::Wasmi,
+                None,
+            )
+            .unwrap();
+            ctrl.set_subjective_billing_config(SubjectiveBillingConfig {
+                disable_subjective_billing: false,
+                disable_subjective_api_billing: false,
+                disable_subjective_p2p_billing: false,
+                ..SubjectiveBillingConfig::default()
+            })
+            .unwrap();
+            ctrl
+        };
+
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let newaccount_trx =
+            |creator: Name, new_acct: Name, new_key: &PrivateKey, signer: &PrivateKey| {
+                let auth = Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: new_key.public_key(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                };
+                let mut data = creator.to_fc_bytes().unwrap();
+                data.extend(new_acct.to_fc_bytes().unwrap());
+                data.extend(auth.to_fc_bytes().unwrap());
+                data.extend(auth.to_fc_bytes().unwrap());
+                let trx = Transaction {
+                    header: TransactionHeader {
+                        expiration: exp_sec,
+                        ref_block_num: 100,
+                        ref_block_prefix: ref_prefix,
+                        max_net_usage_words: VarUint32(0),
+                        max_cpu_usage_ms: 0,
+                        delay_sec: VarUint32(0),
+                    },
+                    context_free_actions: Vec::new(),
+                    actions: vec![Action {
+                        account: EOSIO_ACCOUNT,
+                        name: well_known_name("newaccount"),
+                        authorization: vec![PermissionLevel {
+                            actor: creator,
+                            permission: well_known_name("active"),
+                        }],
+                        data,
+                    }],
+                    transaction_extensions: Vec::new(),
+                };
+                let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+                let sig = signer.sign_digest(&digest).unwrap();
+                PackedTransaction::from_signed_transaction(
+                    &SignedTransaction {
+                        transaction: trx,
+                        signatures: vec![sig],
+                        context_free_data: Vec::new(),
+                    },
+                    CompressionType::None,
+                )
+                .unwrap()
+            };
+
+        let tx1 = newaccount_trx(EOSIO_ACCOUNT, dave, &sk_dave, &sk_eosio);
+        let tx2 = newaccount_trx(dave, erin, &sk_dave, &sk_dave);
+        let tx_dry = newaccount_trx(EOSIO_ACCOUNT, frank, &sk_dave, &sk_eosio);
+        let tx_ro = PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: Transaction {
+                    header: TransactionHeader {
+                        expiration: exp_sec,
+                        ref_block_num: 100,
+                        ref_block_prefix: ref_prefix,
+                        max_net_usage_words: VarUint32(0),
+                        max_cpu_usage_ms: 0,
+                        delay_sec: VarUint32(0),
+                    },
+                    context_free_actions: Vec::new(),
+                    actions: vec![Action {
+                        account: EOSIO_ACCOUNT,
+                        name: well_known_name("hello"),
+                        authorization: Vec::new(),
+                        data: Vec::new(),
+                    }],
+                    transaction_extensions: Vec::new(),
+                },
+                signatures: Vec::new(),
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap();
+
+        // 1. Default (`head` mode, `keep_speculative_writes == false`): rolls back every run;
+        //    dependent tx2 MUST fail because tx1 was rolled back.
+        let mut head_ctrl = build_ctrl();
+        assert!(!head_ctrl.keeps_speculative_writes());
+        head_ctrl.push_transaction_speculative(&tx1, false).unwrap();
+        assert!(!head_ctrl.has_speculative_block());
+        assert_eq!(head_ctrl.state().undo_depth(), 0);
+        assert!(
+            head_ctrl
+                .state()
+                .get_account(dave.as_u64())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            head_ctrl.push_transaction_speculative(&tx2, false).is_err(),
+            "dependent tx2 must fail in default head mode"
+        );
+        assert_eq!(head_ctrl.state().undo_depth(), 0);
+
+        // 2. Opt-in speculative / producing mode (`keep_speculative_writes == true`):
+        //    tx1 squashes (`undo_depth == 1`), dry_run & read_only NEVER squash, and dependent
+        //    tx2 succeeds on top of tx1!
+        let mut spec_ctrl = build_ctrl();
+        spec_ctrl.set_keep_speculative_writes(true).unwrap();
+        spec_ctrl.push_transaction_speculative(&tx1, false).unwrap();
+        assert!(spec_ctrl.has_speculative_block());
+        assert_eq!(spec_ctrl.state().undo_depth(), 1);
+        assert!(
+            spec_ctrl
+                .state()
+                .get_account(dave.as_u64())
+                .unwrap()
+                .is_some()
+        );
+
+        // dry_run and read_only MUST NOT squash into pending block.
+        spec_ctrl
+            .push_transaction_speculative_with_options(
+                &tx_dry,
+                None,
+                &SpeculativeTrxOptions {
+                    dry_run: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            spec_ctrl
+                .state()
+                .get_account(frank.as_u64())
+                .unwrap()
+                .is_none(),
+            "dry_run transaction must never squash into pending block"
+        );
+        spec_ctrl
+            .push_transaction_speculative(&tx_ro, true)
+            .unwrap();
+        assert!(spec_ctrl.has_speculative_block());
+        assert_eq!(spec_ctrl.state().undo_depth(), 1);
+
+        // Dependent tx2 succeeds on top of tx1!
+        spec_ctrl.push_transaction_speculative(&tx2, false).unwrap();
+        assert!(spec_ctrl.has_speculative_block());
+        assert_eq!(spec_ctrl.state().undo_depth(), 1);
+        assert!(
+            spec_ctrl
+                .state()
+                .get_account(erin.as_u64())
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. Subjective billing MUST NOT double-charge on pending-block rebuild.
+        let sb_before = spec_ctrl.subjective_billing_snapshot(Some(EOSIO_ACCOUNT));
+        let eosio_before = sb_before.account.as_ref().expect("eosio billed");
+        assert!(eosio_before.pending_cpu_us > 0);
+        assert_eq!(sb_before.pending_transactions, 2);
+
+        spec_ctrl.abort_pending_speculative_block().unwrap();
+        assert!(!spec_ctrl.has_speculative_block());
+        assert_eq!(spec_ctrl.state().undo_depth(), 0);
+        assert!(
+            spec_ctrl
+                .state()
+                .get_account(dave.as_u64())
+                .unwrap()
+                .is_none()
+        );
+
+        let rebuild_opts = SpeculativeTrxOptions {
+            skip_subjective_billing: true,
+            ..SpeculativeTrxOptions::default()
+        };
+        spec_ctrl
+            .push_transaction_speculative_with_options(&tx1, None, &rebuild_opts)
+            .unwrap();
+        spec_ctrl
+            .push_transaction_speculative_with_options(&tx2, None, &rebuild_opts)
+            .unwrap();
+        assert_eq!(spec_ctrl.state().undo_depth(), 1);
+        assert!(
+            spec_ctrl
+                .state()
+                .get_account(erin.as_u64())
+                .unwrap()
+                .is_some()
+        );
+
+        let sb_after = spec_ctrl.subjective_billing_snapshot(Some(EOSIO_ACCOUNT));
+        let eosio_after = sb_after
+            .account
+            .as_ref()
+            .expect("eosio billed after rebuild");
+        assert_eq!(
+            eosio_after.pending_cpu_us, eosio_before.pending_cpu_us,
+            "rebuilding pending speculative block must not double-charge subjective CPU"
+        );
+        assert_eq!(
+            sb_after.pending_transactions,
+            sb_before.pending_transactions
+        );
+
+        // 4. `produce_block` aborts the open pending block first and produces cleanly.
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(sk_a.clone());
+        let produced = spec_ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(101),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![tx1.clone(), tx2.clone()],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: Some(200_000),
+                    max_transaction_time_us: Some(30_000),
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .unwrap();
+        assert_eq!(produced.included_trx_ids.len(), 2);
+        assert!(!spec_ctrl.has_speculative_block());
+        assert_eq!(spec_ctrl.state().undo_depth(), 0);
+        assert!(
+            spec_ctrl
+                .state()
+                .get_account(erin.as_u64())
+                .unwrap()
+                .is_some()
+        );
+
+        // 5. `apply_block_detailed` on a follower with an open speculative pending block aborts
+        //    first and applies cleanly with exact `undo_depth == 0`.
+        let mut follower = build_ctrl();
+        follower.set_keep_speculative_writes(true).unwrap();
+        follower.push_transaction_speculative(&tx1, false).unwrap();
+        follower.push_transaction_speculative(&tx2, false).unwrap();
+        assert_eq!(follower.state().undo_depth(), 1);
+
+        follower
+            .apply_block_detailed(&produced.raw_signed_block)
+            .unwrap();
+        assert!(!follower.has_speculative_block());
+        assert_eq!(follower.state().undo_depth(), 0);
+        assert_eq!(follower.head().block_id, spec_ctrl.head().block_id);
+        assert!(
+            follower
+                .state()
+                .get_account(erin.as_u64())
+                .unwrap()
+                .is_some()
+        );
+
+        // 6. `pop_head_block` and `commit_irreversible_up_to` abort an open pending block cleanly.
+        let tx3 = newaccount_trx(EOSIO_ACCOUNT, frank, &sk_dave, &sk_eosio);
+        follower.push_transaction_speculative(&tx3, false).unwrap();
+        assert_eq!(follower.state().undo_depth(), 1);
+        follower.commit_irreversible_up_to(100, true).unwrap();
+        assert!(!follower.has_speculative_block());
+        assert_eq!(follower.state().undo_depth(), 0);
+
+        follower.push_transaction_speculative(&tx3, false).unwrap();
+        assert_eq!(follower.state().undo_depth(), 1);
+        assert!(follower.pop_head_block().unwrap().is_some());
+        assert!(!follower.has_speculative_block());
+        assert_eq!(follower.state().undo_depth(), 0);
+        assert!(
+            follower
+                .state()
+                .get_account(dave.as_u64())
+                .unwrap()
+                .is_none()
+        );
+
+        // 7. Exact undo-depth invariant fail-stops with `ChainError::LocalFault` on corruption.
+        follower
+            .state_mut()
+            .start_session(antelope_state::UndoLevel::Transaction);
+        let err = follower
+            .verify_undo_depth_invariant()
+            .expect_err("corrupted undo depth must fail-stop");
+        assert!(err.is_local_fault(), "expected LocalFault, got {err:?}");
+        follower.state_mut().undo_session().unwrap();
+        follower.verify_undo_depth_invariant().unwrap();
+    }
+
+    /// Issue #235 (full pending block behavior):
+    /// 1. Filling a speculative pending block's CPU budget (>3 kept txs) causes the next honest
+    ///    transaction to return `SpeculativeExecError::Transient` with ZERO subjective failure
+    ///    billing (neither failure CPU nor failure counter incremented).
+    /// 2. Filling a speculative pending block's NET budget (>3 kept txs) likewise returns
+    ///    `SpeculativeExecError::Transient` with ZERO subjective failure billing.
+    /// 3. Both `dry_run` (`compute_transaction`) and `read_only` (`send_read_only_transaction`)
+    ///    STILL succeed when the pending block is full (ignoring accumulated pending block usage).
+    /// 4. An invalid incoming block header (e.g. bad `transaction_mroot`) fails stateless header
+    ///    validation WITHOUT aborting the open speculative pending block.
+    #[test]
+    fn issue_235_full_pending_block_cpu_and_net_limits_are_transient_and_dry_run_works() {
+        use crate::Authority;
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::PrivateKey;
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType, FinalityExtension,
+            KeyWeight, SignedBlockHeader, SignedTransaction,
+        };
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, DynamicGlobalPropertyRow,
+            GlobalPropertyRow, KeyWeight as StateKeyWeight, PermissionRow, ProtocolStateRow,
+            ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+            UsageAccumulator,
+        };
+        use antelope_state::{ChainState, ReversibleLimits, StorageSlot};
+
+        let prod_a = well_known_name("proda");
+        let bob = well_known_name("bob");
+        let sk_a = PrivateKey::from_k1_bytes([0x61u8; 32]).unwrap();
+        let sk_eosio = PrivateKey::from_k1_bytes([0x62u8; 32]).unwrap();
+        let sk_bob = PrivateKey::from_k1_bytes([0x63u8; 32]).unwrap();
+        let fin_sk = BlsSecretKey::from_seed(&[0x64u8; 32]).unwrap();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-0".to_owned(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256([0xa7u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-235-full-block".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_ctrl = |max_block_cpu: u32, min_tx_cpu: u32, max_block_net: u64| {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let mut cfg = default_chain_config();
+            cfg.max_block_cpu_usage = max_block_cpu;
+            cfg.min_transaction_cpu_usage = min_tx_cpu;
+            cfg.max_block_net_usage = max_block_net;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: cfg,
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            blk.put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: u64::from(max_block_cpu) / 2,
+                    max: u64::from(max_block_cpu),
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: max_block_net / 2,
+                    max: max_block_net,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            })
+            .unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: u64::from(max_block_cpu),
+                virtual_net_limit: max_block_net,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+            for (acct, key_opt) in [
+                (EOSIO_ACCOUNT, Some(sk_eosio.public_key())),
+                (well_known_name("eosio.prods"), None),
+                (prod_a, Some(sk_a.public_key())),
+                (bob, Some(sk_bob.public_key())),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: wire_pubkey_to_state(&pk),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+
+            let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+                spec.clone(),
+                state,
+                ExecutionTier::Wasmi,
+                None,
+            )
+            .unwrap();
+            ctrl.set_subjective_billing_config(SubjectiveBillingConfig {
+                disable_subjective_billing: false,
+                disable_subjective_api_billing: false,
+                disable_subjective_p2p_billing: false,
+                ..SubjectiveBillingConfig::default()
+            })
+            .unwrap();
+            ctrl.set_keep_speculative_writes(true).unwrap();
+            ctrl
+        };
+
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let newaccount_trx = |creator: Name, new_acct: Name, signer: &PrivateKey| {
+            let auth = Authority {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: sk_bob.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator.to_fc_bytes().unwrap();
+            data.extend(new_acct.to_fc_bytes().unwrap());
+            data.extend(auth.to_fc_bytes().unwrap());
+            data.extend(auth.to_fc_bytes().unwrap());
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: exp_sec,
+                    ref_block_num: 100,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: EOSIO_ACCOUNT,
+                    name: well_known_name("newaccount"),
+                    authorization: vec![PermissionLevel {
+                        actor: creator,
+                        permission: well_known_name("active"),
+                    }],
+                    data,
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+            let sig = signer.sign_digest(&digest).unwrap();
+            PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap()
+        };
+
+        let tx_ro = PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: Transaction {
+                    header: TransactionHeader {
+                        expiration: exp_sec,
+                        ref_block_num: 100,
+                        ref_block_prefix: ref_prefix,
+                        max_net_usage_words: VarUint32(0),
+                        max_cpu_usage_ms: 0,
+                        delay_sec: VarUint32(0),
+                    },
+                    context_free_actions: Vec::new(),
+                    actions: vec![Action {
+                        account: EOSIO_ACCOUNT,
+                        name: well_known_name("hello"),
+                        authorization: Vec::new(),
+                        data: Vec::new(),
+                    }],
+                    transaction_extensions: Vec::new(),
+                },
+                signatures: Vec::new(),
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap();
+
+        // 1. CPU-full pending block: 4 transactions * 10_000 us = 40_000 us fit in 45_000 us;
+        //    the 5th honest transaction (from `bob`) MUST return Transient with 0 failure bill.
+        let mut cpu_ctrl = build_ctrl(45_000, 10_000, 1_048_576);
+        let fill_names = ["acct1", "acct2", "acct3", "acct4"];
+        let mut sample_net_bytes = 0u64;
+        for name_str in fill_names {
+            let tx = newaccount_trx(EOSIO_ACCOUNT, well_known_name(name_str), &sk_eosio);
+            let trace = cpu_ctrl
+                .push_transaction_speculative_classified(
+                    &tx,
+                    None,
+                    &SpeculativeTrxOptions::default(),
+                )
+                .expect("fill tx must fit in pending block CPU budget");
+            sample_net_bytes = trace.net_usage;
+        }
+        assert!(cpu_ctrl.has_speculative_block());
+        assert_eq!(cpu_ctrl.state().undo_depth(), 1);
+
+        let bob_overflow = newaccount_trx(bob, well_known_name("bobovf"), &sk_bob);
+        let err = cpu_ctrl
+            .push_transaction_speculative_classified(
+                &bob_overflow,
+                None,
+                &SpeculativeTrxOptions::default(),
+            )
+            .expect_err("5th tx must exceed remaining pending block CPU budget");
+        assert!(
+            err.is_block_budget_exhausted(),
+            "full pending block CPU overflow MUST be BlockBudgetExhausted, got {err:?}"
+        );
+        let bob_sb = cpu_ctrl.subjective_billing_snapshot(Some(bob));
+        assert!(
+            bob_sb
+                .account
+                .as_ref()
+                .is_none_or(|a| a.decayed_failure_cpu_us == 0 && a.failures_in_window == 0),
+            "full pending block CPU overflow must charge 0 subjective failure billing: {:?}",
+            bob_sb.account
+        );
+
+        // Multi-authorizer transaction (>= 2 distinct authorizers).
+        let multi_auth_dry = {
+            let make_act = |creator: Name, new_acct: Name| {
+                let auth = Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_bob.public_key(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                };
+                let mut data = creator.to_fc_bytes().unwrap();
+                data.extend(new_acct.to_fc_bytes().unwrap());
+                data.extend(auth.to_fc_bytes().unwrap());
+                data.extend(auth.to_fc_bytes().unwrap());
+                Action {
+                    account: EOSIO_ACCOUNT,
+                    name: well_known_name("newaccount"),
+                    authorization: vec![PermissionLevel {
+                        actor: creator,
+                        permission: well_known_name("active"),
+                    }],
+                    data,
+                }
+            };
+            PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: Transaction {
+                        header: TransactionHeader {
+                            expiration: exp_sec,
+                            ref_block_num: 100,
+                            ref_block_prefix: ref_prefix,
+                            max_net_usage_words: VarUint32(0),
+                            max_cpu_usage_ms: 0,
+                            delay_sec: VarUint32(0),
+                        },
+                        context_free_actions: Vec::new(),
+                        actions: vec![
+                            make_act(EOSIO_ACCOUNT, well_known_name("mdrya")),
+                            make_act(bob, well_known_name("mdryb")),
+                        ],
+                        transaction_extensions: Vec::new(),
+                    },
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap()
+        };
+
+        // dry_run (single- AND multi-authorizer) & read_only MUST still succeed on the CPU-full pending block!
+        let tx_dry = newaccount_trx(EOSIO_ACCOUNT, well_known_name("dryok"), &sk_eosio);
+        cpu_ctrl
+            .push_transaction_speculative_classified(
+                &tx_dry,
+                None,
+                &SpeculativeTrxOptions {
+                    dry_run: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("dry_run must succeed on CPU-full pending block");
+        cpu_ctrl
+            .push_transaction_speculative_classified(
+                &multi_auth_dry,
+                None,
+                &SpeculativeTrxOptions {
+                    dry_run: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("multi-authorizer dry_run must succeed on CPU-full pending block");
+        cpu_ctrl
+            .push_transaction_speculative_classified(
+                &tx_ro,
+                None,
+                &SpeculativeTrxOptions {
+                    read_only: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("read_only must succeed on CPU-full pending block");
+        assert!(
+            cpu_ctrl
+                .state()
+                .get_account(well_known_name("dryok").as_u64())
+                .unwrap()
+                .is_none(),
+            "dry_run must never squash into pending block"
+        );
+        assert!(
+            cpu_ctrl
+                .state()
+                .get_account(well_known_name("mdrya").as_u64())
+                .unwrap()
+                .is_none(),
+            "multi-authorizer dry_run must never squash into pending block"
+        );
+        // Rolled-back signed fallback validation succeeds on CPU-full pending block without squashing!
+        cpu_ctrl
+            .push_transaction_speculative_classified(
+                &bob_overflow,
+                None,
+                &SpeculativeTrxOptions {
+                    rollback_only_ignore_pending_block: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("rolled-back fallback validation must succeed on CPU-full pending block");
+        assert!(
+            cpu_ctrl
+                .state()
+                .get_account(well_known_name("bobovf").as_u64())
+                .unwrap()
+                .is_none(),
+            "rolled-back fallback validation must leave pending block intact"
+        );
+        assert_eq!(cpu_ctrl.state().undo_depth(), 1);
+
+        // Invalid block header MUST NOT abort the open speculative pending block!
+        let bad_block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot(101),
+                    producer: prod_a,
+                    confirmed: 0,
+                    previous: gen_hs.block_id(),
+                    transaction_mroot: Checksum256([0xff; 32]),
+                    action_mroot: Checksum256::ZERO,
+                    schedule_version: 1,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: sk_a.sign_digest(&Checksum256([0x11; 32])).unwrap(),
+            },
+            transactions: Vec::new(),
+            block_extensions: Vec::new(),
+        };
+        let bad_raw = bad_block.to_fc_bytes().unwrap();
+        assert!(
+            cpu_ctrl.apply_block_detailed(&bad_raw).is_err(),
+            "invalid block must be rejected"
+        );
+        assert!(
+            cpu_ctrl.has_speculative_block(),
+            "invalid block header must NOT abort open speculative pending block"
+        );
+        assert_eq!(cpu_ctrl.state().undo_depth(), 1);
+        assert!(
+            cpu_ctrl
+                .state()
+                .get_account(well_known_name("acct4").as_u64())
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. NET-full pending block: 4 transactions fit in `4 * sample_net_bytes + sample_net_bytes / 2`;
+        //    the 5th honest transaction (from `bob`) MUST return BlockBudgetExhausted with 0 failure bill,
+        //    and single- + multi-authorizer dry_run + read_only MUST still succeed!
+        assert!(sample_net_bytes > 0);
+        let max_net = sample_net_bytes * 4 + sample_net_bytes / 2;
+        let mut net_ctrl = build_ctrl(200_000, 100, max_net);
+        for name_str in fill_names {
+            let tx = newaccount_trx(EOSIO_ACCOUNT, well_known_name(name_str), &sk_eosio);
+            net_ctrl
+                .push_transaction_speculative_classified(
+                    &tx,
+                    None,
+                    &SpeculativeTrxOptions::default(),
+                )
+                .expect("fill tx must fit in pending block NET budget");
+        }
+        assert!(net_ctrl.has_speculative_block());
+        assert_eq!(net_ctrl.state().undo_depth(), 1);
+
+        let err = net_ctrl
+            .push_transaction_speculative_classified(
+                &bob_overflow,
+                None,
+                &SpeculativeTrxOptions::default(),
+            )
+            .expect_err("5th tx must exceed remaining pending block NET budget");
+        assert!(
+            err.is_block_budget_exhausted(),
+            "full pending block NET overflow MUST be BlockBudgetExhausted, got {err:?}"
+        );
+        let bob_sb = net_ctrl.subjective_billing_snapshot(Some(bob));
+        assert!(
+            bob_sb
+                .account
+                .as_ref()
+                .is_none_or(|a| a.decayed_failure_cpu_us == 0 && a.failures_in_window == 0),
+            "full pending block NET overflow must charge 0 subjective failure billing: {:?}",
+            bob_sb.account
+        );
+        net_ctrl
+            .push_transaction_speculative_classified(
+                &tx_dry,
+                None,
+                &SpeculativeTrxOptions {
+                    dry_run: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("dry_run must succeed on NET-full pending block");
+        net_ctrl
+            .push_transaction_speculative_classified(
+                &multi_auth_dry,
+                None,
+                &SpeculativeTrxOptions {
+                    dry_run: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("multi-authorizer dry_run must succeed on NET-full pending block");
+        net_ctrl
+            .push_transaction_speculative_classified(
+                &tx_ro,
+                None,
+                &SpeculativeTrxOptions {
+                    read_only: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("read_only must succeed on NET-full pending block");
+        net_ctrl
+            .push_transaction_speculative_classified(
+                &bob_overflow,
+                None,
+                &SpeculativeTrxOptions {
+                    rollback_only_ignore_pending_block: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .expect("rolled-back fallback validation must succeed on NET-full pending block");
+        assert!(
+            net_ctrl
+                .state()
+                .get_account(well_known_name("bobovf").as_u64())
+                .unwrap()
+                .is_none(),
+            "rolled-back fallback validation must leave NET-full pending block intact"
+        );
+        assert_eq!(net_ctrl.state().undo_depth(), 1);
+
+        // 3. Pre-`ONLY_BILL_FIRST_AUTHORIZER` multi-authorizer (`eosio` + `bob`) `dry_run` on
+        //    BOTH CPU-full and NET-full pending blocks (exercises the multi-account
+        //    `add_transaction_resource_usage_with_limits_opts` path directly).
+        let run_legacy_multi_auth = |max_block_cpu: u32, min_tx_cpu: u32, max_block_net: u64| {
+            let replay = crate::legacy_dpos::LegacyReplayState::from_genesis(
+                spec.clone(),
+                BlockSlot(100),
+                sk_eosio.public_key(),
+            )
+            .unwrap();
+            assert!(
+                !replay.rule_flags().only_bill_first_authorizer_enabled(),
+                "legacy genesis must have ONLY_BILL_FIRST_AUTHORIZER inactive"
+            );
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let mut cfg = default_chain_config();
+            cfg.max_block_cpu_usage = max_block_cpu;
+            cfg.min_transaction_cpu_usage = min_tx_cpu;
+            cfg.max_block_net_usage = max_block_net;
+            blk.put_global_property(&GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: cfg,
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            })
+            .unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            blk.put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: u64::from(max_block_cpu) / 2,
+                    max: u64::from(max_block_cpu),
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: max_block_net / 2,
+                    max: max_block_net,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            })
+            .unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: u64::from(max_block_cpu),
+                virtual_net_limit: max_block_net,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            let gen_id = replay.block_id();
+            blk.record_block_summary(1, *gen_id.as_bytes()).unwrap();
+            for (acct, pk) in [
+                (EOSIO_ACCOUNT, sk_eosio.public_key()),
+                (bob, sk_bob.public_key()),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                let auth = StateAuth {
+                    threshold: 1,
+                    keys: vec![StateKeyWeight {
+                        key: wire_pubkey_to_state(&pk),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                };
+                for perm in [well_known_name("owner"), well_known_name("active")] {
+                    blk.put_permission(&PermissionRow {
+                        parent: if perm == well_known_name("owner") {
+                            0
+                        } else {
+                            well_known_name("owner").as_u64()
+                        },
+                        owner: acct.as_u64(),
+                        name: perm.as_u64(),
+                        last_updated: 0,
+                        last_used: 0,
+                        auth: auth.clone(),
+                    })
+                    .unwrap();
+                }
+            }
+            blk.commit_block(1, gen_id).unwrap();
+            state.commit_irreversible(1).unwrap();
+
+            let mut executor =
+                LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)
+                    .unwrap();
+            let mut policy = SpeculativeTrxPolicy::default();
+            let mut pending = SpeculativePendingBlockState::default();
+            let legacy_prefix = u32::from_le_bytes(gen_id.as_bytes()[8..12].try_into().unwrap());
+            let make_legacy_act = |creator: Name, new_acct: Name| {
+                let auth = Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_bob.public_key(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                };
+                let mut data = creator.to_fc_bytes().unwrap();
+                data.extend(new_acct.to_fc_bytes().unwrap());
+                data.extend(auth.to_fc_bytes().unwrap());
+                data.extend(auth.to_fc_bytes().unwrap());
+                Action {
+                    account: EOSIO_ACCOUNT,
+                    name: well_known_name("newaccount"),
+                    authorization: vec![PermissionLevel {
+                        actor: creator,
+                        permission: well_known_name("active"),
+                    }],
+                    data,
+                }
+            };
+            for name_str in fill_names {
+                let trx = Transaction {
+                    header: TransactionHeader {
+                        expiration: exp_sec,
+                        ref_block_num: 1,
+                        ref_block_prefix: legacy_prefix,
+                        max_net_usage_words: VarUint32(0),
+                        max_cpu_usage_ms: 0,
+                        delay_sec: VarUint32(0),
+                    },
+                    context_free_actions: Vec::new(),
+                    actions: vec![make_legacy_act(EOSIO_ACCOUNT, well_known_name(name_str))],
+                    transaction_extensions: Vec::new(),
+                };
+                let sig = sk_eosio
+                    .sign_digest(&trx.sig_digest(&chain_id, &[]).unwrap())
+                    .unwrap();
+                let packed = PackedTransaction::from_signed_transaction(
+                    &SignedTransaction {
+                        transaction: trx,
+                        signatures: vec![sig],
+                        context_free_data: Vec::new(),
+                    },
+                    CompressionType::None,
+                )
+                .unwrap();
+                replay
+                    .push_transaction_speculative_classified(
+                        &mut state,
+                        &mut executor,
+                        &mut policy,
+                        &packed,
+                        None,
+                        &SpeculativeTrxOptions::default(),
+                        true,
+                        Some(&mut pending),
+                    )
+                    .expect("legacy fill tx must fit");
+            }
+            let legacy_multi_dry = PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: Transaction {
+                        header: TransactionHeader {
+                            expiration: exp_sec,
+                            ref_block_num: 1,
+                            ref_block_prefix: legacy_prefix,
+                            max_net_usage_words: VarUint32(0),
+                            max_cpu_usage_ms: 0,
+                            delay_sec: VarUint32(0),
+                        },
+                        context_free_actions: Vec::new(),
+                        actions: vec![
+                            make_legacy_act(EOSIO_ACCOUNT, well_known_name("lmdra")),
+                            make_legacy_act(bob, well_known_name("lmdrb")),
+                        ],
+                        transaction_extensions: Vec::new(),
+                    },
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap();
+            replay
+                .push_transaction_speculative_classified(
+                    &mut state,
+                    &mut executor,
+                    &mut policy,
+                    &legacy_multi_dry,
+                    None,
+                    &SpeculativeTrxOptions {
+                        dry_run: true,
+                        ..SpeculativeTrxOptions::default()
+                    },
+                    true,
+                    Some(&mut pending),
+                )
+                .expect("pre-ONLY_BILL_FIRST_AUTHORIZER multi-authorizer dry_run must succeed on full pending block");
+            assert!(
+                state
+                    .get_account(well_known_name("lmdra").as_u64())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(state.undo_depth(), 1);
+        };
+        run_legacy_multi_auth(45_000, 10_000, 1_048_576);
+        run_legacy_multi_auth(200_000, 100, max_net);
+    }
+
+    /// Issue #235 (canonical error-class & SHiP `except` parity):
+    /// When `BlockExecEnv::defer_block_budget_exhaustion == false` (block validation, scheduled
+    /// transactions, `eosio::onerror`, production, default `head` mode), a post-billing block CPU
+    /// or NET overrun in `ValidateScheduledBody` or `ValidateOnerror` MUST return
+    /// `TxExecError::Permanent(ChainError::ValidationFailed)` (taking the deterministic
+    /// soft/hard-fail path rather than rejecting the block!) with `main`'s exact `except` text:
+    /// - CPU: `"billed CPU time (<X> us) exceeds objective limit (<Y> us)"`
+    /// - NET: `"transaction net usage (<X> bytes) exceeds objective limit (<Y> bytes)"`
+    ///
+    /// Tested for both `ONLY_BILL_FIRST_AUTHORIZER` active and inactive.
+    #[test]
+    fn issue_235_scheduled_body_and_onerror_preserve_main_block_budget_error_class_and_text() {
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, DynamicGlobalPropertyRow, GlobalPropertyRow,
+            ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow,
+            ResourceUsageRow, UsageAccumulator,
+        };
+        use antelope_state::{ChainState, ReversibleLimits};
+
+        let chain_id = Checksum256([0xb5u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-235-sched-onerror".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let sys_accounts = SystemAccounts::from_identity(&spec.identity).unwrap();
+        let alice = well_known_name("alice");
+
+        for only_first in [false, true] {
+            let mut features = FeatureSet::empty();
+            if only_first {
+                features
+                    .activate(ProtocolFeature::OnlyBillFirstAuthorizer, 1)
+                    .unwrap();
+            }
+            let rule_flags = features.rule_flags();
+            assert_eq!(rule_flags.only_bill_first_authorizer_enabled(), only_first);
+
+            let run_case = |max_block_net: u64,
+                            pending_cpu: u64,
+                            initial_net: u64,
+                            with_rl_cfg: bool,
+                            billing_mode: TxCpuBillingMode<'_>|
+             -> TxExecError {
+                let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+                let mut blk = state.open_block_session().unwrap();
+                let wdef = WasmConfig::SPRING_DEFAULT;
+                let mut cfg = default_chain_config();
+                cfg.max_block_cpu_usage = 200_000;
+                cfg.max_transaction_cpu_usage = 150_000;
+                cfg.min_transaction_cpu_usage = 100;
+                cfg.max_block_net_usage = max_block_net;
+                cfg.max_transaction_net_usage = 524_288;
+                blk.put_global_property(&GlobalPropertyRow {
+                    chain_id: *chain_id.as_bytes(),
+                    configuration: cfg,
+                    wasm_configuration: antelope_state::types::WasmConfig {
+                        max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                        max_table_elements: wdef.max_table_elements,
+                        max_section_elements: wdef.max_section_elements,
+                        max_linear_memory_init: wdef.max_linear_memory_init,
+                        max_func_local_bytes: wdef.max_func_local_bytes,
+                        max_nested_structures: wdef.max_nested_structures,
+                        max_symbol_bytes: wdef.max_symbol_bytes,
+                        max_module_bytes: wdef.max_module_bytes,
+                        max_code_bytes: wdef.max_code_bytes,
+                        max_pages: wdef.max_pages,
+                        max_call_depth: wdef.max_call_depth,
+                    },
+                    ..GlobalPropertyRow::default()
+                })
+                .unwrap();
+                blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                    .unwrap();
+                blk.put_protocol_state(&ProtocolStateRow::default())
+                    .unwrap();
+                if with_rl_cfg {
+                    blk.put_resource_limits_config(&ResourceLimitsConfigRow {
+                        cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                            target: 20_000,
+                            max: 200_000,
+                            periods: 120,
+                            max_multiplier: 1_000,
+                            contract_rate: antelope_state::types::Ratio {
+                                numerator: 99,
+                                denominator: 100,
+                            },
+                            expand_rate: antelope_state::types::Ratio {
+                                numerator: 1_000,
+                                denominator: 999,
+                            },
+                        },
+                        net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                            target: 104_857,
+                            max: 1_048_576,
+                            periods: 120,
+                            max_multiplier: 1_000,
+                            contract_rate: antelope_state::types::Ratio {
+                                numerator: 99,
+                                denominator: 100,
+                            },
+                            expand_rate: antelope_state::types::Ratio {
+                                numerator: 1_000,
+                                denominator: 999,
+                            },
+                        },
+                        account_cpu_usage_average_window: 172_800,
+                        account_net_usage_average_window: 172_800,
+                    })
+                    .unwrap();
+                }
+                blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                    pending_cpu_usage: pending_cpu,
+                    pending_net_usage: 0,
+                    virtual_cpu_limit: 200_000,
+                    virtual_net_limit: 1_048_576,
+                    ..ResourceLimitsStateRow::default()
+                })
+                .unwrap();
+                for acct in [EOSIO_ACCOUNT, alice] {
+                    blk.put_account(&AccountRow {
+                        name: acct.as_u64(),
+                        creation_date: 0,
+                        abi: Vec::new(),
+                    })
+                    .unwrap();
+                    blk.put_account_metadata(&AccountMetadataRow {
+                        name: acct.as_u64(),
+                        recv_sequence: 0,
+                        auth_sequence: 0,
+                        code_sequence: 0,
+                        abi_sequence: 0,
+                        code_hash: [0u8; 32],
+                        last_code_update: 0,
+                        flags: if acct == EOSIO_ACCOUNT {
+                            ACCOUNT_FLAG_PRIVILEGED
+                        } else {
+                            0
+                        },
+                        vm_type: 0,
+                        vm_version: 0,
+                    })
+                    .unwrap();
+                    blk.put_resource_limits(&ResourceLimitsRow {
+                        owner: acct.as_u64(),
+                        net_weight: -1,
+                        cpu_weight: -1,
+                        ram_bytes: -1,
+                    })
+                    .unwrap();
+                    blk.put_resource_usage(&ResourceUsageRow {
+                        owner: acct.as_u64(),
+                        net_usage: UsageAccumulator::default(),
+                        cpu_usage: UsageAccumulator::default(),
+                        ram_usage: 0,
+                    })
+                    .unwrap();
+                }
+
+                let native_reg = NativeActionRegistry::spring_shared();
+                let admission_reg = ActionAdmissionRegistry::spring_shared();
+                let exec_env = BlockExecEnv::new(
+                    &spec,
+                    sys_accounts,
+                    &features,
+                    rule_flags,
+                    native_reg.as_ref(),
+                    admission_reg.as_ref(),
+                    &[],
+                    &[],
+                    0,
+                    101,
+                    BlockSlot(101),
+                    spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap(),
+                    false,
+                    150_000,
+                    false,
+                );
+                if !with_rl_cfg {
+                    exec_env.fallback_block_net.set(Some(524_288));
+                }
+                assert!(!exec_env.defer_block_budget_exhaustion);
+                let mut executor = LegacyBlockExecutor::new(
+                    ExecutionTier::Wasmi,
+                    &WasmConfig::SPRING_DEFAULT,
+                    None,
+                )
+                .unwrap();
+                let mut tx_session = blk
+                    .begin_undo_session(antelope_state::UndoLevel::Transaction)
+                    .unwrap();
+                let actions = if only_first {
+                    vec![Action {
+                        account: alice,
+                        name: well_known_name("noop"),
+                        authorization: vec![PermissionLevel {
+                            actor: alice,
+                            permission: well_known_name("active"),
+                        }],
+                        data: Vec::new(),
+                    }]
+                } else {
+                    // Two distinct authorizers so the `!only_first` pass exercises the multi-account
+                    // branch in `validate_and_bill_transaction_resources_cached`.
+                    vec![Action {
+                        account: alice,
+                        name: well_known_name("noop"),
+                        authorization: vec![
+                            PermissionLevel {
+                                actor: alice,
+                                permission: well_known_name("active"),
+                            },
+                            PermissionLevel {
+                                actor: EOSIO_ACCOUNT,
+                                permission: well_known_name("active"),
+                            },
+                        ],
+                        data: Vec::new(),
+                    }]
+                };
+                let trx = Transaction {
+                    header: TransactionHeader {
+                        expiration: 1_000_000,
+                        ref_block_num: 100,
+                        ref_block_prefix: 0,
+                        max_net_usage_words: VarUint32(0),
+                        max_cpu_usage_ms: 0,
+                        delay_sec: VarUint32(0),
+                    },
+                    context_free_actions: Vec::new(),
+                    actions,
+                    transaction_extensions: Vec::new(),
+                };
+                let is_onerror = matches!(billing_mode, TxCpuBillingMode::ValidateOnerror { .. });
+                match execute_transaction_body_with_overrides(
+                    &mut tx_session,
+                    &mut executor.wasm_cache,
+                    &exec_env,
+                    &trx,
+                    &[],
+                    Some(Checksum256([0x12; 32])),
+                    is_onerror,
+                    !is_onerror,
+                    false,
+                    initial_net,
+                    &mut TxDeadline::unbounded(),
+                    billing_mode,
+                    None,
+                    is_onerror.then_some(alice),
+                    None,
+                ) {
+                    Ok(_) => panic!("post-billing block-budget overrun must fail"),
+                    Err(err) => err,
+                }
+            };
+
+            // 1. ValidateScheduledBody — CPU block overrun (10000 us > remaining 5000 us).
+            match run_case(
+                1_048_576,
+                195_000,
+                0,
+                true,
+                TxCpuBillingMode::ValidateScheduledBody {
+                    cpu_usage_us: 10_000,
+                },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason, "billed CPU time (10000 us) exceeds objective limit (5000 us)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateScheduledBody CPU overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+
+            // 2. ValidateOnerror — CPU block overrun (10000 us > remaining 5000 us).
+            match run_case(
+                1_048_576,
+                195_000,
+                0,
+                true,
+                TxCpuBillingMode::ValidateOnerror {
+                    cpu_usage_us: 10_000,
+                },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason, "billed CPU time (10000 us) exceeds objective limit (5000 us)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateOnerror CPU overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+
+            // 3. ValidateScheduledBody — NET block overrun (128 bytes > max_block_net_usage 64 bytes).
+            match run_case(
+                64,
+                0,
+                128,
+                false,
+                TxCpuBillingMode::ValidateScheduledBody { cpu_usage_us: 200 },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason,
+                        "transaction net usage (128 bytes) exceeds objective limit (64 bytes)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateScheduledBody NET overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
+
+            // 4. ValidateOnerror — NET block overrun (128 bytes > max_block_net_usage 64 bytes).
+            match run_case(
+                64,
+                0,
+                128,
+                false,
+                TxCpuBillingMode::ValidateOnerror { cpu_usage_us: 200 },
+            ) {
+                TxExecError::Permanent(ChainError::ValidationFailed { reason, .. }) => {
+                    assert_eq!(
+                        reason,
+                        "transaction net usage (128 bytes) exceeds objective limit (64 bytes)",
+                        "only_first={only_first}"
+                    );
+                }
+                other => panic!(
+                    "ValidateOnerror NET overrun must be Permanent ValidationFailed, got {:?}",
+                    other.into_chain_error()
+                ),
+            }
         }
     }
 }

@@ -292,6 +292,8 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
     ctrl: &mut SavannaChainController<B>,
     output_path: &Path,
 ) -> Result<(Checksum256, u64)> {
+    ctrl.abort_pending_speculative_block()
+        .context("failed aborting pending speculative block prior to snapshot export")?;
     // When reversible blocks are pending, `apply_block_detailed` / `produce_block` already
     // staged `BlockState(head)` in `live_overlay` while preserving finalized `BlockState(lib)`
     // in the durable backend; only write `BlockState` directly to the backend when `head == lib`.

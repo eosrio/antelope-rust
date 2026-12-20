@@ -514,6 +514,12 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     /// The writer settles the transaction pool from these without unpacking block
     /// transactions again.
     joined: Vec<JoinedBlock>,
+    /// Opt-in `[http] read_mode = "speculative"`: keep accepted signed non-dry-run speculative
+    /// transaction writes squashed into one pending speculative block (`undo_depth == 1`) until
+    /// [`Self::abort_pending_speculative_block`] runs. Defaults to `false` (`head` mode).
+    keep_speculative_writes: bool,
+    /// Pending-block tracking metadata for the currently open speculative pending block session.
+    speculative_pending: antelope_chain::SpeculativePendingBlockState,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -684,6 +690,8 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             gate: None,
             failed: false,
             joined: Vec::new(),
+            keep_speculative_writes: false,
+            speculative_pending: antelope_chain::SpeculativePendingBlockState::default(),
         };
         let inserted = match log.as_deref() {
             Some(block_log) => follower.replay_log(block_log)?,
@@ -873,6 +881,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        self.abort_pending_speculative_block()?;
         if self.ship.is_some() {
             let tip_lib_num = self.tip().last_irreversible_block_num();
             let tip_lib_id = self
@@ -1078,6 +1087,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        self.abort_pending_speculative_block()?;
         self.failed = true;
         self.finalize(before_commit)?;
         self.trim_side_branches(None);
@@ -1128,7 +1138,15 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     head_block_num: self.head().block_num(),
                 })?;
             context.precheck_block(block)?;
+        } else if self.has_speculative_block() {
+            // When an opt-in speculative pending block is open, verify the linear child's header
+            // and producer signature before aborting pending writes so a forged block extending
+            // head cannot wipe the pending block.
+            self.tip().signing_context().precheck_block(block)?;
         }
+        // Abort any open speculative pending block only after stateless wire/budget/header
+        // checks succeed, immediately before mutating or switching `self.state`.
+        self.abort_pending_speculative_block()?;
         let old = rank(self.tip());
         self.failed = true;
         let mut joined = self.switch_to(parent)?;
@@ -1467,12 +1485,72 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        self.abort_pending_speculative_block()?;
         self.failed = true;
         if let Some(ship) = &self.ship {
             ship.flush_and_sync(self.lib().0)?;
         }
         self.state.sync_backend()?;
         self.failed = false;
+        Ok(())
+    }
+
+    pub(super) const fn keeps_speculative_writes(&self) -> bool {
+        self.keep_speculative_writes
+    }
+
+    pub(super) fn set_keep_speculative_writes(&mut self, enabled: bool) -> Result<()> {
+        self.keep_speculative_writes = enabled;
+        if !enabled && self.state.has_speculative_block() {
+            self.abort_pending_speculative_block()?;
+        }
+        Ok(())
+    }
+
+    pub(super) const fn has_speculative_block(&self) -> bool {
+        self.state.has_speculative_block()
+    }
+
+    /// Single canonical abort entry point for any open speculative pending block session on
+    /// this legacy follower.
+    ///
+    /// Clears pending-block tracking metadata, rolls back the pending [`UndoLevel::Block`] undo
+    /// session on `self.state`, and enforces exact post-abort `undo_depth == 0` (marking
+    /// `self.failed = true` and fail-stopping on any violation).
+    ///
+    /// MUST be called before every block apply, fork switch, LIB commit, snapshot export,
+    /// Savanna switch handoff, or shutdown flush.
+    pub(super) fn abort_pending_speculative_block(&mut self) -> Result<()> {
+        self.speculative_pending.clear();
+        if let Err(err) = self.state.abort_speculative_block() {
+            self.failed = true;
+            anyhow::bail!("legacy follower failed aborting pending speculative block: {err}");
+        }
+        if self.state.has_speculative_block() || self.state.undo_depth() != 0 {
+            self.failed = true;
+            anyhow::bail!(
+                "legacy follower post-abort undo-depth invariant violated: expected 0, found {} (has_speculative_block={})",
+                self.state.undo_depth(),
+                self.state.has_speculative_block()
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_undo_depth_invariant(&mut self) -> std::result::Result<(), ChainError> {
+        let has_spec = self.state.has_speculative_block();
+        let expected = usize::from(has_spec);
+        let actual = self.state.undo_depth();
+        if actual != expected {
+            self.failed = true;
+            return Err(ChainError::LocalFault {
+                block_num: self.head().block_num(),
+                component: "legacy_speculative_pending_block".to_owned(),
+                reason: format!(
+                    "legacy follower undo-depth invariant violated: expected {expected} (has_speculative_block={has_spec}), found {actual}"
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1485,10 +1563,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.failed = true;
     }
 
-    /// Executes a transaction on top of the selected head and rolls it back, as Spring does
-    /// for a transaction it receives before the Savanna switch. The head state is the same
-    /// before and after: a transaction never holds an undo session past this call, so the
-    /// next block, fork switch or LIB commit sees exactly the state the head block left.
+    /// Executes a transaction speculatively on top of the selected head (or open speculative
+    /// pending block when `keep_speculative_writes` is enabled in `[http] read_mode =
+    /// "speculative"`).
+    ///
+    /// Enforces the exact undo-depth invariant after every run: `undo_depth == 1` iff a
+    /// speculative pending block session is open, `0` otherwise; any other depth marks the
+    /// follower failed and returns a fail-stop [`ChainError::LocalFault`].
+    #[cfg(test)]
     pub(super) fn push_transaction_speculative(
         &mut self,
         policy: &mut SpeculativeTrxPolicy,
@@ -1496,27 +1578,41 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         pre_recovered: Option<&PreRecoveredTx>,
         opts: &SpeculativeTrxOptions,
     ) -> std::result::Result<TransactionTrace, ChainError> {
+        self.push_transaction_speculative_classified(policy, packed_trx, pre_recovered, opts)
+            .map_err(antelope_chain::SpeculativeExecError::into_chain_error)
+    }
+
+    /// Classified variant of [`Self::push_transaction_speculative`] that distinguishes permanent
+    /// rejection from transient capacity/deadline deferral and node-local faults.
+    pub(super) fn push_transaction_speculative_classified(
+        &mut self,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> std::result::Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
         if self.failed {
-            return Err(ChainError::Spec(
-                "legacy follower requires restart after storage failure".into(),
+            return Err(antelope_chain::SpeculativeExecError::LocalFault(
+                ChainError::LocalFault {
+                    block_num: self.head().block_num(),
+                    component: "legacy_speculative_pending_block".to_owned(),
+                    reason: "legacy follower requires restart after storage failure".into(),
+                },
             ));
         }
-        let open_sessions = self.state.undo_depth();
         let tip = self.path.back().expect("durable anchor");
-        let result = tip.push_transaction_speculative(
+        let result = tip.push_transaction_speculative_classified(
             &mut self.state,
             &mut self.executor,
             policy,
             packed_trx,
             pre_recovered,
             opts,
+            self.keep_speculative_writes,
+            Some(&mut self.speculative_pending),
         );
-        if self.state.undo_depth() != open_sessions {
-            // The rollback itself failed. Never apply a block on top of what is left.
-            self.failed = true;
-            return Err(ChainError::Spec(
-                "legacy follower could not roll back a speculative transaction".into(),
-            ));
+        if let Err(err) = self.verify_undo_depth_invariant() {
+            return Err(antelope_chain::SpeculativeExecError::LocalFault(err));
         }
         result
     }
@@ -4025,6 +4121,258 @@ mod tests {
         assert_eq!(archive.get_block_id(10), Some(chain[9].1));
         drop(archive);
         assert_eq!(dir_sizes_and_sha256(&spring), before);
+        Ok(())
+    }
+
+    /// Issue #235 (extended #232 two-follower state-digest proof):
+    /// One follower runs with pending speculative writes enabled (`speculative` mode), accepts
+    /// dependent pending transaction pairs (`eosio` creates `dave`, then `dave` creates `erin`!)
+    /// plus `dry_run`, `read_only`, and failing transactions between blocks, across a real fork
+    /// switch, and across a restart. Post-block v8 snapshot SHA-256 state digests MUST remain
+    /// 100% identical to a quiet follower that never saw any pending transaction, and the exact
+    /// undo-depth invariant (`1` while open, `0` after every block/fork/flush) MUST hold.
+    #[test]
+    fn issue_235_speculative_pending_writes_two_follower_digest_fork_switch_and_restart()
+    -> Result<()> {
+        use crate::node_runtime::legacy_tests::signed_trx;
+        let mut busy_fixture = Fixture::new()?;
+        let mut quiet_fixture = Fixture::new()?;
+        let mut busy = busy_fixture.open()?;
+        busy.set_keep_speculative_writes(true)?;
+        let mut quiet = quiet_fixture.open()?;
+        assert!(!quiet.keeps_speculative_writes());
+
+        let mut branch_a = busy_fixture.base.clone();
+        let mut branch_b = busy_fixture.base.clone();
+        let round = branch_a.round;
+        let key = Arc::clone(&branch_a.key);
+        let chain_id = busy_fixture.spec.network.chain_id;
+        let timing = busy_fixture.spec.timing;
+        let dave = name("dave");
+        let erin = name("erin");
+        let frank = name("frank");
+        let mut policy = SpeculativeTrxPolicy::default();
+        let scratch = tempfile::tempdir()?;
+
+        let newaccount_by = |head: &BlockHeader,
+                             creator: Name,
+                             new_acct: Name,
+                             exp_offset: i64|
+         -> Result<PackedTransaction> {
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![antelope_primitives::KeyWeight {
+                    key: key.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator.to_fc_bytes()?;
+            data.extend(new_acct.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let act = Action {
+                account: EOSIO_ACCOUNT,
+                name: name("newaccount"),
+                authorization: vec![PermissionLevel {
+                    actor: creator,
+                    permission: name("active"),
+                }],
+                data,
+            };
+            signed_trx(chain_id, &timing, head, &key, vec![act], exp_offset)
+        };
+
+        let run_dependent_pair_and_non_squashing = |follower: &mut Follower,
+                                                    policy: &mut SpeculativeTrxPolicy|
+         -> Result<()> {
+            let head = follower.head().clone();
+            let tx1 = newaccount_by(&head, EOSIO_ACCOUNT, dave, 30)?;
+            let tx2 = newaccount_by(&head, dave, erin, 30)?;
+            let tx_dry = newaccount_by(&head, EOSIO_ACCOUNT, frank, 30)?;
+            let ro_action = Action {
+                account: EOSIO_ACCOUNT,
+                name: name("hello"),
+                authorization: Vec::new(),
+                data: Vec::new(),
+            };
+            let tx_ro = PackedTransaction::from_signed_transaction(
+                &antelope_primitives::SignedTransaction {
+                    transaction: antelope_primitives::Transaction {
+                        header: antelope_primitives::TransactionHeader {
+                            expiration: ((timing.slot_to_timestamp_us(head.timestamp)? / 1_000_000)
+                                + 30) as u32,
+                            ref_block_num: (head.block_num() & 0xffff) as u16,
+                            ref_block_prefix: u32::from_le_bytes(
+                                head.block_id()?.as_bytes()[8..12].try_into().unwrap(),
+                            ),
+                            max_net_usage_words: antelope_primitives::VarUint32(0),
+                            max_cpu_usage_ms: 0,
+                            delay_sec: antelope_primitives::VarUint32(0),
+                        },
+                        context_free_actions: Vec::new(),
+                        actions: vec![ro_action],
+                        transaction_extensions: Vec::new(),
+                    },
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                antelope_primitives::CompressionType::None,
+            )?;
+            let bad_expired = newaccount_by(&head, EOSIO_ACCOUNT, name("grace"), -1)?;
+
+            // tx1 creates `dave` and stays squashed in the speculative pending block.
+            speculate(follower, policy, &tx1).expect("tx1 newaccount dave");
+            assert!(follower.has_speculative_block());
+            assert_eq!(follower.state().undo_depth(), 1);
+            assert!(follower.state().get_account(dave.as_u64())?.is_some());
+
+            // Snapshot export MUST fail closed while a speculative pending block is open.
+            assert!(
+                state_digest(follower, scratch.path()).is_err(),
+                "snapshot export must fail closed while speculative block is open"
+            );
+
+            // dry_run, read_only, and failed txs MUST NOT squash into pending state.
+            follower
+                .push_transaction_speculative(
+                    policy,
+                    &tx_dry,
+                    None,
+                    &SpeculativeTrxOptions {
+                        dry_run: true,
+                        ..SpeculativeTrxOptions::default()
+                    },
+                )
+                .expect("dry_run succeeds");
+            assert!(
+                follower.state().get_account(frank.as_u64())?.is_none(),
+                "dry_run must never squash into pending block"
+            );
+            follower
+                .push_transaction_speculative(
+                    policy,
+                    &tx_ro,
+                    None,
+                    &SpeculativeTrxOptions {
+                        read_only: true,
+                        ..SpeculativeTrxOptions::default()
+                    },
+                )
+                .expect("read_only succeeds");
+            assert!(speculate(follower, policy, &bad_expired).is_err());
+            assert_eq!(follower.state().undo_depth(), 1);
+
+            // Dependent tx2 (`dave` creates `erin`) MUST succeed because `dave` is applied.
+            speculate(follower, policy, &tx2).expect("dependent tx2 succeeds on pending dave");
+            assert!(follower.has_speculative_block());
+            assert_eq!(follower.state().undo_depth(), 1);
+            assert!(follower.state().get_account(erin.as_u64())?.is_some());
+            Ok(())
+        };
+
+        // 1. Apply 3 linear blocks on branch A, accepting dependent pending pairs between each.
+        for slot in round..round + 3 {
+            let block = branch_a.next(slot, 0)?;
+            assert!(reversible(&mut busy, &block)?);
+            assert!(reversible(&mut quiet, &block)?);
+            assert!(!busy.has_speculative_block());
+            assert_eq!(busy.state().undo_depth(), 0);
+            assert_eq!(busy.id(), quiet.id());
+            assert!(busy.state().get_account(dave.as_u64())?.is_none());
+            assert!(busy.state().get_account(erin.as_u64())?.is_none());
+            assert_eq!(
+                state_digest(&busy, scratch.path())?,
+                state_digest(&quiet, scratch.path())?,
+                "post-block digest mismatch at #{} after speculative pending pairs",
+                block.block_num()
+            );
+
+            run_dependent_pair_and_non_squashing(&mut busy, &mut policy)?;
+        }
+
+        // 1b. A forged linear block (`previous == head`, invalid signature) MUST be rejected by
+        //     cheap header precheck WITHOUT aborting `busy`'s open speculative pending block.
+        {
+            let mut forged = branch_a.clone().next(round + 3, 0)?;
+            let wrong_key = PrivateKey::from_k1_bytes([0xee; 32])?;
+            forged.signed_header.producer_signature =
+                wrong_key.sign_digest(&Checksum256([0x33; 32]))?;
+            assert!(
+                reversible(&mut busy, &forged).is_err(),
+                "forged linear block must be rejected"
+            );
+            assert!(
+                busy.has_speculative_block(),
+                "forged linear block must NOT abort open speculative pending block"
+            );
+            assert_eq!(busy.state().undo_depth(), 1);
+            assert!(busy.state().get_account(erin.as_u64())?.is_some());
+        }
+
+        // 2. Fork switch while `busy` has an active pending speculative block (`dave` + `erin`)!
+        //    Branch B starts from the common ancestor with 4 blocks (longer than Branch A's 3).
+        for (i, slot) in (round + 10..round + 14).enumerate() {
+            let block = branch_b.next(slot, 0)?;
+            let changed_busy = reversible(&mut busy, &block)?;
+            let changed_quiet = reversible(&mut quiet, &block)?;
+            assert_eq!(
+                changed_busy, changed_quiet,
+                "fork-choice mismatch at B[{i}]"
+            );
+            assert!(!busy.has_speculative_block());
+            assert_eq!(busy.state().undo_depth(), 0);
+            assert_eq!(busy.id(), quiet.id());
+            assert!(busy.state().get_account(dave.as_u64())?.is_none());
+            assert!(busy.state().get_account(erin.as_u64())?.is_none());
+            assert_eq!(
+                state_digest(&busy, scratch.path())?,
+                state_digest(&quiet, scratch.path())?,
+                "post-fork-block digest mismatch at B[{i}]"
+            );
+            // Push another dependent pair mid-fork-sequence as well.
+            run_dependent_pair_and_non_squashing(&mut busy, &mut policy)?;
+        }
+
+        // 3. Abrupt crash-restart (NO `flush()`) while a dependent pending pair is open on
+        //    `busy` (`has_speculative_block() == true`, `undo_depth == 1`): dropping `busy`
+        //    unflushed MUST discard the in-memory pending writes, and reopening from disk MUST
+        //    recover the exact canonical head and state digest of `quiet` bit-for-bit.
+        assert!(busy.has_speculative_block());
+        assert_eq!(busy.state().undo_depth(), 1);
+        assert!(busy.state().get_account(dave.as_u64())?.is_some());
+        assert!(busy.state().get_account(erin.as_u64())?.is_some());
+        let expected_head = quiet.id();
+        let expected_digest = state_digest(&quiet, scratch.path())?;
+        drop(busy);
+
+        let mut busy_restarted = busy_fixture.open()?;
+        assert_eq!(busy_restarted.id(), expected_head);
+        assert!(!busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 0);
+        assert!(busy_restarted.state().get_account(dave.as_u64())?.is_none());
+        assert!(busy_restarted.state().get_account(erin.as_u64())?.is_none());
+        assert_eq!(
+            state_digest(&busy_restarted, scratch.path())?,
+            expected_digest,
+            "crash-restarted speculative follower must match quiet follower bit-for-bit"
+        );
+
+        // 4. Also verify graceful shutdown `flush()` aborts an open speculative pending block
+        //    cleanly (`undo_depth == 0`) and matches `quiet`'s state digest.
+        busy_restarted.set_keep_speculative_writes(true)?;
+        run_dependent_pair_and_non_squashing(&mut busy_restarted, &mut policy)?;
+        assert!(busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 1);
+        busy_restarted.flush()?;
+        assert!(!busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 0);
+        assert_eq!(
+            state_digest(&busy_restarted, scratch.path())?,
+            expected_digest,
+            "gracefully flushed speculative follower must match quiet follower bit-for-bit"
+        );
         Ok(())
     }
 }

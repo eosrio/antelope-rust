@@ -604,6 +604,11 @@ pub struct PendingTrxPool {
     /// nothing and is skipped: insertion prunes first, at its own time, and only queues a
     /// transaction that expires later than that.
     pruned_at_sec: Option<u32>,
+    /// Monotonic counter incremented whenever any transaction leaves `by_id` via expiry,
+    /// permanent eviction, or block inclusion. Callers holding an open speculative pending block
+    /// compare against this epoch so an evicted or expired predecessor can never leave stale
+    /// writes applied.
+    eviction_epoch: u64,
 }
 
 impl Default for PendingTrxPool {
@@ -625,7 +630,15 @@ impl PendingTrxPool {
             recent_included: HashSet::new(),
             recent_included_order: VecDeque::new(),
             pruned_at_sec: None,
+            eviction_epoch: 0,
         }
+    }
+
+    /// Monotonic epoch incremented whenever any transaction is removed from the pool (expiry,
+    /// eviction, or block inclusion).
+    #[must_use]
+    pub const fn eviction_epoch(&self) -> u64 {
+        self.eviction_epoch
     }
 
     /// Returns the number of queued pending transactions.
@@ -661,12 +674,23 @@ impl PendingTrxPool {
     /// Expired transactions are pruned as on insertion, but only when the pool looks full,
     /// since pruning can only make room.
     pub fn lacks_room_for(&mut self, packed: &PackedTransaction, now_sec: u32) -> bool {
+        self.lacks_room_for_tracking_expiry(packed, now_sec).0
+    }
+
+    /// Variant of [`Self::lacks_room_for`] that also reports how many expired transactions were
+    /// pruned while checking capacity, so callers maintaining a speculative pending block can
+    /// rebuild pending state if a predecessor expired.
+    pub fn lacks_room_for_tracking_expiry(
+        &mut self,
+        packed: &PackedTransaction,
+        now_sec: u32,
+    ) -> (bool, usize) {
         let byte_len = Self::queued_byte_len(packed);
         if !self.is_full_for(byte_len) {
-            return false;
+            return (false, 0);
         }
-        self.prune_expired(now_sec);
-        self.is_full_for(byte_len)
+        let expired = self.prune_expired(now_sec);
+        (self.is_full_for(byte_len), expired)
     }
 
     fn is_full_for(&self, byte_len: usize) -> bool {
@@ -798,6 +822,9 @@ impl PendingTrxPool {
                 true
             }
         });
+        if removed > 0 {
+            self.eviction_epoch = self.eviction_epoch.saturating_add(1);
+        }
         removed
     }
 
@@ -860,12 +887,43 @@ impl PendingTrxPool {
         (packed_out, pre_out, lanes_out)
     }
 
+    /// Returns up to `max_count` unexpired candidate transactions ordered deterministically by
+    /// arrival sequence (FIFO) together with their transaction IDs, optional cached off-thread
+    /// [`PreRecoveredTx`] hints, originating [`antelope_chain::SubjectiveBillingLane`], and the
+    /// number of expired transactions pruned during this call.
+    #[allow(clippy::type_complexity)]
+    pub fn snapshot_candidates_with_ids_pre_recovered_and_lanes(
+        &mut self,
+        max_count: usize,
+        now_sec: u32,
+    ) -> (
+        Vec<(
+            Checksum256,
+            PackedTransaction,
+            Option<PreRecoveredTx>,
+            antelope_chain::SubjectiveBillingLane,
+        )>,
+        usize,
+    ) {
+        let expired = self.prune_expired(now_sec);
+        let mut items: Vec<(&Checksum256, &QueuedTrx)> = self.by_id.iter().collect();
+        items.sort_by_key(|(_, q)| q.received_seq);
+        let out = items
+            .into_iter()
+            .take(max_count)
+            .map(|(&id, q)| (id, q.packed.clone(), q.pre_recovered.clone(), q.lane))
+            .collect();
+        (out, expired)
+    }
+
     /// Removes `trx_ids` that were included in a committed block and remembers them in the bounded
     /// deduplication ring so re-gossiped duplicates are dropped cleanly.
     pub fn mark_included(&mut self, trx_ids: &[Checksum256]) {
+        let mut removed = false;
         for &id in trx_ids {
             if let Some(q) = self.by_id.remove(&id) {
                 self.total_bytes = self.total_bytes.saturating_sub(q.byte_len);
+                removed = true;
             }
             if self.recent_included.insert(id) {
                 self.recent_included_order.push_back(id);
@@ -876,15 +934,25 @@ impl PendingTrxPool {
                 }
             }
         }
+        if removed {
+            self.eviction_epoch = self.eviction_epoch.saturating_add(1);
+        }
     }
 
-    /// Removes permanently rejected transactions (invalid signature, WASM trap, expired, etc.).
-    pub fn evict_permanent(&mut self, trx_ids: &[Checksum256]) {
+    /// Removes permanently rejected transactions (invalid signature, WASM trap, expired, etc.),
+    /// returning the count actually removed from the pool.
+    pub fn evict_permanent(&mut self, trx_ids: &[Checksum256]) -> usize {
+        let mut removed = 0usize;
         for &id in trx_ids {
             if let Some(q) = self.by_id.remove(&id) {
                 self.total_bytes = self.total_bytes.saturating_sub(q.byte_len);
+                removed += 1;
             }
         }
+        if removed > 0 {
+            self.eviction_epoch = self.eviction_epoch.saturating_add(1);
+        }
+        removed
     }
 
     /// Re-inserts transactions from popped reversible blocks during a fork switch so user

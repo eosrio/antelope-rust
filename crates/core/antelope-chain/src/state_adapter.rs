@@ -1047,6 +1047,38 @@ pub fn validate_transaction_cpu_net_limits<B: FinalizedBackend>(
 /// `ResourceLimitsConfigRow` and `ResourceLimitsRow` lookup — eliminates 10 redundant
 /// MDBX/overlay reads per transaction while remaining bit-for-bit identical to calling
 /// [`validate_transaction_cpu_net_limits`] followed by [`add_transaction_resource_usage`].
+/// Result error of [`validate_and_bill_transaction_resources_cached`], separating transient
+/// per-block CPU/NET budget exhaustion from permanent objective transaction/account limit failures.
+#[derive(Debug)]
+pub(crate) enum ResourceBillingError {
+    /// Transaction satisfied its own and billed accounts' limits, but exceeded the remaining
+    /// block CPU or NET budget (transient in speculative/producing execution; never charges
+    /// subjective failure billing and never evicts from the pending pool on rebuild).
+    BlockBudgetExhausted(ChainError),
+    /// Deterministic transaction/account/greylist limit failure or storage error.
+    Other(ChainError),
+}
+
+impl ResourceBillingError {
+    pub(crate) fn into_chain_error(self) -> ChainError {
+        match self {
+            Self::BlockBudgetExhausted(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+impl From<ChainError> for ResourceBillingError {
+    fn from(err: ChainError) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<StateError> for ResourceBillingError {
+    fn from(err: StateError) -> Self {
+        Self::Other(ChainError::from(err))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend>(
     state: &mut ChainState<B>,
@@ -1067,18 +1099,25 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
     pending_slot: u32,
     block_num: u32,
     greylist: Option<&ResourceGreylist>,
-) -> Result<(), ChainError> {
+    ignore_pending_block_usage: bool,
+) -> Result<(), ResourceBillingError> {
     let active_greylist = greylist.filter(|gl| gl.is_active());
     let mut rls_opt = state.get_resource_limits_state()?;
     let (block_net_limit, block_cpu_limit) = match (rls_opt.as_ref(), rl_cfg) {
-        (Some(rls), Some(rc)) => (
-            rc.net_limit_parameters
-                .max
-                .saturating_sub(rls.pending_net_usage),
-            rc.cpu_limit_parameters
-                .max
-                .saturating_sub(rls.pending_cpu_usage),
-        ),
+        (Some(rls), Some(rc)) => {
+            if ignore_pending_block_usage {
+                (rc.net_limit_parameters.max, rc.cpu_limit_parameters.max)
+            } else {
+                (
+                    rc.net_limit_parameters
+                        .max
+                        .saturating_sub(rls.pending_net_usage),
+                    rc.cpu_limit_parameters
+                        .max
+                        .saturating_sub(rls.pending_cpu_usage),
+                )
+            }
+        }
         _ => (cfg.max_block_net_usage, u64::from(cfg.max_block_cpu_usage)),
     };
 
@@ -1090,10 +1129,10 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         let usage_opt = state.get_resource_usage(acct.as_u64())?;
 
         // 1. Objective NET limit check (plus optional speculative/producing greylist cap)
-        let mut net_limit = block_net_limit.min(u64::from(cfg.max_transaction_net_usage));
+        let mut non_block_net_limit = u64::from(cfg.max_transaction_net_usage);
         if trx.header.max_net_usage_words.0 > 0 {
             let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
-            net_limit = net_limit.min(trx_net_limit);
+            non_block_net_limit = non_block_net_limit.min(trx_net_limit);
         }
         let mut greylist_net_limit: Option<u64> = None;
         if let (Some(rls), Some(rc)) = (rls_opt.as_ref(), rl_cfg) {
@@ -1113,7 +1152,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 let acct_net = max_user_use
                     .saturating_sub(used_in_window)
                     .min(i64::MAX as u128) as u64;
-                net_limit = net_limit.min(acct_net);
+                non_block_net_limit = non_block_net_limit.min(acct_net);
 
                 if let Some(gl) = active_greylist
                     && let Some(gl_mult) = gl.effective_multiplier_for(acct)
@@ -1133,42 +1172,50 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 }
             }
         }
+        let net_limit = block_net_limit.min(non_block_net_limit);
         if rounded_net_usage > net_limit {
-            return Err(ChainError::ValidationFailed {
+            let err = ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
                 ),
+            };
+            return Err(if rounded_net_usage <= non_block_net_limit {
+                ResourceBillingError::BlockBudgetExhausted(err)
+            } else {
+                ResourceBillingError::Other(err)
             });
         }
         if let Some(gl_net) = greylist_net_limit
             && rounded_net_usage > gl_net
         {
-            return Err(ChainError::GreylistNetUsageExceeded {
-                block_num,
-                reason: format!(
-                    "transaction net usage ({rounded_net_usage} bytes) exceeds greylist limit ({gl_net} bytes) for account '{acct}'"
-                ),
-            });
+            return Err(ResourceBillingError::Other(
+                ChainError::GreylistNetUsageExceeded {
+                    block_num,
+                    reason: format!(
+                        "transaction net usage ({rounded_net_usage} bytes) exceeds greylist limit ({gl_net} bytes) for account '{acct}'"
+                    ),
+                },
+            ));
         }
 
         // 2. Objective CPU minimum check
         if check_min_cpu && billed_cpu_us < u64::from(cfg.min_transaction_cpu_usage) {
-            return Err(ChainError::ValidationFailed {
+            return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "cannot bill CPU time ({billed_cpu_us} us) less than minimum ({} us)",
                     cfg.min_transaction_cpu_usage
                 ),
-            });
+            }));
         }
 
         // 3. Objective CPU limit check (plus optional speculative/producing greylist cap)
         if billed_cpu_us > 0 {
-            let mut cpu_limit = block_cpu_limit.min(u64::from(cfg.max_transaction_cpu_usage));
+            let mut non_block_cpu_limit = u64::from(cfg.max_transaction_cpu_usage);
             if trx.header.max_cpu_usage_ms > 0 {
                 let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
-                cpu_limit = cpu_limit.min(trx_cpu_limit);
+                non_block_cpu_limit = non_block_cpu_limit.min(trx_cpu_limit);
             }
             let mut greylist_cpu_limit: Option<u64> = None;
             if let (Some(rls), Some(rc)) = (rls_opt.as_ref(), rl_cfg) {
@@ -1188,7 +1235,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                     let acct_cpu = max_user_use
                         .saturating_sub(used_in_window)
                         .min(i64::MAX as u128) as u64;
-                    cpu_limit = cpu_limit.min(acct_cpu);
+                    non_block_cpu_limit = non_block_cpu_limit.min(acct_cpu);
 
                     if let Some(gl) = active_greylist
                         && let Some(gl_mult) = gl.effective_multiplier_for(acct)
@@ -1208,23 +1255,31 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                     }
                 }
             }
+            let cpu_limit = block_cpu_limit.min(non_block_cpu_limit);
             if billed_cpu_us > cpu_limit {
-                return Err(ChainError::ValidationFailed {
+                let err = ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
                         "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
                     ),
+                };
+                return Err(if billed_cpu_us <= non_block_cpu_limit {
+                    ResourceBillingError::BlockBudgetExhausted(err)
+                } else {
+                    ResourceBillingError::Other(err)
                 });
             }
             if let Some(gl_cpu) = greylist_cpu_limit
                 && billed_cpu_us > gl_cpu
             {
-                return Err(ChainError::GreylistCpuUsageExceeded {
-                    block_num,
-                    reason: format!(
-                        "billed CPU time ({billed_cpu_us} us) exceeds greylist limit ({gl_cpu} us) for account '{acct}'"
-                    ),
-                });
+                return Err(ResourceBillingError::Other(
+                    ChainError::GreylistCpuUsageExceeded {
+                        block_num,
+                        reason: format!(
+                            "billed CPU time ({billed_cpu_us} us) exceeds greylist limit ({gl_cpu} us) for account '{acct}'"
+                        ),
+                    },
+                ));
             }
         }
 
@@ -1257,10 +1312,10 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
     }
 
     // General multi-account fallback (uses `get_rl_limits` so block-pending limits apply!).
-    let mut net_limit = block_net_limit.min(u64::from(cfg.max_transaction_net_usage));
+    let mut non_block_net_limit = u64::from(cfg.max_transaction_net_usage);
     if trx.header.max_net_usage_words.0 > 0 {
         let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
-        net_limit = net_limit.min(trx_net_limit);
+        non_block_net_limit = non_block_net_limit.min(trx_net_limit);
     }
     let mut greylist_net_exceeded: Option<(Name, u64)> = None;
     for &acct in billed_accounts {
@@ -1268,7 +1323,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         if let Some(acct_net) =
             compute_account_net_limit_with_row(state, acct, limits, pending_slot, block_num)?
         {
-            net_limit = net_limit.min(acct_net);
+            non_block_net_limit = non_block_net_limit.min(acct_net);
         }
         if let Some(gl) = active_greylist
             && let Some(gl_mult) = gl.effective_multiplier_for(acct)
@@ -1285,36 +1340,44 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             greylist_net_exceeded.get_or_insert((acct, gl_net));
         }
     }
+    let net_limit = block_net_limit.min(non_block_net_limit);
     if rounded_net_usage > net_limit {
-        return Err(ChainError::ValidationFailed {
+        let err = ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
             ),
+        };
+        return Err(if rounded_net_usage <= non_block_net_limit {
+            ResourceBillingError::BlockBudgetExhausted(err)
+        } else {
+            ResourceBillingError::Other(err)
         });
     }
     if let Some((acct, gl_net)) = greylist_net_exceeded {
-        return Err(ChainError::GreylistNetUsageExceeded {
-            block_num,
-            reason: format!(
-                "transaction net usage ({rounded_net_usage} bytes) exceeds greylist limit ({gl_net} bytes) for account '{acct}'"
-            ),
-        });
+        return Err(ResourceBillingError::Other(
+            ChainError::GreylistNetUsageExceeded {
+                block_num,
+                reason: format!(
+                    "transaction net usage ({rounded_net_usage} bytes) exceeds greylist limit ({gl_net} bytes) for account '{acct}'"
+                ),
+            },
+        ));
     }
     if check_min_cpu && billed_cpu_us < u64::from(cfg.min_transaction_cpu_usage) {
-        return Err(ChainError::ValidationFailed {
+        return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "cannot bill CPU time ({billed_cpu_us} us) less than minimum ({} us)",
                 cfg.min_transaction_cpu_usage
             ),
-        });
+        }));
     }
     if billed_cpu_us > 0 {
-        let mut cpu_limit = block_cpu_limit.min(u64::from(cfg.max_transaction_cpu_usage));
+        let mut non_block_cpu_limit = u64::from(cfg.max_transaction_cpu_usage);
         if trx.header.max_cpu_usage_ms > 0 {
             let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
-            cpu_limit = cpu_limit.min(trx_cpu_limit);
+            non_block_cpu_limit = non_block_cpu_limit.min(trx_cpu_limit);
         }
         let mut greylist_cpu_exceeded: Option<(Name, u64)> = None;
         for &acct in billed_accounts {
@@ -1322,7 +1385,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             if let Some(acct_cpu) =
                 compute_account_cpu_limit_with_row(state, acct, limits, pending_slot, block_num)?
             {
-                cpu_limit = cpu_limit.min(acct_cpu);
+                non_block_cpu_limit = non_block_cpu_limit.min(acct_cpu);
             }
             if let Some(gl) = active_greylist
                 && let Some(gl_mult) = gl.effective_multiplier_for(acct)
@@ -1339,24 +1402,32 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 greylist_cpu_exceeded.get_or_insert((acct, gl_cpu));
             }
         }
+        let cpu_limit = block_cpu_limit.min(non_block_cpu_limit);
         if billed_cpu_us > cpu_limit {
-            return Err(ChainError::ValidationFailed {
+            let err = ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
                 ),
+            };
+            return Err(if billed_cpu_us <= non_block_cpu_limit {
+                ResourceBillingError::BlockBudgetExhausted(err)
+            } else {
+                ResourceBillingError::Other(err)
             });
         }
         if let Some((acct, gl_cpu)) = greylist_cpu_exceeded {
-            return Err(ChainError::GreylistCpuUsageExceeded {
-                block_num,
-                reason: format!(
-                    "billed CPU time ({billed_cpu_us} us) exceeds greylist limit ({gl_cpu} us) for account '{acct}'"
-                ),
-            });
+            return Err(ResourceBillingError::Other(
+                ChainError::GreylistCpuUsageExceeded {
+                    block_num,
+                    reason: format!(
+                        "billed CPU time ({billed_cpu_us} us) exceeds greylist limit ({gl_cpu} us) for account '{acct}'"
+                    ),
+                },
+            ));
         }
     }
-    add_transaction_resource_usage_with_limits(
+    add_transaction_resource_usage_with_limits_opts(
         state,
         billed_accounts,
         billed_cpu_us,
@@ -1364,6 +1435,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         pending_slot,
         block_num,
         get_rl_limits,
+        ignore_pending_block_usage,
     )
 }
 
@@ -1435,12 +1507,39 @@ pub(crate) fn add_transaction_resource_usage_with_limits<B: FinalizedBackend>(
     net_usage_bytes: u64,
     time_slot: u32,
     block_num: u32,
+    get_limits: impl FnMut(
+        &ChainState<B>,
+        u64,
+    ) -> Result<Option<antelope_state::types::ResourceLimitsRow>, ChainError>,
+) -> Result<(), ChainError> {
+    add_transaction_resource_usage_with_limits_opts(
+        state,
+        billed_accounts,
+        cpu_usage_us,
+        net_usage_bytes,
+        time_slot,
+        block_num,
+        get_limits,
+        false,
+    )
+    .map_err(ResourceBillingError::into_chain_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_transaction_resource_usage_with_limits_opts<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    billed_accounts: &[Name],
+    cpu_usage_us: u64,
+    net_usage_bytes: u64,
+    time_slot: u32,
+    block_num: u32,
     mut get_limits: impl FnMut(
         &ChainState<B>,
         u64,
     )
         -> Result<Option<antelope_state::types::ResourceLimitsRow>, ChainError>,
-) -> Result<(), ChainError> {
+    ignore_pending_block_usage: bool,
+) -> Result<(), ResourceBillingError> {
     let Some(cfg) = state.get_resource_limits_config()? else {
         return Ok(());
     };
@@ -1513,29 +1612,57 @@ pub(crate) fn add_transaction_resource_usage_with_limits<B: FinalizedBackend>(
     }
 
     if let Some(rls) = &mut limits_state {
-        let charge_block = |resource: &str, pending: u64, charge: u64, max: u64| {
-            pending
-                .checked_add(charge)
-                .filter(|&usage| usage <= max)
-                .ok_or_else(|| ChainError::ValidationFailed {
+        if ignore_pending_block_usage {
+            if cpu_usage_us > cfg.cpu_limit_parameters.max {
+                return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
-                        "block {resource} usage ({pending} + {charge}) exceeds limit ({max})"
+                        "block CPU usage (0 + {cpu_usage_us}) exceeds limit ({})",
+                        cfg.cpu_limit_parameters.max
                     ),
-                })
-        };
-        rls.pending_cpu_usage = charge_block(
-            "CPU",
-            rls.pending_cpu_usage,
-            cpu_usage_us,
-            cfg.cpu_limit_parameters.max,
-        )?;
-        rls.pending_net_usage = charge_block(
-            "NET",
-            rls.pending_net_usage,
-            net_usage_bytes,
-            cfg.net_limit_parameters.max,
-        )?;
+                }));
+            }
+            if net_usage_bytes > cfg.net_limit_parameters.max {
+                return Err(ResourceBillingError::Other(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "block NET usage (0 + {net_usage_bytes}) exceeds limit ({})",
+                        cfg.net_limit_parameters.max
+                    ),
+                }));
+            }
+        } else {
+            let charge_block = |resource: &str, pending: u64, charge: u64, max: u64| {
+                pending
+                    .checked_add(charge)
+                    .filter(|&usage| usage <= max)
+                    .ok_or_else(|| {
+                        let err = ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!(
+                                "block {resource} usage ({pending} + {charge}) exceeds limit ({max})"
+                            ),
+                        };
+                        if charge <= max {
+                            ResourceBillingError::BlockBudgetExhausted(err)
+                        } else {
+                            ResourceBillingError::Other(err)
+                        }
+                    })
+            };
+            rls.pending_cpu_usage = charge_block(
+                "CPU",
+                rls.pending_cpu_usage,
+                cpu_usage_us,
+                cfg.cpu_limit_parameters.max,
+            )?;
+            rls.pending_net_usage = charge_block(
+                "NET",
+                rls.pending_net_usage,
+                net_usage_bytes,
+                cfg.net_limit_parameters.max,
+            )?;
+        }
     }
     // An over-budget receipt must leave all payer rows and block counters intact.
     for usage in updated {

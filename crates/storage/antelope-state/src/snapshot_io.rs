@@ -1619,6 +1619,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<SnapshotExportSummary, StateError> {
+        if self.has_speculative_block() || self.undo_depth() != 0 {
+            return Err(StateError::InvalidOperation(format!(
+                "cannot export v8 snapshot while {} undo session(s) are open (speculative_block_open={})",
+                self.undo_depth(),
+                self.has_speculative_block()
+            )));
+        }
         let path = path.as_ref();
         self.ensure_snapshot_registry_matches_slot_map()?;
         let file = File::create(path).map_err(|e| {

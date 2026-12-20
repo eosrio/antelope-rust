@@ -4887,7 +4887,11 @@ async fn gate_middleware_read_mode_enforcement_and_auth_parity() {
         HttpReadMode::from_str("irreversible").unwrap(),
         HttpReadMode::Irreversible
     );
-    assert!(HttpReadMode::from_str("speculative").is_err());
+    assert_eq!(
+        HttpReadMode::from_str("speculative").unwrap(),
+        HttpReadMode::Speculative
+    );
+    assert!(HttpReadMode::from_str("unknown").is_err());
 
     let non_prod_ro = ReadOnlyTrxOptions::default().resolve(true, false).unwrap();
     assert!(non_prod_ro.enabled());

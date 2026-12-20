@@ -732,6 +732,7 @@ pub enum FrameOutcome {
 #[must_use = "FrameSavepoint must be explicitly committed or rolled back"]
 pub(crate) struct FrameSavepoint {
     active: bool,
+    opened_depth: usize,
     saved_tx_pending: Option<BTreeMap<u64, ResourceLimitsRow>>,
     saved_iter_caches: Option<Box<ActionIteratorCaches>>,
 }
@@ -753,6 +754,7 @@ impl FrameSavepoint {
     pub(crate) const fn none() -> Self {
         Self {
             active: false,
+            opened_depth: 0,
             saved_tx_pending: None,
             saved_iter_caches: None,
         }
@@ -765,9 +767,10 @@ impl FrameSavepoint {
         tx_pending_limits: Option<&BTreeMap<u64, ResourceLimitsRow>>,
         iter_caches: Option<&ActionIteratorCaches>,
     ) -> Self {
-        state.start_session(antelope_state::UndoLevel::Transaction);
+        let opened_depth = state.start_session(antelope_state::UndoLevel::Transaction);
         Self {
             active: true,
+            opened_depth,
             saved_tx_pending: tx_pending_limits.cloned(),
             saved_iter_caches: iter_caches.map(|c| Box::new(c.clone())),
         }
@@ -786,7 +789,17 @@ impl FrameSavepoint {
     ) -> Result<(), StateError> {
         if self.active {
             self.active = false;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth,
+                "inner undo frame leaked before FrameSavepoint::commit"
+            );
             state.squash_session()?;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth.saturating_sub(1),
+                "FrameSavepoint::commit did not restore parent undo depth"
+            );
         }
         Ok(())
     }
@@ -804,6 +817,11 @@ impl FrameSavepoint {
     ) -> Result<(), StateError> {
         if self.active {
             self.active = false;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth,
+                "inner undo frame leaked before FrameSavepoint::rollback"
+            );
             let undo_res = state.undo_session();
             if let (Some(dst), Some(prev)) = (tx_pending_limits, self.saved_tx_pending.take()) {
                 *dst = prev;
@@ -812,6 +830,11 @@ impl FrameSavepoint {
                 *dst = *prev;
             }
             undo_res?;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth.saturating_sub(1),
+                "FrameSavepoint::rollback did not restore parent undo depth"
+            );
         }
         Ok(())
     }
