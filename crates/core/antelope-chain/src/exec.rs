@@ -2044,7 +2044,7 @@ impl LegacyBlockExecutor {
             legacy_producer_proposals: Some(transition),
             native_action_registry: &self.native_action_registry,
             action_admission_registry: &self.action_admission_registry,
-            contracts_console: self.contracts_console,
+            contracts_console: self.contracts_console || policy.contracts_console,
             validation_deadline_us: policy.validation_deadline_us,
             max_speculative_transaction_time_us: policy.max_speculative_transaction_time_us,
             read_only_max_transaction_time_us: policy.read_only_max_transaction_time_us,
@@ -2059,13 +2059,14 @@ impl LegacyBlockExecutor {
 
 /// The node-local policy and limits of speculative transaction execution on a legacy DPoS
 /// head, where there is no [`SavannaChainController`] to hold them: the filter lists, the
-/// resource greylist, the subjective billing engine and the transaction time limits. Block
-/// replay never reads any of it.
+/// resource greylist, the subjective billing engine, contract console capture and the
+/// transaction time limits. Block replay never reads any of it.
 #[derive(Debug)]
 pub struct SpeculativeTrxPolicy {
     validation_deadline_us: u64,
     max_speculative_transaction_time_us: u64,
     read_only_max_transaction_time_us: u64,
+    contracts_console: bool,
     filter_lists: TransactionFilterLists,
     resource_greylist: ResourceGreylist,
     subjective_billing: SubjectiveBillingEngine,
@@ -2078,6 +2079,7 @@ impl Default for SpeculativeTrxPolicy {
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
             max_speculative_transaction_time_us: DEFAULT_SPECULATIVE_TRX_TIME_US,
             read_only_max_transaction_time_us: DEFAULT_READ_ONLY_TRX_TIME_US,
+            contracts_console: false,
             filter_lists: TransactionFilterLists::default(),
             resource_greylist: ResourceGreylist::default(),
             subjective_billing: SubjectiveBillingEngine::default(),
@@ -2086,6 +2088,19 @@ impl Default for SpeculativeTrxPolicy {
 }
 
 impl SpeculativeTrxPolicy {
+    /// See [`SavannaChainController::set_contracts_console`]. Only affects speculative
+    /// execution (`push_transaction_speculative`), leaving block replay and SHiP traces
+    /// untouched.
+    pub fn set_contracts_console(&mut self, enabled: bool) {
+        self.contracts_console = enabled;
+    }
+
+    /// Whether speculative transactions capture contract console output (`prints*`).
+    #[must_use]
+    pub const fn contracts_console(&self) -> bool {
+        self.contracts_console
+    }
+
     /// See [`SavannaChainController::set_max_transaction_time_us`].
     pub fn set_max_transaction_time_us(&mut self, max_time_us: u64) {
         self.max_speculative_transaction_time_us = max_time_us.max(1);

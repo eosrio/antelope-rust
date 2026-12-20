@@ -14,8 +14,8 @@ use antelope_chain::{
     state_wasm_config_to_frontend,
 };
 use antelope_primitives::{
-    BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, PackedTransaction, SignedBlock,
-    Transaction, WirePublicKey,
+    BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, PackedTransaction,
+    ProducerAuthoritySchedule, SignedBlock, Transaction, WirePublicKey,
 };
 use antelope_state::{
     ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
@@ -1413,6 +1413,12 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
 
     pub(super) fn state(&self) -> &ChainState<B> {
         &self.state
+    }
+
+    pub(super) fn producer_schedules(
+        &self,
+    ) -> (ProducerAuthoritySchedule, ProducerAuthoritySchedule) {
+        self.tip().producer_schedules()
     }
 
     pub(super) fn check_oop_compiler(&self) -> Result<(), String> {

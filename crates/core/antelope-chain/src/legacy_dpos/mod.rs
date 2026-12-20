@@ -45,14 +45,7 @@ pub fn checkpoint_producer_schedules(
     timing: TimingSpec,
 ) -> Result<(ProducerAuthoritySchedule, ProducerAuthoritySchedule), LegacyDposError> {
     let (state, _) = LegacyDposState::decode_checkpoint(bytes, timing)?;
-    let pending = match state.pending_schedule() {
-        Some((_, schedule)) => schedule.clone(),
-        None => ProducerAuthoritySchedule {
-            version: state.pending_version,
-            producers: Vec::new(),
-        },
-    };
-    Ok((state.active_schedule().clone(), pending))
+    Ok(state.producer_schedules())
 }
 
 /// A legacy header failed consensus validation.
@@ -218,6 +211,20 @@ impl LegacyDposState {
     /// Nonempty schedule awaiting promotion and the block at which it was announced.
     pub fn pending_schedule(&self) -> Option<(u32, &ProducerAuthoritySchedule)> {
         self.pending.as_deref().map(|s| (self.pending_height, s))
+    }
+
+    /// Active and pending producer schedules as Spring's `active_producers()` and
+    /// `pending_producers()` report them on a legacy DPoS head. Once promoted (or never
+    /// announced), `pending` keeps the last announced version with an empty producer list.
+    pub fn producer_schedules(&self) -> (ProducerAuthoritySchedule, ProducerAuthoritySchedule) {
+        let pending = match self.pending_schedule() {
+            Some((_, schedule)) => schedule.clone(),
+            None => ProducerAuthoritySchedule {
+                version: self.pending_version,
+                producers: Vec::new(),
+            },
+        };
+        (self.active_schedule().clone(), pending)
     }
 
     /// Feature digests activated on this branch through the head.

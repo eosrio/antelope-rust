@@ -446,11 +446,13 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     }
 
     /// Applies the node's transaction settings, the ones the Savanna writer applies to its
-    /// controller and pool: the pool bounds, the transaction time limits, the filter lists,
-    /// the resource greylist and subjective billing.
+    /// controller and pool: the pool bounds, the transaction time limits, contract console
+    /// capture (speculative only — block replay stays unaffected), the filter lists, the
+    /// resource greylist and subjective billing.
     pub(super) fn configure_transactions(
         &mut self,
         producer_cfg: &ProducerNodeConfig,
+        contracts_console: bool,
         critical_failure: Arc<CriticalFailureSlot>,
     ) -> Result<()> {
         self.critical_failure = Some(critical_failure);
@@ -468,6 +470,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             producer_cfg.runtime_options.max_transaction_time,
             &read_only_trx,
         );
+        self.trx_policy.set_contracts_console(contracts_console);
         self.trx_policy
             .set_filter_lists(producer_cfg.filter_lists.clone())
             .map_err(|e| anyhow!("failed applying startup filter lists: {e}"))?;
@@ -944,43 +947,59 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     }
 }
 
+impl<B: FinalizedBackend> ApiQueryHost<B> for LegacyWriter<B> {
+    fn chain_state(&self) -> &ChainState<B> {
+        self.follower.state()
+    }
+
+    fn read_head(&self) -> AccountReadHead {
+        let header = self.follower.head();
+        let slot = header.timestamp;
+        let time_us = self.timing.slot_to_timestamp_us(slot).unwrap_or(0);
+        AccountReadHead {
+            block_num: header.block_num(),
+            slot,
+            time_us,
+        }
+    }
+
+    fn subjective_cpu_bill_for_account(&self, account: Name) -> u64 {
+        let head_time_us = self
+            .timing
+            .slot_to_timestamp_us(self.follower.head().timestamp)
+            .unwrap_or(0);
+        self.trx_policy
+            .subjective_billing()
+            .get_subjective_bill(account, head_time_us)
+    }
+
+    fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+        let (active, pending) = self.follower.producer_schedules();
+        query_producer_schedule_from_legacy(active, pending, self.follower.state())
+    }
+
+    fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+        Ok(FinalizerInfoResult::default())
+    }
+
+    fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ChainError> {
+        self.follower.get_required_keys(trx, available_keys)
+    }
+}
+
 impl<B: FinalizedBackend> ApiJobRunner for LegacyWriter<B> {
     fn run_api_job(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
-        let ApiEnvelope {
-            job,
-            deadline,
-            cancel,
-            ..
-        } = envelope;
         if self.fatal.is_some() {
-            job.skip(ApiSkip::Unavailable);
+            envelope.job.skip(ApiSkip::Unavailable);
             return;
         }
-        match job {
-            WriterApiJob::PushTransaction {
-                packed_trx,
-                pre_recovered,
-                mode,
-                reply,
-            } => {
-                let opts = api_trx_options(mode, deadline, cancel, window_end);
-                let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
-                    self,
-                    packed_trx,
-                    pre_recovered.map(|b| *b),
-                    &opts,
-                )));
-            }
-            WriterApiJob::GetRequiredKeys {
-                trx,
-                available_keys,
-                reply,
-            } => {
-                let _ = reply.send(Ok(self.follower.get_required_keys(&trx, &available_keys)));
-            }
-            // Not admitted before the Savanna switch (`WriterApiJob::served_before_savanna`).
-            other => other.skip(ApiSkip::Unavailable),
-        }
+        // Executes serially on this single writer actor against `self.follower.state()` at
+        // reversible head, never concurrently with `apply()` or fork switches.
+        run_api_job(self, envelope, window_end);
     }
 
     fn halted(&self) -> bool {

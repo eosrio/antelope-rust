@@ -257,6 +257,12 @@ impl LegacyReplayState {
         self.legacy.block_id()
     }
 
+    /// Active and pending producer schedules at this head, as Spring's
+    /// `active_producers()` and `pending_producers()` report them.
+    pub fn producer_schedules(&self) -> (ProducerAuthoritySchedule, ProducerAuthoritySchedule) {
+        self.legacy.producer_schedules()
+    }
+
     /// Active protocol feature set on this legacy fork head.
     #[must_use]
     pub fn features(&self) -> &FeatureSet {

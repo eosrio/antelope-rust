@@ -77,8 +77,8 @@ use crate::account_query_index::{
     AccountQueryIndex, AccountQueryIndexStats, AccountQuerySeeder, FanoutCommitmentHook,
 };
 use crate::account_system_rows::{
-    AccountDetails, AccountDetailsQuery, AccountReadHead, read_account_details,
-    read_account_details_at,
+    AccountDetails, AccountDetailsQuery, AccountReadHead, read_account_details_at,
+    read_account_details_with_billing,
 };
 use crate::api_queue::{
     ApiDrainHost, ApiEnvelope, ApiJob, ApiLane, ApiQueue, ApiQueueCapacities, ApiQueueCloseGuard,
@@ -163,8 +163,8 @@ use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
     TrackedFinalizerVotes, query_activated_protocol_features, query_consensus_parameters,
     query_finalizer_info_from_bootstrap, query_finalizer_info_from_state,
-    query_producer_schedule_from_bootstrap, query_producer_schedule_from_state,
-    query_table_by_scope,
+    query_producer_schedule_from_bootstrap, query_producer_schedule_from_legacy,
+    query_producer_schedule_from_state, query_table_by_scope,
 };
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
@@ -2011,18 +2011,6 @@ enum WriterApiJob {
     },
 }
 
-impl WriterApiJob {
-    /// Whether the legacy DPoS loop runs this job. Before the Savanna switch it executes
-    /// transactions and answers `get_required_keys` on its head; it has no executor for the
-    /// other jobs.
-    const fn served_before_savanna(&self) -> bool {
-        matches!(
-            self,
-            Self::PushTransaction { .. } | Self::GetRequiredKeys { .. }
-        )
-    }
-}
-
 impl ApiJob for WriterApiJob {
     fn lane(&self) -> ApiLane {
         match self {
@@ -3316,12 +3304,6 @@ struct RuntimeChainApiService {
     /// Finalized read view serving chain reads off the writer when `[http] read_mode =
     /// "irreversible"` (`None` in the default `head` mode, PRR-045 phase 2).
     read_view: Option<Arc<FinalizedReadView>>,
-    /// Finalized read view for `head` mode while the chain is still on legacy DPoS (no
-    /// Savanna head published yet). The writer serves no chain-state reads before the
-    /// Savanna switch, so those reads come from the last irreversible block instead of
-    /// answering 503; after the switch they go back to the writer's head state. `None` in
-    /// `irreversible` mode (which uses `read_view` throughout) and on the in-memory backend.
-    legacy_read_view: Option<Arc<FinalizedReadView>>,
 }
 
 /// Header facts of a finalized block for the [`FinalizedReadView`] (PRR-045 phase 2): the
@@ -3398,15 +3380,11 @@ impl RuntimeChainApiService {
         })
     }
 
-    /// The finalized read view chain-state reads use: `read_view` in `irreversible` mode;
-    /// in `head` mode, `legacy_read_view` while no Savanna head is published (legacy DPoS);
-    /// otherwise `None`, and the read runs on the writer at head.
+    /// The finalized read view chain-state reads use: `Some(read_view)` in `irreversible` mode;
+    /// `None` in `head` mode on both legacy DPoS and Savanna, so reads run on the writer at
+    /// reversible head.
     fn state_view(&self) -> Option<&Arc<FinalizedReadView>> {
-        self.read_view.as_ref().or_else(|| {
-            self.legacy_read_view
-                .as_ref()
-                .filter(|_| self.writer.latest_header_state.get().is_none())
-        })
+        self.read_view.as_ref()
     }
 
     /// Runs `f` in the finalized read view on this HTTP worker thread, bounded by the
@@ -3508,14 +3486,6 @@ impl RuntimeChainApiService {
         });
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         let job = build(reply_tx);
-        // The DPoS loop runs transactions and `get_required_keys` on its head. Its other
-        // chain-state reads are served from the finalized read view; a job it cannot run is
-        // never admitted, so none waits in the queue for the handoff.
-        if self.writer.latest_header_state.get().is_none() && !job.served_before_savanna() {
-            return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
-                "this request requires Savanna".into(),
-            )));
-        }
         let envelope = ApiEnvelope::new(job, now, ctx.deadline, Arc::clone(&ctx.cancel));
         let lane = envelope.job.lane();
         // The wait for an HTTP slot may have used up the budget: answer 408 without leaving a
@@ -8268,52 +8238,32 @@ impl NodeRuntime {
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
-            let new_read_view = || -> Result<Arc<FinalizedReadView>, String> {
-                let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
-                    provider: Arc::clone(&writer_client.provider),
-                    published_chain_info: Arc::clone(&writer_client.published_chain_info),
-                    timing: config.spec.timing,
-                });
-                let view = FinalizedReadView::new(
-                    Arc::clone(&shared_backend),
-                    producer_cfg.http_read_view_concurrency,
-                    config.spec.timing,
-                    headers,
-                )?;
-                telemetry.attach_read_view_metrics(view.metrics());
-                Ok(Arc::new(view))
-            };
             let read_view = match http_read_mode {
                 HttpReadMode::Head => None,
                 HttpReadMode::Irreversible => {
-                    Some(new_read_view().map_err(|e| anyhow!("invalid HTTP API options: {e}"))?)
+                    let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
+                        provider: Arc::clone(&writer_client.provider),
+                        published_chain_info: Arc::clone(&writer_client.published_chain_info),
+                        timing: config.spec.timing,
+                    });
+                    let view = FinalizedReadView::new(
+                        Arc::clone(&shared_backend),
+                        producer_cfg.http_read_view_concurrency,
+                        config.spec.timing,
+                        headers,
+                    )
+                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
+                    telemetry.attach_read_view_metrics(view.metrics());
+                    Some(Arc::new(view))
                 }
-            };
-            // A node that starts before the Savanna switch (legacy DPoS) has no writer that
-            // serves chain-state reads, so `head` mode reads finalized state until the switch.
-            // The in-memory backend has no snapshot reads and keeps answering 503.
-            let legacy_read_view = if read_view.is_none()
-                && writer_client.latest_header_state.get().is_none()
-                && shared_backend.supports_snapshot_reads()
-            {
-                Some(new_read_view().map_err(|e| anyhow!("invalid HTTP API options: {e}"))?)
-            } else {
-                None
             };
             tracing::info!(
                 read_mode = http_read_mode.as_str(),
                 read_view_concurrency = read_view
                     .as_ref()
-                    .or(legacy_read_view.as_ref())
                     .map(|_| producer_cfg.http_read_view_concurrency),
-                legacy_finalized_reads = legacy_read_view.is_some(),
                 "HTTP chain reads: head reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
             );
-            if legacy_read_view.is_some() {
-                tracing::info!(
-                    "chain is on legacy DPoS: HTTP chain-state reads are served from the last irreversible block until the Savanna switch, then from head"
-                );
-            }
             tracing::info!(
                 max_response_time_ms = ?http_max_response_time.map(|d| d.as_millis()),
                 max_scanned_rows = http_max_scanned_rows,
@@ -8336,7 +8286,6 @@ impl NodeRuntime {
                 scan_time_limit: http_max_response_time,
                 account_query_index: account_query_index.clone(),
                 read_view,
-                legacy_read_view,
             });
             let http = if config.http_listen.is_some() {
                 let handle = HttpApiServer::bind(http_cfg, Arc::clone(&api_service))
@@ -11322,7 +11271,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let provider = Arc::clone(&startup.provider);
             published_chain_info = Arc::clone(&startup.published_chain_info);
             published_head = Arc::clone(&startup.latest_header_state);
-            writer.configure_transactions(&producer_cfg, Arc::clone(&critical_failure))?;
+            writer.configure_transactions(
+                &producer_cfg,
+                config.contracts_console,
+                Arc::clone(&critical_failure),
+            )?;
             if !writer.ready() {
                 ensure_legacy_follower_config(
                     &config,
@@ -13444,13 +13397,79 @@ fn producers_with_progress<B: FinalizedBackend>(
     )
 }
 
+/// Shared head-state query surface for both the Savanna writer ([`WriterContext`]) and the
+/// legacy DPoS writer ([`legacy_writer::LegacyWriter`]). Both run API jobs serially on the
+/// single writer thread between block/command applications, so every read observes a complete,
+/// non-torn reversible head state.
+trait ApiQueryHost<B: FinalizedBackend>: SpeculativeTrxHost {
+    fn chain_state(&self) -> &ChainState<B>;
+    fn read_head(&self) -> AccountReadHead;
+    fn timing(&self) -> TimingSpec {
+        self.chain_spec().timing
+    }
+    fn any_permission(&self) -> Name {
+        antelope_chain::SystemAccounts::from_identity(&self.chain_spec().identity).map_or_else(
+            |_| antelope_chain::SystemAccounts::eosio_default().any_permission,
+            |s| s.any_permission,
+        )
+    }
+    fn subjective_cpu_bill_for_account(&self, account: Name) -> u64;
+    fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError>;
+    fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError>;
+    fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ChainError>;
+}
+
+impl<B: FinalizedBackend> ApiQueryHost<B> for WriterContext<B> {
+    fn chain_state(&self) -> &ChainState<B> {
+        self.ctrl.state()
+    }
+
+    fn read_head(&self) -> AccountReadHead {
+        let slot = self.ctrl.header_state().timestamp();
+        let time_us = self.spec.timing.slot_to_timestamp_us(slot).unwrap_or(0);
+        AccountReadHead {
+            block_num: self.ctrl.head().block_num,
+            slot,
+            time_us,
+        }
+    }
+
+    fn subjective_cpu_bill_for_account(&self, account: Name) -> u64 {
+        self.ctrl.subjective_cpu_bill_for_account(account)
+    }
+
+    fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+        let boot = self.ctrl.header_state().to_bootstrap();
+        query_producer_schedule_from_bootstrap(&boot, self.ctrl.state())
+    }
+
+    fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+        let boot = self.ctrl.header_state().to_bootstrap();
+        let mut info = query_finalizer_info_from_bootstrap(&boot);
+        self.provider.populate_tracked_votes(&mut info);
+        Ok(info)
+    }
+
+    fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ChainError> {
+        self.ctrl.get_required_keys(trx, available_keys)
+    }
+}
+
 /// Runs one HTTP API job on the writer (PRR-012, PRR-045). Queries get a [`QueryBudget`]:
 /// the request deadline (narrowed by Spring's row-walk limit for table and producer rows, and
 /// by `max_response_time_ms` for whole-scope scans), the request's cancel flag and, for
 /// whole-scope scans, `max_scanned_rows`. Transactions run
 /// with the request deadline (and the read window end for read-only ones) as a hard cap.
-fn run_api_job<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn run_api_job<B: FinalizedBackend, H: ApiQueryHost<B>>(
+    host: &mut H,
     envelope: ApiEnvelope<WriterApiJob>,
     window_end: Option<Instant>,
 ) {
@@ -13468,25 +13487,53 @@ fn run_api_job<B: FinalizedBackend>(
     };
     match job {
         WriterApiJob::GetAccount { account, reply } => {
-            let block_num = ctx.ctrl.head().block_num;
-            let _ = reply.send(Ok(ctx
-                .ctrl
-                .get_account_info(account)
-                .map(|v| (block_num, v))));
+            let head = host.read_head();
+            let timing = host.timing();
+            let _ = reply.send(Ok(antelope_chain::get_account_info(
+                host.chain_state(),
+                account,
+                head.block_num,
+                head.slot,
+                head.time_us,
+                timing,
+            )
+            .map(|v| (head.block_num, v))));
         }
         WriterApiJob::GetAccountDetails { query, reply } => {
-            let _ = reply.send(Ok(read_account_details(&ctx.ctrl, &query)));
+            let head = host.read_head();
+            let timing = host.timing();
+            let any_permission = host.any_permission();
+            let subjective_used = host.subjective_cpu_bill_for_account(query.account);
+            let _ = reply.send(Ok(read_account_details_with_billing(
+                host.chain_state(),
+                &query,
+                head,
+                timing,
+                any_permission,
+                subjective_used,
+            )));
         }
         WriterApiJob::GetAbi { account, reply } => {
-            let block_num = ctx.ctrl.head().block_num;
-            let _ = reply.send(Ok(ctx.ctrl.get_abi_bytes(account).map(|v| (block_num, v))));
+            let block_num = host.read_head().block_num;
+            let _ = reply.send(Ok(antelope_chain::get_abi_bytes(
+                host.chain_state(),
+                account,
+            )
+            .map(|v| (block_num, v))));
         }
         WriterApiJob::GetCodeHash { account, reply } => {
-            let block_num = ctx.ctrl.head().block_num;
-            let _ = reply.send(Ok(ctx.ctrl.get_code_hash(account).map(|v| (block_num, v))));
+            let block_num = host.read_head().block_num;
+            let _ = reply.send(Ok(antelope_chain::get_code_hash(
+                host.chain_state(),
+                account,
+            )
+            .map(|v| (block_num, v))));
         }
         WriterApiJob::GetRawCodeAndAbi { account, reply } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_raw_code_and_abi(account)));
+            let _ = reply.send(Ok(antelope_chain::get_raw_code_and_abi(
+                host.chain_state(),
+                account,
+            )));
         }
         WriterApiJob::GetTableRows {
             req,
@@ -13495,7 +13542,7 @@ fn run_api_job<B: FinalizedBackend>(
         } => {
             let budget = budget(time_limit, None);
             let _ = reply.send(Ok(table_rows_with_progress(
-                ctx.ctrl.state(),
+                host.chain_state(),
                 &req,
                 &budget,
             )));
@@ -13510,27 +13557,24 @@ fn run_api_job<B: FinalizedBackend>(
                 (Some(rem), None) => Some(rem),
                 (None, _) => Some(Duration::ZERO),
             };
-            let _ = reply.send(Ok(query_table_by_scope(ctx.ctrl.state(), &req, effective)));
-        }
-        WriterApiJob::GetProducerSchedule { reply } => {
-            let boot = ctx.ctrl.header_state().to_bootstrap();
-            let _ = reply.send(Ok(query_producer_schedule_from_bootstrap(
-                &boot,
-                ctx.ctrl.state(),
+            let _ = reply.send(Ok(query_table_by_scope(
+                host.chain_state(),
+                &req,
+                effective,
             )));
         }
+        WriterApiJob::GetProducerSchedule { reply } => {
+            let _ = reply.send(Ok(host.query_producer_schedule()));
+        }
         WriterApiJob::GetFinalizerInfo { reply } => {
-            let boot = ctx.ctrl.header_state().to_bootstrap();
-            let mut info = query_finalizer_info_from_bootstrap(&boot);
-            ctx.provider.populate_tracked_votes(&mut info);
-            let _ = reply.send(Ok(Ok(info)));
+            let _ = reply.send(Ok(host.query_finalizer_info()));
         }
         WriterApiJob::GetConsensusParameters { reply } => {
-            let _ = reply.send(Ok(query_consensus_parameters(ctx.ctrl.state())));
+            let _ = reply.send(Ok(query_consensus_parameters(host.chain_state())));
         }
         WriterApiJob::GetActivatedProtocolFeatures { req, reply } => {
             let _ = reply.send(Ok(query_activated_protocol_features(
-                ctx.ctrl.state(),
+                host.chain_state(),
                 &req,
             )));
         }
@@ -13542,7 +13586,8 @@ fn run_api_job<B: FinalizedBackend>(
             max_scanned_rows,
             reply,
         } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_currency_balance_budgeted(
+            let _ = reply.send(Ok(antelope_chain::get_currency_balance_budgeted(
+                host.chain_state(),
                 code,
                 account,
                 symbol_filter.as_deref(),
@@ -13556,7 +13601,8 @@ fn run_api_job<B: FinalizedBackend>(
             max_scanned_rows,
             reply,
         } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_currency_stats_budgeted(
+            let _ = reply.send(Ok(antelope_chain::get_currency_stats_budgeted(
+                host.chain_state(),
                 code,
                 &symbol,
                 &budget(time_limit, Some(max_scanned_rows)),
@@ -13568,14 +13614,18 @@ fn run_api_job<B: FinalizedBackend>(
             reply,
         } => {
             let budget = budget(time_limit, None);
-            let _ = reply.send(Ok(producers_with_progress(ctx.ctrl.state(), &req, &budget)));
+            let _ = reply.send(Ok(producers_with_progress(
+                host.chain_state(),
+                &req,
+                &budget,
+            )));
         }
         WriterApiJob::GetRequiredKeys {
             trx,
             available_keys,
             reply,
         } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_required_keys(&trx, &available_keys)));
+            let _ = reply.send(Ok(host.get_required_keys(&trx, &available_keys)));
         }
         WriterApiJob::PushTransaction {
             packed_trx,
@@ -13585,7 +13635,7 @@ fn run_api_job<B: FinalizedBackend>(
         } => {
             let opts = api_trx_options(mode, deadline, cancel, window_end);
             let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
-                ctx,
+                host,
                 packed_trx,
                 pre_recovered.map(|b| *b),
                 &opts,
@@ -28435,7 +28485,6 @@ mod prr012_prr045_api_queue_tests {
             scan_time_limit,
             account_query_index: None,
             read_view: None,
-            legacy_read_view: None,
         })
     }
 
@@ -28626,7 +28675,6 @@ mod prr012_prr045_api_queue_tests {
             scan_time_limit: None,
             account_query_index: None,
             read_view: None,
-            legacy_read_view: None,
         });
         let release = hold_writer(&handle).await;
         let call = {

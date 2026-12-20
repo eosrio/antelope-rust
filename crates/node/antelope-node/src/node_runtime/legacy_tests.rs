@@ -1825,13 +1825,154 @@ async fn post_chain_api(
     Ok((status, serde_json::from_str(&text).unwrap_or_default()))
 }
 
-/// Before the Savanna switch the chain writer serves no chain-state reads, so a `head` mode
-/// node reads them from the last irreversible block instead of answering 503. `get_info`
-/// keeps reporting the writer's head, `get_producer_schedule` reports the legacy schedule and
-/// `get_finalizer_info` is empty, as in Spring before Savanna. `get_required_keys` is answered
-/// on the writer's head, as transactions are. After the switch, reads come from head.
+/// Checks that every chain-state read endpoint succeeds at `expected_head` on a legacy DPoS
+/// node in `head` mode (no 503s, `get_account` reports reversible `expected_head`, legacy
+/// producer schedule and empty finalizer info match Spring).
+async fn assert_legacy_head_chain_reads_ok(
+    client: &reqwest::Client,
+    base: &str,
+    expected_head: u32,
+) -> Result<()> {
+    let eosio = || serde_json::json!({ "account_name": "eosio" });
+
+    let (status, info) = post_chain_api(client, base, "get_info", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(
+        info["head_block_num"], expected_head,
+        "get_info reports the writer's head"
+    );
+
+    let (status, account) = post_chain_api(client, base, "get_account", eosio()).await?;
+    assert_eq!(status, 200, "{account}");
+    assert_eq!(
+        account["head_block_num"], expected_head,
+        "head-mode state reads come from reversible head"
+    );
+
+    let (status, abi) = post_chain_api(client, base, "get_abi", eosio()).await?;
+    assert_eq!(status, 200, "{abi}");
+    assert!(
+        abi["abi"]["actions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "{abi}"
+    );
+
+    let (status, code_hash) = post_chain_api(client, base, "get_code_hash", eosio()).await?;
+    assert_eq!(status, 200, "{code_hash}");
+    let (status, raw_code_and_abi) =
+        post_chain_api(client, base, "get_raw_code_and_abi", eosio()).await?;
+    assert_eq!(status, 200, "{raw_code_and_abi}");
+
+    let (status, rows) = post_chain_api(
+        client,
+        base,
+        "get_table_rows",
+        serde_json::json!({ "code": "eosio", "scope": "eosio", "table": "abihash", "json": true, "limit": -1 }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{rows}");
+
+    let (status, scopes) = post_chain_api(
+        client,
+        base,
+        "get_table_by_scope",
+        serde_json::json!({ "code": "eosio", "limit": 10 }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{scopes}");
+
+    let (status, schedule) =
+        post_chain_api(client, base, "get_producer_schedule", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{schedule}");
+    assert_eq!(
+        schedule["active"]["producers"][0]["producer_name"], "eosio",
+        "{schedule}"
+    );
+    // Spring's legacy `pending_producers()` is never null: after the genesis schedule's
+    // promotion it keeps version 0 with an empty producer list.
+    assert_eq!(
+        schedule["pending"],
+        serde_json::json!({ "version": 0, "producers": [] }),
+        "{schedule}"
+    );
+    assert!(schedule["proposed"].is_null(), "{schedule}");
+
+    let (status, finalizers) =
+        post_chain_api(client, base, "get_finalizer_info", serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{finalizers}");
+    assert_eq!(
+        finalizers,
+        serde_json::json!({
+            "active_finalizer_policy": null,
+            "pending_finalizer_policy": null,
+            "last_tracked_votes": []
+        })
+    );
+
+    let (status, params) = post_chain_api(
+        client,
+        base,
+        "get_consensus_parameters",
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(status, 200, "{params}");
+
+    let (status, features) = post_chain_api(
+        client,
+        base,
+        "get_activated_protocol_features",
+        serde_json::json!({ "limit": 10 }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{features}");
+
+    let (status, balance) = post_chain_api(
+        client,
+        base,
+        "get_currency_balance",
+        serde_json::json!({ "code": "eosio.token", "account": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{balance}");
+
+    let (status, stats) = post_chain_api(
+        client,
+        base,
+        "get_currency_stats",
+        serde_json::json!({ "code": "eosio.token", "symbol": "EOS" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{stats}");
+
+    let (status, producers) = post_chain_api(
+        client,
+        base,
+        "get_producers",
+        serde_json::json!({ "json": false, "limit": 10 }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{producers}");
+
+    let (status, keys) = post_chain_api(
+        client,
+        base,
+        "get_required_keys",
+        serde_json::json!({ "transaction": {}, "available_keys": [] }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{keys}");
+    Ok(())
+}
+
+/// Before and after the Savanna switch, a `head`-mode node serves all chain-state reads from
+/// the writer's reversible head (not LIB): `get_account` reports `head_block_num == head`,
+/// `get_producer_schedule` reports the legacy schedule, `get_finalizer_info` is empty before
+/// Savanna, and all 14 read endpoints plus `get_required_keys` answer 200 seamlessly across
+/// the handoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Result<()> {
+async fn legacy_head_mode_reads_reversible_head_across_the_savanna_switch() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
     cfg.http_listen = Some("127.0.0.1:0".parse()?);
@@ -1853,75 +1994,7 @@ async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Re
     let lib = node.committed_lib_block_num();
     assert!(lib < head, "LIB {lib} must trail head {head}");
 
-    let (status, info) = post_chain_api(&client, &base, "get_info", serde_json::json!({})).await?;
-    assert_eq!(status, 200, "{info}");
-    assert_eq!(
-        info["head_block_num"], head,
-        "get_info reports the writer's head"
-    );
-
-    let (status, account) = post_chain_api(&client, &base, "get_account", eosio()).await?;
-    assert_eq!(status, 200, "{account}");
-    assert_eq!(
-        account["head_block_num"], lib,
-        "state reads come from the last irreversible block"
-    );
-    let (status, abi) = post_chain_api(&client, &base, "get_abi", eosio()).await?;
-    assert_eq!(status, 200, "{abi}");
-    assert!(
-        abi["abi"]["actions"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty()),
-        "{abi}"
-    );
-    let (status, rows) = post_chain_api(
-        &client,
-        &base,
-        "get_table_rows",
-        serde_json::json!({ "code": "eosio", "scope": "eosio", "table": "abihash", "json": true, "limit": -1 }),
-    )
-    .await?;
-    assert_eq!(status, 200, "{rows}");
-
-    let (status, schedule) = post_chain_api(
-        &client,
-        &base,
-        "get_producer_schedule",
-        serde_json::json!({}),
-    )
-    .await?;
-    assert_eq!(status, 200, "{schedule}");
-    assert_eq!(
-        schedule["active"]["producers"][0]["producer_name"], "eosio",
-        "{schedule}"
-    );
-    // Spring's legacy `pending_producers()` is never null: after the genesis schedule's
-    // promotion it keeps version 0 with an empty producer list.
-    assert_eq!(
-        schedule["pending"],
-        serde_json::json!({ "version": 0, "producers": [] }),
-        "{schedule}"
-    );
-    assert!(schedule["proposed"].is_null(), "{schedule}");
-    let (status, finalizers) =
-        post_chain_api(&client, &base, "get_finalizer_info", serde_json::json!({})).await?;
-    assert_eq!(status, 200, "{finalizers}");
-    assert_eq!(
-        finalizers,
-        serde_json::json!({
-            "active_finalizer_policy": null,
-            "pending_finalizer_policy": null,
-            "last_tracked_votes": []
-        })
-    );
-    let (status, keys) = post_chain_api(
-        &client,
-        &base,
-        "get_required_keys",
-        serde_json::json!({ "transaction": {}, "available_keys": [] }),
-    )
-    .await?;
-    assert_eq!(status, 200, "{keys}");
+    assert_legacy_head_chain_reads_ok(&client, &base, head).await?;
 
     for block in &blocks[60..] {
         node.apply_raw_block(block.to_fc_bytes()?).await?;
@@ -1935,7 +2008,7 @@ async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Re
     assert_eq!(status, 200, "{account}");
     assert_eq!(
         account["head_block_num"], head,
-        "after the switch reads come from head"
+        "after the switch reads continue to come from head"
     );
     let (status, keys) = post_chain_api(
         &client,
@@ -1945,6 +2018,37 @@ async fn legacy_head_mode_reads_finalized_state_until_the_savanna_switch() -> Re
     )
     .await?;
     assert_eq!(status, 200, "{keys}");
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
+/// The `mem` storage backend serves all legacy DPoS chain-state reads from the writer's
+/// reversible head without 503s (it no longer depends on a finalized snapshot read view).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_mem_backend_serves_chain_state_reads_without_503() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mem)?;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let node = NodeRuntime::start_with_producer_and_storage(
+        cfg,
+        ProducerNodeConfig::default(),
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    for block in &blocks[1..60] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let head = node.head_state().await?.block_num;
+    let lib = node.committed_lib_block_num();
+    assert!(lib < head, "LIB {lib} must trail head {head}");
+
+    assert_legacy_head_chain_reads_ok(&client, &base, head).await?;
 
     node.shutdown();
     node.wait_stopped().await?;
@@ -2159,6 +2263,16 @@ impl OwnChain {
         root: &Path,
         customize: impl FnOnce(&mut NodeRuntimeConfig),
     ) -> Result<NodeRuntimeHandle> {
+        self.start_node_with(root, |cfg, _, _| customize(cfg)).await
+    }
+
+    /// Starts a node on this chain's genesis with full customization over node, producer, and
+    /// storage configs.
+    async fn start_node_with(
+        &self,
+        root: &Path,
+        customize: impl FnOnce(&mut NodeRuntimeConfig, &mut ProducerNodeConfig, &mut NodeStorageConfig),
+    ) -> Result<NodeRuntimeHandle> {
         fs::create_dir_all(root)?;
         let genesis_json = root.join("genesis.json");
         fs::write(&genesis_json, &self.genesis_json)?;
@@ -2169,13 +2283,78 @@ impl OwnChain {
         cfg.genesis_json = Some(genesis_json);
         cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
         cfg.http_listen = Some("127.0.0.1:0".parse()?);
-        customize(&mut cfg);
-        NodeRuntime::start_with_producer_and_storage(
-            cfg,
-            ProducerNodeConfig::default(),
-            NodeStorageConfig::default(),
-        )
-        .await
+        let mut producer_cfg = ProducerNodeConfig::default();
+        let mut storage_cfg = NodeStorageConfig::default();
+        customize(&mut cfg, &mut producer_cfg, &mut storage_cfg);
+        NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg).await
+    }
+
+    /// Builds a block carrying `trxs` whose user actions have explicit `user_receipts`.
+    fn block_with_receipts(
+        &mut self,
+        slots: u32,
+        trxs: &[(
+            &PackedTransaction,
+            antelope_primitives::TransactionReceiptHeader,
+        )],
+        user_receipts: &[antelope_primitives::ActionReceipt],
+    ) -> Result<SignedBlock> {
+        use antelope_crypto::{LegacyMerkle, MerkleTree, sha256_pair};
+        let eosio = antelope_chain::EOSIO_ACCOUNT;
+        let previous = self.parent.block_id()?;
+        let onblock = antelope_chain::build_onblock_transaction(&self.parent, false, 0, &previous)?;
+        let first_sequence = self.history.len() as u64 + self.user_actions;
+        let mut receipt_digests = Vec::with_capacity(1 + user_receipts.len());
+        receipt_digests.push(
+            antelope_primitives::ActionReceipt {
+                receiver: eosio,
+                act_digest: onblock.actions[0].digest_legacy()?,
+                global_sequence: first_sequence,
+                recv_sequence: first_sequence,
+                auth_sequence: [(eosio, first_sequence)].into(),
+                code_sequence: antelope_primitives::VarUint32(0),
+                abi_sequence: antelope_primitives::VarUint32(0),
+            }
+            .digest_legacy()?,
+        );
+        for receipt in user_receipts {
+            receipt_digests.push(receipt.digest_legacy()?);
+        }
+        let mut transactions = Vec::with_capacity(trxs.len());
+        for (packed, header) in trxs {
+            transactions.push(antelope_primitives::TransactionReceipt {
+                header: *header,
+                trx: antelope_primitives::TransactionReceiptTrx::Packed(Box::new(
+                    (*packed).clone(),
+                )),
+            });
+        }
+        let mut block = SignedBlock {
+            signed_header: antelope_primitives::SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(self.parent.timestamp.as_u32() + slots),
+                    producer: eosio,
+                    previous,
+                    confirmed: 0,
+                    action_mroot: LegacyMerkle.root(&receipt_digests),
+                    ..Default::default()
+                },
+                producer_signature: WireSignature::K1([0; 65]),
+            },
+            transactions,
+            block_extensions: Vec::new(),
+        };
+        block.signed_header.header.transaction_mroot = block.compute_transaction_mroot()?;
+        let header = &block.signed_header.header;
+        let digest = sha256_pair(
+            &sha256_pair(&header.digest()?, &LegacyMerkle.root(&self.history)),
+            &self.pending_schedule_hash,
+        );
+        block.signed_header.producer_signature = self.key.sign_digest(&digest)?;
+        self.user_actions += user_receipts.len() as u64;
+        self.history.push(header.block_id()?);
+        self.parent = header.clone();
+        Ok(block)
     }
 
     /// The next block on `self.parent`, `slots` after it, carrying `trxs`: each a transaction
@@ -4014,5 +4193,532 @@ fn legacy_joined_block_trx_ids_match_block_receipts() -> Result<()> {
         vec![packed_id],
         "a packed receipt must use the ID its trace carries"
     );
+    Ok(())
+}
+
+/// Extracts the [`antelope_primitives::TransactionReceiptHeader`] reported by a chain API
+/// transaction response (`compute_transaction`, `send_transaction`, `push_transaction`).
+fn receipt_header_from_response(
+    body: &serde_json::Value,
+) -> Result<antelope_primitives::TransactionReceiptHeader> {
+    let receipt = &body["processed"]["receipt"];
+    Ok(antelope_primitives::TransactionReceiptHeader {
+        status: antelope_primitives::TransactionStatus::Executed,
+        cpu_usage_us: u32::try_from(receipt["cpu_usage_us"].as_u64().context("cpu")?)?,
+        net_usage_words: antelope_primitives::VarUint32(u32::try_from(
+            receipt["net_usage_words"].as_u64().context("net")?,
+        )?),
+    })
+}
+
+/// Legacy DPoS `head` mode observes reversible head writes before LIB advances, atomically
+/// switches to the winning branch on a fork switch (never exposing losing-branch or torn state),
+/// and reports live subjective CPU billing in `get_account`, while `irreversible` mode stays
+/// strictly at LIB throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_head_mode_sees_reversible_writes_and_switches_forks_while_irreversible_stays_at_lib()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let head_node = chain
+        .start_node_with(&tmp.path().join("head"), |_, prod, _| {
+            prod.http_read_mode = HttpReadMode::Head;
+            prod.subjective_billing.disable_subjective_api_billing = false;
+        })
+        .await?;
+    let irr_node = chain
+        .start_node_with(&tmp.path().join("irr"), |_, prod, _| {
+            prod.http_read_mode = HttpReadMode::Irreversible;
+        })
+        .await?;
+    chain.advance(&[&head_node, &irr_node], 4).await?;
+    assert!(
+        head_node.writer.savanna_head().is_none(),
+        "still legacy DPoS"
+    );
+
+    let head_base = format!("http://{}/v1/chain", head_node.http_local_addr().unwrap());
+    let irr_base = format!("http://{}/v1/chain", irr_node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    // Fork at block #5 before branch A creates `alice` in reversible block #6.
+    let parent_fork = chain.fork()?;
+    let trx_alice = chain.trx(&["alice"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &head_base,
+        "compute_transaction",
+        serde_json::json!({ "transaction": packed_json(&trx_alice)? }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let header_a = receipt_header_from_response(&body)?;
+
+    let blk_a = chain.block_with(1, &[(&trx_alice, header_a)])?;
+    let raw_a = blk_a.to_fc_bytes()?;
+    head_node.apply_raw_block(raw_a.clone()).await?;
+    irr_node.apply_raw_block(raw_a).await?;
+    assert_eq!(head_node.head_state().await?.block_num, 6);
+    assert_eq!(head_node.committed_lib_block_num(), 5);
+
+    // `head` mode sees reversible account `alice` before LIB advances; `irreversible` stays at #5.
+    let (status, alice_head) = post_chain_api(
+        &client,
+        &head_base,
+        "get_account",
+        serde_json::json!({ "account_name": "alice" }),
+    )
+    .await?;
+    assert_eq!(
+        status, 200,
+        "reversible write must be visible in head mode: {alice_head}"
+    );
+    assert_eq!(alice_head["head_block_num"], 6);
+
+    let (status, eosio_irr) = post_chain_api(
+        &client,
+        &irr_base,
+        "get_account",
+        serde_json::json!({ "account_name": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{eosio_irr}");
+    assert_eq!(
+        eosio_irr["head_block_num"], 5,
+        "irreversible mode reads LIB"
+    );
+    let (status, alice_irr) = post_chain_api(
+        &client,
+        &irr_base,
+        "get_account",
+        serde_json::json!({ "account_name": "alice" }),
+    )
+    .await?;
+    assert_eq!(
+        status, 400,
+        "irreversible mode must not see reversible-only account: {alice_irr}"
+    );
+
+    // Apply a losing empty side block at height #6 (smaller ID so branch A remains selected).
+    let (mut fork, side_b) = (2..)
+        .find_map(|slots| {
+            let mut fork = parent_fork.fork().ok()?;
+            let side = fork.block_with(slots, &[]).ok()?;
+            (side.block_id().ok()? < blk_a.block_id().ok()?).then_some((fork, side))
+        })
+        .context("losing side block")?;
+    let raw_side = side_b.to_fc_bytes()?;
+    head_node.apply_raw_block(raw_side.clone()).await?;
+    irr_node.apply_raw_block(raw_side).await?;
+    assert_eq!(head_node.head_state().await?.block_id, blk_a.block_id()?);
+    let (status, still_alice) = post_chain_api(
+        &client,
+        &head_base,
+        "get_account",
+        serde_json::json!({ "account_name": "alice" }),
+    )
+    .await?;
+    assert_eq!(
+        status, 200,
+        "non-winning side block must not displace head reads: {still_alice}"
+    );
+
+    // Extend branch B to height #7 with `bob` — triggers fork switch from A to B.
+    // LIB advances to #6 (`side_b`, empty), while reversible head #7 (`tip_b`) has `bob` only.
+    let trx_bob = fork.trx(&["bob"])?;
+    let tip_b = fork.block_with(1, &[(&trx_bob, header_a)])?;
+    let raw_tip = tip_b.to_fc_bytes()?;
+    head_node.apply_raw_block(raw_tip.clone()).await?;
+    irr_node.apply_raw_block(raw_tip).await?;
+    assert_eq!(head_node.head_state().await?.block_id, tip_b.block_id()?);
+    assert_eq!(head_node.committed_lib_block_num(), 6);
+
+    // After fork switch: `alice` is cleanly gone, `bob` is visible at head #7.
+    let (status, alice_after) = post_chain_api(
+        &client,
+        &head_base,
+        "get_account",
+        serde_json::json!({ "account_name": "alice" }),
+    )
+    .await?;
+    assert_eq!(
+        status, 400,
+        "losing branch account must vanish on fork switch: {alice_after}"
+    );
+    let (status, bob_after) = post_chain_api(
+        &client,
+        &head_base,
+        "get_account",
+        serde_json::json!({ "account_name": "bob" }),
+    )
+    .await?;
+    assert_eq!(
+        status, 200,
+        "winning branch account must appear on fork switch: {bob_after}"
+    );
+    assert_eq!(bob_after["head_block_num"], 7);
+
+    // `irreversible` mode stays cleanly at LIB #6 (`side_b`), seeing neither `alice` nor `bob`.
+    let (status, eosio_irr) = post_chain_api(
+        &client,
+        &irr_base,
+        "get_account",
+        serde_json::json!({ "account_name": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{eosio_irr}");
+    assert_eq!(eosio_irr["head_block_num"], 6);
+    for name in ["alice", "bob"] {
+        let (status, body) = post_chain_api(
+            &client,
+            &irr_base,
+            "get_account",
+            serde_json::json!({ "account_name": name }),
+        )
+        .await?;
+        assert_eq!(
+            status, 400,
+            "irreversible mode must not see unfinalized {name}: {body}"
+        );
+    }
+
+    // Speculative API transaction bills `eosio` subjectively; legacy head-mode `get_account`
+    // surfaces live `subjective_cpu_bill_limit.used`, while `irreversible` stays zero.
+    let trx_charlie = fork.trx(&["charlie"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &head_base,
+        "send_transaction",
+        packed_json(&trx_charlie)?,
+    )
+    .await?;
+    assert_eq!(status, 202, "{body}");
+    let (status, eosio_head) = post_chain_api(
+        &client,
+        &head_base,
+        "get_account",
+        serde_json::json!({ "account_name": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{eosio_head}");
+    assert!(
+        eosio_head["subjective_cpu_bill_limit"]["used"]
+            .as_i64()
+            .is_some_and(|used| used > 0),
+        "legacy head-mode get_account should report live subjective CPU bill: {eosio_head}"
+    );
+    let (status, eosio_irr) = post_chain_api(
+        &client,
+        &irr_base,
+        "get_account",
+        serde_json::json!({ "account_name": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{eosio_irr}");
+    assert_eq!(eosio_irr["subjective_cpu_bill_limit"]["used"], 0);
+
+    for node in [head_node, irr_node] {
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
+    Ok(())
+}
+
+/// Minimal valid WASM contract that imports `env.prints(i32)` and prints the NUL-terminated
+/// `msg` stored at linear memory offset 0 on every action, performing zero DB writes so it
+/// executes cleanly in signed, dry-run (`compute_transaction`), and read-only transactions.
+fn prints_console_wasm(msg: &[u8]) -> Vec<u8> {
+    assert!(
+        msg.ends_with(&[0]),
+        "prints expects a NUL-terminated string"
+    );
+    fn section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        out.push(u8::try_from(payload.len()).expect("tiny wasm section"));
+        out.extend_from_slice(payload);
+    }
+    let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // Type 0: apply(i64, i64, i64) -> (); Type 1: prints(i32) -> ()
+    section(
+        1,
+        &[2, 0x60, 3, 0x7e, 0x7e, 0x7e, 0, 0x60, 1, 0x7f, 0],
+        &mut module,
+    );
+    // Import env.prints : func type 1 (func idx 0)
+    let mut imports = vec![1, 3];
+    imports.extend_from_slice(b"env");
+    imports.push(6);
+    imports.extend_from_slice(b"prints");
+    imports.extend_from_slice(&[0, 1]);
+    section(2, &imports, &mut module);
+    // Defined func 1 = apply : type 0
+    section(3, &[1, 0], &mut module);
+    // One page of linear memory
+    section(5, &[1, 0, 1], &mut module);
+    // Exports: "memory" -> mem 0, "apply" -> func 1
+    let mut exports = vec![2, 6];
+    exports.extend_from_slice(b"memory");
+    exports.extend_from_slice(&[2, 0, 5]);
+    exports.extend_from_slice(b"apply");
+    exports.extend_from_slice(&[0, 1]);
+    section(7, &exports, &mut module);
+    // Code: 0 locals, i32.const 0, call 0 (prints), end
+    let body = [0u8, 0x41, 0, 0x10, 0, 0x0b];
+    let mut code = vec![1, body.len() as u8];
+    code.extend_from_slice(&body);
+    section(10, &code, &mut module);
+    // Data: active segment in mem 0 at i32.const 0 carrying `msg`
+    let mut data = vec![
+        1,
+        0,
+        0x41,
+        0,
+        0x0b,
+        u8::try_from(msg.len()).expect("short msg"),
+    ];
+    data.extend_from_slice(msg);
+    section(11, &data, &mut module);
+    module
+}
+
+/// Legacy speculative execution (`push_transaction`, `compute_transaction`,
+/// `send_read_only_transaction`) honors `--contracts-console`, while legacy block replay and
+/// SHiP trace bytes stay 100% unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_speculative_contracts_console_captures_output_without_affecting_ship() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let ship_on_dir = tmp.path().join("ship-on");
+    let ship_off_dir = tmp.path().join("ship-off");
+    let console_on = chain
+        .start_node_with(&tmp.path().join("on"), |cfg, _, _| {
+            cfg.contracts_console = true;
+            cfg.ship_dir = Some(ship_on_dir.clone());
+            cfg.ship_retain_blocks = 0;
+        })
+        .await?;
+    let console_off = chain
+        .start_node_with(&tmp.path().join("off"), |cfg, _, _| {
+            cfg.contracts_console = false;
+            cfg.ship_dir = Some(ship_off_dir.clone());
+            cfg.ship_retain_blocks = 0;
+        })
+        .await?;
+    chain.advance(&[&console_on, &console_off], 2).await?;
+    assert!(
+        console_on.writer.savanna_head().is_none(),
+        "still legacy DPoS"
+    );
+
+    let base_on = format!("http://{}/v1/chain", console_on.http_local_addr().unwrap());
+    let base_off = format!("http://{}/v1/chain", console_off.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    // 1. Create account `dave` in block #4.
+    let create_dave = chain.trx(&["dave"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base_on,
+        "compute_transaction",
+        serde_json::json!({ "transaction": packed_json(&create_dave)? }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let create_blk =
+        chain.block_with(1, &[(&create_dave, receipt_header_from_response(&body)?)])?;
+    let raw_create = create_blk.to_fc_bytes()?;
+    console_on.apply_raw_block(raw_create.clone()).await?;
+    console_off.apply_raw_block(raw_create).await?;
+
+    // 2. Deploy `prints_console_wasm` onto `dave` in block #5.
+    let eosio = antelope_chain::EOSIO_ACCOUNT;
+    let dave = Name::from_str("dave")?;
+    let wasm = prints_console_wasm(b"hello-console\0");
+    let mut setcode_data = dave.to_fc_bytes()?;
+    setcode_data.extend([0u8, 0]); // vmtype, vmversion
+    setcode_data.extend(antelope_primitives::VarUint32(wasm.len() as u32).to_fc_bytes()?);
+    setcode_data.extend(wasm);
+    let setcode_action = antelope_primitives::Action {
+        account: eosio,
+        name: Name::from_str("setcode")?,
+        authorization: vec![
+            antelope_primitives::PermissionLevel {
+                actor: dave,
+                permission: Name::from_str("active")?,
+            },
+            antelope_primitives::PermissionLevel {
+                actor: eosio,
+                permission: Name::from_str("active")?,
+            },
+        ],
+        data: setcode_data,
+    };
+    let setcode_trx = signed_trx(
+        chain.chain_id(),
+        &chain.spec.timing,
+        &chain.parent,
+        &chain.key,
+        vec![setcode_action.clone()],
+        30,
+    )?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base_on,
+        "compute_transaction",
+        serde_json::json!({ "transaction": packed_json(&setcode_trx)? }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let setcode_seq = chain.history.len() as u64 + chain.user_actions + 1;
+    let setcode_receipt = antelope_primitives::ActionReceipt {
+        receiver: eosio,
+        act_digest: setcode_action.digest_legacy()?,
+        global_sequence: setcode_seq,
+        recv_sequence: setcode_seq,
+        auth_sequence: [(dave, 1), (eosio, setcode_seq)].into(),
+        code_sequence: antelope_primitives::VarUint32(0),
+        abi_sequence: antelope_primitives::VarUint32(0),
+    };
+    let setcode_blk = chain.block_with_receipts(
+        1,
+        &[(&setcode_trx, receipt_header_from_response(&body)?)],
+        &[setcode_receipt],
+    )?;
+    let raw_setcode = setcode_blk.to_fc_bytes()?;
+    console_on.apply_raw_block(raw_setcode.clone()).await?;
+    console_off.apply_raw_block(raw_setcode).await?;
+
+    // 3. Call `dave::hi` through all three speculative HTTP endpoints on both nodes.
+    let hi_signed_action = antelope_primitives::Action {
+        account: dave,
+        name: Name::from_str("hi")?,
+        authorization: vec![antelope_primitives::PermissionLevel {
+            actor: eosio,
+            permission: Name::from_str("active")?,
+        }],
+        data: Vec::new(),
+    };
+    let signed_hi = signed_trx(
+        chain.chain_id(),
+        &chain.spec.timing,
+        &chain.parent,
+        &chain.key,
+        vec![hi_signed_action.clone()],
+        30,
+    )?;
+    let hi_ro_action = antelope_primitives::Action {
+        account: dave,
+        name: Name::from_str("hi")?,
+        authorization: Vec::new(),
+        data: Vec::new(),
+    };
+    let ro_hi = chain.read_only_trx(vec![hi_ro_action])?;
+
+    for (label, base, expected_console) in [
+        ("contracts_console=true", &base_on, "hello-console"),
+        ("contracts_console=false", &base_off, ""),
+    ] {
+        let (status, compute_body) = post_chain_api(
+            &client,
+            base,
+            "compute_transaction",
+            serde_json::json!({ "transaction": packed_json(&signed_hi)? }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{label} compute_transaction: {compute_body}");
+        assert_eq!(
+            compute_body["processed"]["action_traces"][0]["console"], expected_console,
+            "{label} compute_transaction console"
+        );
+
+        let (status, ro_body) = post_chain_api(
+            &client,
+            base,
+            "send_read_only_transaction",
+            serde_json::json!({ "transaction": packed_json(&ro_hi)? }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{label} send_read_only_transaction: {ro_body}");
+        assert_eq!(
+            ro_body["processed"]["action_traces"][0]["console"], expected_console,
+            "{label} send_read_only_transaction console"
+        );
+
+        let (status, push_body) =
+            post_chain_api(&client, base, "push_transaction", packed_json(&signed_hi)?).await?;
+        assert_eq!(status, 202, "{label} push_transaction: {push_body}");
+        assert_eq!(
+            push_body["processed"]["action_traces"][0]["console"], expected_console,
+            "{label} push_transaction console"
+        );
+    }
+
+    // 4. Include `signed_hi` in block #6 and verify block replay + SHiP traces stay identical
+    //    and unaffected by `--contracts-console`.
+    let (status, body) = post_chain_api(
+        &client,
+        &base_on,
+        "compute_transaction",
+        serde_json::json!({ "transaction": packed_json(&signed_hi)? }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let hi_seq = chain.history.len() as u64 + chain.user_actions + 1;
+    let hi_receipt = antelope_primitives::ActionReceipt {
+        receiver: dave,
+        act_digest: hi_signed_action.digest_legacy()?,
+        global_sequence: hi_seq,
+        recv_sequence: 1,
+        auth_sequence: [(eosio, hi_seq)].into(),
+        code_sequence: antelope_primitives::VarUint32(1),
+        abi_sequence: antelope_primitives::VarUint32(0),
+    };
+    let hi_blk = chain.block_with_receipts(
+        1,
+        &[(&signed_hi, receipt_header_from_response(&body)?)],
+        &[hi_receipt],
+    )?;
+    let hi_height = hi_blk.block_num();
+    let raw_hi = hi_blk.to_fc_bytes()?;
+    let res_on = console_on.apply_raw_block(raw_hi.clone()).await?;
+    let res_off = console_off.apply_raw_block(raw_hi).await?;
+    assert_eq!(res_on.block_id, res_off.block_id);
+    assert_eq!(res_on.action_mroot, res_off.action_mroot);
+
+    let ship_on = console_on.ship_archive().context("missing ship_on")?;
+    let ship_off = console_off.ship_archive().context("missing ship_off")?;
+    ship_on.flush_async().await;
+    ship_off.flush_async().await;
+    let rec_on = ship_on
+        .get_block(hi_height)
+        .context("missing SHiP block on console_on")?;
+    let rec_off = ship_off
+        .get_block(hi_height)
+        .context("missing SHiP block on console_off")?;
+    assert_eq!(rec_on.block_id, rec_off.block_id);
+    assert_eq!(
+        rec_on.traces, rec_off.traces,
+        "legacy block replay SHiP traces must not change with --contracts-console"
+    );
+    assert_eq!(
+        rec_on.deltas, rec_off.deltas,
+        "legacy block replay SHiP deltas must not change with --contracts-console"
+    );
+    let trace_bytes = rec_on
+        .traces
+        .as_deref()
+        .context("missing SHiP trace bytes")?;
+    assert!(
+        !trace_bytes
+            .windows(b"hello-console".len())
+            .any(|w| w == b"hello-console"),
+        "applied legacy block SHiP traces must not carry speculative console output"
+    );
+
+    for node in [console_on, console_off] {
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
     Ok(())
 }
