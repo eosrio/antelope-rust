@@ -415,15 +415,14 @@ pub fn update_producers_authority_for<B: FinalizedBackend>(
     Ok(())
 }
 
-/// Validates transaction expiration against `pending_block_time_us` and `max_transaction_lifetime_sec`
-/// (`controller.cpp:5989-6003`).
-pub fn validate_transaction_expiration(
-    trx: &Transaction,
+/// Checks that `expiration_sec` is not already in the past relative to `pending_block_time_us`,
+/// returning the canonical `ChainError::ValidationFailed` used by transaction execution.
+pub fn check_transaction_not_expired(
+    expiration_sec: u32,
     pending_block_time_us: i64,
-    max_transaction_lifetime_sec: u32,
     block_num: u32,
 ) -> Result<(), ChainError> {
-    let exp_us = i64::from(trx.header.expiration) * 1_000_000;
+    let exp_us = i64::from(expiration_sec) * 1_000_000;
     if exp_us < pending_block_time_us {
         return Err(ChainError::ValidationFailed {
             block_num,
@@ -432,6 +431,19 @@ pub fn validate_transaction_expiration(
             ),
         });
     }
+    Ok(())
+}
+
+/// Validates transaction expiration against `pending_block_time_us` and `max_transaction_lifetime_sec`
+/// (`controller.cpp:5989-6003`).
+pub fn validate_transaction_expiration(
+    trx: &Transaction,
+    pending_block_time_us: i64,
+    max_transaction_lifetime_sec: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    check_transaction_not_expired(trx.header.expiration, pending_block_time_us, block_num)?;
+    let exp_us = i64::from(trx.header.expiration) * 1_000_000;
     let max_exp_us =
         pending_block_time_us.saturating_add(i64::from(max_transaction_lifetime_sec) * 1_000_000);
     if exp_us > max_exp_us {

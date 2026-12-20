@@ -5109,6 +5109,7 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         pool: PendingTrxPool,
         eviction_epoch: u64,
         rebuild_backoff: Option<(u32, u64, usize)>,
+        rebuild_cursor: Option<PendingRebuildCursor>,
         pass_budget: Duration,
         transient_override_ids: HashSet<Checksum256>,
         execute_calls: usize,
@@ -5134,6 +5135,11 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
                 .unwrap_or(0)
                 / 1_000_000) as u32
         }
+        fn pending_block_time_us(&self) -> Option<i64> {
+            let pending_slot =
+                BlockSlot::new(self.follower.head().timestamp.as_u32().saturating_add(1));
+            self.spec.timing.slot_to_timestamp_us(pending_slot).ok()
+        }
         fn trx_pool(&mut self) -> &mut PendingTrxPool {
             &mut self.pool
         }
@@ -5155,12 +5161,19 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>) {
             self.rebuild_backoff = key;
         }
+        fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+            self.rebuild_cursor
+        }
+        fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>) {
+            self.rebuild_cursor = cursor;
+        }
         fn rebuild_pass_budget(&self) -> Duration {
             self.pass_budget
         }
         fn abort_pending_speculative_block(&mut self) -> std::result::Result<(), ChainError> {
             self.eviction_epoch = self.pool.eviction_epoch();
             self.rebuild_backoff = None;
+            self.rebuild_cursor = None;
             self.follower
                 .abort_pending_speculative_block()
                 .map_err(|e| ChainError::LocalFault {
@@ -5262,6 +5275,7 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         pool: PendingTrxPool::default(),
         eviction_epoch: 0,
         rebuild_backoff: None,
+        rebuild_cursor: None,
         pass_budget: SPECULATIVE_REBUILD_BUDGET,
         transient_override_ids: HashSet::new(),
         execute_calls: 0,
@@ -5575,6 +5589,7 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
             pool: PendingTrxPool::default(),
             eviction_epoch: 0,
             rebuild_backoff: None,
+            rebuild_cursor: None,
             pass_budget: SPECULATIVE_REBUILD_BUDGET,
             transient_override_ids: HashSet::new(),
             execute_calls: 0,
@@ -5743,5 +5758,550 @@ fn issue_235_pool_eviction_rebuilds_pending_block_without_stale_writes_or_double
         }
         assert_eq!(host2.follower.state().undo_depth(), 1);
     }
+    Ok(())
+}
+
+/// Issue #255 Part B unit tests covering:
+/// 1. State-independent permanent eviction (`PermanentStateIndependent`: expired, invalid TaPoS,
+///    malformed/bad signature) even when `skipped_transient == true`, while state-dependent
+///    permanent failures stay queued.
+/// 2. Fair FIFO cursor progression across passes when more than `SPECULATIVE_REBUILD_MAX_CANDIDATES`
+///    (64) transactions are queued (both behind 64 transient heads and across 70 valid txs) without
+///    starving tail candidates, losing already-rebuilt prefix writes, or re-executing newly pushed txs.
+/// 3. Exact `ChainError` and HTTP error classification parity between pre-rebuild rejections and
+///    normal `exec.rs` rejections (expired, unsigned, malformed signature).
+#[test]
+fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_parity()
+-> Result<()> {
+    struct LocalLegacyHost {
+        follower: LegacyFollower<antelope_state::MdbxBackend>,
+        policy: antelope_chain::SpeculativeTrxPolicy,
+        spec: antelope_primitives::ChainSpec,
+        pool: PendingTrxPool,
+        eviction_epoch: u64,
+        rebuild_backoff: Option<(u32, u64, usize)>,
+        rebuild_cursor: Option<PendingRebuildCursor>,
+        pass_budget: Duration,
+        transient_override_ids: HashSet<Checksum256>,
+        execute_calls: usize,
+        halted: bool,
+    }
+
+    impl SpeculativeTrxHost for LocalLegacyHost {
+        fn head_block_num(&self) -> u32 {
+            self.follower.head().block_num()
+        }
+        fn chain_id(&self) -> Checksum256 {
+            self.spec.network.chain_id
+        }
+        fn chain_spec(&self) -> &antelope_primitives::ChainSpec {
+            &self.spec
+        }
+        fn pool_now_sec(&self) -> u32 {
+            (self
+                .spec
+                .timing
+                .slot_to_timestamp_us(self.follower.head().timestamp)
+                .unwrap_or(0)
+                / 1_000_000) as u32
+        }
+        fn pending_block_time_us(&self) -> Option<i64> {
+            let pending_slot =
+                BlockSlot::new(self.follower.head().timestamp.as_u32().saturating_add(1));
+            self.spec.timing.slot_to_timestamp_us(pending_slot).ok()
+        }
+        fn trx_pool(&mut self) -> &mut PendingTrxPool {
+            &mut self.pool
+        }
+        fn keeps_speculative_writes(&self) -> bool {
+            self.follower.keeps_speculative_writes()
+        }
+        fn has_speculative_block(&self) -> bool {
+            self.follower.has_speculative_block()
+        }
+        fn pending_block_eviction_epoch(&self) -> u64 {
+            self.eviction_epoch
+        }
+        fn set_pending_block_eviction_epoch(&mut self, epoch: u64) {
+            self.eviction_epoch = epoch;
+        }
+        fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+            self.rebuild_backoff
+        }
+        fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>) {
+            self.rebuild_backoff = key;
+        }
+        fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+            self.rebuild_cursor
+        }
+        fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>) {
+            self.rebuild_cursor = cursor;
+        }
+        fn rebuild_pass_budget(&self) -> Duration {
+            self.pass_budget
+        }
+        fn abort_pending_speculative_block(&mut self) -> std::result::Result<(), ChainError> {
+            self.eviction_epoch = self.pool.eviction_epoch();
+            self.rebuild_backoff = None;
+            self.rebuild_cursor = None;
+            self.follower
+                .abort_pending_speculative_block()
+                .map_err(|e| ChainError::LocalFault {
+                    block_num: self.head_block_num(),
+                    component: "legacy_speculative_pending_block".to_owned(),
+                    reason: e.to_string(),
+                })
+        }
+        fn has_pending_writer_command(&self) -> bool {
+            false
+        }
+        fn trx_time_limit_us(&self, read_only: bool) -> u64 {
+            if read_only {
+                self.policy.read_only_max_transaction_time_us()
+            } else {
+                self.policy.max_transaction_time_us()
+            }
+        }
+        fn execute_speculative_classified(
+            &mut self,
+            packed_trx: &PackedTransaction,
+            pre_recovered: Option<&antelope_chain::PreRecoveredTx>,
+            opts: &antelope_chain::SpeculativeTrxOptions,
+        ) -> std::result::Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+            self.execute_calls += 1;
+            if !self.transient_override_ids.is_empty()
+                && let Ok(trx) = packed_trx.unpack_transaction()
+                && let Ok(id) = trx.id()
+                && self.transient_override_ids.contains(&id)
+            {
+                return Err(antelope_chain::SpeculativeExecError::Transient(
+                    ChainError::TxCpuUsageExceeded {
+                        block_num: self.head_block_num(),
+                        reason: "injected transient deferral".into(),
+                    },
+                ));
+            }
+            self.follower.push_transaction_speculative_classified(
+                &mut self.policy,
+                packed_trx,
+                pre_recovered,
+                opts,
+            )
+        }
+        fn halt_on_local_fault(&mut self, _error: &ChainError) {
+            self.halted = true;
+        }
+    }
+
+    let open_host = || -> Result<(tempfile::TempDir, OwnChain, LocalLegacyHost)> {
+        let tmp = tempfile::tempdir()?;
+        let mut chain = OwnChain::new()?;
+        let mut state = ChainState::open_mdbx(
+            tmp.path().join("state"),
+            Default::default(),
+            antelope_state::ReversibleLimits::default(),
+        )?;
+        let genesis = resolve_legacy_spring_genesis(&chain.genesis_json, &chain.spec, None)?;
+        crate::genesis::seed_legacy_genesis_chain_state(&mut state, &chain.spec, &genesis)?;
+        let replay = antelope_chain::legacy_dpos::LegacyReplayState::from_genesis(
+            chain.spec.clone(),
+            genesis.header.timestamp,
+            chain.key.public_key(),
+        )?;
+        let mut executor = antelope_chain::exec::LegacyBlockExecutor::new(
+            ExecutionTier::Wasmi,
+            &antelope_wasm_frontend::WasmConfig::SPRING_DEFAULT,
+            None,
+        )?;
+        let block2 = chain.block_with_receipts(1, &[], &[])?;
+        let _ = replay.apply_block(&mut state, &mut executor, &block2)?;
+        state.commit_irreversible_with_sync(block2.block_num(), true)?;
+        let forks = ForkDbStore::open(tmp.path().join("fork_db.dat"))?;
+        let mut log = BlockLog::open(tmp.path().join("blocks"))?;
+        let mut follower = LegacyFollower::open(
+            state,
+            chain.spec.clone(),
+            ExecutionTier::Wasmi,
+            None,
+            forks,
+            &mut log,
+            &mut |_, _, _| Ok(()),
+        )?;
+        follower.set_keep_speculative_writes(true)?;
+        let host = LocalLegacyHost {
+            follower,
+            policy: antelope_chain::SpeculativeTrxPolicy::default(),
+            spec: chain.spec.clone(),
+            pool: PendingTrxPool::default(),
+            eviction_epoch: 0,
+            rebuild_backoff: None,
+            rebuild_cursor: None,
+            pass_budget: Duration::from_secs(5),
+            transient_override_ids: HashSet::new(),
+            execute_calls: 0,
+            halted: false,
+        };
+        Ok((tmp, chain, host))
+    };
+
+    let make_newaccount = |chain: &OwnChain,
+                           head: &BlockHeader,
+                           creator: &str,
+                           new_acct: &str,
+                           exp_offset: i64|
+     -> Result<PackedTransaction> {
+        let creator_name = Name::from_str(creator)?;
+        let auth = antelope_chain::Authority {
+            threshold: 1,
+            keys: vec![antelope_primitives::KeyWeight {
+                key: chain.key.public_key(),
+                weight: 1,
+            }],
+            accounts: Vec::new(),
+            waits: Vec::new(),
+        };
+        let mut data = creator_name.to_fc_bytes()?;
+        data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+        data.extend(auth.to_fc_bytes()?);
+        data.extend(auth.to_fc_bytes()?);
+        let act = antelope_primitives::Action {
+            account: Name::from_str("eosio")?,
+            name: Name::from_str("newaccount")?,
+            authorization: vec![antelope_primitives::PermissionLevel {
+                actor: creator_name,
+                permission: Name::from_str("active")?,
+            }],
+            data,
+        };
+        signed_trx(
+            chain.chain_id(),
+            &chain.spec.timing,
+            head,
+            &chain.key,
+            vec![act],
+            exp_offset,
+        )
+    };
+
+    // Account name generator for up to 100 distinct valid Antelope account names (`a`..`z`, `1`..`5`).
+    let indexed_acct = |prefix: &str, idx: usize| -> String {
+        const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz12345";
+        let hi = CHARS[(idx / CHARS.len()) % CHARS.len()] as char;
+        let lo = CHARS[idx % CHARS.len()] as char;
+        format!("{prefix}{hi}{lo}")
+    };
+
+    let api_opts = antelope_chain::SpeculativeTrxOptions::default();
+
+    // ------------------------------------------------------------------------
+    // 1. State-independent permanent failures ARE evicted even after a transient skip,
+    //    while state-dependent permanent failures remain queued.
+    // ------------------------------------------------------------------------
+    {
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+
+        let tx_trans = make_newaccount(&chain, &head, "eosio", "transa", 30)?;
+        let tx_trans_id = tx_trans.unpack_transaction()?.id()?;
+        let tx_dep_state = make_newaccount(&chain, &head, "transa", "tdepa", 30)?;
+        let tx_dep_state_id = tx_dep_state.unpack_transaction()?.id()?;
+
+        let mut tx_bad_sig = make_newaccount(&chain, &head, "eosio", "bdsiga", 30)?;
+        tx_bad_sig.signatures = vec![antelope_primitives::WireSignature::K1([0x00; 65])];
+        let tx_bad_sig_id = tx_bad_sig.unpack_transaction()?.id()?;
+
+        // Build a transaction with a mismatched TaPoS ref_block_prefix.
+        let tx_good_tpl = make_newaccount(&chain, &head, "eosio", "btapos", 30)?;
+        let mut bad_tapos_trx = tx_good_tpl.unpack_transaction()?;
+        bad_tapos_trx.header.ref_block_prefix ^= 0xffff_ffff;
+        let bad_tapos_digest = bad_tapos_trx.sig_digest(&chain.chain_id(), &[])?;
+        let bad_tapos_sig = chain.key.sign_digest(&bad_tapos_digest)?;
+        let tx_bad_tapos = PackedTransaction::from_signed_transaction(
+            &antelope_primitives::SignedTransaction {
+                transaction: bad_tapos_trx,
+                signatures: vec![bad_tapos_sig],
+                context_free_data: Vec::new(),
+            },
+            antelope_primitives::CompressionType::None,
+        )?;
+        let tx_bad_tapos_id = tx_bad_tapos.unpack_transaction()?.id()?;
+
+        let tx_valid = make_newaccount(&chain, &head, "eosio", "okafta", 30)?;
+        let tx_valid_id = tx_valid.unpack_transaction()?.id()?;
+
+        // Also verify expired tx classifies as PermanentStateIndependent directly.
+        let tx_expired = make_newaccount(&chain, &head, "eosio", "expira", -10)?;
+        let exp_err = host
+            .execute_speculative_classified(&tx_expired, None, &api_opts)
+            .expect_err("expired tx must fail");
+        assert!(
+            exp_err.is_state_independent_permanent(),
+            "expired tx must classify as PermanentStateIndependent, got {exp_err:?}"
+        );
+
+        for tx in [tx_trans, tx_dep_state, tx_bad_sig, tx_bad_tapos, tx_valid] {
+            host.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now,
+            )?;
+        }
+        host.transient_override_ids.insert(tx_trans_id);
+        rebuild_pending_speculative_block(&mut host, None)?;
+        host.transient_override_ids.clear();
+
+        assert!(
+            host.pool.contains_or_recent(&tx_trans_id),
+            "transiently skipped candidate must remain queued"
+        );
+        assert!(
+            host.pool.contains_or_recent(&tx_dep_state_id),
+            "state-dependent failure after transient skip must remain queued"
+        );
+        assert!(
+            !host.pool.contains_or_recent(&tx_bad_sig_id),
+            "bad-signature permanent failure MUST be evicted even when skipped_transient == true"
+        );
+        assert!(
+            !host.pool.contains_or_recent(&tx_bad_tapos_id),
+            "invalid-TaPoS permanent failure MUST be evicted even when skipped_transient == true"
+        );
+        assert!(
+            host.pool.contains_or_recent(&tx_valid_id),
+            "valid independent candidate must stay queued"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("okafta")?.as_u64())?
+                .is_some(),
+            "valid independent candidate after transient skip must be applied"
+        );
+        assert_eq!(host.follower.state().undo_depth(), 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Fair FIFO cursor progression beyond SPECULATIVE_REBUILD_MAX_CANDIDATES (64):
+    //    (a) 64 transient heads followed by 6 valid tail candidates -> Pass 1 advances cursor to
+    //        64 without arming backoff; Pass 2 replays 65..=70 without re-running 1..=64!
+    //    (b) 70 valid candidates -> Pass 1 applies 1..=64; pushing a new tx triggers Pass 2
+    //        which appends 65..=70 on top of 1..=64 without aborting the prefix or replaying
+    //        the newly pushed tx.
+    // ------------------------------------------------------------------------
+    {
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+
+        let total_transient = SPECULATIVE_REBUILD_MAX_CANDIDATES;
+        let tail_valid = 6usize;
+        for i in 0..total_transient {
+            let tx = make_newaccount(&chain, &head, "eosio", &indexed_acct("trhd", i), 30)?;
+            let id = tx.unpack_transaction()?.id()?;
+            host.transient_override_ids.insert(id);
+            host.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now,
+            )?;
+        }
+        for i in 0..tail_valid {
+            let tx = make_newaccount(&chain, &head, "eosio", &indexed_acct("fair", i), 30)?;
+            host.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now,
+            )?;
+        }
+
+        let calls_before_p1 = host.execute_calls;
+        rebuild_pending_speculative_block(&mut host, None)?;
+        assert_eq!(
+            host.execute_calls - calls_before_p1,
+            SPECULATIVE_REBUILD_MAX_CANDIDATES,
+            "pass 1 must inspect exactly one bounded 64-candidate slice"
+        );
+        assert!(
+            host.rebuild_cursor.is_some(),
+            "pass 1 must save continuation cursor when candidates remain beyond 64"
+        );
+        assert!(
+            host.rebuild_backoff.is_none(),
+            "pass 1 advancing cursor with remaining tail must NOT arm zero-progress backoff"
+        );
+
+        // Push a dependent tx on `fairaa` (the first tail candidate at index 64!):
+        // Pass 2 resumes at cursor 64, replays only the 6 tail candidates, and then executes the push!
+        let calls_before_p2 = host.execute_calls;
+        let tx_dep_tail = make_newaccount(&chain, &head, &indexed_acct("fair", 0), "taildp", 30)?;
+        let (_, queued) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_dep_tail, None, &api_opts)?;
+        assert!(queued, "dependent of tail candidate #65 must succeed");
+        assert_eq!(
+            host.execute_calls - calls_before_p2,
+            tail_valid + 1,
+            "pass 2 must only replay the 6 remaining tail candidates + 1 pushed tx (not re-run 1..=64)"
+        );
+        assert!(
+            host.rebuild_cursor.is_none(),
+            "cursor must clear once tail is exhausted"
+        );
+        for i in 0..tail_valid {
+            let name = indexed_acct("fair", i);
+            assert!(
+                host.follower
+                    .state()
+                    .get_account(Name::from_str(&name)?.as_u64())?
+                    .is_some(),
+                "tail candidate {name} beyond 64 must be applied"
+            );
+        }
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("taildp")?.as_u64())?
+                .is_some()
+        );
+    }
+
+    {
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+        let total = SPECULATIVE_REBUILD_MAX_CANDIDATES + 6;
+        for i in 0..total {
+            let tx = make_newaccount(&chain, &head, "eosio", &indexed_acct("allv", i), 30)?;
+            host.pool.insert_with_pre_recovered_and_lane(
+                tx,
+                None,
+                SubjectiveBillingLane::Api,
+                now,
+            )?;
+        }
+        rebuild_pending_speculative_block(&mut host, None)?;
+        assert!(host.rebuild_cursor.is_some());
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str(&indexed_acct("allv", 0))?.as_u64())?
+                .is_some(),
+            "first candidate applied in pass 1"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str(&indexed_acct("allv", total - 1))?.as_u64())?
+                .is_none(),
+            "70th candidate deferred to pass 2"
+        );
+
+        let tx_after = make_newaccount(
+            &chain,
+            &head,
+            &indexed_acct("allv", total - 1),
+            "depall",
+            30,
+        )?;
+        let (_, queued) =
+            handle_push_trx_in_writer_with_options(&mut host, tx_after, None, &api_opts)?;
+        assert!(queued);
+        assert!(host.rebuild_cursor.is_none());
+        // Both pass-1 prefix (index 0) and pass-2 tail (index 69) + pushed dependent MUST exist!
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str(&indexed_acct("allv", 0))?.as_u64())?
+                .is_some(),
+            "pass 2 must preserve pass 1 prefix writes"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str(&indexed_acct("allv", total - 1))?.as_u64())?
+                .is_some(),
+            "pass 2 must append remaining tail candidates"
+        );
+        assert!(
+            host.follower
+                .state()
+                .get_account(Name::from_str("depall")?.as_u64())?
+                .is_some()
+        );
+        assert_eq!(host.follower.state().undo_depth(), 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Pre-rebuild vs exec.rs rejection parity (expired, unsigned, malformed signature).
+    // ------------------------------------------------------------------------
+    {
+        let (_tmp, chain, mut host) = open_host()?;
+        let head = host.follower.head().clone();
+        let now = host.pool_now_sec();
+
+        // Seed 1 pending tx in pool without opening pending block -> `needs_rebuild == true`.
+        let tx_seed = make_newaccount(&chain, &head, "eosio", "seedaa", 30)?;
+        host.pool.insert_with_pre_recovered_and_lane(
+            tx_seed,
+            None,
+            SubjectiveBillingLane::Api,
+            now,
+        )?;
+        assert!(!host.follower.has_speculative_block());
+
+        let tx_expired = make_newaccount(&chain, &head, "eosio", "preexp", -10)?;
+        let mut tx_unsigned = make_newaccount(&chain, &head, "eosio", "preuns", 30)?;
+        tx_unsigned.signatures.clear();
+        let mut tx_bad_sig = make_newaccount(&chain, &head, "eosio", "prebad", 30)?;
+        tx_bad_sig.signatures = vec![antelope_primitives::WireSignature::K1([0x00; 65])];
+
+        let calls_before = host.execute_calls;
+        let err_exp_pre =
+            handle_push_trx_in_writer_with_options(&mut host, tx_expired.clone(), None, &api_opts)
+                .expect_err("expired must fail pre-rebuild");
+        let err_uns_pre =
+            handle_push_trx_in_writer_with_options(&mut host, tx_unsigned.clone(), None, &api_opts)
+                .expect_err("unsigned must fail pre-rebuild");
+        let err_sig_pre =
+            handle_push_trx_in_writer_with_options(&mut host, tx_bad_sig.clone(), None, &api_opts)
+                .expect_err("bad sig must fail pre-rebuild");
+        assert_eq!(
+            host.execute_calls, calls_before,
+            "all 3 pre-rebuild rejections must execute 0 rebuild or tx runs"
+        );
+        assert!(!host.follower.has_speculative_block());
+
+        // Now run rebuild so pending block IS open (`needs_rebuild == false` at same head!).
+        rebuild_pending_speculative_block(&mut host, None)?;
+        assert!(host.follower.has_speculative_block());
+        assert!(host.rebuild_cursor.is_none());
+
+        let err_exp_exec =
+            handle_push_trx_in_writer_with_options(&mut host, tx_expired, None, &api_opts)
+                .expect_err("expired must fail in exec");
+        let err_uns_exec =
+            handle_push_trx_in_writer_with_options(&mut host, tx_unsigned, None, &api_opts)
+                .expect_err("unsigned must fail in exec");
+        let err_sig_exec =
+            handle_push_trx_in_writer_with_options(&mut host, tx_bad_sig, None, &api_opts)
+                .expect_err("bad sig must fail in exec");
+
+        assert_eq!(
+            err_exp_pre, err_exp_exec,
+            "expired pre-rebuild error must match exec.rs identically"
+        );
+        assert_eq!(
+            err_uns_pre, err_uns_exec,
+            "unsigned pre-rebuild error must match exec.rs identically"
+        );
+        assert_eq!(
+            err_sig_pre, err_sig_exec,
+            "bad-signature pre-rebuild error must match exec.rs identically"
+        );
+    }
+
     Ok(())
 }

@@ -591,6 +591,21 @@ pub fn extract_pq_qc_from_signed_block(block: &SignedBlock) -> Option<PqQc> {
 // Bounded Deduplicated Mempool (`PendingTrxPool`)
 // ============================================================================
 
+/// One FIFO candidate transaction returned by [`PendingTrxPool::snapshot_rebuild_candidates`].
+#[derive(Debug, Clone)]
+pub struct PendingRebuildCandidate {
+    /// Strictly monotonic arrival sequence in [`PendingTrxPool`].
+    pub received_seq: u64,
+    /// Transaction identifier.
+    pub trx_id: Checksum256,
+    /// Wire-packed transaction.
+    pub packed: PackedTransaction,
+    /// Cached off-thread signature pre-recovery hint, if any.
+    pub pre_recovered: Option<PreRecoveredTx>,
+    /// Originating subjective billing lane (`Api` vs `P2p`).
+    pub lane: antelope_chain::SubjectiveBillingLane,
+}
+
 #[derive(Debug, Clone)]
 struct QueuedTrx {
     expiration_sec: u32,
@@ -952,6 +967,47 @@ impl PendingTrxPool {
             .map(|(&id, q)| (id, q.packed.clone(), q.pre_recovered.clone(), q.lane))
             .collect();
         (out, expired)
+    }
+
+    /// Returns up to `max_count` unexpired FIFO candidates with `received_seq > after_seq` and
+    /// `received_seq <= max_seq` (when `max_seq` is `Some`), together with:
+    /// - `has_more`: `true` iff at least one additional matching candidate exists after the slice,
+    /// - `effective_end_seq`: highest `received_seq` among all matching candidates (`0` if none),
+    /// - `expired`: number of expired transactions pruned during this call.
+    ///
+    /// Used by bounded speculative pending-block rebuild passes to advance across the pool without
+    /// starving candidates beyond a single pass slice or replaying transactions inserted between
+    /// passes.
+    pub fn snapshot_rebuild_candidates(
+        &mut self,
+        after_seq: u64,
+        max_seq: Option<u64>,
+        max_count: usize,
+        now_sec: u32,
+    ) -> (Vec<PendingRebuildCandidate>, bool, u64, usize) {
+        let expired = self.prune_expired(now_sec);
+        let mut items: Vec<(&Checksum256, &QueuedTrx)> = self
+            .by_id
+            .iter()
+            .filter(|(_, q)| {
+                q.received_seq > after_seq && max_seq.is_none_or(|end| q.received_seq <= end)
+            })
+            .collect();
+        items.sort_by_key(|(_, q)| q.received_seq);
+        let effective_end_seq = items.last().map_or(0, |(_, q)| q.received_seq);
+        let has_more = items.len() > max_count;
+        let out = items
+            .into_iter()
+            .take(max_count)
+            .map(|(&trx_id, q)| PendingRebuildCandidate {
+                received_seq: q.received_seq,
+                trx_id,
+                packed: q.packed.clone(),
+                pre_recovered: q.pre_recovered.clone(),
+                lane: q.lane,
+            })
+            .collect();
+        (out, has_more, effective_end_seq, expired)
     }
 
     /// Removes `trx_ids` that were included in a committed block and remembers them in the bounded

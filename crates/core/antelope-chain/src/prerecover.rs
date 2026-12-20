@@ -256,7 +256,10 @@ impl PreRecoveredTx {
         })
     }
 
-    pub(crate) fn recover_at_block(
+    /// Variant of [`Self::recover`] that tags any returned [`ChainError::ValidationFailed`] with
+    /// `block_num` (e.g. the pending block height) so pre-execution and execution error payloads
+    /// match identically.
+    pub fn recover_at_block(
         chain_id: Checksum256,
         spec: &ChainSpec,
         packed: &PackedTransaction,

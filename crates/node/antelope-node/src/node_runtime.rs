@@ -1922,6 +1922,13 @@ enum WriterCommand {
     HandoffProbeForTest {
         reply: oneshot::Sender<HandoffProbeForTest>,
     },
+    /// Test-only override for [`SpeculativeTrxHost::rebuild_pass_budget`] on both Savanna and
+    /// legacy writers (`None` restores [`SPECULATIVE_REBUILD_BUDGET`]).
+    #[cfg(test)]
+    SetRebuildPassBudgetForTest {
+        budget: Option<Duration>,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// Reply of [`WriterCommand::HandoffProbeForTest`].
@@ -2593,8 +2600,8 @@ impl PreRecoverPending {
 
 impl WriterClient {
     async fn send_cmd_async(&self, cmd: WriterCommand) -> Result<()> {
-        if self.latest_header_state.get().is_none()
-            && !matches!(
+        if self.latest_header_state.get().is_none() {
+            let allowed_in_legacy = matches!(
                 &cmd,
                 WriterCommand::ApplyRawBlock { .. }
                     | WriterCommand::HeadState { .. }
@@ -2603,9 +2610,13 @@ impl WriterClient {
                     | WriterCommand::VerifyHybridCutoffs { .. }
                     | WriterCommand::PushTransactionAsync { .. }
                     | WriterCommand::Shutdown
-            )
-        {
-            bail!("legacy DPoS is follower-only: this operation requires Savanna");
+            );
+            #[cfg(test)]
+            let allowed_in_legacy = allowed_in_legacy
+                || matches!(&cmd, WriterCommand::SetRebuildPassBudgetForTest { .. });
+            if !allowed_in_legacy {
+                bail!("legacy DPoS is follower-only: this operation requires Savanna");
+            }
         }
         let mut guard = PriorityCommandGuard::new_if(
             is_priority_writer_command(&cmd),
@@ -5452,6 +5463,21 @@ impl NodeRuntimeHandle {
     #[doc(hidden)]
     pub fn inject_block_log_append_failures_for_test(&self, count: u32) {
         self.writer.provider.inject_block_log_append_failures(count);
+    }
+
+    /// Test-only hook to override the speculative pending-block rebuild pass wall-clock budget
+    /// (`None` restores [`SPECULATIVE_REBUILD_BUDGET`]).
+    #[cfg(test)]
+    pub(crate) async fn set_rebuild_pass_budget_for_test(
+        &self,
+        budget: Option<Duration>,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::SetRebuildPassBudgetForTest { budget, reply: tx })
+            .await?;
+        rx.await
+            .context("chain writer dropped SetRebuildPassBudgetForTest reply")
     }
 
     /// Highest block number currently stored in the node's block log (`0` when empty).
@@ -10496,6 +10522,14 @@ struct WriterContext<B: FinalizedBackend> {
     pending_block_eviction_epoch: u64,
     /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
     pending_block_rebuild_backoff: Option<(u32, u64, usize)>,
+    /// Incremental FIFO continuation cursor for multi-pass speculative pending-block rebuilds.
+    pending_block_rebuild_cursor: Option<PendingRebuildCursor>,
+    /// Set after a canonical block is applied with surviving pending transactions in speculative
+    /// read mode so the writer runs one bounded rebuild pass once idle.
+    speculative_rebuild_pending: bool,
+    /// Test-only override for [`SpeculativeTrxHost::rebuild_pass_budget`].
+    #[cfg(test)]
+    rebuild_pass_budget_override: Option<Duration>,
     /// Number of queued/stashed priority writer commands waiting on the writer channel so
     /// bounded speculative rebuilds yield promptly to consensus/lifecycle work.
     pending_priority_commands: Arc<AtomicUsize>,
@@ -11498,6 +11532,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         // The transaction pool and subjective billing ledger of the legacy DPoS loop, kept
         // across the Savanna switch.
         let mut legacy_pending_trxs = None;
+        #[cfg(test)]
+        let mut legacy_rebuild_pass_budget_override: Option<Duration> = None;
         let mut published_chain_info: PublishedChainInfo = Arc::new(RwLock::new(None));
         let mut published_head = PublishedSavannaHead::default();
         let has_replay_archive = replay_archive.is_some();
@@ -11632,6 +11668,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 if !writer.ready() {
                     return Ok(None);
                 }
+            }
+            #[cfg(test)]
+            {
+                legacy_rebuild_pass_budget_override = writer.rebuild_pass_budget_override();
             }
             let (controller, forks, ship, pending_trxs) = writer.handoff(config.engine)?;
             prepared_ship = Some(ship);
@@ -12057,6 +12097,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             pq_fork_tracker: PqSavannaForkTracker::new(),
             pending_block_eviction_epoch: mempool.eviction_epoch(),
             pending_block_rebuild_backoff: None,
+            pending_block_rebuild_cursor: None,
+            speculative_rebuild_pending: false,
+            #[cfg(test)]
+            rebuild_pass_budget_override: legacy_rebuild_pass_budget_override,
             pending_priority_commands: Arc::clone(&pending_priority_commands),
             mempool,
             finalizer_worker,
@@ -12505,6 +12549,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     events,
                 ));
             }
+            #[cfg(test)]
+            WriterCommand::SetRebuildPassBudgetForTest { budget, reply } => {
+                ctx.rebuild_pass_budget_override = budget;
+                ctx.pending_block_rebuild_backoff = None;
+                let _ = reply.send(());
+            }
             WriterCommand::LocalVotesReady => {}
             #[cfg(test)]
             WriterCommand::PanicForTest(msg) => {
@@ -12746,6 +12796,16 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             } => {
                 let res =
                     apply_block_in_writer(&mut ctx, raw_signed_block, parsed_block, pre_recovered);
+                if res.as_ref().is_ok_and(|r| r.newly_applied) {
+                    ctx.pending_block_rebuild_cursor = None;
+                    ctx.pending_block_rebuild_backoff = None;
+                    if ctx.ctrl.keeps_speculative_writes()
+                        && !ctx.ctrl.has_speculative_block()
+                        && !ctx.mempool.is_empty()
+                    {
+                        ctx.speculative_rebuild_pending = true;
+                    }
+                }
                 let _ = reply.send(res);
             }
             WriterCommand::ProduceBlock {
@@ -13357,6 +13417,20 @@ const SPECULATIVE_REBUILD_BUDGET: Duration = Duration::from_millis(25);
 /// Maximum queued transactions replayed during one speculative pending-block rebuild pass.
 const SPECULATIVE_REBUILD_MAX_CANDIDATES: usize = 64;
 
+/// Tracks incremental FIFO progression across bounded speculative pending-block rebuild passes so
+/// queued candidates beyond [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] (or past one pass budget) are
+/// never starved while preserving deterministic FIFO order and avoiding re-executing transactions
+/// inserted between passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingRebuildCursor {
+    head_block_num: u32,
+    eviction_epoch: u64,
+    last_seq: u64,
+    end_seq: u64,
+    skipped_transient: bool,
+    applied_any: bool,
+}
+
 /// The loop that owns the chain state, as transaction intake sees it: the Savanna writer, or
 /// the legacy DPoS loop before the switch. Both take transactions through
 /// [`push_trx_in_writer_timed`], so deduplication, the pool limits and the lanes are the same
@@ -13367,6 +13441,17 @@ trait SpeculativeTrxHost {
     fn chain_spec(&self) -> &ChainSpec;
     /// The head block's time in seconds (see [`pool_now_sec`]).
     fn pool_now_sec(&self) -> u32;
+    /// Pending block timestamp (`head_slot + 1`) in microseconds matching `SpeculativeTrxEnv::run`.
+    fn pending_block_time_us(&self) -> Option<i64> {
+        let interval_us = i64::try_from(self.chain_spec().timing.block_interval_ms)
+            .ok()?
+            .checked_mul(1_000)?;
+        Some(
+            i64::from(self.pool_now_sec())
+                .saturating_mul(1_000_000)
+                .saturating_add(interval_us),
+        )
+    }
     fn trx_pool(&mut self) -> &mut PendingTrxPool;
     /// Whether accepted signed non-dry-run speculative transactions keep their writes applied in
     /// a pending speculative block session (strictly opt-in `[http] read_mode = "speculative"`).
@@ -13381,6 +13466,10 @@ trait SpeculativeTrxHost {
     fn rebuild_backoff(&self) -> Option<(u32, u64, usize)>;
     /// Updates the zero-progress rebuild backoff key.
     fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>);
+    /// Incremental FIFO continuation cursor for multi-pass pending-block rebuilds.
+    fn rebuild_cursor(&self) -> Option<PendingRebuildCursor>;
+    /// Updates the incremental FIFO continuation cursor.
+    fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>);
     /// Wall-clock budget between candidates for one pending-block rebuild pass (injectable for
     /// deterministic tests; defaults to [`SPECULATIVE_REBUILD_BUDGET`]).
     fn rebuild_pass_budget(&self) -> Duration {
@@ -13425,6 +13514,17 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
         pool_now_sec(self)
     }
 
+    fn pending_block_time_us(&self) -> Option<i64> {
+        let pending_slot = BlockSlot::new(
+            self.ctrl
+                .header_state()
+                .timestamp()
+                .as_u32()
+                .saturating_add(1),
+        );
+        self.spec.timing.slot_to_timestamp_us(pending_slot).ok()
+    }
+
     fn trx_pool(&mut self) -> &mut PendingTrxPool {
         &mut self.mempool
     }
@@ -13457,9 +13557,25 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
         self.pending_block_rebuild_backoff = key;
     }
 
+    fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+        self.pending_block_rebuild_cursor
+    }
+
+    fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>) {
+        self.pending_block_rebuild_cursor = cursor;
+    }
+
+    #[cfg(test)]
+    fn rebuild_pass_budget(&self) -> Duration {
+        self.rebuild_pass_budget_override
+            .unwrap_or(SPECULATIVE_REBUILD_BUDGET)
+    }
+
     fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
         self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
         self.pending_block_rebuild_backoff = None;
+        self.pending_block_rebuild_cursor = None;
+        self.speculative_rebuild_pending = false;
         self.ctrl.abort_pending_speculative_block()
     }
 
@@ -13490,29 +13606,50 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
     }
 }
 
-/// Aborts any stale speculative pending block and cleanly rebuilds up to
-/// [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] FIFO transactions, checking the pass budget
-/// (`ctx.rebuild_pass_budget()`), priority writer commands, and cancellation between candidates.
+/// Aborts any stale speculative pending block (or continues an active FIFO cursor pass) and
+/// cleanly rebuilds up to [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] FIFO transactions, checking the
+/// pass budget (`ctx.rebuild_pass_budget()`), priority writer commands, and cancellation between
+/// candidates.
 ///
 /// Each replayed transaction receives its normal admission per-transaction hard deadline (never
 /// clamped under the pass budget) and skips subjective billing (`skip_subjective_billing = true`)
 /// so no transaction is ever charged twice:
 /// - `BlockBudgetExhausted`: stops the pass without evicting remaining queued transactions.
 /// - `Transient` (per-tx subjective cap/throttle/deadline): skips past the candidate without
-///   head-of-line blocking later FIFO candidates (and suppresses eviction of later failures so a
-///   dependent of the transiently skipped candidate is never falsely evicted).
-/// - `Permanent`: evicted from `PendingTrxPool` (when no earlier candidate was transiently skipped).
-/// - Zero-progress backoff: if the pass applies 0 transactions, records `(head, epoch, pool_len)`
-///   so subsequent pushes at the same head and pool skip repeated zero-progress passes.
+///   head-of-line blocking later FIFO candidates (and suppresses eviction of later state-dependent
+///   failures so a dependent of the transiently skipped candidate is never falsely evicted).
+/// - `PermanentStateIndependent` (expired, invalid TaPoS, duplicate, malformed/invalid classical
+///   signature, disallowed extensions): always evicted from `PendingTrxPool`, even after an
+///   earlier candidate was transiently skipped.
+/// - `Permanent` (state-dependent): evicted from `PendingTrxPool` when no earlier candidate was
+///   transiently skipped, otherwise kept queued.
+/// - Incremental cursor: if a pass stops at [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] or yields on
+///   pass budget/priority/cancellation with more candidates remaining in the rebuild range, saves
+///   [`PendingRebuildCursor`] so the next pass advances without starving candidates beyond the
+///   first 64 or losing already-rebuilt prefix writes.
+/// - Zero-progress backoff: if the full scan applies 0 transactions (or yields before attempting
+///   any candidate), records `(head, epoch, pool_len)` so subsequent pushes at the same head and
+///   pool skip repeated zero-progress passes.
 fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     ctx: &mut H,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(), ChainError> {
-    ctx.abort_pending_speculative_block()?;
     if !ctx.keeps_speculative_writes() {
+        ctx.abort_pending_speculative_block()?;
         return Ok(());
     }
     let head_bn = ctx.head_block_num();
+    let now_sec = ctx.pool_now_sec();
+    let _ = ctx.trx_pool().prune_expired(now_sec);
+    let pool_epoch = ctx.trx_pool().eviction_epoch();
+    let continuing = ctx.rebuild_cursor().filter(|c| {
+        c.head_block_num == head_bn
+            && c.eviction_epoch == pool_epoch
+            && (!c.applied_any || ctx.has_speculative_block())
+    });
+    if continuing.is_none() {
+        ctx.abort_pending_speculative_block()?;
+    }
     let pass_budget = ctx.rebuild_pass_budget();
     if pass_budget.is_zero()
         || ctx.has_pending_writer_command()
@@ -13523,31 +13660,52 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
         ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
         return Ok(());
     }
-    let now_sec = ctx.pool_now_sec();
-    let (candidates, _) = ctx
-        .trx_pool()
-        .snapshot_candidates_with_ids_pre_recovered_and_lanes(
+    let (after_seq, max_seq, mut skipped_transient, mut applied_any) = match continuing {
+        Some(c) => (
+            c.last_seq,
+            Some(c.end_seq),
+            c.skipped_transient,
+            c.applied_any,
+        ),
+        None => (0, None, false, false),
+    };
+    let (candidates, has_more_after_slice, slice_end_seq, _) =
+        ctx.trx_pool().snapshot_rebuild_candidates(
+            after_seq,
+            max_seq,
             SPECULATIVE_REBUILD_MAX_CANDIDATES,
             now_sec,
         );
+    let end_seq = max_seq.unwrap_or(slice_end_seq);
     if candidates.is_empty() {
         let epoch = ctx.trx_pool().eviction_epoch();
+        let pool_len = ctx.trx_pool().len();
         ctx.set_pending_block_eviction_epoch(epoch);
-        ctx.set_rebuild_backoff(None);
+        ctx.set_rebuild_cursor(None);
+        if !applied_any && pool_len > 0 {
+            ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        } else {
+            ctx.set_rebuild_backoff(None);
+        }
         return Ok(());
     }
     let pass_deadline = Instant::now() + pass_budget;
     let per_tx_limit_us = ctx.trx_time_limit_us(false);
     let mut stale_ids = Vec::new();
-    let mut applied = 0usize;
-    let mut skipped_transient = false;
-    for (trx_id, packed, pre_recovered, lane) in candidates {
-        if Instant::now() >= pass_deadline
+    let mut last_attempted_seq = after_seq;
+    let mut attempted = 0usize;
+    let mut interrupted = false;
+    let mut block_budget_exhausted = false;
+    for candidate in candidates {
+        if (attempted > 0 && Instant::now() >= pass_deadline)
             || ctx.has_pending_writer_command()
             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
         {
+            interrupted = true;
             break;
         }
+        attempted += 1;
+        last_attempted_seq = candidate.received_seq;
         // Preserve each candidate's normal admission per-tx deadline (not clamped under the pass
         // budget) while checking `pass_deadline` between candidates.
         let rebuild_opts = SpeculativeTrxOptions {
@@ -13557,21 +13715,27 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
                 None,
             )),
             cancel: cancel.cloned(),
-            subjective_billing_lane: lane,
+            subjective_billing_lane: candidate.lane,
             skip_subjective_billing: true,
             ..SpeculativeTrxOptions::default()
         };
-        match ctx.execute_speculative_classified(&packed, pre_recovered.as_ref(), &rebuild_opts) {
+        match ctx.execute_speculative_classified(
+            &candidate.packed,
+            candidate.pre_recovered.as_ref(),
+            &rebuild_opts,
+        ) {
             Ok(_) => {
-                applied += 1;
+                applied_any = true;
             }
             Err(antelope_chain::SpeculativeExecError::LocalFault(err)) => {
+                ctx.set_rebuild_cursor(None);
                 ctx.halt_on_local_fault(&err);
                 return Err(err);
             }
             Err(antelope_chain::SpeculativeExecError::BlockBudgetExhausted(_)) => {
                 // Pending block CPU/NET budget is full: stop replaying further FIFO candidates
                 // without evicting them from the pool.
+                block_budget_exhausted = true;
                 break;
             }
             Err(antelope_chain::SpeculativeExecError::Transient(_)) => {
@@ -13580,9 +13744,15 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
                 skipped_transient = true;
                 continue;
             }
+            Err(antelope_chain::SpeculativeExecError::PermanentStateIndependent(_)) => {
+                // State-independent permanent failures (expired, invalid TaPoS, duplicate,
+                // malformed/bad signature, etc.) can never succeed regardless of any earlier
+                // transiently skipped candidate.
+                stale_ids.push(candidate.trx_id);
+            }
             Err(antelope_chain::SpeculativeExecError::Permanent(_)) => {
                 if !skipped_transient {
-                    stale_ids.push(trx_id);
+                    stale_ids.push(candidate.trx_id);
                 }
             }
         }
@@ -13593,12 +13763,61 @@ fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
     let epoch = ctx.trx_pool().eviction_epoch();
     let pool_len = ctx.trx_pool().len();
     ctx.set_pending_block_eviction_epoch(epoch);
-    if applied == 0 {
-        ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+    let more_remaining = !block_budget_exhausted && (interrupted || has_more_after_slice);
+    if more_remaining {
+        if attempted > 0 {
+            ctx.set_rebuild_cursor(Some(PendingRebuildCursor {
+                head_block_num: head_bn,
+                eviction_epoch: epoch,
+                last_seq: last_attempted_seq,
+                end_seq,
+                skipped_transient,
+                applied_any,
+            }));
+            ctx.set_rebuild_backoff(None);
+        } else {
+            ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        }
     } else {
-        ctx.set_rebuild_backoff(None);
+        ctx.set_rebuild_cursor(None);
+        if !applied_any {
+            ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        } else {
+            ctx.set_rebuild_backoff(None);
+        }
     }
     Ok(())
+}
+
+/// Runs one bounded speculative pending-block rebuild pass after a canonical block is applied
+/// once the writer is idle, so immediate speculative reads observe surviving pending transactions
+/// without delaying block apply, production, commit, export, or shutdown.
+fn maybe_rebuild_speculative_after_block<H: SpeculativeTrxHost>(ctx: &mut H) {
+    if !ctx.keeps_speculative_writes()
+        || ctx.has_speculative_block()
+        || ctx.has_pending_writer_command()
+    {
+        return;
+    }
+    let now_sec = ctx.pool_now_sec();
+    let _ = ctx.trx_pool().prune_expired(now_sec);
+    let pool_epoch = ctx.trx_pool().eviction_epoch();
+    let pool_len = ctx.trx_pool().len();
+    if pool_len == 0 {
+        ctx.set_pending_block_eviction_epoch(pool_epoch);
+        ctx.set_rebuild_backoff(None);
+        ctx.set_rebuild_cursor(None);
+        return;
+    }
+    let backoff_key = (ctx.head_block_num(), pool_epoch, pool_len);
+    if ctx.rebuild_backoff() == Some(backoff_key) {
+        return;
+    }
+    if let Err(err) = rebuild_pending_speculative_block(ctx, None)
+        && err.is_local_fault()
+    {
+        ctx.halt_on_local_fault(&err);
+    }
 }
 
 /// Returns `true` when every signature in `packed` uses a classical recoverable key scheme
@@ -13660,8 +13879,37 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     ctx.record_tx_intake_activity();
     let queues = !read_only && !dry_run;
     let mut expired_during_checks = 0usize;
-    let mut precheck_needs_sig = false;
+    let mut precheck_first_auth: Option<antelope_primitives::PermissionLevel> = None;
+    let mut precheck_invalid_auth: Option<antelope_primitives::PermissionLevel> = None;
+    let mut precheck_delay_sec: u32 = 0;
     let mut precheck_expiration = u32::MAX;
+    let extract_precheck = |trx: &Transaction| {
+        let mut first_auth: Option<antelope_primitives::PermissionLevel> = None;
+        let mut invalid_auth: Option<antelope_primitives::PermissionLevel> = None;
+        for action in &trx.actions {
+            for &perm in &action.authorization {
+                if invalid_auth.is_none() && (perm.actor.is_empty() || perm.permission.is_empty()) {
+                    invalid_auth = Some(perm);
+                }
+                first_auth = match first_auth {
+                    None => Some(perm),
+                    Some(cur)
+                        if (perm.actor.as_u64(), perm.permission.as_u64())
+                            < (cur.actor.as_u64(), cur.permission.as_u64()) =>
+                    {
+                        Some(perm)
+                    }
+                    Some(cur) => Some(cur),
+                };
+            }
+        }
+        (
+            first_auth,
+            invalid_auth,
+            trx.header.delay_sec.0,
+            trx.header.expiration,
+        )
+    };
     // Cheap pre-execution deduplication, room checks, and signature/expiration prechecks run
     // BEFORE any pending-block rebuild so duplicate P2P/HTTP relays, full-pool rejections,
     // unsigned/malformed-signature junk, expired txs, read-only calls, and dry-run calls never
@@ -13672,12 +13920,12 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
         let trx_id = if let Some(ref pre) = pre_recovered
             && pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx)
         {
-            precheck_needs_sig = pre
-                .transaction()
-                .actions
-                .iter()
-                .any(|a| !a.authorization.is_empty());
-            precheck_expiration = pre.transaction().header.expiration;
+            (
+                precheck_first_auth,
+                precheck_invalid_auth,
+                precheck_delay_sec,
+                precheck_expiration,
+            ) = extract_precheck(pre.transaction());
             pre.tx_id()
         } else {
             let trx = match packed_trx.unpack_transaction() {
@@ -13690,8 +13938,12 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
                     return (Err(error), precheck_started.elapsed());
                 }
             };
-            precheck_needs_sig = trx.actions.iter().any(|a| !a.authorization.is_empty());
-            precheck_expiration = trx.header.expiration;
+            (
+                precheck_first_auth,
+                precheck_invalid_auth,
+                precheck_delay_sec,
+                precheck_expiration,
+            ) = extract_precheck(&trx);
             match trx.id() {
                 Ok(id) => id,
                 Err(e) => {
@@ -13744,28 +13996,53 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
             let backoff_key = (ctx.head_block_num(), pool_epoch, ctx.trx_pool().len());
             let backed_off = ctx.rebuild_backoff() == Some(backoff_key);
             let needs_rebuild = !backed_off
-                && (epoch_changed || (!ctx.has_speculative_block() && !ctx.trx_pool().is_empty()));
+                && (epoch_changed
+                    || (!ctx.has_speculative_block() && !ctx.trx_pool().is_empty())
+                    || ctx.rebuild_cursor().is_some());
             if needs_rebuild {
                 // Verify expiration and cryptographic signatures BEFORE a push can trigger a
                 // pending-block rebuild, so unsigned/malformed/expired junk can never cause a
-                // rebuild pass. Recovered keys are reused by `execute_speculative_classified`.
+                // rebuild pass. Error formatting is shared with `exec.rs` so HTTP error payloads
+                // match identically regardless of whether `needs_rebuild` triggered.
                 let verify_started = Instant::now();
-                let head_bn = ctx.head_block_num();
-                if precheck_expiration <= now_sec {
-                    let error = ChainError::ValidationFailed {
-                        block_num: head_bn,
-                        reason: format!(
-                            "transaction expired (expiration {precheck_expiration} <= head {now_sec})"
-                        ),
-                    };
+                let pending_block_num = ctx.head_block_num().saturating_add(1);
+                if let Some(pending_block_time_us) = ctx.pending_block_time_us()
+                    && let Err(error) = antelope_chain::check_transaction_not_expired(
+                        precheck_expiration,
+                        pending_block_time_us,
+                        pending_block_num,
+                    )
+                {
                     return (Err(error), verify_started.elapsed());
                 }
-                if precheck_needs_sig && packed_trx.signatures.is_empty() {
-                    let error = ChainError::ValidationFailed {
-                        block_num: head_bn,
-                        reason: "transaction is missing required signatures".to_string(),
+                if packed_trx.signatures.is_empty() {
+                    if let Some(invalid_perm) = precheck_invalid_auth {
+                        return (
+                            Err(antelope_chain::format_invalid_permission_error(
+                                invalid_perm,
+                                pending_block_num,
+                            )),
+                            verify_started.elapsed(),
+                        );
+                    }
+                    let any_permission = match antelope_chain::SystemAccounts::from_identity(
+                        &ctx.chain_spec().identity,
+                    ) {
+                        Ok(sys) => sys.any_permission,
+                        Err(err) => return (Err(err.into()), verify_started.elapsed()),
                     };
-                    return (Err(error), verify_started.elapsed());
+                    if precheck_delay_sec == 0
+                        && let Some(perm) = precheck_first_auth
+                        && perm.permission != any_permission
+                    {
+                        return (
+                            Err(antelope_chain::format_unsatisfied_authorization_error(
+                                perm,
+                                pending_block_num,
+                            )),
+                            verify_started.elapsed(),
+                        );
+                    }
                 }
                 let already_recovered = pre_recovered
                     .as_ref()
@@ -13777,7 +14054,12 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
                     // Key recovery only (non-classical/unknown signature types skip this precheck;
                     // the real DoS bound against repeated rebuilds is zero-progress backoff, not
                     // pre-rebuild authorization).
-                    match PreRecoveredTx::recover(ctx.chain_id(), ctx.chain_spec(), &packed_trx) {
+                    match PreRecoveredTx::recover_at_block(
+                        ctx.chain_id(),
+                        ctx.chain_spec(),
+                        &packed_trx,
+                        pending_block_num,
+                    ) {
                         Ok(recovered) => {
                             pre_recovered = Some(recovered);
                         }
@@ -13895,6 +14177,12 @@ trait ApiJobRunner {
     fn halted(&self) -> bool;
     /// The budget of one read-only transaction (Spring `_ro_max_trx_time_us`).
     fn read_only_trx_budget(&self) -> Duration;
+    /// Returns `true` when a post-block idle speculative rebuild is pending.
+    fn has_pending_idle_speculative_rebuild(&self) -> bool {
+        false
+    }
+    /// Runs one bounded speculative pending-block rebuild pass once the writer is idle.
+    fn maybe_idle_speculative_rebuild(&mut self) {}
 }
 
 impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
@@ -13908,6 +14196,18 @@ impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
 
     fn read_only_trx_budget(&self) -> Duration {
         Duration::from_micros(self.ctrl.read_only_max_transaction_time_us())
+    }
+
+    fn has_pending_idle_speculative_rebuild(&self) -> bool {
+        self.speculative_rebuild_pending && self.fatal_error.is_none()
+    }
+
+    fn maybe_idle_speculative_rebuild(&mut self) {
+        if !self.speculative_rebuild_pending || self.fatal_error.is_some() {
+            return;
+        }
+        self.speculative_rebuild_pending = false;
+        maybe_rebuild_speculative_after_block(self);
     }
 }
 
@@ -13992,6 +14292,9 @@ impl ApiSchedule {
             }
             if self.rearm && self.command_since_drain {
                 self.drain(runner, cmd_rx, api_queue, false);
+                if runner.halted() {
+                    return None;
+                }
             }
             if let Some(cmd) = self.stashed.take() {
                 return Some(self.finish_command(cmd));
@@ -14001,10 +14304,48 @@ impl ApiSchedule {
                 Err(std_mpsc::TryRecvError::Disconnected) => return None,
                 Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
                     self.drain(runner, cmd_rx, api_queue, true);
+                    if runner.halted() {
+                        return None;
+                    }
                 }
                 Err(std_mpsc::TryRecvError::Empty) => {
+                    if runner.has_pending_idle_speculative_rebuild()
+                        && self.pending_priority_commands.load(Ordering::Acquire) == 0
+                    {
+                        runner.maybe_idle_speculative_rebuild();
+                        if runner.halted() {
+                            return None;
+                        }
+                    }
                     return cmd_rx.recv().ok().map(|cmd| self.finish_command(cmd));
                 }
+            }
+        }
+    }
+
+    /// Returns `true` iff no priority writer command is in flight and no non-doorbell writer
+    /// command is stashed or currently queued on `cmd_rx`. Any non-doorbell command peeked from
+    /// `cmd_rx` is stashed so the writer loop runs it next without reordering.
+    fn is_idle_for_speculative_rebuild(
+        &mut self,
+        cmd_rx: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+    ) -> bool {
+        if self.stashed.is_some() || self.pending_priority_commands.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(WriterCommand::DrainApiQueue) => {
+                    api_queue.begin_drain();
+                    self.rearm |= api_queue.has_drain_work();
+                }
+                Ok(cmd) => {
+                    self.stashed = Some(cmd);
+                    return false;
+                }
+                Err(std_mpsc::TryRecvError::Empty) => return true,
+                Err(std_mpsc::TryRecvError::Disconnected) => return false,
             }
         }
     }
@@ -14022,6 +14363,14 @@ impl ApiSchedule {
         api_queue: &WriterApiQueue,
         idle: bool,
     ) {
+        if runner.has_pending_idle_speculative_rebuild()
+            && self.is_idle_for_speculative_rebuild(cmd_rx, api_queue)
+        {
+            runner.maybe_idle_speculative_rebuild();
+            if runner.halted() {
+                return;
+            }
+        }
         let mut host = WriterApiHost {
             ctx: runner,
             cmd_rx,
@@ -33997,6 +34346,10 @@ mod issue_235_savanna_node_pool_tests {
                 None
             }
             fn set_rebuild_backoff(&mut self, _key: Option<(u32, u64, usize)>) {}
+            fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+                None
+            }
+            fn set_rebuild_cursor(&mut self, _cursor: Option<PendingRebuildCursor>) {}
             fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
                 Ok(())
             }
@@ -34113,5 +34466,453 @@ mod issue_235_savanna_node_pool_tests {
             matches!(response, Err(ChainError::Spec(_))),
             "GetAccountDetails must propagate ChainError::Spec on invalid chain identity, got {response:?}"
         );
+    }
+
+    /// Issue #255 Part B (node-level Savanna integration proof):
+    /// 1. Post-`ApplyRawBlock` idle speculative rebuild exposes surviving pending transactions to
+    ///    immediate HTTP reads without requiring a subsequent `send_transaction`, while never
+    ///    affecting canonical snapshot state parity against a quiet follower.
+    /// 2. Injectable `rebuild_pass_budget` (`set_rebuild_pass_budget_for_test`) deterministically
+    ///    controls bounded rebuild yielding on a real `NodeRuntime` (`Duration::ZERO` yields with
+    ///    zero progress; `Duration::from_nanos(1)` advances one FIFO candidate per pass via the
+    ///    continuation cursor without losing earlier prefix writes).
+    /// 3. Pre-rebuild HTTP rejection payloads (status code + full JSON error body) for expired,
+    ///    unsigned, and malformed-signature transactions match normal `exec.rs` rejection payloads
+    ///    identically at the same head block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issue_255_speculative_post_block_idle_reads_budget_yield_and_precheck_http_parity()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let pvt_str = fx
+            .signature_provider
+            .split_once("=KEY:")
+            .context("fixture key")?
+            .1;
+        let sk = PrivateKey::parse_str(pvt_str)?;
+
+        let make_cfg = |name: &str, with_http: bool| {
+            let dir = tmp.path().join(name);
+            NodeRuntimeConfig {
+                chain_id: fx.spec.network.chain_id,
+                spec: fx.spec.clone(),
+                allow_chain_id_override: false,
+                snapshot: Some(fx.snapshot_path.display().to_string()),
+                genesis_json: None,
+                genesis_finalizer_keys: Vec::new(),
+                reset_from_snapshot: false,
+                snapshot_sha256: None,
+                allow_insecure_http: false,
+                backend: ReplayBackendKind::Mdbx,
+                data_dir: dir.clone(),
+                redb_path: None,
+                mdbx_path: None,
+                engine: ExecutionTier::Wasmi,
+                p2p_listen: None,
+                p2p_peers: Vec::new(),
+                p2p_suppress_tx_gossip: false,
+                p2p_tx_isolated_peers: Vec::new(),
+                http_listen: with_http
+                    .then_some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                ship_listen: None,
+                ship_dir: None,
+                monitor_listen: None,
+                deep_api: None,
+                wormdb: None,
+                state_commitment_hook: false,
+                finality_data_history: false,
+                ship_retain_blocks: 0,
+                snapshot_dir: Some(dir.join("snapshots")),
+                snapshot_interval_blocks: None,
+                enable_admin_snapshot_api: false,
+                io_timeout: Duration::from_secs(10),
+                max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+                sync_batch_size: 16,
+                contracts_console: false,
+                p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
+                p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
+                vote_threads: 0,
+            }
+        };
+
+        let prod_head = NodeRuntime::start_with_producer(
+            make_cfg("prod-head", false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let spec_node = NodeRuntime::start_with_producer(
+            make_cfg("spec-node", true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Speculative,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let quiet_node = NodeRuntime::start_with_producer(
+            make_cfg("quiet-node", false),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let spec_base = format!("http://{}/v1/chain", spec_node.http_local_addr().unwrap());
+
+        let newaccount_trx = |head: &HeadState,
+                              creator: &str,
+                              new_acct: &str,
+                              exp_offset_sec: i64|
+         -> Result<PackedTransaction> {
+            let creator_name = Name::from_str(creator)?;
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: sk.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator_name.to_fc_bytes()?;
+            data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+            let ref_prefix =
+                u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: (head_time_sec + exp_offset_sec) as u32,
+                    ref_block_num: (head.block_num & 0xffff) as u16,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("eosio")?,
+                    name: Name::from_str("newaccount")?,
+                    authorization: vec![PermissionLevel {
+                        actor: creator_name,
+                        permission: Name::from_str("active")?,
+                    }],
+                    data,
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+            let sig = sk.sign_digest(&digest)?;
+            Ok(PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )?)
+        };
+
+        let head0 = spec_node.head_state().await?;
+        let mut next_slot = head0.slot.as_u32() + 1;
+        for acct in ["speca", "specb", "specc"] {
+            let tx = newaccount_trx(&head0, "eosio", acct, 60)?;
+            let (status, body) =
+                post_chain_api(&client, &spec_base, "send_transaction", packed_json(&tx)?).await?;
+            assert_eq!(status, 202, "push {acct}: {body}");
+        }
+
+        // 1. Apply an empty canonical block and immediately read pending accounts via HTTP
+        //    (without sending any new transaction): idle post-block rebuild exposes all 3!
+        let blk1 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk1")?;
+        next_slot += 1;
+        spec_node
+            .apply_raw_block(blk1.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk1.raw_signed_block).await?;
+
+        for acct in ["speca", "specb", "specc"] {
+            let (status, body) = post_chain_api(
+                &client,
+                &spec_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                status, 200,
+                "speculative HTTP read right after ApplyRawBlock must observe surviving {acct}: {body}"
+            );
+        }
+
+        // 2. Injectable zero pass budget on real NodeRuntime: post-block rebuild yields with
+        //    zero progress and arms backoff.
+        spec_node
+            .set_rebuild_pass_budget_for_test(Some(Duration::ZERO))
+            .await?;
+        let blk2 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk2")?;
+        next_slot += 1;
+        spec_node
+            .apply_raw_block(blk2.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk2.raw_signed_block).await?;
+
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        assert_ne!(
+            status, 200,
+            "zero rebuild_pass_budget must yield without rebuilding pending state"
+        );
+
+        // 2b. HTTP error payload parity at the exact same head block (`needs_rebuild == true` vs
+        //     `needs_rebuild == false`): restore normal budget (clears backoff while pending block
+        //     stays closed -> `needs_rebuild == true`!).
+        spec_node.set_rebuild_pass_budget_for_test(None).await?;
+        let head_parity = spec_node.head_state().await?;
+        let tx_expired = newaccount_trx(&head_parity, "eosio", "httpex", -10)?;
+        let mut tx_unsigned = newaccount_trx(&head_parity, "eosio", "httpun", 60)?;
+        tx_unsigned.signatures.clear();
+        let mut tx_bad_sig = newaccount_trx(&head_parity, "eosio", "httpbs", 60)?;
+        tx_bad_sig.signatures = vec![antelope_primitives::WireSignature::K1([0x00; 65])];
+
+        let (exp_pre_status, exp_pre_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_expired)?,
+        )
+        .await?;
+        let (uns_pre_status, uns_pre_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_unsigned)?,
+        )
+        .await?;
+        let (sig_pre_status, sig_pre_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_bad_sig)?,
+        )
+        .await?;
+        assert_eq!(
+            exp_pre_body["error"]["code"].as_u64(),
+            Some(3_040_005),
+            "expired precheck must classify as 3040005 expired_tx_exception: {exp_pre_body}"
+        );
+        assert_eq!(
+            uns_pre_status, 500,
+            "unsigned send_transaction must return HTTP 500 with Spring error envelope: {uns_pre_body}"
+        );
+        assert_eq!(
+            uns_pre_body["error"]["code"].as_u64(),
+            Some(3_090_003),
+            "unsigned precheck must classify as 3090003 unsatisfied_authorization: {uns_pre_body}"
+        );
+
+        // None of the 3 junk pushes triggered a rebuild (`speca` is still not open).
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        assert_ne!(status, 200, "precheck rejections must not trigger rebuild");
+
+        // Now push 1 valid tx at the SAME head block to open the rebuilt pending block
+        // (`needs_rebuild == false`), then re-send the exact same 3 invalid txs!
+        let tx_open = newaccount_trx(&head_parity, "eosio", "specx", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_open)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+
+        let (exp_exec_status, exp_exec_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_expired)?,
+        )
+        .await?;
+        let (uns_exec_status, uns_exec_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_unsigned)?,
+        )
+        .await?;
+        let (sig_exec_status, sig_exec_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_bad_sig)?,
+        )
+        .await?;
+
+        assert_eq!(exp_pre_status, exp_exec_status);
+        assert_eq!(exp_pre_body, exp_exec_body);
+        assert_eq!(uns_pre_status, uns_exec_status);
+        assert_eq!(uns_pre_body, uns_exec_body);
+        assert_eq!(sig_pre_status, sig_exec_status);
+        assert_eq!(sig_pre_body, sig_exec_body);
+
+        // 3. Tiny non-zero budget (`1ns`) yields deterministically after 1 FIFO candidate per pass
+        //    and advances via the continuation cursor on subsequent passes without losing prefix.
+        spec_node
+            .set_rebuild_pass_budget_for_test(Some(Duration::from_nanos(1)))
+            .await?;
+        let blk3 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk3")?;
+        next_slot += 1;
+        spec_node
+            .apply_raw_block(blk3.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk3.raw_signed_block).await?;
+
+        // Pass 1 (idle after blk3) applies ONLY the first FIFO candidate (`speca`), yielding before `specb`.
+        let (s_a, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        let (s_b, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specb" }),
+        )
+        .await?;
+        assert_eq!(
+            s_a, 200,
+            "1ns pass budget must replay first FIFO candidate speca"
+        );
+        assert_ne!(
+            s_b, 200,
+            "1ns pass budget must yield before second candidate specb"
+        );
+
+        // Next valid push triggers continuation Pass 2: advances cursor by 1 (`specb`) while
+        // preserving `speca`, and applies the pushed tx (`specy`), still yielding before `specc`!
+        let head_yield = spec_node.head_state().await?;
+        let tx_next = newaccount_trx(&head_yield, "eosio", "specy", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_next)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+
+        let (s_a2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        let (s_b2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specb" }),
+        )
+        .await?;
+        let (s_c2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specc" }),
+        )
+        .await?;
+        let (s_y2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specy" }),
+        )
+        .await?;
+        assert_eq!(s_a2, 200, "pass 2 must preserve pass 1 prefix speca");
+        assert_eq!(s_b2, 200, "pass 2 must advance cursor to specb");
+        assert_ne!(s_c2, 200, "1ns pass budget must yield before specc");
+        assert_eq!(s_y2, 200, "pushed tx specy must apply");
+
+        // Restore normal budget, apply final block, verify all surviving txs rebuild cleanly and
+        // canonical v8 snapshot SHA-256 stays bit-for-bit identical to the quiet follower.
+        spec_node.set_rebuild_pass_budget_for_test(None).await?;
+        let blk4 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk4")?;
+        spec_node
+            .apply_raw_block(blk4.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk4.raw_signed_block).await?;
+
+        for acct in ["speca", "specb", "specc", "specx", "specy"] {
+            let (status, body) = post_chain_api(
+                &client,
+                &spec_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                status, 200,
+                "restored budget post-block idle rebuild must expose {acct}: {body}"
+            );
+        }
+
+        let spec_snap = spec_node
+            .export_snapshot_now(Some(tmp.path().join("issue_255_spec.bin")))
+            .await?;
+        let quiet_snap = quiet_node
+            .export_snapshot_now(Some(tmp.path().join("issue_255_quiet.bin")))
+            .await?;
+        assert_eq!(
+            spec_snap.uncompressed_sha256, quiet_snap.uncompressed_sha256,
+            "canonical snapshot digest must stay bit-for-bit identical to quiet follower"
+        );
+
+        for node in [prod_head, spec_node, quiet_node] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
     }
 }
