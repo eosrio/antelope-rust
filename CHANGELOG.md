@@ -34,7 +34,7 @@ This release adds opt-in kept pending writes inside an active local production w
 
 ### Fixes
 
-- Speculative pending-block rebuild polish (`#262`, part of `#255`): fair FIFO rebuild cursor pinned to a pending-block generation counter so multi-pass rebuilds resume without starving tail entries; narrowed permanent eviction to state-independent failures (expired, invalid TaPoS, duplicate, malformed/invalid classical signature, disallowed extensions); shared precheck error helpers with `exec.rs` for identical HTTP error payloads; and one bounded idle post-block rebuild pass gated on writer idleness.
+- Speculative pending-block rebuild polish (`#262`, part of `#255`): fair FIFO rebuild cursor pinned to a pending-block generation counter so multi-pass rebuilds resume without starving tail entries; narrowed permanent eviction after a transient skip to state-independent failures (unpack failures, disallowed extensions, delay rules, malformed/invalid classical signatures, and past expiration), keeping duplicate, invalid TaPoS, and expiration-too-far-in-future failures as state-dependent; shared precheck error helpers with `exec.rs` for identical HTTP error payloads; and one bounded idle post-block rebuild pass gated on writer idleness.
 - Chain and node cleanup (`#259`): removed dead execution-deadline setters and propagated `ApiQueryHost::any_permission` lookup errors instead of falling back silently.
 
 ### Documentation
