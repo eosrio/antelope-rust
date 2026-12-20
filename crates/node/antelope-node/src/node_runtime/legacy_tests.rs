@@ -2915,6 +2915,791 @@ async fn legacy_pool_crosses_the_savanna_switch() -> Result<()> {
     Ok(())
 }
 
+fn push_wasm_section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+    assert!(body.len() < 0x80, "one-byte LEB128 length");
+    out.push(id);
+    out.push(body.len() as u8);
+    out.extend_from_slice(body);
+}
+
+fn push_sleb128_i64(mut value: i64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
+        out.push(if done { byte } else { byte | 0x80 });
+        if done {
+            break;
+        }
+    }
+}
+
+/// Minimal privileged contract for `eosio`: on action `preact`, passes its 32-byte action data
+/// to `env.preactivate_feature`; every other action (including `onblock`) is a no-op.
+fn preactivate_wasm() -> Result<Vec<u8>> {
+    const I32: u8 = 0x7f;
+    const I64: u8 = 0x7e;
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    // Types: 0 = apply, 1 = read_action_data(i32, i32) -> i32, 2 = preactivate_feature(i32).
+    push_wasm_section(
+        1,
+        &[
+            3, 0x60, 3, I64, I64, I64, 0, 0x60, 2, I32, I32, 1, I32, 0x60, 1, I32, 0,
+        ],
+        &mut module,
+    );
+    let mut imports = vec![2];
+    for (name, ty) in [("read_action_data", 1u8), ("preactivate_feature", 2u8)] {
+        imports.push(3);
+        imports.extend_from_slice(b"env");
+        imports.push(name.len() as u8);
+        imports.extend_from_slice(name.as_bytes());
+        imports.extend_from_slice(&[0, ty]);
+    }
+    push_wasm_section(2, &imports, &mut module);
+    push_wasm_section(3, &[1, 0], &mut module); // func 2 = apply, type 0
+    push_wasm_section(5, &[1, 0, 1], &mut module); // 1 page of memory
+    let mut exports = vec![2, 6];
+    exports.extend_from_slice(b"memory");
+    exports.extend_from_slice(&[2, 0, 5]);
+    exports.extend_from_slice(b"apply");
+    exports.extend_from_slice(&[0, 2]);
+    push_wasm_section(7, &exports, &mut module);
+
+    let mut body = vec![0, 0x20, 2, 0x42]; // 0 locals; local.get 2; i64.const `preact`
+    push_sleb128_i64(Name::from_str("preact")?.as_u64() as i64, &mut body);
+    body.extend_from_slice(&[
+        0x51, // i64.eq
+        0x04, 0x40, // if
+        0x41, 16, 0x41, 32, // ptr = 16 (non-null), len = 32
+        0x10, 0,    // call read_action_data
+        0x1a, // drop
+        0x41, 16, // ptr = 16
+        0x10, 1, // call preactivate_feature
+        0x0b, 0x0b, // end if, end func
+    ]);
+    let mut code = vec![1, body.len() as u8];
+    code.extend_from_slice(&body);
+    push_wasm_section(10, &code, &mut module);
+    Ok(module)
+}
+
+/// Minimal privileged contract for `eosio`: on action `setfin`, passes its packed finalizer
+/// policy payload to `env.set_finalizers(0, ptr, len)`; every other action is a no-op.
+fn set_finalizers_wasm() -> Result<Vec<u8>> {
+    const I32: u8 = 0x7f;
+    const I64: u8 = 0x7e;
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    // Types: 0 = apply, 1 = action_data_size() -> i32,
+    //        2 = read_action_data(i32, i32) -> i32, 3 = set_finalizers(i64, i32, i32).
+    push_wasm_section(
+        1,
+        &[
+            4, 0x60, 3, I64, I64, I64, 0, 0x60, 0, 1, I32, 0x60, 2, I32, I32, 1, I32, 0x60, 3, I64,
+            I32, I32, 0,
+        ],
+        &mut module,
+    );
+    let mut imports = vec![3];
+    for (name, ty) in [
+        ("action_data_size", 1u8),
+        ("read_action_data", 2u8),
+        ("set_finalizers", 3u8),
+    ] {
+        imports.push(3);
+        imports.extend_from_slice(b"env");
+        imports.push(name.len() as u8);
+        imports.extend_from_slice(name.as_bytes());
+        imports.extend_from_slice(&[0, ty]);
+    }
+    push_wasm_section(2, &imports, &mut module);
+    push_wasm_section(3, &[1, 0], &mut module); // func 3 = apply, type 0
+    push_wasm_section(5, &[1, 0, 1], &mut module); // 1 page of memory
+    let mut exports = vec![2, 6];
+    exports.extend_from_slice(b"memory");
+    exports.extend_from_slice(&[2, 0, 5]);
+    exports.extend_from_slice(b"apply");
+    exports.extend_from_slice(&[0, 3]);
+    push_wasm_section(7, &exports, &mut module);
+
+    let mut body = vec![1, 1, I32, 0x20, 2, 0x42]; // 1 i32 local (#3); local.get 2; i64.const `setfin`
+    push_sleb128_i64(Name::from_str("setfin")?.as_u64() as i64, &mut body);
+    body.extend_from_slice(&[
+        0x51, // i64.eq
+        0x04, 0x40, // if
+        0x10, 0, // call action_data_size
+        0x21, 3, // local.set 3 (len)
+        0x41, 16, 0x20, 3, // ptr = 16, len
+        0x10, 1,    // call read_action_data
+        0x1a, // drop
+        0x42, 0, 0x41, 16, 0x20, 3, // format = 0, ptr = 16, len
+        0x10, 2, // call set_finalizers
+        0x0b, 0x0b, // end if, end func
+    ]);
+    let mut code = vec![1, body.len() as u8];
+    code.extend_from_slice(&body);
+    push_wasm_section(10, &code, &mut module);
+    Ok(module)
+}
+
+/// A self-signed legacy DPoS chain whose keys the test holds, capable of activating `SAVANNA`,
+/// running `set_finalizers` in IF genesis, crossing the critical block, and producing proper
+/// Savanna blocks afterwards.
+struct SavannaSwitchChain {
+    key: antelope_crypto::PrivateKey,
+    spec: ChainSpec,
+    genesis_json: String,
+    parent: BlockHeader,
+    history: Vec<Checksum256>,
+    pending_schedule_hash: Checksum256,
+    next_sequence: u64,
+    eosio_code_sequence: u32,
+    action_return_value: bool,
+    no_dup_deferred_id: bool,
+    state: ChainState<antelope_state::MemBackend>,
+    replay: Option<LegacyReplayState>,
+    executor: LegacyBlockExecutor,
+    savanna: Option<SavannaChainController<antelope_state::MemBackend>>,
+}
+
+impl SavannaSwitchChain {
+    fn new() -> Result<Self> {
+        let base = OwnChain::new()?;
+        let genesis = resolve_legacy_spring_genesis(&base.genesis_json, &base.spec, None)?;
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut state, &base.spec, &genesis)?;
+        let replay = LegacyReplayState::from_genesis(
+            base.spec.clone(),
+            genesis.header.timestamp,
+            genesis.spring_genesis.initial_key,
+        )?;
+        let executor =
+            LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)?;
+        Ok(Self {
+            key: base.key,
+            spec: base.spec,
+            genesis_json: base.genesis_json,
+            parent: base.parent,
+            history: base.history,
+            pending_schedule_hash: base.pending_schedule_hash,
+            next_sequence: 1,
+            eosio_code_sequence: 0,
+            action_return_value: false,
+            no_dup_deferred_id: false,
+            state,
+            replay: Some(replay),
+            executor,
+            savanna: None,
+        })
+    }
+
+    fn chain_id(&self) -> Checksum256 {
+        self.spec.network.chain_id
+    }
+
+    async fn start_node(
+        &self,
+        root: &Path,
+        customize_producer: impl FnOnce(&mut ProducerNodeConfig),
+    ) -> Result<NodeRuntimeHandle> {
+        fs::create_dir_all(root)?;
+        let genesis_json = root.join("genesis.json");
+        fs::write(&genesis_json, &self.genesis_json)?;
+        let mut cfg = test_config(root.join("node"), ReplayBackendKind::Mdbx);
+        cfg.spec = self.spec.clone();
+        cfg.chain_id = self.chain_id();
+        cfg.snapshot = None;
+        cfg.genesis_json = Some(genesis_json);
+        cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
+        cfg.http_listen = Some("127.0.0.1:0".parse()?);
+        let mut producer = ProducerNodeConfig::default();
+        customize_producer(&mut producer);
+        NodeRuntime::start_with_producer_and_storage(cfg, producer, NodeStorageConfig::default())
+            .await
+    }
+
+    fn signed_actions(
+        &self,
+        actions: Vec<antelope_primitives::Action>,
+    ) -> Result<PackedTransaction> {
+        signed_trx(
+            self.chain_id(),
+            &self.spec.timing,
+            &self.parent,
+            &self.key,
+            actions,
+            30,
+        )
+    }
+
+    fn trx(&self, names: &[&str]) -> Result<PackedTransaction> {
+        newaccount_trx(
+            self.chain_id(),
+            &self.spec.timing,
+            &self.parent,
+            &self.key,
+            &self.key,
+            names,
+            30,
+        )
+    }
+
+    fn speculate_receipt(
+        &mut self,
+        packed: &PackedTransaction,
+    ) -> Result<antelope_primitives::TransactionReceiptHeader> {
+        let mut policy = antelope_chain::SpeculativeTrxPolicy::default();
+        let replay = self.replay.as_ref().context("already in Savanna")?;
+        let trace = replay.push_transaction_speculative(
+            &mut self.state,
+            &mut self.executor,
+            &mut policy,
+            packed,
+            None,
+            &antelope_chain::SpeculativeTrxOptions::default(),
+        )?;
+        trace.receipt.context("speculative trace missing receipt")
+    }
+
+    fn next_legacy_block(
+        &mut self,
+        header_extensions: Vec<antelope_primitives::HeaderExtension>,
+        trxs: &[PackedTransaction],
+    ) -> Result<SignedBlock> {
+        use antelope_crypto::{LegacyMerkle, MerkleTree, sha256_pair};
+        use antelope_primitives::HeaderExtension;
+
+        let eosio = antelope_chain::EOSIO_ACCOUNT;
+        let setcode_name = Name::from_str("setcode")?;
+        let next_slot = BlockSlot::new(self.parent.timestamp.as_u32() + 1);
+        let pending_block_time_us = self.spec.timing.slot_to_timestamp_us(next_slot)?;
+
+        for ext in &header_extensions {
+            if let HeaderExtension::ProtocolFeatureActivation(pfa) = ext {
+                if pfa
+                    .protocol_features
+                    .contains(&antelope_chain::ProtocolFeature::ActionReturnValue.default_digest())
+                {
+                    self.action_return_value = true;
+                }
+                if pfa.protocol_features.contains(
+                    &antelope_chain::ProtocolFeature::NoDuplicateDeferredId.default_digest(),
+                ) {
+                    self.no_dup_deferred_id = true;
+                }
+            }
+        }
+
+        let mut receipts_with_trx = Vec::with_capacity(trxs.len());
+        for packed in trxs {
+            let header = self.speculate_receipt(packed)?;
+            receipts_with_trx.push((packed, header));
+        }
+
+        let previous = self.parent.block_id()?;
+        let onblock = antelope_chain::build_onblock_transaction(
+            &self.parent,
+            self.no_dup_deferred_id,
+            pending_block_time_us,
+            &previous,
+        )?;
+        let user_actions = trxs
+            .iter()
+            .map(|packed| Ok(packed.unpack_transaction()?.actions))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut receipt_digests = Vec::new();
+        for action in onblock.actions.iter().chain(user_actions.iter().flatten()) {
+            if action.account == eosio && action.name == setcode_name {
+                self.eosio_code_sequence += 1;
+            }
+            let seq = self.next_sequence;
+            self.next_sequence += 1;
+            let act_digest = if self.action_return_value {
+                action.digest(&[])?
+            } else {
+                action.digest_legacy()?
+            };
+            receipt_digests.push(
+                antelope_primitives::ActionReceipt {
+                    receiver: eosio,
+                    act_digest,
+                    global_sequence: seq,
+                    recv_sequence: seq,
+                    auth_sequence: [(eosio, seq)].into(),
+                    code_sequence: antelope_primitives::VarUint32(self.eosio_code_sequence),
+                    abi_sequence: antelope_primitives::VarUint32(0),
+                }
+                .digest_legacy()?,
+            );
+        }
+
+        let transactions = receipts_with_trx
+            .into_iter()
+            .map(|(packed, header)| antelope_primitives::TransactionReceipt {
+                header,
+                trx: antelope_primitives::TransactionReceiptTrx::Packed(Box::new(packed.clone())),
+            })
+            .collect();
+        let raw_extensions = header_extensions
+            .iter()
+            .map(HeaderExtension::to_extension)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut block = SignedBlock {
+            signed_header: antelope_primitives::SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: next_slot,
+                    producer: eosio,
+                    previous,
+                    confirmed: 0,
+                    action_mroot: LegacyMerkle.root(&receipt_digests),
+                    header_extensions: raw_extensions,
+                    ..Default::default()
+                },
+                producer_signature: WireSignature::K1([0; 65]),
+            },
+            transactions,
+            block_extensions: Vec::new(),
+        };
+        block.signed_header.header.transaction_mroot = block.compute_transaction_mroot()?;
+        let header = &block.signed_header.header;
+        let digest = sha256_pair(
+            &sha256_pair(&header.digest()?, &LegacyMerkle.root(&self.history)),
+            &self.pending_schedule_hash,
+        );
+        block.signed_header.producer_signature = self.key.sign_digest(&digest)?;
+
+        let replay = self.replay.take().context("already in Savanna")?;
+        let next_replay = replay.apply_block(&mut self.state, &mut self.executor, &block)?;
+        if next_replay.is_ready_for_savanna() {
+            let handoff = next_replay.into_savanna()?;
+            let state = std::mem::replace(
+                &mut self.state,
+                ChainState::new_in_memory(ReversibleLimits::default()),
+            );
+            self.savanna = Some(SavannaChainController::from_legacy_transition(
+                state,
+                handoff,
+                ExecutionTier::Wasmi,
+            )?);
+        } else {
+            self.replay = Some(next_replay);
+        }
+        self.history.push(header.block_id()?);
+        self.parent = header.clone();
+        Ok(block)
+    }
+
+    fn setcode_trx(&self, wasm: Vec<u8>) -> Result<PackedTransaction> {
+        let eosio = antelope_chain::EOSIO_ACCOUNT;
+        let mut data = eosio.to_fc_bytes()?;
+        data.extend([0, 0]); // vmtype, vmversion
+        data.extend(antelope_primitives::VarUint32(wasm.len() as u32).to_fc_bytes()?);
+        data.extend(wasm);
+        self.signed_actions(vec![antelope_primitives::Action {
+            account: eosio,
+            name: Name::from_str("setcode")?,
+            authorization: vec![antelope_primitives::PermissionLevel {
+                actor: eosio,
+                permission: Name::from_str("active")?,
+            }],
+            data,
+        }])
+    }
+
+    /// Advances the chain up to the block immediately preceding IF genesis: `SAVANNA` is
+    /// activated and `eosio` has the `set_finalizers` contract installed, while consensus is
+    /// still legacy DPoS.
+    async fn prepare_for_if_genesis(&mut self, node: &NodeRuntimeHandle) -> Result<()> {
+        use antelope_chain::ProtocolFeature;
+        use antelope_primitives::{HeaderExtension, ProtocolFeatureActivation};
+
+        let eosio = antelope_chain::EOSIO_ACCOUNT;
+        let active = Name::from_str("active")?;
+
+        // Block #2: activate PREACTIVATE_FEATURE.
+        let b2 = self.next_legacy_block(
+            vec![HeaderExtension::ProtocolFeatureActivation(
+                ProtocolFeatureActivation {
+                    protocol_features: vec![ProtocolFeature::PreactivateFeature.default_digest()],
+                },
+            )],
+            &[],
+        )?;
+        node.apply_raw_block(b2.to_fc_bytes()?).await?;
+
+        // Block #3: install the minimal `preact` helper contract on `eosio`.
+        let set_preact = self.setcode_trx(preactivate_wasm()?)?;
+        let b3 = self.next_legacy_block(Vec::new(), &[set_preact])?;
+        node.apply_raw_block(b3.to_fc_bytes()?).await?;
+
+        // Block #4: preactivate all 21 SAVANNA dependencies and SAVANNA itself.
+        let remaining_features: Vec<Checksum256> = ProtocolFeature::ALL[1..]
+            .iter()
+            .map(|f| f.default_digest())
+            .collect();
+        let preact_actions = remaining_features
+            .iter()
+            .map(|digest| antelope_primitives::Action {
+                account: eosio,
+                name: Name::from_str("preact").unwrap(),
+                authorization: vec![antelope_primitives::PermissionLevel {
+                    actor: eosio,
+                    permission: active,
+                }],
+                data: digest.as_bytes().to_vec(),
+            })
+            .collect();
+        let preact_trx = self.signed_actions(preact_actions)?;
+        let b4 = self.next_legacy_block(Vec::new(), &[preact_trx])?;
+        node.apply_raw_block(b4.to_fc_bytes()?).await?;
+
+        // Block #5: activate all preactivated protocol features including SAVANNA.
+        let b5 = self.next_legacy_block(
+            vec![HeaderExtension::ProtocolFeatureActivation(
+                ProtocolFeatureActivation {
+                    protocol_features: remaining_features,
+                },
+            )],
+            &[],
+        )?;
+        node.apply_raw_block(b5.to_fc_bytes()?).await?;
+
+        // Block #6: install the minimal `setfin` helper contract on `eosio`.
+        let set_fin_code = self.setcode_trx(set_finalizers_wasm()?)?;
+        let b6 = self.next_legacy_block(Vec::new(), &[set_fin_code])?;
+        node.apply_raw_block(b6.to_fc_bytes()?).await?;
+        Ok(())
+    }
+
+    /// Applies IF genesis (running `set_finalizers`) and the critical block so the node hands
+    /// off from the legacy writer to the Savanna writer. Returns the IF genesis block number.
+    async fn cross_savanna_switch(&mut self, node: &NodeRuntimeHandle) -> Result<u32> {
+        use antelope_crypto::{bls_public_key_from_secret, bls_secret_key_from_seed};
+        use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
+        use antelope_primitives::{
+            FcEncode, FcWriter, FinalityExtension, HeaderExtension, QcClaim, VarUint32,
+        };
+
+        let eosio = antelope_chain::EOSIO_ACCOUNT;
+        let sk = bls_secret_key_from_seed(&[0x42u8; 32])?;
+        let pk = bls_public_key_from_secret(&sk)?;
+        let policy = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin1".to_owned(),
+                weight: 1,
+                public_key: pk,
+            }],
+        };
+        let diff = FinalizerPolicy::default().create_diff(&policy)?;
+
+        let mut w = FcWriter::new();
+        policy.threshold.fc_encode(&mut w)?;
+        VarUint32(policy.finalizers.len() as u32).fc_encode(&mut w)?;
+        for fin in &policy.finalizers {
+            fin.description.fc_encode(&mut w)?;
+            fin.weight.fc_encode(&mut w)?;
+            fin.public_key.0.to_vec().fc_encode(&mut w)?;
+        }
+        let setfin_trx = self.signed_actions(vec![antelope_primitives::Action {
+            account: eosio,
+            name: Name::from_str("setfin")?,
+            authorization: vec![antelope_primitives::PermissionLevel {
+                actor: eosio,
+                permission: Name::from_str("active")?,
+            }],
+            data: w.into_bytes(),
+        }])?;
+
+        let if_genesis_num = self.parent.block_num() + 1;
+        let if_genesis = self.next_legacy_block(
+            vec![HeaderExtension::Finality(FinalityExtension {
+                qc_claim: QcClaim {
+                    block_num: if_genesis_num,
+                    is_strong_qc: false,
+                },
+                new_finalizer_policy_diff: Some(diff),
+                new_proposer_policy_diff: None,
+            })],
+            &[setfin_trx],
+        )?;
+        node.apply_raw_block(if_genesis.to_fc_bytes()?).await?;
+        assert!(
+            node.writer.savanna_head().is_none(),
+            "IF genesis alone is not yet DPoS irreversible"
+        );
+
+        let critical = self.next_legacy_block(
+            vec![HeaderExtension::Finality(FinalityExtension {
+                qc_claim: QcClaim {
+                    block_num: if_genesis_num,
+                    is_strong_qc: false,
+                },
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            })],
+            &[],
+        )?;
+        node.apply_raw_block(critical.to_fc_bytes()?).await?;
+        Ok(if_genesis_num)
+    }
+
+    /// Produces and returns the next proper Savanna block carrying `candidate_transactions`.
+    fn produce_savanna_block(
+        &mut self,
+        candidate_transactions: Vec<PackedTransaction>,
+    ) -> Result<SignedBlock> {
+        let ctrl = self
+            .savanna
+            .as_mut()
+            .context("chain has not crossed into Savanna")?;
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(antelope_crypto::PrivateKey::from_k1_bytes([7; 32])?);
+        let next_slot = BlockSlot::new(self.parent.timestamp.as_u32() + 1);
+        let produced = ctrl.produce_block(
+            ProduceBlockRequest {
+                slot: next_slot,
+                expected_producer: Some(antelope_chain::EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions,
+                additional_protocol_feature_activations: Vec::new(),
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )?;
+        self.parent = produced.signed_block.signed_header.header.clone();
+        Ok(produced.signed_block)
+    }
+}
+
+async fn query_subjective_billing(
+    node: &NodeRuntimeHandle,
+    account: Name,
+) -> Result<antelope_chain::SubjectiveBillingSnapshot> {
+    let (reply, rx) = std_mpsc::sync_channel(1);
+    node.writer
+        .send_cmd_async(WriterCommand::ProducerGetSubjectiveBillingSync {
+            account: Some(account),
+            reply,
+        })
+        .await?;
+    tokio::task::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| anyhow!("chain writer dropped ProducerGetSubjectiveBillingSync reply"))
+    })
+    .await?
+}
+
+/// On a self-signed chain that crosses the Savanna switch, both a still-pending mempool
+/// transaction and an account's subjective billing ledger survive the legacy-to-Savanna
+/// handoff: after the critical block, the pending transaction remains in the Savanna mempool
+/// (and is settled when a proper Savanna block includes it), while the account's pre-switch
+/// pending CPU bill, failure charge, and failure-throttle state remain intact and enforced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_pending_transaction_and_subjective_billing_cross_the_savanna_switch() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let mut chain = SavannaSwitchChain::new()?;
+    let node = chain
+        .start_node(tmp.path(), |producer| {
+            producer.subjective_billing.disable_subjective_api_billing = false;
+            producer.subjective_billing.subjective_account_max_failures = 1;
+            producer
+                .subjective_billing
+                .subjective_account_max_failures_window_size = 10;
+        })
+        .await?;
+    chain.prepare_for_if_genesis(&node).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let eosio = antelope_chain::EOSIO_ACCOUNT;
+
+    // 1. Before the switch, push a valid signed transaction that stays pending across the
+    //    transition, charging `eosio`'s pending subjective CPU ledger.
+    let pending = chain.trx(&["dave"])?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&pending)?).await?;
+    assert_eq!(status, 202, "{body}");
+    let pending_cpu_us = body["processed"]["receipt"]["cpu_usage_us"]
+        .as_u64()
+        .context("pending tx cpu_usage_us")?;
+    assert!(pending_cpu_us > 0, "{body}");
+    assert_eq!(node.mempool_len().await?, 1);
+
+    // 2. Also before the switch, push a verified-authorization failing transaction (creating
+    //    `erin` twice in one tx) so `eosio` accrues a subjective failure charge and hits
+    //    `subjective_account_max_failures = 1`.
+    let dup_erin = newaccount_actions(&chain.key, &["erin"])?;
+    let failing = chain.signed_actions([dup_erin.clone(), dup_erin].concat())?;
+    let (status, body) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&failing)?).await?;
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body.to_string().contains("account erin already exists"),
+        "{body}"
+    );
+    assert_eq!(node.mempool_len().await?, 1);
+
+    // Confirm failure throttling is already active before the switch.
+    let blocked_before = chain.trx(&["frank"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "send_transaction",
+        packed_json(&blocked_before)?,
+    )
+    .await?;
+    assert_eq!(
+        (status, error_code(&body)),
+        (500, 3_080_004),
+        "expected pre-switch subjective failure throttle: {body}"
+    );
+    assert!(
+        body.to_string().contains("subjective_account_max_failures"),
+        "{body}"
+    );
+    assert_eq!(node.mempool_len().await?, 1);
+
+    // 3. Cross IF genesis and the critical block without including `pending`.
+    chain.cross_savanna_switch(&node).await?;
+    // Synchronize with the writer thread so the Savanna handoff finishes publishing `savanna_head`.
+    let head_after_switch = node.head_state().await?;
+    assert_eq!(head_after_switch.block_num, chain.parent.block_num());
+    assert!(
+        node.writer.savanna_head().is_some(),
+        "crossed the Savanna switch"
+    );
+
+    // 4. Verify the still-pending transaction survived in the Savanna mempool.
+    assert_eq!(
+        node.mempool_len().await?,
+        1,
+        "still-pending transaction must survive into the Savanna mempool"
+    );
+    let (status, dup_after) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&pending)?).await?;
+    assert_eq!(
+        (status, error_code(&dup_after)),
+        (409, 3_040_008),
+        "re-pushing the pending transaction after handoff must return duplicate: {dup_after}"
+    );
+
+    // 5. Verify `eosio`'s subjective billing ledger (pending bill, failure bill, and throttle
+    //    window) survived into `SavannaChainController` and is actively enforced.
+    let sb_after_switch = query_subjective_billing(&node, eosio).await?;
+    assert!(sb_after_switch.tracked_accounts >= 1, "{sb_after_switch:?}");
+    assert_eq!(
+        sb_after_switch.pending_transactions, 1,
+        "{sb_after_switch:?}"
+    );
+    let acct_sb = sb_after_switch
+        .account
+        .as_ref()
+        .context("missing eosio subjective billing status")?;
+    assert_eq!(acct_sb.pending_cpu_us, pending_cpu_us, "{acct_sb:?}");
+    assert!(acct_sb.decayed_failure_cpu_us > 0, "{acct_sb:?}");
+    assert_eq!(acct_sb.failures_in_window, 1, "{acct_sb:?}");
+    assert!(acct_sb.throttled, "{acct_sb:?}");
+    assert_eq!(
+        acct_sb.subjective_cpu_bill_us,
+        acct_sb.pending_cpu_us + acct_sb.decayed_failure_cpu_us,
+        "{acct_sb:?}"
+    );
+
+    let (status, acct_json) = post_chain_api(
+        &client,
+        &base,
+        "get_account",
+        serde_json::json!({ "account_name": "eosio" }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{acct_json}");
+    assert_eq!(
+        acct_json["subjective_cpu_bill_limit"]["used"].as_u64(),
+        Some(acct_sb.subjective_cpu_bill_us),
+        "get_account must reflect handed-off subjective CPU bill: {acct_json}"
+    );
+
+    let blocked_after = chain.trx(&["grace"])?;
+    let (status, body) = post_chain_api(
+        &client,
+        &base,
+        "send_transaction",
+        packed_json(&blocked_after)?,
+    )
+    .await?;
+    assert_eq!(
+        (status, error_code(&body)),
+        (500, 3_080_004),
+        "handed-off subjective failure throttle must still apply in Savanna: {body}"
+    );
+    assert!(
+        body.to_string().contains("subjective_account_max_failures"),
+        "{body}"
+    );
+
+    // 6. Include the pre-switch pending transaction in a post-switch proper Savanna block and
+    //    verify the Savanna writer settles both the mempool entry and its pending subjective bill
+    //    while keeping the failure ledger intact.
+    let proper = chain.produce_savanna_block(vec![pending.clone()])?;
+    assert!(proper.is_proper_svnn_block());
+    assert_eq!(proper.transactions.len(), 1);
+    node.apply_raw_block(proper.to_fc_bytes()?).await?;
+
+    assert_eq!(
+        node.mempool_len().await?,
+        0,
+        "post-switch Savanna block must settle the pre-switch pending transaction"
+    );
+    let (status, dup_settled) =
+        post_chain_api(&client, &base, "send_transaction", packed_json(&pending)?).await?;
+    assert_eq!(
+        (status, error_code(&dup_settled)),
+        (409, 3_040_008),
+        "settled transaction must remain a known duplicate: {dup_settled}"
+    );
+    let (status, dave_json) = post_chain_api(
+        &client,
+        &base,
+        "get_account",
+        serde_json::json!({ "account_name": "dave" }),
+    )
+    .await?;
+    assert_eq!(
+        status, 200,
+        "pre-switch pending transaction should create `dave` in Savanna: {dave_json}"
+    );
+
+    let sb_after_settle = query_subjective_billing(&node, eosio).await?;
+    assert_eq!(
+        sb_after_settle.pending_transactions, 0,
+        "{sb_after_settle:?}"
+    );
+    let settled_acct_sb = sb_after_settle
+        .account
+        .as_ref()
+        .context("missing eosio subjective billing status after settle")?;
+    assert_eq!(settled_acct_sb.pending_cpu_us, 0, "{settled_acct_sb:?}");
+    assert!(
+        settled_acct_sb.decayed_failure_cpu_us > 0,
+        "{settled_acct_sb:?}"
+    );
+    assert_eq!(settled_acct_sb.failures_in_window, 1, "{settled_acct_sb:?}");
+    assert!(settled_acct_sb.throttled, "{settled_acct_sb:?}");
+
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
+
 /// A host that used up its budget for failing transactions before the Savanna switch has
 /// it used up after: its next failing transaction is dropped without being run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2402,6 +2402,24 @@ mod tests {
             pair.apply(&[], &[])?;
         }
         pair.store_in_block(&mut policy)?;
+        // Prove `dave::spin` executes `db_store_i64` before entering its spin loop: now that
+        // the block above stored primary key 1, `dave::spin` must collide with that row instead
+        // of spinning to its deadline.
+        let stored = pair.digest()?;
+        let mut hurried = SpeculativeTrxPolicy::default();
+        hurried.set_max_transaction_time_us(20_000);
+        let trx = pair.trx(vec![spin])?;
+        let error = speculate(&mut pair.busy, &mut hurried, &trx)
+            .expect_err("`dave::spin` must collide with the stored row before spinning");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate key in table KeyValue"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("DeadlineExceeded"), "{error}");
+        assert!(!pair.busy.failed());
+        assert_eq!(pair.digest()?, stored);
         pair.restart_agrees()
     }
 
