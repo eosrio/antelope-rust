@@ -1379,7 +1379,6 @@ struct RealControllerApiService {
     timing: TimingSpec,
     ctrl: Mutex<SavannaChainController<MemBackend>>,
     compute_hard_deadline_ms: Option<u64>,
-    next_compute_error: Mutex<Option<ChainError>>,
 }
 
 impl ChainApiService for RealControllerApiService {
@@ -1507,9 +1506,6 @@ impl ChainApiService for RealControllerApiService {
         &self,
         packed_trx: &PackedTransaction,
     ) -> Result<TransactionTrace, ApiError> {
-        if let Some(err) = self.next_compute_error.lock().unwrap().take() {
-            return Err(ApiError::from(err));
-        }
         let hard_deadline = self
             .compute_hard_deadline_ms
             .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
@@ -1861,7 +1857,6 @@ async fn real_savanna_controller_end_to_end_spring_error_codes() {
         timing: spec.timing,
         ctrl: Mutex::new(ctrl),
         compute_hard_deadline_ms: None,
-        next_compute_error: Mutex::new(None),
     });
 
     let mut cfg = HttpApiConfig::new(loopback_ephemeral());
@@ -2264,8 +2259,9 @@ async fn real_savanna_controller_end_to_end_spring_error_codes() {
 ///   `/v1/chain/send_read_only_transaction` stopped by CPU limits (`max_transaction_time_us`,
 ///   `max_cpu_usage_ms`, `read_only_max_transaction_time_us`, on-chain `max_transaction_cpu_usage`,
 ///   subjective account CPU cap, account CPU with leeway `0` or `> 0`, greylist-capped account CPU,
-///   and block CPU) return HTTP `500` with Spring's exact exception codes (`3080004`, `3080005`,
-///   `3081001`), names, `what()`, and numeric billed time (`<digits>us`) + limit in the detail.
+///   greylisted account hitting a tighter tx cap, and block CPU) return HTTP `500` with Spring's
+///   exact exception codes (`3080004`, `3080005`, `3080008`, `3081001`), names, `what()`, and
+///   numeric billed time (`<digits>us`) + limit in the detail.
 /// - Only node-window `hard_deadline` / HTTP request timeout returns HTTP `408` with `3080006`
 ///   (`deadline_exception`).
 #[tokio::test]
@@ -2417,7 +2413,10 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
 
     let spin_wasm = build_spin_wasm();
 
-    let build_state = |max_tx_cpu_us: u32, alice_cpu_weight: i64, virtual_cpu_limit: u64| {
+    let build_state = |max_block_cpu_us: u32,
+                       max_tx_cpu_us: u32,
+                       alice_cpu_weight: i64,
+                       virtual_cpu_limit: u64| {
         let mut state = ChainState::new_in_memory(ReversibleLimits::default());
         let raw_bs = encode_v8_savanna_state_bytes(&bootstrap, genesis_block_num);
         state
@@ -2438,7 +2437,7 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
                     net_usage_leeway: 500,
                     context_free_discount_net_usage_num: 20,
                     context_free_discount_net_usage_den: 100,
-                    max_block_cpu_usage: 200_000,
+                    max_block_cpu_usage: max_block_cpu_us,
                     target_block_cpu_usage_pct: 1000,
                     max_transaction_cpu_usage: max_tx_cpu_us,
                     min_transaction_cpu_usage: 100,
@@ -2489,7 +2488,7 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
             .put_resource_limits_config(&ResourceLimitsConfigRow {
                 cpu_limit_parameters: ElasticLimitParameters {
                     target: 20_000,
-                    max: 50_000,
+                    max: u64::from(max_block_cpu_us),
                     periods: 120,
                     max_multiplier: 1000,
                     contract_rate: Ratio {
@@ -2608,7 +2607,7 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
     // `/v1/chain/send_read_only_transaction` hitting CPU limits -> HTTP 500, 3080004.
     let mut ctrl = SavannaChainController::from_chain_state_with_tier(
         spec.clone(),
-        build_state(150_000, -1, 200_000),
+        build_state(200_000, 150_000, -1, 200_000),
         ExecutionTier::Wasmi,
     )
     .unwrap();
@@ -2618,7 +2617,6 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         timing: spec.timing,
         ctrl: Mutex::new(ctrl),
         compute_hard_deadline_ms: None,
-        next_compute_error: Mutex::new(None),
     });
     let mut cfg = HttpApiConfig::new(loopback_ephemeral());
     cfg.request_timeout = Duration::from_secs(5);
@@ -2818,105 +2816,74 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         },
     );
     assert_billed_us_after(&e, "was executing for too long ", "read-only node max time");
+    handle.wait_stopped().await.unwrap();
 
-    // 6. Block CPU (`3080005`, HTTP 500): produce a real block-CPU rejection and verify its HTTP response.
-    {
-        use antelope_chain::ProduceBlockRequest;
-        use antelope_crypto::LocalKeyStore;
-
-        let mut signer = LocalKeyStore::new();
-        signer.insert_block_key(prod_sk.clone());
-        let trx = Transaction {
-            header: mk_header(head_sec + 125, 0),
-            context_free_actions: Vec::new(),
-            actions: vec![Action {
-                account: n("looper"),
-                name: n("spin"),
-                authorization: vec![PermissionLevel {
-                    actor: n("alice"),
-                    permission: n("active"),
-                }],
-                data: Vec::new(),
-            }],
-            transaction_extensions: Vec::new(),
-        };
-        let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
-        let sig = alice_sk.sign_digest(&digest).unwrap();
-        let packed_block_cpu = PackedTransaction::from_signed_transaction(
-            &SignedTransaction {
-                transaction: trx,
-                signatures: vec![sig],
-                context_free_data: Vec::new(),
-            },
-            CompressionType::None,
-        )
-        .unwrap();
-        let produced = svc
-            .ctrl
-            .lock()
-            .unwrap()
-            .produce_block(
-                ProduceBlockRequest {
-                    slot: BlockSlot::new(genesis_slot.as_u32() + 1),
-                    expected_producer: Some(n("proda")),
-                    qc: None,
-                    qc_proof: None,
-                    candidate_transactions: vec![packed_block_cpu],
-                    additional_protocol_feature_activations: Vec::new(),
-                    max_block_cpu_budget_us: Some(10_000),
-                    max_transaction_time_us: Some(50_000),
-                    production_deadline: None,
-                },
-                &signer,
-                None,
-            )
-            .expect("produce_block");
-        assert_eq!(produced.rejected_transactions.len(), 1);
-        let raw_reason = &produced.rejected_transactions[0].reason;
-        let inner_reason = raw_reason
-            .split_once(": ")
-            .map_or(raw_reason.as_str(), |(_, tail)| tail)
-            .to_owned();
-        *svc.next_compute_error.lock().unwrap() = Some(ChainError::BlockCpuUsageExceeded {
-            block_num: genesis_block_num + 1,
-            reason: inner_reason,
-        });
-    }
-    let r = client
-        .post(format!("{base}/v1/chain/compute_transaction"))
-        .json(&body_dry)
-        .send()
+    // Part A2: Real Block CPU (`3080005`, HTTP 500) over live HTTP (no mock injection):
+    // chain `max_block_cpu_usage = 10_000` is strictly tighter than `max_transaction_cpu_usage`
+    // (150_000), `max_transaction_time_us` (50_000), and unlimited `alice`, so live
+    // `/v1/chain/compute_transaction` and `/v1/chain/push_transaction` themselves hit
+    // `BlockCpuUsageExceeded` (`3080005`, HTTP `500`) with real billed time.
+    let mut ctrl_block = SavannaChainController::from_chain_state_with_tier(
+        spec.clone(),
+        build_state(10_000, 150_000, -1, 200_000),
+        ExecutionTier::Wasmi,
+    )
+    .unwrap();
+    ctrl_block.set_max_transaction_time_us(50_000);
+    let svc_block = Arc::new(RealControllerApiService {
+        timing: spec.timing,
+        ctrl: Mutex::new(ctrl_block),
+        compute_hard_deadline_ms: None,
+    });
+    let mut cfg_block = HttpApiConfig::new(loopback_ephemeral());
+    cfg_block.request_timeout = Duration::from_secs(5);
+    let handle_block = HttpApiServer::bind(cfg_block, svc_block as Arc<dyn ChainApiService>)
         .await
         .unwrap();
-    let s = r.status().as_u16();
-    let e: SpringErrorResponse = r.json().await.unwrap();
-    assert_spring_error(
-        s,
-        &e,
-        ExpectedSpringError {
-            http_code: 500,
-            http_msg: "Internal Service Error",
-            fc_code: 3_080_005,
-            name: "block_cpu_usage_exceeded",
-            what: "Transaction CPU usage is too much for the remaining allowable usage of the current block",
-            method: "/v1/chain/compute_transaction",
-            detail_substr: "not enough time left in block to complete executing transaction ",
-        },
-    );
-    // Implicit `eosio::onblock` consumes `min_transaction_cpu_usage` (100us) from the 10_000us
-    // block budget, leaving 9_900us remaining for candidate transactions.
-    assert!(
-        e.error.details[0].message.contains("(limit 9900us)"),
-        "expected remaining block CPU limit in detail: {:?}",
-        e.error.details[0].message
-    );
-    assert_billed_us_after(&e, "executing transaction ", "block cpu");
-    handle.wait_stopped().await.unwrap();
+    let base_block = format!("http://{}", handle_block.local_addr());
+
+    for (path, payload, label) in [
+        (
+            "/v1/chain/compute_transaction",
+            &body_dry,
+            "compute block cpu",
+        ),
+        ("/v1/chain/push_transaction", &body_push, "push block cpu"),
+    ] {
+        let r = client
+            .post(format!("{base_block}{path}"))
+            .json(payload)
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        let e: SpringErrorResponse = r.json().await.unwrap();
+        assert_spring_error(
+            s,
+            &e,
+            ExpectedSpringError {
+                http_code: 500,
+                http_msg: "Internal Service Error",
+                fc_code: 3_080_005,
+                name: "block_cpu_usage_exceeded",
+                what: "Transaction CPU usage is too much for the remaining allowable usage of the current block",
+                method: path,
+                detail_substr: "not enough time left in block to complete executing transaction ",
+            },
+        );
+        assert!(
+            e.error.details[0].message.contains("(limit 10000us)"),
+            "{label}: expected block CPU limit in detail: {:?}",
+            e.error.details[0].message
+        );
+        assert_billed_us_after(&e, "executing transaction ", label);
+    }
+    handle_block.wait_stopped().await.unwrap();
 
     // Part B: On-chain `max_transaction_cpu_usage` (`3080004`, HTTP 500).
     let mut ctrl_onchain = SavannaChainController::from_chain_state_with_tier(
         spec.clone(),
-        build_state(12_000, -1, 200_000),
+        build_state(200_000, 12_000, -1, 200_000),
         ExecutionTier::Wasmi,
     )
     .unwrap();
@@ -2925,7 +2892,6 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         timing: spec.timing,
         ctrl: Mutex::new(ctrl_onchain),
         compute_hard_deadline_ms: None,
-        next_compute_error: Mutex::new(None),
     });
     let mut cfg_onchain = HttpApiConfig::new(loopback_ephemeral());
     cfg_onchain.request_timeout = Duration::from_secs(5);
@@ -2958,11 +2924,11 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
     assert_billed_us_after(&e, "was executing for too long ", "on-chain max cpu");
     handle_onchain.wait_stopped().await.unwrap();
 
-    // Part C: Account CPU with leeway > 0 (`3081001`), leeway == 0 (`3081001`), and greylist-capped
-    // account CPU (`3081001`), plus subjective account CPU cap (`3080004`) over HTTP.
+    // Part C: Account CPU with leeway > 0 (`3081001`), leeway == 0 (`3081001`), greylist-capped
+    // account CPU (`3081001`), and greylisted account hitting a tighter tx cap (`3080008`).
     let mut ctrl_leeway = SavannaChainController::from_chain_state_with_tier(
         spec.clone(),
-        build_state(150_000, 100, 100_000),
+        build_state(50_000, 150_000, 100, 100_000),
         ExecutionTier::Wasmi,
     )
     .unwrap();
@@ -2977,7 +2943,6 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         timing: spec.timing,
         ctrl: Mutex::new(ctrl_leeway),
         compute_hard_deadline_ms: None,
-        next_compute_error: Mutex::new(None),
     });
     let mut cfg_b = HttpApiConfig::new(loopback_ephemeral());
     cfg_b.request_timeout = Duration::from_secs(5);
@@ -3093,12 +3058,64 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         e.error.details[0].message
     );
     assert_billed_us_after(&e, "run to completion ", "greylist-capped account cpu");
+
+    // C4: Spring `transaction_context.cpp:191, 525-528`: greylist reduced `alice` CPU
+    //     (`5_000us < 10_000us`, `cpu_limit_due_to_greylist == true`) AND a tighter tx cap
+    //     (`max_cpu_usage_ms = 3`, 3_000us < 5_000us) arms `3080004` -> MUST return HTTP 500,
+    //     `3080008` (`greylist_cpu_usage_exceeded`) with `"greylisted transaction ..."` + billed us!
+    let (_, body_gl_3080008) = sign_and_pack(
+        &spec,
+        mk_header(head_sec + 128, 3),
+        Action {
+            account: n("looper"),
+            name: n("spin"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: n("active"),
+            }],
+            data: Vec::new(),
+        },
+        None,
+    );
+    let r = client
+        .post(format!("{base_b}/v1/chain/compute_transaction"))
+        .json(&body_gl_3080008)
+        .send()
+        .await
+        .unwrap();
+    let s = r.status().as_u16();
+    let e: SpringErrorResponse = r.json().await.unwrap();
+    assert_spring_error(
+        s,
+        &e,
+        ExpectedSpringError {
+            http_code: 500,
+            http_msg: "Internal Service Error",
+            fc_code: 3_080_008,
+            name: "greylist_cpu_usage_exceeded",
+            what: "Transaction cpu usage is too high for greylisted account",
+            method: "/v1/chain/compute_transaction",
+            detail_substr: "greylisted transaction ",
+        },
+    );
+    assert!(
+        e.error.details[0]
+            .message
+            .contains("reached trx specified max_cpu_usage_ms 3000us"),
+        "expected trx max_cpu_usage_ms suffix in greylist 3080008 detail: {:?}",
+        e.error.details[0].message
+    );
+    assert_billed_us_after(
+        &e,
+        "was executing for too long ",
+        "greylisted tx_cpu_usage_exceeded -> 3080008",
+    );
     handle_b.wait_stopped().await.unwrap();
 
     // Part D: Subjective account CPU cap (`3080004`, HTTP 500) via signed `push_transaction`.
     let mut ctrl_sub = SavannaChainController::from_chain_state_with_tier(
         spec.clone(),
-        build_state(150_000, 100, 350_000),
+        build_state(200_000, 150_000, 100, 350_000),
         ExecutionTier::Wasmi,
     )
     .unwrap();
@@ -3116,7 +3133,6 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         timing: spec.timing,
         ctrl: Mutex::new(ctrl_sub),
         compute_hard_deadline_ms: None,
-        next_compute_error: Mutex::new(None),
     });
     let mut cfg_sub = HttpApiConfig::new(loopback_ephemeral());
     cfg_sub.request_timeout = Duration::from_secs(5);
@@ -3195,7 +3211,7 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
     // `3080006` (`deadline_exception`, "Transaction took too long").
     let mut ctrl_node = SavannaChainController::from_chain_state_with_tier(
         spec.clone(),
-        build_state(150_000, -1, 200_000),
+        build_state(200_000, 150_000, -1, 200_000),
         ExecutionTier::Wasmi,
     )
     .unwrap();
@@ -3204,7 +3220,6 @@ async fn issue_241_http_cpu_limit_errors_and_node_deadline_distinction() {
         timing: spec.timing,
         ctrl: Mutex::new(ctrl_node),
         compute_hard_deadline_ms: Some(10),
-        next_compute_error: Mutex::new(None),
     });
     let mut cfg_c = HttpApiConfig::new(loopback_ephemeral());
     cfg_c.request_timeout = Duration::from_secs(5);

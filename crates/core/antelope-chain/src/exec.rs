@@ -4344,6 +4344,7 @@ impl SpeculativeTrxEnv<'_> {
             subjective_cpu_cap_us,
             objective_account_cpu_limit_us,
             armed_limit,
+            cpu_limit_due_to_greylist,
         ) = if read_only {
             validate_referenced_accounts(&tx_session, trx, true, block_num)?;
             let mut budget = u64::from(cfg.max_transaction_cpu_usage);
@@ -4375,7 +4376,7 @@ impl SpeculativeTrxEnv<'_> {
                 };
             }
             let b = budget.max(1);
-            (0, b, b, None, None, None, armed_limit)
+            (0, b, b, None, None, None, armed_limit, false)
         } else {
             if !dry_run {
                 if let Some((throttled_acct, count)) = self
@@ -4512,12 +4513,31 @@ impl SpeculativeTrxEnv<'_> {
 
             // Enforce per-transaction CPU deadline and reject, up front, accounts that cannot pay
             // even with the leeway (PRR-012):
-            let mut objective_cap = u64::from(cfg.max_transaction_cpu_usage);
-            let mut armed_limit = DeadlineLimit::TxCpuUsageExceeded {
-                reason: TxCpuLimitReason::OnChainMaxTransactionCpuUsage,
-                limit_us: objective_cap,
-                subjective_cpu_us: None,
+            // Start from remaining block CPU matching Spring `transaction_context.cpp:123-130`.
+            let block_cpu_limit = match (
+                tx_session.get_resource_limits_state()?,
+                tx_session.get_resource_limits_config()?,
+            ) {
+                (Some(rls), Some(rc)) => rc
+                    .cpu_limit_parameters
+                    .max
+                    .saturating_sub(rls.pending_cpu_usage)
+                    .min(u64::from(cfg.max_block_cpu_usage)),
+                _ => u64::from(cfg.max_block_cpu_usage),
             };
+            let mut objective_cap = block_cpu_limit;
+            let mut armed_limit = DeadlineLimit::BlockCpuUsageExceeded {
+                limit_us: block_cpu_limit,
+            };
+            let on_chain_max = u64::from(cfg.max_transaction_cpu_usage);
+            if on_chain_max <= objective_cap {
+                objective_cap = on_chain_max;
+                armed_limit = DeadlineLimit::TxCpuUsageExceeded {
+                    reason: TxCpuLimitReason::OnChainMaxTransactionCpuUsage,
+                    limit_us: on_chain_max,
+                    subjective_cpu_us: None,
+                };
+            }
             if trx.header.max_cpu_usage_ms > 0 {
                 let user_us = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
                 if user_us <= objective_cap {
@@ -4683,6 +4703,8 @@ impl SpeculativeTrxEnv<'_> {
                     armed_limit = DeadlineLimit::LeewayDeadlineExceeded { limit_us: gl_cap };
                 }
             }
+            let cpu_limit_due_to_greylist =
+                greylist_cpu_limit.is_some_and(|gl| gl < acct_cpu_limit);
             (
                 net_usage,
                 budget.max(1),
@@ -4691,6 +4713,7 @@ impl SpeculativeTrxEnv<'_> {
                 effective_subjective_cap,
                 Some(acct_cpu_limit),
                 armed_limit,
+                cpu_limit_due_to_greylist,
             )
         };
 
@@ -4726,7 +4749,8 @@ impl SpeculativeTrxEnv<'_> {
             opts.cancel.clone(),
             Some(armed_limit),
         )
-        .with_trx_id(trx_id);
+        .with_trx_id(trx_id)
+        .with_cpu_limit_due_to_greylist(cpu_limit_due_to_greylist);
         let billing_mode = if read_only {
             TxCpuBillingMode::ReadOnly
         } else {
@@ -7597,6 +7621,10 @@ pub(crate) struct TxDeadline {
     cancel: Option<Arc<AtomicBool>>,
     armed_limit: Option<DeadlineLimit>,
     trx_id: Option<Checksum256>,
+    /// True when resource greylist reduced a billed account's CPU limit (`greylist < account`),
+    /// mirroring Spring `transaction_context::cpu_limit_due_to_greylist`
+    /// (`transaction_context.cpp:191, 525-528`).
+    cpu_limit_due_to_greylist: bool,
 }
 
 impl TxDeadline {
@@ -7610,6 +7638,7 @@ impl TxDeadline {
             cancel: None,
             armed_limit: None,
             trx_id: None,
+            cpu_limit_due_to_greylist: false,
         }
     }
 
@@ -7663,12 +7692,19 @@ impl TxDeadline {
             cancel,
             armed_limit,
             trx_id: None,
+            cpu_limit_due_to_greylist: false,
         }
     }
 
     #[inline]
     fn with_trx_id(mut self, trx_id: Checksum256) -> Self {
         self.trx_id = Some(trx_id);
+        self
+    }
+
+    #[inline]
+    fn with_cpu_limit_due_to_greylist(mut self, due_to_greylist: bool) -> Self {
+        self.cpu_limit_due_to_greylist = due_to_greylist;
         self
     }
 
@@ -7858,6 +7894,7 @@ fn format_deadline_chain_error(
     trx_id: Option<Checksum256>,
     billed_us: u64,
     context: &str,
+    cpu_limit_due_to_greylist: bool,
 ) -> ChainError {
     let id_part = match trx_id {
         Some(id) => format!(" {id}"),
@@ -7874,6 +7911,17 @@ fn format_deadline_chain_error(
                 _ => String::new(),
             };
             let suffix = reason.spring_suffix(limit_us);
+            // Spring `transaction_context.cpp:525-528`: if `deadline_exception_code ==
+            // tx_cpu_usage_exceeded::code_value` and greylist reduced the account CPU limit,
+            // throw `greylist_cpu_usage_exceeded` (`3080008`) with `"greylisted "` prepended.
+            if cpu_limit_due_to_greylist {
+                return ChainError::GreylistCpuUsageExceeded {
+                    block_num,
+                    reason: format!(
+                        "greylisted transaction{id_part} was executing for too long {billed_us}us{sub_part}{suffix}"
+                    ),
+                };
+            }
             ChainError::TxCpuUsageExceeded {
                 block_num,
                 reason: format!(
@@ -7924,6 +7972,7 @@ fn classify_deadline_err(
     block_num: u32,
     reason: String,
 ) -> TxExecError {
+    let due_to_greylist = tx_deadline.cpu_limit_due_to_greylist;
     if let TxCpuBillingMode::Producing {
         tx_start,
         tx_self_cap_us,
@@ -7948,6 +7997,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         if *remaining_block_cpu_us < *own_budget_us {
@@ -7959,6 +8009,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         if elapsed_us >= *tx_self_cap_us {
@@ -7984,6 +8035,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         if let Some(sub_cap) = *subjective_cpu_cap_us
@@ -8003,6 +8055,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         if let Some(gl_cap) = *greylist_cpu_cap_us
@@ -8021,6 +8074,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         let fallback_limit = tx_deadline
@@ -8034,6 +8088,7 @@ fn classify_deadline_err(
             tx_deadline.trx_id,
             elapsed_us,
             &reason,
+            due_to_greylist,
         ));
     }
     if let TxCpuBillingMode::SpeculativeSigned {
@@ -8053,16 +8108,26 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         if let Some(armed) = tx_deadline.armed_limit {
-            return TxExecError::Permanent(format_deadline_chain_error(
+            let err = format_deadline_chain_error(
                 armed,
                 block_num,
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
-            ));
+                due_to_greylist,
+            );
+            // Block CPU exhaustion is a block-capacity limit, not a failure of the transaction:
+            // keep it `TransientBudget` (matching `Producing`) so subjective failure billing never
+            // charges the sender while still surfacing `BlockCpuUsageExceeded` (`3080005`).
+            return if matches!(armed, DeadlineLimit::BlockCpuUsageExceeded { .. }) {
+                TxExecError::TransientBudget(err)
+            } else {
+                TxExecError::Permanent(err)
+            };
         }
         if elapsed_us < *max_time_us
             && let Some(sub_cap) = *subjective_cpu_cap_us
@@ -8078,6 +8143,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         if elapsed_us < *max_time_us
@@ -8090,6 +8156,7 @@ fn classify_deadline_err(
                 tx_deadline.trx_id,
                 elapsed_us,
                 &reason,
+                due_to_greylist,
             ));
         }
         return TxExecError::Permanent(format_deadline_chain_error(
@@ -8102,6 +8169,7 @@ fn classify_deadline_err(
             tx_deadline.trx_id,
             elapsed_us,
             &reason,
+            due_to_greylist,
         ));
     }
     let elapsed_us = tx_deadline
@@ -8116,6 +8184,7 @@ fn classify_deadline_err(
             tx_deadline.trx_id,
             elapsed_us,
             &reason,
+            due_to_greylist,
         ));
     }
     if let Some(armed) = tx_deadline.armed_limit {
@@ -8125,6 +8194,7 @@ fn classify_deadline_err(
             tx_deadline.trx_id,
             elapsed_us,
             &reason,
+            due_to_greylist,
         ));
     }
     TxExecError::Permanent(ChainError::DeadlineExceeded { block_num, reason })
@@ -9122,6 +9192,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .min(remaining_block_cpu_us)
         .min(remaining_prod_us)
         .max(1);
+    let cpu_limit_due_to_greylist = greylist_cpu_limit.is_some_and(|gl| gl < acct_cpu_limit);
     let mut tx_deadline = TxDeadline::from_budget_with_cancel_and_limit(
         tx_start,
         effective_budget_us,
@@ -9129,7 +9200,8 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         None,
         Some(armed_limit),
     )
-    .with_trx_id(trx_id);
+    .with_trx_id(trx_id)
+    .with_cpu_limit_due_to_greylist(cpu_limit_due_to_greylist);
 
     execute_transaction_body(
         state,
@@ -16878,6 +16950,65 @@ custom_features = []
                     && produced.rejected_transactions[0].reason.contains("5000us"),
                 "unexpected producing greylist reason: {}",
                 produced.rejected_transactions[0].reason
+            );
+
+            // 7b. Spring `transaction_context.cpp:191, 525-528`: greylist reduced the account CPU
+            //     limit (`5_000us < 10_000us`, `cpu_limit_due_to_greylist == true`) AND a tighter
+            //     per-tx limit (`max_cpu_usage_ms = 3`, 3_000us < 5_000us) arms `3080004` ->
+            //     MUST emit `GreylistCpuUsageExceeded` (`3080008`, `"greylisted transaction ..."`).
+            let mut ctrl_7b = build_ctrl(50_000, 100, 100_000);
+            ctrl_7b.set_max_transaction_time_us(50_000);
+            ctrl_7b
+                .set_subjective_billing_config(SubjectiveBillingConfig {
+                    subjective_cpu_leeway_us: 0,
+                    ..SubjectiveBillingConfig::default()
+                })
+                .unwrap();
+            let mut gl_7b = ResourceGreylist::default();
+            gl_7b.accounts.insert(alice);
+            ctrl_7b.set_resource_greylist(gl_7b).unwrap();
+
+            let err_gl_3080008 = ctrl_7b
+                .push_transaction_speculative(&make_spin(3, false, 16), false)
+                .expect_err("greylisted account with tighter tx cap must hit 3080008");
+            assert!(
+                matches!(err_gl_3080008, ChainError::GreylistCpuUsageExceeded { ref reason, .. }
+                    if reason.starts_with("greylisted transaction ")
+                        && reason.contains("reached trx specified max_cpu_usage_ms 3000us")),
+                "expected GreylistCpuUsageExceeded (3080008), got: {err_gl_3080008}"
+            );
+
+            let produced_3080008 = ctrl_7b
+                .produce_block(
+                    ProduceBlockRequest {
+                        slot: BlockSlot(101),
+                        expected_producer: Some(prod_a),
+                        qc: None,
+                        qc_proof: None,
+                        candidate_transactions: vec![make_spin(3, false, 17)],
+                        additional_protocol_feature_activations: Vec::new(),
+                        max_block_cpu_budget_us: Some(100_000),
+                        max_transaction_time_us: Some(50_000),
+                        production_deadline: None,
+                    },
+                    &signer,
+                    None,
+                )
+                .expect("produce_block");
+            assert_eq!(produced_3080008.rejected_transactions.len(), 1);
+            assert!(produced_3080008.rejected_transactions[0].permanent);
+            assert!(
+                produced_3080008.rejected_transactions[0]
+                    .reason
+                    .contains("greylist cpu usage exceeded")
+                    && produced_3080008.rejected_transactions[0]
+                        .reason
+                        .contains("greylisted transaction ")
+                    && produced_3080008.rejected_transactions[0]
+                        .reason
+                        .contains("reached trx specified max_cpu_usage_ms 3000us"),
+                "expected producing GreylistCpuUsageExceeded (3080008), got: {}",
+                produced_3080008.rejected_transactions[0].reason
             );
         }
 
