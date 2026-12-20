@@ -2649,3 +2649,160 @@ async fn required_pinned_peer_recovers_stale_head_before_private_publication() {
     receiver.wait_stopped().await.unwrap();
     source.wait_stopped().await.unwrap();
 }
+
+#[tokio::test]
+async fn light_proof_cache_blocks_zero_disables_cache_and_answers_cleanly_over_http() {
+    let tmp = TempDir::new().expect("temp dir");
+    let spec = make_spec(0x75);
+    let genesis_slot = BlockSlot::new(5_000);
+
+    let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(31)).unwrap();
+    let eosio_sk = PrivateKey::from_k1_bytes(deterministic_scalar(32)).unwrap();
+    let fin_sks = [
+        deterministic_bls("zfin1"),
+        deterministic_bls("zfin2"),
+        deterministic_bls("zfin3"),
+    ];
+
+    let producers = vec![ProducerAuthority {
+        producer_name: n("proda"),
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: prod_sk.public_key(),
+                weight: 1,
+            }],
+        }),
+    }];
+    let finalizer_policy = FinalizerPolicy {
+        generation: 1,
+        threshold: 2,
+        finalizers: fin_sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| FinalizerAuthority {
+                description: format!("zfin{}", i + 1),
+                weight: 1,
+                public_key: sk.public_key(),
+            })
+            .collect(),
+    };
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec.clone(),
+        genesis_slot,
+        producers,
+        finalizer_policy,
+        vec![
+            (EOSIO_ACCOUNT, eosio_sk.public_key(), true),
+            (n("proda"), prod_sk.public_key(), false),
+        ],
+    );
+
+    let cfg = base_runtime_config(&spec, &genesis.snapshot_path, tmp.path().join("node"));
+    let mut producer_cfg = ProducerNodeConfig {
+        producer_names: vec![n("proda")],
+        signature_providers: vec![
+            format_ecdsa_provider(&prod_sk),
+            format_bls_provider(&fin_sks[0]),
+            format_bls_provider(&fin_sks[1]),
+            format_bls_provider(&fin_sks[2]),
+        ],
+        safety_file: Some(tmp.path().join("safety.dat")),
+        allow_non_durable_safety_store: true,
+        enable_production_loop: false,
+        vote_only_when_live: false,
+        enable_stale_production: true,
+        ..ProducerNodeConfig::default()
+    };
+    producer_cfg.start_paused = false;
+    let storage_cfg = NodeStorageConfig {
+        light_proof_cache_blocks: 0,
+        ..NodeStorageConfig::default()
+    };
+
+    let handle = NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg)
+        .await
+        .expect("start NodeRuntime with light_proof_cache_blocks = 0");
+    let base_url = format!("http://{}", handle.http_local_addr().expect("http addr"));
+    let http = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+
+    // Produce two blocks while the light-proof cache is disabled.
+    for offset in 1..=2u32 {
+        let slot = BlockSlot::new(genesis_slot.as_u32() + offset);
+        let produced = handle
+            .produce_block_for_slot(Some(slot))
+            .await
+            .expect("produce block")
+            .expect("scheduled");
+        assert_eq!(produced.detailed.outcome.block_num, 100 + offset);
+    }
+
+    // Standard chain endpoints continue operating normally.
+    let info_resp = http
+        .get(format!("{base_url}/v1/chain/get_info"))
+        .send()
+        .await
+        .expect("get_info");
+    assert_eq!(info_resp.status(), 200);
+    let info_json: Value = info_resp.json().await.expect("decode get_info");
+    assert_eq!(info_json["head_block_num"], 102);
+
+    let hdr_resp = http
+        .post(format!("{base_url}/v1/chain/get_block_header"))
+        .json(&json!({ "block_num_or_id": 102 }))
+        .send()
+        .await
+        .expect("get_block_header");
+    assert_eq!(hdr_resp.status(), 200);
+
+    // Light-proof endpoints answer with clean defined JSON errors (HTTP 400) and never panic.
+    let bs_get = http
+        .get(format!("{base_url}/v1/chain/get_light_bootstrap"))
+        .send()
+        .await
+        .expect("GET get_light_bootstrap");
+    assert_eq!(bs_get.status(), 400);
+    let bs_get_json: Value = bs_get.json().await.expect("decode GET bootstrap error");
+    assert_eq!(bs_get_json["error"]["name"], "unknown_block_exception");
+    assert!(
+        bs_get_json["error"]["details"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("disabled")
+    );
+
+    let bs_post = http
+        .post(format!("{base_url}/v1/chain/get_light_bootstrap"))
+        .json(&json!({ "block_num_or_id": 102 }))
+        .send()
+        .await
+        .expect("POST get_light_bootstrap");
+    assert_eq!(bs_post.status(), 400);
+    let bs_post_json: Value = bs_post.json().await.expect("decode POST bootstrap error");
+    assert_eq!(bs_post_json["error"]["name"], "unknown_block_exception");
+
+    let ap_post = http
+        .post(format!("{base_url}/v1/chain/get_action_proof"))
+        .json(&json!({ "block_num_or_id": 102, "action_index": 0 }))
+        .send()
+        .await
+        .expect("POST get_action_proof");
+    assert_eq!(ap_post.status(), 400);
+    let ap_post_json: Value = ap_post
+        .json()
+        .await
+        .expect("decode POST action proof error");
+    assert_eq!(ap_post_json["error"]["name"], "unknown_block_exception");
+    assert!(
+        ap_post_json["error"]["details"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("disabled")
+    );
+
+    handle.wait_stopped().await.expect("clean shutdown");
+}

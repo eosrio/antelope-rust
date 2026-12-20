@@ -68,12 +68,13 @@ pub(super) struct Window<T> {
 
 impl<T: Record> Window<T> {
     pub(super) fn new(max_blocks: usize, max_bytes: usize) -> Self {
+        let clamped_blocks = max_blocks.min(MAX_LIGHT_PROOF_CACHE_BLOCKS) as u32;
         Self {
             entries: BTreeMap::new(),
             ids: HashMap::new(),
             bytes: 0,
-            max_blocks: max_blocks.clamp(1, MAX_LIGHT_PROOF_CACHE_BLOCKS) as u32,
-            max_bytes,
+            max_blocks: clamped_blocks,
+            max_bytes: if clamped_blocks == 0 { 0 } else { max_bytes },
         }
     }
 
@@ -109,6 +110,9 @@ impl<T: Record> Window<T> {
     /// Append after rewind, never retaining an oversized record. Removing an
     /// entry from the front releases only the parts not shared with its successor.
     pub(super) fn append(&mut self, height: u32, record: T) {
+        if self.max_blocks == 0 {
+            return;
+        }
         debug_assert!(
             self.entries
                 .last_key_value()

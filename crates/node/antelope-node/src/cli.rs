@@ -1810,7 +1810,7 @@ pub struct RunNodeArgs {
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
 
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
-    /// action-proof cache (default: 18000; valid range 1..=100000).
+    /// action-proof cache (default: 18000; valid range 0..=100000; 0 disables the cache).
     #[arg(long, value_name = "BLOCKS")]
     pub light_proof_cache_blocks: Option<usize>,
 

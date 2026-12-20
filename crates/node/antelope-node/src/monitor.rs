@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -708,6 +708,11 @@ pub struct TelemetryHub {
     recent_block_cache_bytes: AtomicUsize,
     recent_block_borrowed_bytes: AtomicUsize,
     missing_reversible_backing: AtomicUsize,
+    /// Lock-free monotonic transaction/admission activity counter sampled by the off-writer
+    /// periodic allocator-trim maintenance task.
+    tx_activity_total: AtomicU64,
+    /// Lock-free mirror of the latest observed mempool length for off-writer idle detection.
+    mempool_len_atomic: AtomicUsize,
 }
 
 impl TelemetryHub {
@@ -762,6 +767,8 @@ impl TelemetryHub {
             recent_block_cache_bytes: AtomicUsize::new(0),
             recent_block_borrowed_bytes: AtomicUsize::new(0),
             missing_reversible_backing: AtomicUsize::new(0),
+            tx_activity_total: AtomicU64::new(0),
+            mempool_len_atomic: AtomicUsize::new(0),
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
                 boot_mode_label: init_boot_label,
@@ -1318,11 +1325,33 @@ impl TelemetryHub {
         self.record_block_with_billing(input, None);
     }
 
+    /// Lock-free activity snapshot `(tx_activity_total, mempool_len)` used by the off-writer
+    /// periodic allocator-trim maintenance task.
+    #[must_use]
+    pub(crate) fn allocator_trim_activity(&self) -> (u64, usize) {
+        (
+            self.tx_activity_total.load(Ordering::Relaxed),
+            self.mempool_len_atomic.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Records non-block transaction intake activity (e.g. HTTP/P2P transaction push) so bursts
+    /// of transactions that do not enter canonical blocks still schedule an off-writer idle trim.
+    pub(crate) fn record_tx_intake_activity(&self) {
+        self.tx_activity_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_block_with_billing(
         &self,
         input: BlockTelemetryInput,
         billed_cpu_us: Option<u64>,
     ) {
+        if input.transactions > 0 {
+            self.tx_activity_total
+                .fetch_add(u64::from(input.transactions), Ordering::Relaxed);
+        }
+        self.mempool_len_atomic
+            .store(input.mempool_len, Ordering::Relaxed);
         if let Some(topology) = self.topology.get() {
             topology.record_apply(input.profile.total_us, billed_cpu_us);
         }

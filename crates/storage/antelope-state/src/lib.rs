@@ -81,7 +81,7 @@ pub use l1_cache::{
 };
 pub use mdbx_backend::{
     DEFAULT_MDBX_MAX_TABLES, MIN_MDBX_MAX_TABLES, MdbxBackend, MdbxGeometry, MdbxOptions,
-    MdbxRoPoolStats,
+    MdbxRoPoolStats, release_allocator_arenas,
 };
 pub use ram::{
     BILLABLE_ALIGNMENT, BILLABLE_SIZE_GENERATED_TRANSACTION, BILLABLE_SIZE_INDEX_DOUBLE,

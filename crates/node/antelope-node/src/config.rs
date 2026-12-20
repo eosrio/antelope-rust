@@ -459,7 +459,8 @@ pub struct HttpConfigSection {
     pub read_view_concurrency: Option<u32>,
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
     /// action-proof cache (`GET/POST /v1/chain/get_light_bootstrap`,
-    /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `1..=100000`).
+    /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `0..=100000`,
+    /// `0` disables caching).
     pub light_proof_cache_blocks: Option<usize>,
 }
 
@@ -2139,7 +2140,7 @@ pub struct ResolvedRunOptions {
     pub light_webtransport: Option<crate::light_webtransport::LightWebTransportConfig>,
     /// Additional browser origin allowed for light stream connections and discovery.
     pub light_stream_allowed_origin: Option<String>,
-    /// `[http] light_proof_cache_blocks` (`1..=100000`, default `18000`).
+    /// `[http] light_proof_cache_blocks` (`0..=100000`, default `18000`; `0` disables caching).
     pub light_proof_cache_blocks: usize,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
     pub log_format: LogFormat,
@@ -3054,8 +3055,8 @@ pub fn resolve_run_options_with_registry(
         .or(cfg.http.light_proof_cache_blocks)
         .unwrap_or(DEFAULT_LIGHT_PROOF_CACHE_BLOCKS);
     anyhow::ensure!(
-        (1..=MAX_LIGHT_PROOF_CACHE_BLOCKS).contains(&light_proof_cache_blocks),
-        "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 1..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
+        light_proof_cache_blocks <= MAX_LIGHT_PROOF_CACHE_BLOCKS,
+        "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 0..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
     );
 
     let chain_id = cli.chain_id.or(cfg.chain.chain_id);
@@ -4765,6 +4766,25 @@ finality_data_history = false
         assert_eq!(from_cli.light_proof_cache_blocks, 4_096);
         assert_eq!(from_cli.storage_config().light_proof_cache_blocks, 4_096);
 
+        let disabled = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 0\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(disabled.light_proof_cache_blocks, 0);
+        assert_eq!(disabled.storage_config().light_proof_cache_blocks, 0);
+
+        let cli_disabled = resolve_toml(
+            toml,
+            RunCliOverrides {
+                light_proof_cache_blocks: Some(0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_disabled.light_proof_cache_blocks, 0);
+        assert_eq!(cli_disabled.storage_config().light_proof_cache_blocks, 0);
+
         let at_cap = resolve_toml(
             "[http]\nlight_proof_cache_blocks = 100000\n",
             RunCliOverrides::default(),
@@ -4772,17 +4792,15 @@ finality_data_history = false
         .unwrap();
         assert_eq!(at_cap.light_proof_cache_blocks, 100_000);
 
-        for bad in [0usize, 100_001] {
-            let err = resolve_toml(
-                &format!("[http]\nlight_proof_cache_blocks = {bad}\n"),
-                RunCliOverrides::default(),
-            )
-            .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("light_proof_cache_blocks"),
-                "{err:#}"
-            );
-        }
+        let err = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 100001\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("light_proof_cache_blocks"),
+            "{err:#}"
+        );
     }
 
     /// PRR-074: `--delete-state-history` is the only SHiP wipe and is command line only;

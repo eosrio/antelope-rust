@@ -278,6 +278,28 @@ const INITIAL_UNDO_JOURNAL_CAP: usize = 256;
 /// Initial pre-allocated capacity for the reusable per-block dirty-key buffer.
 const INITIAL_DIRTY_ENTRIES_CAP: usize = 256;
 
+/// High-water capacity threshold above which an idle `undo_journal` becomes eligible to shrink.
+const UNDO_JOURNAL_SHRINK_HIGH_WATER: usize = 4_096;
+
+/// Post-burst steady-state floor capacity retained when shrinking an oversized `undo_journal`.
+const UNDO_JOURNAL_SHRINK_FLOOR: usize = 512;
+
+/// High-water capacity threshold above which an idle `dirty_entries` buffer becomes eligible to shrink.
+const DIRTY_ENTRIES_SHRINK_HIGH_WATER: usize = 4_096;
+
+/// Post-burst steady-state floor capacity retained when shrinking an oversized `dirty_entries` buffer.
+const DIRTY_ENTRIES_SHRINK_FLOOR: usize = 512;
+
+/// Per-slot high-water capacity threshold above which an idle `dirty_index[slot]` becomes eligible to shrink.
+const DIRTY_INDEX_SHRINK_HIGH_WATER: usize = 2_048;
+
+/// Post-burst steady-state floor capacity retained when shrinking an oversized `dirty_index[slot]`.
+const DIRTY_INDEX_SHRINK_FLOOR: usize = 256;
+
+/// Consecutive quiet blocks required after a burst before shrinking oversized transient buffers.
+/// Prevents per-block reallocation churn during sustained bursts or alternating big/small blocks.
+const TRANSIENT_SHRINK_QUIET_BLOCKS: u32 = 16;
+
 /// Single uncommitted chainbase table diff carrying exact chronological first-modification,
 /// removal, and same-block recreation sequence numbers matching Spring `chainbase::undo_index`
 /// `on_modify` / `on_remove` / `emplace` semantics (`undo_index.hpp:755-855`, PRR-060).
@@ -384,6 +406,20 @@ pub struct ChainState<B: FinalizedBackend> {
     dirty_entries: Vec<DirtyEntry>,
     dirty_index: Box<[HashMap<StackKey, usize, RandomState>; NUM_STORAGE_SLOTS]>,
     dirty_slot_mask: u64,
+    /// Bitmask of storage slots whose `dirty_index[slot]` capacity exceeded
+    /// [`DIRTY_INDEX_SHRINK_HIGH_WATER`] and is awaiting post-burst hysteresis shrink.
+    oversized_dirty_slots_mask: u64,
+    /// Peak `undo_journal.len()` reached within the current uncommitted block before mid-block
+    /// transaction squashes/rollbacks cleared it.
+    block_peak_undo_journal_len: usize,
+    /// Peak `dirty_entries.len()` reached within the current uncommitted block before mid-block
+    /// transaction rollbacks drained entries.
+    block_peak_dirty_entries_len: usize,
+    /// Consecutive quiet blocks observed while `undo_journal` capacity exceeded its high-water mark.
+    undo_journal_quiet_blocks: u32,
+    /// Consecutive quiet blocks observed while `dirty_entries` or `dirty_index` capacity exceeded
+    /// its high-water mark.
+    dirty_quiet_blocks: u32,
     dirty_op_seq: u64,
     next_undo_id: u64,
     pub(crate) reversible: ReversibleOverlay,
@@ -706,6 +742,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                 HashMap::with_hasher(RandomState::new())
             })),
             dirty_slot_mask: 0,
+            oversized_dirty_slots_mask: 0,
+            block_peak_undo_journal_len: 0,
+            block_peak_dirty_entries_len: 0,
+            undo_journal_quiet_blocks: 0,
+            dirty_quiet_blocks: 0,
             dirty_op_seq: 0,
             next_undo_id: 1,
             reversible: ReversibleOverlay::new(limits),
@@ -1201,6 +1242,38 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.undo_journal.capacity()
     }
 
+    /// Allocated capacity of the reusable per-block dirty-entry vector.
+    #[must_use]
+    pub fn dirty_entries_capacity(&self) -> usize {
+        self.dirty_entries.capacity()
+    }
+
+    /// Sum of allocated capacities across all per-slot `dirty_index` hash maps.
+    #[must_use]
+    pub fn dirty_index_total_capacity(&self) -> usize {
+        self.dirty_index.iter().map(HashMap::capacity).sum()
+    }
+
+    /// Conservative allocated byte footprint of transient per-block undo/dirty buffers
+    /// (`undo_journal`, `dirty_entries`, and all `dirty_index` slot tables).
+    #[must_use]
+    pub fn transient_buffer_allocated_bytes(&self) -> usize {
+        let journal_bytes = self
+            .undo_journal
+            .capacity()
+            .saturating_mul(std::mem::size_of::<UndoEntry>());
+        let dirty_vec_bytes = self
+            .dirty_entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<DirtyEntry>());
+        let dirty_index_bytes = self
+            .dirty_index_total_capacity()
+            .saturating_mul(std::mem::size_of::<StackKey>() + std::mem::size_of::<usize>());
+        journal_bytes
+            .saturating_add(dirty_vec_bytes)
+            .saturating_add(dirty_index_bytes)
+    }
+
     /// Enables or disables retaining the most recently committed [`BlockWriteSet`] so
     /// callers (such as Layer 4 SHiP delta reporters) can inspect per-block mutations
     /// without zero-cost fast-path overhead when disabled (`false` by default).
@@ -1492,6 +1565,9 @@ impl<B: FinalizedBackend> ChainState<B> {
             // directly from `dirty_entries.prev_at_start`): clear journal immediately while
             // retaining backing heap capacity so `undo_journal` stays L1-hot across hundreds of
             // transactions per block instead of accumulating thousands of per-tx `UndoEntry` clones.
+            self.block_peak_undo_journal_len = self
+                .block_peak_undo_journal_len
+                .max(self.undo_journal.len());
             self.undo_journal.clear();
         }
         Ok(())
@@ -1506,6 +1582,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         if mark.level == UndoLevel::Block && mark.dirty_start == 0 && self.undo_frames.is_empty() {
             // Clean root block session rolled back: restore every key modified during the block
             // directly from `dirty_entries[..].prev_at_start`.
+            let peak_dirty = self
+                .block_peak_dirty_entries_len
+                .max(self.dirty_entries.len());
             let skips = self.tombstone_skips.get_mut();
             for DirtyEntry {
                 slot,
@@ -1542,10 +1621,15 @@ impl<B: FinalizedBackend> ChainState<B> {
                 }
             }
             self.clear_tombstone_skips();
-            self.clear_dirty_tracking();
-            self.undo_journal.clear();
+            self.clear_block_transient_buffers(peak_dirty, false);
             return Ok(());
         }
+        self.block_peak_undo_journal_len = self
+            .block_peak_undo_journal_len
+            .max(self.undo_journal.len());
+        self.block_peak_dirty_entries_len = self
+            .block_peak_dirty_entries_len
+            .max(self.dirty_entries.len());
         {
             let skips = self.tombstone_skips.get_mut();
             for rec in self.undo_journal.drain(mark.journal_start..).rev() {
@@ -1636,16 +1720,85 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.dirty_entries.truncate(write_idx);
     }
 
-    fn clear_dirty_tracking(&mut self) {
+    /// Clears all per-block dirty/undo tracking buffers and applies hysteresis-guarded shrinking
+    /// when transient buffers have remained below their steady-state floor for
+    /// [`TRANSIENT_SHRINK_QUIET_BLOCKS`] consecutive quiet blocks (or immediately on full state
+    /// reset/flush).
+    fn clear_block_transient_buffers(&mut self, peak_dirty_len: usize, immediate_shrink: bool) {
+        let peak_undo = self
+            .block_peak_undo_journal_len
+            .max(self.undo_journal.len());
+        let peak_dirty = self
+            .block_peak_dirty_entries_len
+            .max(peak_dirty_len)
+            .max(self.dirty_entries.len());
+        self.block_peak_undo_journal_len = 0;
+        self.block_peak_dirty_entries_len = 0;
+
         let mut mask = self.dirty_slot_mask;
         while mask != 0 {
             let slot_idx = mask.trailing_zeros() as usize;
-            self.dirty_index[slot_idx].clear();
+            let idx_map = &mut self.dirty_index[slot_idx];
+            idx_map.clear();
+            if idx_map.capacity() > DIRTY_INDEX_SHRINK_HIGH_WATER {
+                self.oversized_dirty_slots_mask |= 1u64 << slot_idx;
+            }
             mask &= mask - 1;
         }
         self.dirty_slot_mask = 0;
         self.dirty_entries.clear();
         self.dirty_op_seq = 0;
+        self.undo_journal.clear();
+
+        if self.undo_journal.capacity() <= UNDO_JOURNAL_SHRINK_HIGH_WATER {
+            self.undo_journal_quiet_blocks = 0;
+        } else if immediate_shrink {
+            self.undo_journal.shrink_to(UNDO_JOURNAL_SHRINK_FLOOR);
+            self.undo_journal_quiet_blocks = 0;
+        } else if peak_undo > UNDO_JOURNAL_SHRINK_FLOOR {
+            self.undo_journal_quiet_blocks = 0;
+        } else {
+            self.undo_journal_quiet_blocks = self.undo_journal_quiet_blocks.saturating_add(1);
+            if self.undo_journal_quiet_blocks >= TRANSIENT_SHRINK_QUIET_BLOCKS {
+                self.undo_journal.shrink_to(UNDO_JOURNAL_SHRINK_FLOOR);
+                self.undo_journal_quiet_blocks = 0;
+            }
+        }
+
+        let dirty_vec_oversized = self.dirty_entries.capacity() > DIRTY_ENTRIES_SHRINK_HIGH_WATER;
+        let dirty_oversized = dirty_vec_oversized || self.oversized_dirty_slots_mask != 0;
+        if !dirty_oversized {
+            self.dirty_quiet_blocks = 0;
+        } else if immediate_shrink {
+            self.shrink_oversized_dirty_buffers();
+            self.dirty_quiet_blocks = 0;
+        } else if peak_dirty > DIRTY_ENTRIES_SHRINK_FLOOR {
+            self.dirty_quiet_blocks = 0;
+        } else {
+            self.dirty_quiet_blocks = self.dirty_quiet_blocks.saturating_add(1);
+            if self.dirty_quiet_blocks >= TRANSIENT_SHRINK_QUIET_BLOCKS {
+                self.shrink_oversized_dirty_buffers();
+                self.dirty_quiet_blocks = 0;
+            }
+        }
+    }
+
+    fn shrink_oversized_dirty_buffers(&mut self) {
+        if self.dirty_entries.capacity() > DIRTY_ENTRIES_SHRINK_HIGH_WATER {
+            debug_assert!(self.dirty_entries.is_empty());
+            self.dirty_entries.shrink_to(DIRTY_ENTRIES_SHRINK_FLOOR);
+        }
+        let mut oversized = self.oversized_dirty_slots_mask;
+        while oversized != 0 {
+            let slot_idx = oversized.trailing_zeros() as usize;
+            let idx_map = &mut self.dirty_index[slot_idx];
+            debug_assert!(idx_map.is_empty());
+            if idx_map.capacity() > DIRTY_INDEX_SHRINK_HIGH_WATER {
+                idx_map.shrink_to(DIRTY_INDEX_SHRINK_FLOOR);
+            }
+            oversized &= oversized - 1;
+        }
+        self.oversized_dirty_slots_mask = 0;
     }
 
     /// Promotes all uncommitted squashed mutations from the current block into
@@ -1789,6 +1942,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         ) {
             if !from_open_block_session {
                 // Revert all uncommitted mutations back to pre-block `live_overlay` state.
+                let peak_dirty = self
+                    .block_peak_dirty_entries_len
+                    .max(self.dirty_entries.len());
                 let skips = self.tombstone_skips.get_mut();
                 for DirtyEntry {
                     slot,
@@ -1825,8 +1981,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                 }
                 self.clear_tombstone_skips();
-                self.clear_dirty_tracking();
-                self.undo_journal.clear();
+                self.clear_block_transient_buffers(peak_dirty, false);
             }
             // When called from `BlockSession`, `undo_frames` (depth 1) remains intact so
             // `BlockSession::drop` atomically rolls back every mutation in reverse order!
@@ -1851,8 +2006,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         if from_open_block_session {
             let _ = self.undo_frames.pop();
         }
-        self.clear_dirty_tracking();
-        self.undo_journal.clear();
+        let peak_dirty = self.dirty_entries.len();
+        self.clear_block_transient_buffers(peak_dirty, false);
 
         let write_set = BlockWriteSet {
             block_num,
@@ -2578,7 +2733,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
 
         let entry_idx = self.dirty_entries.len();
-        self.dirty_index[slot_idx].insert(key.clone(), entry_idx);
+        let idx_map = &mut self.dirty_index[slot_idx];
+        idx_map.insert(key.clone(), entry_idx);
+        if idx_map.capacity() > DIRTY_INDEX_SHRINK_HIGH_WATER {
+            self.oversized_dirty_slots_mask |= 1u64 << slot_idx;
+        }
         self.dirty_slot_mask |= 1u64 << slot_idx;
         let (first_modify_seq, remove_seq) = if is_delete {
             (None, Some(seq))
@@ -3338,8 +3497,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.peak_live_overlay_bytes = 0;
         self.undo_frames.clear();
         self.speculative_block_open = false;
-        self.undo_journal.clear();
-        self.clear_dirty_tracking();
+        self.clear_block_transient_buffers(0, true);
         self.reversible.clear()?;
         self.committed_lib = 0;
         self.lib_commits_since_sync = 0;
@@ -3397,8 +3555,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.clear_tombstone_skips();
         self.live_overlay_tombstones = [0usize; NUM_STORAGE_SLOTS];
         self.live_overlay_bytes = 0;
-        self.undo_journal.clear();
-        self.clear_dirty_tracking();
+        self.clear_block_transient_buffers(0, true);
         Ok(count)
     }
 
@@ -9116,5 +9273,118 @@ mod tests {
         );
         state.undo_session().unwrap();
         assert_eq!(state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn transient_buffers_shrink_after_burst_drain_with_hysteresis() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+
+        // 1. Trigger a large burst inside a nested transaction so `undo_journal`, `dirty_entries`,
+        //    and `dirty_index` all expand well past their high-water shrink thresholds.
+        let burst_keys = 8_400u64;
+        {
+            let mut blk = state.open_block_session().unwrap();
+            let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+            for k in 1..=burst_keys {
+                tx.put(
+                    ChainbaseTable::Account,
+                    &encode_u64_key(k),
+                    &k.to_le_bytes(),
+                )
+                .unwrap();
+            }
+            tx.squash().unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+
+        let peak_journal_cap = state.undo_journal_capacity();
+        let peak_dirty_cap = state.dirty_entries_capacity();
+        let peak_index_cap = state.dirty_index_total_capacity();
+        let peak_bytes = state.transient_buffer_allocated_bytes();
+        assert!(peak_journal_cap > UNDO_JOURNAL_SHRINK_HIGH_WATER);
+        assert!(peak_dirty_cap > DIRTY_ENTRIES_SHRINK_HIGH_WATER);
+        assert!(peak_index_cap > DIRTY_INDEX_SHRINK_HIGH_WATER);
+
+        // 2. Adversarial alternating burst/quiet pattern must NOT trigger per-block shrink churn:
+        //    even after several quiet blocks (< TRANSIENT_SHRINK_QUIET_BLOCKS), a single busy
+        //    block resets the quiet counter and retains peak capacity without reallocating.
+        let mut blk_num = 2u32;
+        for _ in 0..3 {
+            for _ in 0..(TRANSIENT_SHRINK_QUIET_BLOCKS - 1) {
+                let mut blk = state.open_block_session().unwrap();
+                blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"quiet")
+                    .unwrap();
+                blk.commit_block(blk_num, Checksum256::from([blk_num as u8; 32]))
+                    .unwrap();
+                blk_num += 1;
+            }
+            assert_eq!(state.undo_journal_capacity(), peak_journal_cap);
+            assert_eq!(state.dirty_entries_capacity(), peak_dirty_cap);
+            assert_eq!(state.dirty_index_total_capacity(), peak_index_cap);
+
+            // A busy block resets the quiet counter back to zero.
+            let mut blk = state.open_block_session().unwrap();
+            let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+            for k in 1..=(UNDO_JOURNAL_SHRINK_FLOOR as u64 + 32) {
+                tx.put(ChainbaseTable::Account, &encode_u64_key(k), b"busy")
+                    .unwrap();
+            }
+            tx.squash().unwrap();
+            blk.commit_block(blk_num, Checksum256::from([blk_num as u8; 32]))
+                .unwrap();
+            blk_num += 1;
+        }
+        assert_eq!(state.undo_journal_capacity(), peak_journal_cap);
+        assert_eq!(state.dirty_entries_capacity(), peak_dirty_cap);
+        assert_eq!(state.dirty_index_total_capacity(), peak_index_cap);
+
+        // 3. After `TRANSIENT_SHRINK_QUIET_BLOCKS` consecutive quiet blocks, all three transient
+        //    buffers shrink back toward their steady-state floors.
+        for step in 0..TRANSIENT_SHRINK_QUIET_BLOCKS {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"steady")
+                .unwrap();
+            blk.commit_block(blk_num, Checksum256::from([blk_num as u8; 32]))
+                .unwrap();
+            blk_num += 1;
+            if step + 1 < TRANSIENT_SHRINK_QUIET_BLOCKS {
+                assert_eq!(state.undo_journal_capacity(), peak_journal_cap);
+                assert_eq!(state.dirty_entries_capacity(), peak_dirty_cap);
+            }
+        }
+
+        let shrunk_journal_cap = state.undo_journal_capacity();
+        let shrunk_dirty_cap = state.dirty_entries_capacity();
+        let shrunk_index_cap = state.dirty_index_total_capacity();
+        let shrunk_bytes = state.transient_buffer_allocated_bytes();
+        assert_eq!(shrunk_journal_cap, UNDO_JOURNAL_SHRINK_FLOOR);
+        assert_eq!(shrunk_dirty_cap, DIRTY_ENTRIES_SHRINK_FLOOR);
+        assert!(shrunk_index_cap < peak_index_cap);
+        assert!(shrunk_index_cap <= DIRTY_INDEX_SHRINK_HIGH_WATER);
+        assert!(shrunk_bytes < peak_bytes / 4);
+
+        // 4. Steady traffic below high-water thresholds must NEVER shrink on subsequent blocks,
+        //    and all committed state remains intact.
+        for _ in 0..(TRANSIENT_SHRINK_QUIET_BLOCKS * 2) {
+            let mut blk = state.open_block_session().unwrap();
+            let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+            for k in 1..=64u64 {
+                tx.put(ChainbaseTable::Account, &encode_u64_key(k), b"post")
+                    .unwrap();
+            }
+            tx.squash().unwrap();
+            blk.commit_block(blk_num, Checksum256::from([blk_num as u8; 32]))
+                .unwrap();
+            blk_num += 1;
+            assert_eq!(state.undo_journal_capacity(), shrunk_journal_cap);
+            assert_eq!(state.dirty_entries_capacity(), shrunk_dirty_cap);
+            assert_eq!(state.dirty_index_total_capacity(), shrunk_index_cap);
+        }
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(burst_keys))
+                .unwrap(),
+            Some(burst_keys.to_le_bytes().to_vec())
+        );
     }
 }
