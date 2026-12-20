@@ -148,7 +148,9 @@ enable_producer_api = false
 # max_response_time_ms = 15
 # Row cap for `get_currency_balance` and `get_currency_stats` (>= 1):
 # max_scanned_rows = 100000
-# HTTP chain read source: "head" (default, writer query lane) or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
+# HTTP chain read source & pending-block mode: "head" (default, writer query lane, rolls back speculative runs),
+# "speculative" (writer query lane, keeps accepted pending writes applied for dependent transactions),
+# or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
 # read_mode = "head"
 # Max concurrent pinned finalized snapshots in `read_mode = "irreversible"` (1..=31):
 # read_view_concurrency = 8

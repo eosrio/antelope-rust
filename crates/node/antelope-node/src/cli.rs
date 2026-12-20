@@ -1800,8 +1800,11 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "ROWS")]
     pub http_max_scanned_rows: Option<u64>,
 
-    /// Where HTTP chain reads come from: `head` (default, on the chain writer) or
-    /// `irreversible` (finalized state off the chain writer, as Spring's
+    /// Where HTTP chain reads come from and whether non-producing nodes keep accepted pending
+    /// transaction writes applied: `head` (default, head state on the chain writer; rolls back
+    /// speculative writes), `speculative` (Spring `read-mode = speculative`: keeps accepted
+    /// pending writes applied for dependent transactions and serves HTTP reads from the pending
+    /// block), or `irreversible` (finalized state off the chain writer, as Spring's
     /// `read-mode = irreversible` reports it; needs the mdbx or redb backend).
     #[arg(long, value_name = "MODE")]
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
@@ -4949,7 +4952,12 @@ mod tests {
             mode.http_read_mode,
             Some(crate::read_view::HttpReadMode::Irreversible)
         );
-        assert!(parse(&["--http-read-mode", "speculative"]).is_err());
+        let spec_mode = parse(&["--http-read-mode", "speculative"]).expect("speculative read mode");
+        assert_eq!(
+            spec_mode.http_read_mode,
+            Some(crate::read_view::HttpReadMode::Speculative)
+        );
+        assert!(parse(&["--http-read-mode", "unknown"]).is_err());
 
         assert_eq!(none.light_proof_cache_blocks, None);
         let cache_flag =

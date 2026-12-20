@@ -20,6 +20,8 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     /// Transactions accepted on the head and not yet seen in a block: what the Savanna
     /// writer keeps in its pool, with the same bounds.
     mempool: PendingTrxPool,
+    /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
+    pending_block_eviction_epoch: u64,
     /// Local policy and limits of speculative execution (never read by block application).
     trx_policy: antelope_chain::SpeculativeTrxPolicy,
     critical_failure: Option<Arc<CriticalFailureSlot>>,
@@ -421,6 +423,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             blocks_hybrid_cutoff,
             spec: config.spec.clone(),
             mempool: PendingTrxPool::default(),
+            pending_block_eviction_epoch: 0,
             trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
             critical_failure: None,
             fatal: None,
@@ -460,6 +463,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             producer_cfg.max_mempool_trxs,
             producer_cfg.max_mempool_bytes,
         );
+        self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.follower.set_keep_speculative_writes(
+            producer_cfg.http_read_mode == HttpReadMode::Speculative,
+        )?;
         let read_only_trx = crate::trx_time_limits::ResolvedReadOnlyTrx {
             threads: producer_cfg.read_only_trx.threads.unwrap_or(0),
             write_window_time_us: producer_cfg.read_only_trx.write_window_time_us,
@@ -591,11 +598,12 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         Ok(())
     }
 
-    fn export(&self, output: Option<PathBuf>) -> Result<(SnapshotExportSummary, i64)> {
+    fn export(&mut self, output: Option<PathBuf>) -> Result<(SnapshotExportSummary, i64)> {
         ensure!(
             self.follower.head().is_legacy_block(),
             "cannot export a transition header without a restorable consensus checkpoint"
         );
+        self.follower.abort_pending_speculative_block()?;
         let head = self.head();
         let path = output.unwrap_or_else(|| {
             self.snapshot_dir.join(format!(
@@ -900,6 +908,36 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
 
     fn trx_pool(&mut self) -> &mut PendingTrxPool {
         &mut self.mempool
+    }
+
+    fn keeps_speculative_writes(&self) -> bool {
+        self.follower.keeps_speculative_writes()
+    }
+
+    fn has_speculative_block(&self) -> bool {
+        self.follower.has_speculative_block()
+    }
+
+    fn pending_block_eviction_epoch(&self) -> u64 {
+        self.pending_block_eviction_epoch
+    }
+
+    fn set_pending_block_eviction_epoch(&mut self, epoch: u64) {
+        self.pending_block_eviction_epoch = epoch;
+    }
+
+    fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
+        self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.follower
+            .abort_pending_speculative_block()
+            .map_err(|err| {
+                self.halt(err.to_string());
+                ChainError::LocalFault {
+                    block_num: self.follower.head().block_num(),
+                    component: "legacy_speculative_pending_block".to_owned(),
+                    reason: err.to_string(),
+                }
+            })
     }
 
     fn trx_time_limit_us(&self, read_only: bool) -> u64 {

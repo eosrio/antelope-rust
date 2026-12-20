@@ -377,6 +377,9 @@ pub struct ChainState<B: FinalizedBackend> {
     live_overlay_bytes: usize,
     peak_live_overlay_bytes: usize,
     undo_frames: Vec<UndoFrameMark>,
+    /// Whether an explicit speculative pending block session (`UndoLevel::Block` at depth 1) is
+    /// currently held open across speculative transaction calls.
+    speculative_block_open: bool,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
     dirty_index: Box<[HashMap<StackKey, usize, RandomState>; NUM_STORAGE_SLOTS]>,
@@ -696,6 +699,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             live_overlay_bytes: 0,
             peak_live_overlay_bytes: 0,
             undo_frames: Vec::with_capacity(8),
+            speculative_block_open: false,
             undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
             dirty_index: Box::new(std::array::from_fn(|_| {
@@ -1354,10 +1358,11 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Opens a block execution handle that starts an outer [`UndoLevel::Block`] session
     /// and rolls back automatically on drop unless [`BlockSession::commit_block`] is called.
     pub fn open_block_session(&mut self) -> Result<BlockSession<'_, B>, StateError> {
-        if !self.undo_frames.is_empty() {
+        if self.speculative_block_open || !self.undo_frames.is_empty() {
             return Err(StateError::InvalidOperation(format!(
-                "cannot open BlockSession while {} undo session(s) are already open",
-                self.undo_frames.len()
+                "cannot open BlockSession while {} undo session(s) are already open (speculative_block_open={})",
+                self.undo_frames.len(),
+                self.speculative_block_open
             )));
         }
         self.start_session(UndoLevel::Block);
@@ -1367,6 +1372,90 @@ impl<B: FinalizedBackend> ChainState<B> {
             _read_scope: read_scope,
             finished: false,
         })
+    }
+
+    /// Returns `true` iff an explicit speculative pending block session (`UndoLevel::Block` at
+    /// depth 1) is currently open on this [`ChainState`].
+    #[must_use]
+    pub const fn has_speculative_block(&self) -> bool {
+        self.speculative_block_open
+    }
+
+    /// Opens an unborrowed root [`UndoLevel::Block`] undo session (depth 1) for speculative
+    /// pending-block transactions without pinning a long-lived backend MVCC read scope.
+    ///
+    /// Fails closed if any undo session or uncommitted dirty state is already open. Callers
+    /// MUST abort this session via [`Self::abort_speculative_block`] before any canonical block
+    /// apply, production, fork switch, LIB commit, snapshot export, or shutdown.
+    pub fn begin_speculative_block(&mut self) -> Result<(), StateError> {
+        if self.speculative_block_open
+            || !self.undo_frames.is_empty()
+            || !self.dirty_entries.is_empty()
+        {
+            return Err(StateError::InvalidOperation(format!(
+                "cannot begin speculative block while speculative_block_open={}, undo_depth={}, dirty_entries={}",
+                self.speculative_block_open,
+                self.undo_frames.len(),
+                self.dirty_entries.len()
+            )));
+        }
+        self.start_session(UndoLevel::Block);
+        self.speculative_block_open = true;
+        Ok(())
+    }
+
+    /// Opens a nested [`UndoLevel::Transaction`] session (depth 2) inside an already-open
+    /// speculative pending block session.
+    ///
+    /// Automatically rolls back on drop unless [`UndoSession::squash`] is called.
+    pub fn begin_speculative_transaction(&mut self) -> Result<StateUndoSession<'_, B>, StateError> {
+        if !self.speculative_block_open
+            || self.undo_frames.len() != 1
+            || self.undo_frames[0].level != UndoLevel::Block
+        {
+            return Err(StateError::InvalidOperation(format!(
+                "cannot begin speculative transaction without an active root speculative block (speculative_block_open={}, undo_depth={})",
+                self.speculative_block_open,
+                self.undo_frames.len()
+            )));
+        }
+        self.begin_undo_session(UndoLevel::Transaction)
+    }
+
+    /// Aborts any open speculative pending block session and restores `live_overlay` to the exact
+    /// pre-speculative head state (`undo_depth == 0`).
+    ///
+    /// Enforces the exact undo-depth invariant:
+    /// - when `speculative_block_open == true`, requires `undo_depth == 1` (`UndoLevel::Block`),
+    ///   rolls it back, and verifies `undo_depth == 0`;
+    /// - when `speculative_block_open == false`, verifies `undo_depth == 0`.
+    ///
+    /// Any other depth fails closed with [`StateError::InvalidOperation`].
+    pub fn abort_speculative_block(&mut self) -> Result<(), StateError> {
+        if self.speculative_block_open {
+            if self.undo_frames.len() != 1 || self.undo_frames[0].level != UndoLevel::Block {
+                return Err(StateError::InvalidOperation(format!(
+                    "corrupt speculative block undo depth: expected 1 Block session, found {}",
+                    self.undo_frames.len()
+                )));
+            }
+            self.undo_session()?;
+            self.speculative_block_open = false;
+            if !self.undo_frames.is_empty() {
+                return Err(StateError::InvalidOperation(format!(
+                    "speculative block abort left {} undo session(s) open",
+                    self.undo_frames.len()
+                )));
+            }
+            Ok(())
+        } else if !self.undo_frames.is_empty() {
+            Err(StateError::InvalidOperation(format!(
+                "expected undo depth 0 with no speculative block open, found {}",
+                self.undo_frames.len()
+            )))
+        } else {
+            Ok(())
+        }
     }
 
     /// Pushes a new nested undo session watermark (`Block`, `ScheduledTx`, or `Transaction`)
@@ -1593,6 +1682,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         emit_write_set: bool,
         allow_over_cap_for_lib_advance: bool,
     ) -> Result<BlockWriteSet, StateError> {
+        if self.speculative_block_open {
+            return Err(StateError::InvalidOperation(
+                "cannot commit reversible block while a speculative block session is open"
+                    .to_owned(),
+            ));
+        }
         if from_open_block_session {
             if self.undo_frames.len() != 1 {
                 return Err(StateError::InvalidOperation(format!(
@@ -1746,6 +1841,12 @@ impl<B: FinalizedBackend> ChainState<B> {
             {
                 cur_entry.modified_at_block = Some(block_num);
             }
+        }
+        if self.speculative_block_open {
+            return Err(StateError::InvalidOperation(
+                "cannot commit reversible block while a speculative block session is open"
+                    .to_owned(),
+            ));
         }
         if from_open_block_session {
             let _ = self.undo_frames.pop();
@@ -1933,6 +2034,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         hook: Option<&mut dyn StateCommitmentHook>,
         allow_periodic_sync: bool,
     ) -> Result<Vec<Option<Checksum256>>, StateError> {
+        if self.speculative_block_open || !self.undo_frames.is_empty() {
+            return Err(StateError::InvalidOperation(format!(
+                "cannot commit_irreversible while {} undo session(s) are open (speculative_block_open={})",
+                self.undo_frames.len(),
+                self.speculative_block_open
+            )));
+        }
         let backend = &self.backend;
         let lib_sync_interval = self.lib_sync_interval;
         let lib_commits_since_sync = &mut self.lib_commits_since_sync;
@@ -3229,6 +3337,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.live_overlay_bytes = 0;
         self.peak_live_overlay_bytes = 0;
         self.undo_frames.clear();
+        self.speculative_block_open = false;
         self.undo_journal.clear();
         self.clear_dirty_tracking();
         self.reversible.clear()?;
@@ -8890,5 +8999,122 @@ mod tests {
                 "{label}: verify_or_stamp_identity must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn speculative_block_session_squash_undo_abort_and_fail_closed_guards() {
+        let mut state = ChainState::with_backend(MemBackend::new(), ReversibleLimits::default());
+        let code = 11u64;
+        let scope = 22u64;
+        let table = 33u64;
+        let payer = 44u64;
+
+        // Seed committed block #1 so reversible & LIB guards can be exercised.
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.kv_store(code, scope, table, payer, 1, b"base").unwrap();
+            blk.commit_block(1, Checksum256::from_bytes([1u8; 32]))
+                .unwrap();
+        }
+        assert!(!state.has_speculative_block());
+        assert_eq!(state.undo_depth(), 0);
+        // Aborting when no speculative block is open is a clean no-op at depth 0.
+        state.abort_speculative_block().unwrap();
+
+        // Open speculative pending block (depth 1).
+        state.begin_speculative_block().unwrap();
+        assert!(state.has_speculative_block());
+        assert_eq!(state.undo_depth(), 1);
+        assert!(
+            state.begin_speculative_block().is_err(),
+            "nested begin_speculative_block must fail closed"
+        );
+
+        // Tx1 squashes into the speculative pending block.
+        {
+            let mut tx1 = state.begin_speculative_transaction().unwrap();
+            tx1.kv_store(code, scope, table, payer, 2, b"pending-tx1")
+                .unwrap();
+            tx1.squash().unwrap();
+        }
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.has_speculative_block());
+        assert_eq!(
+            state
+                .kv_get(code, scope, table, 2)
+                .unwrap()
+                .map(|r| r.value),
+            Some(b"pending-tx1".to_vec())
+        );
+
+        // Tx2 sees Tx1's write, writes its own key, and undoes (dry-run / read-only / failure).
+        {
+            let mut tx2 = state.begin_speculative_transaction().unwrap();
+            assert_eq!(
+                tx2.kv_get(code, scope, table, 2).unwrap().map(|r| r.value),
+                Some(b"pending-tx1".to_vec())
+            );
+            tx2.kv_store(code, scope, table, payer, 3, b"undone-tx2")
+                .unwrap();
+            tx2.undo().unwrap();
+        }
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state
+                .kv_get(code, scope, table, 2)
+                .unwrap()
+                .map(|r| r.value),
+            Some(b"pending-tx1".to_vec())
+        );
+        assert!(state.kv_get(code, scope, table, 3).unwrap().is_none());
+
+        // Fail-closed guards while a speculative pending block is open:
+        assert!(
+            state.open_block_session().is_err(),
+            "open_block_session must refuse while speculative block is open"
+        );
+        assert!(
+            state
+                .commit_reversible_block(2, Checksum256::from_bytes([2u8; 32]))
+                .is_err(),
+            "commit_reversible_block must refuse while speculative block is open"
+        );
+        assert!(
+            state.commit_irreversible(1).is_err(),
+            "commit_irreversible must refuse while speculative block is open"
+        );
+        assert!(
+            state.pop_reversible_block().is_err(),
+            "pop_reversible_block must refuse while speculative block is open"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            state
+                .export_to_v8_snapshot_file(tmp.path().join("blocked.bin"))
+                .is_err(),
+            "export_to_v8_snapshot_file must refuse while speculative block is open"
+        );
+
+        // Abort rolls back all squashed speculative writes cleanly and restores depth 0.
+        state.abort_speculative_block().unwrap();
+        assert!(!state.has_speculative_block());
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(
+            state
+                .kv_get(code, scope, table, 1)
+                .unwrap()
+                .map(|r| r.value),
+            Some(b"base".to_vec())
+        );
+        assert!(state.kv_get(code, scope, table, 2).unwrap().is_none());
+
+        // Corrupted undo depth (depth 1 without speculative_block_open) must fail closed on abort.
+        state.start_session(UndoLevel::Transaction);
+        assert!(
+            state.abort_speculative_block().is_err(),
+            "abort_speculative_block must fail closed on stray undo session"
+        );
+        state.undo_session().unwrap();
+        assert_eq!(state.undo_depth(), 0);
     }
 }

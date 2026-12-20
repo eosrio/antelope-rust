@@ -8239,7 +8239,7 @@ impl NodeRuntime {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
             let read_view = match http_read_mode {
-                HttpReadMode::Head => None,
+                HttpReadMode::Head | HttpReadMode::Speculative => None,
                 HttpReadMode::Irreversible => {
                     let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
                         provider: Arc::clone(&writer_client.provider),
@@ -8262,7 +8262,7 @@ impl NodeRuntime {
                 read_view_concurrency = read_view
                     .as_ref()
                     .map(|_| producer_cfg.http_read_view_concurrency),
-                "HTTP chain reads: head reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
+                "HTTP chain reads: head/speculative reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
             );
             tracing::info!(
                 max_response_time_ms = ?http_max_response_time.map(|d| d.as_millis()),
@@ -10178,6 +10178,8 @@ struct WriterContext<B: FinalizedBackend> {
     fork_tree: SavannaForkTree,
     pq_fork_tracker: PqSavannaForkTracker,
     mempool: PendingTrxPool,
+    /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
+    pending_block_eviction_epoch: u64,
     /// Local finalizer voting thread (Spring `async_voting`, PRR-069 phase 2); `None` without
     /// finalizer keys.
     finalizer_worker: Option<FinalizerWorker>,
@@ -11333,6 +11335,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctrl.set_action_admission_registry(resolved_profile.action_admission_registry())
             .context("failed binding action admission registry to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
+        let keep_speculative_writes = producer_cfg.http_read_mode == HttpReadMode::Speculative
+            || !producer_cfg.producer_names.is_empty();
+        ctrl.set_keep_speculative_writes(keep_speculative_writes)
+            .context("failed configuring speculative pending block mode")?;
         if matches!(
             config.engine,
             ExecutionTier::Cranelift | ExecutionTier::Tiered
@@ -11724,6 +11730,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             fork_db,
             fork_tree,
             pq_fork_tracker: PqSavannaForkTracker::new(),
+            pending_block_eviction_epoch: mempool.eviction_epoch(),
             mempool,
             finalizer_worker,
             last_local_vote_job: None,
@@ -12540,6 +12547,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
     // at once instead of letting them wait out their deadline during the shutdown flush.
     api_queue.close();
+    if let Err(err) = ctx.ctrl.abort_pending_speculative_block() {
+        let msg = format!("failed aborting pending speculative block on shutdown: {err}");
+        tracing::error!("{msg}");
+        critical_failure.record("antelope-chain-writer", msg.clone());
+        if ctx.fatal_error.is_none() {
+            ctx.fatal_error = Some(msg);
+        }
+    }
 
     // Graceful shutdown: durably flush BlockLog buffers FIRST, then commit every deferred
     // finalized block and sync the MDBX pages (so the durable backend LIB never passes the
@@ -13013,9 +13028,20 @@ trait SpeculativeTrxHost {
     /// The head block's time in seconds (see [`pool_now_sec`]).
     fn pool_now_sec(&self) -> u32;
     fn trx_pool(&mut self) -> &mut PendingTrxPool;
+    /// Whether accepted signed non-dry-run speculative transactions keep their writes applied in
+    /// a pending speculative block session (`read_mode = "speculative"` or producing mode).
+    fn keeps_speculative_writes(&self) -> bool;
+    /// Whether a speculative pending block session is currently open on the underlying state.
+    fn has_speculative_block(&self) -> bool;
+    /// Last `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
+    fn pending_block_eviction_epoch(&self) -> u64;
+    /// Records the `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
+    fn set_pending_block_eviction_epoch(&mut self, epoch: u64);
+    /// Single canonical abort entry point for any open speculative pending block session.
+    fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError>;
     /// The node's time limit of a signed or a read-only transaction, in microseconds.
     fn trx_time_limit_us(&self, read_only: bool) -> u64;
-    /// Executes the transaction on the head state and rolls it back.
+    /// Executes the transaction on the head state (or open speculative pending block).
     fn execute_speculative(
         &mut self,
         packed_trx: &PackedTransaction,
@@ -13047,6 +13073,27 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
         &mut self.mempool
     }
 
+    fn keeps_speculative_writes(&self) -> bool {
+        self.ctrl.keeps_speculative_writes()
+    }
+
+    fn has_speculative_block(&self) -> bool {
+        self.ctrl.has_speculative_block()
+    }
+
+    fn pending_block_eviction_epoch(&self) -> u64 {
+        self.pending_block_eviction_epoch
+    }
+
+    fn set_pending_block_eviction_epoch(&mut self, epoch: u64) {
+        self.pending_block_eviction_epoch = epoch;
+    }
+
+    fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
+        self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.ctrl.abort_pending_speculative_block()
+    }
+
     fn trx_time_limit_us(&self, read_only: bool) -> u64 {
         if read_only {
             self.ctrl.read_only_max_transaction_time_us()
@@ -13068,6 +13115,50 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
     fn halt_on_local_fault(&mut self, error: &ChainError) {
         let _ = mark_writer_fatal(self, anyhow::Error::new(error.clone()));
     }
+}
+
+/// Aborts any stale speculative pending block and cleanly rebuilds it in FIFO insertion order
+/// from the surviving transactions in `PendingTrxPool`, skipping subjective billing on replay so
+/// no transaction is ever charged twice. Transactions that no longer succeed on top of the
+/// current head / reduced pool are permanently evicted from `PendingTrxPool`.
+fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(ctx: &mut H) -> Result<(), ChainError> {
+    ctx.abort_pending_speculative_block()?;
+    if !ctx.keeps_speculative_writes() {
+        return Ok(());
+    }
+    let now_sec = ctx.pool_now_sec();
+    let (candidates, _) = ctx
+        .trx_pool()
+        .snapshot_candidates_with_ids_pre_recovered_and_lanes(usize::MAX, now_sec);
+    if candidates.is_empty() {
+        let epoch = ctx.trx_pool().eviction_epoch();
+        ctx.set_pending_block_eviction_epoch(epoch);
+        return Ok(());
+    }
+    let mut stale_ids = Vec::new();
+    for (trx_id, packed, pre_recovered, lane) in candidates {
+        let rebuild_opts = SpeculativeTrxOptions {
+            subjective_billing_lane: lane,
+            skip_subjective_billing: true,
+            ..SpeculativeTrxOptions::default()
+        };
+        match ctx.execute_speculative(&packed, pre_recovered.as_ref(), &rebuild_opts) {
+            Ok(_) => {}
+            Err(err) if err.is_local_fault() => {
+                ctx.halt_on_local_fault(&err);
+                return Err(err);
+            }
+            Err(_) => {
+                stale_ids.push(trx_id);
+            }
+        }
+    }
+    if !stale_ids.is_empty() {
+        ctx.trx_pool().evict_permanent(&stale_ids);
+    }
+    let epoch = ctx.trx_pool().eviction_epoch();
+    ctx.set_pending_block_eviction_epoch(epoch);
+    Ok(())
 }
 
 /// Executes a speculative transaction with core's [`SpeculativeTrxOptions`] (PRR-012):
@@ -13098,6 +13189,21 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
     let started = Instant::now();
     let read_only = opts.read_only;
     let queues = !read_only && !opts.dry_run;
+    if ctx.keeps_speculative_writes() {
+        let now_sec = ctx.pool_now_sec();
+        let expired = ctx.trx_pool().prune_expired(now_sec);
+        let pool_epoch = ctx.trx_pool().eviction_epoch();
+        let epoch_changed = ctx.has_speculative_block()
+            && (expired > 0 || pool_epoch != ctx.pending_block_eviction_epoch());
+        let needs_rebuild =
+            epoch_changed || (!ctx.has_speculative_block() && !ctx.trx_pool().is_empty());
+        if needs_rebuild && let Err(err) = rebuild_pending_speculative_block(ctx) {
+            if err.is_local_fault() {
+                ctx.halt_on_local_fault(&err);
+            }
+            return (Err(err), started.elapsed());
+        }
+    }
     // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
     // duplicate floods never burn single-writer ECDSA + WASM CPU.
     if queues {
@@ -13135,9 +13241,21 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
             };
             return (Err(error), Duration::ZERO);
         }
-        if refuse_when_full {
+        if refuse_when_full || ctx.keeps_speculative_writes() {
             let now_sec = ctx.pool_now_sec();
-            if ctx.trx_pool().lacks_room_for(&packed_trx, now_sec) {
+            let (lacks_room, more_expired) = ctx
+                .trx_pool()
+                .lacks_room_for_tracking_expiry(&packed_trx, now_sec);
+            if more_expired > 0
+                && ctx.has_speculative_block()
+                && let Err(err) = rebuild_pending_speculative_block(ctx)
+            {
+                if err.is_local_fault() {
+                    ctx.halt_on_local_fault(&err);
+                }
+                return (Err(err), started.elapsed());
+            }
+            if lacks_room {
                 let error = ChainError::ValidationFailed {
                     block_num: head_bn,
                     reason: "transaction pool is full".to_string(),
@@ -13165,9 +13283,26 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
             opts.subjective_billing_lane,
             now_sec,
         ) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(_) => false,
+            Ok(Some(_)) => {
+                if ctx.keeps_speculative_writes() {
+                    let epoch = ctx.trx_pool().eviction_epoch();
+                    ctx.set_pending_block_eviction_epoch(epoch);
+                }
+                true
+            }
+            Ok(None) | Err(_) => {
+                // Defensive guard: a transaction that could not enter the pool must never remain
+                // squashed inside the speculative pending block.
+                if ctx.keeps_speculative_writes()
+                    && let Err(err) = rebuild_pending_speculative_block(ctx)
+                {
+                    if err.is_local_fault() {
+                        ctx.halt_on_local_fault(&err);
+                    }
+                    return (Err(err), started.elapsed());
+                }
+                false
+            }
         }
     };
     (Ok((trace, newly_queued)), started.elapsed())
@@ -13658,6 +13793,7 @@ fn api_trx_options(
         hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
         cancel: Some(cancel),
         subjective_billing_lane: SubjectiveBillingLane::Api,
+        skip_subjective_billing: false,
     }
 }
 

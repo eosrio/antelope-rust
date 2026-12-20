@@ -67,9 +67,16 @@ const BUDGET_CHECK_INTERVAL: u64 = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HttpReadMode {
-    /// Head state, read on the chain writer's API query lane.
+    /// Head state, read on the chain writer's API query lane (default; non-producing nodes roll
+    /// back every speculative transaction after execution).
     #[default]
     Head,
+    /// Speculative pending-block state, read on the chain writer's API query lane (Spring
+    /// `read-mode = speculative`: accepted signed non-dry-run transactions stay squashed in an
+    /// open speculative pending block until aborted by a block, fork switch, LIB commit,
+    /// snapshot export, or pool expiry/eviction, so dependent pending transactions succeed and
+    /// HTTP reads see the pending block).
+    Speculative,
     /// Finalized (LIB) state, read off the chain writer from a pinned backend snapshot
     /// (Spring `read-mode = irreversible` for API reads).
     Irreversible,
@@ -81,6 +88,7 @@ impl HttpReadMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Head => "head",
+            Self::Speculative => "speculative",
             Self::Irreversible => "irreversible",
         }
     }
@@ -92,9 +100,10 @@ impl FromStr for HttpReadMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "head" => Ok(Self::Head),
+            "speculative" => Ok(Self::Speculative),
             "irreversible" => Ok(Self::Irreversible),
             other => Err(format!(
-                "unknown read mode '{other}' (expected \"head\" or \"irreversible\")"
+                "unknown read mode '{other}' (expected \"head\", \"speculative\", or \"irreversible\")"
             )),
         }
     }
@@ -1440,10 +1449,14 @@ mod tests {
     fn read_mode_parses_spring_values() {
         assert_eq!("head".parse::<HttpReadMode>(), Ok(HttpReadMode::Head));
         assert_eq!(
+            " Speculative ".parse::<HttpReadMode>(),
+            Ok(HttpReadMode::Speculative)
+        );
+        assert_eq!(
             " Irreversible ".parse::<HttpReadMode>(),
             Ok(HttpReadMode::Irreversible)
         );
-        assert!("speculative".parse::<HttpReadMode>().is_err());
+        assert!("unknown".parse::<HttpReadMode>().is_err());
         assert_eq!(HttpReadMode::default(), HttpReadMode::Head);
         assert!(validate_read_view_concurrency(0).is_err());
         assert!(validate_read_view_concurrency(MAX_READ_VIEW_CONCURRENCY + 1).is_err());
