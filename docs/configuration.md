@@ -77,11 +77,13 @@ directory: until a proper Savanna block is irreversible, restart replays the
 transition from the last legacy checkpoint. Manual and periodic snapshot exports
 resume once the first proper Savanna checkpoint commits.
 
-Use HTTP head mode. Before the handoff, `get_info` and `get_block` are available
-but operations requiring the Savanna controller are not. Configured SHiP streams
-start with proper Savanna blocks, not legacy history; bootstrap an indexer from a
-snapshot if the stream has no initial state. Do not configure production, finalizer
-keys, HA, indexing or WebTransport light proofs on a legacy start.
+HTTP `head` mode (all backends, including `mem`, served from reversible head on the
+chain writer's query lane) and `irreversible` mode (`mdbx`/`redb`, served off-writer at
+LIB) both serve full chain-state reads and speculative transactions before the handoff
+(see [APIs & Monitoring](./apis-and-monitoring.md#writer-api-queue-abi-deadlines--finalized-read-mode)).
+Configured SHiP streams start with proper Savanna blocks, not legacy history; bootstrap
+an indexer from a snapshot if the stream has no initial state. Do not configure
+production, finalizer keys, HA, indexing or WebTransport light proofs on a legacy start.
 
 ### `[node]`
 

@@ -991,6 +991,20 @@ fn proposed_legacy_schedule<B: FinalizedBackend>(
     Ok(proposed)
 }
 
+/// Builds a Spring v1.2.2 [`ProducerScheduleInfo`] from legacy DPoS active and pending
+/// schedules plus the optional legacy proposed schedule in `global_property_object`.
+pub fn query_producer_schedule_from_legacy<B: FinalizedBackend>(
+    active: ProducerAuthoritySchedule,
+    pending: ProducerAuthoritySchedule,
+    state: &ChainState<B>,
+) -> Result<ProducerScheduleInfo, ApiError> {
+    Ok(ProducerScheduleInfo {
+        active: Some(active),
+        pending: Some(pending),
+        proposed: proposed_legacy_schedule(state)?,
+    })
+}
+
 /// Decodes the finalized `StorageSlot::BlockState` inside `state` for
 /// `POST /v1/chain/get_producer_schedule` (used by finalized-state reads). A chain before its
 /// Savanna switch stores a legacy DPoS checkpoint there instead of a [`SavannaBootstrapState`]:
@@ -1015,11 +1029,7 @@ pub fn query_producer_schedule_from_state<B: FinalizedBackend>(
                             "decode finalized block_state failed: {savanna_err} (as legacy DPoS: {legacy_err})"
                         ))
                     })?;
-            Ok(ProducerScheduleInfo {
-                active: Some(active),
-                pending: Some(pending),
-                proposed: proposed_legacy_schedule(state)?,
-            })
+            query_producer_schedule_from_legacy(active, pending, state)
         }
     }
 }

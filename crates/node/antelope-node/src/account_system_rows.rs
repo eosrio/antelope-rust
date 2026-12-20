@@ -262,6 +262,27 @@ pub fn read_account_details_at<B: FinalizedBackend>(
     head: AccountReadHead,
     timing: TimingSpec,
 ) -> Result<Option<AccountDetails>, ChainError> {
+    read_account_details_with_billing(
+        state,
+        query,
+        head,
+        timing,
+        antelope_chain::SystemAccounts::eosio_default().any_permission,
+        0,
+    )
+}
+
+/// Reads everything `/v1/chain/get_account` needs against `state` at `head`, using
+/// `any_permission` for `eosio.any` links and `subjective_cpu_used_us` for live subjective
+/// billing (`0` in finalized read views). Shared by Savanna and legacy DPoS head-mode reads.
+pub fn read_account_details_with_billing<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    query: &AccountDetailsQuery,
+    head: AccountReadHead,
+    timing: TimingSpec,
+    any_permission: Name,
+    subjective_cpu_used_us: u64,
+) -> Result<Option<AccountDetails>, ChainError> {
     let Some(info) = antelope_chain::get_account_info(
         state,
         query.account,
@@ -274,13 +295,15 @@ pub fn read_account_details_at<B: FinalizedBackend>(
         return Ok(None);
     };
     let eosio_any_linked_actions =
-        antelope_chain::get_account_eosio_any_linked_actions(state, query.account)?;
+        antelope_chain::get_account_any_linked_actions(state, query.account, any_permission)?;
     let system = read_account_system_rows(state, query.account, query.expected_core_symbol)?;
+    let mut subjective_cpu_bill_limit = zero_subjective_cpu_bill_limit();
+    subjective_cpu_bill_limit.used = i64::try_from(subjective_cpu_used_us).unwrap_or(i64::MAX);
     Ok(Some(AccountDetails {
         info,
         eosio_any_linked_actions,
         system,
-        subjective_cpu_bill_limit: zero_subjective_cpu_bill_limit(),
+        subjective_cpu_bill_limit,
     }))
 }
 
