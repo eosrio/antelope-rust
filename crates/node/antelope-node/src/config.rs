@@ -259,6 +259,11 @@ pub struct NodeConfigSection {
     pub contracts_console: Option<bool>,
     /// Enable rolling SHA-256 finalized state commitment hook (`RollingSha256CommitmentHook`).
     pub state_commitment_hook: Option<bool>,
+    /// Opt-in periodic/idle Linux/glibc `malloc_trim(0)` executed strictly off the chain writer
+    /// thread after a `60s` quiet dwell following burst drain and rate-limited to `>= 60s`
+    /// intervals (default `false`; off by default on producers because `malloc_trim(0)` acquires
+    /// glibc arena locks).
+    pub allocator_trim_enabled: Option<bool>,
     /// Directory for the unfinalized reversible-block WAL spillover (default:
     /// `<data_dir>/reversible-wal`). Must be private to this node.
     pub reversible_wal_dir: Option<PathBuf>,
@@ -462,6 +467,7 @@ pub struct HttpConfigSection {
     /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `0..=100000`,
     /// `0` disables caching).
     pub light_proof_cache_blocks: Option<usize>,
+    pub allocator_trim_enabled: Option<bool>,
 }
 
 impl fmt::Debug for HttpConfigSection {
@@ -494,6 +500,7 @@ impl fmt::Debug for HttpConfigSection {
             .field("read_mode", &self.read_mode)
             .field("read_view_concurrency", &self.read_view_concurrency)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .finish()
     }
 }
@@ -1017,8 +1024,10 @@ pub struct NodeStorageConfig {
     /// cap and no `4x` live-overlay hard error; non-zero re-enables that guard).
     pub reversible_max_resident_bytes: u64,
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
-    /// action-proof cache (default `18_000`, valid range `1..=100_000`).
+    /// action-proof cache (default `18_000`, valid range `0..=100_000`; `0` disables caching).
     pub light_proof_cache_blocks: usize,
+    /// Opt-in off-writer Linux/glibc `malloc_trim(0)` maintenance task (default `false`).
+    pub allocator_trim_enabled: bool,
     /// Maximum MDBX virtual memory-map ceiling in GiB (default `1024` on 64-bit; `>= 1`).
     pub mdbx_max_size_gb: u64,
     /// MDBX incremental runtime growth step in MiB (default `64`; `>= 1`).
@@ -1078,6 +1087,7 @@ impl Default for NodeStorageConfig {
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
             reversible_max_resident_bytes: DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
             light_proof_cache_blocks: DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+            allocator_trim_enabled: false,
             mdbx_max_size_gb: DEFAULT_MDBX_MAX_SIZE_GB,
             mdbx_growth_step_mb: DEFAULT_MDBX_GROWTH_STEP_MB,
             snapshot_sort_memory_mb: DEFAULT_SNAPSHOT_SORT_MEMORY_MB,
@@ -1825,6 +1835,7 @@ pub struct RunCliOverrides {
     pub http_max_scanned_rows: Option<u64>,
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
     pub light_proof_cache_blocks: Option<usize>,
+    pub allocator_trim_enabled: Option<bool>,
     pub log_format: Option<LogFormat>,
     pub log_filter: Option<String>,
     pub log_file: Option<PathBuf>,
@@ -1988,6 +1999,7 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
             .field("log_file", &self.log_file)
@@ -2142,6 +2154,8 @@ pub struct ResolvedRunOptions {
     pub light_stream_allowed_origin: Option<String>,
     /// `[http] light_proof_cache_blocks` (`0..=100000`, default `18000`; `0` disables caching).
     pub light_proof_cache_blocks: usize,
+    /// `[node] allocator_trim_enabled` (default `false`; opt-in off-writer Linux/glibc arena trim).
+    pub allocator_trim_enabled: bool,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
     pub log_format: LogFormat,
     /// Explicit CLI `--log-filter` directive (highest precedence over `RUST_LOG` and TOML).
@@ -2210,6 +2224,7 @@ impl ResolvedRunOptions {
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
             reversible_max_resident_bytes: self.reversible_max_resident_bytes,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            allocator_trim_enabled: self.allocator_trim_enabled,
             mdbx_max_size_gb: self.mdbx_max_size_gb,
             mdbx_growth_step_mb: self.mdbx_growth_step_mb,
             snapshot_sort_memory_mb: self.snapshot_sort_memory_mb,
@@ -2379,6 +2394,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.http_read_view_concurrency,
             )
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("cli_log_filter", &self.cli_log_filter)
             .field("toml_log_filter", &self.toml_log_filter)
@@ -3058,6 +3074,14 @@ pub fn resolve_run_options_with_registry(
         light_proof_cache_blocks <= MAX_LIGHT_PROOF_CACHE_BLOCKS,
         "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 0..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
     );
+    anyhow::ensure!(
+        !(light_proof_cache_blocks == 0 && cfg.light_webtransport.is_some()),
+        "[light_webtransport] cannot be enabled when [http] light_proof_cache_blocks = 0"
+    );
+    let allocator_trim_enabled = cli
+        .allocator_trim_enabled
+        .or(cfg.node.allocator_trim_enabled)
+        .unwrap_or(false);
 
     let chain_id = cli.chain_id.or(cfg.chain.chain_id);
     let plain_genesis = match &genesis_json {
@@ -3340,6 +3364,7 @@ pub fn resolve_run_options_with_registry(
         light_webtransport: cfg.light_webtransport,
         light_stream_allowed_origin: cfg.http.light_stream_allowed_origin,
         light_proof_cache_blocks,
+        allocator_trim_enabled,
         log_format: {
             cli.log_format
                 .or(cfg.node.log_format)
@@ -4801,6 +4826,58 @@ finality_data_history = false
             format!("{err:#}").contains("light_proof_cache_blocks"),
             "{err:#}"
         );
+
+        let wt_err = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 0\n\
+             [light_webtransport]\nlisten = \"127.0.0.1:4433\"\npublic_url = \"https://127.0.0.1:4433/v1/chain/light_stream\"\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{wt_err:#}").contains("light_webtransport"),
+            "{wt_err:#}"
+        );
+        assert!(
+            format!("{wt_err:#}").contains("light_proof_cache_blocks"),
+            "{wt_err:#}"
+        );
+    }
+
+    #[test]
+    fn allocator_trim_enabled_defaults_false_and_respects_toml_and_cli() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!defaults.allocator_trim_enabled);
+        assert!(!defaults.storage_config().allocator_trim_enabled);
+
+        let from_toml = resolve_toml(
+            "[node]\nallocator_trim_enabled = true\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(from_toml.allocator_trim_enabled);
+        assert!(from_toml.storage_config().allocator_trim_enabled);
+
+        let cli_off = resolve_toml(
+            "[node]\nallocator_trim_enabled = true\n",
+            RunCliOverrides {
+                allocator_trim_enabled: Some(false),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!cli_off.allocator_trim_enabled);
+        assert!(!cli_off.storage_config().allocator_trim_enabled);
+
+        let cli_on = resolve_toml(
+            "",
+            RunCliOverrides {
+                allocator_trim_enabled: Some(true),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(cli_on.allocator_trim_enabled);
+        assert!(cli_on.storage_config().allocator_trim_enabled);
     }
 
     /// PRR-074: `--delete-state-history` is the only SHiP wipe and is command line only;

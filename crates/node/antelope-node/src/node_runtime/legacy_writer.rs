@@ -842,7 +842,6 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     sender_left,
                     reply,
                 } => {
-                    self.telemetry.record_tx_intake_activity();
                     let _ = reply.send(handle_push_trx_in_writer(
                         self,
                         packed_trx,
@@ -917,6 +916,10 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
 
     fn trx_pool(&mut self) -> &mut PendingTrxPool {
         &mut self.mempool
+    }
+
+    fn record_tx_intake_activity(&self) {
+        self.telemetry.record_tx_intake_activity();
     }
 
     fn keeps_speculative_writes(&self) -> bool {

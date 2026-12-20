@@ -862,7 +862,6 @@ impl PendingTrxPool {
         });
         if removed > 0 {
             self.eviction_epoch = self.eviction_epoch.saturating_add(1);
-            self.maybe_shrink_by_id();
         }
         removed
     }
@@ -976,12 +975,19 @@ impl PendingTrxPool {
         if removed {
             self.eviction_epoch = self.eviction_epoch.saturating_add(1);
         }
-        self.maybe_shrink_by_id();
+        if trx_ids.is_empty() {
+            self.maybe_shrink_by_id();
+        } else if trx_ids.len() > MEMPOOL_SHRINK_STEADY_FLOOR
+            || self.by_id.len().saturating_mul(8) > self.by_id.capacity()
+        {
+            self.quiet_shrink_ticks = 0;
+        }
     }
 
     /// Shrinks an oversized `by_id` hash table back toward [`MEMPOOL_SHRINK_STEADY_FLOOR`] only
-    /// after [`MEMPOOL_SHRINK_QUIET_TICKS`] consecutive quiet ticks where occupancy remained empty
-    /// or far below capacity (`len * 8 <= capacity`), avoiding per-block reallocation churn.
+    /// after [`MEMPOOL_SHRINK_QUIET_TICKS`] consecutive empty-block `mark_included(&[])` ticks
+    /// where occupancy remained empty or far below capacity (`len * 8 <= capacity`), avoiding
+    /// per-block reallocation churn.
     fn maybe_shrink_by_id(&mut self) {
         let cap = self.by_id.capacity();
         let len = self.by_id.len();
@@ -1013,7 +1019,6 @@ impl PendingTrxPool {
         }
         if removed > 0 {
             self.eviction_epoch = self.eviction_epoch.saturating_add(1);
-            self.maybe_shrink_by_id();
         }
         removed
     }
@@ -4156,12 +4161,27 @@ pub(crate) mod tests {
         let peak_bytes = pool.by_id_allocated_bytes();
         assert!(peak_cap > MEMPOOL_SHRINK_HIGH_WATER);
 
-        // Drain via block inclusion (1 quiet tick -> must NOT shrink yet).
+        // Drain via block inclusion (non-empty block -> must NOT tick quiet dwell or shrink).
         pool.mark_included(&burst_ids);
         assert!(pool.is_empty());
         assert_eq!(pool.total_bytes(), 0);
         assert_eq!(pool.by_id_shrink_count, 0);
         assert!(pool.by_id_capacity() > peak_cap / 2);
+
+        // Repeated `prune_expired` and `evict_permanent` calls must NOT tick quiet dwell either.
+        for step in 0u32..(MEMPOOL_SHRINK_QUIET_TICKS * 2) {
+            let id = pool
+                .insert(mk_dummy_packed_tx_u32(200 + step, 70_000 + step), 100)
+                .unwrap()
+                .expect("queued");
+            if step % 2 == 0 {
+                assert_eq!(pool.evict_permanent(&[id]), 1);
+            } else {
+                assert_eq!(pool.prune_expired(200 + step), 1);
+            }
+        }
+        assert_eq!(pool.by_id_shrink_count, 0);
+        assert!(pool.by_id_capacity() > MEMPOOL_SHRINK_HIGH_WATER);
         let epoch_after_drain = pool.eviction_epoch();
 
         // 2. Adversarial alternating burst/quiet pattern must NOT trigger per-block shrink churn,

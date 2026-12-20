@@ -2721,6 +2721,29 @@ async fn light_proof_cache_blocks_zero_disables_cache_and_answers_cleanly_over_h
         ..NodeStorageConfig::default()
     };
 
+    // Startup must refuse enabling `[light_webtransport]` when `light_proof_cache_blocks = 0`.
+    {
+        let mut wt_producer_cfg = producer_cfg.clone();
+        wt_producer_cfg.light_webtransport =
+            Some(antelope_node::light_webtransport::LightWebTransportConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                certificate: None,
+                private_key: None,
+                public_url: Some("https://127.0.0.1:4433/v1/chain/light_stream".into()),
+            });
+        let err = NodeRuntime::start_with_producer_and_storage(
+            cfg.clone(),
+            wt_producer_cfg,
+            storage_cfg.clone(),
+        )
+        .await
+        .err()
+        .expect("light_webtransport + light_proof_cache_blocks=0 must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("light_webtransport"), "{msg}");
+        assert!(msg.contains("light_proof_cache_blocks"), "{msg}");
+    }
+
     let handle = NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg)
         .await
         .expect("start NodeRuntime with light_proof_cache_blocks = 0");
@@ -2759,15 +2782,56 @@ async fn light_proof_cache_blocks_zero_disables_cache_and_answers_cleanly_over_h
         .expect("get_block_header");
     assert_eq!(hdr_resp.status(), 200);
 
-    // Light-proof endpoints answer with clean defined JSON errors (HTTP 400) and never panic.
+    // Light-stream and light-proof routes must NOT be advertised when the cache is disabled.
+    let supported_resp = http
+        .get(format!("{base_url}/v1/node/get_supported_apis"))
+        .send()
+        .await
+        .expect("get_supported_apis");
+    assert_eq!(supported_resp.status(), 200);
+    let supported_json: Value = supported_resp.json().await.expect("decode supported apis");
+    let apis = supported_json["apis"].as_array().expect("apis array");
+    for omitted in [
+        "/v1/chain/get_light_stream_info",
+        "/v1/chain/get_light_bootstrap",
+        "/v1/chain/get_action_proof",
+    ] {
+        assert!(
+            !apis.iter().any(|v| v == omitted),
+            "expected {omitted} to be omitted when light_proof_cache_blocks = 0"
+        );
+    }
+
+    // Light stream discovery and WebSocket subscription must both be refused cleanly.
+    let stream_info = http
+        .get(format!("{base_url}/v1/chain/get_light_stream_info"))
+        .send()
+        .await
+        .expect("get_light_stream_info");
+    assert_eq!(stream_info.status(), 404);
+
+    let ws_refused = http
+        .get(format!("{base_url}/v1/chain/light_stream"))
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .expect("light_stream WS refusal");
+    assert_eq!(ws_refused.status(), 404);
+
+    // Light-proof endpoints return a distinct `unsupported_feature` error (`3100008`, HTTP 500)
+    // rather than `unknown_block_exception`, and never panic.
     let bs_get = http
         .get(format!("{base_url}/v1/chain/get_light_bootstrap"))
         .send()
         .await
         .expect("GET get_light_bootstrap");
-    assert_eq!(bs_get.status(), 400);
+    assert_eq!(bs_get.status(), 500);
     let bs_get_json: Value = bs_get.json().await.expect("decode GET bootstrap error");
-    assert_eq!(bs_get_json["error"]["name"], "unknown_block_exception");
+    assert_eq!(bs_get_json["error"]["name"], "unsupported_feature");
+    assert_eq!(bs_get_json["error"]["code"], 3_100_008);
     assert!(
         bs_get_json["error"]["details"][0]["message"]
             .as_str()
@@ -2781,9 +2845,10 @@ async fn light_proof_cache_blocks_zero_disables_cache_and_answers_cleanly_over_h
         .send()
         .await
         .expect("POST get_light_bootstrap");
-    assert_eq!(bs_post.status(), 400);
+    assert_eq!(bs_post.status(), 500);
     let bs_post_json: Value = bs_post.json().await.expect("decode POST bootstrap error");
-    assert_eq!(bs_post_json["error"]["name"], "unknown_block_exception");
+    assert_eq!(bs_post_json["error"]["name"], "unsupported_feature");
+    assert_eq!(bs_post_json["error"]["code"], 3_100_008);
 
     let ap_post = http
         .post(format!("{base_url}/v1/chain/get_action_proof"))
@@ -2791,12 +2856,13 @@ async fn light_proof_cache_blocks_zero_disables_cache_and_answers_cleanly_over_h
         .send()
         .await
         .expect("POST get_action_proof");
-    assert_eq!(ap_post.status(), 400);
+    assert_eq!(ap_post.status(), 500);
     let ap_post_json: Value = ap_post
         .json()
         .await
         .expect("decode POST action proof error");
-    assert_eq!(ap_post_json["error"]["name"], "unknown_block_exception");
+    assert_eq!(ap_post_json["error"]["name"], "unsupported_feature");
+    assert_eq!(ap_post_json["error"]["code"], 3_100_008);
     assert!(
         ap_post_json["error"]["details"][0]["message"]
             .as_str()

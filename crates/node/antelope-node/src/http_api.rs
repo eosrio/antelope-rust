@@ -1789,6 +1789,13 @@ pub trait ChainApiService: Send + Sync + 'static {
         false
     }
 
+    /// Whether the in-memory Savanna light-client proof cache is enabled (`light_proof_cache_blocks > 0`).
+    /// When `false`, `/v1/chain/get_light_bootstrap` and `/v1/chain/get_action_proof` are omitted
+    /// from `/v1/node/get_supported_apis` and return `unsupported_feature`.
+    fn supports_light_proofs(&self) -> bool {
+        true
+    }
+
     /// Current finalized height and notifications after subsequent finalized headers are readable.
     fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
         None
@@ -3831,7 +3838,11 @@ pub(crate) fn dispatch_core_chain_route(
         CoreChainRoute::GetInfo => handle_get_info(config, service).map(|v| (200, v)),
         CoreChainRoute::NodeGetSupportedApis => Ok((
             200,
-            handle_get_supported_apis(config, service.supports_light_stream()),
+            handle_get_supported_apis(
+                config,
+                service.supports_light_stream(),
+                service.supports_light_proofs(),
+            ),
         )),
         CoreChainRoute::GetBlock => handle_get_block(config, service, body, false, cancel),
         CoreChainRoute::GetRawBlock => handle_get_block(config, service, body, true, cancel),
@@ -4113,11 +4124,20 @@ fn handle_get_info(
     Ok(Value::Object(obj))
 }
 
-fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool) -> Value {
+fn handle_get_supported_apis(
+    config: &HttpApiConfig,
+    supports_light_stream: bool,
+    supports_light_proofs: bool,
+) -> Value {
     // The registry's base listing is kept strictly sorted (unit-tested) for the `binary_search`.
     let mut apis: Vec<&str> = config.route_registry.base_supported_apis().to_vec();
     if !supports_light_stream {
         apis.retain(|&api| api != LIGHT_STREAM_INFO_PATH);
+    }
+    if !supports_light_proofs {
+        apis.retain(|&api| {
+            api != "/v1/chain/get_light_bootstrap" && api != "/v1/chain/get_action_proof"
+        });
     }
     if config.enable_account_queries {
         const ACCOUNT_QUERIES_API: &str = "/v1/chain/get_accounts_by_authorizers";
@@ -9161,7 +9181,7 @@ mod tests {
     }
 
     fn supported_apis(cfg: &HttpApiConfig) -> Vec<String> {
-        handle_get_supported_apis(cfg, true)["apis"]
+        handle_get_supported_apis(cfg, true, true)["apis"]
             .as_array()
             .expect("apis array")
             .iter()
@@ -11011,7 +11031,11 @@ mod prr012_prr045_request_context_tests {
             dispatch_http_request(&cfg, &svc, "GET", "/v1/chain/compute_transaction", b"{}");
         assert_eq!(status, 405);
 
-        let apis = handle_get_supported_apis(&cfg, svc.supports_light_stream());
+        let apis = handle_get_supported_apis(
+            &cfg,
+            svc.supports_light_stream(),
+            svc.supports_light_proofs(),
+        );
         assert!(
             apis["apis"]
                 .as_array()
@@ -11421,7 +11445,7 @@ mod prr012_prr045_request_context_tests {
         cfg.enable_producer_api = true;
 
         // Supported APIs include all 5 new endpoints.
-        let apis = handle_get_supported_apis(&cfg, false);
+        let apis = handle_get_supported_apis(&cfg, false, true);
         let list = apis["apis"].as_array().unwrap();
         for ep in [
             "/v1/producer/get_whitelist_blacklist",

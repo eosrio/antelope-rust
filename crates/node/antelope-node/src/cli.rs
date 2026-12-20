@@ -1814,6 +1814,11 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "BLOCKS")]
     pub light_proof_cache_blocks: Option<usize>,
 
+    /// Opt-in off-writer Linux/glibc `malloc_trim(0)` maintenance task after 60s post-burst quiet
+    /// dwell (default: false; off by default on producers).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub allocator_trim_enabled: Option<bool>,
+
     /// Operator log format (`compact`, `json`, or `spring`; default: `compact`).
     #[arg(long, value_name = "FORMAT")]
     pub log_format: Option<LogFormat>,
@@ -2034,6 +2039,7 @@ impl RunNodeArgs {
             http_max_scanned_rows: self.http_max_scanned_rows,
             http_read_mode: self.http_read_mode,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            allocator_trim_enabled: self.allocator_trim_enabled,
             log_format: self.log_format,
             log_filter: self.log_filter,
             log_file: self.log_file,
@@ -2191,6 +2197,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
             .field("log_file", &self.log_file)

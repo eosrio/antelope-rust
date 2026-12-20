@@ -1621,7 +1621,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 }
             }
             self.clear_tombstone_skips();
-            self.clear_block_transient_buffers(peak_dirty, false);
+            self.clear_block_transient_buffers(peak_dirty, false, false);
             return Ok(());
         }
         self.block_peak_undo_journal_len = self
@@ -1722,9 +1722,18 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Clears all per-block dirty/undo tracking buffers and applies hysteresis-guarded shrinking
     /// when transient buffers have remained below their steady-state floor for
-    /// [`TRANSIENT_SHRINK_QUIET_BLOCKS`] consecutive quiet blocks (or immediately on full state
-    /// reset/flush).
-    fn clear_block_transient_buffers(&mut self, peak_dirty_len: usize, immediate_shrink: bool) {
+    /// [`TRANSIENT_SHRINK_QUIET_BLOCKS`] consecutive quiet **committed blocks** (`tick_hysteresis
+    /// == true`), or immediately on full state reset/flush (`immediate_shrink == true`).
+    ///
+    /// Speculative rollbacks and failed block commits pass `tick_hysteresis = false` so repeated
+    /// speculative transactions in `head` mode can never advance the quiet-block counter or induce
+    /// shrink/regrow churn within a single block; a busy rollback still resets the quiet counter.
+    fn clear_block_transient_buffers(
+        &mut self,
+        peak_dirty_len: usize,
+        tick_hysteresis: bool,
+        immediate_shrink: bool,
+    ) {
         let peak_undo = self
             .block_peak_undo_journal_len
             .max(self.undo_journal.len());
@@ -1757,7 +1766,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             self.undo_journal_quiet_blocks = 0;
         } else if peak_undo > UNDO_JOURNAL_SHRINK_FLOOR {
             self.undo_journal_quiet_blocks = 0;
-        } else {
+        } else if tick_hysteresis {
             self.undo_journal_quiet_blocks = self.undo_journal_quiet_blocks.saturating_add(1);
             if self.undo_journal_quiet_blocks >= TRANSIENT_SHRINK_QUIET_BLOCKS {
                 self.undo_journal.shrink_to(UNDO_JOURNAL_SHRINK_FLOOR);
@@ -1774,7 +1783,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             self.dirty_quiet_blocks = 0;
         } else if peak_dirty > DIRTY_ENTRIES_SHRINK_FLOOR {
             self.dirty_quiet_blocks = 0;
-        } else {
+        } else if tick_hysteresis {
             self.dirty_quiet_blocks = self.dirty_quiet_blocks.saturating_add(1);
             if self.dirty_quiet_blocks >= TRANSIENT_SHRINK_QUIET_BLOCKS {
                 self.shrink_oversized_dirty_buffers();
@@ -1981,7 +1990,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                 }
                 self.clear_tombstone_skips();
-                self.clear_block_transient_buffers(peak_dirty, false);
+                self.clear_block_transient_buffers(peak_dirty, false, false);
             }
             // When called from `BlockSession`, `undo_frames` (depth 1) remains intact so
             // `BlockSession::drop` atomically rolls back every mutation in reverse order!
@@ -2007,7 +2016,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             let _ = self.undo_frames.pop();
         }
         let peak_dirty = self.dirty_entries.len();
-        self.clear_block_transient_buffers(peak_dirty, false);
+        self.clear_block_transient_buffers(peak_dirty, true, false);
 
         let write_set = BlockWriteSet {
             block_num,
@@ -3497,7 +3506,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.peak_live_overlay_bytes = 0;
         self.undo_frames.clear();
         self.speculative_block_open = false;
-        self.clear_block_transient_buffers(0, true);
+        self.clear_block_transient_buffers(0, false, true);
         self.reversible.clear()?;
         self.committed_lib = 0;
         self.lib_commits_since_sync = 0;
@@ -3555,7 +3564,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.clear_tombstone_skips();
         self.live_overlay_tombstones = [0usize; NUM_STORAGE_SLOTS];
         self.live_overlay_bytes = 0;
-        self.clear_block_transient_buffers(0, true);
+        self.clear_block_transient_buffers(0, false, true);
         Ok(count)
     }
 
@@ -9386,5 +9395,66 @@ mod tests {
                 .unwrap(),
             Some(burst_keys.to_le_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn speculative_rollbacks_never_tick_quiet_shrink_counter() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+
+        // 1. Expand all transient buffers past high-water in block 1.
+        {
+            let mut blk = state.open_block_session().unwrap();
+            let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+            for k in 1..=8_400u64 {
+                tx.put(
+                    ChainbaseTable::Account,
+                    &encode_u64_key(k),
+                    &k.to_le_bytes(),
+                )
+                .unwrap();
+            }
+            tx.squash().unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+        let peak_journal_cap = state.undo_journal_capacity();
+        let peak_dirty_cap = state.dirty_entries_capacity();
+        let peak_index_cap = state.dirty_index_total_capacity();
+        assert!(peak_journal_cap > UNDO_JOURNAL_SHRINK_HIGH_WATER);
+        assert!(peak_dirty_cap > DIRTY_ENTRIES_SHRINK_HIGH_WATER);
+        assert!(peak_index_cap > DIRTY_INDEX_SHRINK_HIGH_WATER);
+
+        // 2. Drive 32 consecutive speculative root-block rollbacks (as in `head`-mode HTTP/P2P
+        //    push_transaction, compute_transaction, or send_read_only_transaction). These must
+        //    NEVER advance the quiet-block counter or shrink buffers mid-block.
+        for i in 0u64..(u64::from(TRANSIENT_SHRINK_QUIET_BLOCKS) * 2) {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(1),
+                &i.to_le_bytes(),
+            )
+            .unwrap();
+            drop(blk);
+            assert_eq!(state.undo_journal_capacity(), peak_journal_cap);
+            assert_eq!(state.dirty_entries_capacity(), peak_dirty_cap);
+            assert_eq!(state.dirty_index_total_capacity(), peak_index_cap);
+        }
+
+        // 3. Only actual quiet committed blocks advance the dwell counter and shrink buffers.
+        for step in 0..TRANSIENT_SHRINK_QUIET_BLOCKS {
+            let bn = 2 + step;
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"committed")
+                .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+            if step + 1 < TRANSIENT_SHRINK_QUIET_BLOCKS {
+                assert_eq!(state.undo_journal_capacity(), peak_journal_cap);
+                assert_eq!(state.dirty_entries_capacity(), peak_dirty_cap);
+            }
+        }
+        assert_eq!(state.undo_journal_capacity(), UNDO_JOURNAL_SHRINK_FLOOR);
+        assert_eq!(state.dirty_entries_capacity(), DIRTY_ENTRIES_SHRINK_FLOOR);
+        assert!(state.dirty_index_total_capacity() <= DIRTY_INDEX_SHRINK_HIGH_WATER);
     }
 }

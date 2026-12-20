@@ -40,6 +40,8 @@ timeout_secs = 30
 contracts_console = false
 # Enable opt-in Layer-2 rolling SHA-256 finalized state commitments at LIB (default: false):
 # state_commitment_hook = false
+# Opt-in off-writer Linux/glibc `malloc_trim(0)` after 60s post-burst quiet dwell (>= 60s cadence; off by default):
+# allocator_trim_enabled = false
 # Reversible-block WAL spillover (always active so finality stalls never halt validation):
 # reversible_wal_dir = "data/node-run/reversible-wal"
 # reversible_max_in_memory_blocks = 3600    # Hot reversible blocks in RAM before spilling (>= 1)
