@@ -1191,6 +1191,34 @@ async fn issue9_four_new_spring_chain_endpoints_and_supported_apis() {
     );
     assert_eq!(paged["more"], 10);
 
+    // FC string and numeric flags select the same rows and continuation as native booleans.
+    for (endpoint, params, expected) in [
+        (
+            "get_table_by_scope",
+            json!({ "code": "eosio.token", "table": "accounts", "reverse": "true" }),
+            filtered,
+        ),
+        (
+            "get_activated_protocol_features",
+            json!({
+                "lower_bound": 10, "upper_bound": 30, "limit": 1,
+                "search_by_block_num": 1, "reverse": -0.5
+            }),
+            paged,
+        ),
+    ] {
+        let response: Value = client
+            .post(format!("{base}/v1/chain/{endpoint}"))
+            .json(&params)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response, expected, "{endpoint}: {params}");
+    }
+
     srv.wait_stopped().await.unwrap();
 }
 

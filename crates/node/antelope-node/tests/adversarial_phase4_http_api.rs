@@ -799,6 +799,22 @@ async fn http_api_spring_endpoints_real_golden_block_state_and_abieos_roundtrip(
     assert_eq!(page2["rows"].as_array().unwrap().len(), 3);
     assert_eq!(page2["more"], false);
 
+    // Non-boolean FC flags must affect both the database walk and the response shape.
+    let reverse: Value = client
+        .post(format!("{base}/v1/chain/get_table_rows"))
+        .json(&json!({
+            "code": "eosio.token", "scope": "pagetest", "table": "accounts",
+            "json": "true", "reverse": -1, "show_payer": 1, "limit": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reverse["rows"][0]["payer"], "eosio");
+    assert_eq!(reverse["rows"][0]["data"]["balance"], "5.0000 E");
+
     // Row limit cap check (`limit: 999_999` MUST be clamped safely without error!)
     let capped: Value = client
         .post(format!("{base}/v1/chain/get_table_rows"))
