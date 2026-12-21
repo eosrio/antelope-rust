@@ -81,6 +81,7 @@ pub fn try_wire_pubkey_to_state(pk: &WirePublicKey) -> Option<StatePublicKey> {
         }
         WirePublicKey::Em(_)
         | WirePublicKey::Ed(_)
+        | WirePublicKey::Tr(_)
         | WirePublicKey::MlDsa(_)
         | WirePublicKey::MlDsa65(_)
         | WirePublicKey::FnDsa512(_)

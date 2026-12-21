@@ -3011,7 +3011,7 @@ fn format_scope(scope_raw: u64) -> String {
 /// into [`WirePublicKey`] via `rs_abieos::AbiHandle::builtin_only()`.
 pub(crate) fn parse_wire_public_key(s: &str) -> Result<WirePublicKey> {
     let trimmed = s.trim();
-    // Alcor `EM` / `ED` keys in alcor-chain's Spring form (see `antelope_crypto::alcor_strings`).
+    // `EM` / `ED` / `TR` wallet keys in their Spring string form (see `antelope_crypto::alcor_strings`).
     if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
         let key = antelope_crypto::alcor_strings::parse_em_public_key_body(body)
             .map_err(|e| anyhow!("invalid PUB_EM key: {e}"))?;
@@ -3021,6 +3021,11 @@ pub(crate) fn parse_wire_public_key(s: &str) -> Result<WirePublicKey> {
         let key = antelope_crypto::alcor_strings::parse_ed_body(body, "ED public key")
             .map_err(|e| anyhow!("invalid PUB_ED key: {e}"))?;
         return Ok(WirePublicKey::Ed(key));
+    }
+    if let Some(body) = trimmed.strip_prefix("PUB_TR_") {
+        let key = antelope_crypto::alcor_strings::parse_em_public_key_body(body)
+            .map_err(|e| anyhow!("invalid PUB_TR key: {e}"))?;
+        return Ok(WirePublicKey::Tr(key));
     }
     let quoted = serde_json::to_string(trimmed)?;
     let mut handle = AbiHandle::builtin_only();
@@ -3053,6 +3058,10 @@ pub(crate) fn format_wire_public_key(key: &WirePublicKey) -> Result<String> {
         WirePublicKey::Ed(bytes) => Ok(format!(
             "PUB_ED_{}",
             antelope_crypto::alcor_strings::ed_body(bytes)
+        )),
+        WirePublicKey::Tr(bytes) => Ok(format!(
+            "PUB_TR_{}",
+            antelope_crypto::alcor_strings::em_public_key_body(bytes)
         )),
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())

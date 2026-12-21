@@ -14335,6 +14335,7 @@ fn all_classical_recoverable_signatures(packed: &PackedTransaction) -> bool {
                 | antelope_primitives::WireSignature::WebAuthn(_)
                 | antelope_primitives::WireSignature::Em(_)
                 | antelope_primitives::WireSignature::Ed(_)
+                | antelope_primitives::WireSignature::Tr(_)
         )
     })
 }

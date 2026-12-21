@@ -244,6 +244,17 @@ pub trait HostBackend {
         3
     }
 
+    /// Returns `true` when a key or signature with wire variant `tag` may appear in a key or
+    /// signature a contract passes to the host (`recover_key`, `assert_recover_key`, the
+    /// authorization checks, `set_proposed_producers`).
+    ///
+    /// Defaults to Spring's rule, `tag < num_supported_key_types()`. A chain whose spec enables
+    /// key types with sparse tags (`TR` is tag `10`, past the post-quantum `5..=9`) also
+    /// requires the spec to name the type, so enabling one never enables the tags below it.
+    fn is_key_type_enabled(&self, tag: u32) -> bool {
+        tag < self.num_supported_key_types()
+    }
+
     /// Returns `true` when Modern Execution Profile `(0, 1)` cross-chain cryptographic
     /// verification intrinsics ([`ActivationGate::ModernCryptoV1`]: `ed25519_verify`,
     /// `schnorr_bip340_verify`, `p256_verify`) are active for the current action.

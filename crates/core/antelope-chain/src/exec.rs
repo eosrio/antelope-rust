@@ -7213,12 +7213,12 @@ pub fn verify_block_body_integrity(block: &SignedBlock) -> Result<(), ChainError
     Ok(())
 }
 
-/// Rejects wallet-only fork key types (`EM` / `ED`) as block-signing signatures
+/// Rejects wallet-only fork key types (`EM` / `ED` / `TR`) as block-signing signatures
 /// (`alcor-chain/libraries/chain/include/eosio/chain/key_types.hpp:is_block_signing_key_type`).
 fn reject_wallet_block_signatures(block_num: u32, block: &SignedBlock) -> Result<(), ChainError> {
     if matches!(
         block.signed_header.producer_signature,
-        WireSignature::Em(_) | WireSignature::Ed(_)
+        WireSignature::Em(_) | WireSignature::Ed(_) | WireSignature::Tr(_)
     ) {
         return Err(ChainError::ValidationFailed {
             block_num,
@@ -7233,7 +7233,10 @@ fn reject_wallet_block_signatures(block_num: u32, block: &SignedBlock) -> Result
             BlockExtension::from_extension(ext)
         {
             for sig in &addl.signatures {
-                if matches!(sig, WireSignature::Em(_) | WireSignature::Ed(_)) {
+                if matches!(
+                    sig,
+                    WireSignature::Em(_) | WireSignature::Ed(_) | WireSignature::Tr(_)
+                ) {
                     return Err(ChainError::ValidationFailed {
                         block_num,
                         reason: format!(
@@ -7419,6 +7422,8 @@ struct BlockExecEnv<'a> {
     cached_whitelisted_intrinsics: std::cell::RefCell<Option<Vec<String>>>,
     auth_cache: crate::host_adapter::BlockAuthCache,
     cached_num_supported_key_types: std::cell::Cell<Option<u32>>,
+    /// [`spec_key_types_mask`] of `spec`, computed once per block.
+    spec_key_types_mask: u16,
     cached_tapos: std::cell::RefCell<[(u16, Checksum256); 4]>,
     cached_tapos_len: std::cell::Cell<u8>,
     iter_cache_pool: std::cell::RefCell<Vec<ActionIteratorCaches>>,
@@ -7538,6 +7543,7 @@ impl<'a> BlockExecEnv<'a> {
             cached_whitelisted_intrinsics: std::cell::RefCell::new(None),
             auth_cache: crate::host_adapter::BlockAuthCache::new(),
             cached_num_supported_key_types: std::cell::Cell::new(None),
+            spec_key_types_mask: spec_key_types_mask(spec),
             cached_tapos: std::cell::RefCell::new([(0, Checksum256::ZERO); 4]),
             cached_tapos_len: std::cell::Cell::new(0),
             iter_cache_pool: std::cell::RefCell::new(Vec::with_capacity(4)),
@@ -10544,6 +10550,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             .map(std::cell::Cell::get),
     )
     .with_custom_intrinsics(&env.spec.extensions.custom_intrinsics)
+    .with_spec_key_types_mask(env.spec_key_types_mask)
     .with_bls_count_size_check(env.spec.extensions.bls_count_size_check)
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)

@@ -64,6 +64,7 @@ const KEY_TYPE_LMS: u16 = 1 << 6;
 const KEY_TYPE_MLDSA65: u16 = 1 << 7;
 const KEY_TYPE_FNDSA512: u16 = 1 << 8;
 const KEY_TYPE_FNDSA1024: u16 = 1 << 9;
+const KEY_TYPE_TR: u16 = 1 << 10;
 
 /// Captures the exact set of transaction signature key types permitted by `spec`.
 #[inline]
@@ -98,6 +99,9 @@ pub(crate) fn spec_key_types_mask(spec: &ChainSpec) -> u16 {
     }
     if spec.supports_key_type("FNDSA1024") {
         mask |= KEY_TYPE_FNDSA1024;
+    }
+    if spec.supports_key_type("TR") {
+        mask |= KEY_TYPE_TR;
     }
     mask
 }

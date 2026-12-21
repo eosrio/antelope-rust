@@ -659,6 +659,12 @@ pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature> {
             "ED signature",
         )?));
     }
+    // Tron `TR` signatures use the `EM` form: `SIG_TR_0x<hex of r || s || v>`.
+    if let Some(body) = s.strip_prefix("SIG_TR_") {
+        return Ok(WireSignature::Tr(alcor_strings::parse_em_signature_body(
+            body,
+        )?));
+    }
     bail!("unsupported Antelope signature prefix in '{s}'")
 }
 

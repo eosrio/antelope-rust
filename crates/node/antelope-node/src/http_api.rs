@@ -7803,6 +7803,10 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
             alcor_strings::em_public_key_body(bytes)
         )),
         WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", alcor_strings::ed_body(bytes))),
+        WirePublicKey::Tr(bytes) => Ok(format!(
+            "PUB_TR_{}",
+            alcor_strings::em_public_key_body(bytes)
+        )),
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
         }
@@ -7826,7 +7830,7 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
 pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
     let key_err = |msg: String| ApiError::Spring(SpringRpcError::PublicKeyTypeException(msg));
     let trimmed = s.trim();
-    // Alcor `EM` / `ED` keys in alcor-chain's Spring form (see `antelope_crypto::alcor_strings`).
+    // `EM` / `ED` / `TR` wallet keys in their Spring string form (see `antelope_crypto::alcor_strings`).
     if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
         let key = alcor_strings::parse_em_public_key_body(body)
             .map_err(|e| key_err(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
@@ -7836,6 +7840,11 @@ pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
         let key = alcor_strings::parse_ed_body(body, "ED public key")
             .map_err(|e| key_err(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
         return Ok(WirePublicKey::Ed(key));
+    }
+    if let Some(body) = trimmed.strip_prefix("PUB_TR_") {
+        let key = alcor_strings::parse_em_public_key_body(body)
+            .map_err(|e| key_err(format!("invalid PUB_TR key '{trimmed}': {e}")))?;
+        return Ok(WirePublicKey::Tr(key));
     }
 
     let quoted = serde_json::to_string(trimmed)
@@ -7871,6 +7880,10 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
             alcor_strings::em_signature_body(bytes)
         )),
         WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", alcor_strings::ed_body(bytes))),
+        WireSignature::Tr(bytes) => Ok(format!(
+            "SIG_TR_{}",
+            alcor_strings::em_signature_body(bytes)
+        )),
         WireSignature::MlDsa { sig, .. } => {
             Ok(antelope_crypto::MlDsaSignature::from_bytes(**sig).to_sig_string())
         }
@@ -7896,6 +7909,28 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tron_key_and_signature_strings_round_trip() {
+        let compressed: [u8; 33] =
+            hex::decode("038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let key = WirePublicKey::Tr(compressed);
+        let text = format_wire_public_key(&key).unwrap();
+        assert!(text.starts_with("PUB_TR_04"), "{text}");
+        assert_eq!(parse_wire_public_key(&text).unwrap(), key);
+        assert!(parse_wire_public_key(&format!("PUB_TR_04{}", "ff".repeat(64))).is_err());
+
+        let sig = WireSignature::Tr([0x07; 65]);
+        let sig_text = format_wire_signature(&sig).unwrap();
+        assert_eq!(sig_text, format!("SIG_TR_0x{}", "07".repeat(65)));
+        assert_eq!(
+            crate::rpc::parse_antelope_signature_str(&sig_text).unwrap(),
+            sig
+        );
+    }
 
     /// A contract that is not compiled yet says nothing about the transaction, so the
     /// client must get the retryable deadline error and not an action failure.

@@ -5,7 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+
+- `TR` key type for Tron wallets (TronLink `signMessageV2`): accounts can hold `PUB_TR_` keys and sign transactions with `SIG_TR_` signatures on chains that name `TR` in `[extensions].key_types`. No shipped spec names it. See [`docs/tron-keys.md`](docs/tron-keys.md).
+
 ### Changed
+
+- Host functions that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) now require the chain spec to name a key type, as well as its tag being below `num_supported_key_types`. On `specs/pq-devnet.toml` they now refuse `EM` and `ED` keys, which its spec does not name.
 
 - HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.
 - `POST /v1/producer/update_runtime_options` now converts Spring fields to 32 bits before validation. Use in-range integers: for example, `max_transaction_time: 4294967295` now means unlimited. An empty body or `{}` returns HTTP `400` instead of succeeding without changes.

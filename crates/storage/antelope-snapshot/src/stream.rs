@@ -34,7 +34,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// with raw non-UTF-8 `rpid: Vec<u8>`) and Alcor fork (`EM`/`ED`) public keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotKeyWeight {
-    /// Decoded lossless wire public key (`K1`, `R1`, `WebAuthn`, `Em`, or `Ed`).
+    /// Decoded lossless wire public key (`K1`, `R1`, `WebAuthn`, `Em`, `Ed`, or `Tr`).
     pub key: WirePublicKey,
     /// Authority key weight.
     pub weight: u16,
@@ -978,6 +978,7 @@ impl SectionStream<'_, '_> {
             }
             3 => Ok(WirePublicKey::Em(self.read_array::<33>("public_key.em")?)),
             4 => Ok(WirePublicKey::Ed(self.read_array::<32>("public_key.ed")?)),
+            10 => Ok(WirePublicKey::Tr(self.read_array::<33>("public_key.tr")?)),
             other => Err(SnapshotError::MalformedSection {
                 section: self.section_name.to_owned(),
                 detail: format!("unknown public_key variant {other}"),

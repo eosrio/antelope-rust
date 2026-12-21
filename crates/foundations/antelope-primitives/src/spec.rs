@@ -294,7 +294,7 @@ pub struct ForkExtensions {
     /// Block, transport and execution dialect selected before parsing input (defaults to `"spring"`).
     #[serde(default, skip_serializing_if = "ProtocolProfile::is_spring")]
     pub profile: ProtocolProfile,
-    /// Supported key types in variant order (e.g. `["K1", "R1", "WA", "BLS"]` or with `"EM"`, `"ED"`).
+    /// Supported key types in variant order (e.g. `["K1", "R1", "WA", "BLS"]` or with `"EM"`, `"ED"`, `"TR"`).
     #[serde(default)]
     pub key_types: Vec<String>,
     /// Optional non-standard genesis/fork host intrinsics (e.g. `verify_rsa_sha256_sig`).
@@ -324,6 +324,7 @@ fn canonical_key_type_alias(key_type: &str) -> Option<&'static str> {
         "FNDSA512" | "FN-DSA-512" | "FALCON512" | "FALCON-512" => Some("FNDSA512"),
         "FNDSA1024" | "FN-DSA-1024" | "FALCON1024" | "FALCON-1024" => Some("FNDSA1024"),
         "LMS" | "HSS" => Some("LMS"),
+        "TR" | "TRON" => Some("TR"),
         _ => None,
     }
 }

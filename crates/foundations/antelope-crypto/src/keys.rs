@@ -11,7 +11,8 @@ use thiserror::Error;
 use crate::bls::{bls_validate_public_key, bls_verify, bls_verify_aggregate};
 use crate::ecdsa::{
     ED_WIRE_SIGNATURE_LEN, ED25519_SIGNATURE_LEN, recover_ed, recover_em, recover_k1, recover_r1,
-    recover_webauthn, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
+    recover_tr, recover_webauthn, verify_ed25519, verify_em, verify_k1, verify_r1, verify_tr,
+    verify_webauthn,
 };
 use crate::fndsa::{
     FnDsa512PublicKey, FnDsa1024PublicKey, fndsa512_verify_bytes, fndsa1024_verify_bytes,
@@ -93,6 +94,8 @@ pub enum KeyType {
     Em,
     /// Fork extension: Ed25519 key type (`ED`).
     Ed,
+    /// Fork extension: Tron/TronLink secp256k1 key type (`TR`, variant index 10).
+    Tr,
     /// CNSA 2.0 post-quantum FIPS 204 `ML-DSA-87` (`PUB_MLDSA_` / `SIG_MLDSA_`, variant index 5).
     MlDsa,
     /// CNSA 2.0 post-quantum RFC 8554 stateful `LMS` / `HSS` (`PUB_LMS_` / `SIG_LMS_`, variant index 6).
@@ -305,6 +308,8 @@ pub enum PublicKey {
     Em(Vec<u8>),
     /// Fork-extension Ed25519 key payload (32 bytes).
     Ed(Vec<u8>),
+    /// Fork-extension Tron secp256k1 key payload (33 bytes compressed).
+    Tr(Vec<u8>),
     /// CNSA 2.0 FIPS 204 `ML-DSA-87` public key (`2,592` bytes).
     MlDsa(MlDsaPublicKey),
     /// CNSA 2.0 RFC 8554 `LMS` public key (`56` bytes).
@@ -328,6 +333,7 @@ impl PublicKey {
             Self::Bls(_) => KeyType::Bls,
             Self::Em(_) => KeyType::Em,
             Self::Ed(_) => KeyType::Ed,
+            Self::Tr(_) => KeyType::Tr,
             Self::MlDsa(_) => KeyType::MlDsa,
             Self::Lms(_) => KeyType::Lms,
             Self::MlDsa65(_) => KeyType::MlDsa65,
@@ -347,6 +353,7 @@ impl TryFrom<&WirePublicKey> for PublicKey {
             WirePublicKey::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
             WirePublicKey::Em(bytes) => Ok(Self::Em(bytes.to_vec())),
             WirePublicKey::Ed(bytes) => Ok(Self::Ed(bytes.to_vec())),
+            WirePublicKey::Tr(bytes) => Ok(Self::Tr(bytes.to_vec())),
             WirePublicKey::MlDsa(bytes) => {
                 Ok(Self::MlDsa(MlDsaPublicKey::from_boxed(bytes.clone())))
             }
@@ -389,6 +396,8 @@ pub enum Signature {
     Em(Vec<u8>),
     /// Fork-extension Ed25519 signature payload (64 bytes or 96-byte wire `pk || sig`).
     Ed(Vec<u8>),
+    /// Fork-extension Tron signature payload (65-byte `r || s || v`).
+    Tr(Vec<u8>),
     /// CNSA 2.0 `ML-DSA-87` signature payload (`4,627` B raw or `4,659` B `key_hint || sig`).
     MlDsa(Vec<u8>),
     /// CNSA 2.0 `LMS` / 2-level `HSS` signature payload (raw or `key_hint || sig`).
@@ -412,6 +421,7 @@ impl Signature {
             Self::Bls(_) => KeyType::Bls,
             Self::Em(_) => KeyType::Em,
             Self::Ed(_) => KeyType::Ed,
+            Self::Tr(_) => KeyType::Tr,
             Self::MlDsa(_) => KeyType::MlDsa,
             Self::Lms(_) => KeyType::Lms,
             Self::MlDsa65(_) => KeyType::MlDsa65,
@@ -431,6 +441,7 @@ impl TryFrom<&WireSignature> for Signature {
             WireSignature::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
             WireSignature::Em(bytes) => Ok(Self::Em(bytes.to_vec())),
             WireSignature::Ed(bytes) => Ok(Self::Ed(bytes.to_vec())),
+            WireSignature::Tr(bytes) => Ok(Self::Tr(bytes.to_vec())),
             WireSignature::MlDsa { key_hint, sig } => {
                 let mut payload = Vec::with_capacity(key_hint.len() + sig.len());
                 payload.extend_from_slice(key_hint);
@@ -551,6 +562,7 @@ impl CryptoBackend for DefaultCryptoBackend {
             Signature::R1(bytes) => Ok(PublicKey::R1(recover_r1(digest, bytes)?.to_vec())),
             Signature::WebAuthn(bytes) => Ok(PublicKey::WebAuthn(recover_webauthn(digest, bytes)?)),
             Signature::Em(bytes) => Ok(PublicKey::Em(recover_em(digest, bytes)?.to_vec())),
+            Signature::Tr(bytes) => Ok(PublicKey::Tr(recover_tr(digest, bytes)?.to_vec())),
             Signature::Ed(bytes) => match bytes.len() {
                 ED_WIRE_SIGNATURE_LEN => Ok(PublicKey::Ed(recover_ed(digest, bytes)?.to_vec())),
                 ED25519_SIGNATURE_LEN => Err(CryptoError::UnsupportedKeyType(KeyType::Ed)),
@@ -591,6 +603,10 @@ impl CryptoBackend for DefaultCryptoBackend {
             (PublicKey::Em(pk), Signature::Em(sig)) => {
                 let digest = digest_from_slice(message)?;
                 verify_em(pk, &digest, sig)
+            }
+            (PublicKey::Tr(pk), Signature::Tr(sig)) => {
+                let digest = digest_from_slice(message)?;
+                verify_tr(pk, &digest, sig)
             }
             (PublicKey::Ed(pk), Signature::Ed(sig)) => {
                 if sig.len() == ED_WIRE_SIGNATURE_LEN && message.len() == 32 {

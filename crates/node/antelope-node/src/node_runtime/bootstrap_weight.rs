@@ -18,7 +18,8 @@ fn key_bytes(key: &WirePublicKey) -> usize {
         WirePublicKey::K1(_)
         | WirePublicKey::R1(_)
         | WirePublicKey::Em(_)
-        | WirePublicKey::Ed(_) => 0,
+        | WirePublicKey::Ed(_)
+        | WirePublicKey::Tr(_) => 0,
         WirePublicKey::WebAuthn(key) => key.rpid.capacity(),
         WirePublicKey::MlDsa(key) => key.len(),
         WirePublicKey::Lms(key) => key.len(),
