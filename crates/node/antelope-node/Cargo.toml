@@ -15,6 +15,7 @@ default = ["libzstd"]
 # Disable via `--no-default-features` to fall back to 100% pure-Rust `ruzstd`.
 libzstd = ["dep:zstd-safe", "dep:zstd-sys"]
 native-blst = ["antelope-finality/native-blst"]
+native-mldsa = ["antelope-crypto/native-mldsa"]
 
 [[bin]]
 name = "antelope-node"

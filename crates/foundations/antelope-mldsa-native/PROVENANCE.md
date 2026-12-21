@@ -1,0 +1,84 @@
+# Upstream Provenance: `pq-code-package/mldsa-native`
+
+This crate vendors the Linux Foundation Post-Quantum Cryptography Alliance (PQCA)
+`mldsa-native` C and x86-64 AVX2 assembly implementation directly, with **zero local
+modifications** to any upstream source, header, assembly, or license file.
+
+## Pinned Upstream Source
+
+| Field | Value |
+| --- | --- |
+| Repository | `https://github.com/pq-code-package/mldsa-native` |
+| Tag | `v2.1.0` |
+| Commit | `c9999d77599a9f0f0281ad745ad59a83f177b22c` |
+| `mldsa/` Git Tree (SHA-1) | `f332284ede1a3cd8da6cfdbda2e07f06cee136ba` |
+| `LICENSE` Git Blob (SHA-1) | `85aabdecaabae5367d7c88ed271af4eb9e7a4f9f` |
+| `LICENSE` SHA-256 | `22f7173776d0a36d3f13ec1f45d51e0502e67d17e384bddf39690d833974ff93` |
+| Vendored Paths | `vendor/mldsa-native/LICENSE`, `vendor/mldsa-native/mldsa/` (128 files total) |
+| Local Modifications | None (verbatim export via `git archive`) |
+
+## Licensing
+
+Upstream `mldsa-native` library files under `vendor/mldsa-native/mldsa/` are triple-licensed
+under `Apache-2.0 OR ISC OR MIT`. The full upstream root `LICENSE` file (including MIT
+copyright notices for third-party contributions) is vendored verbatim at
+`vendor/mldsa-native/LICENSE`.
+
+The `antelope-mldsa-native` crate itself carries SPDX license expression
+`MIT AND (Apache-2.0 OR ISC OR MIT)`.
+
+## Stage 1 `v2.1.0` Audit Summary
+
+1. **Zero `abort()` / `assert()` / `exit()` / `fprintf()` / `randombytes()` in release verify path:**
+   - All debug assertions (`mld_assert`, `mld_assert_bound*`) compile to no-ops unless
+     `MLDSA_DEBUG` or `CBMC` is defined (`mldsa/src/debug.h`, `mldsa/src/debug.c`).
+   - `csrc/build_checks.h` enforces `#if defined(MLDSA_DEBUG) #error` at compile time.
+   - `MLD_CONFIG_NO_KEYPAIR_API`, `MLD_CONFIG_NO_SIGN_API`, and `MLD_CONFIG_NO_RANDOMIZED_API`
+     strip all key-generation, signing, and RNG paths; `randombytes` is never referenced.
+   - `MLD_CONFIG_INTERNAL_API_QUALIFIER=static` and `MLD_CONFIG_EXTERNAL_API_QUALIFIER=static`
+     keep all internal and upstream symbols file-local, exporting only the 3 thin C verify
+     entry points (`antelope_mldsa44_verify`, `antelope_mldsa65_verify`, `antelope_mldsa87_verify`).
+
+2. **Runtime capability probe is queried on every verify call (never cached in C):**
+   - Under `MLD_CONFIG_CUSTOM_CAPABILITY_FUNC`, every x86-64 AVX2 dispatch wrapper in
+     `mldsa/src/native/x86_64/meta.h` and `mldsa/src/fips202/native/x86_64/keccak_f1600_x4_avx2.h`
+     calls `mld_sys_check_capability(MLD_SYS_CAP_X86_64_AVX2)` dynamically with no C-side cache.
+   - C compilation units are compiled strictly without `-mavx`/`-mavx2` (`-mno-avx -mno-avx2
+     -mno-avx512f`) while defining `MLD_SYS_X86_64_AVX2`, so non-AVX2 CPUs never execute a
+     VEX/AVX2 instruction in C and fall back cleanly to the portable C implementation.
+   - AVX-512 is explicitly disabled (`#if defined(MLD_SYS_X86_64_AVX512) #error`) and rejected
+     by the Rust capability probe allow-list.
+
+3. **Verify stack frame sizing (`MLD_CONFIG_REDUCE_RAM` not required):**
+   - Upstream `mldsa/mldsa_native.h` specifies the exact `MLD_ALLOC` stack totals for verify
+     without `MLD_CONFIG_REDUCE_RAM`:
+     - `MLD_TOTAL_ALLOC_44_VERIFY = 24,448` bytes (~24 KiB)
+     - `MLD_TOTAL_ALLOC_65_VERIFY = 39,872` bytes (~39 KiB)
+     - `MLD_TOTAL_ALLOC_87_VERIFY = 68,800` bytes (~67 KiB)
+   - Execution threads in `antelope-node` run with at least a 32 MiB OS stack, default Rust/Tokio
+     worker threads run with a 2 MiB stack, and the Stage 1 shadow verification worker thread is
+     explicitly spawned with a 2 MiB stack — leaving >28x headroom even on 2 MiB threads and
+     >450x headroom on execution threads. Unit and integration tests also verify ML-DSA-87 on a
+     constrained 256 KiB thread stack.
+
+## Offline Verification
+
+Run the offline integrity check (no network access required):
+
+```bash
+python3 scripts/verify_mldsa_native_provenance.py
+```
+
+This verifies:
+- Every file under `vendor/mldsa-native/` matches its pinned SHA-256 digest in `SHA256SUMS`.
+- `SHA256SUMS` is strictly sorted with no missing, duplicate, or extra vendored files.
+- The recomputed Git tree hash of `vendor/mldsa-native/mldsa/` equals
+  `f332284ede1a3cd8da6cfdbda2e07f06cee136ba`.
+- The recomputed Git blob hash of `vendor/mldsa-native/LICENSE` equals
+  `85aabdecaabae5367d7c88ed271af4eb9e7a4f9f`.
+- `PROVENANCE.md` pins the exact upstream tag, commit, and tree hash.
+
+To independently verify the vendored tree against upstream without trusting `SHA256SUMS`,
+compare `git ls-tree -r` blob IDs for `crates/foundations/antelope-mldsa-native/vendor/mldsa-native`
+against `git ls-tree -r c9999d77599a9f0f0281ad745ad59a83f177b22c -- LICENSE mldsa` in a fresh
+clone of `pq-code-package/mldsa-native` (every blob ID and the `mldsa/` tree ID must match identically).

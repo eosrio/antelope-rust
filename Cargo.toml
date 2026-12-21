@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/foundations/antelope-primitives",
+    "crates/foundations/antelope-mldsa-native",
     "crates/foundations/antelope-crypto",
     "crates/foundations/antelope-softfloat",
     "crates/storage/antelope-state",
@@ -56,6 +57,7 @@ wat = "1.263.0"
 
 # Internal workspace crates (5 layers + harness)
 antelope-primitives = { version = "0.2.0-beta.7", path = "crates/foundations/antelope-primitives" }
+antelope-mldsa-native = { version = "0.2.0-beta.7", path = "crates/foundations/antelope-mldsa-native" }
 antelope-crypto = { version = "0.2.0-beta.7", path = "crates/foundations/antelope-crypto" }
 antelope-softfloat = { version = "0.2.0-beta.7", path = "crates/foundations/antelope-softfloat" }
 antelope-state = { version = "0.2.0-beta.7", path = "crates/storage/antelope-state" }

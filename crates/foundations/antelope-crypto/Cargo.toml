@@ -10,8 +10,11 @@ description = "Antelope cryptographic primitives, key/signature types (K1/R1/WA/
 
 [features]
 native-blst = ["dep:blst"]
+native-mldsa = ["dep:antelope-mldsa-native", "dep:tracing"]
+test-hooks = ["antelope-mldsa-native?/test-hooks"]
 
 [dependencies]
+antelope-mldsa-native = { workspace = true, optional = true }
 antelope-primitives.workspace = true
 bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
 curve25519-dalek = "5.1"
@@ -33,6 +36,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 secp256k1 = { version = "0.30", features = ["recovery", "global-context"] }
+tracing = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 blst = { version = "0.3.16", features = ["portable"], optional = true }

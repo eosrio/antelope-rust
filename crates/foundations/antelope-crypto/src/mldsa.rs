@@ -26,6 +26,78 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::keys::CryptoError;
 use crate::signer::{base58_decode, base58_encode};
 
+#[cfg(feature = "native-mldsa")]
+mod native_shadow;
+
+/// Runtime status of the Stage 1 ML-DSA verifier configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MlDsaVerifierStatus {
+    /// Deciding FIPS 204 verifier (always `"ml-dsa 0.1.2"` in Stage 1).
+    pub decider: &'static str,
+    /// Whether the optional `native-mldsa` Cargo feature was compiled in.
+    pub native_compiled: bool,
+    /// Whether off-thread `antelope-mldsa-native` shadow verification is active on this target.
+    pub native_shadow_active: bool,
+    /// Whether `antelope-mldsa-native` detected runtime x86-64 AVX2 + POPCNT support.
+    pub native_avx2_available: bool,
+}
+
+/// Reports which ML-DSA verifier decides and whether Stage 1 native shadow verification is active.
+#[must_use]
+pub fn mldsa_verifier_status() -> MlDsaVerifierStatus {
+    #[cfg(feature = "native-mldsa")]
+    {
+        MlDsaVerifierStatus {
+            decider: "ml-dsa 0.1.2",
+            native_compiled: true,
+            native_shadow_active: antelope_mldsa_native::is_supported(),
+            native_avx2_available: antelope_mldsa_native::has_runtime_avx2(),
+        }
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        MlDsaVerifierStatus {
+            decider: "ml-dsa 0.1.2",
+            native_compiled: false,
+            native_shadow_active: false,
+            native_avx2_available: false,
+        }
+    }
+}
+
+/// Cumulative count of Stage 1 `native-mldsa` shadow disagreements observed against `ml-dsa 0.1.2`.
+#[must_use]
+pub fn mldsa_native_shadow_disagreements() -> u64 {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::disagreement_count()
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        0
+    }
+}
+
+/// Cumulative count of Stage 1 `native-mldsa` shadow verifications completed off-thread.
+#[must_use]
+pub fn mldsa_native_shadow_checked() -> u64 {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::checked_count()
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        0
+    }
+}
+
+/// Waits until all previously enqueued Stage 1 shadow verification jobs have been processed.
+#[cfg(feature = "native-mldsa")]
+#[doc(hidden)]
+pub fn mldsa_native_shadow_flush() {
+    native_shadow::flush();
+}
+
 /// Raw byte length of a FIPS 204 `ML-DSA-44` public key (`1,312` bytes, FIPS 204 Table 2).
 pub const MLDSA44_PUBLIC_KEY_LEN: usize = 1_312;
 
@@ -501,11 +573,16 @@ pub fn mldsa_verify_with_context(
                 reason: "invalid ML-DSA-87 signature byte length",
             }
         })?;
-    let Some(parsed_sig) = RawMlDsaSignature::<MlDsa87>::decode(&enc_sig) else {
-        return Ok(false);
+    let ok = match RawMlDsaSignature::<MlDsa87>::decode(&enc_sig) {
+        Some(parsed_sig) => {
+            let vk = RawMlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
+            vk.verify_with_context(msg, ctx, &parsed_sig)
+        }
+        None => false,
     };
-    let vk = RawMlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
-    Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+    #[cfg(feature = "native-mldsa")]
+    native_shadow::enqueue_87(pk.as_bytes(), msg, ctx, sig.as_bytes(), ok);
+    Ok(ok)
 }
 
 /// Verifies raw ML-DSA-87 byte slices, accepting either a raw `4,627`-byte signature OR a
@@ -1089,11 +1166,16 @@ pub fn mldsa65_verify_with_context(
                 reason: "invalid ML-DSA-65 signature byte length",
             }
         })?;
-    let Some(parsed_sig) = RawMlDsaSignature::<MlDsa65>::decode(&enc_sig) else {
-        return Ok(false);
+    let ok = match RawMlDsaSignature::<MlDsa65>::decode(&enc_sig) {
+        Some(parsed_sig) => {
+            let vk = RawMlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
+            vk.verify_with_context(msg, ctx, &parsed_sig)
+        }
+        None => false,
     };
-    let vk = RawMlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
-    Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+    #[cfg(feature = "native-mldsa")]
+    native_shadow::enqueue_65(pk.as_bytes(), msg, ctx, sig.as_bytes(), ok);
+    Ok(ok)
 }
 
 /// Verifies raw `ML-DSA-65` byte slices, accepting either a raw `3,309`-byte signature OR a
@@ -1151,11 +1233,21 @@ pub fn mldsa_fips204_verify_bytes(
             let Ok(enc_sig) = EncodedSignature::<MlDsa44>::try_from(sig_bytes) else {
                 return Ok(false);
             };
-            let Some(parsed_sig) = RawMlDsaSignature::<MlDsa44>::decode(&enc_sig) else {
-                return Ok(false);
+            let ok = match RawMlDsaSignature::<MlDsa44>::decode(&enc_sig) {
+                Some(parsed_sig) => {
+                    let vk = RawMlDsaVerifyingKey::<MlDsa44>::decode(&enc_vk);
+                    vk.verify_with_context(msg, ctx, &parsed_sig)
+                }
+                None => false,
             };
-            let vk = RawMlDsaVerifyingKey::<MlDsa44>::decode(&enc_vk);
-            Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+            #[cfg(feature = "native-mldsa")]
+            if let (Ok(pk_arr), Ok(sig_arr)) = (
+                <&[u8; MLDSA44_PUBLIC_KEY_LEN]>::try_from(pk_bytes),
+                <&[u8; MLDSA44_SIGNATURE_LEN]>::try_from(sig_bytes),
+            ) {
+                native_shadow::enqueue_44(pk_arr, msg, ctx, sig_arr, ok);
+            }
+            Ok(ok)
         }
         (MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN) => {
             let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa65>::try_from(pk_bytes) else {
@@ -1164,11 +1256,21 @@ pub fn mldsa_fips204_verify_bytes(
             let Ok(enc_sig) = EncodedSignature::<MlDsa65>::try_from(sig_bytes) else {
                 return Ok(false);
             };
-            let Some(parsed_sig) = RawMlDsaSignature::<MlDsa65>::decode(&enc_sig) else {
-                return Ok(false);
+            let ok = match RawMlDsaSignature::<MlDsa65>::decode(&enc_sig) {
+                Some(parsed_sig) => {
+                    let vk = RawMlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
+                    vk.verify_with_context(msg, ctx, &parsed_sig)
+                }
+                None => false,
             };
-            let vk = RawMlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
-            Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+            #[cfg(feature = "native-mldsa")]
+            if let (Ok(pk_arr), Ok(sig_arr)) = (
+                <&[u8; MLDSA65_PUBLIC_KEY_LEN]>::try_from(pk_bytes),
+                <&[u8; MLDSA65_SIGNATURE_LEN]>::try_from(sig_bytes),
+            ) {
+                native_shadow::enqueue_65(pk_arr, msg, ctx, sig_arr, ok);
+            }
+            Ok(ok)
         }
         (MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN) => {
             let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa87>::try_from(pk_bytes) else {
@@ -1177,11 +1279,21 @@ pub fn mldsa_fips204_verify_bytes(
             let Ok(enc_sig) = EncodedSignature::<MlDsa87>::try_from(sig_bytes) else {
                 return Ok(false);
             };
-            let Some(parsed_sig) = RawMlDsaSignature::<MlDsa87>::decode(&enc_sig) else {
-                return Ok(false);
+            let ok = match RawMlDsaSignature::<MlDsa87>::decode(&enc_sig) {
+                Some(parsed_sig) => {
+                    let vk = RawMlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
+                    vk.verify_with_context(msg, ctx, &parsed_sig)
+                }
+                None => false,
             };
-            let vk = RawMlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
-            Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+            #[cfg(feature = "native-mldsa")]
+            if let (Ok(pk_arr), Ok(sig_arr)) = (
+                <&[u8; MLDSA87_PUBLIC_KEY_LEN]>::try_from(pk_bytes),
+                <&[u8; MLDSA87_SIGNATURE_LEN]>::try_from(sig_bytes),
+            ) {
+                native_shadow::enqueue_87(pk_arr, msg, ctx, sig_arr, ok);
+            }
+            Ok(ok)
         }
         _ => Ok(false),
     }
