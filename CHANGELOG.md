@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Features
+
+- `p256_verify` can be enabled per chain: the exact entry `"p256_verify"` in `[extensions].custom_intrinsics` enables it under the Legacy profile, as `"ed25519_verify"` already does. No bundled spec names it. It now accepts high-`s` signatures, as RIP-7212 and EIP-7951 do, because WebAuthn authenticators do not normalize `s`, and returns `0` on a valid signature and `-1` otherwise, like `ed25519_verify` and ModernCryptoV2. No chain could call it before, so no deployed contract sees a change. See [`docs/p256-verify.md`](docs/p256-verify.md).
+
 ### Changed
 
 - HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.

@@ -471,7 +471,10 @@ impl<B: HostBackend> HostRuntime<B> {
                 dispatch_schnorr_bip340_verify(args, mem, view, &self.backend)
             }
             BuiltinExtensionId::P256Verify => {
-                if !self.is_modern_crypto_v1_active() {
+                let active = self
+                    .modern_crypto_v1_override
+                    .unwrap_or_else(|| self.backend.is_p256_verify_active());
+                if !active {
                     return Err(HostError::FeatureGateInactive {
                         gate: ActivationGate::ModernCryptoV1,
                         name: ext_id.name(),
@@ -3057,7 +3060,7 @@ mod tests {
             Err(TrapKind::MemoryOutOfBounds { .. })
         ));
 
-        // 2c. NIST P-256 ECDSA (RFC 6979 Appendix A.2.5: 33B compressed & 65B uncompressed + high-S reject)
+        // 2c. NIST P-256 ECDSA (RFC 6979 Appendix A.2.5: 33B compressed & 65B uncompressed, both s; 0 = valid, -1 = invalid)
         let p256_pub_uncomp = hex::decode(
             "04\
              60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
@@ -3086,7 +3089,7 @@ mod tests {
         mem[1312..1344].copy_from_slice(p256_digest_sample.as_bytes());
         mem[1344..1408].copy_from_slice(&p256_sig_high_s);
 
-        // 33-byte compressed pubkey -> 1
+        // 33-byte compressed pubkey -> 0
         assert_eq!(
             rt.call_host_id(
                 UNKNOWN_INTRINSIC_ID,
@@ -3095,9 +3098,9 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(1)
+            Some(0)
         );
-        // 65-byte uncompressed pubkey -> 1
+        // 65-byte uncompressed pubkey -> 0
         assert_eq!(
             rt.call_host_id(
                 UNKNOWN_INTRINSIC_ID,
@@ -3106,9 +3109,9 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(1)
+            Some(0)
         );
-        // High-S malleable signature -> 0 (fail-closed)
+        // High-S signature (WebAuthn authenticators do not normalize s) -> 0
         assert_eq!(
             rt.dispatch(
                 "p256_verify",
@@ -3118,7 +3121,7 @@ mod tests {
             .unwrap(),
             Some(0)
         );
-        // Tampered digest -> 0
+        // Tampered digest -> -1
         mem[1024] ^= 0x01;
         assert_eq!(
             rt.dispatch(
@@ -3127,10 +3130,10 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(0)
+            Some(u64::from((-1i32) as u32))
         );
         mem[1024] ^= 0x01;
-        // Wrong digest / pub lengths -> 0
+        // Wrong digest / pub lengths -> -1
         assert_eq!(
             rt.dispatch(
                 "p256_verify",
@@ -3138,7 +3141,7 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(0)
+            Some(u64::from((-1i32) as u32))
         );
         assert_eq!(
             rt.dispatch(
@@ -3147,7 +3150,7 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(0)
+            Some(u64::from((-1i32) as u32))
         );
         // OOB pointer -> clean TrapKind::MemoryOutOfBounds
         assert!(matches!(
@@ -3321,7 +3324,7 @@ mod tests {
                     Some(&mut mem)
                 )
                 .unwrap(),
-            Some(1)
+            Some(0)
         );
     }
 

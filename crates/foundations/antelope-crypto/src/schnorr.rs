@@ -3,13 +3,13 @@
 //! - Bitcoin Taproot BIP-340 Schnorr verification over secp256k1 ([`verify_schnorr_bip340`]),
 //!   backed by pure-Rust `k256::schnorr` (`wasm32-unknown-unknown` compatible).
 //! - NIST P-256 (secp256r1) raw ECDSA verification ([`verify_p256_ecdsa`]), supporting both
-//!   33-byte compressed and 65-byte uncompressed SEC1 public keys with fail-closed low-S
-//!   canonicality enforcement (`0 < s <= floor(n / 2)`).
+//!   33-byte compressed and 65-byte uncompressed SEC1 public keys. Like RIP-7212 / EIP-7951,
+//!   it accepts both `s` and `n - s`: passkeys and other WebAuthn authenticators do not
+//!   normalize `s`.
 
 use k256::schnorr::{Signature as Bip340Signature, VerifyingKey as Bip340VerifyingKey};
 use p256::ecdsa::signature::hazmat::PrehashVerifier as P256PrehashVerifier;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
-use p256::elliptic_curve::scalar::IsHigh;
 
 use crate::keys::CryptoError;
 
@@ -91,10 +91,14 @@ pub fn verify_schnorr_bip340(
 ///   `Err(CryptoError::InvalidLength)`).
 /// - **Digest:** Strictly requires an exact 32-byte pre-hashed digest (`digest_32.len() == 32`).
 ///   No internal hashing is applied to `digest_32`.
-/// - **Signature canonicality (low-S):** Strictly parses 64-byte big-endian `r || s` requiring
-///   `0 < r < n` and `0 < s <= floor(n / 2)` (where `n` is the NIST P-256 subgroup order).
-///   High-S malleable signatures (`s > floor(n / 2)`) and out-of-range/zero scalars are rejected
-///   fail-closed with `Err(CryptoError::InvalidSignature)`.
+/// - **Signature scalars:** Strictly parses 64-byte big-endian `r || s` requiring `0 < r < n`
+///   and `0 < s < n` (where `n` is the NIST P-256 subgroup order). Out-of-range and zero scalars
+///   are rejected fail-closed with `Err(CryptoError::InvalidSignature)`.
+/// - **High `s` is accepted**, as in RIP-7212 / EIP-7951: WebAuthn authenticators (passkeys,
+///   Secure Enclave, Android Keystore, security keys) sign with either `s` or `n - s`, so
+///   requiring low `s` would reject about half of their signatures. The price is ordinary ECDSA
+///   malleability: `(r, n - s)` is valid whenever `(r, s)` is, so a caller must not use the
+///   signature bytes as a unique identifier (a nonce, a replay key).
 /// - **Verification:** Returns `Ok(true)` iff the ECDSA verification equation holds against
 ///   `digest_32`, otherwise `Ok(false)`.
 pub fn verify_p256_ecdsa(
@@ -150,15 +154,7 @@ pub fn verify_p256_ecdsa(
         reason: "invalid P-256 ECDSA (r, s) scalars",
     })?;
 
-    // Reject malleable high-S signatures (`s > floor(n_P256 / 2)`) fail-closed.
-    // Note: `p256::NistP256::NORMALIZE_S` is `false`, so `verify_prehash` does not enforce
-    // low-S automatically; we check it explicitly here.
-    if bool::from(sig.s().is_high()) {
-        return Err(CryptoError::InvalidSignature {
-            reason: "P-256 ECDSA signature has high s (low-S required)",
-        });
-    }
-
+    // `p256::NistP256::NORMALIZE_S` is `false`, so `verify_prehash` accepts high `s` as is.
     Ok(vk.verify_prehash(digest_32, &sig).is_ok())
 }
 
@@ -405,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn p256_ecdsa_rfc6979_compressed_uncompressed_tampered_and_high_s_vectors() {
+    fn p256_ecdsa_rfc6979_compressed_uncompressed_tampered_and_both_s_vectors() {
         // Official RFC 6979 Appendix A.2.5 (NIST P-256 + SHA-256) keypair.
         let sk_bytes =
             decode_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
@@ -462,9 +458,8 @@ mod tests {
             Ok(false)
         );
 
-        // 2. RFC 6979 "sample" vector has high-S (`s = f7cb... > n/2`):
-        //    MUST be rejected fail-closed with InvalidSignature, and its low-S normalized twin
-        //    MUST verify as Ok(true) against both compressed and uncompressed keys!
+        // 2. RFC 6979 "sample" vector has high-S (`s = f7cb... > n/2`): it verifies, as in
+        //    RIP-7212 / EIP-7951, and so does its low-S twin `(r, n - s)`, against both keys.
         let digest_sample = sha256(b"sample");
         let sig_sample_high_s = decode_hex(
             "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716\
@@ -472,22 +467,32 @@ mod tests {
         );
         let s_high: [u8; 32] = sig_sample_high_s[32..64].try_into().unwrap();
         assert!(!is_low_s_r1(&s_high));
-        assert!(matches!(
+        assert_eq!(
             verify_p256_ecdsa(
                 pk_compressed.as_bytes(),
                 digest_sample.as_bytes(),
                 &sig_sample_high_s
             ),
-            Err(CryptoError::InvalidSignature { .. })
-        ));
-        assert!(matches!(
+            Ok(true)
+        );
+        assert_eq!(
             verify_p256_ecdsa(
                 pk_uncompressed.as_bytes(),
                 digest_sample.as_bytes(),
                 &sig_sample_high_s
             ),
-            Err(CryptoError::InvalidSignature { .. })
-        ));
+            Ok(true)
+        );
+        let mut tampered_high_s = sig_sample_high_s.clone();
+        tampered_high_s[63] ^= 0x01;
+        assert_eq!(
+            verify_p256_ecdsa(
+                pk_compressed.as_bytes(),
+                digest_sample.as_bytes(),
+                &tampered_high_s
+            ),
+            Ok(false)
+        );
 
         let sig_sample_low_s = P256Signature::from_slice(&sig_sample_high_s)
             .expect("parse high-s")
@@ -547,19 +552,27 @@ mod tests {
             Err(CryptoError::InvalidSignature { .. })
         ));
 
-        // Exact boundary high-S: s = floor(n_P256 / 2) + 1 must fail closed.
-        let mut boundary_high_s = sig_test.clone();
-        boundary_high_s[32..64].copy_from_slice(&decode_hex(
-            "7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9",
+        // s = n is out of range and fails closed; s = n - 1 parses but does not verify.
+        let mut s_is_n = sig_test.clone();
+        s_is_n[32..64].copy_from_slice(&decode_hex(
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
         ));
         assert!(matches!(
+            verify_p256_ecdsa(pk_compressed.as_bytes(), digest_test.as_bytes(), &s_is_n),
+            Err(CryptoError::InvalidSignature { .. })
+        ));
+        let mut s_is_n_minus_1 = sig_test.clone();
+        s_is_n_minus_1[32..64].copy_from_slice(&decode_hex(
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550",
+        ));
+        assert_eq!(
             verify_p256_ecdsa(
                 pk_compressed.as_bytes(),
                 digest_test.as_bytes(),
-                &boundary_high_s
+                &s_is_n_minus_1
             ),
-            Err(CryptoError::InvalidSignature { .. })
-        ));
+            Ok(false)
+        );
 
         // Wrong digest / sig / pubkey lengths -> InvalidLength.
         assert!(matches!(
