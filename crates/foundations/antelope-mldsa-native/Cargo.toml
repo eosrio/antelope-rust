@@ -1,0 +1,32 @@
+[package]
+name = "antelope-mldsa-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT AND (Apache-2.0 OR ISC OR MIT)"
+authors.workspace = true
+repository.workspace = true
+description = "Isolated verify-only FFI binding to vendored PQCA mldsa-native v2.1.0 (Linux x86-64 AVX2/portable-C, zero-C stub elsewhere)."
+build = "build.rs"
+
+[features]
+default = []
+# Enables compiling and linking the vendored Linux x86-64 C + AVX2 assembly backend.
+# Off by default so workspace-wide builds never probe gcc/as or refuse Clang unless opted in.
+native = []
+# Exposes RAII force-portable guard and raw capability probe helpers for external tests.
+test-hooks = []
+
+[build-dependencies]
+cc = "1.12"
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+dbg_macro = "warn"

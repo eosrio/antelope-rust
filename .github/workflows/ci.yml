@@ -245,6 +245,8 @@ jobs:
               throw "Missing passing Windows regression: $test"
             }
           }
+      - name: Check antelope-crypto with native-mldsa feature on Windows MSVC
+        run: cargo check --locked -p antelope-crypto --features native-mldsa
 
   native-blst:
     name: Native Savanna BLS Votes
@@ -254,6 +256,155 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p antelope-crypto --lib --features native-blst bls::tests
       - run: cargo test -p antelope-finality --lib --features native-blst qc::tests::aggregating_qc_dual_policy_verifies_signatures_rejects_forgeries_and_aligns_dual_voters
+
+  native-mldsa:
+    name: Native ML-DSA (PQCA mldsa-native v2.1.0)
+    # Ubuntu 26.04+ amd64v3 system libraries require x86-64-v3/AVX2 and SIGILL under pre-AVX2 QEMU before main().
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      ANTELOPE_MLDSA_WERROR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Verify vendored mldsa-native v2.1.0 provenance offline
+        run: python3 scripts/verify_mldsa_native_provenance.py
+      - name: Confirm GNU assembler is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          AS_VER="$(as --version)"
+          printf '%s\n' "$AS_VER" | sed -n '1p'
+          grep -q 'GNU assembler' <<< "$AS_VER"
+      - name: Verify feature-off workspace build stays zero-C under Clang
+        env:
+          CC: clang
+        run: |
+          cargo check --locked -p antelope-mldsa-native -p antelope-crypto
+          cargo test --locked -p antelope-mldsa-native
+      - name: Build and run native-mldsa unit & differential tests (AVX2 + forced portable C)
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -qw avx2 /proc/cpuinfo
+          cargo test --locked -p antelope-mldsa-native --features native
+          cargo test --locked -p antelope-mldsa-native --features native,test-hooks
+          cargo test --locked -p antelope-crypto --features native-mldsa --lib
+          cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --lib mldsa
+          cargo test --locked -p antelope-crypto --features native-mldsa --test mldsa_native_diff
+          cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_native_diff
+          cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_shadow_dead_worker
+          cargo check --locked -p antelope-node --features native-mldsa
+          cargo check --locked -p antelope-crypto --target wasm32-unknown-unknown --features native-mldsa
+      - name: Verify exported/undefined symbols (nm) and 0-%ymm C vs >0-%ymm ASM (objdump)
+        shell: bash
+        run: |
+          set -euo pipefail
+          C_LIB="$(find target/debug/build -name 'libantelope_mldsa_native_c.a' -print -quit)"
+          ASM_LIB="$(find target/debug/build -name 'libantelope_mldsa_native_asm.a' -print -quit)"
+          test -f "$C_LIB"
+          test -f "$ASM_LIB"
+          echo "Inspecting C staticlib:   $C_LIB"
+          echo "Inspecting ASM staticlib: $ASM_LIB"
+
+          # 1. C staticlib MUST export ONLY the exact 3 verify entry points.
+          EXPORTED_C="$(nm -g --defined-only "$C_LIB" | awk 'NF == 3 { print $3 }' | sort)"
+          EXPECTED_C="$(printf 'antelope_mldsa44_verify\nantelope_mldsa65_verify\nantelope_mldsa87_verify')"
+          if [ "$EXPORTED_C" != "$EXPECTED_C" ]; then
+            echo "ERROR: C staticlib exported unexpected symbols:"
+            echo "$EXPORTED_C"
+            exit 1
+          fi
+
+          # 2. ASM staticlib MUST export ONLY ANTELOPE_MLDSA_*_avx2_asm internal kernels.
+          BAD_ASM="$(nm -g --defined-only "$ASM_LIB" | awk 'NF == 3 { print $3 }' | grep -Ev '^ANTELOPE_MLDSA_[a-z0-9_]+_avx2_asm$' || true)"
+          if [ -n "$BAD_ASM" ]; then
+            echo "ERROR: ASM staticlib exported unexpected symbols:"
+            echo "$BAD_ASM"
+            exit 1
+          fi
+
+          # 3. Zero keypair/sign/pk_from_sk/avx512 symbols across both staticlibs.
+          if nm "$C_LIB" "$ASM_LIB" | grep -iE '(keypair|pk_from_sk|signature|avx512)'; then
+            echo "ERROR: Forbidden keypair/sign/avx512 symbol found in staticlib!"
+            exit 1
+          fi
+
+          # 4. Zero undefined randombytes, exit, abort, printf/fprintf (incl. fortified), or heap allocators.
+          BAD_UNDEF="$(nm -u "$C_LIB" "$ASM_LIB" | awk 'NF >= 2 { print $NF }' | grep -E '^(randombytes|exit|_exit|abort|fprintf|printf|__fprintf_chk|__printf_chk|__sprintf_chk|__snprintf_chk|__vfprintf_chk|__vprintf_chk|malloc|calloc|realloc|free)$' || true)"
+          if [ -n "$BAD_UNDEF" ]; then
+            echo "ERROR: Forbidden undefined symbol(s) in staticlib:"
+            echo "$BAD_UNDEF"
+            exit 1
+          fi
+
+          # 5. Disassembly sanity + containment invariant: >100 lines each, 0 %ymm/%zmm in C, >0 %ymm and 0 %zmm in ASM.
+          LINES_C="$(objdump -d "$C_LIB" | wc -l)"
+          LINES_ASM="$(objdump -d "$ASM_LIB" | wc -l)"
+          echo "objdump disassembly lines: C=$LINES_C, ASM=$LINES_ASM"
+          test "$LINES_C" -gt 100
+          test "$LINES_ASM" -gt 100
+          YMM_C="$(objdump -d "$C_LIB" | grep -c '%ymm' || true)"
+          ZMM_C="$(objdump -d "$C_LIB" | grep -c '%zmm' || true)"
+          YMM_ASM="$(objdump -d "$ASM_LIB" | grep -c '%ymm' || true)"
+          ZMM_ASM="$(objdump -d "$ASM_LIB" | grep -c '%zmm' || true)"
+          echo "objdump counts: C(%ymm=$YMM_C, %zmm=$ZMM_C), ASM(%ymm=$YMM_ASM, %zmm=$ZMM_ASM)"
+          test "$YMM_C" -eq 0
+          test "$ZMM_C" -eq 0
+          test "$YMM_ASM" -gt 0
+          test "$ZMM_ASM" -eq 0
+      - name: Run compiled tests under QEMU baseline x86-64 (qemu64) to prove zero SIGILL
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          qemu-x86_64 -cpu qemu64 /bin/true
+          NATIVE_BIN="$(cargo test --locked -p antelope-mldsa-native --features native,test-hooks --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "antelope_mldsa_native" and .profile.test and .executable != null) | .executable')"
+          CRYPTO_LIB_BIN="$(cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "antelope_crypto" and .profile.test and .executable != null) | .executable')"
+          DIFF_BIN="$(cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_native_diff --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "mldsa_native_diff" and .profile.test and .executable != null) | .executable')"
+          DEAD_WORKER_BIN="$(cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_shadow_dead_worker --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "mldsa_shadow_dead_worker" and .profile.test and .executable != null) | .executable')"
+          test -x "$NATIVE_BIN"
+          test -x "$CRYPTO_LIB_BIN"
+          test -x "$DIFF_BIN"
+          test -x "$DEAD_WORKER_BIN"
+          qemu-x86_64 -cpu qemu64 "$NATIVE_BIN" --test-threads=2
+          qemu-x86_64 -cpu qemu64 "$CRYPTO_LIB_BIN" mldsa --test-threads=2
+          qemu-x86_64 -cpu qemu64 "$DIFF_BIN" --test-threads=2
+          qemu-x86_64 -cpu qemu64 "$DEAD_WORKER_BIN" --test-threads=1
+      - name: Run Linux x86-64 release verify benchmark (ml-dsa 0.1.2 vs AVX2 vs portable C)
+        run: cargo test --locked --release -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_native_diff mldsa_native_verify_release_benchmark -- --ignored --nocapture
+      - name: Verify release build 0-%ymm C vs >0-%ymm ASM containment (objdump)
+        shell: bash
+        run: |
+          set -euo pipefail
+          C_LIB="$(find target/release/build -name 'libantelope_mldsa_native_c.a' -print -quit)"
+          ASM_LIB="$(find target/release/build -name 'libantelope_mldsa_native_asm.a' -print -quit)"
+          test -f "$C_LIB"
+          test -f "$ASM_LIB"
+          echo "Inspecting release C staticlib:   $C_LIB"
+          echo "Inspecting release ASM staticlib: $ASM_LIB"
+          LINES_C="$(objdump -d "$C_LIB" | wc -l)"
+          LINES_ASM="$(objdump -d "$ASM_LIB" | wc -l)"
+          echo "release objdump disassembly lines: C=$LINES_C, ASM=$LINES_ASM"
+          test "$LINES_C" -gt 100
+          test "$LINES_ASM" -gt 100
+          YMM_C="$(objdump -d "$C_LIB" | grep -c '%ymm' || true)"
+          ZMM_C="$(objdump -d "$C_LIB" | grep -c '%zmm' || true)"
+          YMM_ASM="$(objdump -d "$ASM_LIB" | grep -c '%ymm' || true)"
+          ZMM_ASM="$(objdump -d "$ASM_LIB" | grep -c '%zmm' || true)"
+          echo "release objdump counts: C(%ymm=$YMM_C, %zmm=$ZMM_C), ASM(%ymm=$YMM_ASM, %zmm=$ZMM_ASM)"
+          test "$YMM_C" -eq 0
+          test "$ZMM_C" -eq 0
+          test "$YMM_ASM" -gt 0
+          test "$ZMM_ASM" -eq 0
 
   wasm32-softfloat:
     name: SoftFloat wasm32-unknown-unknown

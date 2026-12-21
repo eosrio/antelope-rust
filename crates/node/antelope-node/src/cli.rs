@@ -2445,9 +2445,108 @@ pub struct Cli {
     pub validate_only: bool,
 }
 
+#[cfg(feature = "native-mldsa")]
+fn log_mldsa_verifier_startup_banner() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let status = antelope_crypto::mldsa_verifier_status();
+        let shadow_state = if status.native_shadow_active {
+            if status.native_avx2_available {
+                "active (avx2)"
+            } else {
+                "active (portable-c)"
+            }
+        } else {
+            "inactive (unsupported target or worker unavailable)"
+        };
+        tracing::info!(
+            target: "node",
+            decider = status.decider,
+            native_mldsa_compiled = status.native_compiled,
+            native_mldsa_shadow = shadow_state,
+            "ML-DSA verifier: decider={}, native-mldsa shadow={}",
+            status.decider,
+            shadow_state,
+        );
+    });
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn log_mldsa_verifier_startup_banner() {}
+
+#[cfg(feature = "native-mldsa")]
+fn configure_mldsa_shadow_disagreement_file(data_dir: &std::path::Path) {
+    antelope_crypto::set_mldsa_shadow_disagreement_file(
+        data_dir.join("mldsa_shadow_disagreements.jsonl"),
+    );
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn configure_mldsa_shadow_disagreement_file(_data_dir: &std::path::Path) {}
+
+#[cfg(feature = "native-mldsa")]
+fn configure_mldsa_shadow_disagreement_dir_opt(
+    temp_dir: Option<&std::path::Path>,
+    mdbx_path: Option<&std::path::Path>,
+    redb_path: Option<&std::path::Path>,
+) {
+    let dir = temp_dir.or(mdbx_path).or_else(|| {
+        redb_path
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+    });
+    if let Some(dir) = dir {
+        configure_mldsa_shadow_disagreement_file(dir);
+    }
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn configure_mldsa_shadow_disagreement_dir_opt(
+    _temp_dir: Option<&std::path::Path>,
+    _mdbx_path: Option<&std::path::Path>,
+    _redb_path: Option<&std::path::Path>,
+) {
+}
+
+#[cfg(feature = "native-mldsa")]
+fn log_mldsa_shadow_shutdown_summary() {
+    let status = antelope_crypto::mldsa_verifier_status();
+    if status.native_shadow_active {
+        antelope_crypto::mldsa::mldsa_native_shadow_flush();
+    }
+    antelope_crypto::flush_mldsa_shadow_disagreements_to_disk();
+    let checked = antelope_crypto::mldsa_native_shadow_checked();
+    let disagreements = antelope_crypto::mldsa_native_shadow_disagreements();
+    let dropped = antelope_crypto::mldsa_native_shadow_dropped();
+    let disconnected = antelope_crypto::mldsa_native_shadow_disconnected();
+    if !status.native_shadow_active
+        && checked == 0
+        && disagreements == 0
+        && dropped == 0
+        && disconnected == 0
+    {
+        return;
+    }
+    tracing::info!(
+        target: "node",
+        decider = status.decider,
+        worker_active = status.native_shadow_active,
+        checked,
+        disagreements,
+        dropped,
+        disconnected,
+        "ML-DSA native shadow shutdown summary: worker_active={} checked={checked} disagreements={disagreements} dropped={dropped} disconnected={disconnected}",
+        status.native_shadow_active,
+    );
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn log_mldsa_shadow_shutdown_summary() {}
+
 async fn run_light_client(args: LightClientArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.chain_spec)?;
     registry.log_startup_banner(resolved_profile);
+    log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2548,6 +2647,12 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
+    configure_mldsa_shadow_disagreement_dir_opt(
+        args.temp_dir.as_deref(),
+        args.mdbx_path.as_deref(),
+        args.redb_path.as_deref(),
+    );
+    log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2616,6 +2721,7 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
         snapshot_registry,
     )
     .await?;
+    log_mldsa_shadow_shutdown_summary();
     Ok(())
 }
 
@@ -2644,6 +2750,12 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
+    configure_mldsa_shadow_disagreement_dir_opt(
+        args.temp_dir.as_deref(),
+        args.mdbx_path.as_deref(),
+        args.redb_path.as_deref(),
+    );
+    log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2713,6 +2825,7 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
         snapshot_registry,
     )
     .await?;
+    log_mldsa_shadow_shutdown_summary();
     Ok(())
 }
 
@@ -2760,6 +2873,8 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
     )?;
     registry.log_startup_banner(resolved_profile);
     http_route_registry.log_startup_banner();
+    configure_mldsa_shadow_disagreement_file(&opts.data_dir);
+    log_mldsa_verifier_startup_banner();
     if let Some(path) = &config_path {
         tracing::info!(
             target: "node",
@@ -3030,6 +3145,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         "STOP received {signal_name}, flushing fork_db, BlockLog & finalized state..."
     );
     handle.wait_stopped().await?;
+    log_mldsa_shadow_shutdown_summary();
     if let Some(h) = final_head {
         tracing::info!(
             target: "node",

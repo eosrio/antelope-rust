@@ -1,1 +1,4 @@
 vendor/** linguist-vendored
+crates/foundations/antelope-mldsa-native/vendor/** linguist-vendored text eol=lf
+crates/foundations/antelope-mldsa-native/SHA256SUMS text eol=lf
+
