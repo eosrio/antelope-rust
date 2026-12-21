@@ -61,6 +61,11 @@ pub const BUILTIN_EXTENSION_ID_COUNT: usize = 11;
 /// Total number of built-in `env.*` host functions (`200` core + `11` built-in extensions).
 pub const BUILTIN_HOST_FUNCTION_COUNT: usize = INTRINSIC_ID_COUNT + BUILTIN_EXTENSION_ID_COUNT;
 
+/// ModernCryptoV1 symbols a Legacy-profile chain can enable one by one through its spec's
+/// `custom_intrinsics`. `schnorr_bip340_verify` is left out: ModernCryptoV2 `bip340_verify`
+/// replaces it.
+const MODERN_CRYPTO_V1_CUSTOM_OPT_IN: [&str; 2] = ["ed25519_verify", "p256_verify"];
+
 /// Compact `#[repr(u16)]` identifier for every core contract-callable `env.*` host intrinsic.
 ///
 /// Discriminants `0..197` match `antelope_host::HOST_INTRINSICS` 1:1 in exact order,
@@ -1795,8 +1800,10 @@ impl HostFunctionRegistry {
             }
             HostActivation::ModernCryptoV1 => {
                 let enabled = profile_id.is_modern()
-                    || (entry.name == "ed25519_verify"
-                        && policy.enabled_custom_intrinsics.contains(&"ed25519_verify"));
+                    || (MODERN_CRYPTO_V1_CUSTOM_OPT_IN.contains(&entry.name.as_str())
+                        && policy
+                            .enabled_custom_intrinsics
+                            .contains(&entry.name.as_str()));
                 enabled && (!is_setcode || whitelisted.contains(entry.name.as_str()))
             }
             HostActivation::ModernCryptoV2 | HostActivation::RsaSha256Verify => {

@@ -7,12 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Features
 
+- `p256_verify` can be enabled per chain: the exact entry `"p256_verify"` in `[extensions].custom_intrinsics` enables it under the Legacy profile, as `"ed25519_verify"` already does. No bundled spec names it. It now accepts high-`s` signatures, as RIP-7212 and EIP-7951 do, because WebAuthn authenticators do not normalize `s`, and returns `0` on a valid signature and `-1` otherwise, like `ed25519_verify` and ModernCryptoV2. No chain could call it before, so no deployed contract sees a change. See [`docs/p256-verify.md`](docs/p256-verify.md).
 - Opt-in producer priority lane, Phase 1 (`[producer.priority_lane]`, `docs/priority-lane.md`): a producer orders the blocks it produces by `(contract, action)` rules read from one contract's `priorules` table. Lifted transactions go first within a CPU and NET share of the block (at most 50% each, also bounded by the time left to the deadline, undone attempts included) and a per-transaction CPU cap. A lane transaction the lane cannot take, or whose lane attempt runs past the cap or fails, is undone and goes back to FIFO at its arrival position, where FIFO alone decides whether it fails: the lane never fails, failure-bills or drops a transaction, so a lifted transaction that depends on an earlier pending one runs after it. A failed or capped lane attempt is charged to its accounts' subjective CPU (no failure counted) and the transaction is never lifted again; FIFO candidates have their own window apart from the lane's. Every top-level action must match a rule, unauthorized transactions, context-free actions, `delay_sec` and extensions are never lifted, priorities only lift, an account lifts at most `max_trxs_per_account` transactions per block and never passes its own earlier transaction, an unusable table means plain FIFO, and the table read is bounded in bytes. Local production policy only: validation, P2P relay and API admission are unchanged, and the default is off.
 
 ### Changed
 
 - HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.
 - `POST /v1/producer/update_runtime_options` now converts Spring fields to 32 bits before validation. Use in-range integers: for example, `max_transaction_time: 4294967295` now means unlimited. An empty body or `{}` returns HTTP `400` instead of succeeding without changes.
+
+### Fixed
+
+- Block production now fails, and records as failed, a transaction that a compiled WASM engine stops at the transaction's own CPU or time limit. The engine's timer can fire slightly before that limit, and such a transaction was reported as deferred, as if the block had run out of time.
 
 ## [0.2.0-beta.7] - 2026-12-20
 

@@ -2501,3 +2501,176 @@ fn rsa_sha256_requires_exact_opt_in_and_replays_spring_and_orng_cases() {
         assert_eq!(replay.outcome.block_id, block.detailed.outcome.block_id);
     }
 }
+
+const P256_INTRINSIC: &str = "p256_verify";
+
+/// RFC 6979 A.2.5 (P-256, SHA-256) cases, checked inside Wasm on production and replay:
+/// `0` on a valid signature, high `s` included, and `-1` on everything else.
+fn p256_verify_contract() -> Vec<u8> {
+    const KEY_UNCOMPRESSED: &str = concat!(
+        "04",
+        "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6",
+        "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+    );
+    const KEY_COMPRESSED: &str =
+        "0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6";
+    // sha256("test") has a low-s signature, sha256("sample") a high-s one.
+    const SIG_TEST: &str = concat!(
+        "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367",
+        "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+    );
+    const SIG_SAMPLE_HIGH_S: &str = concat!(
+        "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+        "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+    );
+    // The same signature with s replaced by n - s.
+    const SIG_SAMPLE_LOW_S: &str = concat!(
+        "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+        "0834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9",
+    );
+    const N: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+
+    let mut wasm = WASM_HEADER.to_vec();
+    let mut types = vec![2];
+    push_func_type(&mut types, &[TY_I32; 6], &[TY_I32]);
+    push_func_type(&mut types, &[TY_I64; 3], &[]);
+    push_section(&mut wasm, 1, &types);
+    let mut imports = vec![1];
+    push_import_func(&mut imports, "env", P256_INTRINSIC, 0);
+    push_section(&mut wasm, 2, &imports);
+
+    let mut body = vec![0]; // no locals
+    let mut data = vec![0; 64];
+    let mut check = |digest: &[u8], sig: &[u8], key: &[u8], expected: i32| {
+        for field in [digest, sig, key] {
+            let ptr = data.len();
+            data.extend_from_slice(field);
+            for arg in [ptr, field.len()] {
+                body.push(0x41); // i32.const
+                push_leb_i32(&mut body, arg as i32);
+            }
+        }
+        // call 0; i32.const expected; i32.ne; if mismatch then unreachable.
+        body.extend([0x10, 0, 0x41]);
+        push_leb_i32(&mut body, expected);
+        body.extend([0x47, 0x04, 0x40, 0x00, 0x0b]);
+    };
+
+    let test = sha256(b"test");
+    let sample = sha256(b"sample");
+    let hex = |s: &str| hex::decode(s).unwrap();
+    let (comp, uncomp) = (hex(KEY_COMPRESSED), hex(KEY_UNCOMPRESSED));
+    for key in [&comp, &uncomp] {
+        check(test.as_bytes(), &hex(SIG_TEST), key, 0);
+        check(sample.as_bytes(), &hex(SIG_SAMPLE_HIGH_S), key, 0);
+        check(sample.as_bytes(), &hex(SIG_SAMPLE_LOW_S), key, 0);
+        check(sample.as_bytes(), &hex(SIG_TEST), key, -1);
+    }
+    let mut tampered = hex(SIG_SAMPLE_HIGH_S);
+    tampered[63] ^= 1;
+    check(sample.as_bytes(), &tampered, &comp, -1);
+    let mut s_is_n = hex(SIG_TEST);
+    s_is_n[32..].copy_from_slice(&hex(N));
+    check(test.as_bytes(), &s_is_n, &comp, -1);
+    let mut off_curve = uncomp.clone();
+    off_curve[64] ^= 1;
+    check(test.as_bytes(), &hex(SIG_TEST), &off_curve, -1);
+    check(&test.as_bytes()[..31], &hex(SIG_TEST), &comp, -1);
+    check(test.as_bytes(), &hex(SIG_TEST)[..63], &comp, -1);
+    check(test.as_bytes(), &hex(SIG_TEST), &uncomp[1..], -1);
+    body.push(0x0b);
+    finish_crypto_contract(wasm, 1, 1, body, data)
+}
+
+#[test]
+fn p256_verify_requires_exact_opt_in_and_replays_rfc6979_cases() {
+    let account = n("passkey");
+    let accounts = &[(EOSIO_ACCOUNT, true), (account, false)];
+    let (sk, pk) = deterministic_k1(35);
+    let mut keys = LocalKeyStore::new();
+    keys.insert_block_key(PrivateKey::K1(sk));
+    let deploy = encode_setcode_action(account, 0, 0, &p256_verify_contract());
+    // No shipped spec names the import, so every one of them refuses the contract, and so
+    // does a spec that names only `ed25519_verify`.
+    let mut ed25519_only = ChainSpec::from_toml_str(VAULTA_TOML).unwrap();
+    ed25519_only.extensions.custom_intrinsics = vec!["ed25519_verify".to_owned()];
+    let shipped = [
+        VAULTA_TOML,
+        include_str!("../../../../specs/wax.toml"),
+        include_str!("../../../../specs/telos.toml"),
+        include_str!("../../../../specs/jungle4.toml"),
+        include_str!("../../../../specs/pq-devnet.toml"),
+    ]
+    .map(|toml| ChainSpec::from_toml_str(toml).unwrap());
+    for spec in shipped.into_iter().chain([ed25519_only.clone()]) {
+        let (mut chain, id, slot) = build_controller_with_tier(
+            spec.clone(),
+            ExecutionTier::Wasmi,
+            false,
+            pk.clone(),
+            accounts,
+        );
+        let slot = BlockSlot::new(slot.as_u32() + 1);
+        let tx = make_signed_tx(&spec, slot, 100, id, vec![deploy.clone()], &sk);
+        let err = chain.push_transaction_speculative(&tx, false).unwrap_err();
+        assert!(
+            err.to_string().contains(P256_INTRINSIC),
+            "unexpected rejection: {err}"
+        );
+    }
+
+    // Naming the import in `custom_intrinsics` is the whole opt-in.
+    let mut vaulta = ChainSpec::from_toml_str(VAULTA_TOML).unwrap();
+    vaulta.extensions.custom_intrinsics = vec![P256_INTRINSIC.to_owned()];
+    let mut both = ed25519_only;
+    both.extensions
+        .custom_intrinsics
+        .push(P256_INTRINSIC.to_owned());
+    for spec in [vaulta, both] {
+        let (mut producer, id, slot) = build_controller_with_tier(
+            spec.clone(),
+            ExecutionTier::Winch,
+            false,
+            pk.clone(),
+            accounts,
+        );
+        let (mut peer, _, _) = build_controller_with_tier(
+            spec.clone(),
+            ExecutionTier::Wasmi,
+            false,
+            pk.clone(),
+            accounts,
+        );
+        let invoke = Action {
+            account,
+            name: n("run"),
+            authorization: vec![PermissionLevel {
+                actor: account,
+                permission: n("active"),
+            }],
+            data: vec![],
+        };
+        let slot = BlockSlot::new(slot.as_u32() + 1);
+        let tx = make_signed_tx(&spec, slot, 100, id, vec![deploy.clone(), invoke], &sk);
+        let request = ProduceBlockRequest {
+            slot,
+            expected_producer: Some(EOSIO_ACCOUNT),
+            qc: None,
+            qc_proof: None,
+            candidate_transactions: vec![tx],
+            additional_protocol_feature_activations: vec![],
+            max_block_cpu_budget_us: None,
+            max_transaction_time_us: Some(200_000),
+            production_deadline: None,
+        };
+        let block = producer.produce_block(request, &keys, None).unwrap();
+        assert!(
+            block.rejected_transactions.is_empty(),
+            "{:?}",
+            block.rejected_transactions
+        );
+        assert_eq!(block.included_trx_ids.len(), 1);
+        let replay = peer.apply_block_detailed(&block.raw_signed_block).unwrap();
+        assert_eq!(replay.outcome.block_id, block.detailed.outcome.block_id);
+    }
+}
