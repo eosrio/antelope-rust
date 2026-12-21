@@ -8458,6 +8458,28 @@ fn format_deadline_chain_error(
     }
 }
 
+/// Names the transaction's own limit that `own_budget_us` came from, for a deadline that was
+/// armed without recording one.
+fn own_budget_limit(
+    own_budget_us: u64,
+    subjective_cpu_cap_us: Option<u64>,
+    greylist_cpu_cap_us: Option<u64>,
+) -> DeadlineLimit {
+    let reason = if subjective_cpu_cap_us == Some(own_budget_us) {
+        TxCpuLimitReason::AccountCpuLimit
+    } else if let Some(limit_us) = greylist_cpu_cap_us.filter(|cap| *cap <= own_budget_us) {
+        // Kept without its leeway, so never above the budget it set.
+        return DeadlineLimit::GreylistCpuUsageExceeded { limit_us };
+    } else {
+        TxCpuLimitReason::NodeConfiguredMaxTransactionTime
+    };
+    DeadlineLimit::TxCpuUsageExceeded {
+        reason,
+        limit_us: own_budget_us,
+        subjective_cpu_us: None,
+    }
+}
+
 fn classify_deadline_err(
     billing_mode: &TxCpuBillingMode<'_>,
     tx_deadline: &TxDeadline,
@@ -8467,7 +8489,6 @@ fn classify_deadline_err(
     let due_to_greylist = tx_deadline.cpu_limit_due_to_greylist;
     if let TxCpuBillingMode::Producing {
         tx_start,
-        tx_self_cap_us,
         own_budget_us,
         greylist_cpu_cap_us,
         subjective_cpu_cap_us,
@@ -8504,78 +8525,19 @@ fn classify_deadline_err(
                 due_to_greylist,
             ));
         }
-        if elapsed_us >= *tx_self_cap_us {
-            let limit = match tx_deadline.armed_limit {
-                Some(l)
-                    if !matches!(
-                        l,
-                        DeadlineLimit::DeadlineException { .. }
-                            | DeadlineLimit::BlockCpuUsageExceeded { .. }
-                    ) =>
-                {
-                    l
-                }
-                _ => DeadlineLimit::TxCpuUsageExceeded {
-                    reason: TxCpuLimitReason::NodeConfiguredMaxTransactionTime,
-                    limit_us: *tx_self_cap_us,
-                    subjective_cpu_us: None,
-                },
-            };
-            return TxExecError::Permanent(format_deadline_chain_error(
-                limit,
-                block_num,
-                tx_deadline.trx_id,
-                elapsed_us,
-                &reason,
-                due_to_greylist,
-            ));
-        }
-        if let Some(sub_cap) = *subjective_cpu_cap_us
-            && elapsed_us >= sub_cap
-        {
-            let limit = match tx_deadline.armed_limit {
-                Some(l @ DeadlineLimit::TxCpuUsageExceeded { .. }) => l,
-                _ => DeadlineLimit::TxCpuUsageExceeded {
-                    reason: TxCpuLimitReason::AccountCpuLimit,
-                    limit_us: sub_cap,
-                    subjective_cpu_us: None,
-                },
-            };
-            return TxExecError::Permanent(format_deadline_chain_error(
-                limit,
-                block_num,
-                tx_deadline.trx_id,
-                elapsed_us,
-                &reason,
-                due_to_greylist,
-            ));
-        }
-        if let Some(gl_cap) = *greylist_cpu_cap_us
-            && elapsed_us >= gl_cap
-        {
-            let limit = match tx_deadline.armed_limit {
-                Some(
-                    l @ (DeadlineLimit::LeewayDeadlineExceeded { .. }
-                    | DeadlineLimit::GreylistCpuUsageExceeded { .. }),
-                ) => l,
-                _ => DeadlineLimit::GreylistCpuUsageExceeded { limit_us: gl_cap },
-            };
-            return TxExecError::Permanent(format_deadline_chain_error(
-                limit,
-                block_num,
-                tx_deadline.trx_id,
-                elapsed_us,
-                &reason,
-                due_to_greylist,
-            ));
-        }
-        let fallback_limit = tx_deadline
-            .armed_limit
-            .unwrap_or(DeadlineLimit::DeadlineException {
-                limit_us: tx_deadline.hard_cap_limit_us(),
-            });
-        return TxExecError::TransientBudget(format_deadline_chain_error(
-            fallback_limit,
+        // Neither limit of the block binds, so the deadline was armed from the transaction's own
+        // budget and the transaction failed at it. The clock is not asked: the compiled engines
+        // count whole ticks, so a stop can arrive a little before the budget has run out.
+        let limit = match tx_deadline.armed_limit {
+            Some(
+                own @ (DeadlineLimit::TxCpuUsageExceeded { .. }
+                | DeadlineLimit::GreylistCpuUsageExceeded { .. }
+                | DeadlineLimit::LeewayDeadlineExceeded { .. }),
+            ) => own,
+            _ => own_budget_limit(*own_budget_us, *subjective_cpu_cap_us, *greylist_cpu_cap_us),
+        };
+        return TxExecError::Permanent(format_deadline_chain_error(
+            limit,
             block_num,
             tx_deadline.trx_id,
             elapsed_us,
@@ -11826,6 +11788,83 @@ mod tests {
             &producing(10_000, Some(10_000), 1_000_000, None),
             &deadline
         )));
+    }
+
+    /// The compiled engines count whole ticks, so a stop can arrive before the limit it was
+    /// armed from. Every case here classifies the stop with almost none of the budget used:
+    /// a limit of the transaction's own still fails it, a limit of the block still defers it.
+    #[test]
+    fn block_production_classifies_an_early_stop_by_the_limit_that_was_armed() {
+        const BUDGET_US: u64 = 60_000_000;
+        const MORE_US: u64 = 2 * BUDGET_US;
+        let tx_start = Instant::now();
+        let stop = |tx_self_cap_us, subjective, greylist, remaining_block_cpu_us, armed| {
+            let mode = TxCpuBillingMode::Producing {
+                tx_start,
+                min_cpu_us: 100,
+                tx_self_cap_us,
+                own_budget_us: BUDGET_US,
+                greylist_cpu_cap_us: greylist,
+                subjective_cpu_cap_us: subjective,
+                remaining_block_cpu_us,
+                production_deadline: None,
+            };
+            let deadline = TxDeadline::from_budget_with_cancel_and_limit(
+                tx_start, BUDGET_US, None, None, armed,
+            );
+            classify_deadline_err(&mode, &deadline, 7, "DeadlineExceeded".into())
+        };
+        let tx_cpu = |reason| {
+            Some(DeadlineLimit::TxCpuUsageExceeded {
+                reason,
+                limit_us: BUDGET_US,
+                subjective_cpu_us: None,
+            })
+        };
+        let leeway = Some(DeadlineLimit::LeewayDeadlineExceeded {
+            limit_us: BUDGET_US,
+        });
+        let node_max = tx_cpu(TxCpuLimitReason::NodeConfiguredMaxTransactionTime);
+        let account = tx_cpu(TxCpuLimitReason::AccountCpuLimit);
+
+        // The transaction's own cap, with and without a record of what armed the deadline.
+        for armed in [node_max, None] {
+            assert!(matches!(
+                stop(BUDGET_US, None, None, MORE_US, armed),
+                TxExecError::Permanent(ChainError::TxCpuUsageExceeded { .. })
+            ));
+        }
+        // The account's CPU limit with its leeway.
+        assert!(matches!(
+            stop(BUDGET_US, None, None, MORE_US, leeway),
+            TxExecError::Permanent(ChainError::LeewayDeadlineExceeded { .. })
+        ));
+        // The subjective cap.
+        for armed in [account, None] {
+            let TxExecError::Permanent(ChainError::TxCpuUsageExceeded { reason, .. }) =
+                stop(MORE_US, Some(BUDGET_US), None, MORE_US, armed)
+            else {
+                panic!("a stop at the subjective cap fails the transaction");
+            };
+            assert!(reason.contains("account cpu limit"), "{reason}");
+        }
+        // The greylist cap, which is kept without the leeway that the budget includes.
+        let greylist = Some(BUDGET_US - 5_000);
+        assert!(matches!(
+            stop(MORE_US, None, greylist, MORE_US, leeway),
+            TxExecError::Permanent(ChainError::LeewayDeadlineExceeded { .. })
+        ));
+        assert!(matches!(
+            stop(MORE_US, None, greylist, MORE_US, None),
+            TxExecError::Permanent(ChainError::GreylistCpuUsageExceeded { .. })
+        ));
+        // The CPU left in the block.
+        let left_us = BUDGET_US / 2;
+        let block = Some(DeadlineLimit::BlockCpuUsageExceeded { limit_us: left_us });
+        assert!(matches!(
+            stop(BUDGET_US, None, None, left_us, block),
+            TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded { .. })
+        ));
     }
 
     #[test]

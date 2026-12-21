@@ -10,6 +10,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.
 - `POST /v1/producer/update_runtime_options` now converts Spring fields to 32 bits before validation. Use in-range integers: for example, `max_transaction_time: 4294967295` now means unlimited. An empty body or `{}` returns HTTP `400` instead of succeeding without changes.
 
+### Fixed
+
+- Block production now fails, and records as failed, a transaction that a compiled WASM engine stops at the transaction's own CPU or time limit. The engine's timer can fire slightly before that limit, and such a transaction was reported as deferred, as if the block had run out of time.
+
 ## [0.2.0-beta.7] - 2026-12-20
 
 This release adds opt-in kept pending writes inside an active local production window, speculative pending-block rebuild fairness and error parity, opt-in Linux page-cache eviction for synced archive segments, steady-state anonymous RSS tightening with clean light-proof cache disable, and Linux producer host tuning documentation. All new runtime tuning switches default to `false` so existing node behavior is unchanged unless explicitly enabled.
