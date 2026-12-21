@@ -30023,6 +30023,7 @@ mod prr012_prr044_read_path_tests {
             enable_producer_api: true,
             runtime_options: ProducerRuntimeOptions {
                 max_transaction_time: 100,
+                max_irreversible_block_age: 60,
                 ..ProducerRuntimeOptions::default()
             },
             read_only_trx: ReadOnlyTrxOptions {
@@ -30048,11 +30049,26 @@ mod prr012_prr044_read_path_tests {
                 .send()
         };
 
-        // Spring `update_runtime_options`: -1 is unlimited and only the speculative limit moves.
-        let resp = update(json!({ "max_transaction_time": -1 }))
+        let get_options = || async {
+            client
+                .post(format!("{base}/v1/producer/get_runtime_options"))
+                .send()
+                .await
+                .expect("get_runtime_options request")
+                .json::<Value>()
+                .await
+                .expect("runtime options json")
+        };
+
+        // Plain -1 disables the irreversible age gate and makes only the speculative
+        // transaction limit unlimited.
+        let resp = update(json!({ "max_transaction_time": -1, "max_irreversible_block_age": -1 }))
             .await
             .expect("update request");
         assert!(resp.status().is_success(), "{}", resp.status());
+        let opts = get_options().await;
+        assert_eq!(opts["max_transaction_time"], -1, "{opts}");
+        assert_eq!(opts["max_irreversible_block_age"], -1, "{opts}");
         assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
 
         let resp = update(json!({ "max_transaction_time": 250 }))
@@ -30074,36 +30090,33 @@ mod prr012_prr044_read_path_tests {
             .await
             .expect("update request");
         assert_eq!(resp.status(), 400);
-        let opts: Value = client
-            .post(format!("{base}/v1/producer/get_runtime_options"))
-            .send()
-            .await
-            .expect("get_runtime_options request")
-            .json()
-            .await
-            .expect("runtime options json");
+        let opts = get_options().await;
         assert_eq!(opts["max_transaction_time"], 250, "{opts}");
         assert_eq!(probe_trx_limits(&handle).await, (250_000, 35_000));
 
-        // One update carrying a produce-block offset (PRR-043) and an unlimited
-        // `max_transaction_time` (PRR-012) applies both.
-        let get_options = || async {
-            client
-                .post(format!("{base}/v1/producer/get_runtime_options"))
-                .send()
-                .await
-                .expect("get_runtime_options request")
-                .json::<Value>()
-                .await
-                .expect("runtime options json")
-        };
-        let resp = update(json!({ "produce_block_offset_ms": 300, "max_transaction_time": -1 }))
-            .await
-            .expect("update request");
+        // The writer must see the narrowed FC values: a string offset and
+        // 0xffffffff as an unlimited (signed -1) speculative limit.
+        let resp = update(
+            json!({ "produce_block_offset_ms": "300", "max_transaction_time": 4_294_967_295_u64 }),
+        )
+        .await
+        .expect("update request");
         assert!(resp.status().is_success(), "{}", resp.status());
         let opts = get_options().await;
         assert_eq!(opts["produce_block_offset_ms"], 300, "{opts}");
         assert_eq!(opts["max_transaction_time"], -1, "{opts}");
+        assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
+
+        // A wrapped zero greylist limit rejects even the earlier valid fields.
+        let resp = update(json!({
+            "max_transaction_time": "40", "max_irreversible_block_age": 12,
+            "produce_block_offset_ms": 200, "subjective_cpu_leeway_us": 15,
+            "greylist_limit": 4_294_967_296_u64,
+        }))
+        .await
+        .expect("update request");
+        assert_eq!(resp.status(), 400);
+        assert_eq!(get_options().await, opts);
         assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
 
         // An out-of-range offset next to a valid `max_transaction_time` moves neither.

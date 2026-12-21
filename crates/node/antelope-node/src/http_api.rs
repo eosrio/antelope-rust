@@ -3958,6 +3958,22 @@ fn require_params_body(body: &[u8]) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn invalid_http_params() -> ApiError {
+    ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+        http_code: 400,
+        detail: "Unable to parse valid input from POST body".into(),
+    })
+}
+
+fn require_fc_object_body(body: &[u8]) -> Result<(), ApiError> {
+    require_params_body(body)?;
+    // Serde also accepts positional arrays for structs; fc reflects objects only.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid_http_params());
+    }
+    Ok(())
+}
+
 fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     if body.is_empty() {
         return Ok(Map::new());
@@ -4048,6 +4064,28 @@ fn fc_as_uint64(value: &RawValue) -> Option<u64> {
         }
         raw if raw.starts_with('-') => raw.parse::<i64>().ok().map(|n| n as u64),
         raw => raw.parse().ok(),
+    }
+}
+
+/// Spring v1.2.2 `fc::variant::as_int64` (variant.cpp:377). Positive integer
+/// tokens are read as uint64 before casting, but strings must fit int64.
+fn fc_as_int64(value: &RawValue) -> Option<i64> {
+    match value.get() {
+        raw if raw.starts_with('"') => {
+            let JsonStr(text) = serde_json::from_str(raw).ok()?;
+            text.parse().ok()
+        }
+        raw if raw.starts_with(['[', '{']) => None,
+        raw if raw.contains('.') => {
+            if raw.contains(['e', 'E']) {
+                return None;
+            }
+            // As for uint64, reject undefined C++ floating-to-integer casts.
+            const TWO_TO_63: f64 = (1_u64 << 63) as f64;
+            let n = raw.parse::<f64>().ok()?.trunc();
+            (-TWO_TO_63..TWO_TO_63).contains(&n).then_some(n as i64)
+        }
+        _ => fc_as_uint64(value).map(|n| n as i64),
     }
 }
 
@@ -4501,21 +4539,12 @@ fn handle_get_block_info(
         block_num: Option<&'a RawValue>,
     }
 
-    require_params_body(body)?;
-    let invalid = || {
-        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
-            http_code: 400,
-            detail: "Unable to parse valid input from POST body".into(),
-        })
-    };
-    // Serde also accepts positional arrays for structs; fc reflects objects only.
-    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(invalid());
-    }
-    let params: GetBlockInfoParams<'_> = serde_json::from_slice(body).map_err(|_| invalid())?;
+    require_fc_object_body(body)?;
+    let params: GetBlockInfoParams<'_> =
+        serde_json::from_slice(body).map_err(|_| invalid_http_params())?;
     // Unlike get_block, Spring reflects only uint32_t block_num = 0 here.
     let height = match params.block_num {
-        Some(value) => fc_as_uint64(value).ok_or_else(invalid)? as u32,
+        Some(value) => fc_as_uint64(value).ok_or_else(invalid_http_params)? as u32,
         None => 0,
     };
     let block = service.get_signed_block(BlockLookup::Num(height))?;
@@ -5977,11 +6006,66 @@ fn handle_update_runtime_options(
     service: &dyn ChainApiService,
     body: &[u8],
 ) -> Result<(u16, Value), ApiError> {
-    let update: ProducerRuntimeOptionsUpdate = if body.is_empty() {
-        ProducerRuntimeOptionsUpdate::default()
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|e| ApiError::BadRequest(format!("invalid runtime options JSON: {e}")))?
+    // Only the five fields reflected by Spring's producer_plugin::runtime_options
+    // use FC conversion. Keep the node's other keys strictly typed.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RuntimeOptionsParams<'a> {
+        #[serde(borrow)]
+        max_transaction_time: Option<&'a RawValue>,
+        #[serde(borrow)]
+        max_irreversible_block_age: Option<&'a RawValue>,
+        #[serde(borrow)]
+        produce_block_offset_ms: Option<&'a RawValue>,
+        #[serde(borrow)]
+        subjective_cpu_leeway_us: Option<&'a RawValue>,
+        #[serde(borrow)]
+        greylist_limit: Option<&'a RawValue>,
+        produce_time_offset_us: Option<i32>,
+        last_block_time_offset_us: Option<i32>,
+        max_scheduled_transaction_time_per_block_ms: Option<i32>,
+        cpu_effort_percent: Option<u32>,
+        last_block_cpu_effort_percent: Option<u32>,
+    }
+
+    require_fc_object_body(body)?;
+    // Keep the offending key in the operator's error for typos and duplicates.
+    let params: RuntimeOptionsParams<'_> = serde_json::from_slice(body).map_err(|e| {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: format!("invalid runtime options JSON: {e}"),
+        })
+    })?;
+    // Missing and null optionals both leave the live value alone. Narrow
+    // before the writer validates the whole update against the chain timing.
+    let int32 = |value: Option<&RawValue>| {
+        value
+            .map(|v| {
+                fc_as_int64(v)
+                    .map(|n| n as i32)
+                    .ok_or_else(invalid_http_params)
+            })
+            .transpose()
+    };
+    let update = ProducerRuntimeOptionsUpdate {
+        max_transaction_time: int32(params.max_transaction_time)?,
+        max_irreversible_block_age: int32(params.max_irreversible_block_age)?,
+        produce_block_offset_ms: int32(params.produce_block_offset_ms)?,
+        subjective_cpu_leeway_us: int32(params.subjective_cpu_leeway_us)?,
+        greylist_limit: params
+            .greylist_limit
+            .map(|v| {
+                fc_as_uint64(v)
+                    .map(|n| n as u32)
+                    .ok_or_else(invalid_http_params)
+            })
+            .transpose()?,
+        produce_time_offset_us: params.produce_time_offset_us,
+        last_block_time_offset_us: params.last_block_time_offset_us,
+        max_scheduled_transaction_time_per_block_ms: params
+            .max_scheduled_transaction_time_per_block_ms,
+        cpu_effort_percent: params.cpu_effort_percent,
+        last_block_cpu_effort_percent: params.last_block_cpu_effort_percent,
     };
     service.producer_update_runtime_options(&update)?;
     Ok((201, json!({ "result": "ok" })))
@@ -11810,6 +11894,191 @@ mod prr012_prr045_request_context_tests {
         );
         bad_snap_bind.allow_remote_producer_api = true;
         assert!(bad_snap_bind.validate().is_ok());
+    }
+
+    #[test]
+    fn runtime_options_narrow_spring_fields_before_atomic_validation() {
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+        let update = |req: &Value| post_any(&cfg, &svc, "/v1/producer/update_runtime_options", req);
+        let options = || svc.producer_get_runtime_options().unwrap();
+
+        let (status, body) = update(&json!({
+            "max_transaction_time": 4_294_967_295_u64,
+            "max_irreversible_block_age": "+42",
+            "produce_block_offset_ms": "4294973295",
+            "subjective_cpu_leeway_us": false,
+            "greylist_limit": 4_294_967_297_u64,
+            "cpu_effort_percent": 65,
+        }));
+        assert_eq!((status, body), (201, json!({"result":"ok"})));
+        assert_eq!(
+            options(),
+            ProducerRuntimeOptions {
+                max_transaction_time: -1,
+                max_irreversible_block_age: 42,
+                produce_block_offset_ms: 5_999,
+                subjective_cpu_leeway_us: Some(0),
+                greylist_limit: 1,
+                cpu_effort_percent: 65,
+                ..Default::default()
+            }
+        );
+
+        for (input, expected) in [
+            (json!(true), 1),
+            (json!(-2.9), -2),
+            (json!(u64::MAX), -1),
+            (json!("9223372036854775807"), -1),
+            (json!("-9223372036854775808"), 0),
+            (json!("2147483648"), i32::MIN),
+        ] {
+            let (status, body) = update(&json!({"max_irreversible_block_age": input}));
+            assert_eq!(status, 201, "{input}: {body}");
+            assert_eq!(options().max_irreversible_block_age, expected, "{input}");
+        }
+        for (input, expected) in [
+            (json!(999.9), 999),
+            (json!(true), 1),
+            (json!("9223372036854775810"), 2),
+            (json!(-4_294_967_293_i64), 3),
+        ] {
+            let (status, body) = update(&json!({"greylist_limit": input}));
+            assert_eq!(status, 201, "{input}: {body}");
+            assert_eq!(options().greylist_limit, expected, "{input}");
+        }
+
+        let (status, body) = update(&json!({
+            "max_transaction_time": "+25", "produce_block_offset_ms": 12.9,
+            "subjective_cpu_leeway_us": "100", "greylist_limit": "-4294967294"
+        }));
+        assert_eq!(status, 201, "{body}");
+        let before = options();
+        assert_eq!(before.max_transaction_time, 25);
+        assert_eq!(before.produce_block_offset_ms, 12);
+        assert_eq!(before.subjective_cpu_leeway_us, Some(100));
+        assert_eq!(before.greylist_limit, 2);
+        for mut req in [
+            json!({"max_transaction_time": 4_294_967_296_u64}),
+            json!({"subjective_cpu_leeway_us": 2_147_483_648_u64}),
+            json!({"produce_block_offset_ms": "4294973296"}),
+            json!({"produce_block_offset_ms": -1.5}),
+            json!({"greylist_limit": 4_294_967_296_u64}),
+            json!({"greylist_limit": -1}),
+        ] {
+            req["max_irreversible_block_age"] = json!(77);
+            let (status, body) = update(&req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(
+                body["error"]["name"], "chain_type_exception",
+                "{req}: {body}"
+            );
+            assert_eq!(options(), before, "{req}");
+        }
+    }
+
+    #[test]
+    fn runtime_options_distinguish_null_updates_from_invalid_requests() {
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+        let route = "/v1/producer/update_runtime_options";
+        let post = |body: &str| dispatch_http_request(&cfg, &svc, "POST", route, body.as_bytes());
+        assert_eq!(
+            post(r#"{"max_transaction_time":55,"subjective_cpu_leeway_us":5}"#).0,
+            201
+        );
+        let before = svc.producer_get_runtime_options().unwrap();
+        for noop in [
+            "{\n}",
+            "\n{}\n",
+            r#"{"max_transaction_time":null}"#,
+            r#"{"max_transaction_time":null,"max_irreversible_block_age":null,"produce_block_offset_ms":null,"subjective_cpu_leeway_us":null,"greylist_limit":null}"#,
+        ] {
+            assert_eq!(post(noop).0, 201, "{noop:?}");
+            assert_eq!(
+                svc.producer_get_runtime_options().unwrap(),
+                before,
+                "{noop:?}"
+            );
+        }
+
+        let reject = |req: &str| {
+            let (status, bytes) = post(req);
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, 400, "{req:?}: {body}");
+            assert_eq!(body["error"]["code"], 3_200_006, "{req:?}: {body}");
+            assert_eq!(
+                body["error"]["name"], "invalid_http_request",
+                "{req:?}: {body}"
+            );
+            assert_eq!(
+                svc.producer_get_runtime_options().unwrap(),
+                before,
+                "{req:?}"
+            );
+            body
+        };
+        for (req, key) in [
+            (
+                r#"{"max_transaction_time":10,"max_transaction_time":20}"#,
+                "max_transaction_time",
+            ),
+            (
+                r#"{"max_transaction_time":10,"produce_blok_offset_ms":5}"#,
+                "produce_blok_offset_ms",
+            ),
+        ] {
+            let body = reject(req);
+            assert!(
+                body["error"]["details"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(key),
+                "{req}: {body}"
+            );
+        }
+        for req in [
+            "",
+            "   ",
+            "{}",
+            " { } ",
+            "{\t}",
+            "{",
+            "null",
+            "[]",
+            "[25,null,null,null,null,null,null,null,null,null]",
+            r#"{"cpu_effort_percent":"65"}"#,
+            r#"{"produce_time_offset_us":true}"#,
+            r#"{"greylist_limit":18446744073709551616}"#,
+            r#"{"greylist_limit":"-18446744073709551616"}"#,
+            r#"{"greylist_limit":-1.0}"#,
+        ] {
+            reject(req);
+        }
+        for token in [
+            r#""""#,
+            r#"" 5""#,
+            r#""5 ""#,
+            r#""+""#,
+            r#""5.0""#,
+            r#""true""#,
+            "[]",
+            "{}",
+            "1e2",
+            "1.0E2",
+            "18446744073709551616",
+            "-9223372036854775809",
+            r#""9223372036854775808""#,
+            r#""-9223372036854775809""#,
+            "9223372036854775808.0",
+            "-9223372036854777856.0",
+        ] {
+            reject(&format!(
+                r#"{{"max_transaction_time":12,"max_irreversible_block_age":{token}}}"#
+            ));
+        }
     }
 
     #[test]

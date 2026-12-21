@@ -94,7 +94,7 @@ Always bind `[http].listen` to loopback or behind an authenticated reverse proxy
   - `POST /v1/producer/create_snapshot` — Exports an atomic 25-section Spring v8 snapshot to `[snapshots].dir`.
 - Gated by `[http].enable_producer_api = true`:
   - `POST /v1/producer/pause` / `POST /v1/producer/resume` / `GET /v1/producer/paused`
-  - `GET /v1/producer/get_runtime_options` / `POST /v1/producer/update_runtime_options` (including live `subjective_cpu_leeway_us` and `greylist_limit`)
+  - `GET /v1/producer/get_runtime_options` / `POST /v1/producer/update_runtime_options` — [Runtime options](block-production.md) use Spring's 32-bit conversions for the five Spring fields. Send a nonempty object; omitted and `null` fields stay unchanged. Invalid updates return `400` and apply nothing.
   - `GET/POST /v1/producer/get_whitelist_blacklist` / `POST /v1/producer/set_whitelist_blacklist`
   - `GET/POST /v1/producer/get_greylist` / `POST /v1/producer/add_greylist_accounts` / `POST /v1/producer/remove_greylist_accounts`
   - `GET/POST /v1/producer/get_subjective_billing` / `POST /v1/producer/set_subjective_billing` (inspect/update toggles, exemptions, decay/failure thresholds, and selective `clear_accounts` while preserving unrelated live bills)
