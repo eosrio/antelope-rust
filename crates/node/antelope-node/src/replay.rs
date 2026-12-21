@@ -64,7 +64,9 @@ const MAX_P2P_PENDING_BLOCKS: usize = 2_048;
 const P2P_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Dedicated subdirectory under an explicit operator directory for temporary replay staging files.
-const REPLAY_TMP_DIR_NAME: &str = ".replay-tmp";
+pub(crate) const REPLAY_TMP_DIR_NAME: &str = ".replay-tmp";
+/// Dedicated subdirectory under an explicit operator directory for snapshot external-sort spill files.
+pub(crate) const SNAPSHOT_SORT_TMP_DIR_NAME: &str = ".snapshot-sort-tmp";
 /// Prefix for temporary downloaded snapshot files inside `.replay-tmp`.
 const REPLAY_SNAP_DOWNLOAD_PREFIX: &str = "antelope-replay-snap-";
 /// Prefix for temporary exported comparison snapshots inside `.replay-tmp`.
@@ -322,7 +324,7 @@ impl TempFileGuard {
     }
 }
 
-fn parent_dir_or_dot(path: &Path) -> PathBuf {
+pub(crate) fn parent_dir_or_dot(path: &Path) -> PathBuf {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
@@ -745,7 +747,7 @@ pub fn compare_ship_deltas(
     (diffs, first_detail)
 }
 
-fn is_http_url(s: &str) -> bool {
+pub(crate) fn is_http_url(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
 }
@@ -1328,8 +1330,8 @@ fn replay_snapshot_load_options(
     let temp_dir = cfg
         .temp_dir
         .as_deref()
-        .map(|d| d.join(".snapshot-sort-tmp"))
-        .or_else(|| state_dir.map(|d| d.join(".snapshot-sort-tmp")));
+        .map(|d| d.join(SNAPSHOT_SORT_TMP_DIR_NAME))
+        .or_else(|| state_dir.map(|d| d.join(SNAPSHOT_SORT_TMP_DIR_NAME)));
     Ok(antelope_state::SnapshotLoadOptions {
         sort_memory_bytes,
         temp_dir,
@@ -1407,6 +1409,125 @@ fn normalized_path_is_inside(path: &Path, dir: &Path) -> bool {
     let p = normalized_components(path);
     let d = normalized_components(dir);
     !d.is_empty() && p.len() >= d.len() && p[..d.len()] == d[..]
+}
+
+/// Sibling input/output paths and state/staging directories checked when validating
+/// `--mldsa-shadow-capture <FILE>` on `replay` and `shadow`.
+pub(crate) struct MldsaShadowCaptureValidationContext<'a> {
+    /// Peer input/output file paths that `--mldsa-shadow-capture` must not collide with
+    /// (e.g. `--snapshot`, `--tx-access-log`, `--redb-path`, `--deltas-out`).
+    pub peer_paths: &'a [(&'static str, &'a Path)],
+    /// State or staging root directories that `--mldsa-shadow-capture` must not sit inside
+    /// (e.g. `--mdbx-path`, `--temp-dir`).
+    pub forbidden_dirs: &'a [(&'static str, &'a Path)],
+    /// Internal staging/sort scratch directories that `--mldsa-shadow-capture` must not sit
+    /// inside (e.g. `<redb-parent>/.snapshot-sort-tmp`, `.replay-tmp`, `.shadow-downloads`).
+    pub scratch_dirs: &'a [PathBuf],
+}
+
+/// Validates `--mldsa-shadow-capture <FILE>` using the same path-normalization, peer collision,
+/// and state/staging-directory refusal guards as `--tx-access-log`, without creating or modifying
+/// the file on disk (zero-disagreement runs never touch the capture path).
+pub(crate) fn validate_mldsa_shadow_capture_path(
+    path: &Path,
+    ctx: &MldsaShadowCaptureValidationContext<'_>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !path.as_os_str().is_empty(),
+        "--mldsa-shadow-capture path must not be empty"
+    );
+    anyhow::ensure!(
+        path.file_name().is_some(),
+        "--mldsa-shadow-capture ({}) must be a regular file path (not a directory root)",
+        path.display()
+    );
+
+    let target_norm = normalize_path_for_comparison(path);
+
+    for &(flag, other) in ctx.peer_paths {
+        let other_norm = normalize_path_for_comparison(other);
+        if normalized_paths_equal(&target_norm, &other_norm) {
+            bail!(
+                "--mldsa-shadow-capture ({}) must not match {flag} ({})",
+                path.display(),
+                other.display()
+            );
+        }
+    }
+
+    for &(flag, dir) in ctx.forbidden_dirs {
+        let dir_norm = normalize_path_for_comparison(dir);
+        if normalized_path_is_inside(&target_norm, &dir_norm) {
+            bail!(
+                "--mldsa-shadow-capture ({}) must not be placed inside {flag} ({})",
+                path.display(),
+                dir.display()
+            );
+        }
+    }
+
+    for scratch in ctx.scratch_dirs {
+        let scratch_norm = normalize_path_for_comparison(scratch);
+        if normalized_path_is_inside(&target_norm, &scratch_norm) {
+            bail!(
+                "--mldsa-shadow-capture ({}) must not be placed inside staging scratch directory ({})",
+                path.display(),
+                scratch.display()
+            );
+        }
+    }
+
+    // Never follow an existing symlink or accept an existing directory; existing regular files
+    // are allowed because `antelope-crypto` appends bounded JSONL samples on disagreement.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        bail!(
+            "--mldsa-shadow-capture ({}) must be a regular file path (refusing symlink or directory)",
+            path.display()
+        );
+    }
+
+    // Walk up `path.parent()` to the nearest existing ancestor without creating anything on disk:
+    // if an existing ancestor is a regular file or dangling symlink, fail fast at startup rather
+    // than waiting until the first disagreement write.
+    let mut ancestor = path.parent();
+    while let Some(cur) = ancestor {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let is_dir = fs::metadata(cur).is_ok_and(|m| m.is_dir());
+                anyhow::ensure!(
+                    is_dir,
+                    "--mldsa-shadow-capture ({}) has non-directory ancestor ({})",
+                    path.display(),
+                    cur.display()
+                );
+                break;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                ancestor = cur.parent();
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed inspecting ancestor directory {} for --mldsa-shadow-capture ({})",
+                        cur.display(),
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 struct TxAccessLogWriter {
@@ -1487,7 +1608,7 @@ impl TxAccessLogWriter {
             .and_then(Path::parent)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            let sort_tmp = redb_parent.join(".snapshot-sort-tmp");
+            let sort_tmp = redb_parent.join(SNAPSHOT_SORT_TMP_DIR_NAME);
             let sort_tmp_norm = normalize_path_for_comparison(&sort_tmp);
             if normalized_path_is_inside(&target_norm, &sort_tmp_norm) {
                 bail!(

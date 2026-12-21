@@ -103,6 +103,7 @@ mod worker {
         file_path: Option<PathBuf>,
         persisted_count: usize,
         persist_disabled: bool,
+        logged_first_write: bool,
     }
 
     impl DisagreementCaptureStore {
@@ -112,6 +113,7 @@ mod worker {
                 file_path: None,
                 persisted_count: 0,
                 persist_disabled: false,
+                logged_first_write: false,
             }
         }
 
@@ -120,6 +122,7 @@ mod worker {
                 self.file_path = Some(path);
                 self.persisted_count = 0;
                 self.persist_disabled = false;
+                self.logged_first_write = false;
             }
         }
 
@@ -159,10 +162,18 @@ mod worker {
             ))
         }
 
-        pub(super) fn mark_persisted(&mut self, expected_path: &PathBuf, new_count: usize) {
+        /// Records that `new_count` samples have been persisted to `expected_path`.
+        /// Returns `true` strictly once per configured path on the first successful write so the
+        /// caller can emit a one-time operator-visible path log.
+        pub(super) fn mark_persisted(&mut self, expected_path: &PathBuf, new_count: usize) -> bool {
             if self.file_path.as_ref() == Some(expected_path) {
                 self.persisted_count = self.persisted_count.max(new_count.min(self.samples.len()));
+                if !self.logged_first_write {
+                    self.logged_first_write = true;
+                    return true;
+                }
             }
+            false
         }
 
         pub(super) fn disable_persistence(&mut self, expected_path: &PathBuf) {
@@ -174,6 +185,11 @@ mod worker {
         #[cfg(test)]
         pub(super) fn is_persist_disabled(&self) -> bool {
             self.persist_disabled
+        }
+
+        #[cfg(test)]
+        pub(super) fn has_logged_first_write(&self) -> bool {
+            self.logged_first_write
         }
     }
 
@@ -208,14 +224,14 @@ mod worker {
         guard.disable_persistence(path);
     }
 
-    pub(super) fn flush_store_to_disk(store: &Mutex<DisagreementCaptureStore>) {
+    pub(super) fn flush_store_to_disk(store: &Mutex<DisagreementCaptureStore>) -> bool {
         let Some((path, target_count, pending)) = ({
             let guard = store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.take_pending_for_disk()
         }) else {
-            return;
+            return false;
         };
 
         // Refuse to follow an existing symlink or overwrite a non-regular file.
@@ -227,7 +243,7 @@ mod worker {
                         "refusing to write native-mldsa disagreement capture to symlink or non-regular file; disabling disk capture for this run"
                     );
                     latch_persist_disabled(store, &path);
-                    return;
+                    return false;
                 }
                 if meta.len() >= MAX_DISAGREEMENT_FILE_BYTES {
                     tracing::warn!(
@@ -236,7 +252,7 @@ mod worker {
                         "native-mldsa disagreement capture file reached hard byte cap; disabling disk capture for this run"
                     );
                     latch_persist_disabled(store, &path);
-                    return;
+                    return false;
                 }
                 match std::fs::read(&path) {
                     Ok(bytes) => bytes,
@@ -247,7 +263,7 @@ mod worker {
                             "failed to read existing native-mldsa disagreement capture file; disabling disk capture for this run"
                         );
                         latch_persist_disabled(store, &path);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -259,12 +275,13 @@ mod worker {
                     "failed to stat native-mldsa disagreement capture file; disabling disk capture for this run"
                 );
                 latch_persist_disabled(store, &path);
-                return;
+                return false;
             }
         };
 
         let mut buf = existing_bytes;
         let max_bytes = MAX_DISAGREEMENT_FILE_BYTES as usize;
+        let needs_leading_nl = !buf.is_empty() && !buf.ends_with(b"\n");
         let mut appended = 0usize;
         let mut hit_cap_or_err = false;
         for sample in &pending {
@@ -281,7 +298,8 @@ mod worker {
             };
             match serde_json::to_string(&rec) {
                 Ok(line) => {
-                    let needed = line.len().saturating_add(1);
+                    let sep = usize::from(appended == 0 && needs_leading_nl);
+                    let needed = sep.saturating_add(line.len()).saturating_add(1);
                     if buf.len().saturating_add(needed) > max_bytes {
                         tracing::warn!(
                             target: "crypto",
@@ -290,6 +308,9 @@ mod worker {
                         );
                         hit_cap_or_err = true;
                         break;
+                    }
+                    if sep == 1 {
+                        buf.push(b'\n');
                     }
                     buf.extend_from_slice(line.as_bytes());
                     buf.push(b'\n');
@@ -311,7 +332,7 @@ mod worker {
             if hit_cap_or_err {
                 latch_persist_disabled(store, &path);
             }
-            return;
+            return false;
         }
 
         let parent = path
@@ -325,7 +346,7 @@ mod worker {
                 "failed to create parent directory for native-mldsa disagreement capture file; disabling disk capture for this run"
             );
             latch_persist_disabled(store, &path);
-            return;
+            return false;
         }
 
         // Write into a unique `create_new` owner-only (0600 on Unix) sibling file, then atomically
@@ -352,7 +373,7 @@ mod worker {
                         "failed to create temporary native-mldsa disagreement capture file; disabling disk capture for this run"
                     );
                     latch_persist_disabled(store, &path);
-                    return;
+                    return false;
                 }
             }
         }
@@ -362,7 +383,7 @@ mod worker {
                 "failed to allocate unique temporary filename for native-mldsa disagreement capture; disabling disk capture for this run"
             );
             latch_persist_disabled(store, &path);
-            return;
+            return false;
         };
 
         if let Err(err) = tmp_file.write_all(&buf).and_then(|()| tmp_file.flush()) {
@@ -373,7 +394,7 @@ mod worker {
                 "failed to write native-mldsa disagreement capture temporary file; disabling disk capture for this run"
             );
             latch_persist_disabled(store, &path);
-            return;
+            return false;
         }
         drop(tmp_file);
 
@@ -387,7 +408,7 @@ mod worker {
                 "refusing to rename native-mldsa disagreement capture over symlink or non-regular file; disabling disk capture for this run"
             );
             latch_persist_disabled(store, &path);
-            return;
+            return false;
         }
 
         if let Err(err) = std::fs::rename(&tmp_path, &path) {
@@ -398,17 +419,31 @@ mod worker {
                 "failed to persist native-mldsa disagreement capture file; disabling disk capture for this run"
             );
             latch_persist_disabled(store, &path);
-            return;
+            return false;
         }
 
-        let mut guard = store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let persisted = target_count - pending.len() + appended;
-        guard.mark_persisted(&path, persisted);
-        if hit_cap_or_err {
-            guard.disable_persistence(&path);
+        let should_log_first_write = {
+            let mut guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let persisted = target_count - pending.len() + appended;
+            let first_write = guard.mark_persisted(&path, persisted);
+            if hit_cap_or_err {
+                guard.disable_persistence(&path);
+            }
+            first_write
+        };
+
+        if should_log_first_write {
+            let resolved_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            tracing::warn!(
+                target: "crypto",
+                capture_path = %resolved_path.display(),
+                "persisted native-mldsa shadow disagreement reproducer samples to {}",
+                resolved_path.display()
+            );
         }
+        should_log_first_write
     }
 
     pub(super) enum ShadowPayload {
@@ -524,7 +559,7 @@ mod worker {
     }
 
     pub(in crate::mldsa) fn flush_disagreements_to_disk() {
-        flush_store_to_disk(&DISAGREEMENT_STORE);
+        let _ = flush_store_to_disk(&DISAGREEMENT_STORE);
     }
 
     fn record_disagreement_sample(
@@ -554,7 +589,7 @@ mod worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.push(sample);
         }
-        flush_store_to_disk(&DISAGREEMENT_STORE);
+        let _ = flush_store_to_disk(&DISAGREEMENT_STORE);
     }
 
     #[must_use]
@@ -1042,9 +1077,16 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    static DISK_CAPTURE_TRACE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn disagreement_disk_capture_writes_capped_jsonl_owner_only_and_enforces_size_cap() {
         use std::sync::Mutex;
+
+        let _trace_guard = DISK_CAPTURE_TRACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("mldsa_shadow_disagreements.jsonl");
@@ -1213,5 +1255,310 @@ mod tests {
                 "latched persist_disabled must stop retries after symlink refusal"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disagreement_capture_logs_resolved_path_once_after_first_successful_write() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CapturedEvents {
+            first_write_paths: Vec<String>,
+        }
+
+        struct FirstWriteFieldVisitor {
+            capture_path: Option<String>,
+        }
+
+        impl tracing::field::Visit for FirstWriteFieldVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "capture_path" {
+                    self.capture_path = Some(format!("{value:?}"));
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "capture_path" {
+                    self.capture_path = Some(value.to_owned());
+                }
+            }
+        }
+
+        struct CaptureSubscriber {
+            events: Arc<Mutex<CapturedEvents>>,
+        }
+
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "crypto"
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut visitor = FirstWriteFieldVisitor { capture_path: None };
+                    event.record(&mut visitor);
+                    if let Some(path) = visitor.capture_path {
+                        self.events.lock().unwrap().first_write_paths.push(path);
+                    }
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let sample = |tag: u8| MlDsaShadowDisagreementSample {
+            level: 87,
+            pk: vec![tag, 2],
+            msg: vec![tag, 3, 4],
+            msg_truncated: false,
+            ctx: b"ctx".to_vec(),
+            sig: vec![tag, 5],
+            rust_result: true,
+            native_result: false,
+            input_sha256: format!("{tag:02x}").repeat(32),
+        };
+
+        let _trace_guard = DISK_CAPTURE_TRACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let events = Arc::new(Mutex::new(CapturedEvents::default()));
+        let subscriber = CaptureSubscriber {
+            events: Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let dir = tempfile::tempdir().expect("create tempdir");
+            let path1 = dir.path().join("capture_one.jsonl");
+            let store = Mutex::new(worker::DisagreementCaptureStore::new());
+            store.lock().unwrap().set_file_path(path1.clone());
+
+            // 1. Zero disagreements -> no write, no first-write log.
+            assert!(!worker::flush_store_to_disk(&store));
+            assert!(!store.lock().unwrap().has_logged_first_write());
+            assert!(events.lock().unwrap().first_write_paths.is_empty());
+
+            // 2. First successful write -> flips `logged_first_write` and emits ONE warn log
+            //    carrying the canonicalized capture file path.
+            store.lock().unwrap().push(sample(1));
+            assert!(worker::flush_store_to_disk(&store));
+            assert!(store.lock().unwrap().has_logged_first_write());
+            let expected_path1 = std::fs::canonicalize(&path1)
+                .unwrap_or_else(|_| path1.clone())
+                .display()
+                .to_string();
+            {
+                let captured = events.lock().unwrap();
+                assert_eq!(
+                    captured.first_write_paths.len(),
+                    1,
+                    "first successful write must emit exactly one path log"
+                );
+                assert_eq!(captured.first_write_paths[0], expected_path1);
+            }
+
+            // 3. Subsequent successful writes to the same path must NOT emit the path log again.
+            store.lock().unwrap().push(sample(2));
+            assert!(!worker::flush_store_to_disk(&store));
+            store.lock().unwrap().push(sample(3));
+            assert!(!worker::flush_store_to_disk(&store));
+            assert!(store.lock().unwrap().has_logged_first_write());
+            assert_eq!(
+                events.lock().unwrap().first_write_paths.len(),
+                1,
+                "subsequent writes to the same path must not repeat the first-write path log"
+            );
+
+            // 4. Configuring a new path resets `logged_first_write`, and writing to an unwriteable
+            //    non-regular target (directory) must NOT flip `logged_first_write` or log a path.
+            let dir_target = dir.path().join("not_a_file_dir");
+            std::fs::create_dir(&dir_target).expect("create dir target");
+            store.lock().unwrap().set_file_path(dir_target);
+            assert!(
+                !store.lock().unwrap().has_logged_first_write(),
+                "set_file_path with a new path must reset logged_first_write"
+            );
+            assert!(!worker::flush_store_to_disk(&store));
+            assert!(
+                !store.lock().unwrap().has_logged_first_write(),
+                "refused write to a directory must not flip logged_first_write"
+            );
+            assert!(store.lock().unwrap().is_persist_disabled());
+            assert_eq!(
+                events.lock().unwrap().first_write_paths.len(),
+                1,
+                "refused write must not emit a first-write path log"
+            );
+
+            // 5. Refused write at the 2 MiB hard cap also leaves `logged_first_write == false`.
+            let capped_path = dir.path().join("already_capped.jsonl");
+            std::fs::write(
+                &capped_path,
+                vec![b'x'; worker::MAX_DISAGREEMENT_FILE_BYTES as usize],
+            )
+            .expect("seed capped file");
+            store.lock().unwrap().set_file_path(capped_path);
+            assert!(!worker::flush_store_to_disk(&store));
+            assert!(
+                !store.lock().unwrap().has_logged_first_write(),
+                "write refused at 2 MiB cap must not flip logged_first_write"
+            );
+            assert_eq!(events.lock().unwrap().first_write_paths.len(), 1);
+
+            // 6. Configuring a fresh valid path logs once on its first successful write.
+            let path2 = dir.path().join("capture_two.jsonl");
+            store.lock().unwrap().set_file_path(path2.clone());
+            assert!(worker::flush_store_to_disk(&store));
+            assert!(store.lock().unwrap().has_logged_first_write());
+            let expected_path2 = std::fs::canonicalize(&path2)
+                .unwrap_or_else(|_| path2.clone())
+                .display()
+                .to_string();
+            let captured = events.lock().unwrap();
+            assert_eq!(captured.first_write_paths.len(), 2);
+            assert_eq!(captured.first_write_paths[1], expected_path2);
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disagreement_append_inserts_newline_separator_and_accounts_for_cap() {
+        use std::sync::Mutex;
+
+        let _trace_guard = DISK_CAPTURE_TRACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let make_sample = |tag: u8| MlDsaShadowDisagreementSample {
+            level: 87,
+            pk: vec![tag, 0xaa],
+            msg: vec![tag, 0xbb],
+            msg_truncated: false,
+            ctx: b"ctx".to_vec(),
+            sig: vec![tag, 0xcc],
+            rust_result: true,
+            native_result: false,
+            input_sha256: format!("{tag:02x}").repeat(32),
+        };
+
+        // (a) Existing valid JSONL file WITHOUT trailing `\n`: appending must insert a `\n`
+        //     separator before the first new record, keep both lines independently valid JSON,
+        //     preserve trailing `\n`, and avoid inserting extra blank lines on subsequent records.
+        let path_no_nl = dir.path().join("existing_no_trailing_nl.jsonl");
+        let prior_line = r#"{"level":87,"pk_hex":"01","msg_hex":"02","msg_truncated":false,"ctx_hex":"","sig_hex":"03","rust_result":true,"native_result":false,"input_sha256":"00"}"#;
+        std::fs::write(&path_no_nl, prior_line.as_bytes()).expect("seed file without trailing nl");
+
+        let store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = store.lock().unwrap();
+            g.set_file_path(path_no_nl.clone());
+            g.push(make_sample(1));
+            g.push(make_sample(2));
+        }
+        assert!(worker::flush_store_to_disk(&store));
+
+        let contents = std::fs::read_to_string(&path_no_nl).expect("read appended file");
+        assert!(
+            contents.ends_with('\n'),
+            "appended JSONL capture must end with a trailing newline"
+        );
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected 1 existing + 2 appended lines with no blank separator lines"
+        );
+        let v0: serde_json::Value = serde_json::from_str(lines[0]).expect("line 0 valid JSON");
+        let v1: serde_json::Value = serde_json::from_str(lines[1]).expect("line 1 valid JSON");
+        let v2: serde_json::Value = serde_json::from_str(lines[2]).expect("line 2 valid JSON");
+        assert_eq!(v0["pk_hex"], "01");
+        assert_eq!(v1["pk_hex"], "01aa");
+        assert_eq!(v2["pk_hex"], "02aa");
+
+        // Measure the exact serialized length (including trailing `\n`) of `make_sample(9)`.
+        let probe_path = dir.path().join("probe.jsonl");
+        let probe_store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = probe_store.lock().unwrap();
+            g.set_file_path(probe_path.clone());
+            g.push(make_sample(9));
+        }
+        assert!(worker::flush_store_to_disk(&probe_store));
+        let record_line_len = std::fs::read(&probe_path).expect("read probe").len();
+        let max_bytes = worker::MAX_DISAGREEMENT_FILE_BYTES as usize;
+
+        // (b) Exact 2 MiB boundary where `existing.len() + record_line.len() == max_bytes`
+        //     without a trailing `\n`: the 1-byte separator pushes it 1 byte over `max_bytes`,
+        //     so persistence must cap cleanly (`appended == 0`) and leave the existing file
+        //     byte-for-byte untouched with zero stray `\n`.
+        let boundary_over_path = dir.path().join("boundary_over.jsonl");
+        let existing_over = vec![b'a'; max_bytes - record_line_len];
+        assert!(!existing_over.ends_with(b"\n"));
+        std::fs::write(&boundary_over_path, &existing_over).expect("seed over-cap file");
+
+        let over_store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = over_store.lock().unwrap();
+            g.set_file_path(boundary_over_path.clone());
+            g.push(make_sample(9));
+        }
+        assert!(
+            !worker::flush_store_to_disk(&over_store),
+            "exceeding cap by the 1-byte newline separator must not report a successful write"
+        );
+        assert!(over_store.lock().unwrap().is_persist_disabled());
+        assert!(!over_store.lock().unwrap().has_logged_first_write());
+        assert_eq!(
+            std::fs::read(&boundary_over_path).expect("read boundary_over"),
+            existing_over,
+            "existing file must remain untouched with zero stray newline when capped"
+        );
+
+        // (c) Exact 2 MiB boundary where `existing.len() + 1 + record_line.len() == max_bytes`
+        //     without a trailing `\n`: fits exactly, inserts the 1-byte separator, and reaches
+        //     `max_bytes` cleanly.
+        let boundary_fit_path = dir.path().join("boundary_fit.jsonl");
+        let prefix = r#"{"pad":""#;
+        let suffix = r#""}"#;
+        let target_existing_len = max_bytes - record_line_len - 1;
+        let pad_len = target_existing_len - prefix.len() - suffix.len();
+        let mut existing_fit = Vec::with_capacity(target_existing_len);
+        existing_fit.extend_from_slice(prefix.as_bytes());
+        existing_fit.resize(prefix.len() + pad_len, b'z');
+        existing_fit.extend_from_slice(suffix.as_bytes());
+        assert_eq!(existing_fit.len(), target_existing_len);
+        assert!(!existing_fit.ends_with(b"\n"));
+        std::fs::write(&boundary_fit_path, &existing_fit).expect("seed exact-fit file");
+
+        let fit_store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = fit_store.lock().unwrap();
+            g.set_file_path(boundary_fit_path.clone());
+            g.push(make_sample(9));
+        }
+        assert!(worker::flush_store_to_disk(&fit_store));
+        let fit_bytes = std::fs::read(&boundary_fit_path).expect("read boundary_fit");
+        assert_eq!(fit_bytes.len(), max_bytes);
+        assert!(fit_bytes.ends_with(b"\n"));
+        let fit_text = std::str::from_utf8(&fit_bytes).expect("utf8");
+        let fit_lines: Vec<&str> = fit_text.lines().collect();
+        assert_eq!(fit_lines.len(), 2);
+        let _: serde_json::Value = serde_json::from_str(fit_lines[0]).expect("fit line 0 JSON");
+        let fit_v1: serde_json::Value =
+            serde_json::from_str(fit_lines[1]).expect("fit line 1 JSON");
+        assert_eq!(fit_v1["pk_hex"], "09aa");
     }
 }
