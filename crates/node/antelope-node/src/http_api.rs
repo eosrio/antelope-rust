@@ -3983,6 +3983,26 @@ fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     })
 }
 
+/// Spring v1.2.2 `fc::variant::as_bool` (`libfc/src/variant.cpp:439`), for flags
+/// that default to false. Numbers use a zero test; strings must be exactly "true" or "false".
+fn parse_bool_param(params: &Map<String, Value>, field: &str) -> Result<bool, ApiError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) => n.as_f64().map(|v| v != 0.0),
+        Some(Value::String(s)) => s.parse::<bool>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: format!(
+                "Unable to parse valid input from POST body: invalid boolean '{field}'"
+            ),
+        })
+    })
+}
+
 fn parse_required_name(obj: &Map<String, Value>, field: &str) -> Result<Name, ApiError> {
     let raw = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
         ApiError::Spring(SpringRpcError::ChainTypeException(format!(
@@ -4230,10 +4250,7 @@ fn handle_get_block_header(
         .or_else(|| params.get("block_num"))
         .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
     let lookup = parse_block_lookup(val, "block_num_or_id")?;
-    let include_extensions = params
-        .get("include_extensions")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let include_extensions = parse_bool_param(&params, "include_extensions")?;
     Ok((200, block_header_json(service, lookup, include_extensions)?))
 }
 
@@ -4924,7 +4941,7 @@ fn handle_get_table_rows(
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
-    let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let want_json = parse_bool_param(&params, "json")?;
     let code = parse_required_name(&params, "code")?;
     let scope_val = params
         .get("scope")
@@ -5001,14 +5018,8 @@ fn handle_get_table_rows(
     } else {
         raw_limit.min(effective_cap)
     };
-    let reverse = params
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let show_payer = params
-        .get("show_payer")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let reverse = parse_bool_param(&params, "reverse")?;
+    let show_payer = parse_bool_param(&params, "show_payer")?;
 
     let time_limit = row_walk_time_limit(config, &params)?;
 
@@ -5125,10 +5136,7 @@ fn handle_get_table_by_scope(
     } else {
         raw_limit.min(effective_cap)
     };
-    let reverse = params
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let reverse = parse_bool_param(&params, "reverse")?;
     let show_payer = params
         .get("show_payer")
         .and_then(Value::as_bool)
@@ -5274,14 +5282,8 @@ fn handle_get_activated_protocol_features(
     let lower_bound = parse_optional_u32_param(&params, "lower_bound")?;
     let upper_bound = parse_optional_u32_param(&params, "upper_bound")?;
     let limit = parse_optional_u32_param(&params, "limit")?.unwrap_or(u32::MAX);
-    let search_by_block_num = params
-        .get("search_by_block_num")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let reverse = params
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let search_by_block_num = parse_bool_param(&params, "search_by_block_num")?;
+    let reverse = parse_bool_param(&params, "reverse")?;
 
     let req = ActivatedProtocolFeaturesRequest {
         lower_bound,
@@ -5414,7 +5416,7 @@ fn handle_get_producers(
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
-    let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let want_json = parse_bool_param(&params, "json")?;
     let lower_bound = parse_optional_name(&params, "lower_bound")?.unwrap_or(Name::EMPTY);
     let limit = match params.get("limit") {
         None | Some(Value::Null) => 50u32,
@@ -9366,6 +9368,49 @@ mod tests {
         (status, value)
     }
 
+    #[test]
+    fn block_header_boolean_coercion_matches_spring() {
+        let svc = MockChainService::new();
+        let path = "/v1/chain/get_block_header";
+        for (flag, include) in [
+            (json!(true), true),
+            (json!("true"), true),
+            (json!(1), true),
+            (json!(-1), true),
+            (json!(u64::MAX), true),
+            (json!(-0.25), true),
+            (json!(false), false),
+            (json!("false"), false),
+            (json!(0), false),
+            (json!(-0.0), false),
+            (Value::Null, false),
+        ] {
+            let req = json!({ "block_num_or_id": 100, "include_extensions": flag });
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 200, "{req}: {body}");
+            assert_eq!(body.get("block_extensions").is_some(), include, "{req}");
+        }
+
+        for bad in [
+            json!("1"),
+            json!("0"),
+            json!("TRUE"),
+            json!(" true "),
+            json!(""),
+            json!([]),
+            json!({}),
+        ] {
+            let req = json!({ "block_num_or_id": 100, "include_extensions": bad });
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_200_006, "{req}: {body}");
+            assert_eq!(
+                body["error"]["name"], "invalid_http_request",
+                "{req}: {body}"
+            );
+        }
+    }
+
     fn sample_transfer_trx() -> Value {
         json!({
             "expiration": "2026-01-01T00:00:00",
@@ -10479,6 +10524,20 @@ mod prr045_abi_codec_tests {
             assert_eq!(status, 500, "{path}: {body}");
             assert_eq!(error_code(&body), 3_015_010, "{path}: {body}");
         }
+    }
+
+    #[test]
+    fn get_producers_numeric_json_flag_selects_decoded_rows() {
+        let svc = AbiTestService::new(Vec::new());
+        let (status, body) = call(
+            &config(None),
+            &svc,
+            "/v1/chain/get_producers",
+            json!({ "json": 1 }),
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"][0]["owner"], "alice");
     }
 
     #[test]

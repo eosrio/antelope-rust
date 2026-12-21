@@ -36,6 +36,8 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | `/v1/chain/abi_json_to_bin` / `abi_bin_to_json` | Off-thread ABI action packing and unpacking bounded by `[chain].abi_serializer_max_time_ms`. |
 | `/v1/node/get_supported_apis` | Enumerates enabled HTTP API paths on this instance. |
 
+The `json`, `reverse`, `search_by_block_num`, `include_extensions`, and `get_table_rows.show_payer` flags accept JSON booleans, the exact strings `"true"` and `"false"`, and numbers (nonzero means true). Omitted flags and `null` mean false. Other strings (including `"1"` and `"0"`), arrays, and objects return HTTP `400` (`invalid_http_request`, `3200006`).
+
 #### Action proof coverage
 
 `get_action_proof` reports `details_omitted: true` if **any** non-`onblock` details are missing in that block. Older nodes omit this field. The node skips leaves with more than 64 KiB of combined action data and return value (for example a `setcode` that uploads a large contract), and stops caching details when the next entry would exceed 4 MiB per block, including metadata. `eosio::onblock` is always excluded from filters and does not by itself set the flag.
