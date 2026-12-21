@@ -2475,22 +2475,44 @@ fn log_mldsa_verifier_startup_banner() {
 fn log_mldsa_verifier_startup_banner() {}
 
 #[cfg(feature = "native-mldsa")]
+fn configure_mldsa_shadow_disagreement_file(data_dir: &std::path::Path) {
+    antelope_crypto::set_mldsa_shadow_disagreement_file(
+        data_dir.join("mldsa_shadow_disagreements.jsonl"),
+    );
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn configure_mldsa_shadow_disagreement_file(_data_dir: &std::path::Path) {}
+
+#[cfg(feature = "native-mldsa")]
 fn log_mldsa_shadow_shutdown_summary() {
     let status = antelope_crypto::mldsa_verifier_status();
-    if !status.native_shadow_active {
-        return;
+    if status.native_shadow_active {
+        antelope_crypto::mldsa::mldsa_native_shadow_flush();
     }
-    antelope_crypto::mldsa::mldsa_native_shadow_flush();
+    antelope_crypto::flush_mldsa_shadow_disagreements_to_disk();
     let checked = antelope_crypto::mldsa_native_shadow_checked();
     let disagreements = antelope_crypto::mldsa_native_shadow_disagreements();
     let dropped = antelope_crypto::mldsa_native_shadow_dropped();
+    let disconnected = antelope_crypto::mldsa_native_shadow_disconnected();
+    if !status.native_shadow_active
+        && checked == 0
+        && disagreements == 0
+        && dropped == 0
+        && disconnected == 0
+    {
+        return;
+    }
     tracing::info!(
         target: "node",
         decider = status.decider,
+        worker_active = status.native_shadow_active,
         checked,
         disagreements,
         dropped,
-        "ML-DSA native shadow shutdown summary: checked={checked} disagreements={disagreements} dropped={dropped}",
+        disconnected,
+        "ML-DSA native shadow shutdown summary: worker_active={} checked={checked} disagreements={disagreements} dropped={dropped} disconnected={disconnected}",
+        status.native_shadow_active,
     );
 }
 
@@ -2817,6 +2839,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
     )?;
     registry.log_startup_banner(resolved_profile);
     http_route_registry.log_startup_banner();
+    configure_mldsa_shadow_disagreement_file(&opts.data_dir);
     log_mldsa_verifier_startup_banner();
     if let Some(path) = &config_path {
         tracing::info!(

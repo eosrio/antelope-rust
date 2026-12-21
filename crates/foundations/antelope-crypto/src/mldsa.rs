@@ -63,8 +63,8 @@ pub struct MlDsaVerifierStatus {
     pub decider: &'static str,
     /// Whether the optional `native-mldsa` Cargo feature was compiled in.
     pub native_compiled: bool,
-    /// Whether off-thread `antelope-mldsa-native` shadow verification is active on this target
-    /// and its background worker thread is healthy.
+    /// Whether off-thread `antelope-mldsa-native` shadow verification is compiled for this target
+    /// and its background worker thread has spawned and has not exited or panicked.
     pub native_shadow_active: bool,
     /// Whether `antelope-mldsa-native` detected runtime x86-64 AVX2 + POPCNT support.
     pub native_avx2_available: bool,
@@ -119,12 +119,26 @@ pub fn mldsa_native_shadow_checked() -> u64 {
     }
 }
 
-/// Cumulative count of Stage 1 `native-mldsa` shadow jobs dropped due to queue backpressure.
+/// Cumulative count of Stage 1 `native-mldsa` shadow jobs dropped due to bounded queue backpressure.
 #[must_use]
 pub fn mldsa_native_shadow_dropped() -> u64 {
     #[cfg(feature = "native-mldsa")]
     {
         native_shadow::dropped_count()
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        0
+    }
+}
+
+/// Cumulative count of Stage 1 `native-mldsa` shadow jobs skipped because the worker thread
+/// exited or disconnected (distinguished from bounded full-queue drops).
+#[must_use]
+pub fn mldsa_native_shadow_disconnected() -> u64 {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::disconnected_count()
     }
     #[cfg(not(feature = "native-mldsa"))]
     {
@@ -142,6 +156,29 @@ pub fn mldsa_shadow_disagreement_samples() -> Vec<MlDsaShadowDisagreementSample>
     #[cfg(not(feature = "native-mldsa"))]
     {
         Vec::new()
+    }
+}
+
+/// Configures an optional on-disk JSONL path where up to the first 8 Stage 1 `native-mldsa`
+/// shadow disagreements are persisted (bounded hex records; no file is created when zero
+/// disagreements occur).
+pub fn set_mldsa_shadow_disagreement_file(path: std::path::PathBuf) {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::set_disagreement_file(path);
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        let _ = path;
+    }
+}
+
+/// Flushes any captured Stage 1 `native-mldsa` shadow disagreements to the configured on-disk
+/// JSONL capture file. Does nothing (and creates no file) when zero disagreements occurred.
+pub fn flush_mldsa_shadow_disagreements_to_disk() {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::flush_disagreements_to_disk();
     }
 }
 

@@ -52,13 +52,6 @@ The `antelope-mldsa-native` crate itself carries SPDX license expression
    - AVX-512 is explicitly disabled (`#if defined(MLD_SYS_X86_64_AVX512) #error`) and rejected
      by the Rust capability probe allow-list.
 
-4. **Process-level fault boundary (why `native-mldsa` is opt-in and off by default):**
-   - Although Stage 1 runs `antelope-mldsa-native` off-thread in shadow mode without influencing
-     the deciding pure-Rust verifier (`ml-dsa 0.1.2`), an unrecoverable C/FFI fault (such as
-     `SIGSEGV` or `SIGILL`) on the shadow worker thread would still abort the host process.
-     This is a deliberate reason `native-mldsa` (and `antelope-mldsa-native/native`) stays
-     disabled by default until Stage 1 shadow validation completes.
-
 3. **Verify stack frame sizing (`MLD_CONFIG_REDUCE_RAM` not required):**
    - Upstream `mldsa/mldsa_native.h` specifies the exact `MLD_ALLOC` stack totals for verify
      without `MLD_CONFIG_REDUCE_RAM`:
@@ -70,6 +63,19 @@ The `antelope-mldsa-native` crate itself carries SPDX license expression
      explicitly spawned with a 2 MiB stack — leaving >28x headroom even on 2 MiB threads and
      >450x headroom on execution threads. Unit and integration tests also verify ML-DSA-87 on a
      constrained 256 KiB thread stack.
+
+4. **Process-level fault boundary & Stage 1 operational guidance:**
+   - Although Stage 1 runs `antelope-mldsa-native` off-thread in shadow mode without influencing
+     the deciding pure-Rust verifier (`ml-dsa 0.1.2`), an unrecoverable C/FFI fault (such as
+     `SIGSEGV` or `SIGILL`) on the shadow worker thread would still abort the host process.
+     This is a deliberate reason `native-mldsa` (and `antelope-mldsa-native/native`) stays
+     disabled by default until Stage 1 shadow validation completes.
+   - Collect Stage 1 shadow verification evidence on **non-producing nodes** (not block-producing
+     nodes): enqueueing a shadow job copies `pk`, `sig`, `msg`, and `ctx` on the deciding thread
+     (~1.8–28 us depending on message size up to the 64 KiB host limit), and a C/FFI fault would
+     terminate the node process.
+   - Monitor `antelope_mldsa_shadow_dropped_total` (and shutdown `dropped`): any `dropped > 0`
+     means the 64-slot bounded queue experienced backpressure and shadow coverage was incomplete.
 
 ## Offline Verification
 

@@ -116,9 +116,10 @@ pub use mldsa::{
     MLDSA65_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA87_KEY_HINT_LEN, MLDSA87_PUBLIC_KEY_LEN,
     MLDSA87_SEED_LEN, MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, MlDsa65PublicKey,
     MlDsa65SecretKey, MlDsa65Signature, MlDsaPublicKey, MlDsaSecretKey,
-    MlDsaShadowDisagreementSample, MlDsaSignature, MlDsaVerifierStatus, mldsa_any_verify_bytes,
-    mldsa_fips204_verify_bytes, mldsa_key_hint, mldsa_native_shadow_checked,
-    mldsa_native_shadow_disagreements, mldsa_native_shadow_dropped, mldsa_public_key_from_str,
+    MlDsaShadowDisagreementSample, MlDsaSignature, MlDsaVerifierStatus,
+    flush_mldsa_shadow_disagreements_to_disk, mldsa_any_verify_bytes, mldsa_fips204_verify_bytes,
+    mldsa_key_hint, mldsa_native_shadow_checked, mldsa_native_shadow_disagreements,
+    mldsa_native_shadow_disconnected, mldsa_native_shadow_dropped, mldsa_public_key_from_str,
     mldsa_public_key_to_str, mldsa_secret_key_from_str, mldsa_secret_key_to_str,
     mldsa_shadow_disagreement_samples, mldsa_sign, mldsa_sign_pop, mldsa_signature_from_str,
     mldsa_signature_to_str, mldsa_verifier_status, mldsa_verify, mldsa_verify_bytes,
@@ -128,6 +129,7 @@ pub use mldsa::{
     mldsa65_sign, mldsa65_sign_pop, mldsa65_signature_from_str, mldsa65_signature_to_str,
     mldsa65_verify, mldsa65_verify_bytes, mldsa65_verify_pop, mldsa65_verify_with_context,
     mldsa65_wire_signature_from_str, mldsa65_wire_signature_to_str,
+    set_mldsa_shadow_disagreement_file,
 };
 pub use schnorr::{
     BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_DIGEST_LEN,

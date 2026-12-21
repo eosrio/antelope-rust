@@ -4508,21 +4508,42 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
 
     #[cfg(feature = "native-mldsa")]
-    if antelope_crypto::mldsa_verifier_status().native_shadow_active {
+    {
+        let status = antelope_crypto::mldsa_verifier_status();
         write_mldsa_shadow_metrics(
             &mut out,
+            status.native_shadow_active,
             antelope_crypto::mldsa_native_shadow_checked(),
             antelope_crypto::mldsa_native_shadow_disagreements(),
             antelope_crypto::mldsa_native_shadow_dropped(),
+            antelope_crypto::mldsa_native_shadow_disconnected(),
         );
     }
 
     out
 }
 
-/// Renders Stage 1 `native-mldsa` off-thread shadow verification counters.
+/// Renders Stage 1 `native-mldsa` off-thread shadow verification worker status and counters.
 #[cfg(any(feature = "native-mldsa", test))]
-fn write_mldsa_shadow_metrics(out: &mut String, checked: u64, disagreements: u64, dropped: u64) {
+fn write_mldsa_shadow_metrics(
+    out: &mut String,
+    worker_active: bool,
+    checked: u64,
+    disagreements: u64,
+    dropped: u64,
+    disconnected: u64,
+) {
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_worker_active 1 while the Stage 1 native-mldsa shadow worker thread is alive, 0 if unsupported or exited."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_worker_active gauge");
+    let _ = writeln!(
+        out,
+        "antelope_mldsa_shadow_worker_active {}",
+        u8::from(worker_active)
+    );
+
     let _ = writeln!(
         out,
         "# HELP antelope_mldsa_shadow_checked_total Stage 1 native-mldsa off-thread shadow verifications completed."
@@ -4549,6 +4570,19 @@ fn write_mldsa_shadow_metrics(out: &mut String, checked: u64, disagreements: u64
     );
     let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_dropped_total counter");
     let _ = writeln!(out, "antelope_mldsa_shadow_dropped_total {dropped}");
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_disconnected_total Stage 1 native-mldsa shadow verification jobs skipped because the worker thread exited or disconnected."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_mldsa_shadow_disconnected_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_mldsa_shadow_disconnected_total {disconnected}"
+    );
 }
 
 /// `[ha_mesh]` threshold cosign and replicated-FSI admission metrics (PRR-068).
@@ -7276,12 +7310,21 @@ mod prr045_read_view_metrics_tests {
     #[test]
     fn mldsa_shadow_prometheus_metrics_format() {
         let mut out = String::new();
-        write_mldsa_shadow_metrics(&mut out, 42, 0, 3);
+        write_mldsa_shadow_metrics(&mut out, true, 42, 0, 3, 0);
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_worker_active gauge\n"));
+        assert!(out.contains("antelope_mldsa_shadow_worker_active 1\n"));
         assert!(out.contains("# TYPE antelope_mldsa_shadow_checked_total counter\n"));
         assert!(out.contains("antelope_mldsa_shadow_checked_total 42\n"));
         assert!(out.contains("# TYPE antelope_mldsa_shadow_disagreements_total counter\n"));
         assert!(out.contains("antelope_mldsa_shadow_disagreements_total 0\n"));
         assert!(out.contains("# TYPE antelope_mldsa_shadow_dropped_total counter\n"));
         assert!(out.contains("antelope_mldsa_shadow_dropped_total 3\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_disconnected_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_disconnected_total 0\n"));
+
+        let mut inactive = String::new();
+        write_mldsa_shadow_metrics(&mut inactive, false, 42, 1, 5, 7);
+        assert!(inactive.contains("antelope_mldsa_shadow_worker_active 0\n"));
+        assert!(inactive.contains("antelope_mldsa_shadow_disconnected_total 7\n"));
     }
 }

@@ -151,6 +151,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
+ "tempfile",
  "thiserror",
  "tracing",
  "x25519-dalek",
