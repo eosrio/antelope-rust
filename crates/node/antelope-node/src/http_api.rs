@@ -55,6 +55,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rs_abieos::{AbiHandle, Abieos, CodecOptions};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4031,6 +4032,35 @@ fn parse_optional_name(obj: &Map<String, Value>, field: &str) -> Result<Option<N
     }
 }
 
+/// Spring v1.2.2 `fc::variant::as_uint64` (variant.cpp:398). Keep the token:
+/// fc's legacy JSON reader rejects overflowing integers and treats exponent
+/// notation as a string, whereas serde_json::Value turns both into doubles.
+fn fc_as_uint64(value: &RawValue) -> Option<u64> {
+    match value.get() {
+        "null" | "false" => Some(0),
+        "true" => Some(1),
+        raw if raw.starts_with('"') => {
+            #[derive(Deserialize)]
+            struct Decimal<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+            // boost::lexical_cast<uint64_t> accepts one sign, checks the
+            // unsigned magnitude for overflow, then negates modulo 2^64.
+            let Decimal(text) = serde_json::from_str(raw).ok()?;
+            let n = text.parse::<i128>().ok()?;
+            (n.unsigned_abs() <= u128::from(u64::MAX)).then_some(n as u64)
+        }
+        raw if raw.starts_with(['[', '{']) || raw.contains(['e', 'E']) => None,
+        raw if raw.contains('.') => {
+            // C++ [conv.fpint] is undefined outside this range after truncation.
+            const TWO_TO_64: f64 = (1_u128 << 64) as f64;
+            let n = raw.parse::<f64>().ok()?.trunc();
+            (0.0..TWO_TO_64).contains(&n).then_some(n as u64)
+        }
+        raw if raw.starts_with('-') => raw.parse::<i64>().ok().map(|n| n as u64),
+        raw => raw.parse().ok(),
+    }
+}
+
 fn parse_block_lookup(val: &Value, field: &str) -> Result<BlockLookup, ApiError> {
     if let Some(n) = val.as_u64() {
         let num = u32::try_from(n).map_err(|_| {
@@ -4475,13 +4505,30 @@ fn handle_get_block_info(
     service: &dyn ChainApiService,
     body: &[u8],
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
-    let val = params
-        .get("block_num")
-        .or_else(|| params.get("block_num_or_id"))
-        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num'".into()))?;
-    let lookup = parse_block_lookup(val, "block_num")?;
-    let block = service.get_signed_block(lookup)?;
+    #[derive(Deserialize)]
+    struct GetBlockInfoParams<'a> {
+        #[serde(borrow)]
+        block_num: Option<&'a RawValue>,
+    }
+
+    require_params_body(body)?;
+    let invalid = || {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: "Unable to parse valid input from POST body".into(),
+        })
+    };
+    // Serde also accepts positional arrays for structs; fc reflects objects only.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid());
+    }
+    let params: GetBlockInfoParams<'_> = serde_json::from_slice(body).map_err(|_| invalid())?;
+    // Unlike get_block, Spring reflects only uint32_t block_num = 0 here.
+    let height = match params.block_num {
+        Some(value) => fc_as_uint64(value).ok_or_else(invalid)? as u32,
+        None => 0,
+    };
+    let block = service.get_signed_block(BlockLookup::Num(height))?;
     let timing = service.timing_spec();
     let id = block
         .block_id()
@@ -9366,6 +9413,96 @@ mod tests {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|e| panic!("{route}: {e}: {}", String::from_utf8_lossy(&bytes)));
         (status, value)
+    }
+
+    #[test]
+    fn block_info_looks_up_spring_uint32_heights() {
+        let mut svc = MockChainService::new();
+        svc.available_blocks = 1..=u32::MAX;
+        let path = "/v1/chain/get_block_info";
+        for (value, height) in [
+            (json!(true), 1),
+            (json!(1.5), 1),
+            (json!("+1"), 1),
+            (json!(format!("{:064}", 1)), 1),
+            (json!(4_294_967_396_u64), 100),
+            (json!(4_294_967_396.75), 100),
+            (json!("4294967396"), 100),
+            (json!(-4_294_967_196_i64), 100),
+            (json!(-1), u32::MAX),
+            (json!("-1"), u32::MAX),
+            (json!(u64::MAX), u32::MAX),
+            (json!("18446744073709551615"), u32::MAX),
+            (json!("-18446744073709551615"), 1),
+        ] {
+            let req = json!({ "block_num": value });
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 200, "{req}: {body}");
+            assert_eq!(body["block_num"], height, "{req}: {body}");
+        }
+
+        // The only missing height in this service is zero. A miss is not a parse failure.
+        for req in [
+            json!({ "block_num": null }),
+            json!({ "block_num": false }),
+            json!({ "block_num": -0.5 }),
+            json!({ "block_num": "-0" }),
+            json!({ "block_num": i64::MIN }),
+            json!({ "block_num": 4_294_967_296_u64 }),
+            json!({ "block_num": "4294967296" }),
+            json!({ "block_num_or_id": 100 }),
+        ] {
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_100_002, "{req}: {body}");
+            assert_eq!(body["error"]["name"], "unknown_block_exception", "{req}");
+        }
+    }
+
+    #[test]
+    fn block_info_rejects_invalid_fc_inputs_before_lookup() {
+        let svc = MockChainService::new();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        // Send literal tokens: round-tripping through Value loses exponent and overflow cases.
+        let reject = |req: &str| {
+            let (status, bytes) = dispatch_http_request(
+                &cfg,
+                &svc,
+                "POST",
+                "/v1/chain/get_block_info",
+                req.as_bytes(),
+            );
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_200_006, "{req}: {body}");
+            assert_eq!(body["error"]["name"], "invalid_http_request", "{req}");
+        };
+        for req in ["", "{}", " { \t } ", "[100]", "null", "{"] {
+            reject(req);
+        }
+        for token in [
+            r#""""#,
+            r#""abc""#,
+            r#"" 100""#,
+            r#""100 ""#,
+            r#""-+1""#,
+            r#""1.5""#,
+            r#""0x10""#,
+            r#""18446744073709551616""#,
+            r#""-18446744073709551616""#,
+            "18446744073709551616",
+            "-9223372036854775809",
+            "18446744073709551616.0",
+            "-1.0",
+            "1e2",
+            "1.0E+2",
+            "[]",
+            "{}",
+        ] {
+            reject(&format!(r#"{{"block_num":{token}}}"#));
+        }
+        let id = svc.sample_block.block_id().unwrap();
+        reject(&format!(r#"{{"block_num":"{id}"}}"#));
     }
 
     #[test]
