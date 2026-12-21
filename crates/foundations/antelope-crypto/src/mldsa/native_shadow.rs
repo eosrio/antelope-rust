@@ -1,11 +1,16 @@
 //! Bounded off-thread Stage 1 shadow verification comparing `antelope-mldsa-native`
 //! against the deciding `ml-dsa 0.1.2` verifier.
 //!
-//! Invariants:
+//! Invariants and hot-path cost:
 //! - Zero `unsafe` code (`antelope-crypto` keeps `unsafe_code = "deny"`).
-//! - Non-blocking `try_send` on a bounded `sync_channel(64)` with silent drop on backpressure:
-//!   zero added latency on the deciding/producing hot path.
-//! - Rate-limited `tracing::error!` on any disagreement carrying ONLY
+//! - On the deciding thread, enqueueing performs a non-blocking `try_send` onto a bounded
+//!   `sync_channel(64)` with silent drop on backpressure. Before `try_send`, it copies `pk`,
+//!   `sig`, `msg`, and `ctx` into heap buffers (up to ~72 KiB at the 64 KiB WASM host message
+//!   limit) and, if not already initialized at startup, spawns the background worker thread once.
+//!   It never blocks on C verification and can never alter the deciding `ml-dsa 0.1.2` result.
+//! - On any disagreement, the worker increments the disagreement counter, captures up to the
+//!   first 8 disagreeing inputs in memory (truncating captured message bytes at 64 KiB), and
+//!   emits a rate-limited `tracing::error!` carrying ONLY
 //!   `SHA-256(level || pk || msg || ctx || sig)` (never raw key/message/context/signature bytes).
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,12 +20,11 @@ use sha2::{Digest, Sha256};
 
 use super::{
     MLDSA44_PUBLIC_KEY_LEN, MLDSA44_SIGNATURE_LEN, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
-    MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN,
+    MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN, MlDsaShadowDisagreementSample,
 };
 
 static SHADOW_CHECKED: AtomicU64 = AtomicU64::new(0);
 static SHADOW_DISAGREEMENTS: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(test, not(target_arch = "wasm32")))]
 static SHADOW_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 #[must_use]
@@ -33,21 +37,29 @@ pub(super) fn disagreement_count() -> u64 {
     SHADOW_DISAGREEMENTS.load(Ordering::Relaxed)
 }
 
+#[must_use]
+pub(super) fn dropped_count() -> u64 {
+    SHADOW_DROPPED.load(Ordering::Relaxed)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod worker {
     use super::*;
-    use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{self, SyncSender, TrySendError};
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    const SHADOW_QUEUE_CAPACITY: usize = 64;
+    pub(super) const SHADOW_QUEUE_CAPACITY: usize = 64;
     const SHADOW_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
-    const LOG_BURST_LIMIT: u64 = 5;
-    const LOG_MIN_INTERVAL: Duration = Duration::from_secs(10);
+    pub(super) const LOG_BURST_LIMIT: u64 = 5;
+    pub(super) const LOG_MIN_INTERVAL: Duration = Duration::from_secs(10);
+    pub(super) const MAX_CAPTURED_DISAGREEMENTS: usize = 8;
+    pub(super) const MAX_CAPTURED_MSG_BYTES: usize = 65_536;
 
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
     static DISPATCHER: OnceLock<Option<SyncSender<ShadowMsg>>> = OnceLock::new();
+    static DISAGREEMENT_SAMPLES: Mutex<Vec<MlDsaShadowDisagreementSample>> = Mutex::new(Vec::new());
 
     enum ShadowPayload {
         MlDsa44 {
@@ -74,16 +86,21 @@ mod worker {
     enum ShadowMsg {
         Verify(ShadowJob),
         Fence(mpsc::SyncSender<()>),
+        #[cfg(any(test, feature = "test-hooks"))]
+        Pause {
+            entered: mpsc::SyncSender<()>,
+            release: mpsc::Receiver<()>,
+        },
     }
 
-    struct LogRateLimiter {
+    pub(super) struct LogRateLimiter {
         emitted: u64,
         suppressed: u64,
         last_log: Option<Instant>,
     }
 
     impl LogRateLimiter {
-        const fn new() -> Self {
+        pub(super) const fn new() -> Self {
             Self {
                 emitted: 0,
                 suppressed: 0,
@@ -91,7 +108,7 @@ mod worker {
             }
         }
 
-        fn should_log(&mut self, now: Instant) -> Option<u64> {
+        pub(super) fn should_log(&mut self, now: Instant) -> Option<u64> {
             let allow = if self.emitted < LOG_BURST_LIMIT {
                 true
             } else {
@@ -137,6 +154,56 @@ mod worker {
             .as_ref()
     }
 
+    #[must_use]
+    pub(in crate::mldsa) fn worker_active() -> bool {
+        dispatcher().is_some()
+    }
+
+    fn record_disagreement_sample(
+        level: u8,
+        pk: &[u8],
+        sig: &[u8],
+        job: &ShadowJob,
+        native_result: bool,
+        input_sha256: String,
+    ) {
+        let mut guard = DISAGREEMENT_SAMPLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_CAPTURED_DISAGREEMENTS {
+            return;
+        }
+        let msg_truncated = job.msg.len() > MAX_CAPTURED_MSG_BYTES;
+        let captured_len = job.msg.len().min(MAX_CAPTURED_MSG_BYTES);
+        guard.push(MlDsaShadowDisagreementSample {
+            level,
+            pk: pk.to_vec(),
+            msg: job.msg[..captured_len].to_vec(),
+            msg_truncated,
+            ctx: job.ctx.clone(),
+            sig: sig.to_vec(),
+            rust_result: job.expected,
+            native_result,
+            input_sha256,
+        });
+    }
+
+    #[must_use]
+    pub(in crate::mldsa) fn disagreement_samples() -> Vec<MlDsaShadowDisagreementSample> {
+        DISAGREEMENT_SAMPLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::mldsa) fn test_clear_samples() {
+        DISAGREEMENT_SAMPLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn worker_loop(rx: mpsc::Receiver<ShadowMsg>) {
         let mut limiter = LogRateLimiter::new();
         while let Ok(item) = rx.recv() {
@@ -167,10 +234,17 @@ mod worker {
                     SHADOW_CHECKED.fetch_add(1, Ordering::Relaxed);
                     if actual != job.expected {
                         let total = SHADOW_DISAGREEMENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                        let digest_hex =
+                            disagreement_digest_hex(level, pk_slice, &job.msg, &job.ctx, sig_slice);
+                        record_disagreement_sample(
+                            level,
+                            pk_slice,
+                            sig_slice,
+                            &job,
+                            actual,
+                            digest_hex.clone(),
+                        );
                         if let Some(suppressed) = limiter.should_log(Instant::now()) {
-                            let digest_hex = disagreement_digest_hex(
-                                level, pk_slice, &job.msg, &job.ctx, sig_slice,
-                            );
                             tracing::error!(
                                 target: "crypto",
                                 level,
@@ -187,6 +261,11 @@ mod worker {
                 }
                 ShadowMsg::Fence(ack) => {
                     let _ = ack.send(());
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                ShadowMsg::Pause { entered, release } => {
+                    let _ = entered.send(());
+                    let _ = release.recv();
                 }
             }
         }
@@ -284,11 +363,51 @@ mod worker {
             let _ = ack_rx.recv();
         }
     }
+
+    /// Guard that keeps the Stage 1 shadow worker thread paused until dropped (tests only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub struct MlDsaShadowPauseGuard {
+        _release_tx: Option<mpsc::SyncSender<()>>,
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::mldsa) fn test_pause_worker() -> MlDsaShadowPauseGuard {
+        let Some(tx) = dispatcher() else {
+            return MlDsaShadowPauseGuard { _release_tx: None };
+        };
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        if tx
+            .send(ShadowMsg::Pause {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .is_ok()
+        {
+            let _ = entered_rx.recv();
+        }
+        MlDsaShadowPauseGuard {
+            _release_tx: Some(release_tx),
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod worker {
     use super::*;
+
+    #[must_use]
+    pub(in crate::mldsa) fn worker_active() -> bool {
+        false
+    }
+
+    #[must_use]
+    pub(in crate::mldsa) fn disagreement_samples() -> Vec<MlDsaShadowDisagreementSample> {
+        Vec::new()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::mldsa) fn test_clear_samples() {}
 
     pub(in crate::mldsa) fn enqueue_44(
         _pk: &[u8; MLDSA44_PUBLIC_KEY_LEN],
@@ -318,6 +437,14 @@ mod worker {
     }
 
     pub(in crate::mldsa) fn flush() {}
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub struct MlDsaShadowPauseGuard;
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::mldsa) fn test_pause_worker() -> MlDsaShadowPauseGuard {
+        MlDsaShadowPauseGuard
+    }
 }
 
 /// Computes `SHA-256(level || pk || msg || ctx || sig)` as lowercase hex (zero raw bytes logged).
@@ -339,7 +466,13 @@ pub(super) fn disagreement_digest_hex(
     hex::encode(hasher.finalize())
 }
 
-pub(super) use worker::{enqueue_44, enqueue_65, enqueue_87, flush};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use worker::MlDsaShadowPauseGuard;
+pub(super) use worker::{
+    disagreement_samples, enqueue_44, enqueue_65, enqueue_87, flush, worker_active,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) use worker::{test_clear_samples, test_pause_worker};
 
 #[cfg(test)]
 mod tests {
@@ -354,5 +487,37 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(SHADOW_DROPPED.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn log_rate_limiter_enforces_burst_and_min_interval_suppression() {
+        use std::time::{Duration, Instant};
+
+        let mut limiter = worker::LogRateLimiter::new();
+        let t0 = Instant::now();
+
+        // First LOG_BURST_LIMIT (5) logs emit immediately with 0 suppressed.
+        for _ in 0..worker::LOG_BURST_LIMIT {
+            assert_eq!(limiter.should_log(t0), Some(0));
+        }
+
+        // Subsequent logs inside LOG_MIN_INTERVAL are suppressed.
+        assert_eq!(limiter.should_log(t0 + Duration::from_secs(1)), None);
+        assert_eq!(limiter.should_log(t0 + Duration::from_secs(5)), None);
+        assert_eq!(limiter.should_log(t0 + Duration::from_secs(9)), None);
+
+        // Once LOG_MIN_INTERVAL elapses, next log emits and reports the exact suppressed count.
+        assert_eq!(limiter.should_log(t0 + worker::LOG_MIN_INTERVAL), Some(3));
+
+        // Immediately after emitting, logs are rate-limited again until another interval passes.
+        assert_eq!(
+            limiter.should_log(t0 + worker::LOG_MIN_INTERVAL + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            limiter.should_log(t0 + worker::LOG_MIN_INTERVAL * 2),
+            Some(1)
+        );
     }
 }

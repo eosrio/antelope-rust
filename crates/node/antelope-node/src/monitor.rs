@@ -4507,7 +4507,48 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         write_ha_cosign_metrics(&mut out, &ha);
     }
 
+    #[cfg(feature = "native-mldsa")]
+    if antelope_crypto::mldsa_verifier_status().native_shadow_active {
+        write_mldsa_shadow_metrics(
+            &mut out,
+            antelope_crypto::mldsa_native_shadow_checked(),
+            antelope_crypto::mldsa_native_shadow_disagreements(),
+            antelope_crypto::mldsa_native_shadow_dropped(),
+        );
+    }
+
     out
+}
+
+/// Renders Stage 1 `native-mldsa` off-thread shadow verification counters.
+#[cfg(any(feature = "native-mldsa", test))]
+fn write_mldsa_shadow_metrics(out: &mut String, checked: u64, disagreements: u64, dropped: u64) {
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_checked_total Stage 1 native-mldsa off-thread shadow verifications completed."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_checked_total counter");
+    let _ = writeln!(out, "antelope_mldsa_shadow_checked_total {checked}");
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_disagreements_total Stage 1 native-mldsa shadow verifications that disagreed with ml-dsa 0.1.2."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_mldsa_shadow_disagreements_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_mldsa_shadow_disagreements_total {disagreements}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_dropped_total Stage 1 native-mldsa shadow verification jobs dropped due to bounded queue backpressure."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_dropped_total counter");
+    let _ = writeln!(out, "antelope_mldsa_shadow_dropped_total {dropped}");
 }
 
 /// `[ha_mesh]` threshold cosign and replicated-FSI admission metrics (PRR-068).
@@ -7230,5 +7271,17 @@ mod prr045_read_view_metrics_tests {
         assert_eq!(parsed["critical_failure"]["thread"], "disk-space-guard");
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn mldsa_shadow_prometheus_metrics_format() {
+        let mut out = String::new();
+        write_mldsa_shadow_metrics(&mut out, 42, 0, 3);
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_checked_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_checked_total 42\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_disagreements_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_disagreements_total 0\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_dropped_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_dropped_total 3\n"));
     }
 }

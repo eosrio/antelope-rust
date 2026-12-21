@@ -13,16 +13,27 @@
 #![cfg(feature = "native-mldsa")]
 
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 
 use antelope_crypto::mldsa::mldsa_native_shadow_flush;
+#[cfg(feature = "test-hooks")]
+use antelope_crypto::mldsa::{
+    mldsa_native_shadow_test_clear_samples, mldsa_native_shadow_test_enqueue_87,
+    mldsa_native_shadow_test_pause_worker,
+};
 use antelope_crypto::{
     MLDSA_MAX_CONTEXT_LEN, MLDSA44_PUBLIC_KEY_LEN, MLDSA44_SIGNATURE_LEN, MLDSA65_PUBLIC_KEY_LEN,
     MLDSA65_SIGNATURE_LEN, MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIGNATURE_LEN, MlDsa65PublicKey,
     MlDsa65SecretKey, MlDsa65Signature, MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature,
     mldsa_fips204_verify_bytes, mldsa_native_shadow_checked, mldsa_native_shadow_disagreements,
-    mldsa_verifier_status, mldsa_verify_with_context, mldsa65_verify_with_context,
+    mldsa_native_shadow_dropped, mldsa_shadow_disagreement_samples, mldsa_verifier_status,
+    mldsa_verify_with_context, mldsa65_verify_with_context,
 };
 use serde_json::Value;
+
+/// Coordinates corpus tests (shared read lock) against shadow-worker isolation tests (exclusive
+/// write lock) so global shadow counters/queue-saturation assertions are 100% deterministic.
+static SHADOW_TEST_LOCK: RwLock<()> = RwLock::new(());
 
 #[derive(Default)]
 struct WitnessTotals {
@@ -193,6 +204,9 @@ fn decode_host_vector_input(input: &Value, blobs: &BTreeMap<String, Vec<u8>>) ->
 
 #[test]
 fn differential_all_71_mldsa_verify_host_vectors() {
+    let _shared = SHADOW_TEST_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let raw: Value = serde_json::from_str(include_str!(
         "../../../core/antelope-chain/tests/fixtures/host-vectors/mldsa_verify.json"
     ))
@@ -256,6 +270,9 @@ fn differential_all_71_mldsa_verify_host_vectors() {
 
 #[test]
 fn differential_all_60_oracle_corpus_vectors() {
+    let _shared = SHADOW_TEST_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let raw: Value = serde_json::from_str(include_str!("fixtures/mldsa_oracle_corpus.json"))
         .expect("parse mldsa_oracle_corpus.json");
 
@@ -403,6 +420,9 @@ fn load_valid_samples_by_level() -> BTreeMap<u32, ValidSample> {
 
 #[test]
 fn differential_edge_cases_boundaries_malformed_hints_bitflips_and_cross_param() {
+    let _shared = SHADOW_TEST_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let samples = load_valid_samples_by_level();
     let mut totals = WitnessTotals::default();
 
@@ -641,6 +661,11 @@ fn differential_edge_cases_boundaries_malformed_hints_bitflips_and_cross_param()
 
 #[test]
 fn stage1_shadow_queue_checks_all_three_entry_points_with_zero_disagreements() {
+    let _excl = SHADOW_TEST_LOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mldsa_native_shadow_flush();
+
     let status = mldsa_verifier_status();
     assert_eq!(status.decider, "ml-dsa 0.1.2");
     assert!(status.native_compiled);
@@ -649,9 +674,12 @@ fn stage1_shadow_queue_checks_all_three_entry_points_with_zero_disagreements() {
         antelope_mldsa_native::is_supported()
     );
 
-    let before_checked = mldsa_native_shadow_checked();
+    let initial_disagreements = mldsa_native_shadow_disagreements();
+    let initial_dropped = mldsa_native_shadow_dropped();
+    let initial_samples = mldsa_shadow_disagreement_samples().len();
 
-    // 1. mldsa_verify_with_context (ML-DSA-87, valid + invalid + 255-byte ctx)
+    // 1. mldsa_verify_with_context (ML-DSA-87, valid + invalid + 255-byte ctx) in isolation.
+    let before_1 = mldsa_native_shadow_checked();
     let sk87 = MlDsaSecretKey::generate_from_seed(&[0x31u8; 32]);
     let pk87: MlDsaPublicKey = sk87.public_key();
     let ctx255 = [0xABu8; MLDSA_MAX_CONTEXT_LEN];
@@ -660,8 +688,17 @@ fn stage1_shadow_queue_checks_all_three_entry_points_with_zero_disagreements() {
         .expect("sign 87");
     assert!(mldsa_verify_with_context(&pk87, b"shadow-87", &ctx255, &sig87).unwrap());
     assert!(!mldsa_verify_with_context(&pk87, b"shadow-87-bad", &ctx255, &sig87).unwrap());
+    mldsa_native_shadow_flush();
+    if antelope_mldsa_native::is_supported() {
+        assert_eq!(
+            mldsa_native_shadow_checked() - before_1,
+            2,
+            "mldsa_verify_with_context must enqueue exactly 2 shadow checks"
+        );
+    }
 
-    // 2. mldsa65_verify_with_context (ML-DSA-65, valid + invalid)
+    // 2. mldsa65_verify_with_context (ML-DSA-65, valid + invalid) in isolation.
+    let before_2 = mldsa_native_shadow_checked();
     let sk65 = MlDsa65SecretKey::generate_from_seed(&[0x62u8; 32]);
     let pk65: MlDsa65PublicKey = sk65.public_key();
     let sig65: MlDsa65Signature = sk65
@@ -669,26 +706,167 @@ fn stage1_shadow_queue_checks_all_three_entry_points_with_zero_disagreements() {
         .expect("sign 65");
     assert!(mldsa65_verify_with_context(&pk65, b"shadow-65", b"ctx", &sig65).unwrap());
     assert!(!mldsa65_verify_with_context(&pk65, b"shadow-65-bad", b"ctx", &sig65).unwrap());
+    mldsa_native_shadow_flush();
+    if antelope_mldsa_native::is_supported() {
+        assert_eq!(
+            mldsa_native_shadow_checked() - before_2,
+            2,
+            "mldsa65_verify_with_context must enqueue exactly 2 shadow checks"
+        );
+    }
 
-    // 3. mldsa_fips204_verify_bytes (ML-DSA-44/65/87)
+    // 3. mldsa_fips204_verify_bytes (ML-DSA-44/65/87) in isolation.
+    let before_3 = mldsa_native_shadow_checked();
     let samples = load_valid_samples_by_level();
     for level in [44u32, 65, 87] {
         let (pk, msg, ctx, sig) = &samples[&level];
         assert!(mldsa_fips204_verify_bytes(pk, msg, ctx, sig).unwrap());
     }
-
     mldsa_native_shadow_flush();
-    assert_eq!(mldsa_native_shadow_disagreements(), 0);
     if antelope_mldsa_native::is_supported() {
-        assert!(
-            mldsa_native_shadow_checked() > before_checked,
-            "shadow worker must execute enqueued checks on supported Linux x86-64"
+        assert_eq!(
+            mldsa_native_shadow_checked() - before_3,
+            3,
+            "mldsa_fips204_verify_bytes must enqueue exactly 3 shadow checks (44/65/87)"
+        );
+    }
+
+    assert_eq!(
+        mldsa_native_shadow_disagreements() - initial_disagreements,
+        0
+    );
+    assert_eq!(mldsa_native_shadow_dropped() - initial_dropped, 0);
+    assert_eq!(mldsa_shadow_disagreement_samples().len(), initial_samples);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn stage1_shadow_disagreement_captures_bounded_samples_and_truncates_large_msg() {
+    use sha2::{Digest, Sha256};
+
+    let _excl = SHADOW_TEST_LOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mldsa_native_shadow_flush();
+    mldsa_native_shadow_test_clear_samples();
+
+    let sk87 = MlDsaSecretKey::generate_from_seed(&[0x55u8; 32]);
+    let pk87 = sk87.public_key();
+    let msg0 = b"synthetic-disagreement-small";
+    let ctx0 = b"ctx-disagree";
+    let valid_sig = sk87.sign_with_context(msg0, ctx0).expect("sign 87");
+    let bad_sig = [0u8; MLDSA87_SIGNATURE_LEN];
+    let big_msg = vec![0x42u8; 70_000];
+
+    let before_checked = mldsa_native_shadow_checked();
+    let before_disagreements = mldsa_native_shadow_disagreements();
+
+    // Sample 0: valid sig with inverted expected=false -> native returns true != false.
+    mldsa_native_shadow_test_enqueue_87(pk87.as_bytes(), msg0, ctx0, valid_sig.as_bytes(), false);
+    // Sample 1: 70 KiB msg with bad sig and inverted expected=true -> native returns false != true.
+    mldsa_native_shadow_test_enqueue_87(pk87.as_bytes(), &big_msg, ctx0, &bad_sig, true);
+    // Samples 2..10: 8 more synthetic disagreements to exceed the 8-sample capture cap and burst=5 log limiter.
+    for i in 0u8..8 {
+        mldsa_native_shadow_test_enqueue_87(pk87.as_bytes(), &[i], ctx0, &bad_sig, true);
+    }
+    mldsa_native_shadow_flush();
+
+    if antelope_mldsa_native::is_supported() {
+        assert_eq!(mldsa_native_shadow_checked() - before_checked, 10);
+        assert_eq!(
+            mldsa_native_shadow_disagreements() - before_disagreements,
+            10
+        );
+
+        let captured = mldsa_shadow_disagreement_samples();
+        assert_eq!(
+            captured.len(),
+            8,
+            "captured disagreement samples must be capped at 8"
+        );
+
+        let s0 = &captured[0];
+        assert_eq!(s0.level, 87);
+        assert_eq!(s0.pk, pk87.as_bytes());
+        assert_eq!(s0.msg, msg0);
+        assert!(!s0.msg_truncated);
+        assert_eq!(s0.ctx, ctx0);
+        assert_eq!(s0.sig, valid_sig.as_bytes());
+        assert!(!s0.rust_result);
+        assert!(s0.native_result);
+        let mut h0 = Sha256::new();
+        h0.update([87u8]);
+        h0.update(pk87.as_bytes());
+        h0.update(msg0);
+        h0.update(ctx0);
+        h0.update(valid_sig.as_bytes());
+        assert_eq!(s0.input_sha256, hex::encode(h0.finalize()));
+
+        let s1 = &captured[1];
+        assert_eq!(s1.level, 87);
+        assert_eq!(s1.msg.len(), 65_536);
+        assert!(s1.msg_truncated);
+        assert_eq!(s1.msg, &big_msg[..65_536]);
+        assert!(s1.rust_result);
+        assert!(!s1.native_result);
+        let mut h1 = Sha256::new();
+        h1.update([87u8]);
+        h1.update(pk87.as_bytes());
+        h1.update(&big_msg);
+        h1.update(ctx0);
+        h1.update(bad_sig);
+        assert_eq!(s1.input_sha256, hex::encode(h1.finalize()));
+    }
+
+    mldsa_native_shadow_test_clear_samples();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn stage1_shadow_queue_overflow_drops_silently_when_64_slots_full() {
+    let _excl = SHADOW_TEST_LOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mldsa_native_shadow_flush();
+
+    let pk = [0u8; MLDSA87_PUBLIC_KEY_LEN];
+    let sig = [0u8; MLDSA87_SIGNATURE_LEN];
+
+    let before_checked = mldsa_native_shadow_checked();
+    let before_dropped = mldsa_native_shadow_dropped();
+    let before_disagreements = mldsa_native_shadow_disagreements();
+
+    {
+        let _pause = mldsa_native_shadow_test_pause_worker();
+        for _ in 0..(64 + 16) {
+            mldsa_native_shadow_test_enqueue_87(&pk, b"flood", b"", &sig, false);
+        }
+    }
+    mldsa_native_shadow_flush();
+
+    if antelope_mldsa_native::is_supported() {
+        assert_eq!(
+            mldsa_native_shadow_dropped() - before_dropped,
+            16,
+            "64-slot shadow queue must drop exactly the 16 overflow jobs"
+        );
+        assert_eq!(
+            mldsa_native_shadow_checked() - before_checked,
+            64,
+            "64 queued jobs must all finish once the worker resumes"
+        );
+        assert_eq!(
+            mldsa_native_shadow_disagreements() - before_disagreements,
+            0
         );
     }
 }
 
 #[test]
 fn mldsa87_verify_stack_headroom_256kib() {
+    let _shared = SHADOW_TEST_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sk = MlDsaSecretKey::generate_from_seed(&[0x77u8; 32]);
     let pk = sk.public_key();
     let msg = b"antelope-mldsa87-stack-headroom-test".to_vec();
@@ -739,89 +917,225 @@ fn mldsa_native_verify_release_benchmark() {
     use std::time::Instant;
 
     use ml_dsa::{
-        EncodedSignature, EncodedVerifyingKey, MlDsa44, MlDsa65, MlDsa87, Signature as RawSig,
-        VerifyingKey as RawVk,
+        EncodedSignature, EncodedVerifyingKey, Keypair, MlDsa44, MlDsa65, MlDsa87, Seed,
+        Signature as RawSig, SigningKey as RawSk, VerifyingKey as RawVk,
     };
 
     const ITERS: usize = 200;
+    const MSG_64K_LEN: usize = 65_536;
     let samples = load_valid_samples_by_level();
 
-    fn bench_us(iters: usize, mut f: impl FnMut() -> bool) -> f64 {
-        // Short warmup before timed measurement.
+    fn bench_us(iters: usize, expected: bool, mut f: impl FnMut() -> bool) -> f64 {
         for _ in 0..10 {
-            assert!(black_box(f()));
+            assert_eq!(black_box(f()), expected);
         }
         let start = Instant::now();
         for _ in 0..iters {
-            assert!(black_box(f()));
+            assert_eq!(black_box(f()), expected);
         }
         start.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64)
     }
 
-    println!(
-        "\n=== ML-DSA Verify Release Benchmark ({ITERS} iterations/level, supported={}, avx2={}) ===",
-        antelope_mldsa_native::is_supported(),
-        antelope_mldsa_native::has_runtime_avx2()
-    );
-
-    for level in [44u32, 65, 87] {
-        let (pk, msg, ctx, sig) = &samples[&level];
-
-        let rust_us = match level {
-            44 => bench_us(ITERS, || {
-                let enc_vk = EncodedVerifyingKey::<MlDsa44>::try_from(pk.as_slice()).unwrap();
-                let enc_sig = EncodedSignature::<MlDsa44>::try_from(sig.as_slice()).unwrap();
-                let parsed = RawSig::<MlDsa44>::decode(&enc_sig).unwrap();
-                let vk = RawVk::<MlDsa44>::decode(&enc_vk);
-                vk.verify_with_context(msg, ctx, &parsed)
-            }),
-            65 => bench_us(ITERS, || {
-                let enc_vk = EncodedVerifyingKey::<MlDsa65>::try_from(pk.as_slice()).unwrap();
-                let enc_sig = EncodedSignature::<MlDsa65>::try_from(sig.as_slice()).unwrap();
-                let parsed = RawSig::<MlDsa65>::decode(&enc_sig).unwrap();
-                let vk = RawVk::<MlDsa65>::decode(&enc_vk);
-                vk.verify_with_context(msg, ctx, &parsed)
-            }),
-            87 => bench_us(ITERS, || {
-                let enc_vk = EncodedVerifyingKey::<MlDsa87>::try_from(pk.as_slice()).unwrap();
-                let enc_sig = EncodedSignature::<MlDsa87>::try_from(sig.as_slice()).unwrap();
-                let parsed = RawSig::<MlDsa87>::decode(&enc_sig).unwrap();
-                let vk = RawVk::<MlDsa87>::decode(&enc_vk);
-                vk.verify_with_context(msg, ctx, &parsed)
-            }),
+    fn verify_rust_raw(level: u32, pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+        match level {
+            44 => {
+                let enc_vk = EncodedVerifyingKey::<MlDsa44>::try_from(pk).unwrap();
+                let enc_sig = EncodedSignature::<MlDsa44>::try_from(sig).unwrap();
+                match RawSig::<MlDsa44>::decode(&enc_sig) {
+                    Some(parsed) => {
+                        RawVk::<MlDsa44>::decode(&enc_vk).verify_with_context(msg, ctx, &parsed)
+                    }
+                    None => false,
+                }
+            }
+            65 => {
+                let enc_vk = EncodedVerifyingKey::<MlDsa65>::try_from(pk).unwrap();
+                let enc_sig = EncodedSignature::<MlDsa65>::try_from(sig).unwrap();
+                match RawSig::<MlDsa65>::decode(&enc_sig) {
+                    Some(parsed) => {
+                        RawVk::<MlDsa65>::decode(&enc_vk).verify_with_context(msg, ctx, &parsed)
+                    }
+                    None => false,
+                }
+            }
+            87 => {
+                let enc_vk = EncodedVerifyingKey::<MlDsa87>::try_from(pk).unwrap();
+                let enc_sig = EncodedSignature::<MlDsa87>::try_from(sig).unwrap();
+                match RawSig::<MlDsa87>::decode(&enc_sig) {
+                    Some(parsed) => {
+                        RawVk::<MlDsa87>::decode(&enc_vk).verify_with_context(msg, ctx, &parsed)
+                    }
+                    None => false,
+                }
+            }
             _ => unreachable!(),
-        };
+        }
+    }
 
+    fn run_case(
+        case_name: &str,
+        level: u32,
+        pk: &[u8],
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &[u8],
+        expected: bool,
+    ) {
+        let rust_us = bench_us(ITERS, expected, || {
+            verify_rust_raw(level, pk, msg, ctx, sig)
+        });
         if !antelope_mldsa_native::is_supported() {
             println!(
-                "ML-DSA-{level}: ml-dsa 0.1.2 = {rust_us:7.2} us/verify (native backend unsupported on this target)"
+                "ML-DSA-{level} [{case_name}]: ml-dsa 0.1.2 = {rust_us:7.2} us/verify (native backend unsupported on this target)"
             );
-            continue;
+            return;
         }
 
         let before_auto = antelope_mldsa_native::thread_capability_probe_counts();
-        let auto_us = bench_us(ITERS, || {
+        let auto_us = bench_us(ITERS, expected, || {
             native_verify_dispatch(pk, msg, ctx, sig).expect("valid fixed sizes")
         });
         let after_auto = antelope_mldsa_native::thread_capability_probe_counts();
-        if antelope_mldsa_native::has_runtime_avx2() {
+        if expected && antelope_mldsa_native::has_runtime_avx2() {
             assert!(after_auto.avx2_yes > before_auto.avx2_yes);
         }
 
         let before_port = antelope_mldsa_native::thread_capability_probe_counts();
         let portable_us = antelope_mldsa_native::verify_with_forced_portable(|| {
-            bench_us(ITERS, || {
+            bench_us(ITERS, expected, || {
                 native_verify_dispatch(pk, msg, ctx, sig).expect("valid fixed sizes")
             })
         });
         let after_port = antelope_mldsa_native::thread_capability_probe_counts();
         assert_eq!(after_port.avx2_yes, before_port.avx2_yes);
-        assert!(after_port.avx2_no > before_port.avx2_no);
+        if expected {
+            assert!(after_port.avx2_no > before_port.avx2_no);
+        }
 
         println!(
-            "ML-DSA-{level}: ml-dsa 0.1.2 = {rust_us:7.2} us | native auto = {auto_us:6.2} us ({:5.2}x) | native portable-C = {portable_us:6.2} us ({:5.2}x)",
+            "ML-DSA-{level} [{case_name}]: ml-dsa 0.1.2 = {rust_us:7.2} us | native auto = {auto_us:6.2} us ({:5.2}x) | native portable-C = {portable_us:6.2} us ({:5.2}x)",
             rust_us / auto_us,
             rust_us / portable_us,
         );
     }
+
+    println!(
+        "\n=== ML-DSA Verify Release Benchmark ({ITERS} iterations/case, supported={}, avx2={}) ===",
+        antelope_mldsa_native::is_supported(),
+        antelope_mldsa_native::has_runtime_avx2()
+    );
+
+    // 1. Valid short messages across ML-DSA-44 / 65 / 87.
+    for level in [44u32, 65, 87] {
+        let (pk, msg, ctx, sig) = &samples[&level];
+        run_case("valid-short", level, pk, msg, ctx, sig, true);
+    }
+
+    // 2. Malformed-hint rejection timing across ML-DSA-44 / 65 / 87.
+    for layout in [&LAYOUT_44, &LAYOUT_65, &LAYOUT_87] {
+        let (pk, msg, ctx, sig) = &samples[&layout.level];
+        let mut bad_hint = sig.clone();
+        let h = &mut bad_hint[layout.h_offset..];
+        h[layout.omega + layout.k - 1] = (layout.omega + 1) as u8;
+        run_case(
+            "malformed-hint",
+            layout.level,
+            pk,
+            msg,
+            ctx,
+            &bad_hint,
+            false,
+        );
+    }
+
+    // 3. 64 KiB valid message verification across ML-DSA-44 / 65 / 87.
+    let msg_64k = vec![0xA5u8; MSG_64K_LEN];
+    let seed = Seed::from([0x24u8; 32]);
+    let sk44 = RawSk::<MlDsa44>::from_seed(&seed);
+    let pk44_64k = sk44.verifying_key().encode().to_vec();
+    let sig44_64k = sk44
+        .expanded_key()
+        .sign_deterministic(&msg_64k, b"")
+        .unwrap()
+        .encode()
+        .to_vec();
+    run_case(
+        "valid-64kib",
+        44,
+        &pk44_64k,
+        &msg_64k,
+        b"",
+        &sig44_64k,
+        true,
+    );
+
+    let sk65 = RawSk::<MlDsa65>::from_seed(&seed);
+    let pk65_64k = sk65.verifying_key().encode().to_vec();
+    let sig65_64k = sk65
+        .expanded_key()
+        .sign_deterministic(&msg_64k, b"")
+        .unwrap()
+        .encode()
+        .to_vec();
+    run_case(
+        "valid-64kib",
+        65,
+        &pk65_64k,
+        &msg_64k,
+        b"",
+        &sig65_64k,
+        true,
+    );
+
+    let sk87 = RawSk::<MlDsa87>::from_seed(&seed);
+    let pk87_64k = sk87.verifying_key().encode().to_vec();
+    let sig87_64k = sk87
+        .expanded_key()
+        .sign_deterministic(&msg_64k, b"")
+        .unwrap()
+        .encode()
+        .to_vec();
+    run_case(
+        "valid-64kib",
+        87,
+        &pk87_64k,
+        &msg_64k,
+        b"",
+        &sig87_64k,
+        true,
+    );
+
+    // 4. Shadow enqueue hot-path copy + try_send overhead on the calling thread (ML-DSA-87).
+    let pk87_arr: &[u8; MLDSA87_PUBLIC_KEY_LEN] = pk87_64k.as_slice().try_into().unwrap();
+    let sig87_arr: &[u8; MLDSA87_SIGNATURE_LEN] = sig87_64k.as_slice().try_into().unwrap();
+    let short_msg = b"shadow-enqueue-bench-short";
+    // Ensure worker is already spawned before measuring steady-state enqueue cost.
+    mldsa_native_shadow_flush();
+
+    let mut short_enqueue_ns = 0u128;
+    let mut big_enqueue_ns = 0u128;
+    const ENQUEUE_BATCHES: usize = 8;
+    const BATCH_SIZE: usize = 32;
+    for _ in 0..ENQUEUE_BATCHES {
+        let t0 = Instant::now();
+        for _ in 0..BATCH_SIZE {
+            mldsa_native_shadow_test_enqueue_87(pk87_arr, short_msg, b"", sig87_arr, false);
+        }
+        short_enqueue_ns += t0.elapsed().as_nanos();
+        mldsa_native_shadow_flush();
+
+        let t1 = Instant::now();
+        for _ in 0..BATCH_SIZE {
+            mldsa_native_shadow_test_enqueue_87(pk87_arr, &msg_64k, b"", sig87_arr, true);
+        }
+        big_enqueue_ns += t1.elapsed().as_nanos();
+        mldsa_native_shadow_flush();
+    }
+    let total_enqueues = (ENQUEUE_BATCHES * BATCH_SIZE) as f64;
+    println!(
+        "Shadow enqueue overhead (ML-DSA-87, {} calls): short = {:.2} us/call | 64 KiB = {:.2} us/call",
+        ENQUEUE_BATCHES * BATCH_SIZE,
+        (short_enqueue_ns as f64) / 1_000.0 / total_enqueues,
+        (big_enqueue_ns as f64) / 1_000.0 / total_enqueues,
+    );
 }

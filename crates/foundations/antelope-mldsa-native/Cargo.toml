@@ -11,6 +11,9 @@ build = "build.rs"
 
 [features]
 default = []
+# Enables compiling and linking the vendored Linux x86-64 C + AVX2 assembly backend.
+# Off by default so workspace-wide builds never probe gcc/as or refuse Clang unless opted in.
+native = []
 # Exposes RAII force-portable guard and raw capability probe helpers for external tests.
 test-hooks = []
 

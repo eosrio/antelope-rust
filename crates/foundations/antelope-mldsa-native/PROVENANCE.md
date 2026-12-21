@@ -36,18 +36,28 @@ The `antelope-mldsa-native` crate itself carries SPDX license expression
    - `MLD_CONFIG_NO_KEYPAIR_API`, `MLD_CONFIG_NO_SIGN_API`, and `MLD_CONFIG_NO_RANDOMIZED_API`
      strip all key-generation, signing, and RNG paths; `randombytes` is never referenced.
    - `MLD_CONFIG_INTERNAL_API_QUALIFIER=static` and `MLD_CONFIG_EXTERNAL_API_QUALIFIER=static`
-     keep all internal and upstream symbols file-local, exporting only the 3 thin C verify
-     entry points (`antelope_mldsa44_verify`, `antelope_mldsa65_verify`, `antelope_mldsa87_verify`).
+     keep all C-level internal and upstream helper symbols file-local, so the C archive exports
+     only the 3 thin C verify entry points (`antelope_mldsa44_verify`, `antelope_mldsa65_verify`,
+     `antelope_mldsa87_verify`). The separately assembled x86-64 AVX2 `.S` kernels remain global
+     `ANTELOPE_MLDSA_*_avx2_asm` symbols in the assembly archive so the C unit can link to them.
 
 2. **Runtime capability probe is queried on every verify call (never cached in C):**
    - Under `MLD_CONFIG_CUSTOM_CAPABILITY_FUNC`, every x86-64 AVX2 dispatch wrapper in
      `mldsa/src/native/x86_64/meta.h` and `mldsa/src/fips202/native/x86_64/keccak_f1600_x4_avx2.h`
      calls `mld_sys_check_capability(MLD_SYS_CAP_X86_64_AVX2)` dynamically with no C-side cache.
-   - C compilation units are compiled strictly without `-mavx`/`-mavx2` (`-mno-avx -mno-avx2
-     -mno-avx512f`) while defining `MLD_SYS_X86_64_AVX2`, so non-AVX2 CPUs never execute a
-     VEX/AVX2 instruction in C and fall back cleanly to the portable C implementation.
+   - C compilation units are compiled strictly for baseline x86-64 (`-march=x86-64 -mtune=generic
+     -mno-avx -mno-avx2 -mno-avx512f`) while defining `MLD_SYS_X86_64_AVX2`, so non-AVX2 CPUs
+     never execute VEX/AVX2 or post-baseline ISA instructions in C and fall back cleanly to the
+     portable C implementation.
    - AVX-512 is explicitly disabled (`#if defined(MLD_SYS_X86_64_AVX512) #error`) and rejected
      by the Rust capability probe allow-list.
+
+4. **Process-level fault boundary (why `native-mldsa` is opt-in and off by default):**
+   - Although Stage 1 runs `antelope-mldsa-native` off-thread in shadow mode without influencing
+     the deciding pure-Rust verifier (`ml-dsa 0.1.2`), an unrecoverable C/FFI fault (such as
+     `SIGSEGV` or `SIGILL`) on the shadow worker thread would still abort the host process.
+     This is a deliberate reason `native-mldsa` (and `antelope-mldsa-native/native`) stays
+     disabled by default until Stage 1 shadow validation completes.
 
 3. **Verify stack frame sizing (`MLD_CONFIG_REDUCE_RAM` not required):**
    - Upstream `mldsa/mldsa_native.h` specifies the exact `MLD_ALLOC` stack totals for verify

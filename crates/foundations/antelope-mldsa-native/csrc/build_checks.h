@@ -10,9 +10,15 @@
 #error "build_checks.h is C-only and must never be included in assembly units"
 #endif
 
-/* 1. C translation units must NEVER emit AVX/AVX2 instructions (0-%ymm invariant). */
+/* 1. C translation units must target baseline x86-64 (SSE2 only; 0-%ymm, no post-baseline ISA). */
 #if defined(__AVX__) || defined(__AVX2__)
 #error "C units must be compiled without -mavx/-mavx2 so non-AVX2 CPUs never hit SIGILL"
+#endif
+
+#if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+    defined(__POPCNT__) || defined(__LZCNT__) || defined(__BMI__) || defined(__BMI2__) || \
+    defined(__MOVBE__) || defined(__FMA__) || defined(__F16C__)
+#error "C units must target baseline x86-64 (-march=x86-64) without post-baseline ISA extensions"
 #endif
 
 /* 2. Native x86-64 AVX2 dispatch must be enabled on C units via -DMLD_SYS_X86_64_AVX2. */

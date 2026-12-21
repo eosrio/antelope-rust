@@ -2445,6 +2445,7 @@ pub struct Cli {
     pub validate_only: bool,
 }
 
+#[cfg(feature = "native-mldsa")]
 fn log_mldsa_verifier_startup_banner() {
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
@@ -2455,10 +2456,8 @@ fn log_mldsa_verifier_startup_banner() {
             } else {
                 "active (portable-c)"
             }
-        } else if status.native_compiled {
-            "inactive (unsupported target)"
         } else {
-            "disabled (feature off)"
+            "inactive (unsupported target or worker unavailable)"
         };
         tracing::info!(
             target: "node",
@@ -2471,6 +2470,32 @@ fn log_mldsa_verifier_startup_banner() {
         );
     });
 }
+
+#[cfg(not(feature = "native-mldsa"))]
+fn log_mldsa_verifier_startup_banner() {}
+
+#[cfg(feature = "native-mldsa")]
+fn log_mldsa_shadow_shutdown_summary() {
+    let status = antelope_crypto::mldsa_verifier_status();
+    if !status.native_shadow_active {
+        return;
+    }
+    antelope_crypto::mldsa::mldsa_native_shadow_flush();
+    let checked = antelope_crypto::mldsa_native_shadow_checked();
+    let disagreements = antelope_crypto::mldsa_native_shadow_disagreements();
+    let dropped = antelope_crypto::mldsa_native_shadow_dropped();
+    tracing::info!(
+        target: "node",
+        decider = status.decider,
+        checked,
+        disagreements,
+        dropped,
+        "ML-DSA native shadow shutdown summary: checked={checked} disagreements={disagreements} dropped={dropped}",
+    );
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn log_mldsa_shadow_shutdown_summary() {}
 
 async fn run_light_client(args: LightClientArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.chain_spec)?;
@@ -2645,6 +2670,7 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
         snapshot_registry,
     )
     .await?;
+    log_mldsa_shadow_shutdown_summary();
     Ok(())
 }
 
@@ -2743,6 +2769,7 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
         snapshot_registry,
     )
     .await?;
+    log_mldsa_shadow_shutdown_summary();
     Ok(())
 }
 
@@ -3061,6 +3088,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         "STOP received {signal_name}, flushing fork_db, BlockLog & finalized state..."
     );
     handle.wait_stopped().await?;
+    log_mldsa_shadow_shutdown_summary();
     if let Some(h) = final_head {
         tracing::info!(
             target: "node",

@@ -59,13 +59,17 @@ fn verify_gnu_assembler(compiler: &cc::Tool, out_dir: &Path) {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(antelope_mldsa_native_enabled)");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ANTELOPE_MLDSA_WERROR");
 
+    let native_feature = env::var_os("CARGO_FEATURE_NATIVE").is_some();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    // Active ONLY on Linux x86-64 (non-MSVC). All other targets compile as a zero-C stub.
-    if !(target_os == "linux" && target_arch == "x86_64" && target_env != "msvc") {
+    // Active ONLY when the `native` feature is enabled on Linux x86-64 (non-MSVC).
+    // All other builds compile as a zero-C stub without probing gcc/as or invoking a C compiler.
+    if !(native_feature && target_os == "linux" && target_arch == "x86_64" && target_env != "msvc")
+    {
         return;
     }
 
@@ -88,7 +92,8 @@ fn main() {
     );
     verify_gnu_assembler(&probe_compiler, &out_dir);
 
-    // 1. Compile the monolithic verify-only C unit strictly WITHOUT -mavx/-mavx2 (0-%ymm).
+    // 1. Compile the monolithic verify-only C unit strictly for baseline x86-64 (SSE2 only,
+    // 0-%ymm, no post-baseline ISA extensions) so pre-AVX2 CPUs never hit SIGILL in C code.
     let mut c_build = cc::Build::new();
     c_build
         .file(csrc_dir.join("mldsa_verify_all.c"))
@@ -98,14 +103,18 @@ fn main() {
         .define("MLD_SYS_X86_64_AVX2", None)
         .opt_level(3)
         .flag("-std=c99")
+        .flag("-march=x86-64")
+        .flag("-mtune=generic")
         .flag("-mno-avx")
         .flag("-mno-avx2")
         .flag("-mno-avx512f")
         .flag("-fvisibility=hidden")
         .flag("-Wall")
         .flag("-Wextra")
-        .flag("-Werror")
         .flag("-Wno-unused-function");
+    if env::var_os("ANTELOPE_MLDSA_WERROR").is_some() {
+        c_build.flag("-Werror");
+    }
     c_build.compile("antelope_mldsa_native_c");
 
     // 2. Assemble the upstream x86-64 AVX2 .S kernels WITH -mavx2 using GNU `as`.

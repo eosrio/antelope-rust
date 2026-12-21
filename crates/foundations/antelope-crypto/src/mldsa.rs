@@ -29,6 +29,33 @@ use crate::signer::{base58_decode, base58_encode};
 #[cfg(feature = "native-mldsa")]
 mod native_shadow;
 
+/// Captured input sample from a Stage 1 `native-mldsa` shadow disagreement.
+///
+/// Retained in memory up to a bounded cap (`8` samples, `64 KiB` message prefix per sample)
+/// so disagreements can be reproduced offline without unbounded memory growth or raw-byte
+/// log leakage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MlDsaShadowDisagreementSample {
+    /// FIPS 204 ML-DSA security parameter set (`44`, `65`, or `87`).
+    pub level: u8,
+    /// Raw FIPS 204 public key bytes.
+    pub pk: Vec<u8>,
+    /// Message bytes (truncated to `65,536` bytes if [`Self::msg_truncated`] is `true`).
+    pub msg: Vec<u8>,
+    /// `true` when the original message exceeded the `65,536`-byte capture cap.
+    pub msg_truncated: bool,
+    /// FIPS 204 context bytes (`0..=255`).
+    pub ctx: Vec<u8>,
+    /// Raw FIPS 204 signature bytes.
+    pub sig: Vec<u8>,
+    /// Result returned by the deciding pure-Rust verifier (`ml-dsa 0.1.2`).
+    pub rust_result: bool,
+    /// Result returned by `antelope-mldsa-native`.
+    pub native_result: bool,
+    /// Lowercase hex `SHA-256(level || pk || msg || ctx || sig)` computed over the full input.
+    pub input_sha256: String,
+}
+
 /// Runtime status of the Stage 1 ML-DSA verifier configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MlDsaVerifierStatus {
@@ -36,7 +63,8 @@ pub struct MlDsaVerifierStatus {
     pub decider: &'static str,
     /// Whether the optional `native-mldsa` Cargo feature was compiled in.
     pub native_compiled: bool,
-    /// Whether off-thread `antelope-mldsa-native` shadow verification is active on this target.
+    /// Whether off-thread `antelope-mldsa-native` shadow verification is active on this target
+    /// and its background worker thread is healthy.
     pub native_shadow_active: bool,
     /// Whether `antelope-mldsa-native` detected runtime x86-64 AVX2 + POPCNT support.
     pub native_avx2_available: bool,
@@ -50,7 +78,7 @@ pub fn mldsa_verifier_status() -> MlDsaVerifierStatus {
         MlDsaVerifierStatus {
             decider: "ml-dsa 0.1.2",
             native_compiled: true,
-            native_shadow_active: antelope_mldsa_native::is_supported(),
+            native_shadow_active: native_shadow::worker_active(),
             native_avx2_available: antelope_mldsa_native::has_runtime_avx2(),
         }
     }
@@ -91,11 +119,72 @@ pub fn mldsa_native_shadow_checked() -> u64 {
     }
 }
 
+/// Cumulative count of Stage 1 `native-mldsa` shadow jobs dropped due to queue backpressure.
+#[must_use]
+pub fn mldsa_native_shadow_dropped() -> u64 {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::dropped_count()
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        0
+    }
+}
+
+/// Returns a snapshot of captured Stage 1 `native-mldsa` shadow disagreement inputs (capped at 8).
+#[must_use]
+pub fn mldsa_shadow_disagreement_samples() -> Vec<MlDsaShadowDisagreementSample> {
+    #[cfg(feature = "native-mldsa")]
+    {
+        native_shadow::disagreement_samples()
+    }
+    #[cfg(not(feature = "native-mldsa"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Waits until all previously enqueued Stage 1 shadow verification jobs have been processed.
 #[cfg(feature = "native-mldsa")]
 #[doc(hidden)]
 pub fn mldsa_native_shadow_flush() {
     native_shadow::flush();
+}
+
+/// Test-only hook: enqueues an ML-DSA-87 shadow job with an explicit expected outcome so
+/// integration tests can exercise the production disagreement capture and rate-limiter path.
+#[cfg(all(feature = "native-mldsa", any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub fn mldsa_native_shadow_test_enqueue_87(
+    pk: &[u8; MLDSA87_PUBLIC_KEY_LEN],
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &[u8; MLDSA87_SIGNATURE_LEN],
+    expected: bool,
+) {
+    native_shadow::enqueue_87(pk, msg, ctx, sig, expected);
+}
+
+/// Test-only hook: pauses the shadow worker thread until the returned guard is dropped so tests
+/// can deterministically fill the 64-slot queue and verify backpressure drops.
+#[cfg(all(feature = "native-mldsa", any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub use native_shadow::MlDsaShadowPauseGuard;
+
+/// Test-only hook: acquires a pause guard on the Stage 1 shadow worker thread.
+#[cfg(all(feature = "native-mldsa", any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+#[must_use]
+pub fn mldsa_native_shadow_test_pause_worker() -> MlDsaShadowPauseGuard {
+    native_shadow::test_pause_worker()
+}
+
+/// Test-only hook: clears captured disagreement samples between synthetic disagreement tests.
+#[cfg(all(feature = "native-mldsa", any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub fn mldsa_native_shadow_test_clear_samples() {
+    native_shadow::test_clear_samples();
 }
 
 /// Raw byte length of a FIPS 204 `ML-DSA-44` public key (`1,312` bytes, FIPS 204 Table 2).

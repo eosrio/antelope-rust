@@ -10,7 +10,7 @@ description = "Antelope cryptographic primitives, key/signature types (K1/R1/WA/
 
 [features]
 native-blst = ["dep:blst"]
-native-mldsa = ["dep:antelope-mldsa-native", "dep:tracing"]
+native-mldsa = ["dep:antelope-mldsa-native", "antelope-mldsa-native/native", "dep:tracing"]
 test-hooks = ["antelope-mldsa-native?/test-hooks"]
 
 [dependencies]
@@ -22,7 +22,7 @@ ed25519-dalek = "3"
 fn-dsa = "0.4"
 k256 = { version = "0.14", features = ["ecdsa", "schnorr"] }
 hex.workspace = true
-ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 ripemd = "0.2"

@@ -1,12 +1,14 @@
 //! Isolated verify-only FFI crate wrapping vendored PQCA `mldsa-native` (`v2.1.0`).
 //!
 //! Security and platform invariants:
-//! - Active ONLY on `cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "msvc")))`.
-//!   On all other targets (Windows MSVC, macOS, AArch64, `wasm32`), this crate compiles as a
-//!   zero-C stub reporting [`is_supported`] `== false`.
+//! - Active ONLY when the `native` Cargo feature is enabled on
+//!   `cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "msvc")))`.
+//!   When `native` is off or on any other target (Windows MSVC, macOS, AArch64, `wasm32`), this
+//!   crate compiles as a zero-C stub reporting [`is_supported`] `== false`.
 //! - All `unsafe` code is strictly isolated in this crate with `#![deny(unsafe_op_in_unsafe_fn)]`.
-//! - C units are compiled strictly without `-mavx`/`-mavx2` (`0` `%ymm` instructions), while
-//!   upstream `.S` kernels are assembled with GNU `as` and `-mavx2`.
+//! - C units are compiled strictly for baseline x86-64 (`-march=x86-64 -mtune=generic` without
+//!   `-mavx`/`-mavx2`, `0` `%ymm` instructions), while upstream `.S` kernels are assembled with
+//!   GNU `as` and `-mavx2`.
 //! - Runtime CPU dispatch uses a panic-free strict allow-list capability callback
 //!   (`antelope_mldsa_sys_check_capability`) answering `1` ONLY for `MLD_SYS_CAP_X86_64_AVX2`
 //!   when both `avx2` and `popcnt` are detected at runtime and forced-portable mode is inactive.
@@ -357,6 +359,7 @@ mod tests {
     #[test]
     fn support_flag_matches_target_platform() {
         let expected = cfg!(all(
+            feature = "native",
             target_os = "linux",
             target_arch = "x86_64",
             not(target_env = "msvc")
