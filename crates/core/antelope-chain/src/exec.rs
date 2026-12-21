@@ -8526,8 +8526,8 @@ fn classify_deadline_err(
             ));
         }
         // Neither limit of the block binds, so the deadline was armed from the transaction's own
-        // budget and the transaction failed at it. The clock is not asked: the compiled engines
-        // count whole ticks, so a stop can arrive a little before the budget has run out.
+        // budget and the transaction failed at it. The clock is not asked, so this does not rest on
+        // how exactly an engine keeps the deadline.
         let limit = match tx_deadline.armed_limit {
             Some(
                 own @ (DeadlineLimit::TxCpuUsageExceeded { .. }
@@ -11790,9 +11790,9 @@ mod tests {
         )));
     }
 
-    /// The compiled engines count whole ticks, so a stop can arrive before the limit it was
-    /// armed from. Every case here classifies the stop with almost none of the budget used:
-    /// a limit of the transaction's own still fails it, a limit of the block still defers it.
+    /// The classification does not rest on how exactly an engine keeps the deadline. Every case
+    /// here classifies the stop with almost none of the budget used: a limit of the transaction's
+    /// own still fails it, a limit of the block still defers it.
     #[test]
     fn block_production_classifies_an_early_stop_by_the_limit_that_was_armed() {
         const BUDGET_US: u64 = 60_000_000;

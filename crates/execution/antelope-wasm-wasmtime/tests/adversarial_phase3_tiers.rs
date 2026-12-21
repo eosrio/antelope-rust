@@ -867,6 +867,57 @@ fn build_finite_compute_wasm() -> Vec<u8> {
     module.finish()
 }
 
+/// The compiled engines notice a deadline by counting ticks. An invocation that starts in the
+/// middle of a tick, or while the ticker is asleep between invocations, must still get all of its
+/// time.
+#[test]
+fn compiled_tiers_never_interrupt_before_the_deadline() {
+    const BUDGET: Duration = Duration::from_millis(8);
+    let cfg = WasmConfig::default();
+    let looping = Arc::new(rewrite_approach_b(&build_infinite_loop_wasm(), &cfg));
+    let stack = WinchConfig::required_os_thread_stack_bytes(&cfg).max(16 * 1024 * 1024);
+    let workers: Vec<_> = [false, true]
+        .into_iter()
+        .map(|use_cranelift| {
+            let looping = Arc::clone(&looping);
+            std::thread::Builder::new()
+                .stack_size(stack)
+                .spawn(move || {
+                    let engine = if use_cranelift {
+                        make_cranelift_engine(&cfg, 30_000)
+                    } else {
+                        WasmtimeEngine::winch(&cfg).unwrap()
+                    };
+                    let prepared = engine.prepare(&looping).unwrap();
+                    let budget_us = u64::try_from(BUDGET.as_micros()).unwrap();
+                    // Idle times from none to past the 50 ms after which the ticker parks.
+                    for idle_us in (0..60).map(|round| round * round * 17) {
+                        let resume = Instant::now() + Duration::from_micros(idle_us);
+                        while Instant::now() < resume {
+                            std::thread::yield_now();
+                        }
+                        let mut host = RecordingHost::default();
+                        let start = Instant::now();
+                        let out = engine
+                            .execute(&prepared, &make_invocation(0, &cfg, budget_us), &mut host)
+                            .unwrap();
+                        let ran = start.elapsed();
+                        assert_eq!(out, ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+                        assert!(
+                            ran >= BUDGET,
+                            "cranelift={use_cranelift}, idle {idle_us} us: interrupted after {ran:?}"
+                        );
+                    }
+                    assert_eq!(engine.stack_fallback_count(), 0);
+                })
+                .expect("spawn")
+        })
+        .collect();
+    for worker in workers {
+        worker.join().expect("no invocation is interrupted early");
+    }
+}
+
 #[test]
 fn tiers_concurrent_epoch_interrupt_isolation_winch_and_cranelift() {
     let cfg = WasmConfig::default();
