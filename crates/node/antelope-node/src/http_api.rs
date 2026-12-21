@@ -46,8 +46,9 @@ use antelope_primitives::{
     FinalityLeafNode, FinalizerAuthority, FinalizerPolicy, FinalizerPolicyDiff, HeaderExtension,
     IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
     ProducerAuthoritySchedule, ProposerPolicyDiff, Qc, QcSig, SignedBlock, SignedBlockHeader,
-    TimingSpec, Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptTrx,
-    TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey, WireSignature,
+    SignedTransaction, TimingSpec, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey,
+    WireSignature,
 };
 use antelope_state::keys::Key256;
 use antelope_state::{ChainbaseTable, StateError};
@@ -3902,19 +3903,8 @@ pub(crate) fn dispatch_core_chain_route(
             handle_compute_transaction(config, service, body, cancel)
         }
         CoreChainRoute::SendReadOnlyTransaction => {
-            // Spring `CALL_ASYNC` parses the (required) params before the handler checks
-            // the read-only gate, so body errors win over `unsupported_feature`.
             require_params_body(body)?;
-            parse_json_object(body)?;
-            // Spring `chain_plugin.cpp:2614`: the route stays registered, and fails with
-            // `unsupported_feature` when read-only execution is disabled (PRR-012).
-            if config.read_only_trx_enabled {
-                handle_push_transaction(config, service, body, true, 200, cancel)
-            } else {
-                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
-                    crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
-                )))
-            }
+            handle_push_transaction(config, service, body, true, 200, cancel)
         }
     }
 }
@@ -4032,6 +4022,9 @@ fn parse_optional_name(obj: &Map<String, Value>, field: &str) -> Result<Option<N
     }
 }
 
+#[derive(Deserialize)]
+struct JsonStr<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
 /// Spring v1.2.2 `fc::variant::as_uint64` (variant.cpp:398). Keep the token:
 /// fc's legacy JSON reader rejects overflowing integers and treats exponent
 /// notation as a string, whereas serde_json::Value turns both into doubles.
@@ -4040,12 +4033,9 @@ fn fc_as_uint64(value: &RawValue) -> Option<u64> {
         "null" | "false" => Some(0),
         "true" => Some(1),
         raw if raw.starts_with('"') => {
-            #[derive(Deserialize)]
-            struct Decimal<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-
             // boost::lexical_cast<uint64_t> accepts one sign, checks the
             // unsigned magnitude for overflow, then negates modulo 2^64.
-            let Decimal(text) = serde_json::from_str(raw).ok()?;
+            let JsonStr(text) = serde_json::from_str(raw).ok()?;
             let n = text.parse::<i128>().ok()?;
             (n.unsigned_abs() <= u128::from(u64::MAX)).then_some(n as u64)
         }
@@ -5546,25 +5536,25 @@ fn handle_get_required_keys(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     let trx_val = params
         .get("transaction")
         .ok_or_else(|| ApiError::BadRequest("missing required field 'transaction'".into()))?;
-    let keys_arr = params
+    let keys_arr: Vec<JsonStr<'_>> = params
         .get("available_keys")
-        .and_then(Value::as_array)
+        .and_then(|v| serde_json::from_str(v.get()).ok())
         .ok_or_else(|| {
-            ApiError::BadRequest("missing required array field 'available_keys'".into())
+            ApiError::BadRequest("'available_keys' must be an array of strings".into())
         })?;
 
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let trx = parse_transaction_json(trx_val, &mut abi_cache)?;
+    let trx = parse_transaction_json(
+        &parse_transaction_params(trx_val.get().as_bytes())?,
+        &mut abi_cache,
+    )?;
     let mut available_keys = Vec::with_capacity(keys_arr.len());
-    for k in keys_arr {
-        let ks = k.as_str().ok_or_else(|| {
-            ApiError::BadRequest("'available_keys' entries must be strings".into())
-        })?;
-        available_keys.push(parse_wire_public_key(ks)?);
+    for JsonStr(key) in keys_arr {
+        available_keys.push(parse_wire_public_key(&key)?);
     }
 
     let required = service.get_required_keys(&trx, &available_keys)?;
@@ -5803,8 +5793,14 @@ fn handle_push_transaction(
     success_status: u16,
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
-    let result = push_transaction_result(config, service, &params, read_only, cancel)?;
+    // Spring parses the body before checking the read-only gate (PRR-012).
+    let params = parse_transaction_params(body)?;
+    if read_only && !config.read_only_trx_enabled {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
+        )));
+    }
+    let result = push_transaction_result(config, service, params, read_only, cancel)?;
     Ok((success_status, result))
 }
 
@@ -5822,13 +5818,13 @@ fn ensure_submission_active(cancel: &AtomicBool) -> Result<(), ApiError> {
 fn push_transaction_result(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
-    params: &Map<String, Value>,
+    params: TransactionParams<'_>,
     read_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Value, ApiError> {
     ensure_submission_active(cancel)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let packed = parse_packed_transaction_params(params, read_only, &mut abi_cache)?;
+    let packed = parse_packed_transaction_params(params, &mut abi_cache)?;
     // Packed or hex-only input bypasses the ABI codec's cancellation checks.
     ensure_submission_active(cancel)?;
     let trace = service
@@ -5857,7 +5853,7 @@ fn handle_push_transactions(
 ) -> Result<(u16, Value), ApiError> {
     ensure_submission_active(cancel)?;
     require_params_body(body)?;
-    let items: Vec<Value> = serde_json::from_slice(body).map_err(|e| {
+    let items: Vec<&RawValue> = serde_json::from_slice(body).map_err(|e| {
         ApiError::BadRequest(format!("push_transactions expects a JSON array: {e}"))
     })?;
     if items.len() > MAX_PUSH_TRANSACTIONS {
@@ -5866,13 +5862,10 @@ fn handle_push_transactions(
         )));
     }
     let mut results = Vec::with_capacity(items.len());
-    for item in &items {
-        let result = item
-            .as_object()
-            .ok_or_else(|| {
-                ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
-                    "each push_transactions entry must be a JSON object".into(),
-                ))
+    for item in items {
+        let result = serde_json::from_str(item.get())
+            .map_err(|_| {
+                packed_transaction_error("each push_transactions entry must be a JSON object")
             })
             .and_then(|params| push_transaction_result(config, service, params, false, cancel));
         // Cancellation belongs to the entire request. Ordinary per-transaction errors
@@ -5900,13 +5893,16 @@ fn handle_send_transaction2(
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     require_params_body(body)?;
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     for flag in ["return_failure_trace", "retry_trx"] {
-        if !matches!(params.get(flag), None | Some(Value::Null | Value::Bool(_))) {
+        if !matches!(
+            params.get(flag).map(|v| v.get()),
+            None | Some("null" | "true" | "false")
+        ) {
             return Err(ApiError::BadRequest(format!("'{flag}' must be a boolean")));
         }
     }
-    if params.get("retry_trx").and_then(Value::as_bool) == Some(true) {
+    if params.get("retry_trx").is_some_and(|v| v.get() == "true") {
         return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
             "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
                 .into(),
@@ -5914,12 +5910,8 @@ fn handle_send_transaction2(
     }
     let transaction = params
         .get("transaction")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
-                "missing object field 'transaction'".into(),
-            ))
-        })?;
+        .and_then(|v| serde_json::from_str(v.get()).ok())
+        .ok_or_else(|| packed_transaction_error("missing object field 'transaction'"))?;
     let result = push_transaction_result(config, service, transaction, false, cancel)?;
     Ok((202, result))
 }
@@ -5933,9 +5925,9 @@ fn handle_get_transaction_id(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let trx = parse_transaction_json(&Value::Object(params), &mut abi_cache)?;
+    let trx = parse_transaction_json(&params, &mut abi_cache)?;
     let id = trx
         .id()
         .map_err(|e| ApiError::Internal(format!("compute transaction id failed: {e}")))?;
@@ -5952,9 +5944,9 @@ fn handle_compute_transaction(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let packed = parse_packed_transaction_params(&params, true, &mut abi_cache)?;
+    let packed = parse_packed_transaction_params(params, &mut abi_cache)?;
     let trace = service.compute_transaction(&packed)?;
     let timing = service.timing_spec();
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
@@ -7370,89 +7362,115 @@ fn parse_table_bound_key(
     }
 }
 
+// Keep FC scalars as tokens through wrappers and batches. As with Map<String, Value>,
+// the last occurrence of a repeated field wins. Only action data needs a Value tree.
+type TransactionParams<'a> = BTreeMap<String, &'a RawValue>;
+
+fn parse_transaction_params(body: &[u8]) -> Result<TransactionParams<'_>, ApiError> {
+    if body.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        ApiError::Spring(SpringRpcError::ChainTypeException(format!(
+            "expected JSON object request body: {e}"
+        )))
+    })
+}
+
+fn packed_transaction_error(message: impl Into<String>) -> ApiError {
+    ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
+        message.into(),
+    ))
+}
+
+// Spring's reflected compression_type accepts names or signed decimal strings.
+// Unlike its int-backed enum cast, do not alias unrelated integers to 0 or 1.
+fn parse_compression(value: &RawValue) -> Result<CompressionType, ApiError> {
+    let tag = if value.get().starts_with('"') {
+        let JsonStr(text) = serde_json::from_str(value.get())
+            .map_err(|_| packed_transaction_error("invalid compression string"))?;
+        match text.as_ref() {
+            "none" => Some(0),
+            "zlib" => Some(1),
+            s => s.parse::<i64>().ok().map(|v| v as u64),
+        }
+    } else {
+        // On the accepted range, as_int64 and as_uint64 truncate identically.
+        fc_as_uint64(value)
+    };
+    match tag {
+        Some(0) => Ok(CompressionType::None),
+        Some(1) => Ok(CompressionType::Zlib),
+        _ => Err(packed_transaction_error(
+            "unsupported packed_transaction compression",
+        )),
+    }
+}
+
 fn parse_packed_transaction_params(
-    params: &Map<String, Value>,
-    read_only: bool,
+    mut params: TransactionParams<'_>,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<PackedTransaction, ApiError> {
-    let packed_err =
-        |msg: String| ApiError::Spring(SpringRpcError::PackedTransactionTypeException(msg));
-    // Support both bare `packed_transaction` and Spring `send_transaction` / `send_read_only_transaction`
-    // wrapper `{ "transaction": { ... } }`.
-    let target = if params.contains_key("packed_trx") {
-        params
-    } else if let Some(inner) = params.get("transaction").and_then(Value::as_object) {
-        if inner.contains_key("packed_trx") {
-            inner
+    // Accept a bare envelope, a wrapped envelope, or our unpacked JSON shorthand.
+    let mut unpacked = None;
+    if !params.contains_key("packed_trx")
+        && let Some(raw) = params.get("transaction")
+    {
+        let inner = parse_transaction_params(raw.get().as_bytes())?;
+        if inner.contains_key("packed_trx") || inner.contains_key("transaction") {
+            params = inner;
         } else {
-            // Unpacked JSON transaction nested inside `{ "signatures": [...], "transaction": { actions: ... } }`.
-            let trx = parse_transaction_json(&Value::Object(inner.clone()), abi_cache)?;
-            let packed_trx = trx
-                .to_fc_bytes()
-                .map_err(|e| packed_err(format!("failed packing JSON transaction: {e}")))?;
-            let signatures = parse_signatures_field(params, read_only)?;
-            return Ok(PackedTransaction {
-                signatures,
-                compression: CompressionType::None,
-                packed_context_free_data: Vec::new(),
-                packed_trx,
-            });
+            unpacked = Some(inner);
         }
-    } else if params.contains_key("actions") {
-        // Bare unpacked JSON transaction.
-        let trx = parse_transaction_json(&Value::Object(params.clone()), abi_cache)?;
-        let packed_trx = trx
-            .to_fc_bytes()
-            .map_err(|e| packed_err(format!("failed packing JSON transaction: {e}")))?;
-        let signatures = parse_signatures_field(params, read_only)?;
-        return Ok(PackedTransaction {
-            signatures,
-            compression: CompressionType::None,
-            packed_context_free_data: Vec::new(),
-            packed_trx,
-        });
+    }
+
+    let compression = match params.get("compression") {
+        Some(raw) => parse_compression(raw)?,
+        None if params.contains_key("packed_trx") => {
+            return Err(packed_transaction_error("missing 'compression'"));
+        }
+        None => CompressionType::None,
+    };
+    let signatures = parse_signatures_field(&params)?;
+    let packed_context_free_data = match params.get("packed_context_free_data") {
+        Some(raw) if raw.get().starts_with('"') => {
+            let JsonStr(s) = serde_json::from_str(raw.get())
+                .map_err(|_| packed_transaction_error("invalid 'packed_context_free_data'"))?;
+            hex::decode(s.trim()).map_err(|e| {
+                packed_transaction_error(format!("invalid hex in 'packed_context_free_data': {e}"))
+            })?
+        }
+        _ => Vec::new(),
+    };
+
+    // abi_serializer.hpp:882 uses wire bytes only for a nonempty string.
+    let packed_trx = if let Some(raw) = params.get("packed_trx")
+        && raw.get().starts_with('"')
+        && raw.get() != r#""""# {
+        let JsonStr(s) = serde_json::from_str(raw.get())
+            .map_err(|_| packed_transaction_error("invalid 'packed_trx'"))?;
+        hex::decode(s.trim())
+            .map_err(|e| packed_transaction_error(format!("invalid hex in 'packed_trx': {e}")))?
     } else {
-        return Err(packed_err(
-            "expected 'packed_trx' or 'transaction' in request body".into(),
-        ));
+        let obj = if let Some(obj) = unpacked {
+            obj
+        } else if let Some(raw) = params.get("transaction") {
+            parse_transaction_params(raw.get().as_bytes())?
+        } else if params.contains_key("actions") && !params.contains_key("packed_trx") {
+            params
+        } else {
+            return Err(packed_transaction_error(
+                "expected 'packed_trx' or 'transaction' in request body",
+            ));
+        };
+        let signed = SignedTransaction {
+            transaction: parse_transaction_json(&obj, abi_cache)?,
+            ..Default::default()
+        };
+        PackedTransaction::from_signed_transaction(&signed, compression)
+            .map_err(|e| packed_transaction_error(format!("failed packing JSON transaction: {e}")))?
+            .packed_trx
     };
-
-    let signatures = parse_signatures_field(target, read_only)?;
-    let compression = match target.get("compression") {
-        None | Some(Value::Null) => CompressionType::None,
-        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "" | "none" | "0" => CompressionType::None,
-            "zlib" | "1" => CompressionType::Zlib,
-            other => {
-                return Err(packed_err(format!(
-                    "unsupported packed_transaction compression '{other}'"
-                )));
-            }
-        },
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(0) => CompressionType::None,
-            Some(1) => CompressionType::Zlib,
-            _ => {
-                return Err(packed_err(format!("unsupported numeric compression '{n}'")));
-            }
-        },
-        Some(_) => {
-            return Err(packed_err("'compression' must be string or integer".into()));
-        }
-    };
-    let cfd_hex = target
-        .get("packed_context_free_data")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let packed_context_free_data = hex::decode(cfd_hex.trim())
-        .map_err(|e| packed_err(format!("invalid hex in 'packed_context_free_data': {e}")))?;
-    let trx_hex = target
-        .get("packed_trx")
-        .and_then(Value::as_str)
-        .ok_or_else(|| packed_err("missing string field 'packed_trx'".into()))?;
-    let packed_trx = hex::decode(trx_hex.trim())
-        .map_err(|e| packed_err(format!("invalid hex in 'packed_trx': {e}")))?;
-
     Ok(PackedTransaction {
         signatures,
         compression,
@@ -7461,106 +7479,72 @@ fn parse_packed_transaction_params(
     })
 }
 
-fn parse_signatures_field(
-    obj: &Map<String, Value>,
-    allow_missing: bool,
-) -> Result<Vec<WireSignature>, ApiError> {
-    let packed_err =
-        |msg: String| ApiError::Spring(SpringRpcError::PackedTransactionTypeException(msg));
-    match obj.get("signatures") {
-        None | Some(Value::Null) if allow_missing => Ok(Vec::new()),
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| packed_err("signature entry must be a string".into()))?;
-                let sig = parse_antelope_signature_str(s)
-                    .map_err(|e| packed_err(format!("invalid signature '{s}': {e}")))?;
-                out.push(sig);
-            }
-            Ok(out)
-        }
-        Some(_) => Err(packed_err("'signatures' must be an array".into())),
-    }
-}
-
-/// Only an omitted header field defaults to zero. Coercing a malformed value to zero
-/// would silently change both the signed bytes and the transaction ID.
-fn transaction_header_uint<T: TryFrom<u64>>(
-    obj: &Map<String, Value>,
-    field: &str,
-) -> Result<T, ApiError> {
-    let value = match obj.get(field) {
-        None => Some(0),
-        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
-        Some(v) => v.as_u64(),
+fn parse_signatures_field(obj: &TransactionParams<'_>) -> Result<Vec<WireSignature>, ApiError> {
+    let Some(raw) = obj.get("signatures").filter(|v| v.get() != "null") else {
+        return Ok(Vec::new());
     };
-    value.and_then(|v| T::try_from(v).ok()).ok_or_else(|| {
-        ApiError::BadRequest(format!(
-            "'{field}' must be an unsigned decimal integer in range for {}",
-            std::any::type_name::<T>()
-        ))
-    })
+    let entries: Vec<JsonStr<'_>> = serde_json::from_str(raw.get())
+        .map_err(|_| packed_transaction_error("'signatures' must be an array of strings"))?;
+    entries
+        .into_iter()
+        .map(|JsonStr(s)| {
+            parse_antelope_signature_str(&s)
+                .map_err(|e| packed_transaction_error(format!("invalid signature '{s}': {e}")))
+        })
+        .collect()
 }
 
 fn parse_transaction_json(
-    val: &Value,
+    obj: &TransactionParams<'_>,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Transaction, ApiError> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("'transaction' must be a JSON object".into()))?;
     let expiration = match obj.get("expiration") {
-        None | Some(Value::Null) => 0u32,
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| ApiError::BadRequest("invalid numeric 'expiration'".into()))?,
-        Some(Value::String(s)) => parse_iso8601_to_sec(s)?,
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'expiration' must be ISO-8601 string or unix timestamp".into(),
-            ));
+        None => 0,
+        Some(raw) => {
+            let JsonStr(s) = serde_json::from_str(raw.get()).map_err(|_| {
+                ApiError::BadRequest("'expiration' must be an ISO-8601 string".into())
+            })?;
+            parse_iso8601_to_sec(&s)?
         }
+    };
+
+    // FC narrows as_uint64 to the field width, including unsigned_int (varuint32).
+    let uint = |field: &str| match obj.get(field) {
+        None => Ok(0),
+        Some(raw) => fc_as_uint64(raw)
+            .ok_or_else(|| ApiError::BadRequest(format!("invalid unsigned integer '{field}'"))),
     };
     let header = TransactionHeader {
         expiration,
-        ref_block_num: transaction_header_uint(obj, "ref_block_num")?,
-        ref_block_prefix: transaction_header_uint(obj, "ref_block_prefix")?,
-        max_net_usage_words: VarUint32(transaction_header_uint(obj, "max_net_usage_words")?),
-        max_cpu_usage_ms: transaction_header_uint(obj, "max_cpu_usage_ms")?,
-        delay_sec: VarUint32(transaction_header_uint(obj, "delay_sec")?),
+        ref_block_num: uint("ref_block_num")? as u16,
+        ref_block_prefix: uint("ref_block_prefix")? as u32,
+        max_net_usage_words: VarUint32(uint("max_net_usage_words")? as u32),
+        max_cpu_usage_ms: uint("max_cpu_usage_ms")? as u8,
+        delay_sec: VarUint32(uint("delay_sec")? as u32),
     };
-
-    let context_free_actions = parse_actions_array(obj.get("context_free_actions"), abi_cache)?;
-    let actions = parse_actions_array(obj.get("actions"), abi_cache)?;
-    let transaction_extensions = parse_extensions_opt(obj.get("transaction_extensions"))?;
 
     Ok(Transaction {
         header,
-        context_free_actions,
-        actions,
-        transaction_extensions,
+        context_free_actions: parse_actions_array(
+            obj.get("context_free_actions").copied(),
+            abi_cache,
+        )?,
+        actions: parse_actions_array(obj.get("actions").copied(), abi_cache)?,
+        transaction_extensions: parse_extensions_opt(obj.get("transaction_extensions").copied())?,
     })
 }
 
 fn parse_actions_array(
-    val: Option<&Value>,
+    val: Option<&RawValue>,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Vec<Action>, ApiError> {
-    let Some(v) = val else {
+    let Some(v) = val.filter(|v| v.get() != "null") else {
         return Ok(Vec::new());
     };
-    if v.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = v
-        .as_array()
-        .ok_or_else(|| ApiError::BadRequest("actions field must be a JSON array".into()))?;
+    let arr: Vec<Value> = serde_json::from_str(v.get())
+        .map_err(|_| ApiError::BadRequest("actions field must be a JSON array".into()))?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for item in &arr {
         let obj = item
             .as_object()
             .ok_or_else(|| ApiError::BadRequest("action entry must be a JSON object".into()))?;
@@ -7596,48 +7580,35 @@ fn parse_actions_array(
     Ok(out)
 }
 
-fn parse_extensions_opt(val: Option<&Value>) -> Result<Vec<Extension>, ApiError> {
-    let Some(v) = val else {
+fn parse_extensions_opt(val: Option<&RawValue>) -> Result<Vec<Extension>, ApiError> {
+    let Some(v) = val.filter(|v| v.get() != "null") else {
         return Ok(Vec::new());
     };
-    if v.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = v
-        .as_array()
-        .ok_or_else(|| ApiError::BadRequest("extensions field must be an array".into()))?;
+    let arr: Vec<&RawValue> = serde_json::from_str(v.get())
+        .map_err(|_| ApiError::BadRequest("extensions field must be an array".into()))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let (kind_u64, hex_s) = if let Some(pair) = item.as_array() {
-            if pair.len() != 2 {
-                return Err(ApiError::BadRequest(
-                    "extension tuple must have 2 elements".into(),
-                ));
-            }
-            let id = pair[0]
-                .as_u64()
-                .ok_or_else(|| ApiError::BadRequest("extension id must be integer".into()))?;
-            let data = pair[1]
-                .as_str()
-                .ok_or_else(|| ApiError::BadRequest("extension data must be hex string".into()))?;
-            (id, data)
-        } else if let Some(obj) = item.as_object() {
+        let (id, data) = if item.get().starts_with('[') {
+            serde_json::from_str::<(&RawValue, &RawValue)>(item.get())
+                .map_err(|_| ApiError::BadRequest("extension tuple must have 2 elements".into()))?
+        } else {
+            // Preserve the node's object aliases for Spring's [type, hex] pair.
+            let obj = parse_transaction_params(item.get().as_bytes())?;
             let id = obj
                 .get("type")
                 .or_else(|| obj.get("first"))
-                .and_then(Value::as_u64)
-                .ok_or_else(|| ApiError::BadRequest("extension missing numeric 'type'".into()))?;
+                .ok_or_else(|| ApiError::BadRequest("extension missing 'type'".into()))?;
             let data = obj
                 .get("data")
                 .or_else(|| obj.get("second"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| ApiError::BadRequest("extension missing hex 'data'".into()))?;
-            (id, data)
-        } else {
-            return Err(ApiError::BadRequest("invalid extension entry".into()));
+                .ok_or_else(|| ApiError::BadRequest("extension missing 'data'".into()))?;
+            (*id, *data)
         };
-        let kind = u16::try_from(kind_u64)
-            .map_err(|_| ApiError::BadRequest("extension id overflows u16".into()))?;
+        let kind = fc_as_uint64(id)
+            .ok_or_else(|| ApiError::BadRequest("invalid transaction_extensions type".into()))?
+            as u16;
+        let JsonStr(hex_s) = serde_json::from_str(data.get())
+            .map_err(|_| ApiError::BadRequest("extension data must be hex string".into()))?;
         let data = hex::decode(hex_s.trim())
             .map_err(|e| ApiError::BadRequest(format!("invalid extension hex: {e}")))?;
         out.push(Extension { kind, data });
@@ -7693,64 +7664,37 @@ const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let d = day as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 fn parse_iso8601_to_sec(ts: &str) -> Result<u32, ApiError> {
-    let s = ts.trim().trim_end_matches('Z');
-    let (date_part, time_part) = s
-        .split_once('T')
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid ISO-8601 timestamp '{ts}'")))?;
-    let mut d_it = date_part.split('-');
-    let year: i64 = d_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid year in '{ts}'")))?;
-    let month: u32 = d_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid month in '{ts}'")))?;
-    let day: u32 = d_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid day in '{ts}'")))?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(ApiError::BadRequest(format!("out-of-range date in '{ts}'")));
-    }
-
-    let hms_part = time_part.split('.').next().unwrap_or(time_part);
-    let mut t_it = hms_part.split(':');
-    let hour: i64 = t_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid hour in '{ts}'")))?;
-    let minute: i64 = t_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid minute in '{ts}'")))?;
-    let second: i64 = t_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid second in '{ts}'")))?;
-    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
-        return Err(ApiError::BadRequest(format!("out-of-range time in '{ts}'")));
-    }
-
-    let days = days_from_civil(year, month, day);
-    let unix_sec = days
-        .checked_mul(86_400)
-        .and_then(|v| v.checked_add(hour * 3_600 + minute * 60 + second))
-        .ok_or_else(|| ApiError::BadRequest(format!("timestamp overflow for '{ts}'")))?;
-    u32::try_from(unix_sec)
-        .map_err(|_| ApiError::BadRequest(format!("timestamp '{ts}' out of u32 range")))
+    let invalid = || ApiError::BadRequest("invalid ISO-8601 'expiration'".into());
+    // time_point_sec discards subsecond precision. Validate the entire suffix first.
+    let s = ts.strip_suffix('Z').unwrap_or(ts);
+    let whole = match s.split_once(['.', ',']) {
+        Some((whole, frac)) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => {
+            whole
+        }
+        Some(_) => return Err(invalid()),
+        None => s,
+    };
+    // Spring time.cpp:38-41 accepts both basic and extended ISO timestamps.
+    let extended;
+    let iso = match whole.len() {
+        19 => whole,
+        15 if whole.is_ascii() && whole.as_bytes()[8] == b'T' => {
+            extended = format!(
+                "{}-{}-{}T{}:{}:{}",
+                &whole[..4],
+                &whole[4..6],
+                &whole[6..8],
+                &whole[9..11],
+                &whole[11..13],
+                &whole[13..]
+            );
+            &extended
+        }
+        _ => return Err(invalid()),
+    };
+    let us = crate::genesis::parse_iso8601_to_us(iso).map_err(|_| invalid())?;
+    u32::try_from(us / 1_000_000).map_err(|_| invalid())
 }
 
 /// Formats a [`WirePublicKey`] into canonical Spring v1.2.2 notation (`EOS...` for K1,
@@ -9678,46 +9622,280 @@ mod tests {
     }
 
     #[test]
-    fn get_transaction_id_rejects_invalid_header_integers() {
+    fn get_transaction_id_narrows_fc_unsigned_fields_before_hashing() {
         let svc = MockChainService::new();
-        for (field, invalid) in [
-            (
-                "ref_block_num",
-                json!([
-                    "",
-                    "abc",
-                    "-1",
-                    "1.5",
-                    1.5,
-                    -1,
-                    null,
-                    false,
-                    [],
-                    {},
-                    "65536",
-                    65536
-                ]),
-            ),
-            ("ref_block_prefix", json!(["4294967296"])),
-            ("max_net_usage_words", json!([-1])),
-            ("max_cpu_usage_ms", json!(["256"])),
-            ("delay_sec", json!(["18446744073709551616"])),
+        for (input, wide) in [
+            (json!(-1), u64::MAX),
+            (json!("-1"), u64::MAX),
+            (json!("+4294967297"), 4_294_967_297),
+            (json!(65536), 65536),
+            (json!("256"), 256),
+            (json!(null), 0),
+            (json!(false), 0),
+            (json!(true), 1),
+            (json!(1.5), 1),
+            (json!(-0.5), 0),
+            (json!("18446744073709551615"), u64::MAX),
+            (json!("-18446744073709551615"), 1),
         ] {
-            for value in invalid.as_array().unwrap() {
-                let (status, body) = post_json(
+            let req = json!({
+                "ref_block_num": input, "ref_block_prefix": input, "max_net_usage_words": input,
+                "max_cpu_usage_ms": input, "delay_sec": input,
+                "transaction_extensions": [[input, "a1"], {"type":input,"data":"b2"}, {"first":input,"second":"c3"}]
+            });
+            let expected = Transaction {
+                header: TransactionHeader {
+                    ref_block_num: wide as u16,
+                    ref_block_prefix: wide as u32,
+                    max_net_usage_words: VarUint32(wide as u32),
+                    max_cpu_usage_ms: wide as u8,
+                    delay_sec: VarUint32(wide as u32),
+                    ..Default::default()
+                },
+                transaction_extensions: [0xa1, 0xb2, 0xc3]
+                    .into_iter()
+                    .map(|b| Extension {
+                        kind: wide as u16,
+                        data: vec![b],
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let (status, id) = post_json(&svc, "/v1/chain/get_transaction_id", &req);
+            assert_eq!(status, 200, "{req}: {id}");
+            assert_eq!(id, expected.id().unwrap().to_string(), "{req}");
+        }
+    }
+
+    #[test]
+    fn get_transaction_id_rejects_invalid_fc_integers() {
+        let svc = MockChainService::new();
+        let cfg = HttpApiConfig::default();
+        for field in [
+            "ref_block_num",
+            "ref_block_prefix",
+            "max_net_usage_words",
+            "max_cpu_usage_ms",
+            "delay_sec",
+            "transaction_extensions",
+        ] {
+            // Preserve literal exponents and oversized integers that Value converts to f64.
+            for token in [
+                r#""""#,
+                r#""abc""#,
+                r#""1.5""#,
+                r#"" 1""#,
+                r#""-+1""#,
+                r#""18446744073709551616""#,
+                "[]",
+                "{}",
+                "18446744073709551616",
+                "-9223372036854775809",
+                "1e0",
+                "-1.0",
+                "18446744073709551616.0",
+            ] {
+                let req = if field == "transaction_extensions" {
+                    format!(r#"{{"{field}":[[{token},"ab"]]}}"#)
+                } else {
+                    format!(r#"{{"{field}":{token}}}"#)
+                };
+                let (status, bytes) = dispatch_http_request(
+                    &cfg,
                     &svc,
+                    "POST",
                     "/v1/chain/get_transaction_id",
-                    &json!({(field): value}),
+                    req.as_bytes(),
                 );
-                assert_eq!(status, 400, "{field} = {value}: {body}");
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, 400, "{req}: {body}");
                 assert!(
                     body["error"]["details"][0]["message"]
                         .as_str()
                         .unwrap()
-                        .contains(field)
+                        .contains(field),
+                    "{req}: {body}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn transaction_expiration_uses_iso_seconds_not_unix_numbers() {
+        let svc = MockChainService::new();
+        let route = "/v1/chain/get_transaction_id";
+        for (expiration, seconds) in [
+            ("1970-01-01T00:00:00", 0),
+            ("20000229T123456", 951_827_696),
+            ("2000-02-29T12:34:56.1234567Z", 951_827_696),
+            ("20000229T123456,5", 951_827_696),
+            ("2106-02-07T06:28:15", u32::MAX),
+        ] {
+            let expected = Transaction {
+                header: TransactionHeader {
+                    expiration: seconds,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                post_json(&svc, route, &json!({"expiration":expiration})),
+                (200, json!(expected.id().unwrap().to_string())),
+                "{expiration}"
+            );
+        }
+        for expiration in [
+            json!(null),
+            json!(false),
+            json!(true),
+            json!(0),
+            json!(1600000000),
+            json!(20261220),
+            json!(1.5),
+            json!("20261220"),
+            json!("2026-12-20"),
+            json!("2001-02-29T00:00:00"),
+            json!("20261220T240000"),
+            json!("2026-12-20T00:00:00.bad"),
+            json!("2026-12-20T00:00:00:01"),
+            json!("1969-12-31T23:59:59"),
+            json!("2106-02-07T06:28:16"),
+            json!("2026-12-20T00:00:00ZZ"),
+            json!("2026年12月20"),
+            json!([]),
+            json!({}),
+        ] {
+            let (status, body) = post_json(&svc, route, &json!({"expiration":expiration}));
+            assert_eq!(status, 400, "{expiration}: {body}");
+        }
+    }
+
+    #[test]
+    fn packed_compression_selects_the_wire_decoder() {
+        let svc = MockChainService::new();
+        let signed = SignedTransaction::default();
+        let id = signed.transaction.id().unwrap().to_string();
+        let route = "/v1/chain/push_transaction";
+        for (compression, tags) in [
+            (
+                CompressionType::None,
+                json!([false, null, 0, "0", "-0", "none", -0.5, 0.5]),
+            ),
+            (
+                CompressionType::Zlib,
+                json!([true, 1, "1", "+1", "zlib", 1.5, 1.9]),
+            ),
+        ] {
+            let packed = PackedTransaction::from_signed_transaction(&signed, compression).unwrap();
+            let mut req = json!({"signatures":[], "packed_trx":hex::encode(packed.packed_trx)});
+            assert_eq!(post_json(&svc, route, &req).0, 400);
+            for tag in tags.as_array().unwrap() {
+                req["compression"] = tag.clone();
+                let (status, body) = post_json(&svc, route, &req);
+                assert_eq!(status, 202, "{req}: {body}");
+                assert_eq!(body["transaction_id"], id, "{req}");
+            }
+        }
+
+        let raw = hex::encode(signed.transaction.to_fc_bytes().unwrap());
+        for tag in json!([
+            "",
+            "NONE",
+            "ZLIB",
+            " none ",
+            " 1",
+            "1.5",
+            -1,
+            2,
+            4294967296_u64,
+            4294967297_u64,
+            -4294967295_i64,
+            "4294967297",
+            [],
+            {}
+        ])
+        .as_array()
+        .unwrap()
+        {
+            let req = json!({"compression":tag,"packed_trx":raw});
+            let (status, body) = post_json(&svc, route, &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_010_010, "{req}");
+        }
+    }
+
+    #[test]
+    fn transaction_wrappers_preserve_fc_tokens_and_batch_failures() {
+        let svc = MockChainService::new();
+        let cfg = HttpApiConfig::default();
+        let trx =
+            json!({"ref_block_num":"-1", "transaction_extensions":[[65537,"ab"]], "actions":[]});
+        let expected = Transaction {
+            header: TransactionHeader {
+                ref_block_num: u16::MAX,
+                ..Default::default()
+            },
+            transaction_extensions: vec![Extension {
+                kind: 1,
+                data: vec![0xab],
+            }],
+            ..Default::default()
+        };
+        let id = expected.id().unwrap().to_string();
+        let input =
+            json!({"signatures":[], "compression":true, "packed_trx":"", "transaction":trx});
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/send_transaction2",
+            &json!({"transaction":input}),
+        );
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["transaction_id"], id);
+        let (status, body) = post_json(&svc, "/v1/chain/send_transaction", &trx);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["transaction_id"], id);
+
+        let overflow = r#"{"transaction":{"ref_block_num":18446744073709551616}}"#;
+        for (route, req) in [
+            (
+                "get_required_keys",
+                r#"{"transaction":{"delay_sec":1e0},"available_keys":[]}"#,
+            ),
+            ("compute_transaction", overflow),
+            ("send_read_only_transaction", overflow),
+            ("push_transaction", overflow),
+            ("send_transaction", overflow),
+            (
+                "send_transaction2",
+                r#"{"transaction":{"transaction":{"max_cpu_usage_ms":1e0}}}"#,
+            ),
+        ] {
+            let (status, bytes) = dispatch_http_request(
+                &cfg,
+                &svc,
+                "POST",
+                &format!("/v1/chain/{route}"),
+                req.as_bytes(),
+            );
+            assert_eq!(status, 400, "{route}: {}", String::from_utf8_lossy(&bytes));
+        }
+        let req =
+            format!(r#"[{input},{overflow},{{"transaction":{{"expiration":null}}}},{input}]"#);
+        let (status, bytes) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/chain/push_transactions",
+            req.as_bytes(),
+        );
+        let batch: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 202, "{batch}");
+        assert_eq!(batch[0]["transaction_id"], id);
+        for i in [1, 2] {
+            assert_eq!(batch[i]["transaction_id"], Checksum256::ZERO.to_string());
+            assert!(batch[i]["processed"]["error"].is_string());
+        }
+        assert_eq!(batch[3]["transaction_id"], id);
     }
 
     #[test]
