@@ -64,13 +64,13 @@ CDT does not declare the import yet.
 ```sh
 cargo test --locked -p antelope-crypto --lib p256
 cargo test --locked -p antelope-host -p antelope-wasm-frontend --lib modern_crypto_v1
-cargo test --locked -p antelope-chain --test alcor_mldsa_ed25519_parity p256_verify
+cargo test --locked -p antelope-chain --tests p256_verify
 ```
 
 The integration test runs the [RFC 6979 A.2.5](https://www.rfc-editor.org/rfc/rfc6979#appendix-A.2.5)
 P-256 vectors inside Wasm with both key encodings: the low-`s` signature over `"test"`, the
 high-`s` signature over `"sample"` and its low-`s` twin all return `0`. A wrong digest, a
 changed signature byte, `s = n`, an off-curve key and each wrong length return `-1`.
-Deploying the contract fails on every spec that does not name the import, Alcor Testnet
-included. With the entry added to the Vaulta and Alcor Testnet specs, a local Winch producer
-and a Wasmi peer must agree on the block ID.
+Deploying the contract fails on every shipped spec and on a spec that names only
+`ed25519_verify`. With the entry added to the Vaulta spec, alone and next to
+`ed25519_verify`, a local Winch producer and a Wasmi peer must agree on the block ID.

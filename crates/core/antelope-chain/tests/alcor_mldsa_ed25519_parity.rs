@@ -2590,17 +2590,19 @@ fn p256_verify_requires_exact_opt_in_and_replays_rfc6979_cases() {
     let mut keys = LocalKeyStore::new();
     keys.insert_block_key(PrivateKey::K1(sk));
     let deploy = encode_setcode_action(account, 0, 0, &p256_verify_contract());
-    // No chain spec names the import, so every one of them refuses the contract,
-    // including Alcor Testnet, which names `ed25519_verify`.
-    for toml in [
+    // No shipped spec names the import, so every one of them refuses the contract, and so
+    // does a spec that names only `ed25519_verify`.
+    let mut ed25519_only = ChainSpec::from_toml_str(VAULTA_TOML).unwrap();
+    ed25519_only.extensions.custom_intrinsics = vec!["ed25519_verify".to_owned()];
+    let shipped = [
         VAULTA_TOML,
-        ALCOR_TOML,
         include_str!("../../../../specs/wax.toml"),
         include_str!("../../../../specs/telos.toml"),
         include_str!("../../../../specs/jungle4.toml"),
         include_str!("../../../../specs/pq-devnet.toml"),
-    ] {
-        let spec = ChainSpec::from_toml_str(toml).unwrap();
+    ]
+    .map(|toml| ChainSpec::from_toml_str(toml).unwrap());
+    for spec in shipped.into_iter().chain([ed25519_only.clone()]) {
         let (mut chain, id, slot) = build_controller_with_tier(
             spec.clone(),
             ExecutionTier::Wasmi,
@@ -2620,12 +2622,11 @@ fn p256_verify_requires_exact_opt_in_and_replays_rfc6979_cases() {
     // Naming the import in `custom_intrinsics` is the whole opt-in.
     let mut vaulta = ChainSpec::from_toml_str(VAULTA_TOML).unwrap();
     vaulta.extensions.custom_intrinsics = vec![P256_INTRINSIC.to_owned()];
-    let mut alcor = ChainSpec::from_toml_str(ALCOR_TOML).unwrap();
-    alcor
-        .extensions
+    let mut both = ed25519_only;
+    both.extensions
         .custom_intrinsics
         .push(P256_INTRINSIC.to_owned());
-    for spec in [vaulta, alcor] {
+    for spec in [vaulta, both] {
         let (mut producer, id, slot) = build_controller_with_tier(
             spec.clone(),
             ExecutionTier::Winch,

@@ -1276,9 +1276,9 @@ mod tests {
 
             // 1. Legacy Profile (0, 0) strictly REJECTS via `LegacyProfile::validate` and with
             //    empty `custom_intrinsics`. `ed25519_verify` and `p256_verify` are enabled under
-            //    (0, 0) by naming each of them in the ChainSpec `custom_intrinsics` (e.g. Alcor
-            //    Testnet genesis), and naming one never enables another. `schnorr_bip340_verify`
-            //    stays rejected even when named: ModernCryptoV2 `bip340_verify` replaces it.
+            //    (0, 0) by naming each of them in the ChainSpec `custom_intrinsics`, and naming
+            //    one never enables another. `schnorr_bip340_verify` stays rejected even when
+            //    named: ModernCryptoV2 `bip340_verify` replaces it.
             for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
                 assert!(
                     legacy
