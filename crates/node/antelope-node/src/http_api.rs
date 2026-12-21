@@ -3965,13 +3965,13 @@ fn invalid_http_params() -> ApiError {
     })
 }
 
-fn parse_required_fc_object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
+fn require_fc_object_body(body: &[u8]) -> Result<(), ApiError> {
     require_params_body(body)?;
     // Serde also accepts positional arrays for structs; fc reflects objects only.
     if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(invalid_http_params());
     }
-    serde_json::from_slice(body).map_err(|_| invalid_http_params())
+    Ok(())
 }
 
 fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
@@ -4539,7 +4539,9 @@ fn handle_get_block_info(
         block_num: Option<&'a RawValue>,
     }
 
-    let params: GetBlockInfoParams<'_> = parse_required_fc_object(body)?;
+    require_fc_object_body(body)?;
+    let params: GetBlockInfoParams<'_> =
+        serde_json::from_slice(body).map_err(|_| invalid_http_params())?;
     // Unlike get_block, Spring reflects only uint32_t block_num = 0 here.
     let height = match params.block_num {
         Some(value) => fc_as_uint64(value).ok_or_else(invalid_http_params)? as u32,
@@ -6026,7 +6028,14 @@ fn handle_update_runtime_options(
         last_block_cpu_effort_percent: Option<u32>,
     }
 
-    let params: RuntimeOptionsParams<'_> = parse_required_fc_object(body)?;
+    require_fc_object_body(body)?;
+    // Keep the offending key in the operator's error for typos and duplicates.
+    let params: RuntimeOptionsParams<'_> = serde_json::from_slice(body).map_err(|e| {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: format!("invalid runtime options JSON: {e}"),
+        })
+    })?;
     // Missing and null optionals both leave the live value alone. Narrow
     // before the writer validates the whole update against the chain timing.
     let int32 = |value: Option<&RawValue>| {
@@ -12009,7 +12018,27 @@ mod prr012_prr045_request_context_tests {
                 before,
                 "{req:?}"
             );
+            body
         };
+        for (req, key) in [
+            (
+                r#"{"max_transaction_time":10,"max_transaction_time":20}"#,
+                "max_transaction_time",
+            ),
+            (
+                r#"{"max_transaction_time":10,"produce_blok_offset_ms":5}"#,
+                "produce_blok_offset_ms",
+            ),
+        ] {
+            let body = reject(req);
+            assert!(
+                body["error"]["details"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(key),
+                "{req}: {body}"
+            );
+        }
         for req in [
             "",
             "   ",
@@ -12020,8 +12049,6 @@ mod prr012_prr045_request_context_tests {
             "null",
             "[]",
             "[25,null,null,null,null,null,null,null,null,null]",
-            r#"{"max_transaction_time":10,"max_transaction_time":20}"#,
-            r#"{"max_transaction_time":10,"produce_block_offset":5}"#,
             r#"{"cpu_effort_percent":"65"}"#,
             r#"{"produce_time_offset_us":true}"#,
             r#"{"greylist_limit":18446744073709551616}"#,
