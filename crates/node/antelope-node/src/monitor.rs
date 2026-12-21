@@ -394,11 +394,10 @@ pub struct FinalizerVoteFailuresView {
     pub io: u64,
 }
 
-/// Producer priority lane activity (`[producer.priority_lane]`), all zero while it is off.
+/// Producer priority lane activity (`[producer.priority_lane]`), once the producer has produced a
+/// block with the lane configured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct PriorityLaneTelemetry {
-    /// The lane is configured on this node.
-    pub enabled: bool,
     /// Rows of the rules table at the last produced block, or `None` while the table is
     /// unusable and blocks are produced in FIFO order.
     pub rules: Option<usize>,
@@ -406,13 +405,14 @@ pub struct PriorityLaneTelemetry {
     pub blocks_total: u64,
     /// Lane transactions included in produced blocks.
     pub included_total: u64,
-    /// Lane transactions that failed in the lane through their own fault.
-    pub failed_total: u64,
     /// Lane transactions sent back to FIFO.
     pub demoted_total: u64,
     /// Lane transactions the block itself turned away before the lane looked at them.
     pub deferred_total: u64,
-    /// CPU the lane used, failed and stopped attempts included.
+    /// Lane transactions never lifted again: their lane attempt hit the per-transaction cap or
+    /// failed, or they need more NET than the whole lane share.
+    pub stopped_total: u64,
+    /// CPU the lane used, undone attempts included.
     pub cpu_us_total: u64,
 }
 
@@ -463,8 +463,9 @@ pub struct MonitorSnapshot {
     /// Spring `_production_enabled`: `true` once a live block from the network was applied (or
     /// `[producer].enable_stale_production` is set). Never cleared while the node runs.
     pub production_enabled: bool,
-    /// Producer priority lane activity.
-    pub priority_lane: PriorityLaneTelemetry,
+    /// Producer priority lane activity; absent on a node without `[producer.priority_lane]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_lane: Option<PriorityLaneTelemetry>,
     /// Locally produced blocks whose implicit `eosio::onblock` was rejected and rolled back
     /// (PRR-087); the blocks were still produced, as in Spring.
     pub producer_onblock_failures_total: u64,
@@ -670,7 +671,7 @@ struct TelemetryInner {
     production_paused_max_reversible: bool,
     production_gate: Option<&'static str>,
     production_enabled: bool,
-    priority_lane: PriorityLaneTelemetry,
+    priority_lane: Option<PriorityLaneTelemetry>,
     producer_onblock_failures_total: u64,
     producer_writer_queue_wait_us: u64,
     producer_writer_queue_wait_max_us: u64,
@@ -828,7 +829,7 @@ impl TelemetryHub {
                 production_paused_max_reversible: false,
                 production_gate: None,
                 production_enabled: false,
-                priority_lane: PriorityLaneTelemetry::default(),
+                priority_lane: None,
                 producer_onblock_failures_total: 0,
                 producer_writer_queue_wait_us: 0,
                 producer_writer_queue_wait_max_us: 0,
@@ -953,8 +954,7 @@ impl TelemetryHub {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.priority_lane.enabled = true;
-        g.priority_lane.rules = rows;
+        g.priority_lane.get_or_insert_default().rules = rows;
     }
 
     /// Adds what the priority lane of one produced block did to the
@@ -964,12 +964,14 @@ impl TelemetryHub {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let t = &mut g.priority_lane;
+        let t = g.priority_lane.get_or_insert_default();
         t.blocks_total = t.blocks_total.saturating_add(1);
         t.included_total = t.included_total.saturating_add(u64::from(lane.included));
-        t.failed_total = t.failed_total.saturating_add(u64::from(lane.failed));
         t.demoted_total = t.demoted_total.saturating_add(u64::from(lane.demoted));
         t.deferred_total = t.deferred_total.saturating_add(u64::from(lane.deferred));
+        t.stopped_total = t
+            .stopped_total
+            .saturating_add(lane.stopped_trx_ids.len() as u64);
         t.cpu_us_total = t.cpu_us_total.saturating_add(lane.cpu_us);
     }
 
@@ -3240,12 +3242,11 @@ fn render_priority_lane_metrics(out: &mut String, lane: &PriorityLaneTelemetry) 
     );
     let _ = writeln!(
         out,
-        "# HELP antelope_priority_lane_trxs_total Priority lane transactions by outcome: included, failed through their own fault, demoted back to FIFO, or deferred by the block before the lane saw them."
+        "# HELP antelope_priority_lane_trxs_total Priority lane transactions by outcome: included from the lane, demoted back to FIFO, or deferred by the block before the lane saw them."
     );
     let _ = writeln!(out, "# TYPE antelope_priority_lane_trxs_total counter");
     for (outcome, total) in [
         ("included", lane.included_total),
-        ("failed", lane.failed_total),
         ("demoted", lane.demoted_total),
         ("deferred", lane.deferred_total),
     ] {
@@ -3256,7 +3257,17 @@ fn render_priority_lane_metrics(out: &mut String, lane: &PriorityLaneTelemetry) 
     }
     let _ = writeln!(
         out,
-        "# HELP antelope_priority_lane_cpu_us_total CPU microseconds the priority lane used, failed and stopped attempts included."
+        "# HELP antelope_priority_lane_stopped_total Priority lane transactions never lifted again: their lane attempt hit the per-transaction cap or failed, or they need more NET than the whole lane share."
+    );
+    let _ = writeln!(out, "# TYPE antelope_priority_lane_stopped_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_priority_lane_stopped_total {}",
+        lane.stopped_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_priority_lane_cpu_us_total CPU microseconds the priority lane used, undone attempts included."
     );
     let _ = writeln!(out, "# TYPE antelope_priority_lane_cpu_us_total counter");
     let _ = writeln!(
@@ -3674,8 +3685,8 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         u8::from(s.production_enabled)
     );
 
-    if s.priority_lane.enabled {
-        render_priority_lane_metrics(&mut out, &s.priority_lane);
+    if let Some(lane) = &s.priority_lane {
+        render_priority_lane_metrics(&mut out, lane);
     }
 
     let _ = writeln!(
@@ -6305,8 +6316,10 @@ mod tests {
     fn priority_lane_metrics_appear_once_enabled_and_count_outcomes() {
         let hub = TelemetryHub::new(test_init());
         let off = hub.snapshot_at_unix_ms(0, 0, 1, 1);
-        assert_eq!(off.priority_lane, PriorityLaneTelemetry::default());
+        assert_eq!(off.priority_lane, None);
         assert!(!render_prometheus_metrics(&off).contains("antelope_priority_lane_"));
+        let off_json = serde_json::to_value(&off).unwrap();
+        assert!(off_json.get("priority_lane").is_none(), "{off_json}");
 
         hub.set_priority_lane_rules(None);
         let unusable = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
@@ -6316,23 +6329,23 @@ mod tests {
         let lane = antelope_chain::PriorityLaneOutcome {
             candidates: 6,
             included: 3,
-            failed: 1,
-            demoted: 1,
+            demoted: 2,
             deferred: 1,
             cpu_us: 1_500,
+            stopped_trx_ids: vec![antelope_primitives::Checksum256::ZERO],
             ..Default::default()
         };
         hub.record_priority_lane(&lane);
         hub.record_priority_lane(&lane);
         let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
-        assert_eq!(snap.priority_lane.included_total, 6);
+        assert_eq!(snap.priority_lane.map(|l| l.included_total), Some(6));
         let prom = render_prometheus_metrics(&snap);
         assert!(prom.contains("antelope_priority_lane_rules 3"));
         assert!(prom.contains("antelope_priority_lane_blocks_total 2"));
         assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"included\"} 6"));
-        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"failed\"} 2"));
-        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"demoted\"} 2"));
+        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"demoted\"} 4"));
         assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"deferred\"} 2"));
+        assert!(prom.contains("antelope_priority_lane_stopped_total 2"));
         assert!(prom.contains("antelope_priority_lane_cpu_us_total 3000"));
     }
 

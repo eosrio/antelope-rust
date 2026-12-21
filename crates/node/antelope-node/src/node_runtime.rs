@@ -18770,15 +18770,11 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         .slot_to_timestamp_us(target_slot)
         .unwrap_or_else(|_| ctx.clock_now())
         / 1_000_000) as u32;
-    // Abort any open speculative pending block through the single canonical abort owner BEFORE
-    // canonical block production so nothing speculative reaches a produced block except by
-    // re-execution from `PendingTrxPool` in candidate order (FIFO, after the priority lane if
-    // one is on), and the priority lane rules are read at canonical head.
-    if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(ctx) {
-        if err.is_local_fault() {
-            return Err(mark_writer_fatal(ctx, err.into()));
-        }
-        return Err(err.into());
+    // With a priority lane the speculative block goes first, so the lane rules are read at
+    // canonical head. Without one, production keeps its order: candidates, then the abort.
+    let lane_on = ctx.priority_rules.is_some();
+    if lane_on {
+        abort_speculative_before_production(ctx)?;
     }
     let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) =
         match snapshot_block_candidates(ctx, slot_sec, head.block_num.saturating_add(1)) {
@@ -18813,6 +18809,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
     let additional_features = ctx.scheduled_features.clone();
     let prev_id = head.block_id;
+    if !lane_on {
+        abort_speculative_before_production(ctx)?;
+    }
     // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
     // (PRR-067): production can outlive the lease that was valid when it started. The core
     // signs before it commits the block, so a refusal leaves the chain state untouched.
@@ -18880,7 +18879,6 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             block_num = produced.detailed.outcome.block_num,
             candidates = lane.candidates,
             included = lane.included,
-            failed = lane.failed,
             demoted = lane.demoted,
             deferred = lane.deferred,
             stopped = lane.stopped_trx_ids.len(),
@@ -18998,6 +18996,22 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
 
     Ok(Some(produced))
+}
+
+/// Aborts any open speculative pending block through the single canonical abort owner BEFORE
+/// canonical block production, so nothing speculative reaches a produced block except by
+/// re-execution from `PendingTrxPool` in candidate order (FIFO, after the priority lane if one
+/// is on). A local fault stops the writer.
+fn abort_speculative_before_production<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+) -> Result<()> {
+    if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(ctx) {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// Most FIFO mempool transactions offered to one produced block.

@@ -482,7 +482,7 @@ Opt-in producer priority lane, Phase 1 (see [priority-lane.md](priority-lane.md)
 | `max_rules` | Integer (`u32`) | `256` | `1..=1000`. A table with more rows is ignored and blocks are produced in FIFO order until it changes. |
 | `cpu_share_pct` | Integer (`u8`) | `25` | `1..=50`. Share of each produced block's CPU budget the lane may take, failed and deferred attempts included. |
 | `net_share_pct` | Integer (`u8`) | `25` | `1..=50`. Share of each produced block's NET limit the lane may take. |
-| `max_trx_cpu_us` | Integer (`u64`) | `5000` | `>= 500`. CPU cap of one lane transaction; running past it undoes the transaction and sends it to FIFO for good, without failing it. A lane transaction starts only with this much lane CPU left, so keep it well below `cpu_share_pct` of the block CPU budget. |
+| `max_trx_cpu_us` | Integer (`u64`) | `5000` | `>= 500`. CPU cap of one lane transaction; running past it undoes the transaction, charges the attempt to its accounts' subjective CPU where the node bills it, and sends it to FIFO for good, without failing it. A lane transaction starts only with this much lane CPU left, so keep it well below `cpu_share_pct` of the block CPU budget. |
 | `max_trxs_per_account` | Integer (`u32`) | `16` | `>= 1`. Lane transactions one authorizing account may have in one block. |
 
 ### `[deep_api]`

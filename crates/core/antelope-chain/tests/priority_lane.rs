@@ -1,7 +1,9 @@
 //! Producer priority lane (`docs/priority-lane.md`): the lane runs first within its CPU and NET
-//! shares and its per-transaction CPU cap; whatever the lane cannot or may no longer take goes
-//! back to FIFO at its arrival position, unbilled; without lifted candidates the block is
-//! byte-for-byte the FIFO block; and every produced block validates on a peer like any other.
+//! shares and its per-transaction CPU cap; whatever the lane cannot take, and every lane attempt
+//! that is stopped or fails, goes back to FIFO at its arrival position, where FIFO alone decides
+//! whether the transaction fails; an attempt that was the transaction's own doing is charged to
+//! its accounts' subjective CPU and never lifted again; without lifted candidates the block is
+//! the FIFO block; and every produced block validates on a peer like any other.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -10,8 +12,8 @@ use std::time::{Duration, Instant};
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT,
     MIN_PRIORITY_LANE_TRX_CPU_US, PriorityLane, PriorityLaneLimits, ProduceBlockRequest,
-    ProducedBlockOutcome, ProtocolFeature, SavannaChainController, put_chain_permission,
-    well_known_name,
+    ProducedBlockOutcome, ProtocolFeature, SavannaChainController, SubjectiveBillingLane,
+    SubjectiveBillingUpdate, put_chain_permission, well_known_name,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
@@ -106,17 +108,38 @@ fn single_key_auth(pk: WirePublicKey) -> Authority {
 }
 
 /// `spin` loops until the deadline stops it; `burn` loops as many times as the first 4 bytes of
-/// its data say; every other action is a no-op.
+/// its data say; `make` stores the contract's one `flag` row; `need` fails unless that row
+/// exists; every other action is a no-op.
 fn test_contract_wat() -> String {
     let spin_act = n("spin").as_u64() as i64;
     let burn_act = n("burn").as_u64() as i64;
+    let make_act = n("make").as_u64() as i64;
+    let need_act = n("need").as_u64() as i64;
+    let flag_table = n("flag").as_u64() as i64;
     format!(
         r#"
 (module
   (import "env" "read_action_data" (func $read (param i32 i32) (result i32)))
+  (import "env" "db_store_i64" (func $store (param i64 i64 i64 i64 i32 i32) (result i32)))
+  (import "env" "db_find_i64" (func $find (param i64 i64 i64 i64) (result i32)))
   (memory (export "memory") 1)
   (func (export "apply") (param $receiver i64) (param $code i64) (param $action i64)
     (local $left i32)
+    (if (i64.eq (local.get $action) (i64.const {make_act}))
+      (then
+        (drop (call $store (local.get $receiver) (i64.const {flag_table})
+          (local.get $receiver) (i64.const 1) (i32.const 0) (i32.const 1)))
+      )
+    )
+    (if (i64.eq (local.get $action) (i64.const {need_act}))
+      (then
+        (if (i32.lt_s
+              (call $find (local.get $receiver) (local.get $receiver)
+                (i64.const {flag_table}) (i64.const 1))
+              (i32.const 0))
+          (then unreachable))
+      )
+    )
     (if (i64.eq (local.get $action) (i64.const {spin_act}))
       (then
         (loop $l (br $l))
@@ -675,17 +698,44 @@ impl TestCluster {
     }
 
     /// Produces the next block on the local controller with `lane`, transactions limited to
-    /// `max_transaction_time_us` like the node's `max_transaction_time`.
+    /// `max_transaction_time_us` like the node's `max_transaction_time`. The candidates came
+    /// from peers, the origin the node bills subjective CPU for by default.
     fn produce_with_lane(
         &mut self,
         candidates: Vec<PackedTransaction>,
         lane: PriorityLane,
         max_transaction_time_us: Option<u64>,
     ) -> ProducedBlockOutcome {
+        let origins = vec![SubjectiveBillingLane::P2p; candidates.len()];
         let req = self.request(candidates, max_transaction_time_us);
         self.local_ctrl
-            .produce_block_with_priority_lane(req, &[], &[], &lane, &self.producer_signer, None)
+            .produce_block_with_priority_lane(
+                req,
+                &[],
+                &origins,
+                &lane,
+                &self.producer_signer,
+                None,
+            )
             .expect("produce_block_with_priority_lane succeeds")
+    }
+
+    /// Turns on subjective billing of peer transactions on the local controller (off by
+    /// default, as in Spring), so lane attempts and failures are charged, and counts failures
+    /// over 10 blocks so the produced block's ones are still visible after it.
+    fn bill_peer_transactions(&mut self) {
+        self.local_ctrl
+            .update_subjective_billing(&SubjectiveBillingUpdate {
+                disable_subjective_p2p_billing: Some(false),
+                subjective_account_max_failures_window_size: Some(10),
+                ..SubjectiveBillingUpdate::default()
+            })
+            .expect("enable p2p subjective billing");
+    }
+
+    /// Subjective CPU the local controller bills `account` for.
+    fn subjective_bill(&self, account: &str) -> u64 {
+        self.local_ctrl.subjective_cpu_bill_for_account(n(account))
     }
 
     /// A peer applies the produced block like any other.
@@ -724,6 +774,18 @@ fn lane(
     }
 }
 
+/// Ids of the transactions of the signed block, in block order.
+fn block_trx_ids(out: &ProducedBlockOutcome) -> Vec<Checksum256> {
+    out.signed_block
+        .transactions
+        .iter()
+        .map(|receipt| match &receipt.trx {
+            antelope_primitives::TransactionReceiptTrx::Packed(packed) => id(packed),
+            other => panic!("unexpected receipt {other:?}"),
+        })
+        .collect()
+}
+
 fn rejection<'a>(out: &'a ProducedBlockOutcome, trx: &PackedTransaction) -> Vec<&'a str> {
     out.rejected_transactions
         .iter()
@@ -744,18 +806,15 @@ fn lane_with_room_includes_its_candidates_ahead_of_fifo() {
         lane(2, &[2, 3, 1], 25, 25, 30_000),
         None,
     );
+    // Arrival order is fifo, a, b: the lane put a and b ahead of the earlier fifo.
     assert_eq!(out.included_trx_ids, ids(&[&a, &b, &fifo]));
+    assert_eq!(block_trx_ids(&out), ids(&[&a, &b, &fifo]));
     let lane = out.priority_lane.clone().expect("lane outcome");
     assert_eq!(
-        (
-            lane.candidates,
-            lane.included,
-            lane.failed,
-            lane.demoted,
-            lane.deferred
-        ),
-        (2, 2, 0, 0, 0)
+        (lane.candidates, lane.included, lane.demoted, lane.deferred),
+        (2, 2, 0, 0)
     );
+    assert!(lane.stopped_trx_ids.is_empty());
     assert_eq!(lane.cpu_budget_us, 50_000);
     assert!(lane.cpu_us >= 200, "{lane:?}");
     let net: u64 = out.signed_block.transactions[..2]
@@ -768,7 +827,9 @@ fn lane_with_room_includes_its_candidates_ahead_of_fifo() {
 
 /// Without lifted candidates the lane entry point produces the FIFO block: same transactions in
 /// the same order, same receipts and same action results. (Billed CPU is measured wall-clock
-/// time, so it is the one receipt field two runs cannot share.)
+/// time, so it is the one receipt field two runs cannot share.) A node without
+/// `[producer.priority_lane]` does not reach this entry point at all: it produces through
+/// `produce_block_with_pre_recovered_and_lanes`, the `fifo` side here.
 #[test]
 fn empty_lane_produces_the_fifo_block() {
     let mut c = TestCluster::new();
@@ -809,10 +870,10 @@ fn empty_lane_produces_the_fifo_block() {
     assert_eq!(with_lane.priority_lane.map(|l| l.candidates), Some(0));
 }
 
-/// The lane cap is a block-side limit: a lane transaction past it is undone, unbilled and
-/// charged to the lane, then runs again in FIFO at its arrival rank, where only the node's own
-/// limits decide. Here the spin fails in FIFO on `max_transaction_time`, exactly as it would
-/// with no lane, and the lane never failed or evicted it.
+/// The lane cap is a block-side limit: a lane transaction past it is undone, charged to the lane
+/// and to its accounts' subjective CPU, then runs again in FIFO at its arrival rank, where only
+/// the node's own limits decide. Here the spin fails in FIFO on `max_transaction_time`, exactly
+/// as it would with no lane, and the lane never failed or evicted it.
 #[test]
 fn lane_cap_stops_an_attempt_and_fifo_decides_the_transaction() {
     let cap_us = noop_lane_cap_us();
@@ -827,11 +888,11 @@ fn lane_cap_stops_an_attempt_and_fifo_decides_the_transaction() {
         Some(100_000),
     );
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(out.included_trx_ids, ids(&[&cancel, &fifo]));
+    assert_eq!(block_trx_ids(&out), ids(&[&cancel, &fifo]));
     let lane = out.priority_lane.clone().expect("lane outcome");
     assert_eq!(
-        (lane.included, lane.failed, lane.demoted, lane.deferred),
-        (1, 0, 1, 0),
+        (lane.included, lane.demoted, lane.deferred),
+        (1, 1, 0),
         "{lane:?}"
     );
     assert_eq!(lane.stopped_trx_ids, ids(&[&spin]));
@@ -906,8 +967,9 @@ fn noop_lane_cap_us() -> u64 {
 }
 
 /// A lane transaction slower than the lane cap but within the node's own limits is stopped,
-/// undone and charged to the lane, then included by FIFO at its arrival rank in the same block,
-/// with no rejection. The cap and the work are sized from what this build bills.
+/// undone and charged to the lane and to its account, then included by FIFO at its arrival rank
+/// in the same block, with no rejection. The cap and the work are sized from what this build
+/// bills.
 #[test]
 fn lane_cap_overrun_is_included_by_fifo_in_the_same_block() {
     let cap_us = noop_lane_cap_us();
@@ -916,6 +978,7 @@ fn lane_cap_overrun_is_included_by_fifo_in_the_same_block() {
         iterations = iterations.checked_mul(2).expect("burn calibration");
     }
     let mut c = TestCluster::new();
+    c.bill_peer_transactions();
     let burn = c.trx("alice", "burn", iterations, 0);
     let other = c.trx("carol", "noop", 2, 0);
     let fifo = c.trx("bob", "noop", 3, 0);
@@ -925,19 +988,23 @@ fn lane_cap_overrun_is_included_by_fifo_in_the_same_block() {
         None,
     );
     c.peer_applies(&out);
-    assert_eq!(out.included_trx_ids, ids(&[&other, &fifo, &burn]));
+    assert_eq!(block_trx_ids(&out), ids(&[&other, &fifo, &burn]));
     assert!(
         out.rejected_transactions.is_empty(),
         "{:?}",
         out.rejected_transactions
     );
     let lane = out.priority_lane.as_ref().unwrap();
-    assert_eq!(
-        (lane.candidates, lane.included, lane.failed, lane.demoted),
-        (2, 1, 0, 1)
-    );
+    assert_eq!((lane.candidates, lane.included, lane.demoted), (2, 1, 1));
     assert_eq!(lane.stopped_trx_ids, ids(&[&burn]));
     assert!(lane.cpu_us >= cap_us, "{lane:?}");
+    // The stopped attempt is alice's to pay: her subjective bill holds at least the cap.
+    assert!(
+        c.subjective_bill("alice") >= cap_us,
+        "{}",
+        c.subjective_bill("alice")
+    );
+    assert_eq!(c.subjective_bill("carol"), 0);
     let billed = out
         .detailed
         .transaction_traces
@@ -954,6 +1021,7 @@ fn lane_cap_overrun_is_included_by_fifo_in_the_same_block() {
 #[test]
 fn spent_lane_cpu_sends_the_rest_back_to_fifo_at_their_arrival() {
     let mut c = TestCluster::new();
+    c.bill_peer_transactions();
     let cap_us = noop_lane_cap_us();
     let cpu_pct = u8::try_from(cap_us / 2_000).unwrap();
     let first = c.trx("alice", "noop", 1, 0);
@@ -962,11 +1030,11 @@ fn spent_lane_cpu_sends_the_rest_back_to_fifo_at_their_arrival() {
     // The lane's share of the 200 ms block budget is exactly one cap: `first` takes it.
     let out = c.produce_with_lane(
         vec![first.clone(), second.clone(), fifo.clone()],
-        lane(2, &[3, 1, 2], cpu_pct, 50, cap_us),
+        lane(2, &[3, 2, 1], cpu_pct, 50, cap_us),
         None,
     );
-    // `second` arrived before `fifo`.
-    assert_eq!(out.included_trx_ids, ids(&[&first, &second, &fifo]));
+    // `second` arrived after `fifo`, so it runs after it: not in lane order.
+    assert_eq!(block_trx_ids(&out), ids(&[&first, &fifo, &second]));
     assert!(
         out.rejected_transactions.is_empty(),
         "{:?}",
@@ -974,16 +1042,16 @@ fn spent_lane_cpu_sends_the_rest_back_to_fifo_at_their_arrival() {
     );
     let lane = out.priority_lane.clone().expect("lane outcome");
     assert_eq!(lane.cpu_budget_us, cap_us);
-    assert_eq!(
-        (lane.included, lane.failed, lane.demoted, lane.deferred),
-        (1, 0, 1, 0)
-    );
+    assert_eq!((lane.included, lane.demoted, lane.deferred), (1, 1, 0));
+    // Sent back only because the lane was spent: it may be lifted again, and nobody pays.
     assert!(lane.stopped_trx_ids.is_empty());
+    assert_eq!(c.subjective_bill("carol"), 0);
     c.peer_applies(&out);
 }
 
 /// A transaction too big for the whole lane NET share never locks the lane: it goes back to
-/// FIFO, holds back only its own account's later lane transactions, and FIFO runs them all.
+/// FIFO, holds back only its own account's later lane transactions, and FIFO runs them all. It
+/// is never lifted again.
 #[test]
 fn oversized_net_goes_back_to_fifo_without_locking_the_lane() {
     let mut c = TestCluster::new();
@@ -997,7 +1065,7 @@ fn oversized_net_goes_back_to_fifo_without_locking_the_lane() {
         lane(3, &[5, 1, 6, 3], 50, 1, 30_000),
         None,
     );
-    assert_eq!(out.included_trx_ids, ids(&[&other, &fifo, &big, &later]));
+    assert_eq!(block_trx_ids(&out), ids(&[&other, &fifo, &big, &later]));
     assert!(
         out.rejected_transactions.is_empty(),
         "{:?}",
@@ -1005,9 +1073,84 @@ fn oversized_net_goes_back_to_fifo_without_locking_the_lane() {
     );
     let lane = out.priority_lane.clone().expect("lane outcome");
     assert_eq!(lane.net_budget_bytes, 10_485);
+    assert_eq!((lane.included, lane.demoted, lane.deferred), (1, 2, 0));
+    // Only `big` can never fit; `later` was held back for this block only.
+    assert_eq!(lane.stopped_trx_ids, ids(&[&big]));
+    c.peer_applies(&out);
+}
+
+/// A lane transaction that depends on an earlier FIFO transaction of another account fails if
+/// the lane runs it first. The lane undoes it and sends it back to FIFO at its arrival rank,
+/// behind the transaction it needs, and FIFO includes it: the lane never failed, failure-billed
+/// or evicted a transaction FIFO runs. The undone attempt is its account's to pay, and it is
+/// never lifted again.
+#[test]
+fn lane_failure_goes_back_to_fifo_behind_what_it_needs() {
+    let mut c = TestCluster::new();
+    c.bill_peer_transactions();
+    let make = c.trx("carol", "make", 1, 0);
+    let need = c.trx("alice", "need", 2, 0);
+    let fifo = c.trx("bob", "noop", 3, 0);
+    let out = c.produce_with_lane(
+        vec![need.clone(), make.clone(), fifo.clone()],
+        lane(1, &[2, 1, 3], 25, 25, 30_000),
+        None,
+    );
+    assert!(
+        out.rejected_transactions.is_empty(),
+        "{:?}",
+        out.rejected_transactions
+    );
+    assert_eq!(block_trx_ids(&out), ids(&[&make, &need, &fifo]));
+    let lane = out.priority_lane.clone().expect("lane outcome");
     assert_eq!(
-        (lane.included, lane.failed, lane.demoted, lane.deferred),
-        (1, 0, 2, 0)
+        (lane.candidates, lane.included, lane.demoted, lane.deferred),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(lane.stopped_trx_ids, ids(&[&need]));
+    assert!(lane.cpu_us > 0, "{lane:?}");
+    assert!(c.subjective_bill("alice") > 0);
+    // No failure counted for alice: FIFO, not the lane, decides failures.
+    assert_eq!(
+        c.local_ctrl
+            .subjective_billing_snapshot(Some(n("alice")))
+            .account
+            .map(|a| a.failures_in_window),
+        Some(0)
+    );
+    c.peer_applies(&out);
+}
+
+/// A lane transaction that fails on its own fails once, in FIFO, exactly as it would without a
+/// lane: one permanent rejection, one failure.
+#[test]
+fn a_failing_lane_transaction_is_failed_by_fifo_once() {
+    let mut c = TestCluster::new();
+    c.bill_peer_transactions();
+    let need = c.trx("alice", "need", 1, 0);
+    let fifo = c.trx("bob", "noop", 2, 0);
+    let out = c.produce_with_lane(
+        vec![need.clone(), fifo.clone()],
+        lane(1, &[2, 1], 25, 25, 30_000),
+        None,
+    );
+    assert_eq!(block_trx_ids(&out), ids(&[&fifo]));
+    let rejected: Vec<_> = out
+        .rejected_transactions
+        .iter()
+        .filter(|r| r.trx_id == id(&need))
+        .collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(rejected[0].permanent);
+    let lane = out.priority_lane.clone().expect("lane outcome");
+    assert_eq!((lane.included, lane.demoted), (0, 1));
+    assert_eq!(lane.stopped_trx_ids, ids(&[&need]));
+    assert_eq!(
+        c.local_ctrl
+            .subjective_billing_snapshot(Some(n("alice")))
+            .account
+            .map(|a| a.failures_in_window),
+        Some(1)
     );
     c.peer_applies(&out);
 }
@@ -1030,4 +1173,38 @@ fn lane_arrival_ranks_must_match_the_candidates() {
         )
         .expect_err("mismatched lane refused");
     assert!(err.is_local_fault(), "{err:?}");
+}
+
+/// A late block start shrinks the lane: its CPU share is taken of the wall time left before the
+/// production deadline too. A lane that can no longer hold one per-transaction cap sends its
+/// candidates back to FIFO, unmarked and unbilled, and FIFO includes them in the same block.
+#[test]
+fn a_late_block_start_shrinks_the_lane_but_not_fifo() {
+    let mut c = TestCluster::new();
+    c.bill_peer_transactions();
+    let lifted = c.trx("alice", "noop", 1, 0);
+    let fifo = c.trx("bob", "noop", 2, 0);
+    let candidates = vec![lifted.clone(), fifo.clone()];
+    // 25% of the 100 ms left is 25 ms: less than one 30 ms cap.
+    let mut req = c.request(candidates.clone(), None);
+    req.production_deadline = Some(Instant::now() + Duration::from_millis(100));
+    let origins = vec![SubjectiveBillingLane::P2p; candidates.len()];
+    let out = c
+        .local_ctrl
+        .produce_block_with_priority_lane(
+            req,
+            &[],
+            &origins,
+            &lane(1, &[2, 1], 25, 25, 30_000),
+            &c.producer_signer,
+            None,
+        )
+        .expect("produce_block_with_priority_lane succeeds");
+    assert_eq!(block_trx_ids(&out), ids(&[&fifo, &lifted]));
+    let lane = out.priority_lane.clone().expect("lane outcome");
+    assert!(lane.cpu_budget_us <= 25_000, "{lane:?}");
+    assert_eq!((lane.included, lane.demoted, lane.cpu_us), (0, 1, 0));
+    assert!(lane.stopped_trx_ids.is_empty());
+    assert_eq!(c.subjective_bill("alice"), 0);
+    c.peer_applies(&out);
 }

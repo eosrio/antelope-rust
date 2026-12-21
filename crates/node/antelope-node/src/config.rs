@@ -1545,7 +1545,8 @@ pub struct PriorityLaneConfigSection {
     pub cpu_share_pct: Option<u8>,
     /// Share of each block's NET limit the lane may take, in percent (`1..=50`, default `25`).
     pub net_share_pct: Option<u8>,
-    /// CPU cap of one lane transaction in microseconds (`>= 1`, default `5000`).
+    /// CPU cap of one lane transaction in microseconds (`>= 500`, default `5000`). An attempt
+    /// that runs into it is undone, charged to its accounts and goes back to FIFO.
     pub max_trx_cpu_us: Option<u64>,
     /// Lane transactions one account may have in one block (`>= 1`, default `16`).
     pub max_trxs_per_account: Option<u32>,

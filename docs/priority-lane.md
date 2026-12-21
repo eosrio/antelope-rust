@@ -66,6 +66,8 @@ struct [[eosio::table("priorules")]] priority_rule {
 ```
 
 Priorities are unsigned, so a rule can only lift a transaction, never push one back.
+Nothing a lane attempt does is final either: only FIFO fails, failure-bills or drops a
+transaction (see [Lane budget](#lane-budget)).
 
 **Unusable table.** If the table has more than `max_rules` rows, a row is not exactly 48
 bytes, or a row's `id` differs from its primary key, the producer ignores the whole table and
@@ -128,10 +130,14 @@ FIFO transactions out of the block.
 
 A transaction is authorized by every actor of its top-level actions, so a co-signer, such as
 an account that pays for another's resources, ties the accounts together: both share one
-`max_trxs_per_account` count, and a FIFO transaction of either keeps the later lifted
-transactions of both in FIFO. That can only keep transactions out of the lane, never put one
-ahead of FIFO by mistake. A resource provider that co-signs for many users therefore gets one
-account's share of the lane for all of them.
+`max_trxs_per_account` count, a FIFO transaction of either keeps the later lifted
+transactions of both in FIFO, and a lane transaction of either that goes back to FIFO takes
+the later lane transactions of both with it for the rest of the block (see below). That can
+only keep transactions out of the lane, never put one ahead of FIFO by mistake, and it lasts
+one block. A resource provider that co-signs for many users therefore gets one account's share
+of the lane for all of them, and one slow or failing co-signed transaction sends the rest of
+them to FIFO in that block. The co-signer pays for an undone lane attempt as it pays for any
+other attempt of the transactions it signs (see below).
 
 ## Lane budget
 
@@ -144,22 +150,48 @@ While the producer works through the lane:
 - A lane transaction runs only if the lane still has a whole `max_trx_cpu_us` of CPU left and
   room for the transaction's NET. It runs under `max_trx_cpu_us` as a block-side limit, in
   addition to every limit it has in FIFO.
-- The lane pays for every attempt: billed CPU for an included transaction, elapsed time for one
-  that failed or was stopped by `max_trx_cpu_us`. A lane full of failing transactions spends
-  its budget as fast as one full of good ones.
+- The lane pays for every attempt: billed CPU for an included transaction, elapsed time for an
+  undone one. A lane full of failing transactions spends its budget as fast as one full of good
+  ones.
 
-A lane transaction leaves the lane in one of three ways:
+A lane transaction leaves the lane in one of two ways:
 
 - **Included.** Its receipt is in the block.
-- **Failed.** It failed through its own fault, as it would in FIFO: it is billed, charged
-  normal subjective failure billing, and dropped.
-- **Demoted to FIFO.** The lane could not take it (CPU or NET budget spent) or `max_trx_cpu_us`
-  stopped it. Its changes are undone, it is not billed and not dropped. It goes back among the
-  FIFO candidates at its arrival position and is tried again in this block under the plain FIFO
-  limits. A transaction too large for the lane's NET share, or too slow for `max_trx_cpu_us`,
-  therefore lands where it would have without the lane and cannot block the lane for others.
-  A transaction stopped by `max_trx_cpu_us` is never lifted again: it stays FIFO in every
-  later block.
+- **Demoted to FIFO.** Everything else. Its changes are undone, and it goes back among the FIFO
+  candidates at its arrival position and is tried again in this block under the plain FIFO
+  limits, where FIFO alone decides whether it is included, fails, is failure-billed or is
+  dropped. The lane never fails, failure-bills or drops a transaction itself.
+
+A lane attempt can fail where the same transaction succeeds in FIFO: it runs ahead of earlier
+FIFO transactions, and it may depend on one of them. With kept pending writes
+(`speculative_pending_writes` inside a production window, or `read_mode = "speculative"`), the
+pool admits a transaction on top of every earlier pending one, in arrival order. So when
+account C creates some state and account N, a moment later, sends a lifted transaction that
+needs it, the lane runs N first and N fails. Demoted, N runs again after C and is included,
+exactly as without the lane.
+
+Why it was demoted decides what happens next:
+
+| The lane attempt | Charged to its accounts | Lifted again |
+| --- | --- | --- |
+| failed (assertion, missing authority, missing state, ...) | yes | never |
+| was stopped by `max_trx_cpu_us` after using all of it | yes | never |
+| was not made: the transaction needs more NET than the whole lane share | no | never |
+| was not made: the lane's CPU or NET left in this block is too small | no | yes |
+| was not made: an earlier lane transaction of one of its accounts was demoted | no | yes |
+| was stopped by the block (production deadline, block CPU, a wait for the compiler) | no | yes |
+
+"Charged" means the attempt's elapsed time goes to the subjective CPU bill of the accounts the
+node bills for the transaction, like a failed transaction's, but no failure is counted, so it
+never adds to `subjective_account_max_failures`. The charge is made once the block has run
+every candidate, so it never shrinks the CPU the transaction gets when FIFO runs it again in
+the same block. The node charges only where it bills
+subjective CPU for the transaction's origin (`disable-subjective-api-billing` and
+`disable-subjective-p2p-billing`, both on by default, as in Spring); then the bound is the one
+undone attempt each transaction gets. A transaction that can never be lifted again stays in
+FIFO in every later block. A transaction too large for the lane or too slow for
+`max_trx_cpu_us` therefore lands where it would have without the lane and cannot block the
+lane for others.
 
 Once a transaction is demoted, every later lane transaction sharing an authorizer with it is
 demoted too, so the lane never runs an account's transaction ahead of its earlier one. Lane
@@ -181,7 +213,13 @@ same account is not kept.
 speculative block, and rebuilds it from the pool in arrival order. The lane does not change
 that: only the block this producer signs is ordered by the lane. A rule a transaction wrote
 only speculatively is never read, because the producer drops the speculative block before it
-reads the rules for the block it produces.
+reads the rules for the block it produces. With kept pending writes the pool admits a
+transaction in arrival order on top of earlier ones while the lane runs it earlier; a lane
+attempt that fails because of that is demoted, as above.
+
+**Without the section.** A producer without `[producer.priority_lane]` runs none of this: it
+takes its candidates and drops the speculative block in the same order as before the lane
+existed, and `/api/snapshot` has no `priority_lane` field.
 
 ## Reloading the rules
 
@@ -205,26 +243,32 @@ per top-level action.
 - Log on every reload: `PROD   priority lane rules loaded` with the row count, or
   `PROD   priority lane rules unusable` with the reason (warning).
 - Per produced block with a lane, at `debug`: `PROD   priority lane` with candidates, included,
-  failed, demoted, deferred, stopped, CPU and NET used and budgeted.
+  demoted, deferred, stopped (never lifted again), CPU and NET used and budgeted.
+- `/api/snapshot`: a `priority_lane` object with the counters below, once the producer has
+  produced a block with the lane configured; absent on a node without the lane.
 - Prometheus, once the lane is on:
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `antelope_priority_lane_rules` | gauge | Rows of the table at the last produced block; `-1` while it is unusable. |
 | `antelope_priority_lane_blocks_total` | counter | Produced blocks with a non-empty lane. |
-| `antelope_priority_lane_trxs_total{outcome}` | counter | Lane transactions `included`, `failed`, `demoted` to FIFO, or `deferred`: turned away by the block's own checks (block CPU spent, production deadline, failure throttle) before the lane looked at them, as they would be in FIFO. |
-| `antelope_priority_lane_cpu_us_total` | counter | CPU the lane used, failed and stopped attempts included. |
+| `antelope_priority_lane_trxs_total{outcome}` | counter | Lane transactions `included` from the lane, `demoted` to FIFO, or `deferred`: turned away by the block's own checks (block CPU spent, production deadline, failure throttle) before the lane looked at them, as they would be in FIFO. |
+| `antelope_priority_lane_stopped_total` | counter | Lane transactions never lifted again: their attempt failed or used all of `max_trx_cpu_us`, or they need more NET than the whole lane share. |
+| `antelope_priority_lane_cpu_us_total` | counter | CPU the lane used, undone attempts included. |
 
 ## Threats and mitigations
 
 | Threat | Mitigation |
 | --- | --- |
 | A compromised rules contract reorders every producer | Opt-in per producer in node config. The contract is the producer's own choice. |
-| A rule used to censor or bury transactions | Priorities are unsigned and only lift. Unlifted transactions keep FIFO order behind the lane. A lane limit never fails or drops a transaction: it goes back to FIFO. |
+| A rule used to censor or bury transactions | Priorities are unsigned and only lift. Unlifted transactions keep FIFO order behind the lane. Nothing in the lane fails, failure-bills or drops a transaction: every undone lane attempt goes back to FIFO, which decides. |
+| A lifted transaction that depends on an earlier FIFO transaction of another account (kept pending writes admit it on top of that one) | Its failure in the lane is undone, and it runs again in FIFO after the transaction it needs. |
+| A hostile or compromised rules contract lifts actions that change state ahead of earlier FIFO transactions, so those fail (front-running) | Not prevented: this is what reordering is. Only producers that name the contract are affected, and only within the lane shares, `max_trxs_per_account` and the rules' exact `(contract, action)` matches. A producer should name only a rules contract it trusts, and rules only for actions it understands. The FIFO transactions that then fail do so in FIFO, under the normal rules, as after any earlier state change. |
 | Smuggling an expensive action next to a cheap lifted one | Every top-level action must match. Unauthorized transactions, context-free actions, `delay_sec` and extensions are never lifted. |
-| Expensive inline actions or notifications | `max_trx_cpu_us` (at least 500 µs) per lane transaction, as a block-side limit: running past it undoes the transaction, charges the elapsed time to the lane, and sends it to FIFO for good. |
+| Expensive inline actions or notifications | `max_trx_cpu_us` (at least 500 µs) per lane transaction, as a block-side limit: running past it undoes the transaction, charges the elapsed time to the lane and to its accounts, and sends it to FIFO for good. |
 | Locking the lane with a transaction it can never take (too much NET or CPU) | Such a transaction is demoted to FIFO at its arrival position; the lane goes on with the next account's transactions. Nothing holds the lane across blocks. |
-| Flooding the lane with failing or slow transactions | Failed and stopped attempts are charged to the lane budget. Normal subjective failure billing applies to own-fault failures. |
+| Flooding the lane with failing or slow transactions, block after block, for free | Every undone attempt is charged to the lane budget, and a failed or capped one also to its accounts' subjective CPU (where the node bills that origin). Such a transaction is never lifted again, so each one gets one lane attempt; its FIFO run is billed as without the lane. |
+| One slow transaction of a shared co-signer demotes the co-signer's other lane transactions | Lasts the rest of one block only; they still run in FIFO in that block. Only the demoted transaction is barred from the lane later. |
 | One account taking the whole lane | `max_trxs_per_account` per block. |
 | Jumping one's own earlier transaction | Effective priority is capped by every earlier transaction of the same account. Once a transaction is demoted, the account's later lane transactions are demoted too. |
 | Starving FIFO | Lane shares are at most 50% of CPU and of NET. FIFO candidates are offered in their own window of 512, apart from the lane's 256, so no lifted backlog takes their place. |

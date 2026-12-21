@@ -4347,10 +4347,21 @@ pub(crate) mod tests {
             [&early_c, &fifo_a, &lifted_b, &held_a, &held_c].map(trx_id_of)
         );
 
-        // Stopped by the lane once: FIFO from then on.
+        // Stopped by the lane once: FIFO from then on, block after block, while it waits in
+        // the pool. Other transactions are not affected.
+        let lifted_d = mk_action_tx(200, 6, "dex.contract", "cancelorder", "dave");
+        pool.insert(lifted_d.clone(), 50).unwrap();
         pool.mark_lane_stopped(&[trx_id_of(&lifted_b)]);
-        let snap = pool.snapshot_candidates_with_priority_lane(16, 16, 50, &rules, 16);
-        assert_eq!(snap.lane_len, 0);
+        for _ in 0..3 {
+            let snap = pool.snapshot_candidates_with_priority_lane(16, 16, 50, &rules, 16);
+            assert_eq!(snap.lane_len, 1);
+            assert_eq!(trx_id_of(&snap.candidates.0[0]), trx_id_of(&lifted_d));
+            assert!(
+                snap.candidates.0[1..]
+                    .iter()
+                    .any(|c| trx_id_of(c) == trx_id_of(&lifted_b))
+            );
+        }
     }
 
     #[test]

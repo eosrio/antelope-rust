@@ -108,7 +108,10 @@ use crate::native::{
 use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
 };
-use crate::priority_lane::{CandidateOrder, PriorityLane, PriorityLaneMeter, PriorityLaneOutcome};
+use crate::priority_lane::{
+    CandidateOrder, LaneAttemptEnd, LaneRefusal, PriorityLane, PriorityLaneMeter,
+    PriorityLaneOutcome, lane_attempt_was_own_doing,
+};
 use crate::query::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
     ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
@@ -6279,10 +6282,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
     /// [`Self::produce_block_with_pre_recovered_and_lanes`] with a producer priority lane: the
     /// first `priority_lane.len` candidates run first, within the lane's CPU and NET shares and
-    /// under its per-transaction CPU cap. A lane candidate the lane cannot or may no longer take
-    /// goes back among the FIFO candidates at its arrival rank, unbilled, with every later lane
-    /// candidate of its accounts; the FIFO part of the block runs it there. Local production
-    /// policy only: the produced block validates like any other.
+    /// under its per-transaction CPU cap. A lane candidate the lane cannot take, or whose lane
+    /// attempt is stopped or fails, is undone and goes back among the FIFO candidates at its
+    /// arrival rank, with every later lane candidate of its accounts; the FIFO part of the block
+    /// runs it there and alone decides whether it fails. A failed or capped attempt is charged
+    /// to its accounts' subjective CPU and reported in
+    /// [`PriorityLaneOutcome::stopped_trx_ids`]. Local production policy only: the produced
+    /// block validates like any other.
     ///
     /// `priority_lane.arrival` must hold one rank per candidate, and `priority_lane.len` must
     /// not exceed the candidate count.
@@ -6689,6 +6695,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             priority_lane.map_or(0, |lane| lane.len),
             priority_lane.map_or(&[], |lane| lane.arrival.as_slice()),
         );
+        // Undone lane attempts that were their transactions' own doing. Charged once the block
+        // has run every candidate, so a charge never shrinks the CPU the same transaction gets
+        // when FIFO runs it again in this block.
+        let mut lane_attempt_charges: Vec<LaneAttemptCharge> = Vec::new();
         // A lane candidate sent back to FIFO is tried again later in this block.
         let mut candidates: Vec<Option<PackedTransaction>> =
             req.candidate_transactions.into_iter().map(Some).collect();
@@ -6806,9 +6816,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             let lane = lane_meter.as_mut().filter(|_| in_lane);
             let lane_authorizers = lane.as_ref().map(|_| trx.authorizers());
             if let (Some(meter), Some(authorizers)) = (lane, lane_authorizers.as_deref())
-                && meter.refusal(authorizers, initial_net).is_some()
+                && let Some(refusal) = meter.refusal(authorizers, initial_net)
             {
-                meter.record_demoted(authorizers, None);
+                let never_again = (refusal == LaneRefusal::Never).then_some(trx_id);
+                meter.record_demoted(authorizers, 0, never_again);
                 order.demote(tx_idx);
                 candidates[tx_idx] = Some(packed);
                 continue;
@@ -6846,12 +6857,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
             let tx_t0 = Instant::now();
             let mut tx_session = blk.begin_transaction()?;
-            let mut remaining_block_cpu = block_cpu_budget_us.saturating_sub(used_cpu_us);
-            if in_lane && let Some(meter) = lane_meter.as_ref() {
-                // The lane cap is a limit of the block, not of the transaction: running past it
-                // stops the attempt like running out of block CPU, never fails it.
-                remaining_block_cpu = remaining_block_cpu.min(meter.max_trx_cpu_us());
-            }
+            let block_cpu_left_us = block_cpu_budget_us.saturating_sub(used_cpu_us);
+            // The lane cap is a limit of the block, not of the transaction: running past it
+            // stops the attempt like running out of block CPU, never fails it. `Some` when the
+            // cap is what limits this lane attempt.
+            let lane_cap_us = lane_meter
+                .as_ref()
+                .filter(|_| in_lane)
+                .map(PriorityLaneMeter::max_trx_cpu_us)
+                .filter(|&cap_us| cap_us < block_cpu_left_us);
+            let remaining_block_cpu = lane_cap_us.unwrap_or(block_cpu_left_us);
             match execute_packed_input_transaction_producing(
                 &mut tx_session,
                 &mut self.wasm_cache,
@@ -6913,6 +6928,43 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     if let TxExecError::LocalFault(err) = failure.err {
                         return Err(err);
                     }
+                    let prod_deadline_hit = req
+                        .production_deadline
+                        .is_some_and(|cutoff| Instant::now() >= cutoff);
+                    if let (Some(meter), Some(authorizers)) = (
+                        lane_meter.as_mut().filter(|_| in_lane),
+                        lane_authorizers.as_deref(),
+                    ) {
+                        // A lane attempt never ends a transaction: it is undone and goes back
+                        // to FIFO at its arrival rank, and FIFO decides whether it fails. It may
+                        // have failed only because it ran ahead of an earlier FIFO transaction
+                        // it depends on.
+                        let attempt_us = failure.elapsed_us.max(u64::from(failure.min_cpu_us));
+                        let end = match failure.err {
+                            TxExecError::Permanent(_) => LaneAttemptEnd::Failed,
+                            TxExecError::TransientBudget(_) => LaneAttemptEnd::Stopped,
+                            _ => LaneAttemptEnd::Other,
+                        };
+                        // Its own doing: charged to its accounts, never lifted again.
+                        let own_doing = lane_attempt_was_own_doing(
+                            end,
+                            attempt_us,
+                            lane_cap_us,
+                            prod_deadline_hit,
+                        );
+                        if own_doing {
+                            lane_attempt_charges.push(LaneAttemptCharge {
+                                origin: tx_lane,
+                                accounts: billed_accounts,
+                                attempt_us,
+                                authorization_verified: failure.authorization_verified,
+                            });
+                        }
+                        meter.record_demoted(authorizers, attempt_us, own_doing.then_some(trx_id));
+                        order.demote(tx_idx);
+                        candidates[tx_idx] = Some(packed);
+                        continue;
+                    }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
                         TxExecError::TransientBudget(e) | TxExecError::SpeculativeBlockFull(e) => {
@@ -6921,22 +6973,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
                         TxExecError::LocalFault(_) => unreachable!("handled above"),
                     };
-                    let attempt_us = failure.elapsed_us.max(u64::from(failure.min_cpu_us));
-                    if let (Some(meter), Some(authorizers)) =
-                        (lane_meter.as_mut(), lane_authorizers.as_deref())
-                    {
-                        if is_budget_deferral {
-                            // Stopped by a lane limit: undone, not billed, and back to FIFO.
-                            meter.record_demoted(authorizers, Some((trx_id, attempt_us)));
-                            order.demote(tx_idx);
-                            candidates[tx_idx] = Some(packed);
-                            continue;
-                        }
-                        meter.record_failed(attempt_us);
-                    }
-                    let prod_deadline_hit = req
-                        .production_deadline
-                        .is_some_and(|cutoff| Instant::now() >= cutoff);
                     // SB-08 + Spring parity: charge subjective failure CPU and increment failure
                     // count ONLY on genuine permanent transaction errors with
                     // `authorization_verified == true` (NEVER on transient budget deferrals,
@@ -6972,6 +7008,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     });
                 }
             }
+        }
+        for charge in lane_attempt_charges {
+            self.subjective_billing.record_priority_lane_attempt(
+                charge.origin,
+                &charge.accounts,
+                charge.attempt_us,
+                pending_block_time_us,
+                block_num,
+                charge.authorization_verified,
+            );
         }
 
         // 8. Finalize pending account limits (PRR-002), sync elastic block parameters (PRR-018),
@@ -9418,6 +9464,15 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         )
     });
     Ok((out, access_record))
+}
+
+/// An undone producer priority lane attempt to charge to its accounts' subjective CPU once the
+/// block has run every candidate.
+struct LaneAttemptCharge {
+    origin: SubjectiveBillingLane,
+    accounts: Vec<Name>,
+    attempt_us: u64,
+    authorization_verified: bool,
 }
 
 /// Failure outcome surfaced from [`execute_packed_input_transaction_producing`] carrying the

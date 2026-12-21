@@ -4,9 +4,15 @@
 //! (the lane) and the rest in arrival order (FIFO). The lane runs first, within a share of the
 //! block's CPU and NET and a CPU cap per transaction. A lane transaction the lane cannot or may
 //! no longer take is not dropped: it goes back among the FIFO candidates at its arrival
-//! position, and the FIFO part of the block runs it there like any other transaction. A rule
-//! can therefore only move a transaction forward. It can never fail, bill or evict one that
-//! FIFO would have run.
+//! position, and the FIFO part of the block runs it there like any other transaction. So does
+//! a lane transaction that failed in the lane: its attempt is undone, and only FIFO decides
+//! whether it fails. A rule can therefore only move a transaction forward. It can never fail,
+//! failure-bill or evict one that FIFO would have run.
+//!
+//! The one cost a lane attempt can leave is its own CPU: an attempt the lane cap stopped, or
+//! one that failed, is charged to its accounts' subjective CPU (no failure counted, and only
+//! after the block has run every candidate), and the transaction is never lifted again.
+//! Without that, a sender could burn the lane's share of every block for free.
 //!
 //! None of this is consensus. Validators never see the lane: they apply the produced block like
 //! any other. See `docs/priority-lane.md`.
@@ -127,18 +133,15 @@ pub struct PriorityLaneOutcome {
     pub candidates: u32,
     /// Lane candidates included in the block from the lane.
     pub included: u32,
-    /// Lane candidates that failed in the lane through their own fault (an assertion, missing
-    /// authority, an expired header): failed, billed and evicted as they would be in FIFO.
-    pub failed: u32,
-    /// Lane candidates sent back to FIFO: the lane was spent, an earlier lane transaction of
-    /// one of their accounts was sent back, or they ran past a lane limit.
+    /// Lane candidates sent back to FIFO: the lane was spent or too small for them, an earlier
+    /// lane transaction of one of their accounts was sent back, or their lane attempt was
+    /// stopped or failed.
     pub demoted: u32,
     /// Lane candidates the block itself turned away before the lane looked at them (block CPU
-    /// spent, production deadline, failure throttle): `candidates - included - failed -
-    /// demoted`.
+    /// spent, production deadline, failure throttle): `candidates - included - demoted`.
     pub deferred: u32,
-    /// CPU the lane used: billed CPU of included transactions plus the elapsed time of failed
-    /// and stopped attempts.
+    /// CPU the lane used: billed CPU of included transactions plus the elapsed time of undone
+    /// attempts.
     pub cpu_us: u64,
     /// The lane's CPU budget in this block.
     pub cpu_budget_us: u64,
@@ -146,10 +149,23 @@ pub struct PriorityLaneOutcome {
     pub net_bytes: u64,
     /// The lane's NET budget in this block, in bytes.
     pub net_budget_bytes: u64,
-    /// Lane candidates that ran in the lane and were stopped by a lane limit (the
-    /// per-transaction cap, or block CPU or time running out under it). Their attempt was undone
-    /// and charged to the lane. The node should not lift them again.
+    /// Lane candidates the node must not lift again: their lane attempt ran into the
+    /// per-transaction cap or failed (undone, charged to the lane and to their accounts'
+    /// subjective CPU), or they need more NET than the whole lane share. A candidate sent back
+    /// only because this block's lane was spent, or because the block ran out of CPU or time,
+    /// is not listed: it may be lifted again.
     pub stopped_trx_ids: Vec<Checksum256>,
+}
+
+/// Why the lane does not run a candidate ([`PriorityLaneMeter::refusal`]). Either way the
+/// candidate goes back to FIFO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneRefusal {
+    /// Not in this block: the lane budget left is too small, or an earlier lane transaction of
+    /// one of its accounts went back to FIFO.
+    NotNow,
+    /// Never: it needs more NET than the whole lane share.
+    Never,
 }
 
 /// Charges the priority lane of the block being produced.
@@ -194,26 +210,15 @@ impl PriorityLaneMeter {
     /// Why the next lane candidate, authorized by `authorizers` and needing `net_bytes` of NET
     /// to start, must go back to FIFO, or `None` if the lane can run it. The lane runs a
     /// candidate only with a whole per-transaction cap of CPU left.
-    pub(crate) fn refusal(&self, authorizers: &[Name], net_bytes: u64) -> Option<String> {
-        if let Some(account) = authorizers.iter().find(|a| self.held.contains(a)) {
-            return Some(format!(
-                "an earlier priority lane transaction of {account} went back to FIFO"
-            ));
-        }
+    pub(crate) fn refusal(&self, authorizers: &[Name], net_bytes: u64) -> Option<LaneRefusal> {
         let o = &self.outcome;
-        if o.cpu_us.saturating_add(self.max_trx_cpu_us) > o.cpu_budget_us {
-            return Some(format!(
-                "priority lane CPU budget spent ({}us of {}us used, {}us per transaction)",
-                o.cpu_us, o.cpu_budget_us, self.max_trx_cpu_us
-            ));
+        if net_bytes > o.net_budget_bytes {
+            return Some(LaneRefusal::Never);
         }
-        if o.net_bytes.saturating_add(net_bytes) > o.net_budget_bytes {
-            return Some(format!(
-                "priority lane NET budget spent ({} of {} bytes used, {net_bytes} needed)",
-                o.net_bytes, o.net_budget_bytes
-            ));
-        }
-        None
+        let held = authorizers.iter().any(|a| self.held.contains(a));
+        let cpu_spent = o.cpu_us.saturating_add(self.max_trx_cpu_us) > o.cpu_budget_us;
+        let net_spent = o.net_bytes.saturating_add(net_bytes) > o.net_budget_bytes;
+        (held || cpu_spent || net_spent).then_some(LaneRefusal::NotNow)
     }
 
     /// A lane candidate was included, billed `cpu_us` and `net_bytes`.
@@ -224,28 +229,21 @@ impl PriorityLaneMeter {
         o.net_bytes = o.net_bytes.saturating_add(net_bytes);
     }
 
-    /// A lane candidate ran for `cpu_us` and failed through its own fault.
-    pub(crate) fn record_failed(&mut self, cpu_us: u64) {
-        let o = &mut self.outcome;
-        o.failed = o.failed.saturating_add(1);
-        o.cpu_us = o.cpu_us.saturating_add(cpu_us);
-    }
-
     /// A lane candidate authorized by `authorizers` goes back to FIFO, and holds its accounts'
-    /// later lane candidates back with it. `stopped` is `Some((trx_id, cpu_us))` when it ran in
-    /// the lane for `cpu_us` and a lane limit stopped it; the lane pays for that attempt.
+    /// later lane candidates back with it. The lane pays `attempt_us`, the time an undone
+    /// attempt ran in the lane (`0` if it did not run). `never_again` names it when the node
+    /// must not lift it again.
     pub(crate) fn record_demoted(
         &mut self,
         authorizers: &[Name],
-        stopped: Option<(Checksum256, u64)>,
+        attempt_us: u64,
+        never_again: Option<Checksum256>,
     ) {
         self.held.extend(authorizers.iter().copied());
         let o = &mut self.outcome;
         o.demoted = o.demoted.saturating_add(1);
-        if let Some((trx_id, cpu_us)) = stopped {
-            o.cpu_us = o.cpu_us.saturating_add(cpu_us);
-            o.stopped_trx_ids.push(trx_id);
-        }
+        o.cpu_us = o.cpu_us.saturating_add(attempt_us);
+        o.stopped_trx_ids.extend(never_again);
     }
 
     pub(crate) fn finish(self) -> PriorityLaneOutcome {
@@ -253,9 +251,40 @@ impl PriorityLaneMeter {
         o.deferred = o
             .candidates
             .saturating_sub(o.included)
-            .saturating_sub(o.failed)
             .saturating_sub(o.demoted);
         o
+    }
+}
+
+/// How a lane attempt that did not make it into the block ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneAttemptEnd {
+    /// The transaction failed (an assertion, missing authority, a dependency not there yet).
+    Failed,
+    /// A CPU or time budget stopped it.
+    Stopped,
+    /// Anything else (a non-deterministic engine error).
+    Other,
+}
+
+/// `true` iff an undone lane attempt was the transaction's own doing: it failed, or the lane
+/// cap stopped it after it used the whole cap. Such an attempt is charged to its accounts and
+/// the transaction is never lifted again. The production deadline, the block's own CPU and a
+/// compile wait (not counted in `attempt_us`) are not its doing. `lane_cap_us` is `Some` when
+/// the cap, not the block, limited the attempt.
+pub(crate) fn lane_attempt_was_own_doing(
+    end: LaneAttemptEnd,
+    attempt_us: u64,
+    lane_cap_us: Option<u64>,
+    production_deadline_hit: bool,
+) -> bool {
+    if production_deadline_hit {
+        return false;
+    }
+    match end {
+        LaneAttemptEnd::Failed => true,
+        LaneAttemptEnd::Stopped => lane_cap_us.is_some_and(|cap_us| attempt_us >= cap_us),
+        LaneAttemptEnd::Other => false,
     }
 }
 
@@ -403,20 +432,21 @@ mod tests {
         let mut meter = PriorityLaneMeter::new(&lane(5, 10, 10, 2_000), 50_000, 10_000, None);
         assert_eq!(meter.refusal(&[n("alice")], 100), None);
         meter.record_included(1_000, 200);
-        meter.record_failed(500);
-        meter.record_demoted(&[n("bob")], Some((id(1), 1_500)));
+        meter.record_demoted(&[n("dave")], 500, None);
+        meter.record_demoted(&[n("bob")], 1_500, Some(id(1)));
         // 3_000us used of 5_000us: exactly one cap left.
         assert_eq!(meter.refusal(&[n("carol")], 0), None);
         meter.record_included(1, 0);
-        let refused = meter
-            .refusal(&[n("carol")], 0)
-            .expect("less than one cap left");
-        assert!(refused.contains("CPU budget spent"), "{refused}");
-        meter.record_demoted(&[n("carol")], None);
+        assert_eq!(
+            meter.refusal(&[n("carol")], 0),
+            Some(LaneRefusal::NotNow),
+            "less than one cap left"
+        );
+        meter.record_demoted(&[n("carol")], 0, None);
         let out = meter.finish();
         assert_eq!(
-            (out.included, out.failed, out.demoted, out.deferred),
-            (2, 1, 2, 0),
+            (out.included, out.demoted, out.deferred),
+            (2, 3, 0),
             "{out:?}"
         );
         assert_eq!(out.cpu_us, 3_001);
@@ -427,17 +457,55 @@ mod tests {
     #[test]
     fn a_demoted_candidate_holds_back_only_its_own_accounts() {
         let mut meter = PriorityLaneMeter::new(&lane(4, 50, 1, 2_000), 200_000, 10_000, None);
-        // Bigger than the whole lane NET budget (100 bytes): back to FIFO, lane stays open.
-        let refused = meter
-            .refusal(&[n("alice")], 101)
-            .expect("too big for the lane");
-        assert!(refused.contains("NET budget spent"), "{refused}");
-        meter.record_demoted(&[n("alice")], None);
-        let held = meter
-            .refusal(&[n("bob"), n("alice")], 1)
-            .expect("alice held");
-        assert!(held.contains("alice"), "{held}");
+        // Bigger than the whole lane NET budget (100 bytes): never for this lane.
+        assert_eq!(meter.refusal(&[n("alice")], 101), Some(LaneRefusal::Never));
+        meter.record_demoted(&[n("alice")], 0, Some(id(1)));
+        assert_eq!(
+            meter.refusal(&[n("bob"), n("alice")], 1),
+            Some(LaneRefusal::NotNow),
+            "alice held"
+        );
         assert_eq!(meter.refusal(&[n("bob")], 100), None);
+        meter.record_included(10, 100);
+        // The lane NET share is spent, but a candidate that fits an empty lane may come back.
+        assert_eq!(meter.refusal(&[n("bob")], 1), Some(LaneRefusal::NotNow));
+    }
+
+    #[test]
+    fn only_a_failure_or_a_whole_lane_cap_is_the_transactions_doing() {
+        use LaneAttemptEnd::{Failed, Other, Stopped};
+        assert!(lane_attempt_was_own_doing(Failed, 10, None, false));
+        assert!(lane_attempt_was_own_doing(Failed, 10, Some(2_000), false));
+        // The cap limited the attempt and it used it all.
+        assert!(lane_attempt_was_own_doing(
+            Stopped,
+            2_000,
+            Some(2_000),
+            false
+        ));
+        // Stopped short of the cap: a compile wait, or the block, stopped it.
+        assert!(!lane_attempt_was_own_doing(
+            Stopped,
+            1_999,
+            Some(2_000),
+            false
+        ));
+        // The block's own CPU was the limit, not the cap.
+        assert!(!lane_attempt_was_own_doing(Stopped, 9_000, None, false));
+        // The production deadline is never the transaction's doing.
+        assert!(!lane_attempt_was_own_doing(Failed, 10, None, true));
+        assert!(!lane_attempt_was_own_doing(
+            Stopped,
+            2_000,
+            Some(2_000),
+            true
+        ));
+        assert!(!lane_attempt_was_own_doing(
+            Other,
+            2_000,
+            Some(2_000),
+            false
+        ));
     }
 
     #[test]

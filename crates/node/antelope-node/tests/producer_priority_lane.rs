@@ -6,6 +6,9 @@
 //!    block orders by it.
 //! 2. A lifted transaction goes ahead of an earlier FIFO one, and a validator without a lane
 //!    accepts every block.
+//! 3. With kept pending writes (`read_mode = "speculative"`), a lifted transaction admitted on
+//!    top of another account's earlier one it depends on fails in the lane, goes back to FIFO
+//!    behind that transaction and is included: the lane never fails or evicts it.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -29,6 +32,7 @@ use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig, NodeRuntimeHan
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::priority_lane::{PriorityLaneConfig, PriorityRule};
 use antelope_node::producer::{ProducerNodeConfig, current_unix_us};
+use antelope_node::read_view::HttpReadMode;
 use antelope_node::replay::ReplayBackendKind;
 use antelope_primitives::codec::{FcEncode, FcWriter};
 use antelope_primitives::{
@@ -56,7 +60,8 @@ const RULES: &str = "prio.rules";
 /// Writes rules indirectly: `fwd` sends its data as an inline action, `setrule` notifies
 /// [`RULES`].
 const RELAY: &str = "relay";
-/// The contract the rules lift actions of. It has no code: its actions are no-ops.
+/// The contract the rules lift actions of. Without code its actions are no-ops; with
+/// [`dex_contract`] it has `make` and `need`.
 const DEX: &str = "dex.contract";
 
 // ---------------------------------------------------------------------------------------------
@@ -109,6 +114,29 @@ fn relay_contract() -> Vec<u8> {
         fwd = n("fwd").as_u64() as i64,
         setrule = n("setrule").as_u64() as i64,
         rules = n(RULES).as_u64() as i64,
+    ))
+    .unwrap()
+}
+
+/// `make` stores the contract's one `flag` row; `need` fails unless that row exists; every
+/// other action is a no-op.
+fn dex_contract() -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+  (import "env" "db_find_i64" (func $find (param i64 i64 i64 i64) (result i32)))
+  (import "env" "db_store_i64" (func $store (param i64 i64 i64 i64 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "apply") (param $receiver i64) (param $code i64) (param $action i64)
+    (if (i64.eq (local.get $action) (i64.const {make}))
+      (then (drop (call $store (local.get $receiver) (i64.const {table})
+        (local.get $receiver) (i64.const 1) (i32.const 0) (i32.const 1)))))
+    (if (i64.eq (local.get $action) (i64.const {need}))
+      (then (if (i32.lt_s (call $find (local.get $receiver) (local.get $receiver)
+          (i64.const {table}) (i64.const 1)) (i32.const 0))
+        (then unreachable))))))"#,
+        make = n("make").as_u64() as i64,
+        need = n("need").as_u64() as i64,
+        table = n("flag").as_u64() as i64,
     ))
     .unwrap()
 }
@@ -833,6 +861,76 @@ async fn rules_reload_after_top_level_inline_and_notified_writes() {
     assert!(chain.lifts("cancelorder").await);
 
     // Lane order is producer policy only: a node without the lane accepts every block.
+    for block in &chain.blocks {
+        let applied = validator
+            .apply_raw_block(block.raw_signed_block.clone())
+            .await
+            .expect("validator accepts the block");
+        assert_eq!(applied.block_id, block.detailed.outcome.block_id);
+    }
+
+    chain.producer.shutdown();
+    validator.shutdown();
+    chain.producer.wait_stopped().await.expect("producer stops");
+    validator.wait_stopped().await.expect("validator stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lifted_trx_that_needs_an_earlier_fifo_one_is_included_behind_it() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0x65);
+    // `read_mode = "speculative"` keeps every accepted transaction's writes in the pending
+    // block, as kept pending writes do inside a production window.
+    let producer = NodeRuntime::start_with_producer(
+        runtime_cfg(&fx, tmp.path().join("producer"), false),
+        ProducerNodeConfig {
+            http_read_mode: HttpReadMode::Speculative,
+            ..producer_cfg(&fx)
+        },
+    )
+    .await
+    .expect("start producer");
+    let validator = NodeRuntime::start(runtime_cfg(&fx, tmp.path().join("validator"), false))
+        .await
+        .expect("start validator");
+    let first = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 1)))
+        .await
+        .expect("produce first block")
+        .expect("first block produced");
+    let mut chain = Chain {
+        fx,
+        producer,
+        blocks: vec![first],
+        salt: 0,
+    };
+    let deploy = vec![
+        setcode(&chain.fx, chain.head(), RULES, &rules_contract()),
+        setcode(&chain.fx, chain.head(), DEX, &dex_contract()),
+    ];
+    chain.produce(deploy).await;
+    let set = user_trx(
+        &chain.fx,
+        chain.head(),
+        action(RULES, "setrule", Some("alice"), rule_row(1, "need")),
+    );
+    chain.produce(vec![set]).await;
+
+    // bob's `make` arrives first and is not lifted; alice's `need` depends on it. Kept pending
+    // writes admit `need` on top of `make`; the lane runs `need` first, where it fails.
+    let make = dex_trx(&chain.fx, chain.head(), "bob", "make", 1);
+    let need = dex_trx(&chain.fx, chain.head(), "alice", "need", 2);
+    let (make_id, need_id) = (make.id().unwrap(), need.id().unwrap());
+    let block = chain.produce(vec![make, need]).await;
+    assert_eq!(trx_ids(block), vec![make_id, need_id]);
+    let lane = block.priority_lane.as_ref().expect("a lane");
+    assert_eq!(
+        (lane.candidates, lane.included, lane.demoted),
+        (1, 0, 1),
+        "{lane:?}"
+    );
+    assert_eq!(lane.stopped_trx_ids, vec![need_id]);
+
     for block in &chain.blocks {
         let applied = validator
             .apply_raw_block(block.raw_signed_block.clone())
