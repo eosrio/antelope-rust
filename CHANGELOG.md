@@ -3,6 +3,12 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.
+
 ## [0.2.0-beta.7] - 2026-12-20
 
 This release adds opt-in kept pending writes inside an active local production window, speculative pending-block rebuild fairness and error parity, opt-in Linux page-cache eviction for synced archive segments, steady-state anonymous RSS tightening with clean light-proof cache disable, and Linux producer host tuning documentation. All new runtime tuning switches default to `false` so existing node behavior is unchanged unless explicitly enabled.

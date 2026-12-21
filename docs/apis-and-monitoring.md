@@ -48,6 +48,10 @@ The proof covers `receipt_digest` and the block it is in. `details_omitted`, whi
 
 ### Transaction Submission Endpoints
 
+- For unpacked JSON (`get_transaction_id`, `get_required_keys` and submission), send `expiration` as UTC `YYYY-MM-DDTHH:MM:SS` or `YYYYMMDDTHHMMSS`. Fractional seconds are discarded; a trailing `Z` is also accepted. Omitted means zero. Unix numbers, `null`, invalid dates and values outside `1970-01-01T00:00:00` through `2106-02-07T06:28:15` are rejected.
+- Header integers and `transaction_extensions` IDs follow Spring's unsigned conversion: signed decimal strings and JSON integers wrap to the field width, booleans become `0`/`1`, `null` becomes `0`, and in-range decimals truncate. For example `ref_block_num: "-1"` means `65535`. Use integers in range to avoid signing unintended bytes.
+- With `packed_trx`, specify `compression`: `none` or `zlib` (case-sensitive), `0` or `1` as numbers or decimal strings, `false` or `true`, or `null` for none. Numeric fractions truncate; values other than `0` and `1` after truncation are rejected rather than wrapped. Unpacked JSON without `packed_trx` still defaults to no compression.
+
 | Endpoint | Description |
 | --- | --- |
 | `/v1/chain/push_transaction` | Validates, executes speculatively (bounded by `[producer].max_transaction_time_ms`), enqueues in mempool, and gossips over P2P. |
