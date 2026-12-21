@@ -79,10 +79,13 @@ The `antelope-mldsa-native` crate itself carries SPDX license expression
      Monitor `antelope_mldsa_shadow_worker_active` and `antelope_mldsa_shadow_disconnected_total`
      to distinguish a dead/exited shadow worker from transient full-queue drops.
    - Disagreement reproducer persistence (`mldsa_shadow_disagreements.jsonl`, created only on
-     disagreement, owner-only `0600` on Unix, symlink-refusing, capped at 8 samples / 2 MiB):
-     - On the first successful disagreement write per process, a single `tracing::warn!` logs the
-       resolved capture file path (`capture_path`) so operators can locate captured samples directly
-       from logs (never repeated on subsequent writes in the same run).
+     disagreement, owner-only `0600` on Unix, symlink-refusing, capped at 8 samples per run /
+     2 MiB total file size):
+     - On the first successful disagreement write once per configured capture path, a single
+       `tracing::warn!` logs the resolved capture file path (`capture_path`) so operators can
+       locate captured samples directly from logs (never repeated on subsequent writes to the same
+       path). The 8-sample limit applies per run (not cumulative across an existing file), while
+       the 2 MiB hard cap bounds the total capture file size across appends.
      - `antelope-node run`: writes `<data_dir>/mldsa_shadow_disagreements.jsonl`.
      - `antelope-node replay` and `antelope-node shadow`: accept an explicit
        `--mldsa-shadow-capture <FILE>` flag (refusing collisions with input/output paths such as

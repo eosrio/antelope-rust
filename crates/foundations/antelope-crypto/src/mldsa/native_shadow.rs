@@ -281,6 +281,7 @@ mod worker {
 
         let mut buf = existing_bytes;
         let max_bytes = MAX_DISAGREEMENT_FILE_BYTES as usize;
+        let needs_leading_nl = !buf.is_empty() && !buf.ends_with(b"\n");
         let mut appended = 0usize;
         let mut hit_cap_or_err = false;
         for sample in &pending {
@@ -297,7 +298,8 @@ mod worker {
             };
             match serde_json::to_string(&rec) {
                 Ok(line) => {
-                    let needed = line.len().saturating_add(1);
+                    let sep = usize::from(appended == 0 && needs_leading_nl);
+                    let needed = sep.saturating_add(line.len()).saturating_add(1);
                     if buf.len().saturating_add(needed) > max_bytes {
                         tracing::warn!(
                             target: "crypto",
@@ -306,6 +308,9 @@ mod worker {
                         );
                         hit_cap_or_err = true;
                         break;
+                    }
+                    if sep == 1 {
+                        buf.push(b'\n');
                     }
                     buf.extend_from_slice(line.as_bytes());
                     buf.push(b'\n');
@@ -1425,5 +1430,135 @@ mod tests {
             assert_eq!(captured.first_write_paths.len(), 2);
             assert_eq!(captured.first_write_paths[1], expected_path2);
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disagreement_append_inserts_newline_separator_and_accounts_for_cap() {
+        use std::sync::Mutex;
+
+        let _trace_guard = DISK_CAPTURE_TRACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let make_sample = |tag: u8| MlDsaShadowDisagreementSample {
+            level: 87,
+            pk: vec![tag, 0xaa],
+            msg: vec![tag, 0xbb],
+            msg_truncated: false,
+            ctx: b"ctx".to_vec(),
+            sig: vec![tag, 0xcc],
+            rust_result: true,
+            native_result: false,
+            input_sha256: format!("{tag:02x}").repeat(32),
+        };
+
+        // (a) Existing valid JSONL file WITHOUT trailing `\n`: appending must insert a `\n`
+        //     separator before the first new record, keep both lines independently valid JSON,
+        //     preserve trailing `\n`, and avoid inserting extra blank lines on subsequent records.
+        let path_no_nl = dir.path().join("existing_no_trailing_nl.jsonl");
+        let prior_line = r#"{"level":87,"pk_hex":"01","msg_hex":"02","msg_truncated":false,"ctx_hex":"","sig_hex":"03","rust_result":true,"native_result":false,"input_sha256":"00"}"#;
+        std::fs::write(&path_no_nl, prior_line.as_bytes()).expect("seed file without trailing nl");
+
+        let store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = store.lock().unwrap();
+            g.set_file_path(path_no_nl.clone());
+            g.push(make_sample(1));
+            g.push(make_sample(2));
+        }
+        assert!(worker::flush_store_to_disk(&store));
+
+        let contents = std::fs::read_to_string(&path_no_nl).expect("read appended file");
+        assert!(
+            contents.ends_with('\n'),
+            "appended JSONL capture must end with a trailing newline"
+        );
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected 1 existing + 2 appended lines with no blank separator lines"
+        );
+        let v0: serde_json::Value = serde_json::from_str(lines[0]).expect("line 0 valid JSON");
+        let v1: serde_json::Value = serde_json::from_str(lines[1]).expect("line 1 valid JSON");
+        let v2: serde_json::Value = serde_json::from_str(lines[2]).expect("line 2 valid JSON");
+        assert_eq!(v0["pk_hex"], "01");
+        assert_eq!(v1["pk_hex"], "01aa");
+        assert_eq!(v2["pk_hex"], "02aa");
+
+        // Measure the exact serialized length (including trailing `\n`) of `make_sample(9)`.
+        let probe_path = dir.path().join("probe.jsonl");
+        let probe_store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = probe_store.lock().unwrap();
+            g.set_file_path(probe_path.clone());
+            g.push(make_sample(9));
+        }
+        assert!(worker::flush_store_to_disk(&probe_store));
+        let record_line_len = std::fs::read(&probe_path).expect("read probe").len();
+        let max_bytes = worker::MAX_DISAGREEMENT_FILE_BYTES as usize;
+
+        // (b) Exact 2 MiB boundary where `existing.len() + record_line.len() == max_bytes`
+        //     without a trailing `\n`: the 1-byte separator pushes it 1 byte over `max_bytes`,
+        //     so persistence must cap cleanly (`appended == 0`) and leave the existing file
+        //     byte-for-byte untouched with zero stray `\n`.
+        let boundary_over_path = dir.path().join("boundary_over.jsonl");
+        let existing_over = vec![b'a'; max_bytes - record_line_len];
+        assert!(!existing_over.ends_with(b"\n"));
+        std::fs::write(&boundary_over_path, &existing_over).expect("seed over-cap file");
+
+        let over_store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = over_store.lock().unwrap();
+            g.set_file_path(boundary_over_path.clone());
+            g.push(make_sample(9));
+        }
+        assert!(
+            !worker::flush_store_to_disk(&over_store),
+            "exceeding cap by the 1-byte newline separator must not report a successful write"
+        );
+        assert!(over_store.lock().unwrap().is_persist_disabled());
+        assert!(!over_store.lock().unwrap().has_logged_first_write());
+        assert_eq!(
+            std::fs::read(&boundary_over_path).expect("read boundary_over"),
+            existing_over,
+            "existing file must remain untouched with zero stray newline when capped"
+        );
+
+        // (c) Exact 2 MiB boundary where `existing.len() + 1 + record_line.len() == max_bytes`
+        //     without a trailing `\n`: fits exactly, inserts the 1-byte separator, and reaches
+        //     `max_bytes` cleanly.
+        let boundary_fit_path = dir.path().join("boundary_fit.jsonl");
+        let prefix = r#"{"pad":""#;
+        let suffix = r#""}"#;
+        let target_existing_len = max_bytes - record_line_len - 1;
+        let pad_len = target_existing_len - prefix.len() - suffix.len();
+        let mut existing_fit = Vec::with_capacity(target_existing_len);
+        existing_fit.extend_from_slice(prefix.as_bytes());
+        existing_fit.resize(prefix.len() + pad_len, b'z');
+        existing_fit.extend_from_slice(suffix.as_bytes());
+        assert_eq!(existing_fit.len(), target_existing_len);
+        assert!(!existing_fit.ends_with(b"\n"));
+        std::fs::write(&boundary_fit_path, &existing_fit).expect("seed exact-fit file");
+
+        let fit_store = Mutex::new(worker::DisagreementCaptureStore::new());
+        {
+            let mut g = fit_store.lock().unwrap();
+            g.set_file_path(boundary_fit_path.clone());
+            g.push(make_sample(9));
+        }
+        assert!(worker::flush_store_to_disk(&fit_store));
+        let fit_bytes = std::fs::read(&boundary_fit_path).expect("read boundary_fit");
+        assert_eq!(fit_bytes.len(), max_bytes);
+        assert!(fit_bytes.ends_with(b"\n"));
+        let fit_text = std::str::from_utf8(&fit_bytes).expect("utf8");
+        let fit_lines: Vec<&str> = fit_text.lines().collect();
+        assert_eq!(fit_lines.len(), 2);
+        let _: serde_json::Value = serde_json::from_str(fit_lines[0]).expect("fit line 0 JSON");
+        let fit_v1: serde_json::Value =
+            serde_json::from_str(fit_lines[1]).expect("fit line 1 JSON");
+        assert_eq!(fit_v1["pk_hex"], "09aa");
     }
 }
