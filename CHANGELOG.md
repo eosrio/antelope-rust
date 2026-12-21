@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Changed
 
 - HTTP transaction JSON now uses Spring integer conversions. Send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions`.
+- `POST /v1/producer/update_runtime_options` now converts Spring fields to 32 bits before validation. Use in-range integers: for example, `max_transaction_time: 4294967295` now means unlimited. An empty body or `{}` returns HTTP `400` instead of succeeding without changes.
 
 ## [0.2.0-beta.7] - 2026-12-20
 
