@@ -1281,6 +1281,16 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "PATH")]
     pub tx_access_log: Option<PathBuf>,
 
+    /// Optional explicit output file path for Stage 1 `native-mldsa` shadow disagreement
+    /// reproducer samples (JSONL, created only on disagreement; refuses paths inside
+    /// `--mdbx-path`, `--temp-dir`, or staging scratch dirs, and collisions with replay
+    /// input/output paths). An existing regular file at this path is kept and appended to
+    /// (never truncated), unlike `--tx-access-log` which refuses existing files. When omitted,
+    /// falls back to `<dir>/mldsa_shadow_disagreements.jsonl` under `--temp-dir`, `--mdbx-path`,
+    /// or `--redb-path`'s parent if configured.
+    #[arg(long, value_name = "FILE")]
+    pub mldsa_shadow_capture: Option<PathBuf>,
+
     /// Optional expected Layer 4 SHiP delta fixture path (NDJSON or JSON array; exits non-zero on any diff).
     #[arg(long, value_name = "PATH")]
     pub verify_ship_deltas: Option<PathBuf>,
@@ -2335,6 +2345,16 @@ pub struct ShadowArgs {
     #[arg(long, value_name = "PATH")]
     pub json_report: Option<PathBuf>,
 
+    /// Optional explicit output file path for Stage 1 `native-mldsa` shadow disagreement
+    /// reproducer samples (JSONL, created only on disagreement; refuses paths inside
+    /// `--mdbx-path`, `--temp-dir`, or staging scratch dirs, and collisions with shadow
+    /// input/output paths). An existing regular file at this path is kept and appended to
+    /// (never truncated), unlike `--tx-access-log` which refuses existing files. When omitted,
+    /// falls back to `<dir>/mldsa_shadow_disagreements.jsonl` under `--temp-dir`, `--mdbx-path`,
+    /// or `--redb-path`'s parent if configured.
+    #[arg(long, value_name = "FILE")]
+    pub mldsa_shadow_capture: Option<PathBuf>,
+
     /// Per-socket / HTTP request timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_IO_TIMEOUT_SECS)]
     pub timeout_secs: u64,
@@ -2474,6 +2494,138 @@ fn log_mldsa_verifier_startup_banner() {
 #[cfg(not(feature = "native-mldsa"))]
 fn log_mldsa_verifier_startup_banner() {}
 
+impl ReplayArgs {
+    /// Validates `--mldsa-shadow-capture <FILE>` (when explicitly provided) against replay
+    /// input/output path collisions and state/staging directories without touching disk.
+    fn validate_mldsa_shadow_capture(&self) -> Result<()> {
+        let Some(path) = self.mldsa_shadow_capture.as_deref() else {
+            return Ok(());
+        };
+        let mut peer_paths: Vec<(&'static str, &std::path::Path)> =
+            vec![("--spec", self.spec.as_path())];
+        if !replay::is_http_url(&self.snapshot) {
+            peer_paths.push(("--snapshot", std::path::Path::new(&self.snapshot)));
+        }
+        if let Some(p) = self.blocks_file.as_deref() {
+            peer_paths.push(("--blocks-file", p));
+        }
+        if let Some(p) = self.compare_snapshot.as_deref() {
+            peer_paths.push(("--compare-snapshot", p));
+        }
+        if let Some(p) = self.verify_ship_deltas.as_deref() {
+            peer_paths.push(("--verify-ship-deltas", p));
+        }
+        if let Some(p) = self.deltas_out.as_deref() {
+            peer_paths.push(("--deltas-out", p));
+        }
+        if let Some(p) = self.tx_access_log.as_deref() {
+            peer_paths.push(("--tx-access-log", p));
+        }
+        if let Some(p) = self.export_snapshot.as_deref() {
+            peer_paths.push(("--export-snapshot", p));
+        }
+        if let Some(p) = self.json_report.as_deref() {
+            peer_paths.push(("--json-report", p));
+        }
+        if let Some(p) = self.redb_path.as_deref() {
+            peer_paths.push(("--redb-path", p));
+        }
+
+        let mut forbidden_dirs: Vec<(&'static str, &std::path::Path)> = Vec::new();
+        if let Some(d) = self.mdbx_path.as_deref() {
+            forbidden_dirs.push(("--mdbx-path", d));
+        }
+        if let Some(d) = self.temp_dir.as_deref() {
+            forbidden_dirs.push(("--temp-dir", d));
+        }
+
+        let mut scratch_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(redb) = self.redb_path.as_deref() {
+            let redb_parent = replay::parent_dir_or_dot(redb);
+            scratch_dirs.push(redb_parent.join(replay::SNAPSHOT_SORT_TMP_DIR_NAME));
+            scratch_dirs.push(redb_parent.join(replay::REPLAY_TMP_DIR_NAME));
+        }
+        if let Some(compare) = self.compare_snapshot.as_deref() {
+            scratch_dirs.push(replay::parent_dir_or_dot(compare).join(replay::REPLAY_TMP_DIR_NAME));
+        }
+
+        replay::validate_mldsa_shadow_capture_path(
+            path,
+            &replay::MldsaShadowCaptureValidationContext {
+                peer_paths: &peer_paths,
+                forbidden_dirs: &forbidden_dirs,
+                scratch_dirs: &scratch_dirs,
+            },
+        )
+    }
+}
+
+impl ShadowArgs {
+    /// Validates `--mldsa-shadow-capture <FILE>` (when explicitly provided) against shadow
+    /// input/output path collisions and state/staging directories without touching disk.
+    fn validate_mldsa_shadow_capture(&self) -> Result<()> {
+        let Some(path) = self.mldsa_shadow_capture.as_deref() else {
+            return Ok(());
+        };
+        let mut peer_paths: Vec<(&'static str, &std::path::Path)> =
+            vec![("--spec", self.spec.as_path())];
+        if !replay::is_http_url(&self.snapshot) {
+            peer_paths.push(("--snapshot", std::path::Path::new(&self.snapshot)));
+        }
+        if let Some(p) = self.export_snapshot.as_deref() {
+            peer_paths.push(("--export-snapshot", p));
+        }
+        if let Some(p) = self.json_report.as_deref() {
+            peer_paths.push(("--json-report", p));
+        }
+        if let Some(p) = self.redb_path.as_deref() {
+            peer_paths.push(("--redb-path", p));
+        }
+
+        let mut forbidden_dirs: Vec<(&'static str, &std::path::Path)> = Vec::new();
+        if let Some(d) = self.mdbx_path.as_deref() {
+            forbidden_dirs.push(("--mdbx-path", d));
+        }
+        if let Some(d) = self.temp_dir.as_deref() {
+            forbidden_dirs.push(("--temp-dir", d));
+        }
+
+        let mut scratch_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(redb) = self.redb_path.as_deref() {
+            let redb_parent = replay::parent_dir_or_dot(redb);
+            scratch_dirs.push(redb_parent.join(replay::SNAPSHOT_SORT_TMP_DIR_NAME));
+            scratch_dirs.push(redb_parent.join(shadow::SHADOW_DOWNLOAD_DIR_NAME));
+        }
+
+        replay::validate_mldsa_shadow_capture_path(
+            path,
+            &replay::MldsaShadowCaptureValidationContext {
+                peer_paths: &peer_paths,
+                forbidden_dirs: &forbidden_dirs,
+                scratch_dirs: &scratch_dirs,
+            },
+        )
+    }
+}
+
+#[cfg(any(feature = "native-mldsa", test))]
+fn resolve_mldsa_shadow_disagreement_path(
+    explicit_file: Option<&std::path::Path>,
+    temp_dir: Option<&std::path::Path>,
+    mdbx_path: Option<&std::path::Path>,
+    redb_path: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(file) = explicit_file {
+        return Some(file.to_path_buf());
+    }
+    let dir = temp_dir.or(mdbx_path).or_else(|| {
+        redb_path
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+    });
+    dir.map(|d| d.join("mldsa_shadow_disagreements.jsonl"))
+}
+
 #[cfg(feature = "native-mldsa")]
 fn configure_mldsa_shadow_disagreement_file(data_dir: &std::path::Path) {
     antelope_crypto::set_mldsa_shadow_disagreement_file(
@@ -2485,27 +2637,33 @@ fn configure_mldsa_shadow_disagreement_file(data_dir: &std::path::Path) {
 fn configure_mldsa_shadow_disagreement_file(_data_dir: &std::path::Path) {}
 
 #[cfg(feature = "native-mldsa")]
-fn configure_mldsa_shadow_disagreement_dir_opt(
+fn configure_mldsa_shadow_disagreement_opt(
+    explicit_file: Option<&std::path::Path>,
     temp_dir: Option<&std::path::Path>,
     mdbx_path: Option<&std::path::Path>,
     redb_path: Option<&std::path::Path>,
 ) {
-    let dir = temp_dir.or(mdbx_path).or_else(|| {
-        redb_path
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
-    });
-    if let Some(dir) = dir {
-        configure_mldsa_shadow_disagreement_file(dir);
+    if let Some(path) =
+        resolve_mldsa_shadow_disagreement_path(explicit_file, temp_dir, mdbx_path, redb_path)
+    {
+        antelope_crypto::set_mldsa_shadow_disagreement_file(path);
     }
 }
 
 #[cfg(not(feature = "native-mldsa"))]
-fn configure_mldsa_shadow_disagreement_dir_opt(
+fn configure_mldsa_shadow_disagreement_opt(
+    explicit_file: Option<&std::path::Path>,
     _temp_dir: Option<&std::path::Path>,
     _mdbx_path: Option<&std::path::Path>,
     _redb_path: Option<&std::path::Path>,
 ) {
+    if let Some(path) = explicit_file {
+        tracing::warn!(
+            target: "node",
+            path = %path.display(),
+            "--mldsa-shadow-capture was specified, but this binary was built without the `native-mldsa` feature; no shadow capture file will be written"
+        );
+    }
 }
 
 #[cfg(feature = "native-mldsa")]
@@ -2643,11 +2801,13 @@ fn run_scaffold(cli: Cli, registry: &ProfileRegistry<'_>) -> Result<()> {
 }
 
 async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
+    args.validate_mldsa_shadow_capture()?;
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
-    configure_mldsa_shadow_disagreement_dir_opt(
+    configure_mldsa_shadow_disagreement_opt(
+        args.mldsa_shadow_capture.as_deref(),
         args.temp_dir.as_deref(),
         args.mdbx_path.as_deref(),
         args.redb_path.as_deref(),
@@ -2746,11 +2906,13 @@ fn parse_shadow_table_spec(raw: &str) -> Result<ShadowTableCheck> {
 }
 
 async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
+    args.validate_mldsa_shadow_capture()?;
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
-    configure_mldsa_shadow_disagreement_dir_opt(
+    configure_mldsa_shadow_disagreement_opt(
+        args.mldsa_shadow_capture.as_deref(),
         args.temp_dir.as_deref(),
         args.mdbx_path.as_deref(),
         args.redb_path.as_deref(),
@@ -4946,6 +5108,8 @@ mod tests {
             "deltas.ndjson",
             "--tx-access-log",
             "tx_access.ndjson",
+            "--mldsa-shadow-capture",
+            "mldsa_capture.jsonl",
             "--verify-ship-deltas",
             "expected_deltas.ndjson",
             "--json-report",
@@ -4968,6 +5132,10 @@ mod tests {
                 assert!(args.strict_code_meta);
                 assert_eq!(args.deltas_out, Some(PathBuf::from("deltas.ndjson")));
                 assert_eq!(args.tx_access_log, Some(PathBuf::from("tx_access.ndjson")));
+                assert_eq!(
+                    args.mldsa_shadow_capture,
+                    Some(PathBuf::from("mldsa_capture.jsonl"))
+                );
                 assert_eq!(
                     args.verify_ship_deltas,
                     Some(PathBuf::from("expected_deltas.ndjson"))
@@ -6987,5 +7155,309 @@ default_key_prefix = "EOS"
             _ => panic!("expected ship"),
         }
         assert!(!ship_dst.join(".antelope.repack.incomplete").exists());
+    }
+
+    #[test]
+    fn mldsa_shadow_capture_flag_validates_guards_and_falls_back_on_replay_and_shadow() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let spec = root.path().join("chain.toml");
+        let snap = root.path().join("snap.bin");
+        let blocks = root.path().join("blocks.bin");
+        let redb = root.path().join("state.redb");
+        let mdbx_dir = root.path().join("state-mdbx");
+        let temp_dir = root.path().join("staging-tmp");
+        let tx_log = root.path().join("tx_access.ndjson");
+        let clean_capture = root.path().join("external").join("mldsa_capture.jsonl");
+
+        std::fs::write(&spec, b"").unwrap();
+        std::fs::write(&snap, b"snap").unwrap();
+        std::fs::write(&blocks, b"blocks").unwrap();
+        std::fs::write(&redb, b"redb").unwrap();
+        std::fs::create_dir_all(&mdbx_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let parse_replay = |capture: &std::path::Path| -> ReplayArgs {
+            let cli = Cli::try_parse_from([
+                "antelope-node",
+                "replay",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--snapshot",
+                snap.to_str().unwrap(),
+                "--backend",
+                "mdbx",
+                "--mdbx-path",
+                mdbx_dir.to_str().unwrap(),
+                "--temp-dir",
+                temp_dir.to_str().unwrap(),
+                "--blocks-file",
+                blocks.to_str().unwrap(),
+                "--tx-access-log",
+                tx_log.to_str().unwrap(),
+                "--mldsa-shadow-capture",
+                capture.to_str().unwrap(),
+            ])
+            .expect("valid replay CLI parse");
+            match cli.command {
+                Some(Commands::Replay(args)) => args,
+                _ => panic!("expected Replay subcommand"),
+            }
+        };
+
+        // 1. Reject path inside --mdbx-path (including `..` traversal).
+        let err = parse_replay(&mdbx_dir.join("sub").join("..").join("cap.jsonl"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("path inside --mdbx-path must be rejected");
+        assert!(
+            err.to_string().contains("--mdbx-path"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Reject path inside --temp-dir (including `..` traversal).
+        let err = parse_replay(&temp_dir.join("nested").join("..").join("cap.jsonl"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("path inside --temp-dir must be rejected");
+        assert!(
+            err.to_string().contains("--temp-dir"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Reject collision with --tx-access-log (including `..` spelling).
+        let err = parse_replay(&root.path().join("x").join("..").join("tx_access.ndjson"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --tx-access-log must be rejected");
+        assert!(
+            err.to_string().contains("--tx-access-log"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4. Reject collisions with --spec, --snapshot, and --blocks-file.
+        let err = parse_replay(&spec)
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --spec must be rejected");
+        assert!(
+            err.to_string().contains("--spec"),
+            "unexpected error: {err:#}"
+        );
+        let err = parse_replay(&root.path().join(".").join("snap.bin"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --snapshot must be rejected");
+        assert!(
+            err.to_string().contains("--snapshot"),
+            "unexpected error: {err:#}"
+        );
+        let err = parse_replay(&blocks)
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --blocks-file must be rejected");
+        assert!(
+            err.to_string().contains("--blocks-file"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4b. Reject replay internal staging scratch directory (`.replay-tmp`).
+        let replay_redb_cli = Cli::try_parse_from([
+            "antelope-node",
+            "replay",
+            "--spec",
+            spec.to_str().unwrap(),
+            "--snapshot",
+            snap.to_str().unwrap(),
+            "--backend",
+            "redb",
+            "--redb-path",
+            redb.to_str().unwrap(),
+            "--mldsa-shadow-capture",
+            root.path()
+                .join(replay::REPLAY_TMP_DIR_NAME)
+                .join("cap.jsonl")
+                .to_str()
+                .unwrap(),
+        ])
+        .expect("valid replay redb CLI parse");
+        match replay_redb_cli.command {
+            Some(Commands::Replay(args)) => {
+                let err = args
+                    .validate_mldsa_shadow_capture()
+                    .expect_err("path inside .replay-tmp scratch dir must be rejected");
+                assert!(
+                    err.to_string().contains("staging scratch directory"),
+                    "unexpected error: {err:#}"
+                );
+            }
+            _ => panic!("expected Replay subcommand"),
+        }
+
+        // 5. Reject an existing directory, non-directory ancestor, or symlink at capture path.
+        let existing_dir = root.path().join("existing-dir");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let err = parse_replay(&existing_dir)
+            .validate_mldsa_shadow_capture()
+            .expect_err("existing directory must be rejected");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected error: {err:#}"
+        );
+
+        let blocking_file = root.path().join("not-a-directory.txt");
+        std::fs::write(&blocking_file, b"sentinel").unwrap();
+        for bad_path in [
+            blocking_file.join("cap.jsonl"),
+            blocking_file.join("nested").join("cap.jsonl"),
+        ] {
+            let err = parse_replay(&bad_path)
+                .validate_mldsa_shadow_capture()
+                .expect_err("path under a regular-file ancestor must be rejected");
+            assert!(
+                err.to_string().contains("non-directory ancestor"),
+                "unexpected error for {}: {err:#}",
+                bad_path.display()
+            );
+        }
+        assert_eq!(std::fs::read(&blocking_file).unwrap(), b"sentinel");
+
+        #[cfg(unix)]
+        {
+            let existing_regular = root.path().join("existing-capture.jsonl");
+            std::fs::write(&existing_regular, b"prior-line\n").unwrap();
+            let link_to_file = root.path().join("capture-symlink.jsonl");
+            std::os::unix::fs::symlink(&existing_regular, &link_to_file).unwrap();
+            let err = parse_replay(&link_to_file)
+                .validate_mldsa_shadow_capture()
+                .expect_err("symlink to regular file must be rejected");
+            assert!(
+                err.to_string().contains("regular file"),
+                "unexpected error: {err:#}"
+            );
+
+            let dangling_link = root.path().join("dangling-symlink.jsonl");
+            std::os::unix::fs::symlink(root.path().join("missing-target.jsonl"), &dangling_link)
+                .unwrap();
+            let err = parse_replay(&dangling_link)
+                .validate_mldsa_shadow_capture()
+                .expect_err("dangling symlink must be rejected");
+            assert!(
+                err.to_string().contains("regular file"),
+                "unexpected error: {err:#}"
+            );
+
+            let err = parse_replay(&dangling_link.join("cap.jsonl"))
+                .validate_mldsa_shadow_capture()
+                .expect_err("dangling symlink ancestor must be rejected");
+            assert!(
+                err.to_string().contains("non-directory ancestor"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // 6. Accept a clean external path without creating the file on disk.
+        let clean_args = parse_replay(&clean_capture);
+        clean_args
+            .validate_mldsa_shadow_capture()
+            .expect("clean external path must be accepted");
+        assert!(
+            !clean_capture.exists(),
+            "validation must not create the capture file before a disagreement occurs"
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(
+                clean_args.mldsa_shadow_capture.as_deref(),
+                clean_args.temp_dir.as_deref(),
+                clean_args.mdbx_path.as_deref(),
+                clean_args.redb_path.as_deref(),
+            ),
+            Some(clean_capture.clone()),
+            "explicit --mldsa-shadow-capture must take precedence over implicit fallback dirs"
+        );
+
+        // 7. When omitted, implicit fallback uses --temp-dir > --mdbx-path > --redb-path parent.
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(
+                None,
+                Some(temp_dir.as_path()),
+                Some(mdbx_dir.as_path()),
+                Some(redb.as_path()),
+            ),
+            Some(temp_dir.join("mldsa_shadow_disagreements.jsonl"))
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(None, None, Some(mdbx_dir.as_path()), None),
+            Some(mdbx_dir.join("mldsa_shadow_disagreements.jsonl"))
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(None, None, None, Some(redb.as_path())),
+            Some(root.path().join("mldsa_shadow_disagreements.jsonl"))
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(None, None, None, None),
+            None
+        );
+
+        // 8. `shadow` subcommand parses and enforces the same guards (mdbx/temp/redb/scratch).
+        let parse_shadow = |capture: &std::path::Path| -> ShadowArgs {
+            let cli = Cli::try_parse_from([
+                "antelope-node",
+                "shadow",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--snapshot",
+                snap.to_str().unwrap(),
+                "--p2p-peer",
+                "127.0.0.1:9876",
+                "--reference-rpc",
+                "https://rpc.example.invalid",
+                "--backend",
+                "redb",
+                "--redb-path",
+                redb.to_str().unwrap(),
+                "--mdbx-path",
+                mdbx_dir.to_str().unwrap(),
+                "--temp-dir",
+                temp_dir.to_str().unwrap(),
+                "--mldsa-shadow-capture",
+                capture.to_str().unwrap(),
+            ])
+            .expect("valid shadow CLI parse");
+            match cli.command {
+                Some(Commands::Shadow(args)) => args,
+                _ => panic!("expected Shadow subcommand"),
+            }
+        };
+
+        assert!(
+            parse_shadow(&mdbx_dir.join("shadow_cap.jsonl"))
+                .validate_mldsa_shadow_capture()
+                .unwrap_err()
+                .to_string()
+                .contains("--mdbx-path")
+        );
+        assert!(
+            parse_shadow(&temp_dir.join("shadow_cap.jsonl"))
+                .validate_mldsa_shadow_capture()
+                .unwrap_err()
+                .to_string()
+                .contains("--temp-dir")
+        );
+        assert!(
+            parse_shadow(&redb)
+                .validate_mldsa_shadow_capture()
+                .unwrap_err()
+                .to_string()
+                .contains("--redb-path")
+        );
+        assert!(
+            parse_shadow(
+                &root
+                    .path()
+                    .join(shadow::SHADOW_DOWNLOAD_DIR_NAME)
+                    .join("cap.jsonl")
+            )
+            .validate_mldsa_shadow_capture()
+            .unwrap_err()
+            .to_string()
+            .contains("staging scratch directory")
+        );
+        parse_shadow(&clean_capture)
+            .validate_mldsa_shadow_capture()
+            .expect("clean external path must be accepted on shadow");
     }
 }

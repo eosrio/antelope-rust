@@ -80,12 +80,22 @@ The `antelope-mldsa-native` crate itself carries SPDX license expression
      to distinguish a dead/exited shadow worker from transient full-queue drops.
    - Disagreement reproducer persistence (`mldsa_shadow_disagreements.jsonl`, created only on
      disagreement, owner-only `0600` on Unix, symlink-refusing, capped at 8 samples / 2 MiB):
+     - On the first successful disagreement write per process, a single `tracing::warn!` logs the
+       resolved capture file path (`capture_path`) so operators can locate captured samples directly
+       from logs (never repeated on subsequent writes in the same run).
      - `antelope-node run`: writes `<data_dir>/mldsa_shadow_disagreements.jsonl`.
-     - `antelope-node replay` and `antelope-node shadow`: writes `<dir>/mldsa_shadow_disagreements.jsonl`
-       when a writable directory is configured (`--temp-dir`, `--mdbx-path`, or `--redb-path`'s parent).
-     - Commands without a configured state/staging directory (e.g. `replay --backend mem` without
-       `--temp-dir`, or `light-client`) do not write a disk file and report disagreements via the
-       rate-limited `SHA-256` `tracing::error!` log and shutdown counters only.
+     - `antelope-node replay` and `antelope-node shadow`: accept an explicit
+       `--mldsa-shadow-capture <FILE>` flag (refusing collisions with input/output paths such as
+       `--tx-access-log`, `--snapshot`, `--redb-path`, and paths inside `--mdbx-path`,
+       `--temp-dir`, or internal staging scratch directories). If a regular file already exists at
+       the capture path, it is kept and appended to (never truncated), unlike `--tx-access-log`
+       which refuses existing files. When `--mldsa-shadow-capture` is omitted, falls back to
+       `<dir>/mldsa_shadow_disagreements.jsonl` under `--temp-dir`, `--mdbx-path`, or
+       `--redb-path`'s parent if configured.
+     - Commands without an explicit `--mldsa-shadow-capture` or a configured state/staging
+       directory (e.g. `replay --backend mem` without `--temp-dir` or `--mldsa-shadow-capture`,
+       or `light-client`) do not write a disk file and report disagreements via the rate-limited
+       `SHA-256` `tracing::error!` log and shutdown counters only.
 
 ## Offline Verification
 

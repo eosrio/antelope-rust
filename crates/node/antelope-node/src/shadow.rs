@@ -1303,7 +1303,7 @@ async fn cross_check_table_rows_with_moving_head(
     }))
 }
 
-const SHADOW_DOWNLOAD_DIR_NAME: &str = ".shadow-downloads";
+pub(crate) const SHADOW_DOWNLOAD_DIR_NAME: &str = ".shadow-downloads";
 const SHADOW_DOWNLOAD_PREFIX: &str = "antelope-shadow-snap-";
 
 struct TempDownloadGuard(#[allow(dead_code)] tempfile::TempPath);
