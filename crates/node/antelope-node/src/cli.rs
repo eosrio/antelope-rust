@@ -2485,6 +2485,30 @@ fn configure_mldsa_shadow_disagreement_file(data_dir: &std::path::Path) {
 fn configure_mldsa_shadow_disagreement_file(_data_dir: &std::path::Path) {}
 
 #[cfg(feature = "native-mldsa")]
+fn configure_mldsa_shadow_disagreement_dir_opt(
+    temp_dir: Option<&std::path::Path>,
+    mdbx_path: Option<&std::path::Path>,
+    redb_path: Option<&std::path::Path>,
+) {
+    let dir = temp_dir.or(mdbx_path).or_else(|| {
+        redb_path
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+    });
+    if let Some(dir) = dir {
+        configure_mldsa_shadow_disagreement_file(dir);
+    }
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn configure_mldsa_shadow_disagreement_dir_opt(
+    _temp_dir: Option<&std::path::Path>,
+    _mdbx_path: Option<&std::path::Path>,
+    _redb_path: Option<&std::path::Path>,
+) {
+}
+
+#[cfg(feature = "native-mldsa")]
 fn log_mldsa_shadow_shutdown_summary() {
     let status = antelope_crypto::mldsa_verifier_status();
     if status.native_shadow_active {
@@ -2623,6 +2647,11 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
+    configure_mldsa_shadow_disagreement_dir_opt(
+        args.temp_dir.as_deref(),
+        args.mdbx_path.as_deref(),
+        args.redb_path.as_deref(),
+    );
     log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
@@ -2721,6 +2750,11 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
+    configure_mldsa_shadow_disagreement_dir_opt(
+        args.temp_dir.as_deref(),
+        args.mdbx_path.as_deref(),
+        args.redb_path.as_deref(),
+    );
     log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {

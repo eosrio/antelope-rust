@@ -102,6 +102,7 @@ mod worker {
         samples: Vec<MlDsaShadowDisagreementSample>,
         file_path: Option<PathBuf>,
         persisted_count: usize,
+        persist_disabled: bool,
     }
 
     impl DisagreementCaptureStore {
@@ -110,6 +111,7 @@ mod worker {
                 samples: Vec::new(),
                 file_path: None,
                 persisted_count: 0,
+                persist_disabled: false,
             }
         }
 
@@ -117,6 +119,7 @@ mod worker {
             if self.file_path.as_ref() != Some(&path) {
                 self.file_path = Some(path);
                 self.persisted_count = 0;
+                self.persist_disabled = false;
             }
         }
 
@@ -137,11 +140,14 @@ mod worker {
         }
 
         /// Collects any unpersisted samples and the configured file path without performing I/O.
-        /// Returns `None` when no file is configured or no new samples exist (so zero-disagreement
-        /// runs never touch or create a file on disk).
+        /// Returns `None` when persistence is disabled, no file is configured, or no new samples
+        /// exist (so zero-disagreement runs never touch or create a file on disk).
         pub(super) fn take_pending_for_disk(
             &self,
         ) -> Option<(PathBuf, usize, Vec<MlDsaShadowDisagreementSample>)> {
+            if self.persist_disabled {
+                return None;
+            }
             let path = self.file_path.as_ref()?;
             if self.persisted_count >= self.samples.len() {
                 return None;
@@ -157,6 +163,17 @@ mod worker {
             if self.file_path.as_ref() == Some(expected_path) {
                 self.persisted_count = self.persisted_count.max(new_count.min(self.samples.len()));
             }
+        }
+
+        pub(super) fn disable_persistence(&mut self, expected_path: &PathBuf) {
+            if self.file_path.as_ref() == Some(expected_path) {
+                self.persist_disabled = true;
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_persist_disabled(&self) -> bool {
+            self.persist_disabled
         }
     }
 
@@ -184,6 +201,13 @@ mod worker {
         opts.open(path)
     }
 
+    fn latch_persist_disabled(store: &Mutex<DisagreementCaptureStore>, path: &PathBuf) {
+        let mut guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.disable_persistence(path);
+    }
+
     pub(super) fn flush_store_to_disk(store: &Mutex<DisagreementCaptureStore>) {
         let Some((path, target_count, pending)) = ({
             let guard = store
@@ -200,16 +224,18 @@ mod worker {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     tracing::warn!(
                         target: "crypto",
-                        "refusing to write native-mldsa disagreement capture to symlink or non-regular file"
+                        "refusing to write native-mldsa disagreement capture to symlink or non-regular file; disabling disk capture for this run"
                     );
+                    latch_persist_disabled(store, &path);
                     return;
                 }
                 if meta.len() >= MAX_DISAGREEMENT_FILE_BYTES {
                     tracing::warn!(
                         target: "crypto",
                         max_bytes = MAX_DISAGREEMENT_FILE_BYTES,
-                        "native-mldsa disagreement capture file reached hard byte cap; skipping write"
+                        "native-mldsa disagreement capture file reached hard byte cap; disabling disk capture for this run"
                     );
+                    latch_persist_disabled(store, &path);
                     return;
                 }
                 match std::fs::read(&path) {
@@ -218,8 +244,9 @@ mod worker {
                         tracing::warn!(
                             target: "crypto",
                             error = %err,
-                            "failed to read existing native-mldsa disagreement capture file"
+                            "failed to read existing native-mldsa disagreement capture file; disabling disk capture for this run"
                         );
+                        latch_persist_disabled(store, &path);
                         return;
                     }
                 }
@@ -229,8 +256,9 @@ mod worker {
                 tracing::warn!(
                     target: "crypto",
                     error = %err,
-                    "failed to stat native-mldsa disagreement capture file"
+                    "failed to stat native-mldsa disagreement capture file; disabling disk capture for this run"
                 );
+                latch_persist_disabled(store, &path);
                 return;
             }
         };
@@ -238,6 +266,7 @@ mod worker {
         let mut buf = existing_bytes;
         let max_bytes = MAX_DISAGREEMENT_FILE_BYTES as usize;
         let mut appended = 0usize;
+        let mut hit_cap_or_err = false;
         for sample in &pending {
             let rec = DiskDisagreementRecord {
                 level: sample.level,
@@ -257,8 +286,9 @@ mod worker {
                         tracing::warn!(
                             target: "crypto",
                             max_bytes = MAX_DISAGREEMENT_FILE_BYTES,
-                            "native-mldsa disagreement capture hit hard 2 MiB size cap; truncating further disk records"
+                            "native-mldsa disagreement capture hit hard 2 MiB size cap; disabling further disk capture for this run"
                         );
+                        hit_cap_or_err = true;
                         break;
                     }
                     buf.extend_from_slice(line.as_bytes());
@@ -269,14 +299,18 @@ mod worker {
                     tracing::warn!(
                         target: "crypto",
                         error = %err,
-                        "failed to serialize native-mldsa disagreement sample"
+                        "failed to serialize native-mldsa disagreement sample; disabling disk capture for this run"
                     );
+                    hit_cap_or_err = true;
                     break;
                 }
             }
         }
 
         if appended == 0 {
+            if hit_cap_or_err {
+                latch_persist_disabled(store, &path);
+            }
             return;
         }
 
@@ -288,8 +322,9 @@ mod worker {
             tracing::warn!(
                 target: "crypto",
                 error = %err,
-                "failed to create parent directory for native-mldsa disagreement capture file"
+                "failed to create parent directory for native-mldsa disagreement capture file; disabling disk capture for this run"
             );
+            latch_persist_disabled(store, &path);
             return;
         }
 
@@ -314,8 +349,9 @@ mod worker {
                     tracing::warn!(
                         target: "crypto",
                         error = %err,
-                        "failed to create temporary native-mldsa disagreement capture file"
+                        "failed to create temporary native-mldsa disagreement capture file; disabling disk capture for this run"
                     );
+                    latch_persist_disabled(store, &path);
                     return;
                 }
             }
@@ -323,8 +359,9 @@ mod worker {
         let Some((mut tmp_file, tmp_path)) = tmp_file_and_path else {
             tracing::warn!(
                 target: "crypto",
-                "failed to allocate unique temporary filename for native-mldsa disagreement capture"
+                "failed to allocate unique temporary filename for native-mldsa disagreement capture; disabling disk capture for this run"
             );
+            latch_persist_disabled(store, &path);
             return;
         };
 
@@ -333,8 +370,9 @@ mod worker {
             tracing::warn!(
                 target: "crypto",
                 error = %err,
-                "failed to write native-mldsa disagreement capture temporary file"
+                "failed to write native-mldsa disagreement capture temporary file; disabling disk capture for this run"
             );
+            latch_persist_disabled(store, &path);
             return;
         }
         drop(tmp_file);
@@ -346,8 +384,9 @@ mod worker {
             let _ = std::fs::remove_file(&tmp_path);
             tracing::warn!(
                 target: "crypto",
-                "refusing to rename native-mldsa disagreement capture over symlink or non-regular file"
+                "refusing to rename native-mldsa disagreement capture over symlink or non-regular file; disabling disk capture for this run"
             );
+            latch_persist_disabled(store, &path);
             return;
         }
 
@@ -356,8 +395,9 @@ mod worker {
             tracing::warn!(
                 target: "crypto",
                 error = %err,
-                "failed to persist native-mldsa disagreement capture file"
+                "failed to persist native-mldsa disagreement capture file; disabling disk capture for this run"
             );
+            latch_persist_disabled(store, &path);
             return;
         }
 
@@ -366,6 +406,9 @@ mod worker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let persisted = target_count - pending.len() + appended;
         guard.mark_persisted(&path, persisted);
+        if hit_cap_or_err {
+            guard.disable_persistence(&path);
+        }
     }
 
     pub(super) enum ShadowPayload {
@@ -398,6 +441,8 @@ mod worker {
             entered: mpsc::SyncSender<()>,
             release: mpsc::Receiver<()>,
         },
+        #[cfg(any(test, feature = "test-hooks"))]
+        StopForTest,
     }
 
     pub(super) struct LogRateLimiter {
@@ -592,6 +637,10 @@ mod worker {
                     let _ = entered.send(());
                     let _ = release.recv();
                 }
+                #[cfg(any(test, feature = "test-hooks"))]
+                ShadowMsg::StopForTest => {
+                    break;
+                }
             }
         }
     }
@@ -758,6 +807,18 @@ mod worker {
             _release_tx: Some(release_tx),
         }
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::mldsa) fn test_stop_worker() {
+        let Some(d) = dispatcher() else {
+            return;
+        };
+        let _ = d.tx.send(ShadowMsg::StopForTest);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !d.handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -817,6 +878,9 @@ mod worker {
     pub(in crate::mldsa) fn test_pause_worker() -> MlDsaShadowPauseGuard {
         MlDsaShadowPauseGuard
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::mldsa) fn test_stop_worker() {}
 }
 
 /// Computes `SHA-256(level || pk || msg || ctx || sig)` as lowercase hex (zero raw bytes logged).
@@ -845,7 +909,7 @@ pub(super) use worker::{
     set_disagreement_file, worker_active,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub(super) use worker::{test_clear_samples, test_pause_worker};
+pub(super) use worker::{test_clear_samples, test_pause_worker, test_stop_worker};
 
 #[cfg(test)]
 mod tests {
@@ -859,8 +923,6 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
         assert_ne!(a, c);
-        assert_eq!(SHADOW_DROPPED.load(Ordering::Relaxed), 0);
-        assert_eq!(SHADOW_DISCONNECTED.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1094,8 +1156,19 @@ mod tests {
             std::fs::metadata(&capped_path).unwrap().len(),
             worker::MAX_DISAGREEMENT_FILE_BYTES
         );
+        assert!(
+            capped_store.lock().unwrap().is_persist_disabled(),
+            "hitting the 2 MiB file cap must latch persist_disabled so later flushes do not retry"
+        );
+        // Even if the file is removed externally, the latch prevents retrying writes for that path.
+        std::fs::remove_file(&capped_path).expect("remove capped file");
+        worker::flush_store_to_disk(&capped_store);
+        assert!(
+            !capped_path.exists(),
+            "latched persist_disabled must stop subsequent retries"
+        );
 
-        // Symlink refusal on Unix: never follow or replace an existing symlink.
+        // Symlink refusal on Unix: never follow or replace an existing symlink, and latch disabled.
         #[cfg(unix)]
         {
             let target_path = dir.path().join("symlink_target.jsonl");
@@ -1128,6 +1201,16 @@ mod tests {
                     .file_type()
                     .is_symlink(),
                 "existing symlink must be left untouched"
+            );
+            assert!(
+                link_store.lock().unwrap().is_persist_disabled(),
+                "symlink refusal must latch persist_disabled to stop repeated retries"
+            );
+            std::fs::remove_file(&link_path).expect("remove symlink");
+            worker::flush_store_to_disk(&link_store);
+            assert!(
+                !link_path.exists(),
+                "latched persist_disabled must stop retries after symlink refusal"
             );
         }
     }

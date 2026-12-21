@@ -224,6 +224,14 @@ pub fn mldsa_native_shadow_test_clear_samples() {
     native_shadow::test_clear_samples();
 }
 
+/// Test-only hook: stops the real global shadow worker thread and waits for it to finish so
+/// dedicated isolated tests can exercise `worker_active() == false` and disconnected sends.
+#[cfg(all(feature = "native-mldsa", any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub fn stop_mldsa_shadow_worker_for_test() {
+    native_shadow::test_stop_worker();
+}
+
 /// Raw byte length of a FIPS 204 `ML-DSA-44` public key (`1,312` bytes, FIPS 204 Table 2).
 pub const MLDSA44_PUBLIC_KEY_LEN: usize = 1_312;
 

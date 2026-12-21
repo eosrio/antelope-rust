@@ -296,6 +296,7 @@ jobs:
           cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --lib mldsa
           cargo test --locked -p antelope-crypto --features native-mldsa --test mldsa_native_diff
           cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_native_diff
+          cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_shadow_dead_worker
           cargo check --locked -p antelope-node --features native-mldsa
           cargo check --locked -p antelope-crypto --target wasm32-unknown-unknown --features native-mldsa
       - name: Verify exported/undefined symbols (nm) and 0-%ymm C vs >0-%ymm ASM (objdump)
@@ -368,12 +369,16 @@ jobs:
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "antelope_crypto" and .profile.test and .executable != null) | .executable')"
           DIFF_BIN="$(cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_native_diff --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "mldsa_native_diff" and .profile.test and .executable != null) | .executable')"
+          DEAD_WORKER_BIN="$(cargo test --locked -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_shadow_dead_worker --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "mldsa_shadow_dead_worker" and .profile.test and .executable != null) | .executable')"
           test -x "$NATIVE_BIN"
           test -x "$CRYPTO_LIB_BIN"
           test -x "$DIFF_BIN"
+          test -x "$DEAD_WORKER_BIN"
           qemu-x86_64 -cpu qemu64 "$NATIVE_BIN" --test-threads=2
           qemu-x86_64 -cpu qemu64 "$CRYPTO_LIB_BIN" mldsa --test-threads=2
           qemu-x86_64 -cpu qemu64 "$DIFF_BIN" --test-threads=2
+          qemu-x86_64 -cpu qemu64 "$DEAD_WORKER_BIN" --test-threads=1
       - name: Run Linux x86-64 release verify benchmark (ml-dsa 0.1.2 vs AVX2 vs portable C)
         run: cargo test --locked --release -p antelope-crypto --features native-mldsa,test-hooks --test mldsa_native_diff mldsa_native_verify_release_benchmark -- --ignored --nocapture
       - name: Verify release build 0-%ymm C vs >0-%ymm ASM containment (objdump)

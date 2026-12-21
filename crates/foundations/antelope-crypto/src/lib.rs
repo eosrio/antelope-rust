@@ -107,6 +107,9 @@ pub use mesh_auth::{
     MESH_SIGNATURE_LEN, MESH_X25519_LEN, MeshEphemeralKeyPair, MeshIdentityPublic,
     MeshIdentitySecret,
 };
+#[cfg(all(feature = "native-mldsa", any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub use mldsa::stop_mldsa_shadow_worker_for_test;
 pub use mldsa::{
     ANTELOPE_MLDSA65_POP_CTX, ANTELOPE_MLDSA87_POP_CTX, MLDSA_CHECKSUM_DOMAIN,
     MLDSA_MAX_CONTEXT_LEN, MLDSA_PRIVATE_KEY_PREFIX, MLDSA_PUBLIC_KEY_PREFIX,

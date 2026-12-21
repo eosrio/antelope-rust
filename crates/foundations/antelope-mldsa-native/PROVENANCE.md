@@ -76,6 +76,16 @@ The `antelope-mldsa-native` crate itself carries SPDX license expression
      terminate the node process.
    - Monitor `antelope_mldsa_shadow_dropped_total` (and shutdown `dropped`): any `dropped > 0`
      means the 64-slot bounded queue experienced backpressure and shadow coverage was incomplete.
+     Monitor `antelope_mldsa_shadow_worker_active` and `antelope_mldsa_shadow_disconnected_total`
+     to distinguish a dead/exited shadow worker from transient full-queue drops.
+   - Disagreement reproducer persistence (`mldsa_shadow_disagreements.jsonl`, created only on
+     disagreement, owner-only `0600` on Unix, symlink-refusing, capped at 8 samples / 2 MiB):
+     - `antelope-node run`: writes `<data_dir>/mldsa_shadow_disagreements.jsonl`.
+     - `antelope-node replay` and `antelope-node shadow`: writes `<dir>/mldsa_shadow_disagreements.jsonl`
+       when a writable directory is configured (`--temp-dir`, `--mdbx-path`, or `--redb-path`'s parent).
+     - Commands without a configured state/staging directory (e.g. `replay --backend mem` without
+       `--temp-dir`, or `light-client`) do not write a disk file and report disagreements via the
+       rate-limited `SHA-256` `tracing::error!` log and shutdown counters only.
 
 ## Offline Verification
 
