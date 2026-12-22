@@ -1251,3 +1251,85 @@ fn synthetic_25_section_v8_snapshot_load_export_and_compare_zero_diffs() {
         "expected explicit v7 rejection, got: {err}"
     );
 }
+
+/// `kv_scan_primary` on one backend: rows 1, 3 and 4 finalized into the backend, then a block
+/// that adds row 2, removes backend row 3 and adds and removes row 5 in the overlay. The scan
+/// sees 1, 2, 4 in key order, skips both tombstones and every neighbouring table and scope, and
+/// stops where the visitor breaks.
+fn kv_scan_primary_case<B: FinalizedBackend>(state: &mut ChainState<B>) {
+    use std::ops::ControlFlow;
+
+    let mut blk = state.open_block_session().unwrap();
+    blk.kv_store(7, 7, 9, 1, 1, b"one").unwrap();
+    blk.kv_store(7, 7, 9, 1, 3, b"three").unwrap();
+    blk.kv_store(7, 7, 9, 1, 4, b"four").unwrap();
+    // Neighbouring tables and scopes are never visited.
+    blk.kv_store(7, 7, 8, 1, 2, b"other table").unwrap();
+    blk.kv_store(7, 8, 9, 1, 2, b"other scope").unwrap();
+    blk.kv_store(7, 7, 10, 1, 0, b"next table").unwrap();
+    blk.commit_block(1, block_id_for(1)).unwrap();
+    state.commit_irreversible(1).unwrap();
+
+    let mut blk = state.open_block_session().unwrap();
+    blk.kv_store(7, 7, 9, 1, 2, b"two").unwrap();
+    blk.kv_remove(7, 7, 9, 3).unwrap();
+    blk.kv_store(7, 7, 9, 1, 5, b"five").unwrap();
+    blk.kv_remove(7, 7, 9, 5).unwrap();
+    let mut seen = Vec::new();
+    blk.kv_scan_primary(7, 7, 9, |pk, data| {
+        seen.push((pk, data.to_vec()));
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (1, b"one".to_vec()),
+            (2, b"two".to_vec()),
+            (4, b"four".to_vec())
+        ]
+    );
+
+    let mut visited = Vec::new();
+    blk.kv_scan_primary(7, 7, 9, |pk, _| {
+        visited.push(pk);
+        if pk == 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert_eq!(visited, vec![1, 2]);
+
+    let mut none = 0;
+    blk.kv_scan_primary(7, 7, 11, |_, _| {
+        none += 1;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(none, 0);
+}
+
+#[test]
+fn kv_scan_primary_skips_tombstones_across_overlay_and_every_backend() {
+    let limits = ReversibleLimits::default;
+    kv_scan_primary_case(&mut ChainState::new_in_memory(limits()));
+    let tmp = TempDir::new().unwrap();
+    kv_scan_primary_case(
+        &mut ChainState::open_redb(
+            tmp.path().join("scan.redb"),
+            DurabilityMode::Durable,
+            limits(),
+        )
+        .unwrap(),
+    );
+    kv_scan_primary_case(
+        &mut ChainState::open_mdbx(
+            tmp.path().join("scan_mdbx"),
+            DurabilityMode::NoMetaSync,
+            limits(),
+        )
+        .unwrap(),
+    );
+}

@@ -274,6 +274,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "wat",
  "windows-sys 0.61.2",
  "wtransport",
  "x25519-dalek",

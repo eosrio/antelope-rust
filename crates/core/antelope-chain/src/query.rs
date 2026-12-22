@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -509,6 +510,55 @@ pub struct RawTableRow {
     pub payer: Name,
     /// Raw contract binary row payload (for off-thread `rs_abieos` JSON decoding or hex output).
     pub data: Vec<u8>,
+}
+
+/// What [`read_fixed_size_rows`] found in a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixedSizeRows {
+    /// Every row, in primary-key order, each exactly the requested size.
+    Rows(Vec<(u64, Vec<u8>)>),
+    /// The table holds more than the requested number of rows.
+    TooMany,
+    /// The row with `primary_key` holds `len` bytes, not the requested size. Rows past it were
+    /// not read.
+    WrongSize {
+        /// Primary key of the first wrong-sized row.
+        primary_key: u64,
+        /// Its data length in bytes.
+        len: usize,
+    },
+}
+
+/// Reads every row of `(code, scope, table)` when the table holds at most `max_rows` rows of
+/// exactly `row_len` bytes each. Copies at most `max_rows * row_len` bytes: the scan stops at
+/// the first wrong-sized row or the first row past `max_rows`, without copying it. A missing
+/// table is empty.
+pub fn read_fixed_size_rows<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    code: Name,
+    scope: u64,
+    table: Name,
+    row_len: usize,
+    max_rows: usize,
+) -> Result<FixedSizeRows, antelope_state::StateError> {
+    let mut rows = Vec::new();
+    let mut found = None;
+    state.kv_scan_primary(code.as_u64(), scope, table.as_u64(), |primary_key, data| {
+        if rows.len() == max_rows {
+            found = Some(FixedSizeRows::TooMany);
+            return ControlFlow::Break(());
+        }
+        if data.len() != row_len {
+            found = Some(FixedSizeRows::WrongSize {
+                primary_key,
+                len: data.len(),
+            });
+            return ControlFlow::Break(());
+        }
+        rows.push((primary_key, data.to_vec()));
+        ControlFlow::Continue(())
+    })?;
+    Ok(found.unwrap_or(FixedSizeRows::Rows(rows)))
 }
 
 /// Raw result returned by [`get_table_rows_raw`].

@@ -3162,6 +3162,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         runtime_options,
         ha_mesh: opts.ha_mesh,
         max_reversible_blocks: opts.max_reversible_blocks,
+        priority_lane: opts.priority_lane,
         production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
         enable_account_queries: opts.enable_account_queries,
         abi_serializer_max_time_ms: opts.abi_serializer_max_time_ms,

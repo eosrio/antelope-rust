@@ -41,6 +41,7 @@ pub mod p2p_admission;
 pub mod p2p_server;
 pub mod page_cache;
 pub mod pq_tls;
+pub mod priority_lane;
 pub mod producer;
 pub mod profile_registry;
 pub mod progress;

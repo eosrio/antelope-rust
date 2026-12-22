@@ -887,9 +887,43 @@ impl SubjectiveBillingEngine {
         block_num: u32,
         authorization_verified: bool,
     ) {
-        if !authorization_verified || accounts.is_empty() {
-            return;
+        if authorization_verified {
+            self.charge_expired_cpu(lane, accounts, elapsed_us, now_us, block_num, true);
         }
+    }
+
+    /// Records the subjective CPU bill of an undone producer priority lane attempt: the
+    /// transaction ran in the lane and was stopped by the lane's per-transaction cap or failed
+    /// there, and goes back to FIFO. Billed like a failure, but counts no failure: only FIFO
+    /// decides whether the transaction fails.
+    ///
+    /// ## SB-08 Guard
+    /// If `authorization_verified == false`, this method is an unconditional no-op.
+    pub fn record_priority_lane_attempt(
+        &mut self,
+        lane: SubjectiveBillingLane,
+        accounts: &[Name],
+        elapsed_us: u64,
+        now_us: i64,
+        block_num: u32,
+        authorization_verified: bool,
+    ) {
+        if authorization_verified {
+            self.charge_expired_cpu(lane, accounts, elapsed_us, now_us, block_num, false);
+        }
+    }
+
+    /// Adds `elapsed_us` of decaying subjective CPU to every account the origin lane bills, and
+    /// a failure to each when `count_failure`.
+    fn charge_expired_cpu(
+        &mut self,
+        lane: SubjectiveBillingLane,
+        accounts: &[Name],
+        elapsed_us: u64,
+        now_us: i64,
+        block_num: u32,
+        count_failure: bool,
+    ) {
         let decay_time_us = self.config.decay_time_us();
         let window_size = self.config.subjective_account_max_failures_window_size;
         let mut touched = false;
@@ -902,7 +936,9 @@ impl SubjectiveBillingEngine {
             }
             let entry = self.accounts.entry(acct).or_default();
             entry.add_expired_cpu_us(elapsed_us, now_us, decay_time_us);
-            entry.record_failure(block_num, window_size, now_us);
+            if count_failure {
+                entry.record_failure(block_num, window_size, now_us);
+            }
             touched = true;
         }
         if touched {
