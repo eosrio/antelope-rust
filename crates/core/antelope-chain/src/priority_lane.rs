@@ -278,11 +278,11 @@ pub(crate) enum LaneAttemptEnd {
 /// per-transaction cap bound the attempt (`lane_cap_us.is_some()`). Such an attempt is charged
 /// to its accounts and the transaction is never lifted again.
 ///
-/// The stop is classified by the armed limit rather than wall-clock `attempt_us >= cap_us`:
-/// compiled WASM engines count whole epoch ticks and can stop a transaction slightly before
-/// `cap_us` elapses. The production deadline, the block's own remaining CPU (`lane_cap_us` is
-/// `None`), a compile wait or busy compiler, block NET exhaustion, and non-deterministic errors
-/// are not the transaction's doing.
+/// The stop is classified by the armed limit rather than wall-clock `attempt_us >= cap_us`
+/// so lane classification does not depend on wall-clock timing or timer granularity. The
+/// production deadline, the block's own remaining CPU (`lane_cap_us` is `None`), a compile
+/// wait or busy compiler, block NET exhaustion, and non-deterministic errors are not the
+/// transaction's doing.
 pub(crate) fn lane_attempt_was_own_doing(
     end: LaneAttemptEnd,
     lane_cap_us: Option<u64>,
@@ -488,7 +488,7 @@ mod tests {
         assert!(lane_attempt_was_own_doing(Failed, None, false));
         assert!(lane_attempt_was_own_doing(Failed, Some(2_000), false));
         // Block-side CPU stop when the lane cap bound the attempt: own doing regardless of
-        // wall-clock elapsed time (compiled engines can stop slightly before `cap_us`).
+        // wall-clock elapsed time.
         assert!(lane_attempt_was_own_doing(
             BlockCpuExceeded,
             Some(2_000),

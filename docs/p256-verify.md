@@ -19,8 +19,10 @@ The Wasm frontend checks the import at deployment and apply time, and the host c
 Naming `ed25519_verify` does not enable it, and naming `p256_verify` does not enable `ed25519_verify`.
 
 On a new chain, list it in the genesis spec. On a running chain the entry is a consensus
-change: every validating node needs the same spec before any contract calls it, and Spring
-nodes do not implement the function.
+change: every validating node must run `v0.2.0-beta.8` or later with the same spec before
+any contract deploys or calls it (older versions refuse the import on every spec, so nodes
+must not roll back below `v0.2.0-beta.8` afterwards), and Spring nodes do not implement
+the function.
 
 ## Contract ABI
 
