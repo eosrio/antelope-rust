@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 
-- `TR` key type for Tron wallets (TronLink `signMessageV2`): accounts can hold `PUB_TR_` keys and sign transactions with `SIG_TR_` signatures on chains that name `TR` in `[extensions].key_types`. No shipped spec names it. See [`docs/tron-keys.md`](docs/tron-keys.md).
+- `TR` key type for Tron wallets (TronLink `signMessageV2`): accounts can hold `PUB_TR_` keys and sign transactions with `SIG_TR_` signatures on chains that name `TR` in `[extensions].key_types`. Only genesis (`genesis.rs`) sets `protocol_state.num_supported_key_types = 11`: adding `"TR"` to a running chain's spec accepts `TR` keys in authorities and transaction signatures, whereas host functions (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) remain genesis-only unless `protocol_state.num_supported_key_types` is raised. No shipped spec names it. See [`docs/tron-keys.md`](docs/tron-keys.md).
 
 ### Changed
 

@@ -31,7 +31,7 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 /// Typed authority key weight entry supporting all Spring core (`K1`/`R1`/`WebAuthn`
-/// with raw non-UTF-8 `rpid: Vec<u8>`) and Alcor fork (`EM`/`ED`) public keys.
+/// with raw non-UTF-8 `rpid: Vec<u8>`) and wallet fork (`EM`/`ED`/`TR`) public keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotKeyWeight {
     /// Decoded lossless wire public key (`K1`, `R1`, `WebAuthn`, `Em`, `Ed`, or `Tr`).
@@ -46,7 +46,7 @@ pub struct SnapshotKeyWeight {
 pub struct SnapshotAuthority {
     /// Required signature/account/wait weight threshold.
     pub threshold: u32,
-    /// Public key weights (supports raw non-UTF-8 WebAuthn `rpid` and `EM`/`ED` keys).
+    /// Public key weights (supports raw non-UTF-8 WebAuthn `rpid` and `EM`/`ED`/`TR` keys).
     pub keys: Vec<SnapshotKeyWeight>,
     /// Delegated permission level weights.
     pub accounts: Vec<PermissionLevelWeight>,
@@ -644,8 +644,9 @@ impl SectionStream<'_, '_> {
             let pk_kind = self.read_varuint32("public_key.variant")?;
             out.extend_from_slice(&pk_kind.to_le_bytes());
             match pk_kind {
-                // 0 = K1 (33B), 1 = R1 (33B), 3 = Alcor EM (33B compressed secp256k1)
-                0 | 1 | 3 => {
+                // 0 = K1 (33B), 1 = R1 (33B), 3 = Alcor EM (33B compressed secp256k1),
+                // 10 = TR (33B compressed secp256k1)
+                0 | 1 | 3 | 10 => {
                     let pt = self.read_array::<33>("public_key.point")?;
                     out.extend_from_slice(&pt);
                 }
@@ -955,7 +956,7 @@ impl SectionStream<'_, '_> {
 
     /// Decodes one lossless [`WirePublicKey`] directly from the stream (supporting core
     /// `K1`/`R1`/`WebAuthn` with arbitrary non-empty raw `rpid: Vec<u8>` bytes per Spring
-    /// `elliptic_webauthn.hpp:55-64` & `elliptic_webauthn.cpp:276-278`, plus Alcor `EM`/`ED`).
+    /// `elliptic_webauthn.hpp:55-64` & `elliptic_webauthn.cpp:276-278`, plus wallet `EM`/`ED`/`TR`).
     pub fn read_public_key(&mut self) -> Result<WirePublicKey, SnapshotError> {
         match self.read_varuint32("public_key.variant")? {
             0 => Ok(WirePublicKey::K1(self.read_array::<33>("public_key.k1")?)),
@@ -1026,7 +1027,8 @@ impl SectionStream<'_, '_> {
     }
 
     /// Decodes one `permission_object` row into exact `fc::raw` wire bytes while supporting
-    /// both core (`K1`/`R1`/`WebAuthn`) and Alcor fork (`EM` tag 3 / `ED` tag 4) public keys.
+    /// both core (`K1`/`R1`/`WebAuthn`) and wallet fork (`EM` tag 3 / `ED` tag 4 / `TR` tag 10)
+    /// public keys.
     pub fn read_permission_row_raw(&mut self) -> Result<Vec<u8>, SnapshotError> {
         let mut w = hyperion_snapshot::BinWriter::new();
         let hdr = self.read_array::<40>("permission.header")?;
@@ -1039,7 +1041,8 @@ impl SectionStream<'_, '_> {
             let pk_kind = self.read_varuint32("public_key.variant")?;
             w.write_varuint32(pk_kind);
             match pk_kind {
-                0 | 1 | 3 => {
+                // 0 = K1 (33B), 1 = R1 (33B), 3 = EM (33B), 10 = TR (33B)
+                0 | 1 | 3 | 10 => {
                     let pt = self.read_array::<33>("public_key.point")?;
                     w.write_raw(&pt);
                 }
@@ -1087,7 +1090,7 @@ impl SectionStream<'_, '_> {
     }
 
     /// Decodes one typed [`SnapshotPermissionRow`] (including inlined `last_used` and
-    /// lossless [`SnapshotAuthority`] supporting non-UTF-8 WebAuthn `rpid` and `EM`/`ED` keys).
+    /// lossless [`SnapshotAuthority`] supporting non-UTF-8 WebAuthn `rpid` and `EM`/`ED`/`TR` keys).
     pub fn read_permission_row(&mut self) -> Result<SnapshotPermissionRow, SnapshotError> {
         Ok(SnapshotPermissionRow {
             parent: self.read_u64("permission.parent")?,

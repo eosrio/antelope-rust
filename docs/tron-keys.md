@@ -44,9 +44,13 @@ No spec in [`specs/`](../specs) names it. With `TR` named:
 
 - Authorities may hold `TR` keys, and transactions may carry `TR` signatures.
 - `TR` keys cannot sign blocks or be proposed as producer keys.
-- Genesis sets `protocol_state.num_supported_key_types` to `11`, so the host functions
-  that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`,
-  `check_permission_authorization`, `set_proposed_producers`) accept tag `10`.
+- **Genesis-only host functions:** only genesis (`genesis.rs`) sets
+  `protocol_state.num_supported_key_types` to `11`. On a chain started from genesis with `"TR"`
+  in `[extensions].key_types`, the host functions that take keys (`recover_key`,
+  `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`,
+  `set_proposed_producers`) accept tag `10`. Adding `"TR"` to a running chain's spec accepts
+  `TR` keys in authorities and transaction signatures, whereas those host functions remain
+  genesis-only unless `protocol_state.num_supported_key_types` is raised to at least `11`.
 
 ### Host functions check the spec too
 
@@ -63,15 +67,21 @@ these host functions; now they are refused there, as they already were in transa
 ## Compatibility
 
 Spring does not implement `TR`. Every validating node of a chain that names it must run
-this node. On a running chain, adding `TR` to the spec is a consensus change.
+this node. On a running chain, adding `"TR"` to the spec is a consensus change: it enables
+`TR` keys in authorities and transaction signatures, while host functions (`recover_key`,
+`assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`,
+`set_proposed_producers`) still reject tag `10` unless `protocol_state.num_supported_key_types`
+is raised (currently set to `11` only at genesis in `genesis.rs`).
 
 ## Tests
 
 ```bash
 cargo test -p antelope-crypto --lib personal_sign_wallet
-cargo test -p antelope-chain --lib key_types_need_the_count_and_the_spec wallet_keys_cannot_produce_blocks
+cargo test -p antelope-chain --lib -- key_types_need_the_count_and_the_spec wallet_keys_cannot_produce_blocks wallet_key_mask_covers_em_ed_and_tr
 cargo test -p antelope-chain --test adversarial_stage2_ship_and_forks tron_keys
 cargo test -p antelope-node --lib tron_
+cargo test -p antelope-state --lib tr_permission_snapshot_export_import_rewrite_and_compare_roundtrip
+cargo test -p antelope-snapshot --lib typed_read_permission_row_decodes_non_utf8_webauthn_rpid_and_fork_keys
 ```
 
 The crypto test checks a signature made by Foundry `cast` (alloy) with the public Anvil

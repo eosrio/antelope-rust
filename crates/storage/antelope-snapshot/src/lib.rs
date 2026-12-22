@@ -493,7 +493,7 @@ mod tests {
         perm_raw.write_i64(100); // last_updated
         perm_raw.write_i64(200); // last_used
         perm_raw.write_u32(3); // threshold
-        perm_raw.write_varuint32(5); // 5 keys: K1, R1, WebAuthn(non-UTF-8), EM, ED
+        perm_raw.write_varuint32(6); // 6 keys: K1, R1, WebAuthn(non-UTF-8), EM, ED, TR
         // K1 (tag 0)
         perm_raw.write_varuint32(0);
         perm_raw.write_raw(&[0x02u8; 33]);
@@ -515,6 +515,10 @@ mod tests {
         // ED (tag 4)
         perm_raw.write_varuint32(4);
         perm_raw.write_raw(&[0x06u8; 32]);
+        perm_raw.write_u16(1);
+        // TR (tag 10)
+        perm_raw.write_varuint32(10);
+        perm_raw.write_raw(&[0x07u8; 33]);
         perm_raw.write_u16(1);
         perm_raw.write_varuint32(0); // accounts_len
         perm_raw.write_varuint32(0); // waits_len
@@ -539,12 +543,12 @@ mod tests {
         let mut stream = reader.section_stream(&frame);
         let row = stream
             .read_permission_row()
-            .expect("typed read_permission_row must decode non-UTF-8 rpid + EM/ED");
+            .expect("typed read_permission_row must decode non-UTF-8 rpid + EM/ED/TR");
         assert_eq!(row.owner, 10);
         assert_eq!(row.name, 20);
         assert_eq!(row.last_used, 200);
         assert_eq!(row.auth.threshold, 3);
-        assert_eq!(row.auth.keys.len(), 5);
+        assert_eq!(row.auth.keys.len(), 6);
         assert_eq!(row.auth.keys[0].key, WirePublicKey::K1([0x02u8; 33]));
         assert_eq!(row.auth.keys[1].key, WirePublicKey::R1([0x03u8; 33]));
         assert_eq!(
@@ -557,7 +561,36 @@ mod tests {
         );
         assert_eq!(row.auth.keys[3].key, WirePublicKey::Em([0x05u8; 33]));
         assert_eq!(row.auth.keys[4].key, WirePublicKey::Ed([0x06u8; 32]));
+        assert_eq!(row.auth.keys[5].key, WirePublicKey::Tr([0x07u8; 33]));
         assert_eq!(stream.remaining(), 0);
+
+        // Verify raw and canonical readers also accept all six variants including TR (tag 10).
+        let mut raw_reader =
+            SnapshotFrameReader::open(SnapshotSource::Bytes(&snap_bytes), false).expect("open raw");
+        let raw_frame = raw_reader
+            .next_section()
+            .expect("next")
+            .expect("perm frame");
+        let mut raw_stream = raw_reader.section_stream(&raw_frame);
+        let raw_row = raw_stream
+            .read_permission_row_raw()
+            .expect("read_permission_row_raw must decode non-UTF-8 rpid + EM/ED/TR");
+        assert_eq!(raw_row, perm_raw.as_slice());
+        assert_eq!(raw_stream.remaining(), 0);
+
+        let cmp = compare_snapshots(
+            SnapshotSource::Bytes(&snap_bytes),
+            SnapshotSource::Bytes(&snap_bytes),
+            CompareOptions::default(),
+        )
+        .expect("compare_snapshots must decode TR tag 10 via read_authority_canonical_into");
+        assert!(
+            cmp.diffs
+                .iter()
+                .all(|d| d.section != SnapshotSection::Permission),
+            "Permission section with K1/R1/WA/EM/ED/TR must have 0 diffs: {:?}",
+            cmp.diffs
+        );
 
         // Also verify empty WebAuthn rpid is rejected by typed `read_permission_row`!
         let mut empty_raw = BinWriter::new();
