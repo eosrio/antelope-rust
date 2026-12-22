@@ -175,7 +175,7 @@ Why it was demoted decides what happens next:
 | The lane attempt | Charged to its accounts | Lifted again |
 | --- | --- | --- |
 | failed (assertion, missing authority, missing state, ...) | yes | never |
-| was stopped by `max_trx_cpu_us` after using all of it | yes | never |
+| was stopped by `max_trx_cpu_us` | yes | never |
 | was not made: the transaction needs more NET than the whole lane share | no | never |
 | was not made: the lane's CPU or NET left in this block is too small | no | yes |
 | was not made: an earlier lane transaction of one of its accounts was demoted | no | yes |
@@ -253,7 +253,7 @@ per top-level action.
 | `antelope_priority_lane_rules` | gauge | Rows of the table at the last produced block; `-1` while it is unusable. |
 | `antelope_priority_lane_blocks_total` | counter | Produced blocks with a non-empty lane. |
 | `antelope_priority_lane_trxs_total{outcome}` | counter | Lane transactions `included` from the lane, `demoted` to FIFO, or `deferred`: turned away by the block's own checks (block CPU spent, production deadline, failure throttle) before the lane looked at them, as they would be in FIFO. |
-| `antelope_priority_lane_stopped_total` | counter | Lane transactions never lifted again: their attempt failed or used all of `max_trx_cpu_us`, or they need more NET than the whole lane share. |
+| `antelope_priority_lane_stopped_total` | counter | Lane transactions never lifted again: their attempt failed or hit `max_trx_cpu_us`, or they need more NET than the whole lane share. |
 | `antelope_priority_lane_cpu_us_total` | counter | CPU the lane used, undone attempts included. |
 
 ## Threats and mitigations
@@ -261,7 +261,7 @@ per top-level action.
 | Threat | Mitigation |
 | --- | --- |
 | A compromised rules contract reorders every producer | Opt-in per producer in node config. The contract is the producer's own choice. |
-| A rule used to censor or bury transactions | Priorities are unsigned and only lift. Unlifted transactions keep FIFO order behind the lane. Nothing in the lane fails, failure-bills or drops a transaction: every undone lane attempt goes back to FIFO, which decides. |
+| A rule used to censor or bury transactions | Priorities are unsigned and only lift. Unlifted transactions keep FIFO order behind the lane. Nothing in the lane fails, failure-bills or drops a transaction: every undone lane attempt goes back to FIFO, which decides. When subjective billing is enabled for the transaction's origin, a lane attempt that fails or hits `max_trx_cpu_us` still records a decaying subjective CPU charge (0 failures) once the block finishes, even if FIFO includes the transaction in the same block. |
 | A lifted transaction that depends on an earlier FIFO transaction of another account (kept pending writes admit it on top of that one) | Its failure in the lane is undone, and it runs again in FIFO after the transaction it needs. |
 | A hostile or compromised rules contract lifts actions that change state ahead of earlier FIFO transactions, so those fail (front-running) | Not prevented: this is what reordering is. Only producers that name the contract are affected, and only within the lane shares, `max_trxs_per_account` and the rules' exact `(contract, action)` matches. A producer should name only a rules contract it trusts, and rules only for actions it understands. The FIFO transactions that then fail do so in FIFO, under the normal rules, as after any earlier state change. |
 | Smuggling an expensive action next to a cheap lifted one | Every top-level action must match. Unauthorized transactions, context-free actions, `delay_sec` and extensions are never lifted. |

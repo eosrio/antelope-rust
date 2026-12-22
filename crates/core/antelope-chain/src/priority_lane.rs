@@ -259,22 +259,32 @@ impl PriorityLaneMeter {
 /// How a lane attempt that did not make it into the block ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneAttemptEnd {
-    /// The transaction failed (an assertion, missing authority, a dependency not there yet).
+    /// The transaction failed (an assertion, missing authority, a dependency not there yet, or
+    /// the transaction's own armed CPU limit).
     Failed,
-    /// A CPU or time budget stopped it.
-    Stopped,
-    /// Anything else (a non-deterministic engine error).
+    /// Stopped by the block-side CPU limit (`BlockCpuUsageExceeded`), armed from the lane's
+    /// per-transaction cap when `lane_cap_us` is `Some`, or from the block's remaining CPU when
+    /// `lane_cap_us` is `None`.
+    BlockCpuExceeded,
+    /// Stopped by another transient budget limit: production deadline, cold WASM compile wait,
+    /// compiler busy, or block NET exhaustion.
+    TransientOther,
+    /// Anything else (a speculative-block-full or non-deterministic engine error).
     Other,
 }
 
-/// `true` iff an undone lane attempt was the transaction's own doing: it failed, or the lane
-/// cap stopped it after it used the whole cap. Such an attempt is charged to its accounts and
-/// the transaction is never lifted again. The production deadline, the block's own CPU and a
-/// compile wait (not counted in `attempt_us`) are not its doing. `lane_cap_us` is `Some` when
-/// the cap, not the block, limited the attempt.
+/// `true` iff an undone lane attempt was the transaction's own doing: it failed (including at
+/// its own armed CPU limit), or it was stopped by the block-side CPU limit while the lane's
+/// per-transaction cap bound the attempt (`lane_cap_us.is_some()`). Such an attempt is charged
+/// to its accounts and the transaction is never lifted again.
+///
+/// The stop is classified by the armed limit rather than wall-clock `attempt_us >= cap_us`:
+/// compiled WASM engines count whole epoch ticks and can stop a transaction slightly before
+/// `cap_us` elapses. The production deadline, the block's own remaining CPU (`lane_cap_us` is
+/// `None`), a compile wait or busy compiler, block NET exhaustion, and non-deterministic errors
+/// are not the transaction's doing.
 pub(crate) fn lane_attempt_was_own_doing(
     end: LaneAttemptEnd,
-    attempt_us: u64,
     lane_cap_us: Option<u64>,
     production_deadline_hit: bool,
 ) -> bool {
@@ -283,8 +293,8 @@ pub(crate) fn lane_attempt_was_own_doing(
     }
     match end {
         LaneAttemptEnd::Failed => true,
-        LaneAttemptEnd::Stopped => lane_cap_us.is_some_and(|cap_us| attempt_us >= cap_us),
-        LaneAttemptEnd::Other => false,
+        LaneAttemptEnd::BlockCpuExceeded => lane_cap_us.is_some(),
+        LaneAttemptEnd::TransientOther | LaneAttemptEnd::Other => false,
     }
 }
 
@@ -472,40 +482,39 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failure_or_a_whole_lane_cap_is_the_transactions_doing() {
-        use LaneAttemptEnd::{Failed, Other, Stopped};
-        assert!(lane_attempt_was_own_doing(Failed, 10, None, false));
-        assert!(lane_attempt_was_own_doing(Failed, 10, Some(2_000), false));
-        // The cap limited the attempt and it used it all.
+    fn only_a_failure_or_armed_lane_cap_stop_is_the_transactions_doing() {
+        use LaneAttemptEnd::{BlockCpuExceeded, Failed, Other, TransientOther};
+        // Permanent failures (contract failure or transaction's own armed CPU limit).
+        assert!(lane_attempt_was_own_doing(Failed, None, false));
+        assert!(lane_attempt_was_own_doing(Failed, Some(2_000), false));
+        // Block-side CPU stop when the lane cap bound the attempt: own doing regardless of
+        // wall-clock elapsed time (compiled engines can stop slightly before `cap_us`).
         assert!(lane_attempt_was_own_doing(
-            Stopped,
-            2_000,
+            BlockCpuExceeded,
             Some(2_000),
             false
         ));
-        // Stopped short of the cap: a compile wait, or the block, stopped it.
+        // Block-side CPU stop when the block's own remaining CPU bound the attempt (`None`,
+        // including a tie `max_trx_cpu_us == block_cpu_left_us`): not the transaction's doing.
+        assert!(!lane_attempt_was_own_doing(BlockCpuExceeded, None, false));
+        // Other transient budget stops (production deadline, cold WASM compile wait, compiler
+        // busy, block NET exhaustion) are never the transaction's doing.
         assert!(!lane_attempt_was_own_doing(
-            Stopped,
-            1_999,
+            TransientOther,
             Some(2_000),
             false
         ));
-        // The block's own CPU was the limit, not the cap.
-        assert!(!lane_attempt_was_own_doing(Stopped, 9_000, None, false));
+        assert!(!lane_attempt_was_own_doing(TransientOther, None, false));
         // The production deadline is never the transaction's doing.
-        assert!(!lane_attempt_was_own_doing(Failed, 10, None, true));
+        assert!(!lane_attempt_was_own_doing(Failed, None, true));
         assert!(!lane_attempt_was_own_doing(
-            Stopped,
-            2_000,
+            BlockCpuExceeded,
             Some(2_000),
             true
         ));
-        assert!(!lane_attempt_was_own_doing(
-            Other,
-            2_000,
-            Some(2_000),
-            false
-        ));
+        // Speculative-block-full and non-deterministic engine errors are never own doing.
+        assert!(!lane_attempt_was_own_doing(Other, Some(2_000), false));
+        assert!(!lane_attempt_was_own_doing(Other, None, false));
     }
 
     #[test]

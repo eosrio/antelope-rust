@@ -5,12 +5,12 @@
 //! its accounts' subjective CPU and never lifted again; without lifted candidates the block is
 //! the FIFO block; and every produced block validates on a peer like any other.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
-    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT,
+    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
     MIN_PRIORITY_LANE_TRX_CPU_US, PriorityLane, PriorityLaneLimits, ProduceBlockRequest,
     ProducedBlockOutcome, ProtocolFeature, SavannaChainController, SubjectiveBillingLane,
     SubjectiveBillingUpdate, put_chain_permission, well_known_name,
@@ -108,13 +108,16 @@ fn single_key_auth(pk: WirePublicKey) -> Authority {
 }
 
 /// `spin` loops until the deadline stops it; `burn` loops as many times as the first 4 bytes of
-/// its data say; `make` stores the contract's one `flag` row; `need` fails unless that row
+/// its data say; `make` stores row `1` in `flag`; `need` fails unless row `1` exists; `wrfail`
+/// stores row `2` in `flag` and then fails unless row `1` exists; `absent` fails if row `2`
 /// exists; every other action is a no-op.
 fn test_contract_wat() -> String {
     let spin_act = n("spin").as_u64() as i64;
     let burn_act = n("burn").as_u64() as i64;
     let make_act = n("make").as_u64() as i64;
     let need_act = n("need").as_u64() as i64;
+    let wrfail_act = n("wrfail").as_u64() as i64;
+    let absent_act = n("absent").as_u64() as i64;
     let flag_table = n("flag").as_u64() as i64;
     format!(
         r#"
@@ -136,6 +139,26 @@ fn test_contract_wat() -> String {
         (if (i32.lt_s
               (call $find (local.get $receiver) (local.get $receiver)
                 (i64.const {flag_table}) (i64.const 1))
+              (i32.const 0))
+          (then unreachable))
+      )
+    )
+    (if (i64.eq (local.get $action) (i64.const {wrfail_act}))
+      (then
+        (drop (call $store (local.get $receiver) (i64.const {flag_table})
+          (local.get $receiver) (i64.const 2) (i32.const 0) (i32.const 1)))
+        (if (i32.lt_s
+              (call $find (local.get $receiver) (local.get $receiver)
+                (i64.const {flag_table}) (i64.const 1))
+              (i32.const 0))
+          (then unreachable))
+      )
+    )
+    (if (i64.eq (local.get $action) (i64.const {absent_act}))
+      (then
+        (if (i32.ge_s
+              (call $find (local.get $receiver) (local.get $receiver)
+                (i64.const {flag_table}) (i64.const 2))
               (i32.const 0))
           (then unreachable))
       )
@@ -358,15 +381,17 @@ struct TestCluster {
     genesis_block_num: u32,
     genesis_id: Checksum256,
     producer_signer: LocalKeyStore,
-    alice_sk: PrivateKey,
-    bob_sk: PrivateKey,
-    carol_sk: PrivateKey,
+    user_keys: BTreeMap<Name, PrivateKey>,
     peer_ctrl: SavannaChainController<MemBackend>,
     local_ctrl: SavannaChainController<MemBackend>,
 }
 
 impl TestCluster {
     fn new() -> Self {
+        Self::with_tier_and_accounts(ExecutionTier::Wasmi, &[])
+    }
+
+    fn with_tier_and_accounts(tier: ExecutionTier, extra_accounts: &[&str]) -> Self {
         let spec = default_test_spec(0x94);
         let genesis_slot = BlockSlot::new(20_000);
         let genesis_block_num = 100u32;
@@ -406,7 +431,7 @@ impl TestCluster {
             }],
         };
 
-        let accounts: Vec<(Name, WirePublicKey, bool, i64, i64)> = vec![
+        let mut accounts: Vec<(Name, WirePublicKey, bool, i64, i64)> = vec![
             (EOSIO_ACCOUNT, prod_pk.clone(), true, -1, -1),
             (n("eosio.prods"), prod_pk.clone(), false, -1, -1),
             (n("proda"), prod_pk, false, -1, -1),
@@ -415,6 +440,17 @@ impl TestCluster {
             (n("carol"), carol_sk.public_key(), false, -1, -1),
             (n("testcontract"), contract_sk.public_key(), false, -1, -1),
         ];
+        let mut user_keys = BTreeMap::from([
+            (n("alice"), alice_sk),
+            (n("bob"), bob_sk),
+            (n("carol"), carol_sk),
+        ]);
+        for (idx, acct) in extra_accounts.iter().enumerate() {
+            let name = n(acct);
+            let sk = PrivateKey::K1(deterministic_scalar(10 + idx as u8));
+            accounts.push((name, sk.public_key(), false, -1, -1));
+            user_keys.insert(name, sk);
+        }
 
         let contract_wat = test_contract_wat();
         let build_one = || -> (SavannaChainController<MemBackend>, Checksum256) {
@@ -605,7 +641,9 @@ impl TestCluster {
                 .commit_irreversible_with_sync(genesis_block_num, false)
                 .unwrap();
 
-            let mut ctrl = SavannaChainController::from_chain_state(spec.clone(), state).unwrap();
+            let mut ctrl =
+                SavannaChainController::from_chain_state_with_tier(spec.clone(), state, tier)
+                    .unwrap();
             // The default wall-clock limit for one transaction is 30 ms. A debug build on a busy CI
             // runner can exceed that when the first block runs the freshly seeded testcontract WASM
             // (issue #164). Tests here that are about deadlines set their own in the request.
@@ -621,9 +659,7 @@ impl TestCluster {
             genesis_block_num,
             genesis_id,
             producer_signer,
-            alice_sk,
-            bob_sk,
-            carol_sk,
+            user_keys,
             peer_ctrl,
             local_ctrl,
         }
@@ -632,12 +668,10 @@ impl TestCluster {
     /// One signed `testcontract::<action>` transaction authorized by `actor` with `pad` bytes
     /// of action data (to size its NET usage). `nonce` keeps transaction ids distinct.
     fn trx(&self, actor: &str, action: &str, nonce: u32, pad: usize) -> PackedTransaction {
-        let sk = match actor {
-            "alice" => &self.alice_sk,
-            "bob" => &self.bob_sk,
-            "carol" => &self.carol_sk,
-            other => panic!("no key for {other}"),
-        };
+        let sk = self
+            .user_keys
+            .get(&n(actor))
+            .unwrap_or_else(|| panic!("no key for {actor}"));
         let target_sec = (self
             .spec
             .timing
@@ -677,15 +711,15 @@ impl TestCluster {
         PackedTransaction::from_signed_transaction(&stx, CompressionType::None).unwrap()
     }
 
-    /// Produces the next block on the local controller with `lane` covering the first
-    /// candidates.
-    fn request(
+    /// Produces the next block at `genesis_slot + slot_offset` on the local controller.
+    fn request_at_slot(
         &self,
+        slot_offset: u32,
         candidates: Vec<PackedTransaction>,
         max_transaction_time_us: Option<u64>,
     ) -> ProduceBlockRequest {
         ProduceBlockRequest {
-            slot: BlockSlot::new(self.genesis_slot.as_u32() + 1),
+            slot: BlockSlot::new(self.genesis_slot.as_u32() + slot_offset),
             expected_producer: Some(n("proda")),
             qc: None,
             qc_proof: None,
@@ -697,17 +731,28 @@ impl TestCluster {
         }
     }
 
-    /// Produces the next block on the local controller with `lane`, transactions limited to
-    /// `max_transaction_time_us` like the node's `max_transaction_time`. The candidates came
-    /// from peers, the origin the node bills subjective CPU for by default.
-    fn produce_with_lane(
+    /// Produces the next block on the local controller with `lane` covering the first
+    /// candidates.
+    fn request(
+        &self,
+        candidates: Vec<PackedTransaction>,
+        max_transaction_time_us: Option<u64>,
+    ) -> ProduceBlockRequest {
+        self.request_at_slot(1, candidates, max_transaction_time_us)
+    }
+
+    /// Produces a block at `genesis_slot + slot_offset` on the local controller with `lane`,
+    /// transactions limited to `max_transaction_time_us` like the node's `max_transaction_time`.
+    /// The candidates came from peers, the origin the node bills subjective CPU for by default.
+    fn produce_with_lane_at_slot(
         &mut self,
+        slot_offset: u32,
         candidates: Vec<PackedTransaction>,
         lane: PriorityLane,
         max_transaction_time_us: Option<u64>,
     ) -> ProducedBlockOutcome {
         let origins = vec![SubjectiveBillingLane::P2p; candidates.len()];
-        let req = self.request(candidates, max_transaction_time_us);
+        let req = self.request_at_slot(slot_offset, candidates, max_transaction_time_us);
         self.local_ctrl
             .produce_block_with_priority_lane(
                 req,
@@ -718,6 +763,18 @@ impl TestCluster {
                 None,
             )
             .expect("produce_block_with_priority_lane succeeds")
+    }
+
+    /// Produces the next block on the local controller with `lane`, transactions limited to
+    /// `max_transaction_time_us` like the node's `max_transaction_time`. The candidates came
+    /// from peers, the origin the node bills subjective CPU for by default.
+    fn produce_with_lane(
+        &mut self,
+        candidates: Vec<PackedTransaction>,
+        lane: PriorityLane,
+        max_transaction_time_us: Option<u64>,
+    ) -> ProducedBlockOutcome {
+        self.produce_with_lane_at_slot(1, candidates, lane, max_transaction_time_us)
     }
 
     /// Turns on subjective billing of peer transactions on the local controller (off by
@@ -958,9 +1015,14 @@ fn billed_in_fifo(action: &str, nonce: u32) -> u64 {
 }
 
 /// A lane cap, in whole 2 ms steps (1% of the 200 ms test block), that a `noop` stays well
-/// under on this build and machine.
+/// under on this build and machine. Takes the minimum of 3 samples so a single OS scheduling
+/// hiccup under parallel test execution does not inflate the calibrated cap.
 fn noop_lane_cap_us() -> u64 {
-    let cap = (8 * billed_in_fifo("noop", 1)).max(MIN_PRIORITY_LANE_TRX_CPU_US);
+    let noop_us = (1..=3)
+        .map(|nonce| billed_in_fifo("noop", nonce))
+        .min()
+        .unwrap();
+    let cap = (8 * noop_us).max(MIN_PRIORITY_LANE_TRX_CPU_US);
     let cap = cap.div_ceil(2_000) * 2_000;
     assert!(cap <= 20_000, "noop bills {} us here", cap / 8);
     cap
@@ -1206,5 +1268,204 @@ fn a_late_block_start_shrinks_the_lane_but_not_fifo() {
     assert_eq!((lane.included, lane.demoted, lane.cpu_us), (0, 1, 0));
     assert!(lane.stopped_trx_ids.is_empty());
     assert_eq!(c.subjective_bill("alice"), 0);
+    c.peer_applies(&out);
+}
+
+/// On a compiled engine (Winch), epoch interrupts count whole 1 ms ticks and can stop a looping
+/// lane transaction slightly before `max_trx_cpu_us` elapses. Because cap stops are classified by
+/// the armed limit rather than wall-clock `attempt_us >= cap_us`, every looping lane transaction
+/// is still stopped, charged subjective CPU, recorded in `stopped_trx_ids`, and excluded from
+/// lifting on a subsequent block.
+#[test]
+fn winch_looping_lane_transactions_are_stopped_billed_and_never_lifted_again() {
+    // On the small stack of a default test thread Winch would fall back to the interpreter.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(produce_looping_lane_transactions_on_winch)
+        .expect("spawn")
+        .join()
+        .expect("the test thread finishes");
+}
+
+fn produce_looping_lane_transactions_on_winch() {
+    const SPIN_ACCOUNTS: [&str; 6] = ["spina", "spinb", "spinc", "spind", "spine", "spinf"];
+    const NOOP_ACCOUNTS: [&str; 6] = ["noopa", "noopb", "noopc", "noopd", "noope", "noopf"];
+    const LANE_CAP_US: u64 = 10_000;
+    const FIFO_MAX_TIME_US: u64 = 20_000;
+
+    let mut extra_accounts = Vec::with_capacity(SPIN_ACCOUNTS.len() + NOOP_ACCOUNTS.len());
+    extra_accounts.extend_from_slice(&SPIN_ACCOUNTS);
+    extra_accounts.extend_from_slice(&NOOP_ACCOUNTS);
+
+    let mut c = TestCluster::with_tier_and_accounts(ExecutionTier::Winch, &extra_accounts);
+    // Pre-compile `testcontract` on Winch with the harness's generous limit.
+    let warm_up = c.trx("alice", "noop", 0, 0);
+    c.local_ctrl
+        .push_transaction_speculative(&warm_up, false)
+        .expect("the contract compiles and runs on Winch");
+    assert_eq!(c.local_ctrl.wasm_cache_stats().stack_fallbacks, 0);
+
+    c.bill_peer_transactions();
+
+    // A stopped transaction ends on an epoch tick, so one that follows it directly starts in phase
+    // with the ticker. Interleaving a short fast transaction (from an independent account so host
+    // jitter on a noop can never hold back a spin) before each endlessly looping lane transaction
+    // shifts the starting phase across the 1 ms tick boundary.
+    let mut candidates = Vec::with_capacity(SPIN_ACCOUNTS.len() * 2);
+    let mut noop_ids = Vec::with_capacity(SPIN_ACCOUNTS.len());
+    let mut spins = Vec::with_capacity(SPIN_ACCOUNTS.len());
+    let mut spin_ids = Vec::with_capacity(SPIN_ACCOUNTS.len());
+    for (idx, (&noop_acct, &spin_acct)) in NOOP_ACCOUNTS.iter().zip(&SPIN_ACCOUNTS).enumerate() {
+        let base = (idx as u32) * 2 + 1;
+        let fast = c.trx(noop_acct, "noop", base, 0);
+        let spin = c.trx(spin_acct, "spin", base + 1, 0);
+        noop_ids.push(id(&fast));
+        spin_ids.push(id(&spin));
+        candidates.push(fast);
+        candidates.push(spin.clone());
+        spins.push(spin);
+    }
+
+    let ranks: Vec<u64> = (1..=candidates.len() as u64).collect();
+    let out1 = c.produce_with_lane_at_slot(
+        1,
+        candidates,
+        lane(SPIN_ACCOUNTS.len() * 2, &ranks, 50, 50, LANE_CAP_US),
+        Some(FIFO_MAX_TIME_US),
+    );
+    assert_eq!(c.local_ctrl.wasm_cache_stats().stack_fallbacks, 0);
+
+    let lane1 = out1.priority_lane.clone().expect("block 1 lane outcome");
+    assert_eq!(
+        lane1.candidates,
+        (SPIN_ACCOUNTS.len() * 2) as u32,
+        "{lane1:?}"
+    );
+    // On a heavily loaded host a short noop may also exceed the lane cap, so check the exact
+    // invariants on every looping transaction rather than assuming zero host jitter on noops.
+    assert!(
+        lane1.demoted >= SPIN_ACCOUNTS.len() as u32 && lane1.deferred == 0,
+        "{lane1:?}"
+    );
+    assert!(lane1.cpu_us > 0, "{lane1:?}");
+    let included_set: BTreeSet<Checksum256> = block_trx_ids(&out1).into_iter().collect();
+    for &noop_id in &noop_ids {
+        assert!(
+            included_set.contains(&noop_id),
+            "noop {noop_id} must be included in block 1"
+        );
+    }
+    for (&acct, &spin_id) in SPIN_ACCOUNTS.iter().zip(&spin_ids) {
+        assert!(
+            !included_set.contains(&spin_id),
+            "looping spin {spin_id} must not be included"
+        );
+        assert!(
+            lane1.stopped_trx_ids.contains(&spin_id),
+            "looping lane transaction {spin_id} must be recorded in stopped_trx_ids: {lane1:?}"
+        );
+        assert!(
+            c.subjective_bill(acct) > 0,
+            "{acct} must be charged subjective CPU"
+        );
+        let rej = out1
+            .rejected_transactions
+            .iter()
+            .find(|r| r.trx_id == spin_id)
+            .unwrap_or_else(|| panic!("spin {spin_id} must fail in FIFO"));
+        assert!(rej.permanent, "FIFO must permanently reject spin: {rej:?}");
+    }
+    c.peer_applies(&out1);
+
+    // Subsequent block: honoring `stopped_trx_ids`, none of the stopped looping transactions are
+    // lifted into the lane again, while a fresh transaction is lifted cleanly ahead of them.
+    let stopped: BTreeSet<Checksum256> = lane1.stopped_trx_ids.iter().copied().collect();
+    let fresh = c.trx("carol", "noop", 100, 0);
+    let mut pool_with_ranks: Vec<(PackedTransaction, u64)> = spins
+        .into_iter()
+        .enumerate()
+        .map(|(i, tx)| (tx, (i + 1) as u64))
+        .collect();
+    pool_with_ranks.push((fresh.clone(), (SPIN_ACCOUNTS.len() + 1) as u64));
+
+    let (lifted, fifo): (Vec<_>, Vec<_>) = pool_with_ranks
+        .into_iter()
+        .partition(|(tx, _)| !stopped.contains(&id(tx)));
+    assert_eq!(lifted.len(), 1, "stopped spins must not be lifted again");
+    assert_eq!(id(&lifted[0].0), id(&fresh));
+
+    let mut next_candidates = Vec::with_capacity(lifted.len() + fifo.len());
+    let mut next_ranks = Vec::with_capacity(lifted.len() + fifo.len());
+    for (tx, rank) in lifted.into_iter().chain(fifo) {
+        next_candidates.push(tx);
+        next_ranks.push(rank);
+    }
+
+    let out2 = c.produce_with_lane_at_slot(
+        2,
+        next_candidates,
+        lane(1, &next_ranks, 50, 50, LANE_CAP_US),
+        Some(FIFO_MAX_TIME_US),
+    );
+    assert_eq!(c.local_ctrl.wasm_cache_stats().stack_fallbacks, 0);
+    let lane2 = out2.priority_lane.clone().expect("block 2 lane outcome");
+    assert_eq!(
+        (
+            lane2.candidates,
+            lane2.included,
+            lane2.demoted,
+            lane2.deferred
+        ),
+        (1, 1, 0, 0),
+        "{lane2:?}"
+    );
+    assert!(lane2.stopped_trx_ids.is_empty());
+    assert_eq!(block_trx_ids(&out2), ids(&[&fresh]));
+    c.peer_applies(&out2);
+}
+
+/// A lifted lane transaction that writes a table row and then fails/aborts in the lane has its
+/// write cleanly undone: earlier FIFO transactions do not see the aborted write, FIFO runs and
+/// includes all transactions cleanly in arrival order, and a non-lane peer applies the block to
+/// the exact same `action_mroot`.
+#[test]
+fn lane_write_then_fail_is_undone_before_fifo_and_peer_matches() {
+    let mut c = TestCluster::new();
+    c.bill_peer_transactions();
+    let absent = c.trx("bob", "absent", 1, 0);
+    let make = c.trx("carol", "make", 2, 0);
+    let wrfail = c.trx("alice", "wrfail", 3, 0);
+
+    // Arrival order is absent (1), make (2), wrfail (3). The lane tries wrfail first, where it
+    // writes `flag` row 2 and then traps because `flag` row 1 does not exist yet.
+    let out = c.produce_with_lane(
+        vec![wrfail.clone(), absent.clone(), make.clone()],
+        lane(1, &[3, 1, 2], 25, 25, 30_000),
+        None,
+    );
+    assert!(
+        out.rejected_transactions.is_empty(),
+        "{:?}",
+        out.rejected_transactions
+    );
+    // In FIFO, `absent` runs first and proves `flag` row 2 was undone, `make` creates row 1, and
+    // `wrfail` writes row 2 and succeeds cleanly.
+    assert_eq!(block_trx_ids(&out), ids(&[&absent, &make, &wrfail]));
+    let lane = out.priority_lane.clone().expect("lane outcome");
+    assert_eq!(
+        (lane.candidates, lane.included, lane.demoted, lane.deferred),
+        (1, 0, 1, 0),
+        "{lane:?}"
+    );
+    assert_eq!(lane.stopped_trx_ids, ids(&[&wrfail]));
+    assert!(lane.cpu_us > 0, "{lane:?}");
+    assert!(c.subjective_bill("alice") > 0);
+    assert_eq!(
+        c.local_ctrl
+            .subjective_billing_snapshot(Some(n("alice")))
+            .account
+            .map(|a| a.failures_in_window),
+        Some(0)
+    );
     c.peer_applies(&out);
 }
