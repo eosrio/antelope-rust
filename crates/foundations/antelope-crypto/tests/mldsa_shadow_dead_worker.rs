@@ -25,7 +25,16 @@ fn dead_global_shadow_worker_reports_inactive_counts_disconnected_and_preserves_
 
     let supported = antelope_mldsa_native::is_supported();
     let status_before = mldsa_verifier_status();
-    assert_eq!(status_before.decider, "ml-dsa 0.1.2");
+    let expected_decider = if cfg!(feature = "fast-mldsa") {
+        "fast-ml-dsa 0.1.1"
+    } else {
+        "ml-dsa 0.1.2"
+    };
+    assert_eq!(status_before.decider, expected_decider);
+    assert_eq!(
+        status_before.fast_mldsa_compiled,
+        cfg!(feature = "fast-mldsa")
+    );
     assert!(status_before.native_compiled);
     assert_eq!(status_before.native_shadow_active, supported);
     if supported {

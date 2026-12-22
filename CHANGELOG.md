@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Features
+
+- Experimental opt-in `fast-mldsa` verification backend (`fast-ml-dsa = "=0.1.1"`, off by default, part of `#265`): pure Rust with zero C/assembly FFI, zero heap allocations, and runtime-dispatched AVX-512 / AVX2 / NEON / scalar verification across Linux, Windows, macOS, ARM64, and `wasm32-unknown-unknown`. Default builds remain on `ml-dsa 0.1.2` (which also continues to back key generation and signing), and provisional `native-mldsa` remains intact and composable (`--features fast-mldsa,native-mldsa`).
+
 ## [0.2.0-beta.8] - 2026-12-22
 
 This release fixes compiled-engine WASM deadline timing and CPU-limit classification during block production, adds the opt-in producer priority lane (Phase 1), enables per-chain opt-in `p256_verify` with WebAuthn high-`s` support, completes four Spring HTTP API JSON/integer parity updates, and adds opt-in Stage 1 `native-mldsa` differential shadow verification (compiled off by default). The priority lane, `p256_verify`, and `native-mldsa` are off by default. The HTTP parsing changes and the two CPU-limit fixes apply to every node; read the upgrade notes before updating API clients.

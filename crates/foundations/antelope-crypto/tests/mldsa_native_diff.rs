@@ -667,7 +667,13 @@ fn stage1_shadow_queue_checks_all_three_entry_points_with_zero_disagreements() {
     mldsa_native_shadow_flush();
 
     let status = mldsa_verifier_status();
-    assert_eq!(status.decider, "ml-dsa 0.1.2");
+    let expected_decider = if cfg!(feature = "fast-mldsa") {
+        "fast-ml-dsa 0.1.1"
+    } else {
+        "ml-dsa 0.1.2"
+    };
+    assert_eq!(status.decider, expected_decider);
+    assert_eq!(status.fast_mldsa_compiled, cfg!(feature = "fast-mldsa"));
     assert!(status.native_compiled);
     assert_eq!(
         status.native_shadow_active,

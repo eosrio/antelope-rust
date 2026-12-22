@@ -14,6 +14,7 @@ default = ["libzstd"]
 # Use bundled libzstd (pinned zstd-sys 2.2.0+zstd.1.6.0) for ZSEG columnar Zstd frames.
 # Disable via `--no-default-features` to fall back to 100% pure-Rust `ruzstd`.
 libzstd = ["dep:zstd-safe", "dep:zstd-sys"]
+fast-mldsa = ["antelope-crypto/fast-mldsa"]
 native-blst = ["antelope-finality/native-blst"]
 native-mldsa = ["antelope-crypto/native-mldsa"]
 
