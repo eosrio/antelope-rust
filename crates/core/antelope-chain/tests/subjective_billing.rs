@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, ChainError, ChainPermissionRow,
-    EOSIO_ACCOUNT, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
+    EOSIO_ACCOUNT, ExecutionTier, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
     SpeculativeTrxOptions, SubjectiveBillingConfig, SubjectiveBillingLane, SubjectiveBillingUpdate,
     put_chain_permission, well_known_name,
 };
@@ -340,6 +340,10 @@ struct TestCluster {
 
 impl TestCluster {
     fn new() -> Self {
+        Self::with_tier(ExecutionTier::Wasmi)
+    }
+
+    fn with_tier(tier: ExecutionTier) -> Self {
         let spec = default_test_spec(0x94);
         let genesis_slot = BlockSlot::new(20_000);
         let genesis_block_num = 100u32;
@@ -584,7 +588,9 @@ impl TestCluster {
                 .commit_irreversible_with_sync(genesis_block_num, false)
                 .unwrap();
 
-            let mut ctrl = SavannaChainController::from_chain_state(spec.clone(), state).unwrap();
+            let mut ctrl =
+                SavannaChainController::from_chain_state_with_tier(spec.clone(), state, tier)
+                    .unwrap();
             // The default wall-clock limit for one transaction is 30 ms. A debug build on a busy CI
             // runner can exceed that when the first block runs the freshly seeded testcontract WASM
             // (issue #164). Tests here that are about deadlines set their own in the request.
@@ -1767,4 +1773,77 @@ fn node_caused_deadline_cancel_and_pending_ledger_cap_do_not_charge_victim() {
         1
     );
     assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(bob), 0);
+}
+
+/// Block production fails a transaction that is stopped at its own time limit, and records the
+/// failure, on a compiled engine too. Those engines notice the limit by counting ticks, and the
+/// result must not depend on where in a tick the transaction started.
+#[test]
+fn a_transaction_stopped_at_its_own_limit_in_production_fails_on_a_compiled_engine() {
+    // On the small stack of a test thread the engine would fall back to the interpreter.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(produce_looping_transactions_on_winch)
+        .expect("spawn")
+        .join()
+        .expect("the test thread finishes");
+}
+
+fn produce_looping_transactions_on_winch() {
+    const LOOPING: u32 = 8;
+    let mut cluster = TestCluster::with_tier(ExecutionTier::Winch);
+    let alice = n("alice");
+    cluster
+        .local_ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_account_max_failures: LOOPING + 1,
+            subjective_account_max_failures_window_size: 10,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+    // Compile the contract first, with the harness's generous limit.
+    let warm_up = cluster.make_trx(alice, n("ok"), Some(&cluster.alice_sk), 0, 1);
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&warm_up, None, &TestCluster::api_opts())
+        .expect("the contract runs");
+
+    // A stopped transaction ends on a tick, so one that follows it directly starts with the ticks.
+    // The short transaction in between makes each looping one start at another point in a tick.
+    let candidates = (1..=LOOPING)
+        .flat_map(|nonce| [(n("ok"), nonce), (n("spin"), nonce)])
+        .map(|(action, nonce)| cluster.make_trx(alice, action, Some(&cluster.alice_sk), nonce, 1))
+        .collect();
+    let produced = cluster
+        .local_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(cluster.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("proda")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: candidates,
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: Some(50_000),
+                production_deadline: None,
+            },
+            &cluster.producer_signer,
+            None,
+        )
+        .expect("produce_block succeeds");
+
+    assert_eq!(cluster.local_ctrl.wasm_cache_stats().stack_fallbacks, 0);
+    // On a busy machine a short transaction can run out of time as well, so these are not exact.
+    assert!(produced.rejected_transactions.len() >= LOOPING as usize);
+    for rejected in &produced.rejected_transactions {
+        assert!(rejected.permanent, "deferred: {}", rejected.reason);
+    }
+    let failures = cluster
+        .local_ctrl
+        .subjective_billing_snapshot(Some(alice))
+        .account
+        .map_or(0, |account| account.failures_in_window);
+    assert!(failures >= LOOPING, "{failures} failures recorded");
 }

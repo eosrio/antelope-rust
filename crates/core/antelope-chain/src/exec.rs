@@ -108,6 +108,10 @@ use crate::native::{
 use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
 };
+use crate::priority_lane::{
+    CandidateOrder, LaneAttemptEnd, LaneRefusal, PriorityLane, PriorityLaneMeter,
+    PriorityLaneOutcome, lane_attempt_was_own_doing,
+};
 use crate::query::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
     ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
@@ -1867,6 +1871,9 @@ pub struct ProducedBlockOutcome {
     pub included_trx_ids: Vec<Checksum256>,
     /// Candidate mempool transactions skipped during production, tagged permanent vs. transient.
     pub rejected_transactions: Vec<RejectedMempoolTransaction>,
+    /// What the producer's priority lane did, when the block was produced with one
+    /// ([`SavannaChainController::produce_block_with_priority_lane`]).
+    pub priority_lane: Option<PriorityLaneOutcome>,
 }
 
 /// Reversible controller metadata checkpoint pushed for each reversible block so
@@ -4246,6 +4253,25 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         query_table_rows_raw(&self.state, req)
     }
 
+    /// Reads `(code, scope, table)` at the current state when it holds at most `max_rows` rows
+    /// of exactly `row_len` bytes ([`crate::query::read_fixed_size_rows`]). A storage read
+    /// failure is a [`ChainError::LocalFault`].
+    pub fn read_fixed_size_rows(
+        &self,
+        code: Name,
+        scope: u64,
+        table: Name,
+        row_len: usize,
+        max_rows: usize,
+    ) -> Result<crate::query::FixedSizeRows, ChainError> {
+        crate::query::read_fixed_size_rows(&self.state, code, scope, table, row_len, max_rows)
+            .map_err(|err| ChainError::LocalFault {
+                block_num: self.header_state.block_num(),
+                component: "fixed_size_table_read".to_owned(),
+                reason: format!("failed reading {code}/{scope}/{table}: {err}"),
+            })
+    }
+
     /// Budget-bounded variant of [`Self::get_table_rows_raw`] (`PRR-045`).
     pub fn get_table_rows_raw_budgeted(
         &self,
@@ -6242,6 +6268,75 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
+        self.produce_block_inner(
+            req,
+            pq_qc,
+            pq_qc_proof,
+            pre_recovered_txs,
+            candidate_lanes,
+            None,
+            signer,
+            sink,
+        )
+    }
+
+    /// [`Self::produce_block_with_pre_recovered_and_lanes`] with a producer priority lane: the
+    /// first `priority_lane.len` candidates run first, within the lane's CPU and NET shares and
+    /// under its per-transaction CPU cap. A lane candidate the lane cannot take, or whose lane
+    /// attempt is stopped or fails, is undone and goes back among the FIFO candidates at its
+    /// arrival rank, with every later lane candidate of its accounts; the FIFO part of the block
+    /// runs it there and alone decides whether it fails. A failed or capped attempt is charged
+    /// to its accounts' subjective CPU and reported in
+    /// [`PriorityLaneOutcome::stopped_trx_ids`]. Local production policy only: the produced
+    /// block validates like any other.
+    ///
+    /// `priority_lane.arrival` must hold one rank per candidate, and `priority_lane.len` must
+    /// not exceed the candidate count.
+    pub fn produce_block_with_priority_lane(
+        &mut self,
+        req: ProduceBlockRequest,
+        pre_recovered_txs: &[PreRecoveredTx],
+        candidate_lanes: &[SubjectiveBillingLane],
+        priority_lane: &PriorityLane,
+        signer: &dyn BlockSigner,
+        sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<ProducedBlockOutcome, ChainError> {
+        let candidates = req.candidate_transactions.len();
+        if priority_lane.arrival.len() != candidates || priority_lane.len > candidates {
+            return Err(ChainError::LocalFault {
+                block_num: self.header_state.block_num().saturating_add(1),
+                component: "priority_lane".to_owned(),
+                reason: format!(
+                    "lane of {} with {} arrival ranks for {candidates} candidates",
+                    priority_lane.len,
+                    priority_lane.arrival.len()
+                ),
+            });
+        }
+        self.produce_block_inner(
+            req,
+            None,
+            None,
+            pre_recovered_txs,
+            candidate_lanes,
+            Some(priority_lane),
+            signer,
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn produce_block_inner(
+        &mut self,
+        req: ProduceBlockRequest,
+        pq_qc: Option<PqQc>,
+        pq_qc_proof: Option<&VerifiedPqQcProof>,
+        pre_recovered_txs: &[PreRecoveredTx],
+        candidate_lanes: &[SubjectiveBillingLane],
+        priority_lane: Option<&PriorityLane>,
+        signer: &dyn BlockSigner,
+        sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<ProducedBlockOutcome, ChainError> {
         self.abort_pending_speculative_block()?;
         let block_t0 = Instant::now();
         let wasm_before = self.wasm_cache.stats();
@@ -6583,6 +6678,30 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             Vec::with_capacity(req.candidate_transactions.len());
         let mut block_included_pending_us: BTreeMap<Name, u64> = BTreeMap::new();
         let mut rejected_transactions: Vec<RejectedMempoolTransaction> = Vec::new();
+        let remaining_wall_us = req.production_deadline.map(|cutoff| {
+            u64::try_from(cutoff.saturating_duration_since(Instant::now()).as_micros())
+                .unwrap_or(u64::MAX)
+        });
+        let mut lane_meter = priority_lane.map(|lane| {
+            PriorityLaneMeter::new(
+                lane,
+                block_cpu_budget_us,
+                cfg.max_block_net_usage,
+                remaining_wall_us,
+            )
+        });
+        let mut order = CandidateOrder::new(
+            req.candidate_transactions.len(),
+            priority_lane.map_or(0, |lane| lane.len),
+            priority_lane.map_or(&[], |lane| lane.arrival.as_slice()),
+        );
+        // Undone lane attempts that were their transactions' own doing. Charged once the block
+        // has run every candidate, so a charge never shrinks the CPU the same transaction gets
+        // when FIFO runs it again in this block.
+        let mut lane_attempt_charges: Vec<LaneAttemptCharge> = Vec::new();
+        // A lane candidate sent back to FIFO is tried again later in this block.
+        let mut candidates: Vec<Option<PackedTransaction>> =
+            req.candidate_transactions.into_iter().map(Some).collect();
 
         let spec_mask = spec_key_types_mask(&self.spec);
         let pre_by_digest: HashMap<Checksum256, usize> = if pre_recovered_txs.is_empty() {
@@ -6597,7 +6716,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             map
         };
 
-        for (tx_idx, packed) in req.candidate_transactions.into_iter().enumerate() {
+        while let Some((tx_idx, in_lane)) = order.next_candidate() {
+            let Some(packed) = candidates.get_mut(tx_idx).and_then(Option::take) else {
+                continue;
+            };
             let pre_digest = if pre_recovered_txs.is_empty() {
                 None
             } else {
@@ -6689,6 +6811,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 });
                 continue;
             }
+            // Producer priority lane: a lane candidate the lane cannot take goes back to FIFO
+            // at its arrival position, with every later lane candidate of its accounts.
+            let lane = lane_meter.as_mut().filter(|_| in_lane);
+            let lane_authorizers = lane.as_ref().map(|_| trx.authorizers());
+            if let (Some(meter), Some(authorizers)) = (lane, lane_authorizers.as_deref())
+                && let Some(refusal) = meter.refusal(authorizers, initial_net)
+            {
+                let never_again = (refusal == LaneRefusal::Never).then_some(trx_id);
+                meter.record_demoted(authorizers, 0, never_again);
+                order.demote(tx_idx);
+                candidates[tx_idx] = Some(packed);
+                continue;
+            }
 
             let tx_lane = candidate_lanes
                 .get(tx_idx)
@@ -6722,7 +6857,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
             let tx_t0 = Instant::now();
             let mut tx_session = blk.begin_transaction()?;
-            let remaining_block_cpu = block_cpu_budget_us.saturating_sub(used_cpu_us);
+            let block_cpu_left_us = block_cpu_budget_us.saturating_sub(used_cpu_us);
+            // The lane cap is a limit of the block, not of the transaction: running past it
+            // stops the attempt like running out of block CPU, never fails it. `Some` when the
+            // cap is what limits this lane attempt.
+            let lane_cap_us = lane_meter
+                .as_ref()
+                .filter(|_| in_lane)
+                .map(PriorityLaneMeter::max_trx_cpu_us)
+                .filter(|&cap_us| cap_us < block_cpu_left_us);
+            let remaining_block_cpu = lane_cap_us.unwrap_or(block_cpu_left_us);
             match execute_packed_input_transaction_producing(
                 &mut tx_session,
                 &mut self.wasm_cache,
@@ -6751,6 +6895,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     block_proposals.merge_from(proposals);
                     used_cpu_us =
                         used_cpu_us.saturating_add(u64::from(receipt_header.cpu_usage_us));
+                    if in_lane && let Some(meter) = lane_meter.as_mut() {
+                        meter.record_included(
+                            u64::from(receipt_header.cpu_usage_us),
+                            u64::from(receipt_header.net_usage_words.0).saturating_mul(8),
+                        );
+                    }
                     total_actions_executed =
                         total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                     block_action_receipt_digests.extend(digests.savanna);
@@ -6778,6 +6928,35 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     if let TxExecError::LocalFault(err) = failure.err {
                         return Err(err);
                     }
+                    let prod_deadline_hit = req
+                        .production_deadline
+                        .is_some_and(|cutoff| Instant::now() >= cutoff);
+                    if let (Some(meter), Some(authorizers)) = (
+                        lane_meter.as_mut().filter(|_| in_lane),
+                        lane_authorizers.as_deref(),
+                    ) {
+                        // A lane attempt never ends a transaction: it is undone and goes back
+                        // to FIFO at its arrival rank, and FIFO decides whether it fails. It may
+                        // have failed only because it ran ahead of an earlier FIFO transaction
+                        // it depends on.
+                        let attempt_us = failure.elapsed_us.max(u64::from(failure.min_cpu_us));
+                        let end = classify_lane_attempt_end(&failure.err);
+                        // Its own doing: charged to its accounts, never lifted again.
+                        let own_doing =
+                            lane_attempt_was_own_doing(end, lane_cap_us, prod_deadline_hit);
+                        if own_doing {
+                            lane_attempt_charges.push(LaneAttemptCharge {
+                                origin: tx_lane,
+                                accounts: billed_accounts,
+                                attempt_us,
+                                authorization_verified: failure.authorization_verified,
+                            });
+                        }
+                        meter.record_demoted(authorizers, attempt_us, own_doing.then_some(trx_id));
+                        order.demote(tx_idx);
+                        candidates[tx_idx] = Some(packed);
+                        continue;
+                    }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
                         TxExecError::TransientBudget(e) | TxExecError::SpeculativeBlockFull(e) => {
@@ -6786,9 +6965,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
                         TxExecError::LocalFault(_) => unreachable!("handled above"),
                     };
-                    let prod_deadline_hit = req
-                        .production_deadline
-                        .is_some_and(|cutoff| Instant::now() >= cutoff);
                     // SB-08 + Spring parity: charge subjective failure CPU and increment failure
                     // count ONLY on genuine permanent transaction errors with
                     // `authorization_verified == true` (NEVER on transient budget deferrals,
@@ -6824,6 +7000,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     });
                 }
             }
+        }
+        for charge in lane_attempt_charges {
+            self.subjective_billing.record_priority_lane_attempt(
+                charge.origin,
+                &charge.accounts,
+                charge.attempt_us,
+                pending_block_time_us,
+                block_num,
+                charge.authorization_verified,
+            );
         }
 
         // 8. Finalize pending account limits (PRR-002), sync elastic block parameters (PRR-018),
@@ -7176,6 +7362,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             },
             included_trx_ids,
             rejected_transactions,
+            priority_lane: lane_meter.map(PriorityLaneMeter::finish),
         })
     }
 }
@@ -8464,6 +8651,28 @@ fn format_deadline_chain_error(
     }
 }
 
+/// Names the transaction's own limit that `own_budget_us` came from, for a deadline that was
+/// armed without recording one.
+fn own_budget_limit(
+    own_budget_us: u64,
+    subjective_cpu_cap_us: Option<u64>,
+    greylist_cpu_cap_us: Option<u64>,
+) -> DeadlineLimit {
+    let reason = if subjective_cpu_cap_us == Some(own_budget_us) {
+        TxCpuLimitReason::AccountCpuLimit
+    } else if let Some(limit_us) = greylist_cpu_cap_us.filter(|cap| *cap <= own_budget_us) {
+        // Kept without its leeway, so never above the budget it set.
+        return DeadlineLimit::GreylistCpuUsageExceeded { limit_us };
+    } else {
+        TxCpuLimitReason::NodeConfiguredMaxTransactionTime
+    };
+    DeadlineLimit::TxCpuUsageExceeded {
+        reason,
+        limit_us: own_budget_us,
+        subjective_cpu_us: None,
+    }
+}
+
 fn classify_deadline_err(
     billing_mode: &TxCpuBillingMode<'_>,
     tx_deadline: &TxDeadline,
@@ -8473,7 +8682,6 @@ fn classify_deadline_err(
     let due_to_greylist = tx_deadline.cpu_limit_due_to_greylist;
     if let TxCpuBillingMode::Producing {
         tx_start,
-        tx_self_cap_us,
         own_budget_us,
         greylist_cpu_cap_us,
         subjective_cpu_cap_us,
@@ -8486,7 +8694,7 @@ fn classify_deadline_err(
         // or the CPU left in the block. The transaction is deferred however late it was
         // stopped. Spring reports the limit its timer was armed from in the same way
         // (`deadline_exception_code`), and on a tie the transaction's own limit wins.
-        if tx_deadline.node_cutoff_binds(*tx_start, *own_budget_us) {
+        if tx_deadline.node_cutoff_binds(*tx_start, (*own_budget_us).min(*remaining_block_cpu_us)) {
             return TxExecError::TransientBudget(format_deadline_chain_error(
                 DeadlineLimit::DeadlineException {
                     limit_us: tx_deadline.hard_cap_limit_us(),
@@ -8510,78 +8718,19 @@ fn classify_deadline_err(
                 due_to_greylist,
             ));
         }
-        if elapsed_us >= *tx_self_cap_us {
-            let limit = match tx_deadline.armed_limit {
-                Some(l)
-                    if !matches!(
-                        l,
-                        DeadlineLimit::DeadlineException { .. }
-                            | DeadlineLimit::BlockCpuUsageExceeded { .. }
-                    ) =>
-                {
-                    l
-                }
-                _ => DeadlineLimit::TxCpuUsageExceeded {
-                    reason: TxCpuLimitReason::NodeConfiguredMaxTransactionTime,
-                    limit_us: *tx_self_cap_us,
-                    subjective_cpu_us: None,
-                },
-            };
-            return TxExecError::Permanent(format_deadline_chain_error(
-                limit,
-                block_num,
-                tx_deadline.trx_id,
-                elapsed_us,
-                &reason,
-                due_to_greylist,
-            ));
-        }
-        if let Some(sub_cap) = *subjective_cpu_cap_us
-            && elapsed_us >= sub_cap
-        {
-            let limit = match tx_deadline.armed_limit {
-                Some(l @ DeadlineLimit::TxCpuUsageExceeded { .. }) => l,
-                _ => DeadlineLimit::TxCpuUsageExceeded {
-                    reason: TxCpuLimitReason::AccountCpuLimit,
-                    limit_us: sub_cap,
-                    subjective_cpu_us: None,
-                },
-            };
-            return TxExecError::Permanent(format_deadline_chain_error(
-                limit,
-                block_num,
-                tx_deadline.trx_id,
-                elapsed_us,
-                &reason,
-                due_to_greylist,
-            ));
-        }
-        if let Some(gl_cap) = *greylist_cpu_cap_us
-            && elapsed_us >= gl_cap
-        {
-            let limit = match tx_deadline.armed_limit {
-                Some(
-                    l @ (DeadlineLimit::LeewayDeadlineExceeded { .. }
-                    | DeadlineLimit::GreylistCpuUsageExceeded { .. }),
-                ) => l,
-                _ => DeadlineLimit::GreylistCpuUsageExceeded { limit_us: gl_cap },
-            };
-            return TxExecError::Permanent(format_deadline_chain_error(
-                limit,
-                block_num,
-                tx_deadline.trx_id,
-                elapsed_us,
-                &reason,
-                due_to_greylist,
-            ));
-        }
-        let fallback_limit = tx_deadline
-            .armed_limit
-            .unwrap_or(DeadlineLimit::DeadlineException {
-                limit_us: tx_deadline.hard_cap_limit_us(),
-            });
-        return TxExecError::TransientBudget(format_deadline_chain_error(
-            fallback_limit,
+        // Neither limit of the block binds, so the deadline was armed from the transaction's own
+        // budget and the transaction failed at it. The clock is not asked, so this does not rest on
+        // how exactly an engine keeps the deadline.
+        let limit = match tx_deadline.armed_limit {
+            Some(
+                own @ (DeadlineLimit::TxCpuUsageExceeded { .. }
+                | DeadlineLimit::GreylistCpuUsageExceeded { .. }
+                | DeadlineLimit::LeewayDeadlineExceeded { .. }),
+            ) => own,
+            _ => own_budget_limit(*own_budget_us, *subjective_cpu_cap_us, *greylist_cpu_cap_us),
+        };
+        return TxExecError::Permanent(format_deadline_chain_error(
+            limit,
             block_num,
             tx_deadline.trx_id,
             elapsed_us,
@@ -9277,6 +9426,32 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     Ok((out, access_record))
 }
 
+/// Maps an undone priority-lane execution error to [`LaneAttemptEnd`] so
+/// [`lane_attempt_was_own_doing`] classifies cap stops by the armed limit / error kind rather
+/// than wall-clock `attempt_us >= cap_us`.
+fn classify_lane_attempt_end(err: &TxExecError) -> LaneAttemptEnd {
+    match err {
+        TxExecError::Permanent(_) => LaneAttemptEnd::Failed,
+        TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded { .. }) => {
+            LaneAttemptEnd::BlockCpuExceeded
+        }
+        TxExecError::TransientBudget(_) => LaneAttemptEnd::TransientOther,
+        TxExecError::SpeculativeBlockFull(_) | TxExecError::NonDeterministic(_) => {
+            LaneAttemptEnd::Other
+        }
+        TxExecError::LocalFault(_) => unreachable!("LocalFault is returned before lane handling"),
+    }
+}
+
+/// An undone producer priority lane attempt to charge to its accounts' subjective CPU once the
+/// block has run every candidate.
+struct LaneAttemptCharge {
+    origin: SubjectiveBillingLane,
+    accounts: Vec<Name>,
+    attempt_us: u64,
+    authorization_verified: bool,
+}
+
 /// Failure outcome surfaced from [`execute_packed_input_transaction_producing`] carrying the
 /// SB-08 `authorization_verified` gate so local production NEVER bills subjective failure CPU or
 /// increments failure counters for unauthenticated transactions.
@@ -9585,7 +9760,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     }
     if initial_cpu > remaining_block_cpu_us {
         return Err(make_fail(
-            TxExecError::TransientBudget(ChainError::ValidationFailed {
+            TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded {
                 block_num: env.block_num,
                 reason: format!(
                     "transaction {trx_id} exceeds remaining block CPU budget ({initial_cpu}us > {remaining_block_cpu_us}us)"
@@ -10337,12 +10512,14 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                 ));
             }
             if billed_us > remaining_block_cpu_us {
-                return Err(TxExecError::TransientBudget(ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "transaction {trx_id} exceeded remaining block CPU budget ({billed_us}us > {remaining_block_cpu_us}us)"
-                    ),
-                }));
+                return Err(TxExecError::TransientBudget(
+                    ChainError::BlockCpuUsageExceeded {
+                        block_num: env.block_num,
+                        reason: format!(
+                            "transaction {trx_id} exceeded remaining block CPU budget ({billed_us}us > {remaining_block_cpu_us}us)"
+                        ),
+                    },
+                ));
             }
             if production_deadline.is_some_and(|cutoff| Instant::now() >= cutoff) {
                 return Err(TxExecError::TransientBudget(ChainError::ValidationFailed {
@@ -11833,6 +12010,171 @@ mod tests {
             &producing(10_000, Some(10_000), 1_000_000, None),
             &deadline
         )));
+    }
+
+    /// The classification does not rest on how exactly an engine keeps the deadline. Every case
+    /// here classifies the stop with almost none of the budget used: a limit of the transaction's
+    /// own still fails it, a limit of the block still defers it.
+    #[test]
+    fn block_production_classifies_an_early_stop_by_the_limit_that_was_armed() {
+        const BUDGET_US: u64 = 60_000_000;
+        const MORE_US: u64 = 2 * BUDGET_US;
+        let tx_start = Instant::now();
+        let stop = |tx_self_cap_us, subjective, greylist, remaining_block_cpu_us, armed| {
+            let mode = TxCpuBillingMode::Producing {
+                tx_start,
+                min_cpu_us: 100,
+                tx_self_cap_us,
+                own_budget_us: BUDGET_US,
+                greylist_cpu_cap_us: greylist,
+                subjective_cpu_cap_us: subjective,
+                remaining_block_cpu_us,
+                production_deadline: None,
+            };
+            let deadline = TxDeadline::from_budget_with_cancel_and_limit(
+                tx_start, BUDGET_US, None, None, armed,
+            );
+            classify_deadline_err(&mode, &deadline, 7, "DeadlineExceeded".into())
+        };
+        let tx_cpu = |reason| {
+            Some(DeadlineLimit::TxCpuUsageExceeded {
+                reason,
+                limit_us: BUDGET_US,
+                subjective_cpu_us: None,
+            })
+        };
+        let leeway = Some(DeadlineLimit::LeewayDeadlineExceeded {
+            limit_us: BUDGET_US,
+        });
+        let node_max = tx_cpu(TxCpuLimitReason::NodeConfiguredMaxTransactionTime);
+        let account = tx_cpu(TxCpuLimitReason::AccountCpuLimit);
+
+        // The transaction's own cap, with and without a record of what armed the deadline.
+        for armed in [node_max, None] {
+            assert!(matches!(
+                stop(BUDGET_US, None, None, MORE_US, armed),
+                TxExecError::Permanent(ChainError::TxCpuUsageExceeded { .. })
+            ));
+        }
+        // The account's CPU limit with its leeway.
+        assert!(matches!(
+            stop(BUDGET_US, None, None, MORE_US, leeway),
+            TxExecError::Permanent(ChainError::LeewayDeadlineExceeded { .. })
+        ));
+        // The subjective cap.
+        for armed in [account, None] {
+            let TxExecError::Permanent(ChainError::TxCpuUsageExceeded { reason, .. }) =
+                stop(MORE_US, Some(BUDGET_US), None, MORE_US, armed)
+            else {
+                panic!("a stop at the subjective cap fails the transaction");
+            };
+            assert!(reason.contains("account cpu limit"), "{reason}");
+        }
+        // The greylist cap, which is kept without the leeway that the budget includes.
+        let greylist = Some(BUDGET_US - 5_000);
+        assert!(matches!(
+            stop(MORE_US, None, greylist, MORE_US, leeway),
+            TxExecError::Permanent(ChainError::LeewayDeadlineExceeded { .. })
+        ));
+        assert!(matches!(
+            stop(MORE_US, None, greylist, MORE_US, None),
+            TxExecError::Permanent(ChainError::GreylistCpuUsageExceeded { .. })
+        ));
+        // The CPU left in the block.
+        let left_us = BUDGET_US / 2;
+        let block = Some(DeadlineLimit::BlockCpuUsageExceeded { limit_us: left_us });
+        assert!(matches!(
+            stop(BUDGET_US, None, None, left_us, block),
+            TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn lane_attempt_classification_uses_armed_limit_error_kind() {
+        let own_doing = |err: TxExecError, lane_cap_us: Option<u64>, prod_deadline_hit: bool| {
+            lane_attempt_was_own_doing(
+                classify_lane_attempt_end(&err),
+                lane_cap_us,
+                prod_deadline_hit,
+            )
+        };
+        let tx_cpu_err = TxExecError::Permanent(ChainError::TxCpuUsageExceeded {
+            block_num: 7,
+            reason: "own cap".into(),
+        });
+        let contract_err = TxExecError::Permanent(ChainError::ValidationFailed {
+            block_num: 7,
+            reason: "assertion failed".into(),
+        });
+        let block_cpu_err = || {
+            TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded {
+                block_num: 7,
+                reason: "not enough time left in block".into(),
+            })
+        };
+        let deadline_err = || {
+            TxExecError::TransientBudget(ChainError::DeadlineExceeded {
+                block_num: 7,
+                reason: "compile wait or production deadline".into(),
+            })
+        };
+        let block_net_err = TxExecError::TransientBudget(ChainError::ValidationFailed {
+            block_num: 7,
+            reason: "block NET budget exhausted".into(),
+        });
+        let spec_full_err = TxExecError::SpeculativeBlockFull(ChainError::BlockCpuUsageExceeded {
+            block_num: 7,
+            reason: "speculative block full".into(),
+        });
+        let non_det_err = TxExecError::NonDeterministic(ChainError::ValidationFailed {
+            block_num: 7,
+            reason: "engine fault".into(),
+        });
+
+        // Permanent errors (contract failure or tx's own armed CPU limit) -> own doing.
+        assert!(own_doing(tx_cpu_err, Some(5_000), false));
+        assert!(own_doing(contract_err, None, false));
+        // BlockCpuUsageExceeded with lane_cap_us = Some -> own doing (even if elapsed < cap_us).
+        assert!(own_doing(block_cpu_err(), Some(5_000), false));
+        // BlockCpuUsageExceeded with lane_cap_us = None (remaining block CPU bound) -> not own doing.
+        assert!(!own_doing(block_cpu_err(), None, false));
+        // Production deadline hit overrides everything.
+        assert!(!own_doing(block_cpu_err(), Some(5_000), true));
+        // DeadlineExceeded (compile wait / compiler busy / production deadline) -> not own doing.
+        assert!(!own_doing(deadline_err(), Some(5_000), false));
+        assert!(!own_doing(deadline_err(), None, false));
+        // ValidationFailed (block NET / deadline) / SpeculativeBlockFull / NonDeterministic -> not own doing.
+        assert!(!own_doing(block_net_err, Some(5_000), false));
+        assert!(!own_doing(spec_full_err, Some(5_000), false));
+        assert!(!own_doing(non_det_err, Some(5_000), false));
+
+        // When production_deadline is later than lane_cap_us (remaining_block_cpu_us) but earlier
+        // than own_budget_us, classify_deadline_err must still report BlockCpuUsageExceeded.
+        let tx_start = Instant::now();
+        let cutoff = Some(tx_start + Duration::from_micros(20_000));
+        let mode = TxCpuBillingMode::Producing {
+            tx_start,
+            min_cpu_us: 100,
+            tx_self_cap_us: 30_000,
+            own_budget_us: 30_000,
+            greylist_cpu_cap_us: None,
+            subjective_cpu_cap_us: None,
+            remaining_block_cpu_us: 5_000,
+            production_deadline: cutoff,
+        };
+        let deadline = TxDeadline::from_budget_with_cancel_and_limit(
+            tx_start,
+            5_000,
+            cutoff,
+            None,
+            Some(DeadlineLimit::BlockCpuUsageExceeded { limit_us: 5_000 }),
+        );
+        let classified = classify_deadline_err(&mode, &deadline, 7, "DeadlineExceeded".into());
+        assert!(matches!(
+            classified,
+            TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded { .. })
+        ));
+        assert!(own_doing(classified, Some(5_000), false));
     }
 
     #[test]

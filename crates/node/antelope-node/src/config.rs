@@ -22,8 +22,9 @@ use antelope_chain::{
     DEFAULT_DISABLE_SUBJECTIVE_P2P_BILLING, DEFAULT_GREYLIST_LIMIT,
     DEFAULT_SUBJECTIVE_ACCOUNT_DECAY_TIME_MINUTES, DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES,
     DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES_WINDOW_SIZE, DEFAULT_SUBJECTIVE_CPU_LEEWAY_US,
-    ExecutionTier, ResourceGreylist, SubjectiveBillingConfig, TransactionFilterLists,
-    parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
+    ExecutionTier, PriorityLaneLimits, ResourceGreylist, SubjectiveBillingConfig,
+    TransactionFilterLists, parse_action_blacklist_entry, parse_filter_name,
+    parse_filter_public_key,
 };
 #[cfg(test)]
 use antelope_primitives::ChainSpec;
@@ -57,6 +58,11 @@ use crate::p2p_server::IpCidr;
 pub use crate::page_cache::{
     DEFAULT_EVICT_SEALED_PAGE_CACHE, DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES,
     DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, MIN_KEEP_RECENT_PAGE_CACHE_BYTES, SealedPageCachePolicy,
+};
+use crate::priority_lane::{
+    DEFAULT_PRIORITY_CPU_SHARE_PCT, DEFAULT_PRIORITY_MAX_RULES, DEFAULT_PRIORITY_MAX_TRX_CPU_US,
+    DEFAULT_PRIORITY_MAX_TRXS_PER_ACCOUNT, DEFAULT_PRIORITY_NET_SHARE_PCT, MAX_PRIORITY_MAX_RULES,
+    PriorityLaneConfig,
 };
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
@@ -1526,6 +1532,63 @@ pub struct SnapshotsConfigSection {
     pub interval_blocks: Option<u64>,
 }
 
+/// `[producer.priority_lane]`: opt-in producer priority lane, Phase 1 (`docs/priority-lane.md`).
+/// The section's presence turns the lane on; `contract` is then required.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PriorityLaneConfigSection {
+    /// Account whose `priorules` table (scope = the account) holds the rules.
+    pub contract: Option<String>,
+    /// Most rows the table may hold (`1..=1000`, default `256`); a larger table is ignored.
+    pub max_rules: Option<u32>,
+    /// Share of each block's CPU budget the lane may take, in percent (`1..=50`, default `25`).
+    pub cpu_share_pct: Option<u8>,
+    /// Share of each block's NET limit the lane may take, in percent (`1..=50`, default `25`).
+    pub net_share_pct: Option<u8>,
+    /// CPU cap of one lane transaction in microseconds (`>= 500`, default `5000`). An attempt
+    /// that runs into it is undone, charged to its accounts and goes back to FIFO.
+    pub max_trx_cpu_us: Option<u64>,
+    /// Lane transactions one account may have in one block (`>= 1`, default `16`).
+    pub max_trxs_per_account: Option<u32>,
+}
+
+impl PriorityLaneConfigSection {
+    /// Validates the section into the runtime configuration.
+    pub fn resolve(&self) -> Result<PriorityLaneConfig> {
+        let raw_contract = self
+            .contract
+            .as_deref()
+            .context("[producer.priority_lane].contract is required")?;
+        let contract = parse_filter_name("priority_lane.contract", raw_contract)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let max_rules = self.max_rules.unwrap_or(DEFAULT_PRIORITY_MAX_RULES);
+        anyhow::ensure!(
+            (1..=MAX_PRIORITY_MAX_RULES).contains(&max_rules),
+            "[producer.priority_lane].max_rules ({max_rules}) must be in 1..={MAX_PRIORITY_MAX_RULES}"
+        );
+        let max_trxs_per_account = self
+            .max_trxs_per_account
+            .unwrap_or(DEFAULT_PRIORITY_MAX_TRXS_PER_ACCOUNT);
+        anyhow::ensure!(
+            max_trxs_per_account >= 1,
+            "[producer.priority_lane].max_trxs_per_account must be >= 1"
+        );
+        let limits = PriorityLaneLimits::new(
+            self.cpu_share_pct.unwrap_or(DEFAULT_PRIORITY_CPU_SHARE_PCT),
+            self.net_share_pct.unwrap_or(DEFAULT_PRIORITY_NET_SHARE_PCT),
+            self.max_trx_cpu_us
+                .unwrap_or(DEFAULT_PRIORITY_MAX_TRX_CPU_US),
+        )
+        .map_err(|e| anyhow::anyhow!("[producer.priority_lane]: {e}"))?;
+        Ok(PriorityLaneConfig {
+            contract,
+            max_rules,
+            max_trxs_per_account,
+            limits,
+        })
+    }
+}
+
 /// `[producer]` section of an `antelope-node` TOML configuration file.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1605,6 +1668,8 @@ pub struct ProducerConfigSection {
     pub subjective_account_max_failures_window_size: Option<u32>,
     /// Spring `subjective-account-decay-time-minutes` (`>= 1`, default `1440`).
     pub subjective_account_decay_time_minutes: Option<u32>,
+    /// Opt-in producer priority lane (`[producer.priority_lane]`).
+    pub priority_lane: Option<PriorityLaneConfigSection>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -1675,6 +1740,7 @@ impl fmt::Debug for ProducerConfigSection {
                 "subjective_account_decay_time_minutes",
                 &self.subjective_account_decay_time_minutes,
             )
+            .field("priority_lane", &self.priority_lane)
             .finish()
     }
 }
@@ -2161,6 +2227,8 @@ pub struct ResolvedRunOptions {
     pub produce_time_offset_us: i32,
     pub last_block_time_offset_us: i32,
     pub max_reversible_blocks: u32,
+    /// Opt-in producer priority lane (`[producer.priority_lane]`).
+    pub priority_lane: Option<PriorityLaneConfig>,
     pub reversible_wal_dir: Option<PathBuf>,
     pub reversible_max_in_memory_blocks: u32,
     pub reversible_max_resident_bytes: u64,
@@ -2407,6 +2475,7 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field("priority_lane", &self.priority_lane)
             .field("reversible_wal_dir", &self.reversible_wal_dir)
             .field(
                 "reversible_max_in_memory_blocks",
@@ -2867,6 +2936,12 @@ pub fn resolve_run_options_with_registry(
         .producer
         .max_reversible_blocks
         .unwrap_or(crate::producer::DEFAULT_MAX_REVERSIBLE_BLOCKS);
+    let priority_lane = cfg
+        .producer
+        .priority_lane
+        .as_ref()
+        .map(PriorityLaneConfigSection::resolve)
+        .transpose()?;
     let ship_max_concurrent_reads = cli
         .ship_max_concurrent_reads
         .or(cfg.ship.max_concurrent_reads)
@@ -3410,6 +3485,7 @@ pub fn resolve_run_options_with_registry(
         produce_time_offset_us,
         last_block_time_offset_us,
         max_reversible_blocks,
+        priority_lane,
         reversible_wal_dir,
         reversible_max_in_memory_blocks,
         reversible_max_resident_bytes,
@@ -4000,6 +4076,79 @@ initial_state = \"partial\"
 "
         );
         assert!(NodeConfigFile::from_toml_str(&bad).is_err());
+    }
+
+    #[test]
+    fn priority_lane_is_off_by_default_and_validated_when_on() {
+        let resolve = |extra: &str| {
+            let toml = format!("[chain]\nspec = \"specs/x.toml\"\n{extra}");
+            resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(&toml)?),
+                RunCliOverrides::default(),
+            )
+        };
+        assert_eq!(resolve("").unwrap().priority_lane, None);
+
+        let lane = resolve("[producer.priority_lane]\ncontract = \"prio.rules\"\n")
+            .unwrap()
+            .priority_lane
+            .expect("section turns the lane on");
+        assert_eq!(lane.contract, Name::from_str("prio.rules").unwrap());
+        assert_eq!(lane.max_rules, DEFAULT_PRIORITY_MAX_RULES);
+        assert_eq!(
+            lane.max_trxs_per_account,
+            DEFAULT_PRIORITY_MAX_TRXS_PER_ACCOUNT
+        );
+        assert_eq!(lane.limits.cpu_share_pct(), DEFAULT_PRIORITY_CPU_SHARE_PCT);
+        assert_eq!(lane.limits.net_share_pct(), DEFAULT_PRIORITY_NET_SHARE_PCT);
+        assert_eq!(
+            lane.limits.max_trx_cpu_us(),
+            DEFAULT_PRIORITY_MAX_TRX_CPU_US
+        );
+
+        let custom = resolve(
+            "[producer.priority_lane]\ncontract = \"prio.rules\"\nmax_rules = 1000\n\
+             cpu_share_pct = 50\nnet_share_pct = 10\nmax_trx_cpu_us = 800\n\
+             max_trxs_per_account = 1\n",
+        )
+        .unwrap()
+        .priority_lane
+        .unwrap();
+        assert_eq!(custom.max_rules, 1_000);
+        assert_eq!(custom.max_trxs_per_account, 1);
+        assert_eq!(custom.limits, PriorityLaneLimits::new(50, 10, 800).unwrap());
+
+        for (extra, needle) in [
+            ("", "contract is required"),
+            ("contract = \"Not.A.Name\"\n", "priority_lane.contract"),
+            ("contract = \"prio.rules\"\nmax_rules = 0\n", "max_rules"),
+            ("contract = \"prio.rules\"\nmax_rules = 1001\n", "max_rules"),
+            (
+                "contract = \"prio.rules\"\ncpu_share_pct = 51\n",
+                "cpu share",
+            ),
+            (
+                "contract = \"prio.rules\"\nnet_share_pct = 0\n",
+                "net share",
+            ),
+            (
+                "contract = \"prio.rules\"\nmax_trx_cpu_us = 499\n",
+                "max_trx_cpu_us 499 must be >= 500",
+            ),
+            (
+                "contract = \"prio.rules\"\nmax_trxs_per_account = 0\n",
+                "max_trxs_per_account",
+            ),
+            (
+                "contract = \"prio.rules\"\nmatch = \"any\"\n",
+                "unknown field",
+            ),
+        ] {
+            let err = resolve(&format!("[producer.priority_lane]\n{extra}"))
+                .expect_err(extra)
+                .to_string();
+            assert!(err.contains(needle), "{extra:?}: {err}");
+        }
     }
 
     #[test]

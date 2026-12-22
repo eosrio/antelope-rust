@@ -282,6 +282,13 @@ pub trait HostBackend {
         self.is_modern_crypto_v1_active()
     }
 
+    /// Returns `true` when `env.p256_verify` is active for the current action (either via
+    /// [`Self::is_modern_crypto_v1_active`] OR via chain-spec genesis `custom_intrinsics`).
+    /// Defaults to [`Self::is_modern_crypto_v1_active`] so other chains remain strictly locked.
+    fn is_p256_verify_active(&self) -> bool {
+        self.is_modern_crypto_v1_active()
+    }
+
     /// Checks whether the transaction wall-clock deadline has been exceeded (`checktime`).
     fn check_deadline(&self) -> Result<(), TrapKind> {
         Ok(())

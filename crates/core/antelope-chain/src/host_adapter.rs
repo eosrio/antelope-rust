@@ -1646,6 +1646,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .any(|name| name == "ed25519_verify")
     }
 
+    fn is_p256_verify_active(&self) -> bool {
+        self.is_modern_crypto_v1_active()
+            || self
+                .tx
+                .custom_intrinsics
+                .iter()
+                .any(|name| name == "p256_verify")
+    }
+
     fn is_rsa_sha256_verify_active(&self) -> bool {
         self.tx
             .custom_intrinsics

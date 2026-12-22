@@ -1275,10 +1275,10 @@ mod tests {
             let wasm = make_contract(&[(name, sig6.clone(), res1.clone())]);
 
             // 1. Legacy Profile (0, 0) strictly REJECTS via `LegacyProfile::validate` and with
-            //    empty `custom_intrinsics`. For `schnorr_bip340_verify` and `p256_verify`, even
-            //    passing them in `custom_intrinsics` under Legacy (0, 0) is rejected; for
-            //    `ed25519_verify`, an explicit ChainSpec `custom_intrinsics` allowlist (e.g.
-            //    Alcor Testnet genesis) enables it under (0, 0) while non-Alcor specs remain locked.
+            //    empty `custom_intrinsics`. `ed25519_verify` and `p256_verify` are enabled under
+            //    (0, 0) by naming each of them in the ChainSpec `custom_intrinsics`, and naming
+            //    one never enables another. `schnorr_bip340_verify` stays rejected even when
+            //    named: ModernCryptoV2 `bip340_verify` replaces it.
             for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
                 assert!(
                     legacy
@@ -1315,10 +1315,29 @@ mod tests {
                     &modern_200,
                     &[name],
                 );
-                if name == "ed25519_verify" {
+                if name == "ed25519_verify" || name == "p256_verify" {
                     assert!(
                         custom_res.is_ok(),
-                        "Legacy (0, 0) with explicit custom_intrinsics=[\"ed25519_verify\"] must accept ed25519_verify in {mode:?}"
+                        "Legacy (0, 0) with explicit custom_intrinsics=[\"{name}\"] must accept {name} in {mode:?}"
+                    );
+                    let other = if name == "p256_verify" {
+                        "ed25519_verify"
+                    } else {
+                        "p256_verify"
+                    };
+                    assert!(
+                        frontend
+                            .validate_for_profile(
+                                ProfileId::LEGACY,
+                                Checksum256::ZERO,
+                                &wasm,
+                                mode,
+                                &cfg,
+                                &modern_200,
+                                &[other],
+                            )
+                            .is_err(),
+                        "Legacy (0, 0) with custom_intrinsics=[\"{other}\"] must still reject {name} in {mode:?}"
                     );
                 } else {
                     assert!(

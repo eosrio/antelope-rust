@@ -13,6 +13,10 @@
 //!   the background ticker cleanly parks on a `Condvar`.
 //! - **Sub-ms precision near short deadlines:** Switches to `Instant`-paced 1 ms stepping
 //!   whenever an active invocation has `<= 25 ms` remaining, bypassing Windows' 15.6 ms timer quantum.
+//! - **Never early:** Ticks only say when to look at the clock. An invocation can start in the
+//!   middle of a tick, and a ticker that slept too long catches up several ticks at once, so a
+//!   tick count can run out before the time has. [`ticks_left`] then gives the invocation the
+//!   ticks it still has, and it is interrupted at the first tick after its deadline.
 //! - **Clean shutdown:** Joins its single background thread on `Drop` (zero leaked threads).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +37,21 @@ const HIGH_PRECISION_WINDOW_US: u64 = 25_000;
 /// before parking on `Condvar`, eliminating per-action `futex_wake` syscalls during bursts.
 const IDLE_GRACE_BEFORE_PARK: Duration = Duration::from_millis(50);
 
+/// Longest budget that is held to the clock. A longer one, such as the year that stands for "no
+/// deadline" in block validation, only gets its tick count and so costs no clock read.
+const LONGEST_CLOCKED_BUDGET_US: u64 = 3_600_000_000;
+
+/// The ticks an invocation that must end at `deadline` still has, or `None` once the deadline
+/// has passed.
+pub(crate) fn ticks_left(deadline: Instant) -> Option<u64> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    if left.is_zero() {
+        return None;
+    }
+    let ticks = left.as_micros().div_ceil(u128::from(EPOCH_TICK_US)).max(1);
+    Some(u64::try_from(ticks).unwrap_or(u64::MAX))
+}
+
 struct SharedDriverState {
     origin: Instant,
     active_count: AtomicUsize,
@@ -48,7 +67,12 @@ struct SharedDriverState {
 impl SharedDriverState {
     #[inline]
     fn now_us(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX - 1)
+        self.at_us(Instant::now())
+    }
+
+    #[inline]
+    fn at_us(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX - 1)
     }
 }
 
@@ -95,17 +119,20 @@ impl EpochDriver {
         }
     }
 
-    /// Registers an active invocation deadline and returns an RAII [`EpochGuard`] plus
-    /// the exact tick budget to pass to `store.set_epoch_deadline(ticks)`.
+    /// Registers an active invocation deadline and returns an RAII [`EpochGuard`], the tick
+    /// budget to pass to `store.set_epoch_deadline(ticks)`, and the time the budget ends, for
+    /// [`ticks_left`] to check when the ticks have run out.
     #[inline]
-    pub(crate) fn arm(&self, deadline_us: u64) -> (EpochGuard<'_>, u64) {
+    pub(crate) fn arm(&self, deadline_us: u64) -> (EpochGuard<'_>, u64, Option<Instant>) {
         let ticks = deadline_us.div_ceil(EPOCH_TICK_US).max(1);
+        let deadline = (deadline_us <= LONGEST_CLOCKED_BUDGET_US)
+            .then(|| Instant::now() + Duration::from_micros(deadline_us));
         let prev = self.state.active_count.fetch_add(1, Ordering::AcqRel);
 
         let mut wake_for_short = false;
         let armed_short = deadline_us <= 100_000;
-        if armed_short {
-            let rel_deadline = self.state.now_us().saturating_add(deadline_us);
+        if armed_short && let Some(deadline) = deadline {
+            let rel_deadline = self.state.at_us(deadline);
             let old = self
                 .state
                 .short_deadline_us
@@ -129,6 +156,7 @@ impl EpochDriver {
                 armed_short,
             },
             ticks,
+            deadline,
         )
     }
 }

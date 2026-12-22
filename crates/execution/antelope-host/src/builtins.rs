@@ -1448,6 +1448,9 @@ pub(crate) fn dispatch_schnorr_bip340_verify<B: HostBackend>(
 }
 
 /// Direct numeric-ID dispatch helper for `env.p256_verify` (zero per-call string matching).
+///
+/// Returns `0` on a valid signature and `-1` otherwise, like `ed25519_verify` and
+/// ModernCryptoV2.
 #[inline]
 pub(crate) fn dispatch_p256_verify<B: HostBackend>(
     args: &[u64],
@@ -1475,7 +1478,7 @@ pub(crate) fn dispatch_p256_verify<B: HostBackend>(
     } else {
         verify_p256_ecdsa(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
     };
-    Ok(Some(u64::from(ok)))
+    Ok(Some(if ok { 0 } else { u64::from((-1i32) as u32) }))
 }
 
 /// Dispatches cross-chain cryptographic verification intrinsics
@@ -1491,9 +1494,12 @@ pub(crate) fn dispatch_p256_verify<B: HostBackend>(
 ///   strict Ed25519 signature and **`-1`** (`u64::from((-1i32) as u32)`) on invalid signature,
 ///   wrong sizes, small-order/non-canonical encodings, or `msg_len > 64 KiB` (never traps on
 ///   oversized messages).
-/// - `schnorr_bip340_verify` / `p256_verify`:
-///   return `1` on valid, `0` on invalid/wrong-length/high-S/off-curve, and trap on OOB pointers
-///   or oversized `schnorr_bip340_verify` message buffer (`> 64 KiB`).
+/// - `p256_verify(digest_ptr, 32, sig_ptr, 64, pub_ptr, 33 | 65) -> i32`: returns **`0`** on a
+///   valid signature (high `s` included, as in RIP-7212) and **`-1`** on an invalid signature,
+///   wrong sizes or an off-curve key; traps on OOB pointers and overlapping spans.
+/// - `schnorr_bip340_verify`:
+///   returns `1` on valid, `0` on invalid/wrong-length/off-curve, and traps on OOB pointers
+///   or an oversized message buffer (`> 64 KiB`).
 #[inline(never)]
 pub fn try_dispatch_modern_crypto<B: HostBackend>(
     symbol: &str,
