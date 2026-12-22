@@ -56,7 +56,6 @@ This release fixes compiled-engine WASM deadline timing and CPU-limit classifica
 
 - Block production now classifies CPU/time stops from the armed limit rather than elapsed wall-clock time, failing (and recording as failed) transactions stopped by a compiled WASM engine at the transaction's own CPU or time limit instead of misreporting them as deferred (`#277`).
 - Compiled WASM engines (Winch, Cranelift, and tiered) no longer stop a transaction before its armed time limit; the epoch callback now checks the monotonic deadline when ticks expire and interrupts at the first 1 ms tick at or after the limit (`#278`).
->>>>>>> origin/main
 
 ## [0.2.0-beta.7] - 2026-12-20
 
