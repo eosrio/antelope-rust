@@ -16,7 +16,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Fixed
 
-- Block production now fails, and records as failed, a transaction that a compiled WASM engine stops at the transaction's own CPU or time limit. The engine's timer can fire slightly before that limit, and such a transaction was reported as deferred, as if the block had run out of time.
+- Block production now fails, and records as failed, a transaction that a compiled WASM engine stops at the transaction's own CPU or time limit. Such a transaction could be reported as deferred, as if the block had run out of time.
+- The compiled WASM engines (Winch, Cranelift and tiered) no longer stop a transaction before its time limit. Their timer counts 1 ms ticks and could fire up to about 2 ms early. They now stop it at the first tick after the limit.
 
 ## [0.2.0-beta.7] - 2026-12-20
 

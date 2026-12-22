@@ -1776,8 +1776,8 @@ fn node_caused_deadline_cancel_and_pending_ledger_cap_do_not_charge_victim() {
 }
 
 /// Block production fails a transaction that is stopped at its own time limit, and records the
-/// failure, on a compiled engine too. Those engines count whole ticks and can stop a transaction
-/// a little before its limit, which is still the transaction's limit and not the block's.
+/// failure, on a compiled engine too. Those engines notice the limit by counting ticks, and the
+/// result must not depend on where in a tick the transaction started.
 #[test]
 fn a_transaction_stopped_at_its_own_limit_in_production_fails_on_a_compiled_engine() {
     // On the small stack of a test thread the engine would fall back to the interpreter.
