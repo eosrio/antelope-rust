@@ -1271,11 +1271,10 @@ fn a_late_block_start_shrinks_the_lane_but_not_fifo() {
     c.peer_applies(&out);
 }
 
-/// On a compiled engine (Winch), epoch interrupts count whole 1 ms ticks and can stop a looping
-/// lane transaction slightly before `max_trx_cpu_us` elapses. Because cap stops are classified by
-/// the armed limit rather than wall-clock `attempt_us >= cap_us`, every looping lane transaction
-/// is still stopped, charged subjective CPU, recorded in `stopped_trx_ids`, and excluded from
-/// lifting on a subsequent block.
+/// On a compiled engine (Winch), every looping lane transaction stopped by `max_trx_cpu_us`
+/// is classified by the armed limit rather than wall-clock `attempt_us >= cap_us`, charged
+/// subjective CPU, recorded in `stopped_trx_ids`, and excluded from lifting on a subsequent
+/// block.
 #[test]
 fn winch_looping_lane_transactions_are_stopped_billed_and_never_lifted_again() {
     // On the small stack of a default test thread Winch would fall back to the interpreter.
