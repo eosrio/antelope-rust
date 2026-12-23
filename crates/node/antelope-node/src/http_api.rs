@@ -15,7 +15,7 @@
 //! worker pool via `tokio::task::spawn_blocking` — **never** on the single-threaded
 //! consensus/state-writer thread.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Deref;
@@ -152,6 +152,9 @@ pub struct HttpApiConfig {
     /// `POST /v1/chain/send_transaction2` (`retry_trx = true`) connections (separate from
     /// [`Self::max_concurrent_requests`] so held retry waiters never starve normal RPCs).
     pub max_retry_waiters: usize,
+    /// Per-canonical-IP concurrency ceiling for asynchronously held
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`) connections (`0` = unlimited).
+    pub max_retry_waiters_per_ip: usize,
     /// Server-side upper bound on `/v1/chain/get_table_rows` `limit` (clamped to [`MAX_TABLE_ROWS_LIMIT`]).
     pub max_table_rows_limit: u32,
     /// Enables `POST /v1/producer/create_snapshot` (`201 Created`). Disabled (`false` -> `403`) by default.
@@ -237,7 +240,8 @@ impl HttpApiConfig {
             request_timeout: Duration::from_millis(DEFAULT_HTTP_REQUEST_TIMEOUT_MS),
             keep_alive_timeout: Duration::from_secs(DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS),
             max_concurrent_requests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
-            max_retry_waiters: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_TRACKED_TRANSACTIONS,
+            max_retry_waiters: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS,
+            max_retry_waiters_per_ip: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP,
             max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
             enable_admin_snapshot_api: false,
             enable_producer_api: false,
@@ -343,6 +347,7 @@ impl fmt::Debug for HttpApiConfig {
             .field("keep_alive_timeout", &self.keep_alive_timeout)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field("max_retry_waiters", &self.max_retry_waiters)
+            .field("max_retry_waiters_per_ip", &self.max_retry_waiters_per_ip)
             .field("max_table_rows_limit", &self.max_table_rows_limit)
             .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
             .field("enable_producer_api", &self.enable_producer_api)
@@ -2251,13 +2256,14 @@ impl HttpApiServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests));
-        let retry_waiter_semaphore = Arc::new(Semaphore::new(config.max_retry_waiters));
+        let retry_waiters =
+            RetryWaiterPool::new(config.max_retry_waiters, config.max_retry_waiters_per_ip);
         let state = SharedServerState::new(ServerState {
             stream_slots: Semaphore::new(config.max_concurrent_requests.min(32)),
             config,
             service,
             semaphore,
-            retry_waiter_semaphore,
+            retry_waiters,
             in_flight: Arc::clone(&in_flight),
             holders: AtomicUsize::new(1),
             released: Notify::new(),
@@ -2334,7 +2340,7 @@ struct ServerState {
     config: HttpApiConfig,
     service: Arc<dyn ChainApiService>,
     semaphore: Arc<Semaphore>,
-    retry_waiter_semaphore: Arc<Semaphore>,
+    retry_waiters: Arc<RetryWaiterPool>,
     in_flight: Arc<AtomicUsize>,
     /// Live [`SharedServerState`] clones, including the accept loop.
     holders: AtomicUsize,
@@ -3339,6 +3345,7 @@ async fn handle_connection(
         // Set once the request times out, so a worker still decoding stops early (PRR-064).
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let worker_shutdown = shutdown_rx.clone();
         let blocking_fut = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _in_flight_guard = in_flight_guard;
@@ -3357,6 +3364,11 @@ async fn handle_connection(
                 &path,
                 &body,
                 &worker_cancel,
+                Some(AsyncRetryContext {
+                    peer_ip: peer_addr.ip(),
+                    pool: &dispatch_state.retry_waiters,
+                    shutdown_rx: &worker_shutdown,
+                }),
             )
         });
 
@@ -3364,62 +3376,77 @@ async fn handle_connection(
             .await
         {
             Ok(Ok(DispatchOutcome::Ready { status, body })) => (status, body, false),
-            Ok(Ok(DispatchOutcome::PendingRetry { path, pending })) => {
+            Ok(Ok(DispatchOutcome::PendingRetry {
+                path,
+                mut pending,
+                _retry_guard,
+            })) => {
                 // Blocking worker, `max_concurrent_requests` permit, and `in_flight_guard`
-                // have already been released. Await confirmation asynchronously under the
-                // dedicated bounded retry-waiter semaphore.
-                if *shutdown_rx.borrow() {
-                    let (status, err) = SpringRpcError::ServiceUnavailable(
-                        "HTTP API server is shutting down".into(),
-                    )
-                    .to_spring_response(&path);
-                    (status, encode_json_bytes(&err), true)
-                } else {
-                    match Arc::clone(&state.retry_waiter_semaphore).try_acquire_owned() {
-                        Ok(_retry_permit) => {
-                            let sleep = tokio::time::sleep(pending.wait_timeout);
-                            tokio::pin!(sleep);
-                            tokio::select! {
-                                res = pending.receiver => match res {
-                                    Ok(Ok(val)) => (202, encode_json_bytes(&val), false),
-                                    Ok(Err(api_err)) => {
-                                        let (st, spring_err) = api_err.to_spring_response(&path);
-                                        (st, encode_json_bytes(&spring_err), false)
-                                    }
-                                    Err(_) => {
-                                        let (st, spring_err) = SpringRpcError::ServiceUnavailable(
-                                            "transaction retry waiter closed before completion".into(),
-                                        )
-                                        .to_spring_response(&path);
-                                        (st, encode_json_bytes(&spring_err), true)
-                                    }
-                                },
-                                _ = &mut sleep => {
-                                    let (st, spring_err) = SpringRpcError::ExpiredTxException(
-                                        "Transaction expired while waiting for inclusion/finality".into(),
-                                    )
-                                    .to_spring_response(&path);
-                                    (st, encode_json_bytes(&spring_err), false)
+                // have already been released; `_retry_guard` already holds the global + per-IP
+                // retry waiter slots acquired BEFORE speculative execution.
+                let sleep = tokio::time::sleep(pending.wait_timeout);
+                tokio::pin!(sleep);
+                let mut detect_disconnect = true;
+                let mut peek_buf = [0u8; 1];
+                let outcome = loop {
+                    tokio::select! {
+                        res = &mut pending.receiver => {
+                            pending.disarm_abandon();
+                            break match res {
+                                Ok(Ok(val)) => Some((202, encode_json_bytes(&val), false)),
+                                Ok(Err(api_err)) => {
+                                    let (st, spring_err) = api_err.to_spring_response(&path);
+                                    Some((st, encode_json_bytes(&spring_err), false))
                                 }
-                                changed = shutdown_rx.changed() => {
-                                    let _ = changed;
+                                Err(_) => {
                                     let (st, spring_err) = SpringRpcError::ServiceUnavailable(
-                                        "HTTP API server is shutting down".into(),
+                                        "transaction retry waiter closed before completion".into(),
                                     )
                                     .to_spring_response(&path);
-                                    (st, encode_json_bytes(&spring_err), true)
+                                    Some((st, encode_json_bytes(&spring_err), true))
+                                }
+                            };
+                        }
+                        _ = &mut sleep => {
+                            // Last-resort HTTP safety ceiling: emit HTTP 408 deadline_exception
+                            // (never 3040005 expired_tx_exception, which belongs exclusively to
+                            // TrxRetryDb for unseen expired transactions). Dropping `pending`
+                            // invokes `on_abandon` to untrack the entry immediately.
+                            let (st, spring_err) = SpringRpcError::DeadlineException(
+                                "Timed out waiting for transaction retry confirmation".into(),
+                            )
+                            .to_spring_response(&path);
+                            break Some((st, encode_json_bytes(&spring_err), false));
+                        }
+                        changed = shutdown_rx.changed() => {
+                            let _ = changed;
+                            let (st, spring_err) = SpringRpcError::ServiceUnavailable(
+                                "HTTP API server is shutting down".into(),
+                            )
+                            .to_spring_response(&path);
+                            break Some((st, encode_json_bytes(&spring_err), true));
+                        }
+                        peek_res = conn.stream.peek(&mut peek_buf), if detect_disconnect => {
+                            match peek_res {
+                                Ok(0) | Err(_) => {
+                                    // Client disconnected mid-wait: drop `pending` (untracking
+                                    // the entry) and `_retry_guard` (freeing global + per-IP
+                                    // slots), then close the connection cleanly.
+                                    break None;
+                                }
+                                Ok(_) => {
+                                    // Pipelined bytes are buffered; disable peek to avoid spinning.
+                                    detect_disconnect = false;
                                 }
                             }
                         }
-                        Err(_) => {
-                            let (st, spring_err) = SpringRpcError::TxResourceExhaustion(format!(
-                                "HTTP retry waiter limit ({}) reached",
-                                state.config.max_retry_waiters
-                            ))
-                            .to_spring_response(&path);
-                            (st, encode_json_bytes(&spring_err), false)
-                        }
                     }
+                };
+                drop(pending);
+                drop(_retry_guard);
+                match outcome {
+                    Some(triple) => triple,
+                    None => break,
                 }
             }
             Ok(Err(join_err)) => {
@@ -3460,14 +3487,139 @@ async fn handle_connection(
 // Route dispatch & Spring endpoint implementations (blocking worker pool)
 // ============================================================================
 
+/// Bounded global + per-canonical-IP admission pool for asynchronously held
+/// `POST /v1/chain/send_transaction2` (`retry_trx = true`) requests.
+struct RetryWaiterPool {
+    global: Arc<Semaphore>,
+    max_global: usize,
+    max_per_ip: usize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl RetryWaiterPool {
+    fn new(max_global: usize, max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            global: Arc::new(Semaphore::new(max_global)),
+            max_global,
+            max_per_ip,
+            per_ip: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Result<RetryWaiterGuard, ApiError> {
+        let global_permit = Arc::clone(&self.global).try_acquire_owned().map_err(|_| {
+            ApiError::Spring(SpringRpcError::TxResourceExhaustion(format!(
+                "HTTP retry waiter limit ({}) reached",
+                self.max_global
+            )))
+        })?;
+        let ip = if self.max_per_ip > 0 {
+            let canonical = peer_ip.to_canonical();
+            let mut counts = self
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = counts.entry(canonical).or_insert(0);
+            if *entry >= self.max_per_ip {
+                return Err(ApiError::Spring(SpringRpcError::TxResourceExhaustion(
+                    format!(
+                        "HTTP per-IP retry waiter limit ({}) reached",
+                        self.max_per_ip
+                    ),
+                )));
+            }
+            *entry += 1;
+            Some(canonical)
+        } else {
+            None
+        };
+        Ok(RetryWaiterGuard {
+            _global_permit: global_permit,
+            pool: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// RAII guard holding both the global semaphore permit and the per-canonical-IP slot for an
+/// active async retry waiter.
+struct RetryWaiterGuard {
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
+    pool: Arc<RetryWaiterPool>,
+    ip: Option<IpAddr>,
+}
+
+impl Drop for RetryWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(ip) = self.ip {
+            let mut counts = self
+                .pool
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = counts.get_mut(&ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Context passed from the async HTTP connection handler to `handle_send_transaction2` so
+/// shutdown and global/per-IP retry waiter limits are checked BEFORE calling
+/// [`ChainApiService::push_transaction_with_retry`].
+struct AsyncRetryContext<'a> {
+    peer_ip: IpAddr,
+    pool: &'a Arc<RetryWaiterPool>,
+    shutdown_rx: &'a watch::Receiver<bool>,
+}
+
 /// Pending asynchronous `POST /v1/chain/send_transaction2` (`retry_trx = true`) completion
 /// returned by [`ChainApiService::push_transaction_with_retry`].
 pub struct PendingRetryTransaction {
     /// Resolves with `{transaction_id, processed}` once confirmed, or with an [`ApiError`] on
-    /// expiration or shutdown.
+    /// expiration, finality stall, or shutdown.
     pub receiver: tokio::sync::oneshot::Receiver<Result<Value, ApiError>>,
     /// Safety wait ceiling enforced on the async HTTP connection task.
     pub wait_timeout: Duration,
+    on_abandon: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PendingRetryTransaction {
+    /// Builds a [`PendingRetryTransaction`] without an abandon callback.
+    #[must_use]
+    pub fn new(
+        receiver: tokio::sync::oneshot::Receiver<Result<Value, ApiError>>,
+        wait_timeout: Duration,
+    ) -> Self {
+        Self {
+            receiver,
+            wait_timeout,
+            on_abandon: None,
+        }
+    }
+
+    /// Registers a non-blocking callback invoked when this handle is dropped without first
+    /// receiving a terminal result from `TrxRetryDb` (client disconnect, HTTP wait timeout,
+    /// shutdown, or late-reply abandonment).
+    pub fn set_on_abandon(&mut self, on_abandon: impl FnOnce() + Send + 'static) {
+        self.on_abandon = Some(Box::new(on_abandon));
+    }
+
+    /// Disarms the abandon callback once `receiver` has already yielded a terminal outcome.
+    pub fn disarm_abandon(&mut self) {
+        self.on_abandon = None;
+    }
+}
+
+impl Drop for PendingRetryTransaction {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_abandon.take() {
+            cb();
+        }
+    }
 }
 
 enum DispatchOutcome {
@@ -3478,12 +3630,16 @@ enum DispatchOutcome {
     PendingRetry {
         path: String,
         pending: PendingRetryTransaction,
+        _retry_guard: RetryWaiterGuard,
     },
 }
 
 enum CoreRouteOutcome {
     Ready(u16, Value),
-    PendingRetry(PendingRetryTransaction),
+    PendingRetry {
+        pending: PendingRetryTransaction,
+        guard: RetryWaiterGuard,
+    },
 }
 
 #[cfg(test)]
@@ -3515,6 +3671,7 @@ fn dispatch_http_request_with_cancel(
         path,
         body,
         cancel,
+        None,
     ) {
         DispatchOutcome::Ready { status, body } => (status, body),
         DispatchOutcome::PendingRetry { path, .. } => {
@@ -3542,6 +3699,7 @@ fn dispatch_http_request_with_peer(
         path,
         body,
         &AtomicBool::new(false),
+        None,
     ) {
         DispatchOutcome::Ready { status, body } => (status, body),
         DispatchOutcome::PendingRetry { path, .. } => {
@@ -3619,6 +3777,7 @@ fn dispatch_http_request_with_context(
     path: &str,
     body: &[u8],
     cancel: &AtomicBool,
+    async_retry: Option<AsyncRetryContext<'_>>,
 ) -> DispatchOutcome {
     let normalized = path.trim_end_matches('/');
     let method_tag = if normalized.is_empty() {
@@ -3666,7 +3825,7 @@ fn dispatch_http_request_with_context(
         cancel,
     };
     let result: Result<CoreRouteOutcome, ApiError> = match routes.lookup(normalized) {
-        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route_outcome(spec, &ctx),
+        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route_outcome(spec, &ctx, async_retry),
         Some(RouteTarget::Module(entry)) => {
             let (status, body) = match crate::http_routes::run_module_route(entry, &ctx) {
                 Ok((status, val)) => encode_bounded_module_response(
@@ -3972,9 +4131,10 @@ fn dispatch_http_request_with_context(
             status,
             body: encode_json_bytes(&val),
         },
-        Ok(CoreRouteOutcome::PendingRetry(pending)) => DispatchOutcome::PendingRetry {
+        Ok(CoreRouteOutcome::PendingRetry { pending, guard }) => DispatchOutcome::PendingRetry {
             path: method_tag.to_owned(),
             pending,
+            _retry_guard: guard,
         },
         Err(err) => {
             let (status, spring_err) = err.to_spring_response(method_tag);
@@ -3991,9 +4151,9 @@ pub(crate) fn dispatch_core_chain_route(
     spec: &CoreChainRouteSpec,
     ctx: &CoreDispatch<'_>,
 ) -> Result<(u16, Value), ApiError> {
-    match dispatch_core_chain_route_outcome(spec, ctx)? {
+    match dispatch_core_chain_route_outcome(spec, ctx, None)? {
         CoreRouteOutcome::Ready(status, val) => Ok((status, val)),
-        CoreRouteOutcome::PendingRetry(_) => {
+        CoreRouteOutcome::PendingRetry { .. } => {
             Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
                 "retry_trx is not supported via delegated module routes".into(),
             )))
@@ -4006,6 +4166,7 @@ pub(crate) fn dispatch_core_chain_route(
 fn dispatch_core_chain_route_outcome(
     spec: &CoreChainRouteSpec,
     ctx: &CoreDispatch<'_>,
+    async_retry: Option<AsyncRetryContext<'_>>,
 ) -> Result<CoreRouteOutcome, ApiError> {
     let CoreDispatch {
         config,
@@ -4029,7 +4190,7 @@ fn dispatch_core_chain_route_outcome(
         require_post(is_post, method, method_tag)?;
     }
     if spec.route == CoreChainRoute::SendTransaction2 {
-        return handle_send_transaction2(config, service, body, cancel);
+        return handle_send_transaction2(config, service, body, cancel, async_retry);
     }
     let ready = match spec.route {
         CoreChainRoute::GetInfo => handle_get_info(config, service).map(|v| (200, v)),
@@ -6153,6 +6314,7 @@ fn handle_send_transaction2(
     service: &dyn ChainApiService,
     body: &[u8],
     cancel: &AtomicBool,
+    async_retry: Option<AsyncRetryContext<'_>>,
 ) -> Result<CoreRouteOutcome, ApiError> {
     require_params_body(body)?;
     let params = parse_transaction_params(body)?;
@@ -6175,6 +6337,19 @@ fn handle_send_transaction2(
         let result = push_transaction_result(config, service, transaction, false, cancel)?;
         return Ok(CoreRouteOutcome::Ready(202, result));
     }
+    let Some(retry_ctx) = async_retry else {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "retry_trx is not supported on synchronous or delegated module routes".into(),
+        )));
+    };
+    if *retry_ctx.shutdown_rx.borrow() {
+        return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
+            "HTTP API server is shutting down".into(),
+        )));
+    }
+    // Acquire both global and per-IP retry waiter permits BEFORE ABI parsing, speculative
+    // execution, tracking, or P2P gossip so saturated nodes reject cleanly with zero side effects.
+    let guard = retry_ctx.pool.try_acquire(retry_ctx.peer_ip)?;
     ensure_submission_active(cancel)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
     let packed = parse_packed_transaction_params(transaction, &mut abi_cache)?;
@@ -6182,7 +6357,7 @@ fn handle_send_transaction2(
     let pending = service
         .push_transaction_with_retry(&packed, retry_trx_num_blocks)
         .map_err(ApiError::into_transaction_failure)?;
-    Ok(CoreRouteOutcome::PendingRetry(pending))
+    Ok(CoreRouteOutcome::PendingRetry { pending, guard })
 }
 
 /// `/v1/chain/get_transaction_id` (Spring `read_only::get_transaction_id`): the body is a
@@ -10484,10 +10659,7 @@ mod tests {
                     .push(retry_trx_num_blocks);
                 let (tx, rx) = oneshot::channel();
                 self.waiters.lock().unwrap().push_back(tx);
-                Ok(PendingRetryTransaction {
-                    receiver: rx,
-                    wait_timeout: Duration::from_secs(10),
-                })
+                Ok(PendingRetryTransaction::new(rx, Duration::from_secs(10)))
             }
         }
 
@@ -10500,6 +10672,7 @@ mod tests {
         // Strict 1-slot regular concurrency cap proves held retry requests release their permit!
         cfg.max_concurrent_requests = 1;
         cfg.max_retry_waiters = 2;
+        cfg.max_retry_waiters_per_ip = 2;
         cfg.request_timeout = Duration::from_secs(2);
         let server = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
             .await
@@ -10543,7 +10716,9 @@ mod tests {
             .unwrap();
         assert_eq!(info_resp.status().as_u16(), 200);
 
-        // A third retry_trx request exceeds `max_retry_waiters = 2` -> 500 tx_resource_exhaustion.
+        // A third retry_trx request exceeds `max_retry_waiters = 2` -> 500 tx_resource_exhaustion
+        // BEFORE invoking `push_transaction_with_retry` (zero execution/gossip side effects).
+        assert_eq!(svc.recorded_num_blocks.lock().unwrap().len(), 2);
         let over_resp = client
             .post(format!("http://{addr}/v1/chain/send_transaction2"))
             .json(&json!({"retry_trx": true, "transaction": trx}))
@@ -10554,6 +10729,11 @@ mod tests {
         let over_body: Value = over_resp.json().await.unwrap();
         assert_eq!(over_body["error"]["code"], 3_080_000);
         assert_eq!(over_body["error"]["name"], "tx_resource_exhaustion");
+        assert_eq!(
+            svc.recorded_num_blocks.lock().unwrap().len(),
+            2,
+            "capacity rejection must happen before push_transaction_with_retry"
+        );
 
         // Resolve waiter 1 with 202 in-block trace and waiter 2 with ExpiredTxException.
         let tx1 = svc.waiters.lock().unwrap().pop_front().unwrap();
@@ -10580,7 +10760,7 @@ mod tests {
         assert_eq!(pairs[1].1["error"]["code"], 3_040_005);
         assert_eq!(pairs[1].1["error"]["name"], "expired_tx_exception");
 
-        // Verify server shutdown cleanly unblocks a held retry request without hanging.
+        // Verify server shutdown cleanly unblocks a held retry request with HTTP 503.
         let c3 = client.clone();
         let b3 = json!({"retry_trx": true, "transaction": trx});
         let h3 = tokio::spawn(async move {
@@ -10595,9 +10775,241 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         server.wait_stopped().await.unwrap();
-        if let Ok(resp) = h3.await.unwrap() {
-            assert_eq!(resp.status().as_u16(), 503);
+        let resp3 = h3
+            .await
+            .unwrap()
+            .expect("shutdown must write clean 503 response to held retry waiter");
+        assert_eq!(resp3.status().as_u16(), 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_per_ip_cap_timeout_and_abandon_callbacks() {
+        use std::collections::VecDeque;
+        use std::net::Ipv6Addr;
+        use tokio::sync::oneshot;
+
+        struct CountingRetryService {
+            inner: MockChainService,
+            calls: AtomicUsize,
+            abandoned: Arc<AtomicUsize>,
+            wait_timeout: Duration,
+            waiters: Mutex<VecDeque<oneshot::Sender<Result<Value, ApiError>>>>,
         }
+
+        impl ChainApiService for CountingRetryService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn push_transaction_with_retry(
+                &self,
+                _packed_trx: &PackedTransaction,
+                _retry_trx_num_blocks: Option<u16>,
+            ) -> Result<PendingRetryTransaction, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = oneshot::channel();
+                self.waiters.lock().unwrap().push_back(tx);
+                let mut pending = PendingRetryTransaction::new(rx, self.wait_timeout);
+                let abandoned = Arc::clone(&self.abandoned);
+                pending.set_on_abandon(move || {
+                    abandoned.fetch_add(1, Ordering::SeqCst);
+                });
+                Ok(pending)
+            }
+        }
+
+        // 1. Direct RetryWaiterPool check: per-IP canonicalization (IPv4 + IPv4-mapped IPv6),
+        //    independent second IP allowed, and map entry removed on guard Drop.
+        let pool = RetryWaiterPool::new(4, 1);
+        let ip1_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip1_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201));
+        let ip2_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let g1 = pool.try_acquire(ip1_v4).unwrap();
+        let err_same = pool.try_acquire(ip1_mapped).err().unwrap();
+        assert_eq!(err_same.to_spring_rpc_error().fc_code(), 3_080_000);
+        let g2 = pool.try_acquire(ip2_v4).unwrap();
+        assert_eq!(pool.per_ip.lock().unwrap().len(), 2);
+        drop(g1);
+        assert_eq!(pool.per_ip.lock().unwrap().len(), 1);
+        drop(g2);
+        assert!(pool.per_ip.lock().unwrap().is_empty());
+
+        // 2. Delegated module route `dispatch_core_chain_route` refuses retry_trx: true BEFORE
+        //    calling `push_transaction_with_retry` (0 backend calls).
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let svc = Arc::new(CountingRetryService {
+            inner: MockChainService::new(),
+            calls: AtomicUsize::new(0),
+            abandoned: Arc::clone(&abandoned),
+            wait_timeout: Duration::from_millis(120),
+            waiters: Mutex::new(VecDeque::new()),
+        });
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        let delegated_body =
+            serde_json::to_vec(&json!({"retry_trx": true, "transaction": trx})).unwrap();
+        let delegated_cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let spec = match delegated_cfg
+            .route_registry
+            .lookup("/v1/chain/send_transaction2")
+            .unwrap()
+        {
+            RouteTarget::Core(spec) => spec,
+            RouteTarget::Module(_) => panic!("expected core route"),
+        };
+        let cancel = AtomicBool::new(false);
+        let delegated_ctx = CoreDispatch {
+            config: &delegated_cfg,
+            service: svc.as_ref(),
+            is_post: true,
+            method: "POST",
+            method_tag: "/v1/chain/send_transaction2",
+            path: "/v1/chain/send_transaction2",
+            body: &delegated_body,
+            cancel: &cancel,
+        };
+        let err = dispatch_core_chain_route(spec, &delegated_ctx).unwrap_err();
+        assert_eq!(err.to_spring_rpc_error().fc_code(), 3_100_008);
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            0,
+            "delegated route must refuse retry_trx before backend call"
+        );
+
+        // 3. HTTP server with max_retry_waiters = 4, max_retry_waiters_per_ip = 1:
+        //    2nd concurrent request from 127.0.0.1 hits per-IP cap with 0 backend calls;
+        //    1st request hits HTTP wait_timeout safety net -> HTTP 408 deadline_exception
+        //    (never 3040005) AND triggers `on_abandon` callback!
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.max_retry_waiters = 4;
+        cfg.max_retry_waiters_per_ip = 1;
+        let server = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let client = reqwest::Client::new();
+
+        let c1 = client.clone();
+        let b1 = json!({"retry_trx": true, "transaction": trx});
+        let h1 = tokio::spawn(async move {
+            c1.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b1)
+                .send()
+                .await
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.calls.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Second request from same IP rejected BEFORE backend call!
+        let over_ip = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_ip.status().as_u16(), 500);
+        let over_ip_body: Value = over_ip.json().await.unwrap();
+        assert_eq!(over_ip_body["error"]["code"], 3_080_000);
+        assert_eq!(over_ip_body["error"]["name"], "tx_resource_exhaustion");
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            1,
+            "per-IP cap must reject before push_transaction_with_retry"
+        );
+
+        // Wait for 1st request's HTTP wait_timeout (120ms) -> 408 deadline_exception + abandon!
+        let r1 = h1.await.unwrap();
+        assert_eq!(r1.status().as_u16(), 408);
+        let r1_body: Value = r1.json().await.unwrap();
+        assert_eq!(r1_body["error"]["code"], 3_080_006);
+        assert_eq!(r1_body["error"]["name"], "deadline_exception");
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+
+        server.wait_stopped().await.unwrap();
+
+        // 4. Direct drop vs disarmed drop check on PendingRetryTransaction.
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let (_tx, rx) = oneshot::channel();
+            let mut p = PendingRetryTransaction::new(rx, Duration::from_secs(1));
+            let hits = Arc::clone(&drop_hits);
+            p.set_on_abandon(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        {
+            let (_tx, rx) = oneshot::channel();
+            let mut p = PendingRetryTransaction::new(rx, Duration::from_secs(1));
+            let hits = Arc::clone(&drop_hits);
+            p.set_on_abandon(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+            p.disarm_abandon();
+        }
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

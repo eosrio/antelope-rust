@@ -1865,6 +1865,11 @@ enum WriterCommand {
     },
     /// Doorbell: HTTP API work is waiting in the [`WriterApiQueue`] (PRR-012, PRR-045).
     DrainApiQueue,
+    /// Removes an abandoned `send_transaction2` (`retry_trx = true`) entry from [`TrxRetryDb`]
+    /// when its HTTP waiter disconnects, times out, shuts down, or completes as a late reply.
+    UntrackRetryTrx {
+        tx_id: Checksum256,
+    },
     HaApplyRole {
         active: bool,
         reason: String,
@@ -1997,9 +2002,19 @@ enum ApiTrxMode {
 /// HTTP API work the chain writer runs from the [`WriterApiQueue`] between its own commands
 /// (PRR-012, PRR-045). Queries run under a [`QueryBudget`] built from the request deadline and
 /// cancel flag; transactions run with that deadline as a hard cap.
+/// Payload returned by [`WriterApiJob::PushTransactionWithRetry`]: tracked transaction ID,
+/// async waiter handle, and optional raw packed bytes to broadcast over P2P.
+type RetryPushPayload = (
+    Checksum256,
+    crate::http_api::PendingRetryTransaction,
+    Option<Vec<u8>>,
+);
+
 /// Reply channel for [`WriterApiJob::PushTransactionWithRetry`].
-type RetryPushReply =
-    ApiReply<Result<(crate::http_api::PendingRetryTransaction, Option<Vec<u8>>), ApiError>>;
+type RetryPushReply = ApiReply<Result<RetryPushPayload, ApiError>>;
+
+/// Writer answer received by late-reply cleanup for [`WriterApiJob::PushTransactionWithRetry`].
+type RetryPushAnswer = Result<Result<RetryPushPayload, ApiError>, ApiSkip>;
 
 type BlockScopedReply<T> = ApiReply<Result<(u32, Option<T>), ChainError>>;
 
@@ -3774,6 +3789,35 @@ fn relay_late_signed_trx(
     }
 }
 
+/// Handles a `send_transaction2` (`retry_trx = true`) writer reply that arrived after the
+/// HTTP submission timed out: relays the newly queued signed transaction over P2P so the first
+/// broadcast is not lost, drops the pending handle, and sends a non-blocking `UntrackRetryTrx`
+/// command so a client resend does not hit `409 tx_duplicate`.
+///
+/// Returns `(relayed, untracked)`.
+fn handle_late_retry_trx(
+    reply_rx: &std_mpsc::Receiver<RetryPushAnswer>,
+    gossip: &GossipHub,
+    writer_tx: &std_mpsc::SyncSender<WriterCommand>,
+) -> (bool, bool) {
+    match reply_rx.recv_timeout(LATE_SIGNED_TRX_REPLY_WAIT) {
+        Ok(Ok(Ok((tx_id, pending, to_broadcast)))) => {
+            drop(pending);
+            let untracked = writer_tx
+                .try_send(WriterCommand::UntrackRetryTrx { tx_id })
+                .is_ok();
+            let relayed = if let Some(raw_trx) = to_broadcast {
+                gossip.broadcast_packed_transaction(raw_trx);
+                true
+            } else {
+                false
+            };
+            (relayed, untracked)
+        }
+        _ => (false, false),
+    }
+}
+
 /// A `get_currency_balance` / `get_currency_stats` scan that hit its budget answers 408
 /// rather than a partial result: Spring walks the whole scope on a read-only thread (PRR-045).
 fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
@@ -4195,13 +4239,26 @@ impl ChainApiService for RuntimeChainApiService {
         retry_trx_num_blocks: Option<u16>,
     ) -> Result<crate::http_api::PendingRetryTransaction, ApiError> {
         let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, false);
-        let (pending, to_broadcast) =
-            self.call_api(|reply| WriterApiJob::PushTransactionWithRetry {
+        let gossip = self.gossip.clone();
+        let late_writer_tx = self.writer.tx.clone();
+        let rt_handle = self.rt_handle.clone();
+        let (tx_id, mut pending, to_broadcast) = self.call_api_with_late_reply(
+            |reply| WriterApiJob::PushTransactionWithRetry {
                 packed_trx: packed_trx.clone(),
                 pre_recovered: pre_recovered.map(Box::new),
                 num_blocks: retry_trx_num_blocks,
                 reply,
-            })??;
+            },
+            move |reply_rx| {
+                rt_handle.spawn_blocking(move || {
+                    handle_late_retry_trx(&reply_rx, &gossip, &late_writer_tx);
+                });
+            },
+        )??;
+        let abandon_tx = self.writer.tx.clone();
+        pending.set_on_abandon(move || {
+            let _ = abandon_tx.try_send(WriterCommand::UntrackRetryTrx { tx_id });
+        });
         if let Some(raw_trx) = to_broadcast {
             self.gossip.broadcast_packed_transaction(raw_trx);
         }
@@ -8688,6 +8745,7 @@ impl NodeRuntime {
             http_cfg.max_response_time = http_max_response_time;
             if producer_cfg.trx_retry.is_enabled() {
                 http_cfg.max_retry_waiters = producer_cfg.trx_retry.max_tracked_transactions.max(1);
+                http_cfg.max_retry_waiters_per_ip = producer_cfg.trx_retry.max_waiters_per_ip;
             }
             if let Some(routes) = &producer_cfg.http_route_registry {
                 http_cfg.route_registry = Arc::clone(routes);
@@ -12950,6 +13008,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             WriterCommand::DrainApiQueue => {
                 api_schedule.drain(&mut ctx, &cmd_rx, &api_queue, false);
             }
+            WriterCommand::UntrackRetryTrx { tx_id } => {
+                ctx.trx_retry.untrack(&tx_id);
+            }
             #[cfg(test)]
             WriterCommand::ApiQueueStatsForTest { reply } => {
                 let _ = reply.send(api_queue.metrics().snapshot());
@@ -14885,7 +14946,8 @@ impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
             return;
         }
         let now_sec = (u64::try_from(self.clock_now()).unwrap_or(0) / 1_000_000) as u32;
-        self.trx_retry.sweep_wall_clock_expired(now_sec);
+        self.trx_retry
+            .sweep_wall_clock_expired(now_sec, Instant::now());
     }
 }
 
@@ -15445,7 +15507,7 @@ fn handle_push_trx_with_retry_in_writer<H: SpeculativeTrxHost>(
     pre_recovered: Option<PreRecoveredTx>,
     num_blocks: Option<u16>,
     opts: &SpeculativeTrxOptions,
-) -> Result<(crate::http_api::PendingRetryTransaction, Option<Vec<u8>>), ApiError> {
+) -> Result<RetryPushPayload, ApiError> {
     if !ctx.trx_retry_mut().is_some_and(|db| db.is_enabled()) {
         return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
             "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
@@ -15494,10 +15556,8 @@ fn handle_push_trx_with_retry_in_writer<H: SpeculativeTrxHost>(
     let now_sec = (now_us / 1_000_000) as u32;
     let wait_timeout = retry_db.config().wait_timeout_for(expiration_sec, now_sec);
     Ok((
-        crate::http_api::PendingRetryTransaction {
-            receiver: rx,
-            wait_timeout,
-        },
+        tx_id,
+        crate::http_api::PendingRetryTransaction::new(rx, wait_timeout),
         newly_queued.then_some(raw_packed_trx),
     ))
 }
@@ -16649,6 +16709,7 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             ctx.trx_retry.on_applied_block_transactions(
                 block_num,
                 &detailed.retry_traces,
+                now,
                 |trace| {
                     crate::http_api::format_transaction_response_with_abi_lookup(
                         trace,
@@ -16666,6 +16727,8 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         let lib_ts_sec =
             (ctx.timing.slot_to_timestamp_us(lib_timestamp).unwrap_or(0) / 1_000_000) as u32;
         ctx.trx_retry.on_irreversible_block(lib_num, lib_ts_sec);
+        let wall_now_sec = (u64::try_from(ctx.clock_now()).unwrap_or(0) / 1_000_000) as u32;
+        ctx.trx_retry.sweep_wall_clock_expired(wall_now_sec, now);
     }
 
     // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
@@ -31224,6 +31287,55 @@ mod prr012_prr045_api_queue_tests {
         assert!(!relayed(None));
     }
 
+    #[test]
+    fn send_transaction2_late_retry_trx_relays_and_untracks_orphan() {
+        let gossip = GossipHub::new(Arc::new(PeerRegistry::new()), 8 * 1024 * 1024);
+        let id = Checksum256::from_bytes([0x42; 32]);
+
+        let run = |answer: Option<RetryPushAnswer>| {
+            let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+            if let Some(answer) = answer {
+                reply_tx.send(answer).expect("send");
+            }
+            drop(reply_tx);
+            let (writer_tx, writer_rx) = std_mpsc::sync_channel(4);
+            let res = handle_late_retry_trx(&reply_rx, &gossip, &writer_tx);
+            let cmd = writer_rx.try_recv().ok();
+            (res, cmd)
+        };
+
+        // Newly queued late reply relays over P2P AND sends UntrackRetryTrx.
+        let (_wait_tx, wait_rx) = oneshot::channel();
+        let pending =
+            crate::http_api::PendingRetryTransaction::new(wait_rx, Duration::from_secs(5));
+        let ((relayed, untracked), cmd) = run(Some(Ok(Ok((id, pending, Some(vec![1, 2, 3]))))));
+        assert!((relayed, untracked) == (true, true));
+        assert!(matches!(
+            cmd,
+            Some(WriterCommand::UntrackRetryTrx { tx_id }) if tx_id == id
+        ));
+
+        // Duplicate-mempool late reply (no broadcast) STILL sends UntrackRetryTrx.
+        let (_wait_tx, wait_rx) = oneshot::channel();
+        let pending =
+            crate::http_api::PendingRetryTransaction::new(wait_rx, Duration::from_secs(5));
+        let ((relayed, untracked), cmd) = run(Some(Ok(Ok((id, pending, None)))));
+        assert!((relayed, untracked) == (false, true));
+        assert!(matches!(
+            cmd,
+            Some(WriterCommand::UntrackRetryTrx { tx_id }) if tx_id == id
+        ));
+
+        // Expired / closed replies neither relay nor send untrack.
+        let ((relayed, untracked), cmd) = run(Some(Err(ApiSkip::Expired)));
+        assert!((relayed, untracked) == (false, false));
+        assert!(cmd.is_none());
+
+        let ((relayed, untracked), cmd) = run(None);
+        assert!((relayed, untracked) == (false, false));
+        assert!(cmd.is_none());
+    }
+
     /// When the writer dies, a caller waiting in the API queue is answered at once instead of
     /// waiting out its deadline, and later calls fail immediately.
     #[tokio::test]
@@ -38204,6 +38316,7 @@ mod speculative_production_window_tests {
             max_expiration: Duration::from_secs(120),
             max_tracked_transactions: 16,
             wall_clock_expiry_grace: Duration::from_secs(2),
+            ..crate::trx_retry::TrxRetryConfig::default()
         };
 
         // 1. Startup validation rejects producer and irreversible nodes with retry enabled.
@@ -38502,7 +38615,58 @@ mod speculative_production_window_tests {
             "{body_exp}"
         );
 
-        // 8. Verify Prometheus `/metrics` series on the monitor listener.
+        // 8. Client disconnect / aborted request mid-wait immediately untracks the entry via
+        //    PendingRetryTransaction::Drop -> WriterCommand::UntrackRetryTrx.
+        let head4 = api_node.head_state().await?;
+        let head4_time_us = timing.slot_to_timestamp_us(head4.slot)?;
+        api_clock_us.store(head4_time_us, Ordering::SeqCst);
+        let tx_drop = sign_newaccount_trx(&fx, &sk, &head4, "eosio", "rtrydrp", 60)?;
+        let c_drop = reqwest::Client::new();
+        let b_drop = base.clone();
+        let payload_drop = serde_json::json!({
+            "retry_trx": true,
+            "transaction": packed_json(&tx_drop)?,
+        });
+        let req_drop = tokio::spawn(async move {
+            post_chain_api(&c_drop, &b_drop, "send_transaction2", payload_drop).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = client
+                .get(format!("http://{monitor_addr}/metrics"))
+                .send()
+                .await?
+                .text()
+                .await?;
+            if m.contains("antelope_trx_retry_tracked 1") {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "tx_drop was never tracked");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Abort the client HTTP task (closing the TCP connection mid-wait).
+        req_drop.abort();
+        let _ = req_drop.await;
+        // Wait briefly for TCP FIN -> `PendingRetryTransaction` Drop -> `UntrackRetryTrx`.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = client
+                .get(format!("http://{monitor_addr}/metrics"))
+                .send()
+                .await?
+                .text()
+                .await?;
+            if m.contains("antelope_trx_retry_tracked 0") {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "client disconnect did not untrack tx_drop promptly: {m}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 9. Verify Prometheus `/metrics` series on the monitor listener.
         let metrics_text = client
             .get(format!("http://{monitor_addr}/metrics"))
             .send()

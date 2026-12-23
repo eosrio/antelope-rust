@@ -46,10 +46,23 @@ pub const MIN_TRX_RETRY_INTERVAL_SEC: u32 = 20;
 pub const DEFAULT_TRX_RETRY_MAX_EXPIRATION_SEC: u32 = 120;
 
 /// Default cap on simultaneously tracked retry transactions / held HTTP requests.
-pub const DEFAULT_TRX_RETRY_MAX_TRACKED_TRANSACTIONS: usize = 1_024;
+pub const DEFAULT_TRX_RETRY_MAX_WAITERS: usize = 1_024;
 
-/// Default wall-clock expiry grace past `expiration_sec` for LIB-stall protection.
+/// Default per-IP cap on simultaneously held HTTP retry waiters (`0` = disabled / bounded by
+/// [`DEFAULT_TRX_RETRY_MAX_WAITERS`], safe behind reverse proxies where traffic shares proxy IPs).
+pub const DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP: usize = 0;
+
+/// Default wall-clock expiry grace past `expiration_sec` for unseen transactions when LIB stalls.
 pub const DEFAULT_TRX_RETRY_WALL_CLOCK_EXPIRY_GRACE_SEC: u32 = 30;
+
+/// Default finality-stall timeout in seconds for already-included transactions awaiting LIB or
+/// `retry_trx_num_blocks` confirmations (`300 s`, comfortably exceeding Legacy DPoS ~165 s LIB
+/// lag and large confirmation windows). Exceeding this emits HTTP `408` `deadline_exception`
+/// (never `3040005 expired_tx_exception`).
+pub const DEFAULT_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC: u32 = 300;
+
+/// Minimum configurable `transaction_retry_included_stall_timeout_sec` when retry is enabled.
+pub const MIN_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC: u32 = 30;
 
 /// Fork-switch settle grace added before re-broadcasting a rolled-back transaction that was
 /// already due for retry (matching Spring's `10 s` fork-switch settle grace).
@@ -75,8 +88,17 @@ pub struct TrxRetryConfig {
     pub max_expiration: Duration,
     /// Hard cap on concurrently tracked transactions / held HTTP waiters (default `1_024`).
     pub max_tracked_transactions: usize,
-    /// Wall-clock grace period past transaction expiration for LIB-stall protection (default `30 s`).
+    /// Per-IP cap on concurrently held HTTP retry waiters (`0` = disabled / bounded by
+    /// `max_tracked_transactions`, default `0`).
+    pub max_waiters_per_ip: usize,
+    /// Wall-clock grace period past transaction expiration for unseen transactions when LIB
+    /// stalls (default `30 s`). Only unseen transactions (`included_block_num == None`) expire
+    /// with `3040005 expired_tx_exception`.
     pub wall_clock_expiry_grace: Duration,
+    /// Maximum time an already-included transaction waits for LIB or `retry_trx_num_blocks`
+    /// confirmation before timing out with HTTP `408` `deadline_exception` (default `300 s`,
+    /// never `3040005 expired_tx_exception`).
+    pub included_stall_timeout: Duration,
 }
 
 impl Default for TrxRetryConfig {
@@ -85,9 +107,13 @@ impl Default for TrxRetryConfig {
             max_storage_bytes: 0,
             retry_interval: Duration::from_secs(u64::from(DEFAULT_TRX_RETRY_INTERVAL_SEC)),
             max_expiration: Duration::from_secs(u64::from(DEFAULT_TRX_RETRY_MAX_EXPIRATION_SEC)),
-            max_tracked_transactions: DEFAULT_TRX_RETRY_MAX_TRACKED_TRANSACTIONS,
+            max_tracked_transactions: DEFAULT_TRX_RETRY_MAX_WAITERS,
+            max_waiters_per_ip: DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP,
             wall_clock_expiry_grace: Duration::from_secs(u64::from(
                 DEFAULT_TRX_RETRY_WALL_CLOCK_EXPIRY_GRACE_SEC,
+            )),
+            included_stall_timeout: Duration::from_secs(u64::from(
+                DEFAULT_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC,
             )),
         }
     }
@@ -101,13 +127,34 @@ impl TrxRetryConfig {
     }
 
     /// Resolves and validates `[http]` TOML/CLI retry settings against node role and read mode.
+    ///
+    /// Matching Spring, companion settings (`retry_interval_sec`, `max_expiration_sec`,
+    /// `included_stall_timeout_sec`, `max_waiters`, `max_waiters_per_ip`) and node role /
+    /// `read_mode` restrictions are enforced **only** when `max_storage_size_gb > 0`.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         max_storage_size_gb: u64,
         retry_interval_sec: u32,
         max_expiration_sec: u32,
+        included_stall_timeout_sec: u32,
+        max_waiters: usize,
+        max_waiters_per_ip: usize,
         has_producers: bool,
         read_mode: HttpReadMode,
     ) -> Result<Self, String> {
+        if max_storage_size_gb == 0 {
+            return Ok(Self {
+                max_storage_bytes: 0,
+                retry_interval: Duration::from_secs(u64::from(retry_interval_sec)),
+                max_expiration: Duration::from_secs(u64::from(max_expiration_sec)),
+                max_tracked_transactions: max_waiters,
+                max_waiters_per_ip,
+                wall_clock_expiry_grace: Duration::from_secs(u64::from(
+                    DEFAULT_TRX_RETRY_WALL_CLOCK_EXPIRY_GRACE_SEC,
+                )),
+                included_stall_timeout: Duration::from_secs(u64::from(included_stall_timeout_sec)),
+            });
+        }
         if retry_interval_sec < MIN_TRX_RETRY_INTERVAL_SEC {
             return Err(format!(
                 "transaction_retry_interval_sec ({retry_interval_sec}) must be >= {MIN_TRX_RETRY_INTERVAL_SEC} \
@@ -119,6 +166,14 @@ impl TrxRetryConfig {
                 "transaction_retry_max_expiration_sec ({max_expiration_sec}) must be > \
                  transaction_retry_interval_sec ({retry_interval_sec})"
             ));
+        }
+        if included_stall_timeout_sec < MIN_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC {
+            return Err(format!(
+                "transaction_retry_included_stall_timeout_sec ({included_stall_timeout_sec}) must be >= {MIN_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC}"
+            ));
+        }
+        if max_waiters == 0 {
+            return Err("transaction_retry_max_waiters must be >= 1".to_owned());
         }
         if max_storage_size_gb > MAX_TRX_RETRY_STORAGE_SIZE_GB {
             return Err(format!(
@@ -136,10 +191,12 @@ impl TrxRetryConfig {
             max_storage_bytes,
             retry_interval: Duration::from_secs(u64::from(retry_interval_sec)),
             max_expiration: Duration::from_secs(u64::from(max_expiration_sec)),
-            max_tracked_transactions: DEFAULT_TRX_RETRY_MAX_TRACKED_TRANSACTIONS,
+            max_tracked_transactions: max_waiters,
+            max_waiters_per_ip,
             wall_clock_expiry_grace: Duration::from_secs(u64::from(
                 DEFAULT_TRX_RETRY_WALL_CLOCK_EXPIRY_GRACE_SEC,
             )),
+            included_stall_timeout: Duration::from_secs(u64::from(included_stall_timeout_sec)),
         };
         cfg.validate_runtime(has_producers, read_mode)?;
         Ok(cfg)
@@ -169,24 +226,29 @@ impl TrxRetryConfig {
                 self.max_expiration, self.retry_interval
             ));
         }
+        if self.included_stall_timeout.is_zero() {
+            return Err("transaction retry included_stall_timeout must be > 0".to_owned());
+        }
         if self.max_tracked_transactions == 0 {
             return Err("transaction retry max_tracked_transactions must be >= 1".to_owned());
         }
         Ok(())
     }
 
-    /// Computes the HTTP-layer safety wait timeout for a tracked transaction whose expiration is
-    /// `expiration_sec` at wall-clock time `now_sec`.
+    /// Computes the HTTP-layer last-resort safety wait timeout for a tracked transaction whose
+    /// expiration is `expiration_sec` at wall-clock time `now_sec`.
     ///
-    /// Adds a small cushion past `wall_clock_expiry_grace` so the writer's canonical LIB or
-    /// wall-clock sweep resolves the waiter first under normal operation while guaranteeing the
-    /// async HTTP connection task can never hang indefinitely.
+    /// Covers both `expiration + wall_clock_expiry_grace` and late inclusion followed by a full
+    /// `included_stall_timeout`, plus a 15 s cushion so [`TrxRetryDb`] is always the authoritative
+    /// resolver while guaranteeing the async HTTP task can never hang.
     #[must_use]
     pub fn wait_timeout_for(&self, expiration_sec: u32, now_sec: u32) -> Duration {
-        let until_exp = u64::from(expiration_sec.saturating_sub(now_sec));
-        Duration::from_secs(until_exp)
-            .saturating_add(self.wall_clock_expiry_grace)
-            .saturating_add(Duration::from_secs(5))
+        let until_exp = Duration::from_secs(u64::from(expiration_sec.saturating_sub(now_sec)));
+        let unseen_ceiling = until_exp.saturating_add(self.wall_clock_expiry_grace);
+        let included_ceiling = until_exp.saturating_add(self.included_stall_timeout);
+        unseen_ceiling
+            .max(included_ceiling)
+            .saturating_add(Duration::from_secs(15))
     }
 }
 
@@ -240,6 +302,7 @@ struct TrackedRetryTx {
     expiration_sec: u32,
     num_blocks: Option<u16>,
     included_block_num: Option<u32>,
+    included_at: Option<Instant>,
     serialized_response: Option<Value>,
     serialized_response_bytes: usize,
     last_try: Instant,
@@ -453,6 +516,7 @@ impl TrxRetryDb {
             expiration_sec,
             num_blocks,
             included_block_num: None,
+            included_at: None,
             serialized_response: None,
             serialized_response_bytes: 0,
             last_try: now,
@@ -471,6 +535,7 @@ impl TrxRetryDb {
         &mut self,
         block_num: u32,
         traces: &[TransactionTrace],
+        now: Instant,
         mut format_fn: F,
     ) where
         F: FnMut(&TransactionTrace) -> Result<Value, ApiError>,
@@ -496,6 +561,7 @@ impl TrxRetryDb {
                     entry.serialized_response = Some(val);
                     entry.serialized_response_bytes = resp_bytes;
                     entry.included_block_num = Some(block_num);
+                    entry.included_at = Some(now);
                 }
                 Err(err) => {
                     failed_ids.push((entry.tx_id, err));
@@ -528,6 +594,7 @@ impl TrxRetryDb {
             {
                 changed = true;
                 entry.included_block_num = None;
+                entry.included_at = None;
                 entry.serialized_response = None;
                 self.estimated_bytes = self
                     .estimated_bytes
@@ -628,23 +695,85 @@ impl TrxRetryDb {
         self.sync_gauges();
     }
 
-    /// Wall-clock LIB-stall defense: expires and removes any tracked entry whose
-    /// `expiration_sec + wall_clock_expiry_grace <= now_sec`, returning the number expired.
-    pub fn sweep_wall_clock_expired(&mut self, now_sec: u32) -> usize {
+    /// Removes `tx_id` from tracking without incrementing `acked_total` or `expired_total`
+    /// (used when a waiting HTTP caller disconnects, times out, or drops its pending handle).
+    pub fn untrack(&mut self, tx_id: &Checksum256) -> bool {
+        let Some(entry) = self.entries.remove(tx_id) else {
+            return false;
+        };
+        self.estimated_bytes = self.estimated_bytes.saturating_sub(entry.total_bytes());
+        self.sync_gauges();
+        true
+    }
+
+    /// Removes any tracked entry whose HTTP waiter receiver has already been dropped, freeing
+    /// memory and count slots promptly even if an explicit `UntrackRetryTrx` command was missed.
+    pub fn prune_closed_waiters(&mut self) -> usize {
         if self.entries.is_empty() {
             return 0;
         }
-        let grace_sec =
-            u32::try_from(self.config.wall_clock_expiry_grace.as_secs()).unwrap_or(u32::MAX);
-        let expired_ids: Vec<Checksum256> = self
+        let closed_ids: Vec<Checksum256> = self
             .entries
             .values()
             .filter_map(|entry| {
-                (entry.expiration_sec.saturating_add(grace_sec) <= now_sec).then_some(entry.tx_id)
+                entry
+                    .waiter
+                    .as_ref()
+                    .is_none_or(oneshot::Sender::is_closed)
+                    .then_some(entry.tx_id)
             })
             .collect();
-        let count = expired_ids.len();
-        for tx_id in expired_ids {
+        let count = closed_ids.len();
+        for tx_id in closed_ids {
+            if let Some(entry) = self.entries.remove(&tx_id) {
+                self.estimated_bytes = self.estimated_bytes.saturating_sub(entry.total_bytes());
+            }
+        }
+        if count > 0 {
+            self.sync_gauges();
+        }
+        count
+    }
+
+    /// Wall-clock LIB-stall defense and closed-waiter cleanup:
+    /// - First prunes any entry whose waiter receiver is already closed.
+    /// - For **unseen** entries (`included_block_num.is_none()`): expires entries whose
+    ///   `expiration_sec + wall_clock_expiry_grace <= now_sec` with `3040005 expired_tx_exception`.
+    /// - For **already-included** entries (`included_block_num == Some(b)`): NEVER emits
+    ///   `3040005 expired_tx_exception`; only times them out once
+    ///   `included_at + included_stall_timeout <= now` with HTTP `408` `deadline_exception`
+    ///   explicitly naming the reversible block `#b`.
+    pub fn sweep_wall_clock_expired(&mut self, now_sec: u32, now: Instant) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let pruned = self.prune_closed_waiters();
+        if self.entries.is_empty() {
+            return pruned;
+        }
+        let grace_sec =
+            u32::try_from(self.config.wall_clock_expiry_grace.as_secs()).unwrap_or(u32::MAX);
+        let expired_unseen_ids: Vec<Checksum256> = self
+            .entries
+            .values()
+            .filter_map(|entry| {
+                (entry.included_block_num.is_none()
+                    && entry.expiration_sec.saturating_add(grace_sec) <= now_sec)
+                    .then_some(entry.tx_id)
+            })
+            .collect();
+        let stalled_included: Vec<(Checksum256, u32)> = self
+            .entries
+            .values()
+            .filter_map(|entry| {
+                let block_num = entry.included_block_num?;
+                let included_at = entry.included_at?;
+                (included_at + self.config.included_stall_timeout <= now)
+                    .then_some((entry.tx_id, block_num))
+            })
+            .collect();
+        let count = expired_unseen_ids.len() + stalled_included.len();
+        for tx_id in expired_unseen_ids {
             self.expire_and_remove(
                 &tx_id,
                 format!(
@@ -652,10 +781,19 @@ impl TrxRetryDb {
                 ),
             );
         }
+        for (tx_id, block_num) in stalled_included {
+            self.timeout_included_and_remove(
+                &tx_id,
+                format!(
+                    "transaction {tx_id} included in reversible block #{block_num}, finality confirmation timed out after {:?}",
+                    self.config.included_stall_timeout
+                ),
+            );
+        }
         if count > 0 {
             self.sync_gauges();
         }
-        count
+        pruned + count
     }
 
     /// Resolves all remaining waiters with HTTP `503` (`ServiceUnavailable`) during node shutdown
@@ -705,6 +843,17 @@ impl TrxRetryDb {
         }
     }
 
+    fn timeout_included_and_remove(&mut self, tx_id: &Checksum256, detail: String) {
+        let Some(mut entry) = self.entries.remove(tx_id) else {
+            return;
+        };
+        self.estimated_bytes = self.estimated_bytes.saturating_sub(entry.total_bytes());
+        self.metrics.expired_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(waiter) = entry.waiter.take() {
+            let _ = waiter.send(Err(ApiError::Timeout(detail)));
+        }
+    }
+
     fn sync_gauges(&self) {
         self.metrics
             .tracked
@@ -730,7 +879,9 @@ mod tests {
             retry_interval: Duration::from_secs(20),
             max_expiration: Duration::from_secs(120),
             max_tracked_transactions: 16,
+            max_waiters_per_ip: 8,
             wall_clock_expiry_grace: Duration::from_secs(30),
+            included_stall_timeout: Duration::from_secs(300),
         }
     }
 
@@ -810,46 +961,70 @@ mod tests {
     #[test]
     fn config_resolve_enforces_spring_invariants() {
         // Producer node rejected when storage > 0.
-        let err = TrxRetryConfig::resolve(1, 20, 120, true, HttpReadMode::Head).unwrap_err();
+        let err = TrxRetryConfig::resolve(1, 20, 120, 300, 1024, 64, true, HttpReadMode::Head)
+            .unwrap_err();
         assert!(err.contains("producer"), "{err}");
 
         // Irreversible read_mode rejected when storage > 0.
         let err =
-            TrxRetryConfig::resolve(1, 20, 120, false, HttpReadMode::Irreversible).unwrap_err();
+            TrxRetryConfig::resolve(1, 20, 120, 300, 1024, 64, false, HttpReadMode::Irreversible)
+                .unwrap_err();
         assert!(err.contains("read_mode"), "{err}");
 
-        // Interval < 20 rejected.
-        let err = TrxRetryConfig::resolve(1, 19, 120, false, HttpReadMode::Head).unwrap_err();
+        // Interval < 20 rejected when storage > 0.
+        let err = TrxRetryConfig::resolve(1, 19, 120, 300, 1024, 64, false, HttpReadMode::Head)
+            .unwrap_err();
         assert!(err.contains("transaction_retry_interval_sec"), "{err}");
 
-        // Max expiration <= interval rejected.
-        let err = TrxRetryConfig::resolve(1, 20, 20, false, HttpReadMode::Head).unwrap_err();
+        // Max expiration <= interval rejected when storage > 0.
+        let err = TrxRetryConfig::resolve(1, 20, 20, 300, 1024, 64, false, HttpReadMode::Head)
+            .unwrap_err();
         assert!(
             err.contains("transaction_retry_max_expiration_sec"),
             "{err}"
         );
 
+        // Included stall timeout < 30 rejected when storage > 0.
+        let err = TrxRetryConfig::resolve(1, 20, 120, 29, 1024, 64, false, HttpReadMode::Head)
+            .unwrap_err();
+        assert!(
+            err.contains("transaction_retry_included_stall_timeout_sec"),
+            "{err}"
+        );
+
+        // max_waiters == 0 rejected when storage > 0.
+        let err =
+            TrxRetryConfig::resolve(1, 20, 120, 300, 0, 64, false, HttpReadMode::Head).unwrap_err();
+        assert!(err.contains("transaction_retry_max_waiters"), "{err}");
+
         // Overflowing storage GB rejected.
         let err =
-            TrxRetryConfig::resolve(u64::MAX, 20, 120, false, HttpReadMode::Head).unwrap_err();
+            TrxRetryConfig::resolve(u64::MAX, 20, 120, 300, 1024, 64, false, HttpReadMode::Head)
+                .unwrap_err();
         assert!(
             err.contains("transaction_retry_max_storage_size_gb"),
             "{err}"
         );
 
-        // Valid head and speculative configs succeed.
-        let ok_head = TrxRetryConfig::resolve(1, 20, 120, false, HttpReadMode::Head).unwrap();
+        // Valid head and speculative configs succeed (including max_waiters_per_ip = 0 unlimited).
+        let ok_head =
+            TrxRetryConfig::resolve(1, 20, 120, 300, 1024, 0, false, HttpReadMode::Head).unwrap();
         assert!(ok_head.is_enabled());
         assert_eq!(ok_head.max_storage_bytes, BYTES_PER_GIB);
+        assert_eq!(ok_head.max_waiters_per_ip, 0);
         let ok_spec =
-            TrxRetryConfig::resolve(2, 25, 180, false, HttpReadMode::Speculative).unwrap();
+            TrxRetryConfig::resolve(2, 25, 180, 420, 2048, 32, false, HttpReadMode::Speculative)
+                .unwrap();
         assert_eq!(ok_spec.max_storage_bytes, 2 * BYTES_PER_GIB);
         assert_eq!(ok_spec.retry_interval, Duration::from_secs(25));
         assert_eq!(ok_spec.max_expiration, Duration::from_secs(180));
+        assert_eq!(ok_spec.included_stall_timeout, Duration::from_secs(420));
+        assert_eq!(ok_spec.max_tracked_transactions, 2048);
+        assert_eq!(ok_spec.max_waiters_per_ip, 32);
 
-        // Disabled (0 GB) allowed on producer and irreversible nodes.
+        // Disabled (0 GB) skips companion validation and is allowed on producer/irreversible nodes.
         let disabled_prod =
-            TrxRetryConfig::resolve(0, 20, 120, true, HttpReadMode::Irreversible).unwrap();
+            TrxRetryConfig::resolve(0, 10, 5, 1, 0, 0, true, HttpReadMode::Irreversible).unwrap();
         assert!(!disabled_prod.is_enabled());
     }
 
@@ -1010,7 +1185,7 @@ mod tests {
             sched_trace,
             soft_trace,
         ];
-        db.on_applied_block_transactions(100, &traces, |t| {
+        db.on_applied_block_transactions(100, &traces, t0, |t| {
             Ok(json!({
                 "transaction_id": t.id.to_string(),
                 "processed": { "block_num": t.block_num },
@@ -1068,7 +1243,10 @@ mod tests {
         db.on_applied_block_transactions(
             50,
             &[make_trace(id, 50, TransactionStatus::Executed)],
-            |t| Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } })),
+            t0 + Duration::from_secs(1),
+            |t| {
+                Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } }))
+            },
         );
         assert!(db.estimated_bytes() > base_bytes);
         assert_bytes_exact(&db);
@@ -1098,7 +1276,10 @@ mod tests {
         db.on_applied_block_transactions(
             55,
             &[make_trace(id, 55, TransactionStatus::Executed)],
-            |t| Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } })),
+            t0 + Duration::from_secs(36),
+            |t| {
+                Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } }))
+            },
         );
         let _ = db.on_accepted_block(56, t0 + Duration::from_secs(37));
         assert!(rx.try_recv().is_err());
@@ -1116,38 +1297,44 @@ mod tests {
         let mut db = TrxRetryDb::new(test_config());
 
         let id_lib_exp = tx_id_byte(31);
-        let id_wall_exp = tx_id_byte(32);
+        let id_unseen_wall_exp = tx_id_byte(32);
         let id_shutdown = tx_id_byte(33);
 
         let mut rx_lib_exp = db
             .track_transaction(id_lib_exp, vec![1; 16], 1_700_000_030, None, now_us, t0)
             .unwrap();
-        let mut rx_wall_exp = db
-            .track_transaction(id_wall_exp, vec![2; 16], 1_700_000_060, None, now_us, t0)
+        let mut rx_unseen_wall_exp = db
+            .track_transaction(
+                id_unseen_wall_exp,
+                vec![2; 16],
+                1_700_000_060,
+                None,
+                now_us,
+                t0,
+            )
             .unwrap();
         let mut rx_shutdown = db
             .track_transaction(id_shutdown, vec![3; 16], 1_700_000_120, None, now_us, t0)
             .unwrap();
 
-        // Mark id_wall_exp included in block 10 (LIB stalled at 5) to verify LIB-stall guard.
-        db.on_applied_block_transactions(
-            10,
-            &[make_trace(id_wall_exp, 10, TransactionStatus::Executed)],
-            |t| Ok(json!({ "transaction_id": t.id.to_string(), "processed": {} })),
-        );
-
-        // LIB timestamp reaches 1_700_000_030 -> id_lib_exp expires with 3040005.
+        // LIB timestamp reaches 1_700_000_030 -> unseen id_lib_exp expires with 3040005.
         db.on_irreversible_block(5, 1_700_000_030);
         let err = rx_lib_exp.try_recv().unwrap().unwrap_err();
         assert_eq!(err.to_spring_rpc_error().fc_code(), 3_040_005);
         assert_eq!(err.to_spring_rpc_error().name(), "expired_tx_exception");
-        assert!(rx_wall_exp.try_recv().is_err());
+        assert!(rx_unseen_wall_exp.try_recv().is_err());
 
-        // Wall-clock sweep before grace (1_700_000_089 < 60 + 30) does not expire id_wall_exp.
-        assert_eq!(db.sweep_wall_clock_expired(1_700_000_089), 0);
-        // At 1_700_000_090 (60 + 30) -> expires even though included in stalled reversible block!
-        assert_eq!(db.sweep_wall_clock_expired(1_700_000_090), 1);
-        let err = rx_wall_exp.try_recv().unwrap().unwrap_err();
+        // Wall-clock sweep before grace (1_700_000_089 < 60 + 30) does not expire unseen tx.
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_089, t0 + Duration::from_secs(89)),
+            0
+        );
+        // At 1_700_000_090 (60 + 30) -> unseen tx expires with 3040005.
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_090, t0 + Duration::from_secs(90)),
+            1
+        );
+        let err = rx_unseen_wall_exp.try_recv().unwrap().unwrap_err();
         assert_eq!(err.to_spring_rpc_error().fc_code(), 3_040_005);
         assert_eq!(db.metrics_snapshot().expired_total, 2);
         assert_bytes_exact(&db);
@@ -1158,6 +1345,139 @@ mod tests {
         assert_eq!(err.to_spring_rpc_error().http_status(), 503);
         assert_eq!(db.len(), 0);
         assert_eq!(db.estimated_bytes(), 0);
+        assert_bytes_exact(&db);
+    }
+
+    #[test]
+    fn included_tx_never_emits_expired_tx_exception_and_handles_finality_stall_and_rollback() {
+        let now_us = 1_700_000_000_000_000u64;
+        let t0 = Instant::now();
+        let mut db = TrxRetryDb::new(test_config());
+
+        // 1. Legacy DPoS LIB lag scenario (~165s): tx expires at +30s, lands in block 10 at +1s,
+        //    stays tracked well past expiration + 30s grace, and still acks 202 when LIB arrives.
+        let id_slow_lib = tx_id_byte(41);
+        let mut rx_slow_lib = db
+            .track_transaction(id_slow_lib, vec![1; 16], 1_700_000_030, None, now_us, t0)
+            .unwrap();
+        db.on_applied_block_transactions(
+            10,
+            &[make_trace(id_slow_lib, 10, TransactionStatus::Executed)],
+            t0 + Duration::from_secs(1),
+            |t| Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } })),
+        );
+        // Even at t = +180s (far past expiration 30s + grace 30s = 60s), sweep MUST NOT expire it!
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_180, t0 + Duration::from_secs(180)),
+            0
+        );
+        assert!(rx_slow_lib.try_recv().is_err());
+        // LIB arrives at block 10 -> acks 202!
+        db.on_irreversible_block(10, 1_700_000_181);
+        let res = rx_slow_lib.try_recv().unwrap().unwrap();
+        assert_eq!(res["processed"]["block_num"], 10);
+
+        // 2. Permanent finality stall past included_stall_timeout (300s): fails with HTTP 408
+        //    deadline_exception mentioning reversible block #20, NEVER 3040005 expired_tx_exception.
+        let id_stalled = tx_id_byte(42);
+        let mut rx_stalled = db
+            .track_transaction(id_stalled, vec![2; 16], 1_700_000_030, None, now_us, t0)
+            .unwrap();
+        let t_included = t0 + Duration::from_secs(2);
+        db.on_applied_block_transactions(
+            20,
+            &[make_trace(id_stalled, 20, TransactionStatus::Executed)],
+            t_included,
+            |t| Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } })),
+        );
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_301, t_included + Duration::from_secs(299)),
+            0
+        );
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_302, t_included + Duration::from_secs(300)),
+            1
+        );
+        let err = rx_stalled.try_recv().unwrap().unwrap_err();
+        let rpc = err.to_spring_rpc_error();
+        assert_eq!(rpc.http_status(), 408);
+        assert_eq!(rpc.fc_code(), 3_080_006);
+        assert_eq!(rpc.name(), "deadline_exception");
+        assert!(
+            rpc.detail().contains("reversible block #20"),
+            "{}",
+            rpc.detail()
+        );
+
+        // 3. Included tx that gets rolled back before stalling returns to unseen expiry semantics
+        //    (expires with 3040005 expired_tx_exception once past expiration + grace).
+        let id_rolled = tx_id_byte(43);
+        let mut rx_rolled = db
+            .track_transaction(id_rolled, vec![3; 16], 1_700_000_030, None, now_us, t0)
+            .unwrap();
+        db.on_applied_block_transactions(
+            30,
+            &[make_trace(id_rolled, 30, TransactionStatus::Executed)],
+            t0 + Duration::from_secs(1),
+            |t| Ok(json!({ "transaction_id": t.id.to_string(), "processed": { "block_num": t.block_num } })),
+        );
+        // Past expiration + grace while still included -> NOT expired.
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_070, t0 + Duration::from_secs(70)),
+            0
+        );
+        // Fork rollback drops block 30 -> now unseen, so next sweep expires with 3040005!
+        db.on_rollback_to(30, t0 + Duration::from_secs(71));
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_071, t0 + Duration::from_secs(71)),
+            1
+        );
+        let err = rx_rolled.try_recv().unwrap().unwrap_err();
+        assert_eq!(err.to_spring_rpc_error().fc_code(), 3_040_005);
+        assert_eq!(err.to_spring_rpc_error().name(), "expired_tx_exception");
+        assert_bytes_exact(&db);
+    }
+
+    #[test]
+    fn untrack_and_closed_waiter_pruning_free_slots_without_bumping_expired() {
+        let now_us = 1_700_000_000_000_000u64;
+        let t0 = Instant::now();
+        let mut db = TrxRetryDb::new(test_config());
+
+        let id_untrack = tx_id_byte(51);
+        let id_closed = tx_id_byte(52);
+        let id_live = tx_id_byte(53);
+
+        let _rx_untrack = db
+            .track_transaction(id_untrack, vec![1; 32], 1_700_000_100, None, now_us, t0)
+            .unwrap();
+        let rx_closed = db
+            .track_transaction(id_closed, vec![2; 32], 1_700_000_100, None, now_us, t0)
+            .unwrap();
+        let _rx_live = db
+            .track_transaction(id_live, vec![3; 32], 1_700_000_100, None, now_us, t0)
+            .unwrap();
+        assert_eq!(db.len(), 3);
+        assert_bytes_exact(&db);
+
+        // Explicit untrack removes id_untrack cleanly.
+        assert!(db.untrack(&id_untrack));
+        assert!(!db.untrack(&id_untrack));
+        assert!(!db.contains(&id_untrack));
+        assert_eq!(db.len(), 2);
+        assert_bytes_exact(&db);
+
+        // Dropping rx_closed causes sweep_wall_clock_expired to prune id_closed even before
+        // expiration, while keeping id_live intact and leaving expired_total == 0.
+        drop(rx_closed);
+        assert_eq!(
+            db.sweep_wall_clock_expired(1_700_000_010, t0 + Duration::from_secs(10)),
+            1
+        );
+        assert!(!db.contains(&id_closed));
+        assert!(db.contains(&id_live));
+        assert_eq!(db.len(), 1);
+        assert_eq!(db.metrics_snapshot().expired_total, 0);
         assert_bytes_exact(&db);
     }
 }

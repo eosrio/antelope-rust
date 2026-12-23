@@ -592,6 +592,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 self.trx_retry.on_applied_block_transactions(
                     joined.block_num,
                     &joined.transaction_traces,
+                    now,
                     |trace| {
                         crate::http_api::format_transaction_response_with_abi_lookup(
                             trace,
@@ -617,6 +618,8 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 .unwrap_or(0)
                 / 1_000_000) as u32;
             self.trx_retry.on_irreversible_block(lib_num, lib_ts_sec);
+            let wall_now_sec = (u64::try_from((self.clock)()).unwrap_or(0) / 1_000_000) as u32;
+            self.trx_retry.sweep_wall_clock_expired(wall_now_sec, now);
         }
     }
 
@@ -922,6 +925,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 WriterCommand::Shutdown => break,
                 WriterCommand::DrainApiQueue => {
                     api_schedule.drain(self, commands, api_queue, false);
+                }
+                WriterCommand::UntrackRetryTrx { tx_id } => {
+                    self.trx_retry.untrack(&tx_id);
                 }
                 WriterCommand::HeadState { reply } => {
                     let _ = reply.send(self.head());
@@ -1253,7 +1259,8 @@ impl<B: FinalizedBackend> ApiJobRunner for LegacyWriter<B> {
             return;
         }
         let now_sec = (u64::try_from((self.clock)()).unwrap_or(0) / 1_000_000) as u32;
-        self.trx_retry.sweep_wall_clock_expired(now_sec);
+        self.trx_retry
+            .sweep_wall_clock_expired(now_sec, Instant::now());
     }
 }
 
