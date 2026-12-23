@@ -1,6 +1,6 @@
 //! Off-thread parallel transaction ECDSA signature pre-recovery & fail-closed binding hints.
 //!
-//! Moves classical transaction signature recovery (`K1`, `R1`, `WebAuthn`, `EM`, `ED`) and
+//! Moves classical transaction signature recovery (`K1`, `R1`, `WebAuthn`, `EM`, `ED`, `TR`) and
 //! `PackedTransaction` unpacking/decompression off the single-threaded [`crate::SavannaChainController`]
 //! execution lane onto a bounded `std::thread` worker pool ([`PreRecoveryPool`]) — matching
 //! Spring's off-thread `transaction_metadata::recover_keys` architecture while obeying
@@ -15,7 +15,7 @@
 //! `recover_transaction_keys_for_spec` with `CanonicalCheckMode::EnforceCanonical` and
 //! `allow_duplicate_keys = false`) and cryptographically binds:
 //! - `chain_id: Checksum256`,
-//! - `allow_em_ed_keys: bool` and the exact `ChainSpec.extensions.key_types` bitmask, and
+//! - `allow_wallet_keys: bool` (`EM`/`ED`/`TR`) and the exact `ChainSpec.extensions.key_types` bitmask, and
 //! - `packed_trx_sha256: Checksum256` (exact SHA-256 of canonical `fc::raw`-encoded
 //!   `PackedTransaction` bytes covering `signatures`, `compression`, `packed_context_free_data`,
 //!   and `packed_trx`).
@@ -64,6 +64,7 @@ const KEY_TYPE_LMS: u16 = 1 << 6;
 const KEY_TYPE_MLDSA65: u16 = 1 << 7;
 const KEY_TYPE_FNDSA512: u16 = 1 << 8;
 const KEY_TYPE_FNDSA1024: u16 = 1 << 9;
+const KEY_TYPE_TR: u16 = 1 << 10;
 
 /// Captures the exact set of transaction signature key types permitted by `spec`.
 #[inline]
@@ -99,13 +100,16 @@ pub(crate) fn spec_key_types_mask(spec: &ChainSpec) -> u16 {
     if spec.supports_key_type("FNDSA1024") {
         mask |= KEY_TYPE_FNDSA1024;
     }
+    if spec.supports_key_type("TR") {
+        mask |= KEY_TYPE_TR;
+    }
     mask
 }
 
-/// Returns `true` iff `spec_mask` enables fork wallet key extensions (`EM` or `ED`).
+/// Returns `true` iff `spec_mask` enables fork wallet key extensions (`EM`, `ED`, or `TR`).
 #[inline]
-const fn mask_allows_em_ed_keys(spec_mask: u16) -> bool {
-    (spec_mask & (KEY_TYPE_EM | KEY_TYPE_ED)) != 0
+const fn mask_allows_wallet_keys(spec_mask: u16) -> bool {
+    (spec_mask & (KEY_TYPE_EM | KEY_TYPE_ED | KEY_TYPE_TR)) != 0
 }
 
 /// Computes the exact SHA-256 of canonical `fc::raw`-encoded [`PackedTransaction`] bytes
@@ -142,7 +146,7 @@ pub fn packed_transaction_sha256(packed: &PackedTransaction) -> Result<Checksum2
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRecoveredTx {
     chain_id: Checksum256,
-    allow_em_ed_keys: bool,
+    allow_wallet_keys: bool,
     spec_key_types_mask: u16,
     packed_trx_sha256: Checksum256,
     tx_id: Checksum256,
@@ -156,7 +160,7 @@ pub struct PreRecoveredTx {
 impl PreRecoveredTx {
     /// Unpacks `packed` (handling both uncompressed and zlib-compressed transactions), computes
     /// canonical `tx_id` and `packed_trx_sha256`, and recovers all classical signing keys
-    /// (`K1`, `R1`, `WA`, `EM`, `ED`) under `CanonicalCheckMode::EnforceCanonical` gated by `spec`.
+    /// (`K1`, `R1`, `WA`, `EM`, `ED`, `TR`) under `CanonicalCheckMode::EnforceCanonical` gated by `spec`.
     ///
     /// Returns `Err` if unpacking fails, any signature is malformed, non-canonical, duplicated,
     /// disallowed by `spec.extensions.key_types`, or a non-recoverable post-quantum signature
@@ -241,10 +245,10 @@ impl PreRecoveredTx {
                 block_num,
             )?;
         let spec_mask = spec_key_types_mask(spec);
-        let allow_em_ed_keys = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         Ok(Self {
             chain_id,
-            allow_em_ed_keys,
+            allow_wallet_keys,
             spec_key_types_mask: spec_mask,
             packed_trx_sha256,
             tx_id,
@@ -300,10 +304,10 @@ impl PreRecoveredTx {
             block_num,
         )?;
         let spec_mask = spec_key_types_mask(spec);
-        let allow_em_ed_keys = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         Ok(Self {
             chain_id,
-            allow_em_ed_keys,
+            allow_wallet_keys,
             spec_key_types_mask: spec_mask,
             packed_trx_sha256,
             tx_id,
@@ -346,7 +350,7 @@ impl PreRecoveredTx {
             .all(|(hint, expected_pk)| live_candidates.get(hint) == Some(expected_pk))
     }
 
-    /// Returns `true` iff ALL bound cryptographic fields (`chain_id`, `allow_em_ed_keys`, exact
+    /// Returns `true` iff ALL bound cryptographic fields (`chain_id`, `allow_wallet_keys`, exact
     /// `spec` key-type flags, and canonical `packed_trx_sha256`) match `(chain_id, spec, packed)`
     /// identically.
     ///
@@ -359,10 +363,10 @@ impl PreRecoveredTx {
         packed: &PackedTransaction,
     ) -> bool {
         let spec_mask = spec_key_types_mask(spec);
-        let allow_em_ed = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         if self.chain_id != *chain_id
             || self.spec_key_types_mask != spec_mask
-            || self.allow_em_ed_keys != allow_em_ed
+            || self.allow_wallet_keys != allow_wallet_keys
         {
             return false;
         }
@@ -379,10 +383,10 @@ impl PreRecoveredTx {
         spec_mask: u16,
         packed_trx_sha256: &Checksum256,
     ) -> bool {
-        let allow_em_ed = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         self.chain_id == *chain_id
             && self.spec_key_types_mask == spec_mask
-            && self.allow_em_ed_keys == allow_em_ed
+            && self.allow_wallet_keys == allow_wallet_keys
             && self.packed_trx_sha256 == *packed_trx_sha256
     }
 
@@ -392,10 +396,11 @@ impl PreRecoveredTx {
         self.chain_id
     }
 
-    /// Whether `EM`/`ED` wallet key extensions were enabled in the `ChainSpec` used during recovery.
+    /// Whether wallet key extensions (`EM`/`ED`/`TR`) were enabled in the `ChainSpec` used during
+    /// recovery.
     #[must_use]
-    pub const fn allow_em_ed_keys(&self) -> bool {
-        self.allow_em_ed_keys
+    pub const fn allow_wallet_keys(&self) -> bool {
+        self.allow_wallet_keys
     }
 
     /// Canonical `SHA-256(fc::raw::pack(packed_transaction))` bound to this recovery.
@@ -438,7 +443,7 @@ impl PreRecoveredTx {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRecoveredBlock {
     chain_id: Checksum256,
-    allow_em_ed_keys: bool,
+    allow_wallet_keys: bool,
     spec_key_types_mask: u16,
     block_num: u32,
     block_id: Option<Checksum256>,
@@ -461,7 +466,7 @@ impl PreRecoveredBlock {
         let spec_mask = spec_key_types_mask(spec);
         Self {
             chain_id,
-            allow_em_ed_keys: mask_allows_em_ed_keys(spec_mask),
+            allow_wallet_keys: mask_allows_wallet_keys(spec_mask),
             spec_key_types_mask: spec_mask,
             block_num: 0,
             block_id: None,
@@ -529,20 +534,20 @@ impl PreRecoveredBlock {
         entries: Vec<Option<PreRecoveredTx>>,
     ) -> Self {
         let spec_mask = spec_key_types_mask(spec);
-        let allow_em_ed_keys = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         let mut by_digest = HashMap::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
             if let Some(tx) = entry
                 && tx.chain_id == chain_id
                 && tx.spec_key_types_mask == spec_mask
-                && tx.allow_em_ed_keys == allow_em_ed_keys
+                && tx.allow_wallet_keys == allow_wallet_keys
             {
                 by_digest.entry(tx.packed_trx_sha256).or_insert(idx);
             }
         }
         Self {
             chain_id,
-            allow_em_ed_keys,
+            allow_wallet_keys,
             spec_key_types_mask: spec_mask,
             block_num,
             block_id,
@@ -604,17 +609,17 @@ impl PreRecoveredBlock {
         spec: &ChainSpec,
     ) -> Option<&PreRecoveredTx> {
         let spec_mask = spec_key_types_mask(spec);
-        let allow_em_ed = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         if self.chain_id != *chain_id
             || self.spec_key_types_mask != spec_mask
-            || self.allow_em_ed_keys != allow_em_ed
+            || self.allow_wallet_keys != allow_wallet_keys
         {
             return None;
         }
         self.entries.get(tx_index)?.as_ref().filter(|entry| {
             entry.chain_id == *chain_id
                 && entry.spec_key_types_mask == spec_mask
-                && entry.allow_em_ed_keys == allow_em_ed
+                && entry.allow_wallet_keys == allow_wallet_keys
         })
     }
 
@@ -622,7 +627,7 @@ impl PreRecoveredBlock {
     /// `tx_index` first in `O(1)` time and falling back to canonical `packed_trx_sha256` lookup.
     ///
     /// Fail-closed: returns `None` if `chain_id`, `spec` key-type flags (including
-    /// `allow_em_ed_keys`), or `packed_trx_sha256` do not match 100% identically.
+    /// `allow_wallet_keys`), or `packed_trx_sha256` do not match 100% identically.
     pub(crate) fn lookup_verified(
         &self,
         tx_index: usize,
@@ -631,10 +636,10 @@ impl PreRecoveredBlock {
         packed: &PackedTransaction,
     ) -> Option<&PreRecoveredTx> {
         let spec_mask = spec_key_types_mask(spec);
-        let allow_em_ed = mask_allows_em_ed_keys(spec_mask);
+        let allow_wallet_keys = mask_allows_wallet_keys(spec_mask);
         if self.chain_id != *chain_id
             || self.spec_key_types_mask != spec_mask
-            || self.allow_em_ed_keys != allow_em_ed
+            || self.allow_wallet_keys != allow_wallet_keys
         {
             return None;
         }
@@ -659,10 +664,11 @@ impl PreRecoveredBlock {
         self.chain_id
     }
 
-    /// Whether `EM`/`ED` wallet key extensions were enabled in the `ChainSpec` used during recovery.
+    /// Whether wallet key extensions (`EM`/`ED`/`TR`) were enabled in the `ChainSpec` used during
+    /// recovery.
     #[must_use]
-    pub const fn allow_em_ed_keys(&self) -> bool {
-        self.allow_em_ed_keys
+    pub const fn allow_wallet_keys(&self) -> bool {
+        self.allow_wallet_keys
     }
 
     /// Block height decoded from `raw_signed_block` (`0` when constructed via [`Self::empty`] or
@@ -2308,5 +2314,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wallet_key_mask_covers_em_ed_and_tr() {
+        let chain_id = Checksum256([0x42u8; 32]);
+        let core_spec = test_spec(chain_id, vec!["K1".into(), "R1".into(), "WA".into()]);
+        assert!(!mask_allows_wallet_keys(spec_key_types_mask(&core_spec)));
+        assert!(!PreRecoveredBlock::empty(chain_id, &core_spec).allow_wallet_keys());
+
+        for wallet_type in ["EM", "ED", "TR"] {
+            let spec = test_spec(
+                chain_id,
+                vec!["K1".into(), "R1".into(), "WA".into(), wallet_type.into()],
+            );
+            let mask = spec_key_types_mask(&spec);
+            assert!(
+                mask_allows_wallet_keys(mask),
+                "{wallet_type} must enable wallet key flag"
+            );
+            assert!(PreRecoveredBlock::empty(chain_id, &spec).allow_wallet_keys());
+        }
     }
 }

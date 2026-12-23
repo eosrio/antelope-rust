@@ -588,7 +588,10 @@ fn parse_genesis_public_key(raw: &str, spec: &ChainSpec, label: &str) -> Result<
 
 fn validate_block_signing_key(key: &WirePublicKey, label: &str) -> Result<()> {
     ensure!(
-        !matches!(key, WirePublicKey::Em(_) | WirePublicKey::Ed(_)),
+        !matches!(
+            key,
+            WirePublicKey::Em(_) | WirePublicKey::Ed(_) | WirePublicKey::Tr(_)
+        ),
         "{label} cannot use wallet-only key type '{}' for block signing",
         key.key_type_name()
     );
@@ -1343,9 +1346,12 @@ fn resolve_activated_features(
     whitelisted.sort_unstable();
     whitelisted.dedup();
 
-    // Must exceed the highest enabled `WirePublicKey::key_type_tag()` (`0=K1..9=FNDSA1024`) so
-    // `host_adapter` accepts all key types enabled by `spec`.
-    let num_supported_key_types = if spec.supports_key_type("FNDSA1024") {
+    // Must exceed the highest enabled `WirePublicKey::key_type_tag()` (`0=K1..9=FNDSA1024`,
+    // `10=TR`) so `host_adapter` accepts all key types enabled by `spec`. The host also requires
+    // the spec to name a type, so the tags below one that is enabled stay closed.
+    let num_supported_key_types = if spec.supports_key_type("TR") {
+        11
+    } else if spec.supports_key_type("FNDSA1024") {
         10
     } else if spec.supports_key_type("FNDSA512") {
         9
@@ -3136,6 +3142,7 @@ mod tests {
         for (wallet_key, label) in [
             (WirePublicKey::Em(k1_bytes), "EM"),
             (WirePublicKey::Ed([0x42; 32]), "ED"),
+            (WirePublicKey::Tr(k1_bytes), "TR"),
         ] {
             let err = validate_block_signing_key(&wallet_key, label).unwrap_err();
             assert!(
@@ -3147,7 +3154,7 @@ mod tests {
         validate_block_signing_key(&WirePublicKey::K1(k1_bytes), "K1").unwrap();
 
         // 2. `PUB_EM_` / `PUB_ED_` strings fail closed in both `initial_key` and `initial_producers`.
-        for wallet_pk in ["PUB_EM_dummy", "PUB_ED_dummy"] {
+        for wallet_pk in ["PUB_EM_dummy", "PUB_ED_dummy", "PUB_TR_dummy"] {
             let doc_default = format!(
                 r#"{{
                     "initial_timestamp": "2026-12-10T00:00:00.000",
@@ -3244,6 +3251,7 @@ mod tests {
             (&["K1", "R1", "WA", "BLS", "MLDSA65"], 8),
             (&["K1", "R1", "WA", "BLS", "FNDSA512"], 9),
             (&["K1", "R1", "WA", "BLS", "FNDSA1024"], 10),
+            (&["K1", "R1", "WA", "BLS", "TR"], 11),
         ];
         for &(key_types, expected_count) in cases {
             let mut pq_spec = test_spec();

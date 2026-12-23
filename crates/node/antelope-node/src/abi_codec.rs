@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use antelope_crypto::{alcor_strings, sha256};
 use antelope_primitives::{Checksum256, Name, TimingSpec};
 use rs_abieos::{
-    AbiHandle, Abieos, BlockTimestampConfig, CodecLimits, CodecOptions, KeyFormatConfig,
+    AbiHandle, Abieos, BlockTimestampConfig, CodecLimits, CodecOptions, ExtendedKeyEncoding,
+    ExtendedKeyType, KeyFormatConfig,
 };
 use serde::Deserialize;
 use serde_json::{Number, Value};
@@ -59,10 +60,36 @@ const MAX_NORMALIZE_DEPTH: usize = CodecLimits::DEFAULT_MAX_RECURSION_DEPTH;
 
 /// Key format matching Spring 1.2.2 (`libraries/libfc/src/crypto/public_key.cpp`):
 /// K1 public keys format with the legacy `"EOS"` prefix while R1/WA use `PUB_R1_`/`PUB_WA_`
-/// and extended Alcor `EM`/`ED` variants are recognized.
+/// and the extended `EM`/`ED`/`TR` wallet variants are recognized.
 #[must_use]
 pub(crate) fn spring_key_format_config() -> KeyFormatConfig {
-    KeyFormatConfig::alcor_testnet().with_emit_legacy_k1(true)
+    KeyFormatConfig::alcor_testnet()
+        .with_extended_type(tron_key_type())
+        .with_emit_legacy_k1(true)
+}
+
+/// `TR` (Tron / TronLink secp256k1) key and signature variant (`index = 10`), in the same
+/// hex form as `EM`: `PUB_TR_0x` + compressed point, `SIG_TR_0x` + `r || s || v`.
+fn tron_key_type() -> ExtendedKeyType {
+    ExtendedKeyType {
+        variant_index: 10,
+        tag: "TR".into(),
+        public_key_len: Some(33),
+        private_key_len: Some(32),
+        signature_len: Some(65),
+        encoding: ExtendedKeyEncoding::Hex {
+            emit_0x_prefix: true,
+        },
+    }
+}
+
+/// The `EM`-form key prefixes: hex of a secp256k1 point, uncompressed when printed.
+const HEX_K1_WALLET_KEY_PREFIXES: [&str; 2] = ["PUB_EM_", "PUB_TR_"];
+
+fn split_hex_k1_wallet_key(key: &str) -> Option<(&'static str, &str)> {
+    HEX_K1_WALLET_KEY_PREFIXES
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix).map(|body| (*prefix, body)))
 }
 
 /// [`CodecOptions`] for API (de)serialization using the default chain timing (2000-01-01 / 500 ms).
@@ -216,7 +243,7 @@ fn prepare_key(ty: &str, value: &mut Value) -> Result<(), AbiCodecError> {
     };
     let invalid = |e: antelope_crypto::CryptoError| AbiCodecError::Other(e.to_string());
     if ty == "public_key"
-        && let Some(body) = s.strip_prefix("PUB_EM_")
+        && let Some((prefix, body)) = split_hex_k1_wallet_key(s)
     {
         let digits = body
             .strip_prefix("0x")
@@ -226,7 +253,7 @@ fn prepare_key(ty: &str, value: &mut Value) -> Result<(), AbiCodecError> {
         // rs_abieos input. Validate and compress only Spring's longer forms.
         if matches!(digits.len(), 128 | 130) {
             let key = alcor_strings::parse_em_public_key_body(digits).map_err(invalid)?;
-            *s = format!("PUB_EM_0x{}", hex::encode(key));
+            *s = format!("{prefix}0x{}", hex::encode(key));
         }
     } else if ty == "public_key"
         && let Some(body) = s.strip_prefix("PUB_ED_")
@@ -454,14 +481,14 @@ impl AbiSchema {
                 }
                 return Ok(());
             }
-            // `rs_abieos` prints Alcor `EM` keys as `PUB_EM_0x` + the compressed point;
-            // alcor-chain's Spring prints the uncompressed point without `0x`.
+            // `rs_abieos` prints `EM` and `TR` keys as `PUB_EM_0x` / `PUB_TR_0x` + the compressed
+            // point; the Spring string form is the uncompressed point without `0x`.
             "public_key" => {
                 if let Value::String(key) = value
-                    && let Some(body) = key.strip_prefix("PUB_EM_")
+                    && let Some((prefix, body)) = split_hex_k1_wallet_key(key)
                     && let Ok(compressed) = alcor_strings::parse_em_public_key_body(body)
                 {
-                    *key = format!("PUB_EM_{}", alcor_strings::em_public_key_body(&compressed));
+                    *key = format!("{prefix}{}", alcor_strings::em_public_key_body(&compressed));
                 }
                 return Ok(());
             }
@@ -644,6 +671,7 @@ pub(crate) fn json_to_bin(
     let json = if entry.schema.has_bool
         || strip_abi_type_modifiers(type_name) == "bool"
         || json.contains("PUB_EM_")
+        || json.contains("PUB_TR_")
         || json.contains("_ED_")
         || json.contains("\\u")
     {
@@ -1207,6 +1235,60 @@ mod tests {
         assert!(json_to_bin(entry, "public_key", &invalid, &cancel).is_err());
         let oversized = format!("\"PUB_ED_{}\"", "1".repeat(45));
         assert!(json_to_bin(entry, "public_key", &oversized, &cancel).is_err());
+    }
+
+    /// `TR` keys and signatures print like `EM` ones under their own prefix, both ways.
+    #[test]
+    fn tron_keys_and_signatures_round_trip() {
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "structs": [
+                    { "name": "row", "base": "", "fields": [
+                        { "name": "key", "type": "public_key" },
+                        { "name": "sig", "type": "signature" }
+                    ]}
+                ]
+            }"#,
+        );
+        let compressed = "038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75";
+        let sig = concat!(
+            "07ecaaa816701bc0954ac62182e0455d0a7a229c6b4b5077526feb1372e7bdb2",
+            "665696034727880ab806b0c33f0b7552ed0a17b0b8923bb03729857e8159b0f01c",
+        );
+        let mut bin = vec![10];
+        bin.extend_from_slice(&hex::decode(compressed).unwrap());
+        bin.push(10);
+        bin.extend_from_slice(&hex::decode(sig).unwrap());
+
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("keys"), || Some(abi)).unwrap().unwrap();
+        let val = bin_to_json_value(entry, "row", &bin, &cancel).unwrap();
+
+        let key = format!(
+            "PUB_TR_{}",
+            alcor_strings::em_public_key_body(
+                &hex::decode(compressed).unwrap().try_into().unwrap()
+            )
+        );
+        assert_eq!(val["key"], key.as_str());
+        assert_eq!(val["sig"], format!("SIG_TR_0x{sig}"));
+        assert_eq!(
+            json_to_bin(entry, "row", &val.to_string(), &cancel).unwrap(),
+            bin
+        );
+        // The compressed form is accepted as input too.
+        let compressed_input = serde_json::json!({
+            "key": format!("PUB_TR_0x{compressed}"),
+            "sig": format!("SIG_TR_0x{sig}"),
+        });
+        assert_eq!(
+            json_to_bin(entry, "row", &compressed_input.to_string(), &cancel).unwrap(),
+            bin
+        );
+        let off_curve = format!("\"PUB_TR_04{}\"", "ff".repeat(64));
+        assert!(json_to_bin(entry, "public_key", &off_curve, &cancel).is_err());
     }
 
     /// Issue #7: Spring 1.2.2 value format parity for hex casing, int64/uint64 thresholds,

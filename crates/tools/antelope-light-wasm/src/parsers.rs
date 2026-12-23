@@ -537,7 +537,12 @@ pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature, String> {
             .map_err(|e| format!("invalid SIG_ED: {e}"))?;
         return Ok(WireSignature::Ed(sig));
     }
+    if let Some(body) = s.strip_prefix("SIG_TR_") {
+        let sig = antelope_crypto::alcor_strings::parse_em_signature_body(body)
+            .map_err(|e| format!("invalid SIG_TR: {e}"))?;
+        return Ok(WireSignature::Tr(sig));
+    }
     Err(format!(
-        "unsupported signature format '{s}' (expected SIG_K1_, SIG_R1_, SIG_WA_, SIG_EM_, or SIG_ED_)"
+        "unsupported signature format '{s}' (expected SIG_K1_, SIG_R1_, SIG_WA_, SIG_EM_, SIG_ED_, or SIG_TR_)"
     ))
 }

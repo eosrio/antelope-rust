@@ -48,11 +48,13 @@ pub use bls_threshold::{
 pub use ecdsa::{
     ALCOR_TRANSACTION_SIGNING_PREFIX, COMPACT_PUBLIC_KEY_LEN, COMPACT_SIGNATURE_LEN,
     ED_WIRE_SIGNATURE_LEN, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, EM_SIGNATURE_LEN,
-    UNCOMPRESSED_PUBLIC_KEY_LEN, alcor_transaction_signing_text, ed25519_public_key_from_seed,
-    em_message_hash, em_personal_message, is_canonical_k1, is_low_s_r1, keccak256, recover_ed,
-    recover_em, recover_k1, recover_k1_uncompressed, recover_r1, recover_webauthn, sign_ed_wire,
-    sign_em_compact, sign_k1_compact, sign_r1_compact, validate_ed_public_key,
-    validate_em_public_key, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
+    PersonalSignWallet, UNCOMPRESSED_PUBLIC_KEY_LEN, alcor_transaction_signing_text,
+    ed25519_public_key_from_seed, em_message_hash, em_personal_message, is_canonical_k1,
+    is_low_s_r1, keccak256, recover_ed, recover_em, recover_k1, recover_k1_uncompressed,
+    recover_r1, recover_tr, recover_webauthn, sign_ed_wire, sign_em_compact, sign_k1_compact,
+    sign_r1_compact, sign_tr_compact, tr_message_hash, validate_ed_public_key,
+    validate_em_public_key, validate_tr_public_key, verify_ed25519, verify_em, verify_k1,
+    verify_r1, verify_tr, verify_webauthn,
 };
 pub use fndsa::{
     ANTELOPE_FNDSA512_POP_CTX, ANTELOPE_FNDSA1024_POP_CTX, FNDSA512_CHECKSUM_DOMAIN,

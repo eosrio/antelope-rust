@@ -8,6 +8,7 @@ use std::sync::Arc;
 use antelope_crypto::{
     CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, FnDsa512PublicKey, FnDsa1024PublicKey,
     LmsPublicKey, MlDsa65PublicKey, PublicKey, Signature, sha256, validate_em_public_key,
+    validate_tr_public_key,
 };
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight,
@@ -1939,6 +1940,12 @@ pub fn validate_authority_key_types_for_spec(
                     reason: format!("invalid EM public key in authority: {e}"),
                 })?;
             }
+            WirePublicKey::Tr(bytes) => {
+                validate_tr_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid TR public key in authority: {e}"),
+                })?;
+            }
             WirePublicKey::Lms(bytes) => {
                 LmsPublicKey::from_slice(bytes.as_slice()).map_err(|e| {
                     ChainError::ValidationFailed {
@@ -1972,7 +1979,8 @@ pub fn validate_authority_key_types_for_spec(
                 })?;
             }
             // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
-            // during authority storage applies only to `EM`, not `ED` (or `K1`).
+            // during authority storage applies only to `EM` (and `TR`, which has no Spring
+            // counterpart), not `ED` (or `K1`).
             WirePublicKey::Ed(_)
             | WirePublicKey::K1(_)
             | WirePublicKey::R1(_)
@@ -2035,6 +2043,18 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
                         actual: bytes.len(),
                     })?;
             Ok(WirePublicKey::Ed(arr))
+        }
+        PublicKey::Tr(bytes) => {
+            let arr: [u8; 33] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CodecError::InvalidFixedLength {
+                        kind: "WirePublicKey::Tr",
+                        expected: 33,
+                        actual: bytes.len(),
+                    })?;
+            Ok(WirePublicKey::Tr(arr))
         }
         PublicKey::Bls(_) => Err(CodecError::InvalidValue {
             reason: "BLS public key is not valid in transaction wire authorities",

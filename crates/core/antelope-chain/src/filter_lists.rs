@@ -469,7 +469,7 @@ pub fn parse_action_blacklist_entry(raw: &str) -> Result<(Name, Name), FilterLis
 }
 
 /// Parses any Antelope public key string (`EOS...`, `PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`,
-/// `PUB_EM_...`, `PUB_ED_...`, or PQ `PUB_*_...`) into its canonical [`WirePublicKey`].
+/// `PUB_EM_...`, `PUB_ED_...`, `PUB_TR_...`, or PQ `PUB_*_...`) into its canonical [`WirePublicKey`].
 pub fn parse_filter_public_key(raw: &str) -> Result<WirePublicKey, FilterListError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -641,6 +641,11 @@ mod tests {
         let em_str = format_any_public_key(&em_pk).unwrap();
         assert!(em_str.starts_with("PUB_EM_"));
         assert_eq!(parse_filter_public_key(&em_str).unwrap(), em_pk);
+
+        let tr_pk = WirePublicKey::Tr(k1_bytes);
+        let tr_str = format_any_public_key(&tr_pk).unwrap();
+        assert!(tr_str.starts_with("PUB_TR_"));
+        assert_eq!(parse_filter_public_key(&tr_str).unwrap(), tr_pk);
 
         let ed_pk = WirePublicKey::Ed(antelope_crypto::ed25519_public_key_from_seed(&[5u8; 32]));
         let ed_str = format_any_public_key(&ed_pk).unwrap();

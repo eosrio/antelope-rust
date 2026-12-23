@@ -539,36 +539,6 @@ fn ripemd160_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20
     Ok(hasher.finalize().into())
 }
 
-fn wire_key_type_index(sig: &WireSignature) -> u32 {
-    match sig {
-        WireSignature::K1(_) => 0,
-        WireSignature::R1(_) => 1,
-        WireSignature::WebAuthn(_) => 2,
-        WireSignature::Em(_) => 3,
-        WireSignature::Ed(_) => 4,
-        WireSignature::MlDsa { .. } => 5,
-        WireSignature::Lms { .. } => 6,
-        WireSignature::MlDsa65 { .. } => 7,
-        WireSignature::FnDsa512 { .. } => 8,
-        WireSignature::FnDsa1024 { .. } => 9,
-    }
-}
-
-fn wire_pubkey_type_index(pk: &WirePublicKey) -> u32 {
-    match pk {
-        WirePublicKey::K1(_) => 0,
-        WirePublicKey::R1(_) => 1,
-        WirePublicKey::WebAuthn(_) => 2,
-        WirePublicKey::Em(_) => 3,
-        WirePublicKey::Ed(_) => 4,
-        WirePublicKey::MlDsa(_) => 5,
-        WirePublicKey::Lms(_) => 6,
-        WirePublicKey::MlDsa65(_) => 7,
-        WirePublicKey::FnDsa512(_) => 8,
-        WirePublicKey::FnDsa1024(_) => 9,
-    }
-}
-
 fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
     match pk {
         PublicKey::K1(bytes) => {
@@ -604,6 +574,12 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
                 reason: "invalid ED key length".to_owned(),
             })?;
             Ok(WirePublicKey::Ed(arr))
+        }
+        PublicKey::Tr(bytes) => {
+            let arr: [u8; 33] = bytes.as_slice().try_into().map_err(|_| HostError::Crypto {
+                reason: "invalid TR key length".to_owned(),
+            })?;
+            Ok(WirePublicKey::Tr(arr))
         }
         _ => Err(HostError::Crypto {
             reason: "unsupported recovered key type".to_owned(),
@@ -709,10 +685,10 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             None
         }
         IntrinsicId::RecoverKey => {
-            dispatch_recover_key(args, mem, view, &|| backend.num_supported_key_types())?
+            dispatch_recover_key(args, mem, view, &|tag| backend.is_key_type_enabled(tag))?
         }
         IntrinsicId::AssertRecoverKey => {
-            dispatch_assert_recover_key(args, mem, view, &|| backend.num_supported_key_types())?
+            dispatch_assert_recover_key(args, mem, view, &|tag| backend.is_key_type_enabled(tag))?
         }
         IntrinsicId::K1Recover => dispatch_k1_recover(args, mem, view)?,
         IntrinsicId::Sha3 => {
@@ -1020,7 +996,7 @@ fn dispatch_recover_key(
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
-    num_supported_key_types: &dyn Fn() -> u32,
+    key_type_enabled: &dyn Fn(u32) -> bool,
 ) -> Result<Option<u64>, HostError> {
     let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -1034,8 +1010,8 @@ fn dispatch_recover_key(
     let wire_sig = WireSignature::fc_decode(&mut sig_reader).map_err(|e| HostError::Crypto {
         reason: format!("invalid packed signature: {e}"),
     })?;
-    let sig_which = wire_key_type_index(&wire_sig);
-    if sig_which >= num_supported_key_types() {
+    let sig_which = wire_sig.key_type_tag();
+    if !key_type_enabled(sig_which) {
         return Err(HostError::Crypto {
             reason: "Unactivated signature type used during recover_key".to_owned(),
         });
@@ -1134,7 +1110,7 @@ fn dispatch_assert_recover_key(
     args: &[u64],
     mem: &[u8],
     view: LinearMemoryView,
-    num_supported_key_types: &dyn Fn() -> u32,
+    key_type_enabled: &dyn Fn(u32) -> bool,
 ) -> Result<Option<u64>, HostError> {
     let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -1152,12 +1128,12 @@ fn dispatch_assert_recover_key(
     let wire_pub = WirePublicKey::fc_decode(&mut pub_reader).map_err(|e| HostError::Crypto {
         reason: format!("invalid packed public key: {e}"),
     })?;
-    if wire_key_type_index(&wire_sig) >= num_supported_key_types() {
+    if !key_type_enabled(wire_sig.key_type_tag()) {
         return Err(HostError::Crypto {
             reason: "Unactivated signature type used during assert_recover_key".to_owned(),
         });
     }
-    if wire_pubkey_type_index(&wire_pub) >= num_supported_key_types() {
+    if !key_type_enabled(wire_pub.key_type_tag()) {
         return Err(HostError::Crypto {
             reason: "Unactivated key type used when creating assert_recover_key".to_owned(),
         });
