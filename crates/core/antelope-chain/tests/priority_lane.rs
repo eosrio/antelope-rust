@@ -10,10 +10,10 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
-    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
-    MIN_PRIORITY_LANE_TRX_CPU_US, PriorityLane, PriorityLaneLimits, ProduceBlockRequest,
-    ProducedBlockOutcome, ProtocolFeature, SavannaChainController, SubjectiveBillingLane,
-    SubjectiveBillingUpdate, put_chain_permission, well_known_name,
+    ACCOUNT_FLAG_PRIVILEGED, Authority, BlockExhaustedThresholds, ChainPermissionRow,
+    EOSIO_ACCOUNT, ExecutionTier, MIN_PRIORITY_LANE_TRX_CPU_US, PriorityLane, PriorityLaneLimits,
+    ProduceBlockRequest, ProducedBlockOutcome, ProtocolFeature, SavannaChainController,
+    SubjectiveBillingLane, SubjectiveBillingUpdate, put_chain_permission, well_known_name,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
@@ -1467,4 +1467,413 @@ fn lane_write_then_fail_is_undone_before_fifo_and_peer_matches() {
         Some(0)
     );
     c.peer_applies(&out);
+}
+
+// Block exhaustion (Spring `block_is_exhausted`): once a FIFO transaction could not fit in the
+// block and the block has less CPU or NET left than its threshold, no further candidate is
+// started; every one left is kept for the next block.
+
+/// Block CPU budget of the block exhaustion tests, in microseconds: a `spin` is stopped by it,
+/// and it leaves room for several `noop`s.
+const EXHAUSTION_BLOCK_CPU_US: u64 = 40_000;
+
+fn thresholds(cpu_us: u32, net_bytes: u32) -> BlockExhaustedThresholds {
+    BlockExhaustedThresholds {
+        max_block_cpu_usage_threshold_us: cpu_us,
+        max_block_net_usage_threshold_bytes: net_bytes,
+    }
+}
+
+/// A FIFO block of `candidates` at the next slot on `ctrl`, with `block_cpu_us` of block CPU.
+fn produce_fifo(
+    ctrl: &mut SavannaChainController<MemBackend>,
+    signer: &LocalKeyStore,
+    mut req: ProduceBlockRequest,
+    block_cpu_us: Option<u64>,
+) -> ProducedBlockOutcome {
+    req.max_block_cpu_budget_us = block_cpu_us;
+    ctrl.produce_block_with_pre_recovered_and_lanes(req, &[], &[], signer, None)
+        .expect("FIFO block")
+}
+
+/// The one rejection of `trx` in `out`.
+fn kept<'a>(
+    out: &'a ProducedBlockOutcome,
+    trx: &PackedTransaction,
+) -> &'a antelope_chain::RejectedMempoolTransaction {
+    let found: Vec<_> = out
+        .rejected_transactions
+        .iter()
+        .filter(|r| r.trx_id == id(trx))
+        .collect();
+    assert_eq!(found.len(), 1, "{:?}", out.rejected_transactions);
+    assert!(!found[0].permanent, "{:?}", found[0]);
+    found[0]
+}
+
+/// A `spin` runs into the block's CPU limit. With less block CPU left than the threshold the
+/// block is exhausted: the `noop`s behind it would fit, but they are not started, and all three
+/// are kept for the next block.
+#[test]
+fn block_exhausted_below_the_cpu_threshold_starts_no_further_candidate() {
+    let mut c = TestCluster::new();
+    // More than the whole block budget: whatever is left is below the threshold.
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(50_000, 0))
+        .unwrap();
+    let spin = c.trx("alice", "spin", 1, 0);
+    let second = c.trx("bob", "noop", 2, 0);
+    // Fails as soon as it runs: row `1` of `flag` does not exist.
+    let failing = c.trx("carol", "need", 3, 0);
+    let candidates = vec![spin.clone(), second.clone(), failing.clone()];
+    let req = c.request(candidates.clone(), None);
+    let out = produce_fifo(
+        &mut c.local_ctrl,
+        &c.producer_signer,
+        req,
+        Some(EXHAUSTION_BLOCK_CPU_US),
+    );
+    // Started, `second` would be in the block, and `failing` would be a permanent rejection
+    // (`kept` checks that none is).
+    assert!(block_trx_ids(&out).is_empty(), "{:?}", block_trx_ids(&out));
+    assert_eq!(out.rejected_transactions.len(), 3);
+    assert!(
+        kept(&out, &spin)
+            .reason
+            .contains("block_cpu_usage_exceeded"),
+        "{:?}",
+        kept(&out, &spin)
+    );
+    for later in [&second, &failing] {
+        let reason = &kept(&out, later).reason;
+        assert!(reason.starts_with("block exhausted: "), "{reason}");
+        assert!(reason.contains("thresholds 50000us, 0 bytes"), "{reason}");
+    }
+    c.peer_applies(&out);
+
+    // The same candidates on a controller without thresholds: both are started.
+    let mut c = TestCluster::new();
+    let req = c.request(candidates, None);
+    let started = produce_fifo(
+        &mut c.local_ctrl,
+        &c.producer_signer,
+        req,
+        Some(EXHAUSTION_BLOCK_CPU_US),
+    );
+    assert_eq!(block_trx_ids(&started), ids(&[&second]));
+    let failed: Vec<_> = started
+        .rejected_transactions
+        .iter()
+        .filter(|r| r.trx_id == id(&failing))
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", started.rejected_transactions);
+    assert!(failed[0].permanent, "{:?}", failed[0]);
+}
+
+/// The same block with more block CPU left than the threshold is not exhausted: a smaller
+/// transaction might fit, so the `noop`s behind the `spin` run and are included.
+#[test]
+fn above_the_cpu_threshold_a_smaller_transaction_still_fits() {
+    let mut c = TestCluster::new();
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(1_000, 0))
+        .unwrap();
+    let spin = c.trx("alice", "spin", 1, 0);
+    let second = c.trx("bob", "noop", 2, 0);
+    let third = c.trx("carol", "noop", 3, 0);
+    let req = c.request(vec![spin.clone(), second.clone(), third.clone()], None);
+    let out = produce_fifo(
+        &mut c.local_ctrl,
+        &c.producer_signer,
+        req,
+        Some(EXHAUSTION_BLOCK_CPU_US),
+    );
+    assert_eq!(block_trx_ids(&out), ids(&[&second, &third]));
+    assert_eq!(out.rejected_transactions.len(), 1);
+    assert!(
+        kept(&out, &spin)
+            .reason
+            .contains("block_cpu_usage_exceeded"),
+        "{:?}",
+        kept(&out, &spin)
+    );
+    c.peer_applies(&out);
+}
+
+/// Two big transactions leave less block NET than the third needs. With less block NET left
+/// than the threshold the block is exhausted and the `noop` behind is not started; with more
+/// left, it fits and is included.
+#[test]
+fn block_exhausted_below_the_net_threshold_starts_no_further_candidate() {
+    let mut c = TestCluster::new();
+    // Each takes a little over 500_000 of the 1_048_576 bytes: under 48_576 bytes are left.
+    let big_a = c.trx("alice", "noop", 1, 500_000);
+    let big_b = c.trx("bob", "noop", 2, 500_000);
+    let too_big = c.trx("carol", "noop", 3, 60_000);
+    let small = c.trx("alice", "noop", 4, 0);
+    let candidates = vec![big_a.clone(), big_b.clone(), too_big.clone(), small.clone()];
+
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(0, 60_000))
+        .unwrap();
+    let req = c.request(candidates.clone(), None);
+    let out = produce_fifo(&mut c.local_ctrl, &c.producer_signer, req, None);
+    assert_eq!(block_trx_ids(&out), ids(&[&big_a, &big_b]));
+    // Billed CPU of the two large transactions, far from the 150 ms transaction limit.
+    let billed: Vec<u32> = out
+        .signed_block
+        .transactions
+        .iter()
+        .map(|r| r.header.cpu_usage_us)
+        .collect();
+    println!("billed CPU of the large transactions: {billed:?} us");
+    assert!(billed.iter().all(|&us| us < 75_000), "{billed:?}");
+    assert_eq!(out.rejected_transactions.len(), 2);
+    assert!(
+        kept(&out, &too_big)
+            .reason
+            .contains("block NET budget exhausted"),
+        "{:?}",
+        kept(&out, &too_big)
+    );
+    let reason = &kept(&out, &small).reason;
+    assert!(reason.starts_with("block exhausted: "), "{reason}");
+    assert!(reason.contains("thresholds 0us, 60000 bytes"), "{reason}");
+
+    // Spring's default of 1024 bytes is below what is left: the small one still fits.
+    c.peer_ctrl
+        .set_block_exhausted_thresholds(thresholds(0, 1_024))
+        .unwrap();
+    let req = c.request(candidates, None);
+    let above = produce_fifo(&mut c.peer_ctrl, &c.producer_signer, req, None);
+    assert_eq!(block_trx_ids(&above), ids(&[&big_a, &big_b, &small]));
+    assert_eq!(above.rejected_transactions.len(), 1);
+    assert!(
+        kept(&above, &too_big)
+            .reason
+            .contains("block NET budget exhausted"),
+        "{:?}",
+        kept(&above, &too_big)
+    );
+}
+
+/// With both thresholds `0` the block is never exhausted, whatever is left of it: the
+/// candidates behind a transaction that could not fit all run, as on a controller that was
+/// never given thresholds.
+#[test]
+fn zero_thresholds_never_end_the_block() {
+    // Block CPU: the `noop`s behind a `spin` stopped by the block's CPU limit.
+    let mut c = TestCluster::new();
+    assert_eq!(c.peer_ctrl.block_exhausted_thresholds(), thresholds(0, 0));
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(0, 0))
+        .unwrap();
+    let spin = c.trx("alice", "spin", 1, 0);
+    let second = c.trx("bob", "noop", 2, 0);
+    let third = c.trx("carol", "noop", 3, 0);
+    let candidates = vec![spin.clone(), second.clone(), third.clone()];
+    let req = c.request(candidates.clone(), None);
+    let set = produce_fifo(
+        &mut c.local_ctrl,
+        &c.producer_signer,
+        req,
+        Some(EXHAUSTION_BLOCK_CPU_US),
+    );
+    let req = c.request(candidates, None);
+    let unset = produce_fifo(
+        &mut c.peer_ctrl,
+        &c.producer_signer,
+        req,
+        Some(EXHAUSTION_BLOCK_CPU_US),
+    );
+    for out in [&set, &unset] {
+        assert_eq!(block_trx_ids(out), ids(&[&second, &third]));
+        assert_eq!(out.rejected_transactions.len(), 1);
+        assert!(
+            kept(out, &spin).reason.contains("block_cpu_usage_exceeded"),
+            "{:?}",
+            kept(out, &spin)
+        );
+    }
+
+    // Block NET: the `noop` behind a transaction that needs more NET than the block has left.
+    let mut c = TestCluster::new();
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(0, 0))
+        .unwrap();
+    let big_a = c.trx("alice", "noop", 1, 500_000);
+    let big_b = c.trx("bob", "noop", 2, 500_000);
+    let too_big = c.trx("carol", "noop", 3, 60_000);
+    let small = c.trx("alice", "noop", 4, 0);
+    let candidates = vec![big_a.clone(), big_b.clone(), too_big.clone(), small.clone()];
+    let req = c.request(candidates.clone(), None);
+    let set = produce_fifo(&mut c.local_ctrl, &c.producer_signer, req, None);
+    let req = c.request(candidates, None);
+    let unset = produce_fifo(&mut c.peer_ctrl, &c.producer_signer, req, None);
+    for out in [&set, &unset] {
+        assert_eq!(block_trx_ids(out), ids(&[&big_a, &big_b, &small]));
+        assert_eq!(out.rejected_transactions.len(), 1);
+        assert!(
+            kept(out, &too_big)
+                .reason
+                .contains("block NET budget exhausted"),
+            "{:?}",
+            kept(out, &too_big)
+        );
+    }
+}
+
+/// A block with less CPU left than the smallest transaction needs turns every candidate away
+/// before starting it. With thresholds, the first one turned away ends the block: it keeps its
+/// own reason, and the ones behind it are kept as candidates of an exhausted block. Without,
+/// each is turned away in turn. No candidate is started either way: only the reasons differ.
+#[test]
+fn a_block_without_cpu_for_the_smallest_transaction_is_exhausted() {
+    let mut c = TestCluster::new();
+    c.local_ctrl
+        .set_block_exhausted_thresholds(BlockExhaustedThresholds::SPRING_DEFAULT)
+        .unwrap();
+    let first = c.trx("alice", "noop", 1, 0);
+    let second = c.trx("bob", "noop", 2, 0);
+    let third = c.trx("carol", "noop", 3, 0);
+    let candidates = vec![first.clone(), second.clone(), third.clone()];
+    // Half the 100 us `min_transaction_cpu_usage`.
+    let req = c.request(candidates.clone(), None);
+    let out = produce_fifo(&mut c.local_ctrl, &c.producer_signer, req, Some(50));
+    assert!(block_trx_ids(&out).is_empty(), "{:?}", block_trx_ids(&out));
+    assert_eq!(out.rejected_transactions.len(), 3);
+    assert_eq!(kept(&out, &first).reason, "block CPU budget exhausted");
+    for later in [&second, &third] {
+        let reason = &kept(&out, later).reason;
+        assert!(reason.starts_with("block exhausted: "), "{reason}");
+        assert!(reason.contains("thresholds 5000us, 1024 bytes"), "{reason}");
+    }
+    c.peer_applies(&out);
+
+    // Without thresholds every candidate is turned away on its own, as before.
+    let mut c = TestCluster::new();
+    let req = c.request(candidates.clone(), None);
+    let unset = produce_fifo(&mut c.local_ctrl, &c.producer_signer, req, Some(50));
+    assert_eq!(unset.rejected_transactions.len(), 3);
+    for trx in &candidates {
+        assert_eq!(kept(&unset, trx).reason, "block CPU budget exhausted");
+    }
+}
+
+/// A lane attempt stopped by the lane's own cap is not block exhaustion, even with a threshold
+/// above the whole block: the block goes on, FIFO runs the stopped transaction and the rest,
+/// and nothing is kept back.
+#[test]
+fn a_lane_cap_stop_does_not_end_the_block() {
+    let cap_us = noop_lane_cap_us();
+    let mut iterations = 1_000u32;
+    while billed_in_fifo("burn", iterations) < 3 * cap_us {
+        iterations = iterations.checked_mul(2).expect("burn calibration");
+    }
+    let mut c = TestCluster::new();
+    // More than the 200 ms block: the block CPU left is always below the threshold.
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(300_000, 0))
+        .unwrap();
+    let burn = c.trx("alice", "burn", iterations, 0);
+    let other = c.trx("carol", "noop", 2, 0);
+    let fifo = c.trx("bob", "noop", 3, 0);
+    let out = c.produce_with_lane(
+        vec![burn.clone(), other.clone(), fifo.clone()],
+        lane(2, &[2, 3, 1], 50, 50, cap_us),
+        None,
+    );
+    assert_eq!(block_trx_ids(&out), ids(&[&other, &fifo, &burn]));
+    assert!(
+        out.rejected_transactions.is_empty(),
+        "{:?}",
+        out.rejected_transactions
+    );
+    let lane = out.priority_lane.as_ref().unwrap();
+    assert_eq!((lane.candidates, lane.included, lane.demoted), (2, 1, 1));
+    assert_eq!(lane.stopped_trx_ids, ids(&[&burn]));
+    c.peer_applies(&out);
+}
+
+/// Once a FIFO transaction exhausted the block, a lane candidate that went back to FIFO is kept
+/// for the next block like every other candidate left, and the lane's own account of the block
+/// is what it was.
+#[test]
+fn an_exhausted_block_keeps_lane_candidates_sent_back_to_fifo() {
+    let mut c = TestCluster::new();
+    c.bill_peer_transactions();
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(50_000, 0))
+        .unwrap();
+    let lifted = c.trx("carol", "noop", 1, 0);
+    let spin = c.trx("alice", "spin", 2, 0);
+    let fifo = c.trx("bob", "noop", 3, 0);
+    let candidates = vec![lifted.clone(), spin.clone(), fifo.clone()];
+    // 1% of the block budget cannot hold one 30 ms cap: the lane sends `lifted` back to FIFO
+    // without running it, behind the earlier `spin`.
+    let mut req = c.request(candidates.clone(), None);
+    req.max_block_cpu_budget_us = Some(EXHAUSTION_BLOCK_CPU_US);
+    let origins = vec![SubjectiveBillingLane::P2p; candidates.len()];
+    let out = c
+        .local_ctrl
+        .produce_block_with_priority_lane(
+            req,
+            &[],
+            &origins,
+            &lane(1, &[2, 1, 3], 1, 25, 30_000),
+            &c.producer_signer,
+            None,
+        )
+        .expect("produce_block_with_priority_lane succeeds");
+    assert!(block_trx_ids(&out).is_empty(), "{:?}", block_trx_ids(&out));
+    assert_eq!(out.rejected_transactions.len(), 3);
+    assert!(
+        kept(&out, &spin)
+            .reason
+            .contains("block_cpu_usage_exceeded"),
+        "{:?}",
+        kept(&out, &spin)
+    );
+    for later in [&lifted, &fifo] {
+        let reason = &kept(&out, later).reason;
+        assert!(reason.starts_with("block exhausted: "), "{reason}");
+    }
+    let lane = out.priority_lane.clone().expect("lane outcome");
+    assert_eq!(
+        (lane.candidates, lane.included, lane.demoted, lane.deferred),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(lane.cpu_us, 0);
+    assert!(lane.stopped_trx_ids.is_empty());
+    // Nobody pays for a transaction the block did not start or could not fit.
+    for account in ["alice", "bob", "carol"] {
+        assert_eq!(c.subjective_bill(account), 0, "{account}");
+    }
+    c.peer_applies(&out);
+}
+
+/// Spring's range check: the CPU threshold must be below one block interval (500 ms here). A
+/// refused value leaves the thresholds as they were.
+#[test]
+fn block_exhausted_cpu_threshold_must_be_below_the_block_interval() {
+    let mut c = TestCluster::new();
+    c.local_ctrl
+        .set_block_exhausted_thresholds(thresholds(499_999, u32::MAX))
+        .unwrap();
+    let err = c
+        .local_ctrl
+        .set_block_exhausted_thresholds(thresholds(500_000, 0))
+        .expect_err("one block interval is refused");
+    assert_eq!(
+        err.to_string(),
+        "max_block_cpu_usage_threshold_us 500000 must be 0 .. 500000"
+    );
+    assert_eq!(
+        c.local_ctrl.block_exhausted_thresholds(),
+        thresholds(499_999, u32::MAX)
+    );
+    assert_eq!(
+        BlockExhaustedThresholds::SPRING_DEFAULT,
+        thresholds(5_000, 1_024)
+    );
 }

@@ -188,6 +188,12 @@ pub struct ProducerNodeConfig {
     /// Pause local block production (never validation) while `head - LIB` exceeds this many
     /// blocks, mirroring Spring `max-reversible-blocks` (`0` disables). Default `3600`.
     pub max_reversible_blocks: u32,
+    /// When block production treats the block being built as full, as Spring's
+    /// `max-block-cpu-usage-threshold-us` and `max-block-net-usage-threshold-bytes` do: once a
+    /// transaction could not fit and the block has less CPU or NET left than its threshold, no
+    /// further transaction is started in that block. Defaults to never (`0`, `0`) for
+    /// embedders; `antelope-node run` resolves Spring's defaults (`5000` us, `1024` bytes).
+    pub block_exhausted_thresholds: antelope_chain::BlockExhaustedThresholds,
     /// Wall clock read by every chain-writer time decision (production schedule, production
     /// gates, the production latch, drain and HA handoff windows). Defaults to the system clock;
     /// embedders and tests can inject a manual clock (PRR-043).
@@ -276,6 +282,10 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("priority_lane", &self.priority_lane)
             .field("ha_mesh", &self.ha_mesh)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field(
+                "block_exhausted_thresholds",
+                &self.block_exhausted_thresholds,
+            )
             .field("enable_account_queries", &self.enable_account_queries)
             .field(
                 "abi_serializer_max_time_ms",
@@ -326,6 +336,7 @@ impl Default for ProducerNodeConfig {
             priority_lane: None,
             ha_mesh: None,
             max_reversible_blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS,
+            block_exhausted_thresholds: antelope_chain::BlockExhaustedThresholds::default(),
             wall_clock: system_wall_clock(),
             production_pause_vote_timeout_ms: 0,
             enable_account_queries: false,

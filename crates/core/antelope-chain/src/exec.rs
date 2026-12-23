@@ -1685,6 +1685,75 @@ pub struct RejectedMempoolTransaction {
     pub permanent: bool,
 }
 
+/// When local block production treats the block being built as full, as Spring's
+/// `block_is_exhausted` does: after a candidate could not fit in the block, no further candidate
+/// is started once the block's remaining CPU or NET is below its threshold. Above both
+/// thresholds a smaller transaction may still fit, so production goes on. Local production
+/// policy only: never read by block validation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockExhaustedThresholds {
+    /// Spring `max-block-cpu-usage-threshold-us`: the block is full once less than this much
+    /// CPU is left in it, in microseconds. `0` never ends the block on CPU.
+    pub max_block_cpu_usage_threshold_us: u32,
+    /// Spring `max-block-net-usage-threshold-bytes`: the block is full once less than this much
+    /// NET is left in it, in bytes. `0` never ends the block on NET.
+    pub max_block_net_usage_threshold_bytes: u32,
+}
+
+impl BlockExhaustedThresholds {
+    /// Spring's defaults: 5000 us of CPU and 1024 bytes of NET.
+    pub const SPRING_DEFAULT: Self = Self {
+        max_block_cpu_usage_threshold_us: 5_000,
+        max_block_net_usage_threshold_bytes: 1_024,
+    };
+
+    /// Spring's range check: the CPU threshold must be below one block interval. The NET
+    /// threshold has no range.
+    pub fn validate(self, block_interval_us: u64) -> Result<(), BlockExhaustedThresholdsError> {
+        if u64::from(self.max_block_cpu_usage_threshold_us) < block_interval_us {
+            Ok(())
+        } else {
+            Err(BlockExhaustedThresholdsError {
+                threshold_us: self.max_block_cpu_usage_threshold_us,
+                block_interval_us,
+            })
+        }
+    }
+
+    /// Spring's `block_is_exhausted` for a block with `cpu_left_us` of CPU and `net_left_bytes`
+    /// of NET left.
+    fn exhausted(self, cpu_left_us: u64, net_left_bytes: u64) -> bool {
+        cpu_left_us < u64::from(self.max_block_cpu_usage_threshold_us)
+            || net_left_bytes < u64::from(self.max_block_net_usage_threshold_bytes)
+    }
+
+    /// The reason the candidates left are kept for the next block with, if the block is
+    /// exhausted ([`Self::exhausted`]).
+    fn exhausted_reason(self, cpu_left_us: u64, net_left_bytes: u64) -> Option<String> {
+        self.exhausted(cpu_left_us, net_left_bytes).then(|| {
+            format!(
+                "block exhausted: {cpu_left_us}us of CPU and {net_left_bytes} bytes of NET left (thresholds {}us, {} bytes)",
+                self.max_block_cpu_usage_threshold_us, self.max_block_net_usage_threshold_bytes,
+            )
+        })
+    }
+}
+
+/// [`BlockExhaustedThresholds`] with a CPU threshold of one block interval or more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("max_block_cpu_usage_threshold_us {threshold_us} must be 0 .. {block_interval_us}")]
+pub struct BlockExhaustedThresholdsError {
+    /// Offending CPU threshold, in microseconds.
+    pub threshold_us: u32,
+    /// The chain's block interval, in microseconds.
+    pub block_interval_us: u64,
+}
+
+/// Start of the reason of a transaction that needs more NET than the block has left
+/// ([`TransactionNetUsage::charge`]). Block production reads it to tell that failure from the
+/// other transient ones.
+const BLOCK_NET_EXHAUSTED_REASON: &str = "block NET budget exhausted";
+
 /// Execution options for [`SavannaChainController::push_transaction_speculative_with_options`]
 /// (`PRR-012`).
 #[derive(Debug, Clone, Default)]
@@ -3054,6 +3123,9 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     validation_deadline_us: u64,
     max_speculative_transaction_time_us: u64,
     read_only_max_transaction_time_us: u64,
+    /// When local block production treats the block being built as full (local block
+    /// production ONLY).
+    block_exhausted_thresholds: BlockExhaustedThresholds,
     /// Local-policy Spring filter lists (speculative admission & local block production ONLY).
     filter_lists: TransactionFilterLists,
     /// Local-policy Spring resource greylist + `greylist_limit` (speculative admission & local production ONLY).
@@ -3386,6 +3458,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
             max_speculative_transaction_time_us: DEFAULT_SPECULATIVE_TRX_TIME_US,
             read_only_max_transaction_time_us: DEFAULT_READ_ONLY_TRX_TIME_US,
+            block_exhausted_thresholds: BlockExhaustedThresholds::default(),
             filter_lists: TransactionFilterLists::default(),
             resource_greylist: ResourceGreylist::default(),
             subjective_billing: SubjectiveBillingEngine::default(),
@@ -3520,6 +3593,25 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             .unwrap_or(0);
         self.subjective_billing
             .snapshot(account, next_block_num, head_time_us)
+    }
+
+    /// Sets when local block production treats the block being built as full, after Spring's
+    /// range check against this chain's block interval. A new controller never does (both
+    /// thresholds `0`); a producing node sets Spring's defaults
+    /// ([`BlockExhaustedThresholds::SPRING_DEFAULT`]) unless configured otherwise.
+    pub fn set_block_exhausted_thresholds(
+        &mut self,
+        thresholds: BlockExhaustedThresholds,
+    ) -> Result<(), BlockExhaustedThresholdsError> {
+        thresholds.validate(self.spec.timing.block_interval_ms.saturating_mul(1_000))?;
+        self.block_exhausted_thresholds = thresholds;
+        Ok(())
+    }
+
+    /// Returns when local block production treats the block being built as full.
+    #[must_use]
+    pub const fn block_exhausted_thresholds(&self) -> BlockExhaustedThresholds {
+        self.block_exhausted_thresholds
     }
 
     /// Configures the subjective per-transaction wall-clock execution limit (microseconds) for
@@ -6699,6 +6791,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // has run every candidate, so a charge never shrinks the CPU the same transaction gets
         // when FIFO runs it again in this block.
         let mut lane_attempt_charges: Vec<LaneAttemptCharge> = Vec::new();
+        // Set once the block is exhausted (Spring `block_is_exhausted`): the reason every
+        // candidate left is kept for the next block with, none of them started.
+        let block_exhausted_thresholds = self.block_exhausted_thresholds;
+        let mut block_exhausted: Option<String> = None;
         // A lane candidate sent back to FIFO is tried again later in this block.
         let mut candidates: Vec<Option<PackedTransaction>> =
             req.candidate_transactions.into_iter().map(Some).collect();
@@ -6772,6 +6868,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 }
             };
 
+            if let Some(reason) = &block_exhausted {
+                rejected_transactions.push(RejectedMempoolTransaction {
+                    trx_id,
+                    reason: reason.clone(),
+                    permanent: false,
+                });
+                continue;
+            }
             if req
                 .production_deadline
                 .is_some_and(|cutoff| Instant::now() >= cutoff)
@@ -6804,6 +6908,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             if used_cpu_us.saturating_add(u64::from(cfg.min_transaction_cpu_usage))
                 > block_cpu_budget_us
             {
+                // Not even the smallest transaction fits (Spring's "could not fit" before a
+                // transaction is started): the same rule decides whether the block is full.
+                let rl_state = blk.get_resource_limits_state()?;
+                block_exhausted = block_exhausted_thresholds.exhausted_reason(
+                    block_cpu_budget_us.saturating_sub(used_cpu_us),
+                    block_net_left(&blk, &exec_env, &cfg, rl_state)?,
+                );
                 rejected_transactions.push(RejectedMempoolTransaction {
                     trx_id,
                     reason: "block CPU budget exhausted".into(),
@@ -6956,6 +7067,18 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         order.demote(tx_idx);
                         candidates[tx_idx] = Some(packed);
                         continue;
+                    }
+                    // Spring `block_is_exhausted`: this FIFO transaction could not fit in the
+                    // block. With less CPU or NET left than the threshold the block is full
+                    // and no further candidate is started; above both a smaller one may fit.
+                    // A lane attempt (handled above) and the production deadline never end
+                    // the block.
+                    if !prod_deadline_hit && is_block_exhausted_failure(&failure.err) {
+                        let rl_state = blk.get_resource_limits_state()?;
+                        block_exhausted = block_exhausted_thresholds.exhausted_reason(
+                            block_cpu_budget_us.saturating_sub(used_cpu_us),
+                            block_net_left(&blk, &exec_env, &cfg, rl_state)?,
+                        );
                     }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
@@ -8892,6 +9015,36 @@ impl From<antelope_state::StateError> for TxExecError {
 /// Spring transaction_context::init fixes the objective NET limits before
 /// actions run. Only the eager check includes account leeway. Finalization
 /// recomputes account capacity after any resource-limit changes.
+/// NET left in the block being built, in bytes: the block NET limit less what the block's
+/// transactions were billed so far (Spring `get_block_net_limit`). `rl_state` is the state's
+/// `resource_limits_state` row.
+fn block_net_left<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    env: &BlockExecEnv<'_>,
+    cfg: &ChainConfig,
+    rl_state: Option<antelope_state::types::ResourceLimitsStateRow>,
+) -> Result<u64, ChainError> {
+    Ok(match (rl_state, env.rl_config(state)?) {
+        (Some(rls), Some(rc)) => {
+            if env.ignore_pending_block_usage {
+                rc.net_limit_parameters.max
+            } else {
+                rc.net_limit_parameters
+                    .max
+                    .saturating_sub(rls.pending_net_usage)
+            }
+        }
+        _ => {
+            let remaining = env
+                .fallback_block_net
+                .get()
+                .unwrap_or(cfg.max_block_net_usage);
+            env.fallback_block_net.set(Some(remaining));
+            remaining
+        }
+    })
+}
+
 struct TransactionNetUsage {
     used: u64,
     eager_limit: u64,
@@ -8910,25 +9063,7 @@ impl TransactionNetUsage {
         active_greylist: Option<&ResourceGreylist>,
     ) -> Result<Self, ChainError> {
         let rl_state = state.get_resource_limits_state()?;
-        let block_remaining = match (rl_state, env.rl_config(state)?) {
-            (Some(rls), Some(rc)) => {
-                if env.ignore_pending_block_usage {
-                    rc.net_limit_parameters.max
-                } else {
-                    rc.net_limit_parameters
-                        .max
-                        .saturating_sub(rls.pending_net_usage)
-                }
-            }
-            _ => {
-                let remaining = env
-                    .fallback_block_net
-                    .get()
-                    .unwrap_or(cfg.max_block_net_usage);
-                env.fallback_block_net.set(Some(remaining));
-                remaining
-            }
-        };
+        let block_remaining = block_net_left(state, env, cfg, rl_state)?;
         let mut transaction_limit = if read_only {
             u64::MAX
         } else {
@@ -9004,7 +9139,7 @@ impl TransactionNetUsage {
             let limit = self.eager_limit;
             let attempted = self.used.saturating_add(bytes);
             let reason = if self.due_to_block {
-                format!("block NET budget exhausted ({attempted} bytes > {limit} bytes)")
+                format!("{BLOCK_NET_EXHAUSTED_REASON} ({attempted} bytes > {limit} bytes)")
             } else {
                 format!(
                     "transaction net usage ({attempted} bytes) exceeds objective limit ({limit} bytes)"
@@ -9440,6 +9575,20 @@ fn classify_lane_attempt_end(err: &TxExecError) -> LaneAttemptEnd {
             LaneAttemptEnd::Other
         }
         TxExecError::LocalFault(_) => unreachable!("LocalFault is returned before lane handling"),
+    }
+}
+
+/// `true` iff a transaction undone in block production could not fit in the block: it was
+/// stopped by the CPU left in the block or needs more NET than the block has left. The
+/// production deadline, the transaction's own limits and every other failure are not that.
+fn is_block_exhausted_failure(err: &TxExecError) -> bool {
+    match err {
+        TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded { .. })
+        | TxExecError::SpeculativeBlockFull(_) => true,
+        TxExecError::TransientBudget(ChainError::ValidationFailed { reason, .. }) => {
+            reason.starts_with(BLOCK_NET_EXHAUSTED_REASON)
+        }
+        _ => false,
     }
 }
 
@@ -12087,6 +12236,72 @@ mod tests {
             stop(BUDGET_US, None, None, left_us, block),
             TxExecError::TransientBudget(ChainError::BlockCpuUsageExceeded { .. })
         ));
+    }
+
+    /// Block production tells a transaction that needs more NET than the block has left from
+    /// the other transient failures by the start of its reason. The failure
+    /// [`TransactionNetUsage::charge`] really returns must be read as block exhaustion, and its
+    /// other outcomes must not.
+    #[test]
+    fn block_net_exhaustion_from_the_net_meter_is_read_as_block_exhaustion() {
+        let meter = |due_to_block: bool, defer_speculative_block_full: bool| TransactionNetUsage {
+            used: 0,
+            eager_limit: 64,
+            greylist_eager_limit: None,
+            due_to_block,
+            defer_speculative_block_full,
+        };
+        let producing = TxCpuBillingMode::ValidateScheduledBody { cpu_usage_us: 100 };
+
+        // The block has too little NET left: what block production sees.
+        let err = meter(true, false)
+            .charge(128, 7, &producing)
+            .expect_err("128 bytes do not fit in 64");
+        match &err {
+            TxExecError::TransientBudget(ChainError::ValidationFailed { reason, .. }) => {
+                assert!(reason.starts_with(BLOCK_NET_EXHAUSTED_REASON), "{reason}");
+            }
+            _ => panic!("expected a transient block NET failure"),
+        }
+        assert!(is_block_exhausted_failure(&err));
+        // The same on an open speculative block.
+        let err = meter(true, true)
+            .charge(128, 7, &producing)
+            .expect_err("128 bytes do not fit in 64");
+        assert!(matches!(err, TxExecError::SpeculativeBlockFull(_)));
+        assert!(is_block_exhausted_failure(&err));
+
+        // The transaction's own NET limit is its own failure, not the block's.
+        let err = meter(false, false)
+            .charge(128, 7, &producing)
+            .expect_err("128 bytes do not fit in 64");
+        assert!(matches!(err, TxExecError::Permanent(_)));
+        assert!(!is_block_exhausted_failure(&err));
+
+        // Other transient failures that are a `ValidationFailed` are not block exhaustion.
+        for reason in [
+            "transaction reached block production deadline",
+            "WASM lockstep secondary timeout",
+        ] {
+            assert!(!is_block_exhausted_failure(&TxExecError::TransientBudget(
+                ChainError::ValidationFailed {
+                    block_num: 7,
+                    reason: reason.into(),
+                }
+            )));
+        }
+        assert!(is_block_exhausted_failure(&TxExecError::TransientBudget(
+            ChainError::BlockCpuUsageExceeded {
+                block_num: 7,
+                reason: String::new(),
+            }
+        )));
+        assert!(!is_block_exhausted_failure(&TxExecError::TransientBudget(
+            ChainError::DeadlineExceeded {
+                block_num: 7,
+                reason: String::new(),
+            }
+        )));
     }
 
     #[test]

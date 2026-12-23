@@ -1633,6 +1633,14 @@ pub struct ProducerConfigSection {
     /// Pause local block production (never validation) while `head - LIB` exceeds this many
     /// blocks (Spring `max-reversible-blocks`; default `3600`, `0` disables the check).
     pub max_reversible_blocks: Option<u32>,
+    /// Spring `max-block-cpu-usage-threshold-us` (default `5000`, `0` disables): once a
+    /// transaction could not fit in the block being produced and less than this much block CPU
+    /// is left, no further transaction is started in that block. Must be below one block
+    /// interval, checked against the chain spec at startup.
+    pub max_block_cpu_usage_threshold_us: Option<u32>,
+    /// Spring `max-block-net-usage-threshold-bytes` (default `1024`, `0` disables): the same
+    /// for the block NET left.
+    pub max_block_net_usage_threshold_bytes: Option<u32>,
     /// Spring `max-transaction-time` in milliseconds for speculative transactions (default `30`;
     /// a negative value means unlimited; `0` is rejected).
     pub max_transaction_time_ms: Option<i32>,
@@ -1702,6 +1710,14 @@ impl fmt::Debug for ProducerConfigSection {
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field(
+                "max_block_cpu_usage_threshold_us",
+                &self.max_block_cpu_usage_threshold_us,
+            )
+            .field(
+                "max_block_net_usage_threshold_bytes",
+                &self.max_block_net_usage_threshold_bytes,
+            )
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
             .field("actor_whitelist", &self.actor_whitelist)
             .field("actor_blacklist", &self.actor_blacklist)
@@ -2227,6 +2243,9 @@ pub struct ResolvedRunOptions {
     pub produce_time_offset_us: i32,
     pub last_block_time_offset_us: i32,
     pub max_reversible_blocks: u32,
+    /// When block production treats the block being built as full (Spring
+    /// `max-block-cpu-usage-threshold-us` / `max-block-net-usage-threshold-bytes`).
+    pub block_exhausted_thresholds: antelope_chain::BlockExhaustedThresholds,
     /// Opt-in producer priority lane (`[producer.priority_lane]`).
     pub priority_lane: Option<PriorityLaneConfig>,
     pub reversible_wal_dir: Option<PathBuf>,
@@ -2475,6 +2494,10 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field(
+                "block_exhausted_thresholds",
+                &self.block_exhausted_thresholds,
+            )
             .field("priority_lane", &self.priority_lane)
             .field("reversible_wal_dir", &self.reversible_wal_dir)
             .field(
@@ -2936,6 +2959,19 @@ pub fn resolve_run_options_with_registry(
         .producer
         .max_reversible_blocks
         .unwrap_or(crate::producer::DEFAULT_MAX_REVERSIBLE_BLOCKS);
+    // Spring's defaults. Its range check of the CPU threshold needs the chain's block interval,
+    // so it runs at startup, against the chain spec.
+    let spring_thresholds = antelope_chain::BlockExhaustedThresholds::SPRING_DEFAULT;
+    let block_exhausted_thresholds = antelope_chain::BlockExhaustedThresholds {
+        max_block_cpu_usage_threshold_us: cfg
+            .producer
+            .max_block_cpu_usage_threshold_us
+            .unwrap_or(spring_thresholds.max_block_cpu_usage_threshold_us),
+        max_block_net_usage_threshold_bytes: cfg
+            .producer
+            .max_block_net_usage_threshold_bytes
+            .unwrap_or(spring_thresholds.max_block_net_usage_threshold_bytes),
+    };
     let priority_lane = cfg
         .producer
         .priority_lane
@@ -3485,6 +3521,7 @@ pub fn resolve_run_options_with_registry(
         produce_time_offset_us,
         last_block_time_offset_us,
         max_reversible_blocks,
+        block_exhausted_thresholds,
         priority_lane,
         reversible_wal_dir,
         reversible_max_in_memory_blocks,
@@ -3979,6 +4016,14 @@ spec = \"specs/x.toml\"
         .unwrap();
         assert_eq!(resolved.produce_block_offset_ms, 450);
         assert_eq!(resolved.production_pause_vote_timeout_ms, 6_000);
+        // Spring's `max-block-cpu-usage-threshold-us` / `max-block-net-usage-threshold-bytes`.
+        assert_eq!(
+            resolved.block_exhausted_thresholds,
+            antelope_chain::BlockExhaustedThresholds {
+                max_block_cpu_usage_threshold_us: 5_000,
+                max_block_net_usage_threshold_bytes: 1_024,
+            }
+        );
 
         // TOML keys, with the legacy timing keys still parsing.
         let custom = "[chain]
@@ -3986,6 +4031,8 @@ spec = \"specs/x.toml\"
 [producer]
 produce_block_offset_ms = 300
 production_pause_vote_timeout_ms = 0
+max_block_cpu_usage_threshold_us = 0
+max_block_net_usage_threshold_bytes = 2048
 cpu_effort_percent = 65
 produce_time_offset_us = -120000
 ";
@@ -3996,6 +4043,13 @@ produce_time_offset_us = -120000
         .unwrap();
         assert_eq!(resolved.produce_block_offset_ms, 300);
         assert_eq!(resolved.production_pause_vote_timeout_ms, 0);
+        assert_eq!(
+            resolved.block_exhausted_thresholds,
+            antelope_chain::BlockExhaustedThresholds {
+                max_block_cpu_usage_threshold_us: 0,
+                max_block_net_usage_threshold_bytes: 2_048,
+            }
+        );
         assert_eq!(resolved.cpu_effort_percent, 65);
         assert_eq!(resolved.produce_time_offset_us, -120_000);
 
