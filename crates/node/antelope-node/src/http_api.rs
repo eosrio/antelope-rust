@@ -3616,6 +3616,9 @@ impl PendingRetryTransaction {
 
 impl Drop for PendingRetryTransaction {
     fn drop(&mut self) {
+        // Mark the receiver closed BEFORE running `on_abandon` so `TrxRetryDb::untrack` on
+        // the writer thread always observes `waiter.is_closed() == true`.
+        self.receiver.close();
         if let Some(cb) = self.on_abandon.take() {
             cb();
         }
@@ -10792,7 +10795,7 @@ mod tests {
             inner: MockChainService,
             calls: AtomicUsize,
             abandoned: Arc<AtomicUsize>,
-            wait_timeout: Duration,
+            wait_timeout_ms: AtomicU64,
             waiters: Mutex<VecDeque<oneshot::Sender<Result<Value, ApiError>>>>,
         }
 
@@ -10868,7 +10871,10 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = oneshot::channel();
                 self.waiters.lock().unwrap().push_back(tx);
-                let mut pending = PendingRetryTransaction::new(rx, self.wait_timeout);
+                let mut pending = PendingRetryTransaction::new(
+                    rx,
+                    Duration::from_millis(self.wait_timeout_ms.load(Ordering::SeqCst)),
+                );
                 let abandoned = Arc::clone(&self.abandoned);
                 pending.set_on_abandon(move || {
                     abandoned.fetch_add(1, Ordering::SeqCst);
@@ -10900,7 +10906,7 @@ mod tests {
             inner: MockChainService::new(),
             calls: AtomicUsize::new(0),
             abandoned: Arc::clone(&abandoned),
-            wait_timeout: Duration::from_millis(120),
+            wait_timeout_ms: AtomicU64::new(30_000),
             waiters: Mutex::new(VecDeque::new()),
         });
         let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
@@ -10934,10 +10940,9 @@ mod tests {
             "delegated route must refuse retry_trx before backend call"
         );
 
-        // 3. HTTP server with max_retry_waiters = 4, max_retry_waiters_per_ip = 1:
-        //    2nd concurrent request from 127.0.0.1 hits per-IP cap with 0 backend calls;
-        //    1st request hits HTTP wait_timeout safety net -> HTTP 408 deadline_exception
-        //    (never 3040005) AND triggers `on_abandon` callback!
+        // 3a. HTTP server with max_retry_waiters = 4, max_retry_waiters_per_ip = 1:
+        //     request 1 holds with a generous 30s timeout (race-free under loaded CI) while
+        //     request 2 from 127.0.0.1 hits the per-IP cap with 0 backend calls.
         let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.max_retry_waiters = 4;
         cfg.max_retry_waiters_per_ip = 1;
@@ -10979,12 +10984,29 @@ mod tests {
             "per-IP cap must reject before push_transaction_with_retry"
         );
 
-        // Wait for 1st request's HTTP wait_timeout (120ms) -> 408 deadline_exception + abandon!
+        // Complete request 1 cleanly -> 202 and `on_abandon` is disarmed (0 abandon calls).
+        let tx1 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let _ = tx1.send(Ok(json!({
+            "transaction_id": Checksum256::ZERO.to_string(),
+            "processed": { "block_num": 600 }
+        })));
         let r1 = h1.await.unwrap();
-        assert_eq!(r1.status().as_u16(), 408);
-        let r1_body: Value = r1.json().await.unwrap();
-        assert_eq!(r1_body["error"]["code"], 3_080_006);
-        assert_eq!(r1_body["error"]["name"], "deadline_exception");
+        assert_eq!(r1.status().as_u16(), 202);
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+
+        // 3b. Dedicated short-timeout subcase: HTTP wait_timeout safety net -> HTTP 408
+        //     deadline_exception (never 3040005) AND triggers `on_abandon` callback.
+        svc.wait_timeout_ms.store(80, Ordering::SeqCst);
+        let r_timeout = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_timeout.status().as_u16(), 408);
+        let r_timeout_body: Value = r_timeout.json().await.unwrap();
+        assert_eq!(r_timeout_body["error"]["code"], 3_080_006);
+        assert_eq!(r_timeout_body["error"]["name"], "deadline_exception");
         assert_eq!(abandoned.load(Ordering::SeqCst), 1);
 
         server.wait_stopped().await.unwrap();

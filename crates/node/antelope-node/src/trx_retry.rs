@@ -695,9 +695,19 @@ impl TrxRetryDb {
         self.sync_gauges();
     }
 
-    /// Removes `tx_id` from tracking without incrementing `acked_total` or `expired_total`
-    /// (used when a waiting HTTP caller disconnects, times out, or drops its pending handle).
+    /// Removes `tx_id` from tracking only if its waiter receiver is already closed, without
+    /// incrementing `acked_total` or `expired_total`.
+    ///
+    /// Checking `is_closed()` prevents a stale `UntrackRetryTrx` queued by an earlier
+    /// disconnected request from evicting a newer live waiter for the same `tx_id`.
     pub fn untrack(&mut self, tx_id: &Checksum256) -> bool {
+        let is_closed = self
+            .entries
+            .get(tx_id)
+            .is_some_and(|e| e.waiter.as_ref().is_none_or(oneshot::Sender::is_closed));
+        if !is_closed {
+            return false;
+        }
         let Some(entry) = self.entries.remove(tx_id) else {
             return false;
         };
@@ -768,7 +778,7 @@ impl TrxRetryDb {
             .filter_map(|entry| {
                 let block_num = entry.included_block_num?;
                 let included_at = entry.included_at?;
-                (included_at + self.config.included_stall_timeout <= now)
+                (now.saturating_duration_since(included_at) >= self.config.included_stall_timeout)
                     .then_some((entry.tx_id, block_num))
             })
             .collect();
@@ -1448,7 +1458,7 @@ mod tests {
         let id_closed = tx_id_byte(52);
         let id_live = tx_id_byte(53);
 
-        let _rx_untrack = db
+        let rx_untrack = db
             .track_transaction(id_untrack, vec![1; 32], 1_700_000_100, None, now_us, t0)
             .unwrap();
         let rx_closed = db
@@ -1460,7 +1470,13 @@ mod tests {
         assert_eq!(db.len(), 3);
         assert_bytes_exact(&db);
 
-        // Explicit untrack removes id_untrack cleanly.
+        // Stale untrack while receiver is still live MUST be a no-op (returns false).
+        assert!(!db.untrack(&id_untrack));
+        assert!(db.contains(&id_untrack));
+        assert_eq!(db.len(), 3);
+
+        // Once the receiver is dropped/closed, untrack removes id_untrack cleanly.
+        drop(rx_untrack);
         assert!(db.untrack(&id_untrack));
         assert!(!db.untrack(&id_untrack));
         assert!(!db.contains(&id_untrack));

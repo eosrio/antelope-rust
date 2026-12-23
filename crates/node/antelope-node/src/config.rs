@@ -5263,10 +5263,12 @@ finality_data_history = false
 
         // Disabled (storage = 0) ignores companion bounds (matching Spring) and allows producer/irreversible.
         let disabled_loose = resolve_toml(
-            "[http]\ntransaction_retry_max_storage_size_gb = 0\n\
+            "[http]\nread_mode = \"irreversible\"\n\
+             transaction_retry_max_storage_size_gb = 0\n\
              transaction_retry_interval_sec = 10\n\
              transaction_retry_included_stall_timeout_sec = 5\n\
-             transaction_retry_max_waiters = 0\n",
+             transaction_retry_max_waiters = 0\n\
+             [producer]\nnames = [\"proda\"]\n",
             RunCliOverrides::default(),
         )
         .unwrap();
