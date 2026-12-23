@@ -552,6 +552,10 @@ pub struct MonitorSnapshot {
     /// on Prometheus `/metrics` when that mode is on.
     #[serde(skip_serializing)]
     pub read_view: Option<crate::read_view::ReadViewStatsSnapshot>,
+    /// Transaction retry tracker counters (`[http] transaction_retry_max_storage_size_gb > 0`),
+    /// exported on Prometheus `/metrics` when enabled.
+    #[serde(skip_serializing)]
+    pub trx_retry: Option<crate::trx_retry::TrxRetryMetricsSnapshot>,
     /// Finalized-state L1 hot-row cache telemetry (`[storage].hot_row_cache_mb > 0`), exported on
     /// both `/api/snapshot` and Prometheus `/metrics`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -725,6 +729,7 @@ struct TelemetryInner {
     api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
     account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
     read_view: Option<Arc<crate::read_view::ReadViewMetrics>>,
+    trx_retry: Option<Arc<crate::trx_retry::TrxRetryMetrics>>,
     l1_cache: Option<antelope_state::L1CacheStatsHandle>,
     disk_guard: Option<Arc<DiskGuardMetrics>>,
     critical_failure: Option<CriticalFailureView>,
@@ -883,6 +888,7 @@ impl TelemetryHub {
                 api_queue: None,
                 account_query_index: None,
                 read_view: None,
+                trx_retry: None,
                 l1_cache: None,
                 disk_guard: None,
                 critical_failure: None,
@@ -1183,6 +1189,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.read_view = Some(metrics);
+    }
+
+    /// Attaches the transaction retry tracker counters so Prometheus `/metrics` exports them
+    /// (`[http] transaction_retry_max_storage_size_gb > 0`).
+    pub fn attach_trx_retry_metrics(&self, metrics: Arc<crate::trx_retry::TrxRetryMetrics>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.trx_retry = Some(metrics);
     }
 
     /// Attaches the finalized-state L1 hot-row cache telemetry handle so `/api/snapshot` and
@@ -2288,6 +2304,7 @@ impl TelemetryHub {
             api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
             account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
             read_view: g.read_view.as_ref().map(|m| m.snapshot()),
+            trx_retry: g.trx_retry.as_ref().map(|m| m.snapshot()),
             l1_cache: g.l1_cache.as_ref().map(|h| h.stats()),
             disk_guard: g.disk_guard.as_ref().map(|m| m.snapshot()),
             ship_trace_partial_unavailable_total:
@@ -2869,6 +2886,53 @@ fn render_read_view_metrics(
     let _ = writeln!(out, "{name}{{result=\"ok\"}} {}", s.served);
     let _ = writeln!(out, "{name}{{result=\"unavailable\"}} {}", s.unavailable);
     let _ = writeln!(out, "{name}{{result=\"deadline\"}} {}", s.deadline);
+}
+
+/// Renders the transaction retry tracker series (`[http] transaction_retry_max_storage_size_gb > 0`).
+fn render_trx_retry_metrics(out: &mut String, s: &crate::trx_retry::TrxRetryMetricsSnapshot) {
+    let series: [(&str, &str, &str, u64); 6] = [
+        (
+            "antelope_trx_retry_tracked",
+            "gauge",
+            "Transactions currently tracked for retry_trx confirmation or finality.",
+            s.tracked as u64,
+        ),
+        (
+            "antelope_trx_retry_estimated_bytes",
+            "gauge",
+            "Estimated in-memory footprint in bytes of tracked retry_trx transactions.",
+            s.estimated_bytes as u64,
+        ),
+        (
+            "antelope_trx_retry_acked_total",
+            "counter",
+            "Tracked retry_trx transactions confirmed and acknowledged.",
+            s.acked_total,
+        ),
+        (
+            "antelope_trx_retry_expired_total",
+            "counter",
+            "Tracked retry_trx transactions expired by LIB timestamp or wall-clock stall guard.",
+            s.expired_total,
+        ),
+        (
+            "antelope_trx_retry_rebroadcasts_total",
+            "counter",
+            "P2P transaction re-broadcasts issued for unseen retry_trx transactions.",
+            s.rebroadcasts_total,
+        ),
+        (
+            "antelope_trx_retry_rejected_total",
+            "counter",
+            "retry_trx submissions rejected before tracking (expiration too far, duplicate, or resource limit).",
+            s.rejected_total,
+        ),
+    ];
+    for (name, kind, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 /// Renders proactive disk free-space shutdown guard metrics (`antelope_storage_disk_*`).
@@ -3532,6 +3596,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(view) = s.read_view {
         render_read_view_metrics(&mut out, &view, s.head_block_num);
+    }
+    if let Some(retry) = s.trx_retry {
+        render_trx_retry_metrics(&mut out, &retry);
     }
     if let Some(ref l1) = s.l1_cache {
         render_l1_cache_metrics(&mut out, l1);
@@ -7090,6 +7157,46 @@ mod prr045_read_view_metrics_tests {
         assert!(out.contains("antelope_read_view_budget_stops_total 1"));
         assert!(out.contains("antelope_read_view_requests_total{result=\"deadline\"} 3"));
         assert!(out.contains("antelope_read_view_requests_total{result=\"unavailable\"} 1"));
+    }
+
+    #[test]
+    fn prometheus_exports_trx_retry_series() {
+        let hub = TelemetryHub::new(test_init());
+        let without = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(!without.contains("antelope_trx_retry"));
+
+        let metrics = Arc::new(crate::trx_retry::TrxRetryMetrics::default());
+        hub.attach_trx_retry_metrics(metrics);
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom.contains("# TYPE antelope_trx_retry_tracked gauge"),
+            "{prom}"
+        );
+        assert!(prom.contains("antelope_trx_retry_tracked 0"));
+        assert!(prom.contains("antelope_trx_retry_estimated_bytes 0"));
+        assert!(prom.contains("antelope_trx_retry_acked_total 0"));
+        assert!(prom.contains("antelope_trx_retry_expired_total 0"));
+        assert!(prom.contains("antelope_trx_retry_rebroadcasts_total 0"));
+        assert!(prom.contains("antelope_trx_retry_rejected_total 0"));
+
+        let mut out = String::new();
+        render_trx_retry_metrics(
+            &mut out,
+            &crate::trx_retry::TrxRetryMetricsSnapshot {
+                tracked: 3,
+                estimated_bytes: 4096,
+                acked_total: 10,
+                expired_total: 2,
+                rebroadcasts_total: 5,
+                rejected_total: 1,
+            },
+        );
+        assert!(out.contains("antelope_trx_retry_tracked 3"), "{out}");
+        assert!(out.contains("antelope_trx_retry_estimated_bytes 4096"));
+        assert!(out.contains("antelope_trx_retry_acked_total 10"));
+        assert!(out.contains("antelope_trx_retry_expired_total 2"));
+        assert!(out.contains("antelope_trx_retry_rebroadcasts_total 5"));
+        assert!(out.contains("antelope_trx_retry_rejected_total 1"));
     }
 
     #[test]

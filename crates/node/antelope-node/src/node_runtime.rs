@@ -1997,6 +1997,10 @@ enum ApiTrxMode {
 /// HTTP API work the chain writer runs from the [`WriterApiQueue`] between its own commands
 /// (PRR-012, PRR-045). Queries run under a [`QueryBudget`] built from the request deadline and
 /// cancel flag; transactions run with that deadline as a hard cap.
+/// Reply channel for [`WriterApiJob::PushTransactionWithRetry`].
+type RetryPushReply =
+    ApiReply<Result<(crate::http_api::PendingRetryTransaction, Option<Vec<u8>>), ApiError>>;
+
 type BlockScopedReply<T> = ApiReply<Result<(u32, Option<T>), ChainError>>;
 
 enum WriterApiJob {
@@ -2077,6 +2081,12 @@ enum WriterApiJob {
         mode: ApiTrxMode,
         reply: ApiReply<Result<(TransactionTrace, bool), ChainError>>,
     },
+    PushTransactionWithRetry {
+        packed_trx: PackedTransaction,
+        pre_recovered: Option<Box<PreRecoveredTx>>,
+        num_blocks: Option<u16>,
+        reply: RetryPushReply,
+    },
 }
 
 impl ApiJob for WriterApiJob {
@@ -2086,7 +2096,7 @@ impl ApiJob for WriterApiJob {
                 mode: ApiTrxMode::ReadOnly,
                 ..
             } => ApiLane::ReadOnly,
-            Self::PushTransaction { .. } => ApiLane::Txn,
+            Self::PushTransaction { .. } | Self::PushTransactionWithRetry { .. } => ApiLane::Txn,
             Self::GetAccount { .. }
             | Self::GetAccountDetails { .. }
             | Self::GetAbi { .. }
@@ -2123,6 +2133,7 @@ impl ApiJob for WriterApiJob {
             Self::GetProducers { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetRequiredKeys { reply, .. } => drop(reply.send(Err(reason))),
             Self::PushTransaction { reply, .. } => drop(reply.send(Err(reason))),
+            Self::PushTransactionWithRetry { reply, .. } => drop(reply.send(Err(reason))),
         }
     }
 }
@@ -4176,6 +4187,25 @@ impl ChainApiService for RuntimeChainApiService {
             ApiTrxMode::Signed
         };
         self.call_api_trx(packed_trx, mode)
+    }
+
+    fn push_transaction_with_retry(
+        &self,
+        packed_trx: &PackedTransaction,
+        retry_trx_num_blocks: Option<u16>,
+    ) -> Result<crate::http_api::PendingRetryTransaction, ApiError> {
+        let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, false);
+        let (pending, to_broadcast) =
+            self.call_api(|reply| WriterApiJob::PushTransactionWithRetry {
+                packed_trx: packed_trx.clone(),
+                pre_recovered: pre_recovered.map(Box::new),
+                num_blocks: retry_trx_num_blocks,
+                reply,
+            })??;
+        if let Some(raw_trx) = to_broadcast {
+            self.gossip.broadcast_packed_transaction(raw_trx);
+        }
+        Ok(pending)
     }
 
     fn compute_transaction(
@@ -7259,6 +7289,10 @@ impl NodeRuntime {
             )
             .map_err(|e| anyhow!("invalid read-only transaction options: {e}"))?;
         producer_cfg.read_only_trx.threads = Some(read_only_trx.threads);
+        producer_cfg
+            .trx_retry
+            .validate_runtime(!producer_cfg.producer_names.is_empty(), http_read_mode)
+            .map_err(|e| anyhow!("[http] {e}"))?;
         let default_snapshot_dir = config
             .snapshot_dir
             .clone()
@@ -8652,6 +8686,9 @@ impl NodeRuntime {
             http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
             http_cfg.max_response_time = http_max_response_time;
+            if producer_cfg.trx_retry.is_enabled() {
+                http_cfg.max_retry_waiters = producer_cfg.trx_retry.max_tracked_transactions.max(1);
+            }
             if let Some(routes) = &producer_cfg.http_route_registry {
                 http_cfg.route_registry = Arc::clone(routes);
             }
@@ -10321,6 +10358,7 @@ struct SideEffectDetailed {
     light_proof: Option<SideEffectLightProof>,
     profile: BlockExecutionProfile,
     included_ids: Vec<Checksum256>,
+    retry_traces: Vec<TransactionTrace>,
     action_samples: Vec<ActionSample>,
     ship_payload: Option<ShipSideEffectPayload>,
     /// Core's reason when the implicit `eosio::onblock` was rejected and rolled back (PRR-087).
@@ -10483,9 +10521,20 @@ impl SideEffectDetailed {
         billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
         light_cache_enabled: bool,
+        trx_retry: &crate::trx_retry::TrxRetryDb,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
+        let retry_traces: Vec<TransactionTrace> = if trx_retry.is_empty() {
+            Vec::new()
+        } else {
+            detailed
+                .transaction_traces
+                .iter()
+                .filter(|t| trx_retry.contains(&t.id))
+                .cloned()
+                .collect()
+        };
         let action_samples = Self::collect_action_samples(
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
@@ -10541,6 +10590,7 @@ impl SideEffectDetailed {
             billed_cpu_us,
             profile: detailed.profile,
             included_ids,
+            retry_traces,
             action_samples,
             ship_payload,
             onblock_error: detailed.onblock_error,
@@ -10557,9 +10607,20 @@ impl SideEffectDetailed {
         billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
         light_cache_enabled: bool,
+        trx_retry: &crate::trx_retry::TrxRetryDb,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
+        let retry_traces: Vec<TransactionTrace> = if trx_retry.is_empty() {
+            Vec::new()
+        } else {
+            detailed
+                .transaction_traces
+                .iter()
+                .filter(|t| trx_retry.contains(&t.id))
+                .cloned()
+                .collect()
+        };
         let action_samples = Self::collect_action_samples(
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
@@ -10616,6 +10677,7 @@ impl SideEffectDetailed {
             billed_cpu_us,
             profile: detailed.profile,
             included_ids,
+            retry_traces,
             action_samples,
             ship_payload,
             onblock_error: detailed.onblock_error.clone(),
@@ -10633,6 +10695,10 @@ struct WriterContext<B: FinalizedBackend> {
     fork_tree: SavannaForkTree,
     pq_fork_tracker: PqSavannaForkTracker,
     mempool: PendingTrxPool,
+    /// Spring-compatible `send_transaction2` (`retry_trx = true`) tracker.
+    trx_retry: crate::trx_retry::TrxRetryDb,
+    /// Per-call ABI decode deadline for formatting block-applied retry responses.
+    abi_serializer_max_time_ms: u64,
     /// Producer priority lane rules (`[producer.priority_lane]`); `None` produces in FIFO order.
     priority_rules: Option<PriorityRuleCache>,
     /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
@@ -11854,6 +11920,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         // The transaction pool and subjective billing ledger of the legacy DPoS loop, kept
         // across the Savanna switch.
         let mut legacy_pending_trxs = None;
+        let mut trx_retry_db = crate::trx_retry::TrxRetryDb::new(producer_cfg.trx_retry);
+        if trx_retry_db.is_enabled() {
+            telemetry.attach_trx_retry_metrics(trx_retry_db.metrics());
+        }
         #[cfg(test)]
         let mut legacy_rebuild_pass_budget_override: Option<Duration> = None;
         let mut published_chain_info: PublishedChainInfo = Arc::new(RwLock::new(None));
@@ -11957,6 +12027,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 Arc::clone(&critical_failure),
                 Arc::clone(&pending_priority_commands),
             )?;
+            writer.configure_trx_retry(
+                trx_retry_db,
+                gossip.clone(),
+                Arc::clone(&producer_cfg.wall_clock),
+                producer_cfg.abi_serializer_max_time_ms,
+            );
             if !writer.ready() {
                 ensure_legacy_follower_config(
                     &config,
@@ -11995,6 +12071,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             {
                 legacy_rebuild_pass_budget_override = writer.rebuild_pass_budget_override();
             }
+            trx_retry_db = writer.take_trx_retry();
             let (controller, forks, ship, pending_trxs) = writer.handoff(config.engine)?;
             prepared_ship = Some(ship);
             legacy_pending_trxs = Some(pending_trxs);
@@ -12441,6 +12518,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             speculative_rebuild_attempts_for_test: 0,
             pending_priority_commands: Arc::clone(&pending_priority_commands),
             mempool,
+            trx_retry: trx_retry_db,
+            abi_serializer_max_time_ms: producer_cfg.abi_serializer_max_time_ms,
             priority_rules,
             finalizer_worker,
             last_local_vote_job: None,
@@ -13380,6 +13459,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
     // at once instead of letting them wait out their deadline during the shutdown flush.
     api_queue.close();
+    ctx.trx_retry.fail_all_on_shutdown();
     if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(&mut ctx) {
         let msg = format!("failed aborting pending speculative block on shutdown: {err}");
         tracing::error!("{msg}");
@@ -13973,6 +14053,14 @@ trait SpeculativeTrxHost {
     /// Records transaction intake activity (HTTP or P2P) for the opt-in off-writer allocator trim
     /// scheduler.
     fn record_tx_intake_activity(&self) {}
+    /// Current wall-clock time in Unix microseconds.
+    fn clock_now_us(&self) -> u64 {
+        u64::try_from(current_unix_us()).unwrap_or(0)
+    }
+    /// Mutable access to the writer's transaction retry database, if attached.
+    fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
+        None
+    }
 }
 
 impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
@@ -14099,6 +14187,14 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 
     fn halt_on_local_fault(&mut self, error: &ChainError) {
         let _ = mark_writer_fatal(self, anyhow::Error::new(error.clone()));
+    }
+
+    fn clock_now_us(&self) -> u64 {
+        u64::try_from(self.clock_now()).unwrap_or(0)
+    }
+
+    fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
+        Some(&mut self.trx_retry)
     }
 }
 
@@ -14741,6 +14837,12 @@ trait ApiJobRunner {
     }
     /// Runs one bounded speculative pending-block rebuild pass once the writer is idle.
     fn maybe_idle_speculative_rebuild(&mut self) {}
+    /// Returns `true` when at least one retry transaction is currently tracked.
+    fn has_tracked_retry_trxs(&self) -> bool {
+        false
+    }
+    /// Expires tracked retry transactions past their wall-clock LIB-stall grace period.
+    fn sweep_expired_retry_trxs(&mut self) {}
 }
 
 impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
@@ -14772,6 +14874,18 @@ impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
         }
         self.speculative_rebuild_pending = false;
         maybe_rebuild_speculative_after_block(self);
+    }
+
+    fn has_tracked_retry_trxs(&self) -> bool {
+        !self.trx_retry.is_empty() && self.fatal_error.is_none()
+    }
+
+    fn sweep_expired_retry_trxs(&mut self) {
+        if self.trx_retry.is_empty() || self.fatal_error.is_some() {
+            return;
+        }
+        let now_sec = (u64::try_from(self.clock_now()).unwrap_or(0) / 1_000_000) as u32;
+        self.trx_retry.sweep_wall_clock_expired(now_sec);
     }
 }
 
@@ -14878,6 +14992,16 @@ impl ApiSchedule {
                         runner.maybe_idle_speculative_rebuild();
                         if runner.halted() {
                             return None;
+                        }
+                    }
+                    if runner.has_tracked_retry_trxs() {
+                        runner.sweep_expired_retry_trxs();
+                        if runner.has_tracked_retry_trxs() {
+                            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                                Ok(cmd) => return Some(self.finish_command(cmd)),
+                                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std_mpsc::RecvTimeoutError::Disconnected) => return None,
+                            }
                         }
                     }
                     return cmd_rx.recv().ok().map(|cmd| self.finish_command(cmd));
@@ -15294,7 +15418,88 @@ fn run_api_job<B: FinalizedBackend, H: ApiQueryHost<B>>(
                 &opts,
             )));
         }
+        WriterApiJob::PushTransactionWithRetry {
+            packed_trx,
+            pre_recovered,
+            num_blocks,
+            reply,
+        } => {
+            let opts = api_trx_options(ApiTrxMode::Signed, deadline, cancel, window_end);
+            let _ = reply.send(Ok(handle_push_trx_with_retry_in_writer(
+                host,
+                packed_trx,
+                pre_recovered.map(|b| *b),
+                num_blocks,
+                &opts,
+            )));
+        }
     }
+}
+
+/// Atomically pre-checks retry limits, executes `packed_trx` speculatively, and registers it
+/// in [`crate::trx_retry::TrxRetryDb`] on the same single-writer turn so no arriving block can
+/// race between speculative admission and tracking.
+fn handle_push_trx_with_retry_in_writer<H: SpeculativeTrxHost>(
+    ctx: &mut H,
+    packed_trx: PackedTransaction,
+    pre_recovered: Option<PreRecoveredTx>,
+    num_blocks: Option<u16>,
+    opts: &SpeculativeTrxOptions,
+) -> Result<(crate::http_api::PendingRetryTransaction, Option<Vec<u8>>), ApiError> {
+    if !ctx.trx_retry_mut().is_some_and(|db| db.is_enabled()) {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
+                .into(),
+        )));
+    }
+    let raw_packed_trx = packed_trx.to_fc_bytes().map_err(|e| {
+        ApiError::Spring(SpringRpcError::PackedTransactionTypeException(format!(
+            "failed encoding packed_transaction: {e}"
+        )))
+    })?;
+    let (tx_id, expiration_sec) = if let Some(ref pre) = pre_recovered
+        && pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx)
+    {
+        (pre.tx_id(), pre.transaction().header.expiration)
+    } else {
+        let trx = packed_trx.unpack_transaction().map_err(|e| {
+            ApiError::Spring(SpringRpcError::PackedTransactionTypeException(format!(
+                "failed unpacking packed_transaction: {e}"
+            )))
+        })?;
+        let id = trx
+            .id()
+            .map_err(|e| ApiError::Internal(format!("failed computing transaction id: {e}")))?;
+        (id, trx.header.expiration)
+    };
+    let now_us = ctx.clock_now_us();
+    ctx.trx_retry_mut()
+        .expect("checked enabled above")
+        .check_admissible(tx_id, raw_packed_trx.len(), expiration_sec, now_us)?;
+
+    let (_trace, newly_queued) =
+        handle_push_trx_in_writer_with_options(ctx, packed_trx, pre_recovered, opts)
+            .map_err(ApiError::from)?;
+
+    let now_instant = Instant::now();
+    let retry_db = ctx.trx_retry_mut().expect("checked enabled above");
+    let rx = retry_db.track_transaction(
+        tx_id,
+        raw_packed_trx.clone(),
+        expiration_sec,
+        num_blocks,
+        now_us,
+        now_instant,
+    )?;
+    let now_sec = (now_us / 1_000_000) as u32;
+    let wait_timeout = retry_db.config().wait_timeout_for(expiration_sec, now_sec);
+    Ok((
+        crate::http_api::PendingRetryTransaction {
+            receiver: rx,
+            wait_timeout,
+        },
+        newly_queued.then_some(raw_packed_trx),
+    ))
 }
 
 /// Execution options of an HTTP API transaction: the request deadline (and the read window
@@ -16111,6 +16316,7 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         report_onblock_failure(ctx, block_num, &onblock_error, produced_locally);
     }
     let lib_num = header_state.last_final_block_num();
+    let lib_timestamp = header_state.core().last_final_block_timestamp();
     let lib_id = header_state
         .core()
         .get_block_reference(lib_num)
@@ -16429,6 +16635,37 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     // A multi-block fork switch publishes once, at the entry that is the controller head.
     if !ctx.replaying_startup_fork_db && at_head {
         publish_chain_info(ctx);
+    }
+
+    // 4b. Transaction retry tracker (`send_transaction2` `retry_trx = true`): record executed
+    //     in-block traces using the block's live ABI state, ack confirmed waiters, re-broadcast
+    //     overdue unseen transactions, and process LIB confirmations / expirations.
+    if !ctx.replaying_startup_fork_db && !ctx.trx_retry.is_empty() {
+        let now = Instant::now();
+        if !detailed.retry_traces.is_empty() {
+            let timing = ctx.timing;
+            let abi_max_ms = Some(ctx.abi_serializer_max_time_ms);
+            let state = ctx.ctrl.state();
+            ctx.trx_retry.on_applied_block_transactions(
+                block_num,
+                &detailed.retry_traces,
+                |trace| {
+                    crate::http_api::format_transaction_response_with_abi_lookup(
+                        trace,
+                        &timing,
+                        abi_max_ms,
+                        |account| antelope_chain::get_abi_bytes(state, account).ok().flatten(),
+                    )
+                },
+            );
+        }
+        let rebroadcasts = ctx.trx_retry.on_accepted_block(block_num, now);
+        for raw in rebroadcasts {
+            ctx.gossip.broadcast_packed_transaction(raw);
+        }
+        let lib_ts_sec =
+            (ctx.timing.slot_to_timestamp_us(lib_timestamp).unwrap_or(0) / 1_000_000) as u32;
+        ctx.trx_retry.on_irreversible_block(lib_num, lib_ts_sec);
     }
 
     // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
@@ -17013,6 +17250,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             topology_billed_cpu_us(&ctx.telemetry, &parsed),
             ctx.monitor_enabled,
             ctx.provider.light_proof_cache_enabled(),
+            &ctx.trx_retry,
         );
         let block_num = parsed.block_num();
         let block_producer = parsed.signed_header.header.producer;
@@ -17393,12 +17631,13 @@ fn execute_branch_switch<B: FinalizedBackend>(
             // archive (or a gap), so it halts the writer (logged by
             // `mark_writer_fatal`); the side effects below then fail fast and the
             // command loop stops the node.
-            let _ = truncate_ship_for_fork_switch(
-                ctx,
-                applied_entries
-                    .first()
-                    .map(|e| e.detailed.outcome.block_num),
-            );
+            let rollback_from = applied_entries
+                .first()
+                .map(|e| e.detailed.outcome.block_num);
+            if let Some(from_bn) = rollback_from {
+                ctx.trx_retry.on_rollback_to(from_bn, Instant::now());
+            }
+            let _ = truncate_ship_for_fork_switch(ctx, rollback_from);
             for entry in applied_entries {
                 note_priority_rules_writes(ctx, &entry.detailed);
                 let side_effects = SideEffectDetailed::from_owned(
@@ -17410,6 +17649,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     entry.billed_cpu_us,
                     ctx.monitor_enabled,
                     ctx.provider.light_proof_cache_enabled(),
+                    &ctx.trx_retry,
                 );
                 let entry_num = side_effects.outcome.block_num;
                 match record_canonical_block_side_effects(
@@ -17472,12 +17712,13 @@ fn execute_branch_switch<B: FinalizedBackend>(
 
     ctx.telemetry
         .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
-    truncate_ship_for_fork_switch(
-        ctx,
-        applied_entries
-            .first()
-            .map(|e| e.detailed.outcome.block_num),
-    )?;
+    let rollback_from = applied_entries
+        .first()
+        .map(|e| e.detailed.outcome.block_num);
+    if let Some(from_bn) = rollback_from {
+        ctx.trx_retry.on_rollback_to(from_bn, Instant::now());
+    }
+    truncate_ship_for_fork_switch(ctx, rollback_from)?;
     let mut last_outcome: Option<BlockApplyOutcome> = None;
     for entry in applied_entries {
         note_priority_rules_writes(ctx, &entry.detailed);
@@ -17490,6 +17731,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
             entry.billed_cpu_us,
             ctx.monitor_enabled,
             ctx.provider.light_proof_cache_enabled(),
+            &ctx.trx_retry,
         );
         let (outcome, votes) = record_canonical_block_side_effects(
             ctx,
@@ -18936,6 +19178,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         topology_billed_cpu_us(&ctx.telemetry, &produced.signed_block),
         ctx.monitor_enabled,
         ctx.provider.light_proof_cache_enabled(),
+        &ctx.trx_retry,
     );
     // The local vote on the block is deferred until after the reply (PRR-069).
     let (_, drained_votes) = record_canonical_block_side_effects(
@@ -37926,6 +38169,364 @@ mod speculative_production_window_tests {
         assert_eq!(probe_after_3.produced_blocks_past_deadline_total, 0);
 
         for node in [prod, prod_irr] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// End-to-end HTTP + `NodeRuntime` verification of Spring-compatible
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`):
+    /// - Refuses producer and `read_mode = "irreversible"` configurations at startup.
+    /// - Rejects `expiration > now + max_expiration` with `3040006` (`tx_exp_too_far_exception`).
+    /// - Holds `retry_trx_num_blocks = 0` until block B is applied and resolves `202` with the
+    ///   in-block trace (rejecting concurrent duplicate `tx_id` with `409` `tx_duplicate`).
+    /// - Holds `retry_trx_num_blocks = 2` through blocks B and B+1, resolving `202` at B+2.
+    /// - Holds `retry_trx_num_blocks = null` (LIB mode) across reversible blocks and resolves
+    ///   `202` once LIB reaches the inclusion block.
+    /// - Expires an unseen transaction via wall-clock LIB-stall sweep (`3040005`
+    ///   `expired_tx_exception`) even with no further blocks arriving.
+    /// - Exports accurate `antelope_trx_retry_*` Prometheus metrics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_trx_end_to_end_http_and_runtime() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+
+        let bls_pub = antelope_crypto::bls_public_key_to_str(&fx.finalizer_key.public_key());
+        let bls_priv = antelope_crypto::bls_secret_key_to_str(fx.finalizer_key.as_bytes());
+        let bls_provider = format!("{bls_pub}=KEY:{bls_priv}");
+
+        let retry_cfg = crate::trx_retry::TrxRetryConfig {
+            max_storage_bytes: 64 * 1024 * 1024,
+            retry_interval: Duration::from_secs(20),
+            max_expiration: Duration::from_secs(120),
+            max_tracked_transactions: 16,
+            wall_clock_expiry_grace: Duration::from_secs(2),
+        };
+
+        // 1. Startup validation rejects producer and irreversible nodes with retry enabled.
+        let prod_reject = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("retry-prod-reject"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                trx_retry: retry_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await;
+        assert!(
+            prod_reject.is_err(),
+            "producer node with trx_retry enabled must fail startup"
+        );
+
+        let irr_reject = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("retry-irr-reject"), &fx, true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Irreversible,
+                trx_retry: retry_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await;
+        assert!(
+            irr_reject.is_err(),
+            "irreversible node with trx_retry enabled must fail startup"
+        );
+
+        // 2. Start producer+finalizer node (steps blocks explicitly) + non-producer HTTP API node
+        //    with `trx_retry` enabled and monitor listener attached.
+        let prod = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("retry-prod"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone(), bls_provider],
+                safety_file: Some(tmp.path().join("retry-prod-safety.dat")),
+                allow_non_durable_safety_store: true,
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let head0 = prod.head_state().await?;
+        let head0_time_us = timing.slot_to_timestamp_us(head0.slot)?;
+        let (api_clock_us, api_wall_clock) = make_atomic_clock(head0_time_us);
+
+        let mut api_cfg = make_runtime_cfg(tmp.path().join("retry-api"), &fx, true);
+        api_cfg.monitor_listen = Some("127.0.0.1:0".parse()?);
+        let api_node = NodeRuntime::start_with_producer(
+            api_cfg,
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: api_wall_clock,
+                trx_retry: retry_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", api_node.http_local_addr().unwrap());
+        let monitor_addr = api_node.monitor_local_addr().unwrap();
+
+        // 3. Expiration > now + max_expiration (120s) rejected with 3040006 before execution.
+        let tx_far = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "rtryfar", 200)?;
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction2",
+            serde_json::json!({
+                "retry_trx": true,
+                "retry_trx_num_blocks": 0,
+                "transaction": packed_json(&tx_far)?,
+            }),
+        )
+        .await?;
+        assert_eq!(st, 500, "{body}");
+        assert_eq!(body["error"]["code"], 3_040_006, "{body}");
+        assert_eq!(body["error"]["name"], "tx_exp_too_far_exception", "{body}");
+
+        // 4. `retry_trx_num_blocks = 0`: holds open until included in block B, rejects duplicate.
+        let tx_a = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "rtrya", 60)?;
+        let tx_a_json = packed_json(&tx_a)?;
+        let c_a = client.clone();
+        let b_a = base.clone();
+        let payload_a = serde_json::json!({
+            "retry_trx": true,
+            "retry_trx_num_blocks": 0,
+            "transaction": tx_a_json,
+        });
+        let req_a = tokio::spawn(async move {
+            post_chain_api(&c_a, &b_a, "send_transaction2", payload_a).await
+        });
+
+        // Wait until `api_node` tracks `tx_a` in its mempool/retry tracker.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_a not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !req_a.is_finished(),
+            "retry_trx_num_blocks=0 must hold until block inclusion"
+        );
+
+        // Concurrent duplicate `tx_a` is rejected immediately (never hangs!).
+        let (dup_st, dup_body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction2",
+            serde_json::json!({
+                "retry_trx": true,
+                "retry_trx_num_blocks": 0,
+                "transaction": packed_json(&tx_a)?,
+            }),
+        )
+        .await?;
+        assert_eq!(dup_st, 409, "{dup_body}");
+        assert_eq!(dup_body["error"]["code"], 3_040_008, "{dup_body}");
+        assert_eq!(dup_body["error"]["name"], "tx_duplicate", "{dup_body}");
+
+        // Include `tx_a` in a produced block and apply to `api_node`.
+        let mut next_slot = head0.slot.as_u32() + 1;
+        let _ = prod.push_transaction(tx_a.clone(), false).await?;
+        let blk_a = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block containing tx_a")?;
+        next_slot += 1;
+        let blk_a_num = blk_a.signed_block.block_num();
+        api_node.apply_raw_block(blk_a.raw_signed_block).await?;
+
+        let (st_a, body_a) = tokio::time::timeout(Duration::from_secs(5), req_a)
+            .await
+            .context("tx_a waiter timed out")???;
+        assert_eq!(st_a, 202, "{body_a}");
+        assert_eq!(
+            body_a["processed"]["block_num"].as_u64(),
+            Some(u64::from(blk_a_num)),
+            "must return in-block trace for block {blk_a_num}: {body_a}"
+        );
+
+        // 5. `retry_trx_num_blocks = 2`: stays held at B and B+1, resolves 202 at B+2.
+        let head1 = api_node.head_state().await?;
+        let tx_b = sign_newaccount_trx(&fx, &sk, &head1, "eosio", "rtryb", 60)?;
+        let c_b = client.clone();
+        let b_b = base.clone();
+        let payload_b = serde_json::json!({
+            "retry_trx": true,
+            "retry_trx_num_blocks": 2,
+            "transaction": packed_json(&tx_b)?,
+        });
+        let req_b = tokio::spawn(async move {
+            post_chain_api(&c_b, &b_b, "send_transaction2", payload_b).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_b not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = prod.push_transaction(tx_b.clone(), false).await?;
+        let blk_b = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block containing tx_b")?;
+        next_slot += 1;
+        let blk_b_num = blk_b.signed_block.block_num();
+        api_node.apply_raw_block(blk_b.raw_signed_block).await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!req_b.is_finished(), "num_blocks=2 must still hold at B");
+
+        let blk_b1 = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block B+1")?;
+        next_slot += 1;
+        api_node.apply_raw_block(blk_b1.raw_signed_block).await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!req_b.is_finished(), "num_blocks=2 must still hold at B+1");
+
+        let blk_b2 = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block B+2")?;
+        next_slot += 1;
+        api_node.apply_raw_block(blk_b2.raw_signed_block).await?;
+
+        let (st_b, body_b) = tokio::time::timeout(Duration::from_secs(5), req_b)
+            .await
+            .context("tx_b waiter timed out")???;
+        assert_eq!(st_b, 202, "{body_b}");
+        assert_eq!(
+            body_b["processed"]["block_num"].as_u64(),
+            Some(u64::from(blk_b_num)),
+            "{body_b}"
+        );
+
+        // 6. `retry_trx_num_blocks = null` (LIB mode): holds across reversible blocks, resolves
+        //    once LIB reaches block C.
+        let head2 = api_node.head_state().await?;
+        let tx_c = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "rtryc", 60)?;
+        let c_c = client.clone();
+        let b_c = base.clone();
+        let payload_c = serde_json::json!({
+            "retry_trx": true,
+            "transaction": packed_json(&tx_c)?,
+        });
+        let req_c = tokio::spawn(async move {
+            post_chain_api(&c_c, &b_c, "send_transaction2", payload_c).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_c not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = prod.push_transaction(tx_c.clone(), false).await?;
+        let blk_c = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block containing tx_c")?;
+        next_slot += 1;
+        let blk_c_num = blk_c.signed_block.block_num();
+        api_node.apply_raw_block(blk_c.raw_signed_block).await?;
+        assert!(
+            api_node.head_state().await?.last_irreversible_block_num < blk_c_num,
+            "block C should initially be reversible"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !req_c.is_finished(),
+            "LIB mode must hold while block C is reversible"
+        );
+
+        // Advance blocks + Savanna votes until LIB reaches blk_c_num.
+        let mut steps = 0u32;
+        while api_node.head_state().await?.last_irreversible_block_num < blk_c_num {
+            assert!(
+                steps < 20,
+                "LIB did not advance to block C within 20 blocks"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let blk = prod
+                .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+                .await?
+                .context("expected follow-up block")?;
+            next_slot += 1;
+            api_node.apply_raw_block(blk.raw_signed_block).await?;
+            steps += 1;
+        }
+        let (st_c, body_c) = tokio::time::timeout(Duration::from_secs(5), req_c)
+            .await
+            .context("tx_c LIB waiter timed out")???;
+        assert_eq!(st_c, 202, "{body_c}");
+        assert_eq!(
+            body_c["processed"]["block_num"].as_u64(),
+            Some(u64::from(blk_c_num)),
+            "{body_c}"
+        );
+
+        // 7. Wall-clock LIB-stall expiry: submit unseen tx, advance api_clock_us past expiration +
+        //    grace with zero blocks arriving -> resolves 500 `expired_tx_exception` (3040005).
+        let head3 = api_node.head_state().await?;
+        let head3_time_us = timing.slot_to_timestamp_us(head3.slot)?;
+        api_clock_us.store(head3_time_us, Ordering::SeqCst);
+        let tx_exp = sign_newaccount_trx(&fx, &sk, &head3, "eosio", "rtryexp", 30)?;
+        let c_exp = client.clone();
+        let b_exp = base.clone();
+        let payload_exp = serde_json::json!({
+            "retry_trx": true,
+            "transaction": packed_json(&tx_exp)?,
+        });
+        let req_exp = tokio::spawn(async move {
+            post_chain_api(&c_exp, &b_exp, "send_transaction2", payload_exp).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_exp not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Advance wall clock by 40s (> 30s expiration + 2s grace) without applying any blocks.
+        api_clock_us.store(head3_time_us + 40_000_000, Ordering::SeqCst);
+        let (st_exp, body_exp) = tokio::time::timeout(Duration::from_secs(5), req_exp)
+            .await
+            .context("wall-clock stall expiry waiter timed out")???;
+        assert_eq!(st_exp, 500, "{body_exp}");
+        assert_eq!(body_exp["error"]["code"], 3_040_005, "{body_exp}");
+        assert_eq!(
+            body_exp["error"]["name"], "expired_tx_exception",
+            "{body_exp}"
+        );
+
+        // 8. Verify Prometheus `/metrics` series on the monitor listener.
+        let metrics_text = client
+            .get(format!("http://{monitor_addr}/metrics"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert!(
+            metrics_text.contains("antelope_trx_retry_tracked 0"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("antelope_trx_retry_acked_total 3"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("antelope_trx_retry_expired_total 1"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("antelope_trx_retry_rejected_total 2"),
+            "{metrics_text}"
+        );
+
+        for node in [api_node, prod] {
             node.shutdown();
             node.wait_stopped().await?;
         }

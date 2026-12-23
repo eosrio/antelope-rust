@@ -37,6 +37,14 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     pending_priority_commands: Arc<AtomicUsize>,
     /// Local policy and limits of speculative execution (never read by block application).
     trx_policy: antelope_chain::SpeculativeTrxPolicy,
+    /// Spring-compatible `send_transaction2` (`retry_trx = true`) tracker.
+    trx_retry: crate::trx_retry::TrxRetryDb,
+    /// Optional P2P gossip hub for re-broadcasting unseen retry transactions.
+    gossip: Option<GossipHub>,
+    /// Wall clock behind retry expiration checks and LIB-stall expiry sweeps.
+    clock: WallClock,
+    /// Per-call ABI decode deadline for formatting block-applied retry responses.
+    abi_serializer_max_time_ms: u64,
     critical_failure: Option<Arc<CriticalFailureSlot>>,
     /// Set by a node-local fault in a speculative transaction: the loop stops.
     fatal: Option<String>,
@@ -444,6 +452,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             rebuild_pass_budget_override: None,
             pending_priority_commands: Arc::new(AtomicUsize::new(0)),
             trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
+            trx_retry: crate::trx_retry::TrxRetryDb::disabled(),
+            gossip: None,
+            clock: crate::producer::system_wall_clock(),
+            abi_serializer_max_time_ms: crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS,
             critical_failure: None,
             fatal: None,
         };
@@ -514,6 +526,32 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         Ok(())
     }
 
+    /// Configures transaction retry tracking (`send_transaction2` `retry_trx = true`) on the
+    /// legacy writer. Kept separate from [`Self::configure_transactions`] so existing unit test
+    /// callers remain unchanged; [`Self::take_trx_retry`] hands the tracker over intact across
+    /// the legacy-to-Savanna switch.
+    pub(super) fn configure_trx_retry(
+        &mut self,
+        trx_retry: crate::trx_retry::TrxRetryDb,
+        gossip: GossipHub,
+        clock: WallClock,
+        abi_serializer_max_time_ms: u64,
+    ) {
+        self.trx_retry = trx_retry;
+        self.gossip = Some(gossip);
+        self.clock = clock;
+        self.abi_serializer_max_time_ms = abi_serializer_max_time_ms;
+    }
+
+    /// Transfers ownership of the [`crate::trx_retry::TrxRetryDb`] to the Savanna writer upon
+    /// activation handoff so tracked retry transactions survive the consensus switch.
+    pub(super) fn take_trx_retry(&mut self) -> crate::trx_retry::TrxRetryDb {
+        std::mem::replace(
+            &mut self.trx_retry,
+            crate::trx_retry::TrxRetryDb::disabled(),
+        )
+    }
+
     /// Marks the transactions of a block that joined the selected branch as included: they
     /// leave the pool, stay known as duplicates, and their pending subjective bills are
     /// settled, as the Savanna writer does for each block it applies. The ids are the ones
@@ -533,15 +571,52 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     /// the pool, and each block that joined the selected branch is settled in order from
     /// the ids its execution traces carry.
     fn settle_pending_trxs(&mut self, switch: Option<BranchSwitch>) {
+        let now = Instant::now();
         if let Some(switch) = switch {
             let now_sec = SpeculativeTrxHost::pool_now_sec(self);
+            if let Some(min_dropped_block_num) = switch.dropped.iter().map(|e| e.block_num).min() {
+                self.trx_retry.on_rollback_to(min_dropped_block_num, now);
+            }
             for entry in &switch.dropped {
                 self.mempool
                     .reinsert_from_popped_block(&entry.raw_signed_block, now_sec);
             }
         }
-        for joined in self.follower.take_joined_blocks() {
+        let joined_blocks = self.follower.take_joined_blocks();
+        for joined in joined_blocks {
             self.settle_included(&joined);
+            if !self.trx_retry.is_empty() {
+                let timing = self.timing;
+                let abi_max_ms = Some(self.abi_serializer_max_time_ms);
+                let state = self.follower.state();
+                self.trx_retry.on_applied_block_transactions(
+                    joined.block_num,
+                    &joined.transaction_traces,
+                    |trace| {
+                        crate::http_api::format_transaction_response_with_abi_lookup(
+                            trace,
+                            &timing,
+                            abi_max_ms,
+                            |account| antelope_chain::get_abi_bytes(state, account).ok().flatten(),
+                        )
+                    },
+                );
+                let rebroadcasts = self.trx_retry.on_accepted_block(joined.block_num, now);
+                if let Some(gossip) = &self.gossip {
+                    for raw in rebroadcasts {
+                        gossip.broadcast_packed_transaction(raw);
+                    }
+                }
+            }
+        }
+        if !self.trx_retry.is_empty() {
+            let (lib_num, _) = self.follower.lib();
+            let lib_ts_sec = (self
+                .timing
+                .slot_to_timestamp_us(self.follower.lib_slot())
+                .unwrap_or(0)
+                / 1_000_000) as u32;
+            self.trx_retry.on_irreversible_block(lib_num, lib_ts_sec);
         }
     }
 
@@ -839,6 +914,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     ) -> Result<()> {
         while let Some(cmd) = api_schedule.next_command(self, commands, api_queue) {
             if let Some(msg) = &self.fatal {
+                self.trx_retry.fail_all_on_shutdown();
                 bail!("legacy writer halted: {msg}");
             }
             api_schedule.note_command(&cmd);
@@ -881,6 +957,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     if let Err(error) = &result
                         && (self.follower.failed() || error.is::<PublicationFailure>())
                     {
+                        self.trx_retry.fail_all_on_shutdown();
                         let _ = reply.send(Err(anyhow!("legacy writer halted: {error:#}")));
                         return result.map(|_| ());
                     }
@@ -925,11 +1002,16 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 }
             }
             if let Some(msg) = &self.fatal {
+                self.trx_retry.fail_all_on_shutdown();
                 bail!("legacy writer halted: {msg}");
             }
         }
         if let Some(msg) = &self.fatal {
+            self.trx_retry.fail_all_on_shutdown();
             bail!("legacy writer halted: {msg}");
+        }
+        if !self.ready() {
+            self.trx_retry.fail_all_on_shutdown();
         }
         self.provider.sync_block_log()?;
         self.follower.flush()
@@ -1064,6 +1146,14 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
         self.follower.mark_failed();
         self.halt(error.to_string());
     }
+
+    fn clock_now_us(&self) -> u64 {
+        u64::try_from((self.clock)()).unwrap_or(0)
+    }
+
+    fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
+        Some(&mut self.trx_retry)
+    }
 }
 
 impl<B: FinalizedBackend> LegacyWriter<B> {
@@ -1152,6 +1242,18 @@ impl<B: FinalizedBackend> ApiJobRunner for LegacyWriter<B> {
         }
         self.speculative_rebuild_pending = false;
         maybe_rebuild_speculative_after_block(self);
+    }
+
+    fn has_tracked_retry_trxs(&self) -> bool {
+        !self.trx_retry.is_empty() && self.fatal.is_none()
+    }
+
+    fn sweep_expired_retry_trxs(&mut self) {
+        if self.trx_retry.is_empty() || self.fatal.is_some() {
+            return;
+        }
+        let now_sec = (u64::try_from((self.clock)()).unwrap_or(0) / 1_000_000) as u32;
+        self.trx_retry.sweep_wall_clock_expired(now_sec);
     }
 }
 

@@ -1835,6 +1835,22 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "BLOCKS")]
     pub light_proof_cache_blocks: Option<usize>,
 
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/send_transaction2`
+    /// (`retry_trx = true`; Spring `transaction-retry-max-storage-size-gb`; default: 0 = off).
+    /// Not allowed on producer nodes or with `--http-read-mode irreversible`.
+    #[arg(long, value_name = "GB")]
+    pub transaction_retry_max_storage_size_gb: Option<u64>,
+
+    /// Minimum interval in seconds between P2P re-broadcasts of unseen retry transactions
+    /// (Spring `transaction-retry-interval-sec`; default: 20; must be >= 20).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_retry_interval_sec: Option<u32>,
+
+    /// Maximum transaction expiration horizon in seconds accepted by `retry_trx = true`
+    /// (Spring `transaction-retry-max-expiration-sec`; default: 120; must be > retry interval).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_retry_max_expiration_sec: Option<u32>,
+
     /// Opt-in off-writer Linux/glibc `malloc_trim(0)` maintenance task after 60s post-burst quiet
     /// dwell (default: false; off by default on producers).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -2061,6 +2077,9 @@ impl RunNodeArgs {
             http_max_scanned_rows: self.http_max_scanned_rows,
             http_read_mode: self.http_read_mode,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            transaction_retry_max_storage_size_gb: self.transaction_retry_max_storage_size_gb,
+            transaction_retry_interval_sec: self.transaction_retry_interval_sec,
+            transaction_retry_max_expiration_sec: self.transaction_retry_max_expiration_sec,
             allocator_trim_enabled: self.allocator_trim_enabled,
             log_format: self.log_format,
             log_filter: self.log_filter,
@@ -2223,6 +2242,18 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field(
+                "transaction_retry_max_storage_size_gb",
+                &self.transaction_retry_max_storage_size_gb,
+            )
+            .field(
+                "transaction_retry_interval_sec",
+                &self.transaction_retry_interval_sec,
+            )
+            .field(
+                "transaction_retry_max_expiration_sec",
+                &self.transaction_retry_max_expiration_sec,
+            )
             .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
@@ -3191,6 +3222,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         light_webtransport: opts.light_webtransport,
         light_stream_allowed_origin: opts.light_stream_allowed_origin,
         http_read_view_concurrency: opts.http_read_view_concurrency,
+        trx_retry: opts.trx_retry,
         read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),
             write_window_time_us: opts.read_only_trx.write_window_time_us,
@@ -5301,6 +5333,22 @@ mod tests {
         let cache_flag =
             parse(&["--light-proof-cache-blocks", "24000"]).expect("light proof cache flag");
         assert_eq!(cache_flag.light_proof_cache_blocks, Some(24_000));
+
+        assert_eq!(none.transaction_retry_max_storage_size_gb, None);
+        assert_eq!(none.transaction_retry_interval_sec, None);
+        assert_eq!(none.transaction_retry_max_expiration_sec, None);
+        let retry_flags = parse(&[
+            "--transaction-retry-max-storage-size-gb",
+            "2",
+            "--transaction-retry-interval-sec",
+            "25",
+            "--transaction-retry-max-expiration-sec",
+            "180",
+        ])
+        .expect("transaction retry flags");
+        assert_eq!(retry_flags.transaction_retry_max_storage_size_gb, Some(2));
+        assert_eq!(retry_flags.transaction_retry_interval_sec, Some(25));
+        assert_eq!(retry_flags.transaction_retry_max_expiration_sec, Some(180));
 
         // Bare flag means true, even when followed by another flag.
         let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])
