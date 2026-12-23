@@ -247,6 +247,8 @@ jobs:
           }
       - name: Check antelope-crypto with native-mldsa feature on Windows MSVC
         run: cargo check --locked -p antelope-crypto --features native-mldsa
+      - name: Check antelope-crypto with fast-mldsa feature on Windows MSVC
+        run: cargo check --locked -p antelope-crypto --features fast-mldsa
 
   native-blst:
     name: Native Savanna BLS Votes
@@ -405,6 +407,45 @@ jobs:
           test "$ZMM_C" -eq 0
           test "$YMM_ASM" -gt 0
           test "$ZMM_ASM" -eq 0
+
+  fast-mldsa:
+    name: Fast ML-DSA (fast-ml-dsa 0.1.1)
+    # Ubuntu 26.04+ amd64v3 system libraries require x86-64-v3/AVX2 and SIGILL under pre-AVX2 QEMU before main().
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build and run fast-mldsa unit, differential, and feature-matrix checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p antelope-crypto --features fast-mldsa --lib
+          cargo test --locked -p antelope-crypto --features fast-mldsa --test mldsa_fast_diff
+          cargo check --locked -p antelope-node --features fast-mldsa
+          cargo check --locked -p antelope-crypto --features fast-mldsa,native-mldsa
+          cargo check --locked -p antelope-crypto --target wasm32-unknown-unknown --features fast-mldsa
+      - name: Run compiled mldsa_fast_diff under QEMU baseline x86-64 (qemu64) to prove zero SIGILL
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          qemu-x86_64 -cpu qemu64 /bin/true
+          DIFF_BIN="$(cargo test --locked -p antelope-crypto --features fast-mldsa --test mldsa_fast_diff --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "mldsa_fast_diff" and .profile.test and .executable != null) | .executable')"
+          test -x "$DIFF_BIN"
+          qemu-x86_64 -cpu qemu64 "$DIFF_BIN" --test-threads=2
+      - name: Run Linux x86-64 release stack-headroom test and verify benchmark (ml-dsa 0.1.2 vs fast-ml-dsa 0.1.1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p antelope-crypto --features fast-mldsa --test mldsa_fast_diff mldsa87_fast_verify_stack_headroom
+          cargo test --locked --release -p antelope-crypto --features fast-mldsa --test mldsa_fast_diff mldsa_fast_verify_release_benchmark -- --ignored --nocapture
 
   wasm32-softfloat:
     name: SoftFloat wasm32-unknown-unknown

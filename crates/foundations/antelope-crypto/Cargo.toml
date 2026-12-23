@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Antelope cryptographic primitives, key/signature types (K1/R1/WA/BLS + fork extensions), CryptoBackend trait, and Legacy/Savanna Merkle trees."
 
 [features]
+fast-mldsa = ["dep:fast-ml-dsa"]
 native-blst = ["dep:blst"]
 native-mldsa = ["dep:antelope-mldsa-native", "antelope-mldsa-native/native", "dep:tracing"]
 test-hooks = ["antelope-mldsa-native?/test-hooks"]
@@ -19,6 +20,7 @@ antelope-primitives.workspace = true
 bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
 curve25519-dalek = "5.1"
 ed25519-dalek = "3"
+fast-ml-dsa = { version = "=0.1.1", default-features = false, features = ["simd", "zeroize"], optional = true }
 fn-dsa = "0.4"
 k256 = { version = "0.14", features = ["ecdsa", "schnorr"] }
 hex.workspace = true

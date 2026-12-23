@@ -653,7 +653,7 @@ mod worker {
                             tracing::error!(
                                 target: "crypto",
                                 level,
-                                decider = "ml-dsa 0.1.2",
+                                decider = crate::mldsa::ACTIVE_MLDSA_DECIDER,
                                 decider_result = job.expected,
                                 native_result = actual,
                                 input_sha256 = %digest_hex,

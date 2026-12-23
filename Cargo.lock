@@ -138,6 +138,7 @@ dependencies = [
  "blst",
  "curve25519-dalek",
  "ed25519-dalek",
+ "fast-ml-dsa",
  "fn-dsa",
  "getrandom 0.4.3",
  "hex",
@@ -1337,6 +1338,21 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fast-ml-dsa"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "256c6d120342c77509b7763442e11bf7fc4ed4d0ca4453ece8432a007fe9d927"
+dependencies = [
+ "cpufeatures 0.3.1",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "shake",
+ "signature",
+ "zeroize",
 ]
 
 [[package]]
