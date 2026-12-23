@@ -574,6 +574,8 @@ pub(crate) struct TransactionHostContext<'a> {
     pub(crate) contracts_console: bool,
     pub(crate) is_speculative_block: bool,
     pub(crate) cached_num_supported_key_types: Option<u32>,
+    /// Key types the chain spec enables, one bit per wire tag (`None`: Spring's count rule only).
+    pub(crate) spec_key_types_mask: Option<u16>,
     pub(crate) ed25519_verify_enabled: bool,
     pub(crate) custom_intrinsics: &'a [String],
     /// `[extensions].bls_count_size_check` of the chain spec.
@@ -1070,6 +1072,14 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Requires a key type that a contract passes to the host to be named by the chain spec as
+    /// well as counted by `protocol_state.num_supported_key_types`
+    /// (see [`HostBackend::is_key_type_enabled`]). `mask` has one bit per wire tag.
+    pub(crate) const fn with_spec_key_types_mask(mut self, mask: u16) -> Self {
+        self.tx.spec_key_types_mask = Some(mask);
+        self
+    }
+
     /// Borrow the chain's explicit per-symbol allowlist for runtime dispatch, including
     /// previously cached modules. No V2 symbol is enabled by the VM version alone.
     pub(crate) const fn with_custom_intrinsics(mut self, names: &'a [String]) -> Self {
@@ -1294,6 +1304,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 contracts_console: params.contracts_console,
                 is_speculative_block: params.is_speculative_block,
                 cached_num_supported_key_types: None,
+                spec_key_types_mask: None,
                 ed25519_verify_enabled: false,
                 custom_intrinsics: &[],
                 bls_count_size_check: BlsCountSizeCheck::CheckedU64,
@@ -1617,6 +1628,14 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .map_or(3, |ps| ps.num_supported_key_types)
     }
 
+    fn is_key_type_enabled(&self, tag: u32) -> bool {
+        tag < self.num_supported_key_types()
+            && self
+                .tx
+                .spec_key_types_mask
+                .is_none_or(|mask| tag < u16::BITS && mask & (1 << tag) != 0)
+    }
+
     fn is_ed25519_verify_active(&self) -> bool {
         self.tx.ed25519_verify_enabled
             || self.is_modern_crypto_v1_active()
@@ -1750,7 +1769,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let trx = Transaction::fc_decode(&mut tr).map_err(|e| HostError::Execution {
             reason: format!("unpack transaction in check_transaction_authorization: {e}"),
         })?;
-        let num_supported_keys = self.num_supported_key_types();
         let provided_keys: BTreeSet<WirePublicKey> = if pubkeys_bytes.is_empty() {
             BTreeSet::new()
         } else {
@@ -1760,10 +1778,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     reason: format!("unpack provided_keys: {e}"),
                 })?;
             for pk in &keys {
-                if pk.key_type_tag() >= num_supported_keys {
+                if !self.is_key_type_enabled(pk.key_type_tag()) {
                     return Err(HostError::Execution {
                         reason: format!(
-                            "unsupported public key type tag {} in check_transaction_authorization (max < {num_supported_keys})",
+                            "unsupported public key type tag {} in check_transaction_authorization",
                             pk.key_type_tag()
                         ),
                     });
@@ -1819,7 +1837,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let delay_i64 = i64::try_from(delay_us).map_err(|_| HostError::Execution {
             reason: "provided delay is too large".into(),
         })?;
-        let num_supported_keys = self.num_supported_key_types();
         let provided_keys: BTreeSet<WirePublicKey> = if pubkeys_bytes.is_empty() {
             BTreeSet::new()
         } else {
@@ -1829,10 +1846,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     reason: format!("unpack provided_keys: {e}"),
                 })?;
             for pk in &keys {
-                if pk.key_type_tag() >= num_supported_keys {
+                if !self.is_key_type_enabled(pk.key_type_tag()) {
                     return Err(HostError::Execution {
                         reason: format!(
-                            "unsupported public key type tag {} in check_permission_authorization (max < {num_supported_keys})",
+                            "unsupported public key type tag {} in check_permission_authorization",
                             pk.key_type_tag()
                         ),
                     });
@@ -3801,7 +3818,6 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 ),
             });
         }
-        let num_supported_key_types = self.num_supported_key_types();
         let mut seen = BTreeSet::new();
         for p in &producers {
             if !self.is_account(p.producer_name) {
@@ -3818,7 +3834,10 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             let mut seen_keys = BTreeSet::new();
             let mut sum_weights = 0u32;
             for kw in &auth_v0.keys {
-                if matches!(kw.key, WirePublicKey::Em(_) | WirePublicKey::Ed(_)) {
+                if matches!(
+                    kw.key,
+                    WirePublicKey::Em(_) | WirePublicKey::Ed(_) | WirePublicKey::Tr(_)
+                ) {
                     return Err(HostError::Execution {
                         reason: format!(
                             "producer {} cannot use wallet-only key type '{}' for block signing",
@@ -3827,7 +3846,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                         ),
                     });
                 }
-                if kw.key.key_type_tag() >= num_supported_key_types {
+                if !self.is_key_type_enabled(kw.key.key_type_tag()) {
                     return Err(HostError::Execution {
                         reason: format!(
                             "producer {} uses an unactivated key type '{}'",
@@ -4311,6 +4330,87 @@ mod tests {
                 .is_none()
         );
         assert_eq!(propose(&mut state, 3).unwrap(), 1);
+    }
+
+    #[test]
+    fn key_types_need_the_count_and_the_spec() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        let features = FeatureSet::empty();
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let k1_r1_wa_tr = 0b111 | 1 << 10;
+
+        let count_only =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+                .with_num_supported_key_types(11);
+        assert!((0..=10).all(|tag| count_only.is_key_type_enabled(tag)));
+        assert!(!count_only.is_key_type_enabled(11));
+
+        // `TR` (tag 10) raises the count to 11; the tags below it the spec leaves out stay closed.
+        let with_spec =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+                .with_num_supported_key_types(11)
+                .with_spec_key_types_mask(k1_r1_wa_tr);
+        let enabled: Vec<u32> = (0..32)
+            .filter(|&tag| with_spec.is_key_type_enabled(tag))
+            .collect();
+        assert_eq!(enabled, [0, 1, 2, 10]);
+
+        // The spec cannot open a tag the protocol state does not count.
+        let short_count =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+                .with_num_supported_key_types(3)
+                .with_spec_key_types_mask(k1_r1_wa_tr);
+        assert!(!short_count.is_key_type_enabled(10));
+    }
+
+    #[test]
+    fn wallet_keys_cannot_produce_blocks() {
+        use antelope_state::types::{AccountRow, GlobalPropertyRow};
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        state
+            .put_account(&AccountRow {
+                name: alice.as_u64(),
+                creation_date: 0,
+                abi: vec![],
+            })
+            .unwrap();
+        state
+            .put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: Default::default(),
+                chain_id: [0; 32],
+                wasm_configuration: Default::default(),
+            })
+            .unwrap();
+        let features = FeatureSet::empty();
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let tr_key = WirePublicKey::Tr([0x02; 33]);
+        let schedule = vec![(alice, tr_key)].to_fc_bytes().unwrap();
+        let result = ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+            .with_legacy_producer_proposals(Some(false))
+            .with_num_supported_key_types(11)
+            .with_spec_key_types_mask(0b111 | 1 << 10)
+            .set_proposed_producers(&schedule);
+        assert!(
+            matches!(&result, Err(HostError::Execution { reason }) if reason.contains("wallet-only key type 'TR'")),
+            "{result:?}"
+        );
     }
 
     #[test]

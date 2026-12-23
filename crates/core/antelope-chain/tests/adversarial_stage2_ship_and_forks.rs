@@ -27,7 +27,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use antelope_chain::authority::EOSIO_ACCOUNT;
+use antelope_chain::authority::{EOSIO_ACCOUNT, validate_authority_key_types_for_spec};
 use antelope_chain::trx::{
     NetBillingConfig, bytes_to_net_usage_words, calculate_initial_net_usage,
 };
@@ -38,8 +38,8 @@ use antelope_chain::{
 use antelope_crypto::{
     BlsPublicKey, CanonicalCheckMode, ED_WIRE_SIGNATURE_LEN, EM_SIGNATURE_LEN,
     bls_public_key_from_secret, bls_secret_key_from_seed, bls_sign, ed25519_public_key_from_seed,
-    recover_ed, recover_em, recover_k1, sign_ed_wire, sign_em_compact, sign_k1_compact,
-    validate_ed_public_key, validate_em_public_key, verify_em,
+    recover_ed, recover_em, recover_k1, recover_tr, sign_ed_wire, sign_em_compact, sign_k1_compact,
+    sign_tr_compact, validate_ed_public_key, validate_em_public_key, verify_em,
 };
 use antelope_finality::{
     FinalityCore, FinalizerAuthority as FinAuthority, FinalizerPolicy as FinPolicy,
@@ -2708,7 +2708,13 @@ fn build_multi_producer_chain(
             activated_protocol_features: vec![],
             preactivated_protocol_features: vec![],
             whitelisted_intrinsics: vec![],
-            num_supported_key_types: if spec.supports_key_type("ED") { 5 } else { 3 },
+            num_supported_key_types: if spec.supports_key_type("TR") {
+                11
+            } else if spec.supports_key_type("ED") {
+                5
+            } else {
+                3
+            },
         })
         .unwrap();
     state
@@ -3324,5 +3330,173 @@ fn alcor_em_and_ed_keys_accepted_when_enabled_and_rejected_when_disabled_in_chai
             .apply_block_detailed(&raw_ed_prod_blk)
             .is_err(),
         "ED signature MUST NOT be accepted as block producer signature"
+    );
+}
+
+#[test]
+fn tron_keys_work_only_on_chains_whose_spec_names_tr() {
+    let plain_spec = ChainSpec::from_toml_str(include_str!("../../../../specs/vaulta.toml"))
+        .expect("specs/vaulta.toml must parse cleanly");
+    let mut tron_spec = plain_spec.clone();
+    tron_spec.network.name = "tron-keys".to_string();
+    tron_spec.extensions.key_types = ["K1", "R1", "WA", "TR"].map(String::from).to_vec();
+    assert!(tron_spec.supports_key_type("TR"));
+    assert!(!tron_spec.supports_key_type("EM"));
+    assert!(!plain_spec.supports_key_type("TR"));
+
+    let tr_sk = [0x42u8; 32];
+    let probe = Checksum256::from_bytes([0x19u8; 32]);
+    let tr_pk = recover_tr(&probe, &sign_tr_compact(&tr_sk, &probe).unwrap()).unwrap();
+    let tr_wire_pk = WirePublicKey::Tr(tr_pk);
+    assert_eq!(tr_wire_pk.key_type_tag(), 10);
+    assert_eq!(tr_wire_pk.key_type_name(), "TR");
+    assert_eq!(
+        WirePublicKey::from_fc_bytes(&tr_wire_pk.to_fc_bytes().unwrap()).unwrap(),
+        tr_wire_pk
+    );
+
+    // `updateauth` and account creation store a TR key only where the spec names TR, and
+    // only if it is a point on the curve.
+    let authority_with = |key: WirePublicKey| Authority {
+        threshold: 1,
+        keys: vec![KeyWeight { key, weight: 1 }],
+        accounts: vec![],
+        waits: vec![],
+    };
+    validate_authority_key_types_for_spec(&authority_with(tr_wire_pk.clone()), &tron_spec, 101)
+        .expect("a spec naming TR stores a TR key");
+    assert!(
+        validate_authority_key_types_for_spec(
+            &authority_with(tr_wire_pk.clone()),
+            &plain_spec,
+            101
+        )
+        .is_err()
+    );
+    let mut off_curve = tr_pk;
+    off_curve[1..].fill(0xff);
+    assert!(
+        validate_authority_key_types_for_spec(
+            &authority_with(WirePublicKey::Tr(off_curve)),
+            &tron_spec,
+            101
+        )
+        .is_err()
+    );
+
+    let (prod_sk, prod_pk) = make_k1_keypair(0x51);
+    let prod = n("prod1");
+    let alice = n("alice");
+    let mut tron_chain = build_multi_producer_chain(
+        tron_spec.clone(),
+        &[(prod, prod_pk.clone())],
+        &[(alice, tr_wire_pk.clone())],
+        BlockSlot::new(100),
+    );
+    let mut plain_chain = build_multi_producer_chain(
+        plain_spec.clone(),
+        &[(prod, prod_pk)],
+        &[(alice, tr_wire_pk.clone())],
+        BlockSlot::new(100),
+    );
+
+    let trx = tron_chain.make_trx(vec![mk_setabi_action(
+        alice,
+        b"tr-signed-abi",
+        PermissionLevel {
+            actor: alice,
+            permission: well_known_name("active"),
+        },
+    )]);
+    let digest = trx.sig_digest(&tron_chain.chain_id, &[]).unwrap();
+    let tr_sig = sign_tr_compact(&tr_sk, &digest).unwrap();
+    let sig = WireSignature::Tr(tr_sig);
+    assert_eq!(
+        WireSignature::from_fc_bytes(&sig.to_fc_bytes().unwrap()).unwrap(),
+        sig
+    );
+
+    let recovered = recover_transaction_keys_for_spec(
+        &trx,
+        std::slice::from_ref(&sig),
+        &tron_chain.chain_id,
+        &[],
+        false,
+        &tron_spec,
+        101,
+    )
+    .expect("a spec naming TR accepts a TR signature");
+    assert!(recovered.contains(&tr_wire_pk));
+    assert!(
+        recover_transaction_keys_for_spec(
+            &trx,
+            std::slice::from_ref(&sig),
+            &tron_chain.chain_id,
+            &[],
+            false,
+            &plain_spec,
+            101,
+        )
+        .is_err(),
+        "a spec without TR rejects a TR signature"
+    );
+    // The same bytes sent as an EM signature recover another key, so they authorize nothing.
+    let mut em_and_tr_spec = tron_spec.clone();
+    em_and_tr_spec.extensions.key_types.push("EM".to_string());
+    let as_em = recover_transaction_keys_for_spec(
+        &trx,
+        &[WireSignature::Em(tr_sig)],
+        &tron_chain.chain_id,
+        &[],
+        false,
+        &em_and_tr_spec,
+        101,
+    );
+    assert!(as_em.is_ok_and(|keys| !keys.contains(&WirePublicKey::Em(tr_pk))));
+
+    let signed = tron_chain.wrap_signed_trx(trx, vec![sig]);
+    let block =
+        tron_chain.build_block_signed_with(BlockSlot::new(101), prod, vec![signed.clone()], |id| {
+            WireSignature::K1(sign_k1_compact(&prod_sk, id).unwrap())
+        });
+    let out = tron_chain
+        .controller
+        .apply_block_detailed(&block)
+        .expect("a chain whose spec names TR executes a TR-signed transaction");
+    assert_eq!(out.outcome.transactions_applied, 1);
+    assert_eq!(
+        tron_chain
+            .controller
+            .state()
+            .get_account(alice.as_u64())
+            .unwrap()
+            .unwrap()
+            .abi,
+        b"tr-signed-abi"
+    );
+
+    let plain_block =
+        plain_chain.build_block_signed_with(BlockSlot::new(101), prod, vec![signed], |id| {
+            WireSignature::K1(sign_k1_compact(&prod_sk, id).unwrap())
+        });
+    assert!(
+        plain_chain
+            .controller
+            .apply_block_detailed(&plain_block)
+            .is_err(),
+        "a chain whose spec does not name TR rejects a TR-signed transaction"
+    );
+
+    // A TR key can sign transactions, never blocks.
+    let tr_signed_block =
+        tron_chain.build_block_signed_with(BlockSlot::new(102), prod, vec![], |id| {
+            WireSignature::Tr(sign_tr_compact(&tr_sk, id).unwrap())
+        });
+    assert!(
+        tron_chain
+            .controller
+            .apply_block_detailed(&tr_signed_block)
+            .is_err(),
+        "a TR signature is not a block producer signature"
     );
 }

@@ -3917,8 +3917,9 @@ impl BoundedSectionReader<'_, '_> {
         let variant = self.read_varuint32("public_key.variant")?;
         write_varuint32_into(out, variant);
         match variant {
-            // 0 = K1 (33B compressed), 1 = R1 (33B compressed), 3 = Alcor EM (33B compressed secp256k1)
-            0 | 1 | 3 => {
+            // 0 = K1 (33B compressed), 1 = R1 (33B compressed),
+            // 3 = Alcor EM (33B compressed secp256k1), 10 = TR (33B compressed secp256k1)
+            0 | 1 | 3 | 10 => {
                 let pt = self.read_array::<33>("public_key.point")?;
                 out.extend_from_slice(&pt);
                 Ok(())
@@ -6587,5 +6588,154 @@ mod tests {
             before_ok,
             "explicit temp_dir import must not touch OS temp_dir"
         );
+    }
+
+    #[test]
+    fn tr_permission_snapshot_export_import_rewrite_and_compare_roundtrip() {
+        use antelope_snapshot::{
+            CompareOptions, RoundTripOptions, SnapshotSection, SnapshotSource, compare_snapshots,
+            roundtrip_snapshot_to_writer,
+        };
+
+        let encode_tr_permission = |parent: u64,
+                                    owner: u64,
+                                    name: u64,
+                                    last_updated: i64,
+                                    last_used: i64,
+                                    tr_key: &[u8; 33]|
+         -> Vec<u8> {
+            let mut w = BinWriter::new();
+            w.write_u64(parent);
+            w.write_u64(owner);
+            w.write_u64(name);
+            w.write_i64(last_updated);
+            w.write_i64(last_used);
+            // Authority: threshold=1, 1 TR key (tag 10, 33B compressed secp256k1), 0 accounts, 0 waits
+            w.write_u32(1);
+            w.write_varuint32(1);
+            w.write_varuint32(10);
+            w.write_raw(tr_key);
+            w.write_u16(1);
+            w.write_varuint32(0);
+            w.write_varuint32(0);
+            w.into_bytes()
+        };
+
+        let alice = n("alice");
+        let owner_perm = n("owner");
+        let active_perm = n("active");
+        let tr_key = [0x02u8; 33];
+
+        let mut state = minimal_state_with_singletons();
+        state
+            .put_account(&AccountRow {
+                name: alice,
+                creation_date: 100,
+                abi: vec![],
+            })
+            .unwrap();
+        state
+            .put_permission(&PermissionRow {
+                parent: 0,
+                owner: alice,
+                name: owner_perm,
+                last_updated: 100,
+                last_used: 150,
+                auth: sample_authority(0x02),
+            })
+            .unwrap();
+
+        let tr_perm_raw = encode_tr_permission(owner_perm, alice, active_perm, 200, 250, &tr_key);
+        let tr_perm_key = encode_permission_key(alice, active_perm);
+        state
+            .put_slot(
+                StorageSlot::Permission,
+                tr_perm_key.to_vec(),
+                tr_perm_raw.clone(),
+            )
+            .unwrap();
+        state.put_permission_usage(alice, active_perm, 250).unwrap();
+
+        // 1. Export state containing the TR permission to a v8 snapshot.
+        let mut snap_v1 = Vec::new();
+        let exp1 = state.export_to_v8_snapshot_writer(&mut snap_v1).unwrap();
+        assert_eq!(exp1.version, 8);
+
+        // 2. Import snapshot into a fresh ChainState (exercises snapshot_io::read_public_key_into).
+        let mut reloaded = ChainState::new_in_memory(ReversibleLimits::default());
+        let load = reloaded
+            .load_from_v8_snapshot(SnapshotInput::Bytes(&snap_v1))
+            .unwrap();
+        assert_eq!(load.version, 8);
+        assert_eq!(
+            reloaded
+                .get_slot(StorageSlot::Permission, &tr_perm_key)
+                .unwrap()
+                .as_deref(),
+            Some(tr_perm_raw.as_slice()),
+            "reloaded TR permission bytes must match stored bytes bit-for-bit"
+        );
+
+        // 3. Re-export the imported state to a second snapshot.
+        let mut snap_v2 = Vec::new();
+        let exp2 = reloaded.export_to_v8_snapshot_writer(&mut snap_v2).unwrap();
+        assert_eq!(exp2.uncompressed_sha256, exp1.uncompressed_sha256);
+
+        // 4. Rewrite the snapshot (exercises antelope_snapshot::stream::read_permission_row_raw).
+        let (rewritten, rt_report) = roundtrip_snapshot_to_writer(
+            SnapshotSource::Bytes(&snap_v1),
+            Vec::new(),
+            RoundTripOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            rt_report.byte_identical,
+            "TR snapshot rewrite must be byte-identical: {rt_report:#?}"
+        );
+        assert_eq!(rewritten, snap_v1);
+
+        // 5. Compare snapshots (exercises antelope_snapshot::stream::read_authority_canonical_into).
+        let cmp_import = compare_snapshots(
+            SnapshotSource::Bytes(&snap_v1),
+            SnapshotSource::Bytes(&snap_v2),
+            CompareOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            cmp_import.is_equivalent(),
+            "exported vs re-imported TR snapshots must have 0 diffs: {cmp_import:#?}"
+        );
+        let cmp_rewrite = compare_snapshots(
+            SnapshotSource::Bytes(&snap_v1),
+            SnapshotSource::Bytes(&rewritten),
+            CompareOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            cmp_rewrite.is_equivalent(),
+            "exported vs rewritten TR snapshots must have 0 diffs: {cmp_rewrite:#?}"
+        );
+
+        // 6. Negative check: flipping one byte in the TR key must be detected by compare_snapshots.
+        let mut flipped_tr_key = tr_key;
+        flipped_tr_key[32] ^= 0x01;
+        let mutated_raw =
+            encode_tr_permission(owner_perm, alice, active_perm, 200, 250, &flipped_tr_key);
+        reloaded
+            .put_slot(StorageSlot::Permission, tr_perm_key.to_vec(), mutated_raw)
+            .unwrap();
+        let mut snap_mutated = Vec::new();
+        reloaded
+            .export_to_v8_snapshot_writer(&mut snap_mutated)
+            .unwrap();
+        let cmp_mut = compare_snapshots(
+            SnapshotSource::Bytes(&snap_v1),
+            SnapshotSource::Bytes(&snap_mutated),
+            CompareOptions::default(),
+        )
+        .unwrap();
+        assert!(!cmp_mut.is_equivalent());
+        assert_eq!(cmp_mut.diffs.len(), 1);
+        assert_eq!(cmp_mut.diffs[0].section, SnapshotSection::Permission);
     }
 }

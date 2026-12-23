@@ -1372,43 +1372,93 @@ pub fn alcor_transaction_signing_text(digest: &Checksum256) -> String {
     text
 }
 
+/// A wallet that signs the transaction signing text as a "personal message", the way MetaMask's
+/// `personal_sign` does: `keccak256(prefix || decimal byte length || text)`, signed with
+/// secp256k1 into a 65-byte `r || s || v` (`v ∈ {27, 28}`, low `s`). Only the prefix differs
+/// between wallets, so they share one implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PersonalSignWallet {
+    /// MetaMask and other EVM wallets: EIP-191 `personal_sign` (`EM` keys).
+    Ethereum,
+    /// TronLink `signMessageV2` (`TR` keys).
+    Tron,
+}
+
+impl PersonalSignWallet {
+    /// The prefix the wallet puts before the decimal byte length of the text.
+    #[must_use]
+    pub const fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Ethereum => b"\x19Ethereum Signed Message:\n",
+            Self::Tron => b"\x19TRON Signed Message:\n",
+        }
+    }
+
+    /// Wraps `text` in the wallet's envelope (`prefix || len || text`).
+    #[must_use]
+    pub fn personal_message(self, text: &str) -> Vec<u8> {
+        let prefix = self.prefix();
+        let len_dec = text.len().to_string();
+        let mut out = Vec::with_capacity(prefix.len() + len_dec.len() + text.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(len_dec.as_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    /// The exact 32-byte Keccak-256 digest the wallet signs for a transaction signing digest.
+    #[must_use]
+    pub fn message_hash(self, digest: &Checksum256) -> Checksum256 {
+        let text = alcor_transaction_signing_text(digest);
+        keccak256(&self.personal_message(&text))
+    }
+}
+
 /// Wraps `text` in an EIP-191 `personal_sign` envelope (`"\x19Ethereum Signed Message:\n" || len || text`).
 #[must_use]
 pub fn em_personal_message(text: &str) -> Vec<u8> {
-    let prefix = b"\x19Ethereum Signed Message:\n";
-    let len_dec = text.len().to_string();
-    let mut out = Vec::with_capacity(prefix.len() + len_dec.len() + text.len());
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(len_dec.as_bytes());
-    out.extend_from_slice(text.as_bytes());
-    out
+    PersonalSignWallet::Ethereum.personal_message(text)
 }
 
 /// Computes the exact 32-byte Keccak-256 digest signed by an Alcor `EM` key for a
 /// transaction signing digest (`alcor-chain/libraries/libfc/src/crypto/elliptic_em.cpp`).
 #[must_use]
 pub fn em_message_hash(digest: &Checksum256) -> Checksum256 {
-    let text = alcor_transaction_signing_text(digest);
-    let personal = em_personal_message(&text);
-    keccak256(&personal)
+    PersonalSignWallet::Ethereum.message_hash(digest)
+}
+
+/// Computes the exact 32-byte Keccak-256 digest a TronLink (`signMessageV2`) `TR` key signs
+/// for a transaction signing digest.
+#[must_use]
+pub fn tr_message_hash(digest: &Checksum256) -> Checksum256 {
+    PersonalSignWallet::Tron.message_hash(digest)
 }
 
 /// Validates that `pubkey` is a 33-byte compressed SEC1 point on secp256k1 (`0x02`/`0x03 || x`).
 pub fn validate_em_public_key(pubkey: &[u8]) -> Result<(), CryptoError> {
+    validate_wallet_k1_public_key(pubkey)
+}
+
+/// Validates a `TR` public key: a 33-byte compressed SEC1 point on secp256k1, as for `EM`.
+pub fn validate_tr_public_key(pubkey: &[u8]) -> Result<(), CryptoError> {
+    validate_wallet_k1_public_key(pubkey)
+}
+
+fn validate_wallet_k1_public_key(pubkey: &[u8]) -> Result<(), CryptoError> {
     if pubkey.len() != COMPACT_PUBLIC_KEY_LEN {
         return Err(CryptoError::InvalidLength {
-            kind: "EM public key",
+            kind: "EM/TR public key",
             expected: COMPACT_PUBLIC_KEY_LEN,
             actual: pubkey.len(),
         });
     }
     if pubkey[0] != 0x02 && pubkey[0] != 0x03 {
         return Err(CryptoError::InvalidPublicKey {
-            reason: "EM compressed public key must start with 0x02 or 0x03",
+            reason: "EM/TR compressed public key must start with 0x02 or 0x03",
         });
     }
     K1VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| CryptoError::InvalidPublicKey {
-        reason: "EM public key point is not on secp256k1",
+        reason: "EM/TR public key point is not on secp256k1",
     })?;
     Ok(())
 }
@@ -1422,9 +1472,27 @@ pub fn recover_em(
     digest: &Checksum256,
     sig: &[u8],
 ) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
+    recover_personal_sign(PersonalSignWallet::Ethereum, digest, sig)
+}
+
+/// Recovers a 33-byte compressed secp256k1 `TR` public key from a 65-byte TronLink
+/// `r(32) || s(32) || v(1)` signature, with the same rules as [`recover_em`] over
+/// `tr_message_hash(digest)`.
+pub fn recover_tr(
+    digest: &Checksum256,
+    sig: &[u8],
+) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
+    recover_personal_sign(PersonalSignWallet::Tron, digest, sig)
+}
+
+fn recover_personal_sign(
+    wallet: PersonalSignWallet,
+    digest: &Checksum256,
+    sig: &[u8],
+) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
     if sig.len() != EM_SIGNATURE_LEN {
         return Err(CryptoError::InvalidLength {
-            kind: "EM signature",
+            kind: "EM/TR signature",
             expected: EM_SIGNATURE_LEN,
             actual: sig.len(),
         });
@@ -1432,7 +1500,7 @@ pub fn recover_em(
     let v = sig[64];
     if v != 27 && v != 28 {
         return Err(CryptoError::InvalidSignature {
-            reason: "EM signature v must be 27 or 28",
+            reason: "EM/TR signature v must be 27 or 28",
         });
     }
     let mut r_bytes = [0u8; 32];
@@ -1441,63 +1509,61 @@ pub fn recover_em(
     s_bytes.copy_from_slice(&sig[32..64]);
     if r_bytes == [0u8; 32] || s_bytes == [0u8; 32] {
         return Err(CryptoError::InvalidSignature {
-            reason: "EM signature r or s is zero",
+            reason: "EM/TR signature r or s is zero",
         });
     }
     if s_bytes > SECP256K1_HALF_ORDER {
         return Err(CryptoError::InvalidSignature {
-            reason: "EM signature has high s (non-canonical EIP-2)",
+            reason: "EM/TR signature has high s (non-canonical EIP-2)",
         });
     }
+    let msg_hash = wallet.message_hash(digest);
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         let recid = LibSecpRecId::try_from(i32::from(v - 27)).map_err(|_| {
             CryptoError::InvalidSignature {
-                reason: "invalid EM recovery id",
+                reason: "invalid EM/TR recovery id",
             }
         })?;
         let rsig = LibSecpRecSig::from_compact(&sig[0..64], recid).map_err(|_| {
             CryptoError::InvalidSignature {
-                reason: "EM signature r or s out of curve range",
+                reason: "EM/TR signature r or s out of curve range",
             }
         })?;
-
-        let msg_hash = em_message_hash(digest);
         let msg = LibSecpMessage::from_digest(msg_hash.0);
         let pk =
             SECP256K1
                 .recover_ecdsa(&msg, &rsig)
                 .map_err(|_| CryptoError::InvalidSignature {
-                    reason: "unable to recover EM public key from signature",
+                    reason: "unable to recover EM/TR public key from signature",
                 })?;
         Ok(pk.serialize())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        recover_em_k256_inner(digest, sig, v)
+        recover_personal_sign_k256_inner(&msg_hash, sig, v)
     }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-fn recover_em_k256_inner(
-    digest: &Checksum256,
+fn recover_personal_sign_k256_inner(
+    msg_hash: &Checksum256,
     sig: &[u8],
     v: u8,
 ) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
     let recid = K1RecoveryId::from_byte(v - 27).ok_or(CryptoError::InvalidSignature {
-        reason: "invalid EM recovery id",
+        reason: "invalid EM/TR recovery id",
     })?;
     let ksig = k256::ecdsa::Signature::from_slice(&sig[0..64]).map_err(|_| {
         CryptoError::InvalidSignature {
-            reason: "EM signature r or s out of curve range",
+            reason: "EM/TR signature r or s out of curve range",
         }
     })?;
-    let msg_hash = em_message_hash(digest);
     let vk =
         K1VerifyingKey::recover_from_prehash(msg_hash.as_bytes(), &ksig, recid).map_err(|_| {
             CryptoError::InvalidSignature {
-                reason: "unable to recover EM public key from signature",
+                reason: "unable to recover EM/TR public key from signature",
             }
         })?;
     let encoded = vk.to_sec1_point(true);
@@ -1513,17 +1579,40 @@ pub fn verify_em(pubkey: &[u8], digest: &Checksum256, sig: &[u8]) -> Result<bool
     Ok(recovered.as_slice() == pubkey)
 }
 
+/// Verifies a 65-byte `TR` signature (`r || s || v`) against a 33-byte compressed secp256k1 key.
+pub fn verify_tr(pubkey: &[u8], digest: &Checksum256, sig: &[u8]) -> Result<bool, CryptoError> {
+    validate_tr_public_key(pubkey)?;
+    let recovered = recover_tr(digest, sig)?;
+    Ok(recovered.as_slice() == pubkey)
+}
+
 /// Signs `digest` as an Alcor `EM` (Ethereum/MetaMask `personal_sign`) key using RFC 6979,
 /// producing canonical low-S `r(32) || s(32) || v(1)` (`v ∈ {27, 28}`).
 pub fn sign_em_compact(
     secret: &[u8; 32],
     digest: &Checksum256,
 ) -> Result<[u8; EM_SIGNATURE_LEN], CryptoError> {
+    sign_personal_sign_compact(PersonalSignWallet::Ethereum, secret, digest)
+}
+
+/// Signs `digest` as a `TR` (TronLink `signMessageV2`) key, like [`sign_em_compact`].
+pub fn sign_tr_compact(
+    secret: &[u8; 32],
+    digest: &Checksum256,
+) -> Result<[u8; EM_SIGNATURE_LEN], CryptoError> {
+    sign_personal_sign_compact(PersonalSignWallet::Tron, secret, digest)
+}
+
+fn sign_personal_sign_compact(
+    wallet: PersonalSignWallet,
+    secret: &[u8; 32],
+    digest: &Checksum256,
+) -> Result<[u8; EM_SIGNATURE_LEN], CryptoError> {
     let sk =
         K1SigningKey::from_bytes(secret.into()).map_err(|_| CryptoError::InvalidPublicKey {
-            reason: "invalid EM secret key scalar",
+            reason: "invalid EM/TR secret key scalar",
         })?;
-    let msg_hash = em_message_hash(digest);
+    let msg_hash = wallet.message_hash(digest);
     let (raw_sig, raw_recid) = sk.sign_prehash_recoverable(msg_hash.as_bytes());
     let normalized = raw_sig.normalize_s();
     let recid = if normalized == raw_sig {
@@ -1533,7 +1622,7 @@ pub fn sign_em_compact(
     };
     if recid.is_x_reduced() {
         return Err(CryptoError::InvalidSignature {
-            reason: "EM signature produced x-reduced recovery id > 1",
+            reason: "EM/TR signature produced x-reduced recovery id > 1",
         });
     }
     let mut out = [0u8; EM_SIGNATURE_LEN];
@@ -1671,8 +1760,18 @@ mod wasm_parity_tests {
             // EM signature parity
             let em_sig = sign_em_compact(&secret, &digest).expect("sign em");
             let native_em = recover_em(&digest, &em_sig).unwrap();
-            let k256_em = recover_em_k256_inner(&digest, &em_sig, em_sig[64]).unwrap();
+            let k256_em =
+                recover_personal_sign_k256_inner(&em_message_hash(&digest), &em_sig, em_sig[64])
+                    .unwrap();
             assert_eq!(k256_em, native_em);
+
+            // TR signature parity
+            let tr_sig = sign_tr_compact(&secret, &digest).expect("sign tr");
+            let native_tr = recover_tr(&digest, &tr_sig).unwrap();
+            let k256_tr =
+                recover_personal_sign_k256_inner(&tr_message_hash(&digest), &tr_sig, tr_sig[64])
+                    .unwrap();
+            assert_eq!(k256_tr, native_tr);
         }
 
         // Invalid recovery byte rejected identically
@@ -1693,6 +1792,82 @@ mod wasm_parity_tests {
             recover_k1_k256_pubkey(&digest, &non_canon, CanonicalCheckMode::EnforceCanonical)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod personal_sign_wallet_tests {
+    use super::*;
+
+    // Reference values from Foundry `cast` (alloy), independent of this crate: the hash is
+    // `cast keccak` of `prefix || len || <transaction signing text of digest>`, the
+    // signatures `cast wallet sign --no-hash` of it with the public Anvil test key 0. For EM,
+    // `cast wallet sign <text>` (EIP-191 `personal_sign`) gives the same signature, which
+    // checks how the envelope was built.
+    const ANVIL_KEY_0: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const ANVIL_PUB_0: &str = "038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75";
+    const TR_HASH: &str = "1c733f542cd8d0b9d33551e1b523f98b164ae828c6274a5c2978a056857fef63";
+    const TR_SIG: &str = concat!(
+        "07ecaaa816701bc0954ac62182e0455d0a7a229c6b4b5077526feb1372e7bdb2",
+        "665696034727880ab806b0c33f0b7552ed0a17b0b8923bb03729857e8159b0f01c",
+    );
+    const EM_HASH: &str = "600b63eb2235c4a4462298b918dc72b4ebf15c94af830e63064dcb9e045e0349";
+    const EM_SIG: &str = concat!(
+        "34252a5374d7186ac940f78ccda079f34965b57fb80e3f26955cca803ea15be2",
+        "790518dbd5ded282a2505a0e413d4193a38e51b17ae7893f898cd402e39e9d381c",
+    );
+
+    fn bytes<const N: usize>(hex_str: &str) -> [u8; N] {
+        hex::decode(hex_str).unwrap().try_into().unwrap()
+    }
+
+    #[test]
+    fn tr_matches_an_independent_tronlink_style_signature() {
+        let digest = Checksum256([0x11; 32]);
+        let secret: [u8; 32] = bytes(ANVIL_KEY_0);
+        let key: [u8; 33] = bytes(ANVIL_PUB_0);
+        let tr_sig: [u8; 65] = bytes(TR_SIG);
+        let em_sig: [u8; 65] = bytes(EM_SIG);
+
+        assert_eq!(tr_message_hash(&digest).0, bytes::<32>(TR_HASH));
+        assert_eq!(em_message_hash(&digest).0, bytes::<32>(EM_HASH));
+        assert_eq!(recover_tr(&digest, &tr_sig).unwrap(), key);
+        assert_eq!(recover_em(&digest, &em_sig).unwrap(), key);
+        assert_eq!(verify_tr(&key, &digest, &tr_sig), Ok(true));
+        // RFC 6979 on both sides: the signer reproduces the reference signatures.
+        assert_eq!(sign_tr_compact(&secret, &digest).unwrap(), tr_sig);
+        assert_eq!(sign_em_compact(&secret, &digest).unwrap(), em_sig);
+    }
+
+    #[test]
+    fn a_signature_for_one_wallet_never_verifies_as_the_other() {
+        let digest = Checksum256([0x11; 32]);
+        let key: [u8; 33] = bytes(ANVIL_PUB_0);
+        let tr_sig: [u8; 65] = bytes(TR_SIG);
+        let em_sig: [u8; 65] = bytes(EM_SIG);
+
+        assert_eq!(verify_em(&key, &digest, &tr_sig), Ok(false));
+        assert_eq!(verify_tr(&key, &digest, &em_sig), Ok(false));
+        assert_ne!(recover_em(&digest, &tr_sig).ok(), Some(key));
+        assert_ne!(recover_tr(&digest, &em_sig).ok(), Some(key));
+    }
+
+    #[test]
+    fn tr_keeps_the_em_signature_rules() {
+        let digest = Checksum256([0x11; 32]);
+        let tr_sig: [u8; 65] = bytes(TR_SIG);
+
+        let mut bad_v = tr_sig;
+        bad_v[64] = 1;
+        assert!(recover_tr(&digest, &bad_v).is_err());
+        // (r, n - s) with the flipped recovery id is the high-s twin: refused.
+        let s = <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(&tr_sig[32..64]));
+        let mut high_s = tr_sig;
+        high_s[32..64].copy_from_slice(&(-s).to_bytes());
+        high_s[64] = if tr_sig[64] == 27 { 28 } else { 27 };
+        assert!(recover_tr(&digest, &high_s).is_err());
+        assert!(recover_tr(&digest, &tr_sig[..64]).is_err());
+        assert!(validate_tr_public_key(&[0x04; 33]).is_err());
     }
 }
 

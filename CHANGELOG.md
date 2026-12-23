@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+
+- `TR` key type for Tron wallets (TronLink `signMessageV2`): accounts can hold `PUB_TR_` keys and sign transactions with `SIG_TR_` signatures on chains that name `TR` in `[extensions].key_types`. Only genesis (`genesis.rs`) sets `protocol_state.num_supported_key_types = 11`: adding `"TR"` to a running chain's spec accepts `TR` keys in authorities and transaction signatures, whereas host functions (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) remain genesis-only unless `protocol_state.num_supported_key_types` is raised. No shipped spec names it. See [`docs/tron-keys.md`](docs/tron-keys.md).
+
+### Changed
+
+- Host functions that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) now require the chain spec to name a key type, as well as its tag being below `num_supported_key_types`. On `specs/pq-devnet.toml` they now refuse `EM` and `ED` keys, which its spec does not name.
+
 ## [0.2.0-beta.8] - 2026-12-22
 
 This release fixes compiled-engine WASM deadline timing and CPU-limit classification during block production, adds the opt-in producer priority lane (Phase 1), enables per-chain opt-in `p256_verify` with WebAuthn high-`s` support, completes four Spring HTTP API JSON/integer parity updates, and adds opt-in Stage 1 `native-mldsa` differential shadow verification (compiled off by default). The priority lane, `p256_verify`, and `native-mldsa` are off by default. The HTTP parsing changes and the two CPU-limit fixes apply to every node; read the upgrade notes before updating API clients.

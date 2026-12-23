@@ -276,7 +276,9 @@ pub const MAX_PQ_QC_BYTES: usize = 512 * 1024;
 /// Core Antelope uses tags `0..=2` (`K1`, `R1`, `WebAuthn`); Alcor Chain fork extensions
 /// add tags `3` (`EM`: 33-byte compressed secp256k1) and `4` (`ED`: 32-byte Ed25519);
 /// CNSA 2.0 post-quantum extensions append tags `5` (`MLDSA`: 2,592-byte FIPS 204 ML-DSA-87)
-/// and `6` (`LMS`: 56-byte RFC 8554 LMS public key), gated by `ChainSpec` & `PQ_SIGNATURES`.
+/// and `6` (`LMS`: 56-byte RFC 8554 LMS public key), gated by `ChainSpec` & `PQ_SIGNATURES`,
+/// then `7..=9`. Tag `10` (`TR`: 33-byte compressed secp256k1 Tron key) is a fork extension
+/// gated by `ChainSpec` alone.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum WirePublicKey {
     /// Variant index 0: 33-byte compressed secp256k1 key.
@@ -299,11 +301,13 @@ pub enum WirePublicKey {
     FnDsa512(#[serde(with = "serde_boxed_bytes_897")] Box<[u8; WIRE_FNDSA512_PUBLIC_KEY_LEN]>),
     /// Variant index 9 (experimental PQ devnet extension): 1,793-byte draft FIPS 206 FN-DSA-1024 public key (`PUB_FNDSA1024_`).
     FnDsa1024(#[serde(with = "serde_boxed_bytes_1793")] Box<[u8; WIRE_FNDSA1024_PUBLIC_KEY_LEN]>),
+    /// Variant index 10 (fork extension): 33-byte compressed secp256k1 Tron/TronLink key (`PUB_TR_`).
+    Tr(#[serde(with = "serde_bytes_33")] [u8; 33]),
 }
 
 impl WirePublicKey {
     /// Returns the wire `std::variant` index
-    /// (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS, 7=MLDSA65, 8=FNDSA512, 9=FNDSA1024`).
+    /// (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS, 7=MLDSA65, 8=FNDSA512, 9=FNDSA1024, 10=TR`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
@@ -317,11 +321,13 @@ impl WirePublicKey {
             Self::MlDsa65(_) => 7,
             Self::FnDsa512(_) => 8,
             Self::FnDsa1024(_) => 9,
+            Self::Tr(_) => 10,
         }
     }
 
     /// Returns the canonical `ChainSpec.extensions.key_types` name
-    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`).
+    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`,
+    /// `"TR"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
@@ -335,6 +341,7 @@ impl WirePublicKey {
             Self::MlDsa65(_) => "MLDSA65",
             Self::FnDsa512(_) => "FNDSA512",
             Self::FnDsa1024(_) => "FNDSA1024",
+            Self::Tr(_) => "TR",
         }
     }
 
@@ -342,7 +349,7 @@ impl WirePublicKey {
     #[must_use]
     pub fn fc_encoded_len(&self) -> usize {
         match self {
-            Self::K1(_) | Self::R1(_) | Self::Em(_) => 1 + 33,
+            Self::K1(_) | Self::R1(_) | Self::Em(_) | Self::Tr(_) => 1 + 33,
             Self::Ed(_) => 1 + 32,
             Self::WebAuthn(wa) => {
                 1 + 33 + 1 + varuint32_encoded_len(wa.rpid.len() as u32) + wa.rpid.len()
@@ -408,6 +415,11 @@ impl FcEncode for WirePublicKey {
                 writer.write_raw(bytes.as_slice());
                 Ok(())
             }
+            Self::Tr(bytes) => {
+                writer.write_varuint32(10);
+                writer.write_raw(bytes);
+                Ok(())
+            }
         }
     }
 }
@@ -435,6 +447,7 @@ impl FcDecode for WirePublicKey {
             9 => Ok(Self::FnDsa1024(Box::new(
                 reader.read_exact_array::<WIRE_FNDSA1024_PUBLIC_KEY_LEN>()?,
             ))),
+            10 => Ok(Self::Tr(reader.read_exact_array::<33>()?)),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WirePublicKey",
                 tag,
@@ -534,11 +547,13 @@ pub enum WireSignature {
         #[serde(with = "serde_boxed_bytes_1280")]
         sig: Box<[u8; WIRE_FNDSA1024_SIGNATURE_LEN]>,
     },
+    /// Variant index 10 (fork extension): 65-byte Tron `r(32) || s(32) || v(1)` signature (`SIG_TR_`).
+    Tr(#[serde(with = "serde_bytes_65")] [u8; 65]),
 }
 
 impl WireSignature {
     /// Returns the wire `std::variant` index
-    /// (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS, 7=MLDSA65, 8=FNDSA512, 9=FNDSA1024`).
+    /// (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS, 7=MLDSA65, 8=FNDSA512, 9=FNDSA1024, 10=TR`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
@@ -552,11 +567,13 @@ impl WireSignature {
             Self::MlDsa65 { .. } => 7,
             Self::FnDsa512 { .. } => 8,
             Self::FnDsa1024 { .. } => 9,
+            Self::Tr(_) => 10,
         }
     }
 
     /// Returns the canonical `ChainSpec.extensions.key_types` name
-    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`).
+    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`, `"MLDSA65"`, `"FNDSA512"`, `"FNDSA1024"`,
+    /// `"TR"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
@@ -570,6 +587,7 @@ impl WireSignature {
             Self::MlDsa65 { .. } => "MLDSA65",
             Self::FnDsa512 { .. } => "FNDSA512",
             Self::FnDsa1024 { .. } => "FNDSA1024",
+            Self::Tr(_) => "TR",
         }
     }
 
@@ -577,7 +595,7 @@ impl WireSignature {
     #[must_use]
     pub fn fc_encoded_len(&self) -> usize {
         match self {
-            Self::K1(_) | Self::R1(_) | Self::Em(_) => 1 + 65,
+            Self::K1(_) | Self::R1(_) | Self::Em(_) | Self::Tr(_) => 1 + 65,
             Self::Ed(_) => 1 + 96,
             Self::WebAuthn(wa) => {
                 1 + 65
@@ -655,6 +673,11 @@ impl WireSignature {
                 writer.write_raw(sig.as_slice());
                 Ok(())
             }
+            Self::Tr(bytes) => {
+                writer.write_varuint32(10);
+                writer.write_raw(bytes);
+                Ok(())
+            }
         }
     }
 }
@@ -728,6 +751,11 @@ impl FcEncode for WireSignature {
                 writer.write_raw(sig.as_slice());
                 Ok(())
             }
+            Self::Tr(bytes) => {
+                writer.write_varuint32(10);
+                writer.write_raw(bytes);
+                Ok(())
+            }
         }
     }
 }
@@ -767,6 +795,7 @@ impl FcDecode for WireSignature {
                 let sig = Box::new(reader.read_exact_array::<WIRE_FNDSA1024_SIGNATURE_LEN>()?);
                 Ok(Self::FnDsa1024 { key_hint, sig })
             }
+            10 => Ok(Self::Tr(reader.read_exact_array::<65>()?)),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WireSignature",
                 tag,

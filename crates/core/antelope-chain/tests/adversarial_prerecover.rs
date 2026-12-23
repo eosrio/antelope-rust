@@ -11,7 +11,7 @@
 //!    - tampered signature bytes after pre-recovery,
 //!    - tampered `packed_trx` payload / `packed_context_free_data` after pre-recovery,
 //!    - cryptographically valid but non-canonical K1 secp256k1 signature (high-S malleation),
-//!    - mismatched `allow_em_ed_keys` / `ChainSpec.extensions.key_types` flag (`EM` & `ED`),
+//!    - mismatched `allow_wallet_keys` / `ChainSpec.extensions.key_types` flag (`EM`, `ED`, `TR`),
 //!    - empty, partial, and reordered `PreRecoveredBlock` hints.
 //! 3. `produce_block_with_pre_recovered` and `push_transaction_speculative_pre_recovered` parity
 //!    and fail-closed tamper rejection.
@@ -1446,7 +1446,7 @@ fn adversarial_wrong_allow_em_ed_keys_spec_flag_fails_closed() {
     let pre_em_ed = pool
         .pre_recover_block_raw(chain_id, &spec_em_ed, &b_em_ed.raw_signed_block)
         .expect("pre_recover em/ed");
-    assert!(pre_em_ed.allow_em_ed_keys());
+    assert!(pre_em_ed.allow_wallet_keys());
     assert_eq!(pre_em_ed.recovered_count(), 2);
 
     // 1. On `spec_em_ed`, sync and hints produce bit-exact parity!
@@ -1465,7 +1465,7 @@ fn adversarial_wrong_allow_em_ed_keys_spec_flag_fails_closed() {
             .get(0)
             .unwrap()
             .matches(&chain_id, &spec_no_em_ed, &em_pt),
-        "matches() MUST fail closed on allow_em_ed_keys mismatch"
+        "matches() MUST fail closed on allow_wallet_keys mismatch"
     );
     let err = ctrl_strict
         .apply_block_detailed_with_hints(&b_em_ed.raw_signed_block, None, Some(&pre_em_ed))

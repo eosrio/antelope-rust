@@ -314,7 +314,7 @@ pub fn format_webauthn_public_key(wa: &WireWebAuthnPublicKey) -> Result<String, 
 
 /// Parses any Antelope account/authority public key string into its canonical [`WirePublicKey`]:
 /// `EOS...` (normalized to `WirePublicKey::K1`), `PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`,
-/// `PUB_EM_...`, `PUB_ED_...`, and post-quantum `PUB_MLDSA_...`, `PUB_MLDSA65_...`,
+/// `PUB_EM_...`, `PUB_ED_...`, `PUB_TR_...`, and post-quantum `PUB_MLDSA_...`, `PUB_MLDSA65_...`,
 /// `PUB_FNDSA512_...`, `PUB_FNDSA1024_...`, `PUB_LMS_...`.
 pub fn parse_any_public_key_str(s: &str) -> Result<WirePublicKey, CryptoError> {
     let trimmed = s.trim();
@@ -323,6 +323,9 @@ pub fn parse_any_public_key_str(s: &str) -> Result<WirePublicKey, CryptoError> {
     } else if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
         let key = crate::alcor_strings::parse_em_public_key_body(body)?;
         Ok(WirePublicKey::Em(key))
+    } else if let Some(body) = trimmed.strip_prefix("PUB_TR_") {
+        let key = crate::alcor_strings::parse_em_public_key_body(body)?;
+        Ok(WirePublicKey::Tr(key))
     } else if let Some(body) = trimmed.strip_prefix("PUB_ED_") {
         let key = crate::alcor_strings::parse_ed_body::<32>(body, "ED public key")?;
         Ok(WirePublicKey::Ed(key))
@@ -340,6 +343,10 @@ pub fn format_any_public_key(key: &WirePublicKey) -> Result<String, CryptoError>
             crate::alcor_strings::em_public_key_body(bytes)
         )),
         WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", crate::alcor_strings::ed_body(bytes))),
+        WirePublicKey::Tr(bytes) => Ok(format!(
+            "PUB_TR_{}",
+            crate::alcor_strings::em_public_key_body(bytes)
+        )),
         _ => format_public_key(key),
     }
 }

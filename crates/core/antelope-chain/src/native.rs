@@ -1482,6 +1482,13 @@ fn validate_authority_keys_policy(
                     }
                 })?;
             }
+            // `TR` exists only on chains whose spec names it.
+            WirePublicKey::Tr(_) => {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: "TR key type is not enabled".into(),
+                });
+            }
             // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
             // during authority storage applies only to `EM`, not `ED`.
             _ => {}
