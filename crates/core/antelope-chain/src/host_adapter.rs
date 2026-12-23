@@ -2452,7 +2452,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         if !self.frame.privileged {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.frame.receiver,
-                name: std::borrow::Cow::Borrowed("preactivate_feature"),
+                name: Box::from("preactivate_feature"),
             });
         }
         let mut ps = self

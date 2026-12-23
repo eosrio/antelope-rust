@@ -25,7 +25,7 @@ use antelope_wasm_engine::{HostContext, TrapKind};
 
 pub use backend::{
     CodeHashInfo, DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST, DbSecondaryKey, DbSecondaryKind,
-    HostBackend, HostError, InMemoryHostBackend,
+    HostBackend, HostError, InMemoryHostBackend, ProtocolFeatureInactiveError,
 };
 pub use builtins::MAX_MODERN_CRYPTO_MESSAGE_LEN;
 pub use dispatch::{

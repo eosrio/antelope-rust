@@ -371,10 +371,12 @@ impl<B: HostBackend> HostRuntime<B> {
         if let HostActivation::ProtocolFeature(digest) = slot.activation
             && !self.backend.is_feature_activated(&digest)
         {
-            return Err(HostError::ProtocolFeatureInactive {
-                digest,
-                name: slot.name.to_string(),
-            });
+            return Err(HostError::ProtocolFeatureInactive(Box::new(
+                crate::backend::ProtocolFeatureInactiveError {
+                    digest,
+                    name: slot.name.to_string(),
+                },
+            )));
         }
 
         // Precondition 3: context-free and privileged checks.
@@ -391,7 +393,7 @@ impl<B: HostBackend> HostRuntime<B> {
         if (slot.flags & FLAG_PRIVILEGED) != 0 && !self.backend.is_privileged_receiver() {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.backend.receiver(),
-                name: Cow::Owned(slot.name.to_string()),
+                name: slot.name.clone(),
             });
         }
 
@@ -546,7 +548,7 @@ impl<B: HostBackend> HostRuntime<B> {
         if (flags & FLAG_PRIVILEGED) != 0 && !self.backend.is_privileged_receiver() {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.backend.receiver(),
-                name: Cow::Borrowed(id.name()),
+                name: Box::from(id.name()),
             });
         }
 
@@ -2727,7 +2729,7 @@ mod tests {
                 &[alice.as_u64(), 1],
                 Some(&mut mem)
             ),
-            Err(HostError::PrivilegedRequired { ref name, .. }) if name == "set_privileged"
+            Err(HostError::PrivilegedRequired { ref name, .. }) if name.as_ref() == "set_privileged"
         ));
 
         // 5. `get_code_hash` 43-byte stack-encoded payload matches exact `FcWriter` output
