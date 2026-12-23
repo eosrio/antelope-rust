@@ -13,6 +13,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 - Host functions that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) now require the chain spec to name a key type, as well as its tag being below `num_supported_key_types`. On `specs/pq-devnet.toml` they now refuse `EM` and `ED` keys, which its spec does not name.
 
+### Performance
+
+- Short `memcpy`, `memmove` and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import. Table access, action data, authorization, time and assertion host functions read the deadline clock once per 16 calls, and memory builtins up to 4 KiB leave the deadline to the engine's epoch interruption. Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.
+
 ## [0.2.0-beta.8] - 2026-12-22
 
 This release fixes compiled-engine WASM deadline timing and CPU-limit classification during block production, adds the opt-in producer priority lane (Phase 1), enables per-chain opt-in `p256_verify` with WebAuthn high-`s` support, completes four Spring HTTP API JSON/integer parity updates, and adds opt-in Stage 1 `native-mldsa` differential shadow verification (compiled off by default). The priority lane, `p256_verify`, and `native-mldsa` are off by default. The HTTP parsing changes and the two CPU-limit fixes apply to every node; read the upgrade notes before updating API clients.

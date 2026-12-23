@@ -212,6 +212,20 @@ pub struct HostRuntime<B: HostBackend> {
     exit_code: Option<i32>,
     modern_crypto_v1_override: Option<bool>,
     dispatch_table: Option<Arc<HostDispatchTable>>,
+    /// Cheap calls made so far, see [`CHEAP_CALLS_PER_DEADLINE_CHECK`].
+    cheap_calls: u8,
+}
+
+/// Cheap calls share one deadline check: contracts make them by the hundred, and the engine
+/// already interrupts the contract's own code at the deadline.
+const CHEAP_CALLS_PER_DEADLINE_CHECK: u8 = 16;
+
+/// Table access, time, assertions, action data and authorization checks.
+#[inline(always)]
+const fn is_cheap_call(id: IntrinsicId) -> bool {
+    let id = id.as_u16();
+    (id >= IntrinsicId::DbIdx64Store.as_u16() && id <= IntrinsicId::DbEndI64.as_u16())
+        || (id >= IntrinsicId::CurrentTime.as_u16() && id <= IntrinsicId::IsAccount.as_u16())
 }
 
 impl<B: HostBackend> HostRuntime<B> {
@@ -223,6 +237,7 @@ impl<B: HostBackend> HostRuntime<B> {
             exit_code: None,
             modern_crypto_v1_override: None,
             dispatch_table: None,
+            cheap_calls: 0,
         }
     }
 
@@ -524,9 +539,20 @@ impl<B: HostBackend> HostRuntime<B> {
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
         // Precondition 1: check wall-clock transaction deadline
-        self.backend
-            .check_deadline()
-            .map_err(|_| HostError::DeadlineExceeded)?;
+        let check_deadline = if is_cheap_call(id) {
+            let due = self
+                .cheap_calls
+                .is_multiple_of(CHEAP_CALLS_PER_DEADLINE_CHECK);
+            self.cheap_calls = self.cheap_calls.wrapping_add(1);
+            due
+        } else {
+            true
+        };
+        if check_deadline {
+            self.backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
 
         let flags = INTRINSIC_FLAGS[id.as_usize()];
 
@@ -2115,6 +2141,32 @@ mod tests {
 
     use super::*;
     use crate::backend::InMemoryHostBackend;
+
+    #[test]
+    fn cheap_calls_share_a_deadline_check_and_other_calls_do_not() {
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(Name::from_str("alice").unwrap()));
+        rt.backend_mut().deadline_exceeded = true;
+        // The first call of an action always checks.
+        assert_eq!(
+            rt.dispatch("current_receiver", &[], None),
+            Err(HostError::DeadlineExceeded)
+        );
+        for _ in 1..CHEAP_CALLS_PER_DEADLINE_CHECK {
+            assert!(rt.dispatch("current_receiver", &[], None).is_ok());
+        }
+        assert_eq!(
+            rt.dispatch("current_receiver", &[], None),
+            Err(HostError::DeadlineExceeded)
+        );
+        // Everything else checks on every call.
+        let mut mem = vec![0u8; 256];
+        for _ in 0..3 {
+            assert_eq!(
+                rt.dispatch("sha256", &[0, 8, 64], Some(&mut mem)),
+                Err(HostError::DeadlineExceeded)
+            );
+        }
+    }
 
     #[test]
     fn memory_ops_and_guard_page_edge_cases() {

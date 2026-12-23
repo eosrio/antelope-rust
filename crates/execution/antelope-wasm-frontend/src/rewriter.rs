@@ -1144,6 +1144,35 @@ fn rewrite_mvp_bytes(
         }
     }
 
+    // Short `memcpy`/`memmove`/`memset` calls run inside the module instead of crossing into the
+    // host. Direct call sites only; everything unusual still goes to the import.
+    let mut mem_fast_paths: Vec<(MemBuiltin, u32, u32)> = Vec::new(); // (op, import_fn, type)
+    let mut mem_fast_path_fns: HashMap<u32, u32> = HashMap::new();
+    if !orig.memories.is_empty() {
+        let called: BTreeSet<u32> = orig
+            .bodies
+            .iter()
+            .flat_map(|body| &body.instructions)
+            .filter_map(|instr| match *instr {
+                MvpInstr::Call(f) if env_imported_funcs.contains(&f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        for import_fn in called {
+            let imp = &orig.imports[import_fn as usize];
+            let ty = &orig.types[imp.type_idx as usize];
+            let Some(op) = MemBuiltin::from_import(&imp.field) else {
+                continue;
+            };
+            if ty.params != [WasmValType::I32; 3] || ty.results != [WasmValType::I32] {
+                continue;
+            }
+            mem_fast_path_fns.insert(import_fn, next_def_func);
+            next_def_func += 1;
+            mem_fast_paths.push((op, import_fn, imp.type_idx));
+        }
+    }
+
     // Synthesize `reset_globals() -> ()` whenever ANY mutable global exists (contract globals,
     // Fork #10 spill globals, Q7 depth globals, memory-shrink globals, or bad-sig global) so
     // engines reusing instances across `apply()` calls reset every mutable global in one call.
@@ -1183,6 +1212,9 @@ fn rewrite_mvp_bytes(
     }
     for tramp in &aliased_trampolines {
         new_func_types.push(tramp.ty_idx);
+    }
+    for &(_, _, ty_idx) in &mem_fast_paths {
+        new_func_types.push(ty_idx);
     }
     if let Some((_, reset_ty)) = reset_globals_spec {
         new_func_types.push(reset_ty);
@@ -1393,6 +1425,7 @@ fn rewrite_mvp_bytes(
                 mem_plan_ref,
                 ci_plan_ref,
                 &aliased_call_indirect_ty,
+                &mem_fast_path_fns,
             )
         };
         new_bodies.push(body);
@@ -1557,6 +1590,14 @@ fn rewrite_mvp_bytes(
         });
     }
 
+    // Append short memory builtin bodies (exempt from Q7: the call site checked the depth).
+    let mem_bytes_global = mem_plan_ref
+        .and_then(|mp| mp.software_bounds.as_ref())
+        .map(|sb| sb.mem_bytes_global);
+    for &(op, import_fn, _) in &mem_fast_paths {
+        new_bodies.push(build_mem_fast_path_body(op, import_fn, mem_bytes_global));
+    }
+
     // Append `reset_globals() -> ()` helper body (exempt from Q7 depth counting).
     // Note: leaves `depth_max_global` untouched so engines caching `applied_max_call_depth`
     // can skip calling `set_max_depth` on 99.99% of invocations when `max_call_depth` is unchanged.
@@ -1687,6 +1728,7 @@ fn rewrite_contract_body(
     mem_plan: Option<&MemRewritePlan>,
     call_indirect_plan: Option<&CallIndirectSigPlan>,
     aliased_call_indirect_ty: &HashMap<u32, (u32, WasmValType)>,
+    mem_fast_path_fns: &HashMap<u32, u32>,
 ) -> MvpFuncBody {
     let orig_ty = &orig_module.types[orig_ty_idx as usize];
     let result_type = orig_ty.results.first().copied();
@@ -1990,7 +2032,11 @@ fn rewrite_contract_body(
                         out.push(MvpInstr::GlobalSet(spill_plan.spill_global(slot, vt)));
                     }
                 }
-                out.push(MvpInstr::Call(remap_func(orig_target)));
+                let target = mem_fast_path_fns
+                    .get(&orig_target)
+                    .copied()
+                    .unwrap_or_else(|| remap_func(orig_target));
+                out.push(MvpInstr::Call(target));
             }
             MvpInstr::CallIndirect(orig_ty_idx) => {
                 if let Some(ci) = call_indirect_plan {
@@ -2036,6 +2082,194 @@ fn rewrite_contract_body(
 
     MvpFuncBody {
         local_runs,
+        instructions: out,
+    }
+}
+
+/// Memory builtins with an in-module path for short calls.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum MemBuiltin {
+    /// `memcpy` or `memmove`: identical once the ranges are known not to overlap.
+    Copy,
+    Set,
+}
+
+impl MemBuiltin {
+    fn from_import(field: &str) -> Option<Self> {
+        match field {
+            "memcpy" | "memmove" => Some(Self::Copy),
+            "memset" => Some(Self::Set),
+            _ => None,
+        }
+    }
+}
+
+/// Longest call (bytes) handled inside the module.
+const MEM_FAST_PATH_MAX_LEN: i32 = 64;
+
+/// Builds `(dst, src_or_value, len) -> dst` for `1..=MEM_FAST_PATH_MAX_LEN` bytes.
+///
+/// Zero length, longer, out-of-bounds and overlapping calls go to the host import, so its checks,
+/// errors and overlap semantics stay the only ones. The body has no loop: each length class is
+/// covered by fixed-width stores from both ends, which may overlap each other.
+fn build_mem_fast_path_body(
+    op: MemBuiltin,
+    import_fn: u32,
+    mem_bytes_global: Option<u32>,
+) -> MvpFuncBody {
+    use MvpInstr::{Call, End, I32Const, I64Const, If, LocalGet, LocalSet, Numeric};
+    const I32_LT_U: u8 = 0x49;
+    const I32_GT_U: u8 = 0x4B;
+    const I32_GE_U: u8 = 0x4F;
+    const I64_GT_U: u8 = 0x56;
+    const I32_ADD: u8 = 0x6A;
+    const I32_SUB: u8 = 0x6B;
+    const I32_OR: u8 = 0x72;
+    const I64_ADD: u8 = 0x7C;
+    const I64_MUL: u8 = 0x7E;
+    const I64_AND: u8 = 0x83;
+    const I64_SHL: u8 = 0x86;
+    const I64_EXTEND_I32_U: u8 = 0xAD;
+    const DST: u32 = 0;
+    const SRC: u32 = 1;
+    const LEN: u32 = 2;
+    const MEM_END: u32 = 3;
+    const FILL: u32 = 4;
+
+    // Without software bounds `memory.size` is exact: a shrinking `memory.grow` leaves such a
+    // module at once (`NegativeMemoryGrowFallback`), and a grown instance is not reused.
+    let mut out = Vec::with_capacity(160);
+    // `len - 1 >= MAX` also catches `len == 0`.
+    out.extend([
+        LocalGet(LEN),
+        I32Const(1),
+        Numeric(I32_SUB),
+        I32Const(MEM_FAST_PATH_MAX_LEN),
+        Numeric(I32_GE_U),
+    ]);
+    out.extend(match mem_bytes_global {
+        Some(g) => vec![MvpInstr::GlobalGet(g)],
+        None => vec![
+            MvpInstr::MemorySize,
+            Numeric(I64_EXTEND_I32_U),
+            I64Const(16),
+            Numeric(I64_SHL),
+        ],
+    });
+    out.push(LocalSet(MEM_END));
+    let bounded: &[u32] = match op {
+        MemBuiltin::Copy => &[DST, SRC],
+        MemBuiltin::Set => &[DST],
+    };
+    for &ptr in bounded {
+        out.extend([
+            LocalGet(ptr),
+            Numeric(I64_EXTEND_I32_U),
+            LocalGet(LEN),
+            Numeric(I64_EXTEND_I32_U),
+            Numeric(I64_ADD),
+            LocalGet(MEM_END),
+            Numeric(I64_GT_U),
+            Numeric(I32_OR),
+        ]);
+    }
+    if op == MemBuiltin::Copy {
+        for (a, b) in [(DST, SRC), (SRC, DST)] {
+            out.extend([
+                LocalGet(a),
+                LocalGet(b),
+                Numeric(I32_SUB),
+                LocalGet(LEN),
+                Numeric(I32_LT_U),
+                Numeric(I32_OR),
+            ]);
+        }
+    }
+    out.extend([
+        If(None),
+        LocalGet(DST),
+        LocalGet(SRC),
+        LocalGet(LEN),
+        Call(import_fn),
+        MvpInstr::Return,
+        End,
+    ]);
+    if op == MemBuiltin::Set {
+        out.extend([
+            LocalGet(SRC),
+            Numeric(I64_EXTEND_I32_U),
+            I64Const(0xFF),
+            Numeric(I64_AND),
+            I64Const(0x0101_0101_0101_0101),
+            Numeric(I64_MUL),
+            LocalSet(FILL),
+        ]);
+    }
+
+    // Moves `width` bytes at `offset` from the start, or `offset` back from the end.
+    let store = |out: &mut Vec<MvpInstr>, width: u32, offset: u32, from_end: bool| {
+        let addr = |out: &mut Vec<MvpInstr>, base: u32| {
+            out.push(LocalGet(base));
+            if from_end {
+                out.extend([
+                    LocalGet(LEN),
+                    Numeric(I32_ADD),
+                    I32Const(offset as i32),
+                    Numeric(I32_SUB),
+                ]);
+            }
+        };
+        let arg = MvpMemArg {
+            align: 0,
+            offset: if from_end { 0 } else { offset },
+        };
+        addr(out, DST);
+        match op {
+            MemBuiltin::Copy => {
+                addr(out, SRC);
+                out.push(match width {
+                    8 => MvpInstr::I64Load(arg),
+                    4 => MvpInstr::I64Load32U(arg),
+                    2 => MvpInstr::I64Load16U(arg),
+                    _ => MvpInstr::I64Load8U(arg),
+                });
+            }
+            MemBuiltin::Set => out.push(LocalGet(FILL)),
+        }
+        out.push(match width {
+            8 => MvpInstr::I64Store(arg),
+            4 => MvpInstr::I64Store32(arg),
+            2 => MvpInstr::I64Store16(arg),
+            _ => MvpInstr::I64Store8(arg),
+        });
+    };
+    let len_over = |out: &mut Vec<MvpInstr>, n: i32| {
+        out.extend([LocalGet(LEN), I32Const(n), Numeric(I32_GT_U), If(None)]);
+    };
+
+    len_over(&mut out, 7);
+    store(&mut out, 8, 0, false);
+    store(&mut out, 8, 8, true);
+    len_over(&mut out, 16);
+    store(&mut out, 8, 8, false);
+    store(&mut out, 8, 16, true);
+    len_over(&mut out, 32);
+    store(&mut out, 8, 16, false);
+    store(&mut out, 8, 24, false);
+    store(&mut out, 8, 32, true);
+    store(&mut out, 8, 24, true);
+    out.extend([End, End, LocalGet(DST), MvpInstr::Return, End]);
+    len_over(&mut out, 3);
+    store(&mut out, 4, 0, false);
+    store(&mut out, 4, 4, true);
+    out.extend([LocalGet(DST), MvpInstr::Return, End]);
+    store(&mut out, 1, 0, false);
+    len_over(&mut out, 1);
+    store(&mut out, 2, 2, true);
+    out.extend([End, LocalGet(DST), End]);
+
+    MvpFuncBody {
+        local_runs: vec![(2, WasmValType::I64)],
         instructions: out,
     }
 }

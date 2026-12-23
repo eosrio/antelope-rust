@@ -337,6 +337,9 @@ fn record_inline_trap(caller: &mut Caller<'_, CachedStoreState>, trap: TrapKind)
     WasmtimeError::from(Trap::UnreachableCodeReached)
 }
 
+/// Longest memory builtin call (bytes) that runs without its own deadline check.
+const INLINE_MEM_DEADLINE_FREE_LEN: u32 = 4096;
+
 #[derive(Copy, Clone)]
 enum InlineMemBuiltin {
     Memcpy,
@@ -373,7 +376,16 @@ fn dispatch_inline_mem_builtin(
 
     check_q7_env_depth(caller)?;
 
-    match caller.data().host_slot.check_deadline_if_active() {
+    // A clock read costs more than a short copy, and contracts make thousands of them per block.
+    // Epoch interruption already bounds the contract at every loop back-edge and function entry,
+    // so only a call long enough to matter on its own reads the clock here.
+    let len = a2 as u32;
+    let deadline = if len <= INLINE_MEM_DEADLINE_FREE_LEN {
+        caller.data().host_slot.is_callable().then_some(Ok(()))
+    } else {
+        caller.data().host_slot.check_deadline_if_active()
+    };
+    match deadline {
         Some(Ok(())) => {}
         Some(Err(trap)) => return Err(record_inline_trap(caller, trap)),
         None => {
