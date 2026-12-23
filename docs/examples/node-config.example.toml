@@ -276,6 +276,11 @@ listen = "127.0.0.1:9090"
 # max_mempool_trxs = 4096
 # Pause local production (never validation) while `head - LIB` exceeds this count (0 disables):
 # max_reversible_blocks = 3600
+# Spring `max-block-cpu-usage-threshold-us` / `max-block-net-usage-threshold-bytes`: once a
+# transaction could not fit in the block being produced and less block CPU or NET than this is
+# left, no further transaction is started in that block (0 disables):
+# max_block_cpu_usage_threshold_us = 5000
+# max_block_net_usage_threshold_bytes = 1024
 # Keep accepted signed pending transaction writes strictly inside an active local production window
 # (default false; even in read_mode = "head" when enabled, never on idle/paused/HA-standby producers):
 # speculative_pending_writes = false

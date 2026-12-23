@@ -12582,6 +12582,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_subjective_billing_config(producer_cfg.subjective_billing.clone())
             .map_err(|e| anyhow!("failed applying startup subjective billing config: {e}"))?;
+        ctx.ctrl
+            .set_block_exhausted_thresholds(producer_cfg.block_exhausted_thresholds)
+            .map_err(|e| anyhow!("[producer]: {e}"))?;
         tracing::info!(
             max_transaction_time_ms = max_trx_ms,
             read_only_enabled = read_only_trx.enabled(),
