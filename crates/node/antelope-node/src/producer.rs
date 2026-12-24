@@ -233,6 +233,10 @@ pub struct ProducerNodeConfig {
     /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
     pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
 
+    /// Transaction retry tracker configuration (`POST /v1/chain/send_transaction2` with
+    /// `retry_trx = true`). Disabled by default (`max_storage_bytes == 0`).
+    pub trx_retry: crate::trx_retry::TrxRetryConfig,
+
     /// Immutable startup chain HTTP route registry built for the resolved profile
     /// ([`crate::http_routes::ChainRouteRegistry::build`]). `None` serves core's built-in Spring
     /// routes. The runtime refuses a registry built for a different profile.
@@ -300,6 +304,7 @@ impl fmt::Debug for ProducerNodeConfig {
                 &self.http_read_view_concurrency,
             )
             .field("read_only_trx", &self.read_only_trx)
+            .field("trx_retry", &self.trx_retry)
             .field(
                 "production_pause_vote_timeout_ms",
                 &self.production_pause_vote_timeout_ms,
@@ -348,6 +353,7 @@ impl Default for ProducerNodeConfig {
             http_read_mode: crate::read_view::HttpReadMode::Head,
             http_read_view_concurrency: crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
+            trx_retry: crate::trx_retry::TrxRetryConfig::default(),
             http_route_registry: None,
             snapshot_registry: None,
         }
