@@ -53,7 +53,8 @@ pub use deep_hooks::{
     extract_block_deep_actions, extract_deep_actions,
 };
 pub use exec::{
-    BlockExecutionProfile, DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
+    BlockExecutionProfile, BlockExhaustedThresholds, BlockExhaustedThresholdsError,
+    DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
     DEFAULT_SPECULATIVE_TRX_TIME_US, DetailedBlockOutcome, ExecutionTier,
     MAX_NATIVE_WASM_STACK_BYTES, ProduceBlockRequest, ProducedBlockOutcome,
     RejectedMempoolTransaction, SavannaChainController, SpeculativeExecError,

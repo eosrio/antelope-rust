@@ -7,11 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 
+- Experimental opt-in `fast-mldsa` verification backend (`fast-ml-dsa = "=0.1.1"`, off by default, part of `#265`): pure Rust with zero C/assembly FFI, zero heap allocations, and runtime-dispatched AVX-512 / AVX2 / NEON / scalar verification across Linux, Windows, macOS, ARM64 (NEON is not yet exercised in CI), and `wasm32-unknown-unknown`. Default builds remain on `ml-dsa 0.1.2` (which also continues to back key generation and signing), and provisional `native-mldsa` remains intact and composable (`--features fast-mldsa,native-mldsa`, where `fast-mldsa` is the deciding verifier and `native-mldsa` runs off-thread shadow checks).
 - `TR` key type for Tron wallets (TronLink `signMessageV2`): accounts can hold `PUB_TR_` keys and sign transactions with `SIG_TR_` signatures on chains that name `TR` in `[extensions].key_types`. Only genesis (`genesis.rs`) sets `protocol_state.num_supported_key_types = 11`: adding `"TR"` to a running chain's spec accepts `TR` keys in authorities and transaction signatures, whereas host functions (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) remain genesis-only unless `protocol_state.num_supported_key_types` is raised. No shipped spec names it. See [`docs/tron-keys.md`](docs/tron-keys.md).
 
 ### Changed
 
 - Host functions that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) now require the chain spec to name a key type, as well as its tag being below `num_supported_key_types`. On `specs/pq-devnet.toml` they now refuse `EM` and `ED` keys, which its spec does not name.
+
+### Fixed
+
+- Block production now ends a full block early, as Spring does (`#281`). When a transaction could not fit in the block being produced (stopped by the block CPU limit, or needing more NET than the block has left) and the block has less CPU or NET left than a threshold, no further transaction is started in it: the ones left stay in the mempool for the next block. Before, every waiting transaction was started and stopped in turn until the production deadline, so full blocks were finished only at their block time. Two new `[producer]` settings carry Spring's names and defaults: `max_block_cpu_usage_threshold_us` (default `5000`, must be below one block interval) and `max_block_net_usage_threshold_bytes` (default `1024`); `0` disables either. With more than both thresholds left a smaller transaction may still fit, so production goes on, and a priority lane attempt stopped by the lane's own cap never ends the block. Local production only: block validation, billing and subjective billing are unchanged. Rollback: earlier versions reject unknown `[producer]` keys, so remove both lines from `node-config.toml` before rolling back.
 
 ### Performance
 

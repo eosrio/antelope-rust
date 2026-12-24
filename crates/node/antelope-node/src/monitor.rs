@@ -4671,7 +4671,7 @@ fn write_mldsa_shadow_metrics(
 
     let _ = writeln!(
         out,
-        "# HELP antelope_mldsa_shadow_disagreements_total Stage 1 native-mldsa shadow verifications that disagreed with ml-dsa 0.1.2."
+        "# HELP antelope_mldsa_shadow_disagreements_total Stage 1 native-mldsa shadow verifications that disagreed with the deciding verifier."
     );
     let _ = writeln!(
         out,

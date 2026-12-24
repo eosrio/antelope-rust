@@ -2465,33 +2465,51 @@ pub struct Cli {
     pub validate_only: bool,
 }
 
-#[cfg(feature = "native-mldsa")]
+#[cfg(any(feature = "fast-mldsa", feature = "native-mldsa"))]
 fn log_mldsa_verifier_startup_banner() {
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         let status = antelope_crypto::mldsa_verifier_status();
-        let shadow_state = if status.native_shadow_active {
-            if status.native_avx2_available {
-                "active (avx2)"
-            } else {
-                "active (portable-c)"
-            }
+        let decider_mode = if status.fast_mldsa_compiled {
+            "experimental opt-in"
         } else {
-            "inactive (unsupported target or worker unavailable)"
+            "default"
         };
-        tracing::info!(
-            target: "node",
-            decider = status.decider,
-            native_mldsa_compiled = status.native_compiled,
-            native_mldsa_shadow = shadow_state,
-            "ML-DSA verifier: decider={}, native-mldsa shadow={}",
-            status.decider,
-            shadow_state,
-        );
+        if status.native_compiled {
+            let shadow_state = if status.native_shadow_active {
+                if status.native_avx2_available {
+                    "active (avx2)"
+                } else {
+                    "active (portable-c)"
+                }
+            } else {
+                "inactive (unsupported target or worker unavailable)"
+            };
+            tracing::info!(
+                target: "node",
+                decider = status.decider,
+                fast_mldsa_compiled = status.fast_mldsa_compiled,
+                native_mldsa_compiled = status.native_compiled,
+                native_mldsa_shadow = shadow_state,
+                "ML-DSA verifier: decider={} ({}), native-mldsa shadow={}",
+                status.decider,
+                decider_mode,
+                shadow_state,
+            );
+        } else {
+            tracing::info!(
+                target: "node",
+                decider = status.decider,
+                fast_mldsa_compiled = status.fast_mldsa_compiled,
+                "ML-DSA verifier: decider={} ({})",
+                status.decider,
+                decider_mode,
+            );
+        }
     });
 }
 
-#[cfg(not(feature = "native-mldsa"))]
+#[cfg(not(any(feature = "fast-mldsa", feature = "native-mldsa")))]
 fn log_mldsa_verifier_startup_banner() {}
 
 impl ReplayArgs {
@@ -3162,6 +3180,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         runtime_options,
         ha_mesh: opts.ha_mesh,
         max_reversible_blocks: opts.max_reversible_blocks,
+        block_exhausted_thresholds: opts.block_exhausted_thresholds,
         priority_lane: opts.priority_lane,
         production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
         enable_account_queries: opts.enable_account_queries,
