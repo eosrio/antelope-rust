@@ -183,7 +183,7 @@ impl LegacyShipRecorder {
         block: &SignedBlock,
         raw: &[u8],
         id: Checksum256,
-        traces: Option<LegacyBlockTraces>,
+        traces: Option<&LegacyBlockTraces>,
         deltas: Option<ShipBlockDeltas>,
     ) -> Result<ShipBlockRecord> {
         let header = &block.signed_header.header;
@@ -452,6 +452,7 @@ pub(super) struct JoinedBlock {
     pub(super) block_num: u32,
     pub(super) slot: antelope_primitives::BlockSlot,
     pub(super) included_trx_ids: Vec<Checksum256>,
+    pub(super) transaction_traces: Vec<TransactionTrace>,
 }
 
 /// The transaction IDs a block carries, in receipt order, from its execution traces: a packed
@@ -1163,7 +1164,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     }
                 };
                 let record = if let Some(ship) = &self.ship {
-                    match ship.build_record(block, raw, child.block_id(), Some(traces), deltas) {
+                    match ship.build_record(block, raw, child.block_id(), Some(&traces), deltas) {
                         Ok(record) => Some(record),
                         Err(err) => {
                             let _ = self.state.pop_reversible_block();
@@ -1187,6 +1188,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     block_num: block.block_num(),
                     slot: block.signed_header.header.timestamp,
                     included_trx_ids,
+                    transaction_traces: traces.transaction_traces,
                 });
                 Ok(())
             }
@@ -1242,14 +1244,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             }
         };
         if let Some(ship) = &mut self.ship {
-            let record = match ship.build_record(block, raw, child.block_id(), Some(traces), deltas)
-            {
-                Ok(record) => record,
-                Err(err) => {
-                    let _ = self.state.pop_reversible_block();
-                    return Err(err);
-                }
-            };
+            let record =
+                match ship.build_record(block, raw, child.block_id(), Some(&traces), deltas) {
+                    Ok(record) => record,
+                    Err(err) => {
+                        let _ = self.state.pop_reversible_block();
+                        return Err(err);
+                    }
+                };
             ship.pending.push_back(record);
         }
         self.path.push_back(child);
@@ -1257,6 +1259,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             block_num: block.block_num(),
             slot: block.signed_header.header.timestamp,
             included_trx_ids,
+            transaction_traces: traces.transaction_traces,
         })
     }
 
@@ -1427,6 +1430,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     pub(super) fn lib(&self) -> (u32, Checksum256) {
         let root = &self.path[0];
         (root.header().block_num(), root.block_id())
+    }
+
+    pub(super) fn lib_slot(&self) -> antelope_primitives::BlockSlot {
+        self.path[0].header().timestamp
     }
 
     pub(super) fn state(&self) -> &ChainState<B> {

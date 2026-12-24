@@ -159,6 +159,13 @@ enable_producer_api = false
 # read_view_concurrency = 8
 # Recent canonical blocks retained in the in-memory Savanna light-client bootstrap & action-proof cache (0..=100000; 0 disables the cache):
 # light_proof_cache_blocks = 18000
+# Spring `send_transaction2` transaction retry (`retry_trx = true`; 0 = off; refused on producers and `read_mode = "irreversible"` when > 0):
+# transaction_retry_max_storage_size_gb = 0
+# transaction_retry_interval_sec = 20               # Validated when storage > 0: must be >= 20 (2x default Spring 10s P2P dedup window)
+# transaction_retry_max_expiration_sec = 120        # Validated when storage > 0: must be > transaction_retry_interval_sec
+# transaction_retry_included_stall_timeout_sec = 300 # Validated when storage > 0: must be >= 30 (408 deadline_exception for included txs if finality stalls)
+# transaction_retry_max_waiters = 1024              # Validated when storage > 0: must be >= 1 (global held async retry waiter & tracker cap)
+# transaction_retry_max_waiters_per_ip = 0          # Optional per-socket-IP cap (0 = disabled, recommended behind reverse proxies; set > 0 only for direct client connections; X-Forwarded-For is never trusted)
 
 # [storage]
 # Opt-in scan-resistant 64-shard S3-FIFO L1 hot-row cache over finalized state (Phase 1, read-tier only;

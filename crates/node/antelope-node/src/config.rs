@@ -477,6 +477,28 @@ pub struct HttpConfigSection {
     /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `0..=100000`,
     /// `0` disables caching).
     pub light_proof_cache_blocks: Option<usize>,
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/send_transaction2`
+    /// (`retry_trx = true`; Spring `transaction-retry-max-storage-size-gb`; default `0` = off).
+    /// Refused at startup on producer nodes or when `read_mode = "irreversible"`.
+    pub transaction_retry_max_storage_size_gb: Option<u64>,
+    /// Minimum interval in seconds between P2P re-broadcasts of unseen retry transactions
+    /// (Spring `transaction-retry-interval-sec`; default `20`, must be `>= 20`).
+    pub transaction_retry_interval_sec: Option<u32>,
+    /// Maximum transaction expiration horizon in seconds accepted by `retry_trx = true`
+    /// (Spring `transaction-retry-max-expiration-sec`; default `120`, must be `> interval` when
+    /// retry is enabled).
+    pub transaction_retry_max_expiration_sec: Option<u32>,
+    /// Finality-stall timeout in seconds for already-included retry transactions awaiting LIB or
+    /// `retry_trx_num_blocks` confirmation (default `300`, must be `>= 30` when retry is enabled;
+    /// emits HTTP `408` `deadline_exception`, never `3040005 expired_tx_exception`).
+    pub transaction_retry_included_stall_timeout_sec: Option<u32>,
+    /// Maximum concurrently held HTTP retry waiters / tracked retry transactions (default `1024`,
+    /// must be `>= 1` when retry is enabled).
+    pub transaction_retry_max_waiters: Option<usize>,
+    /// Maximum concurrently held HTTP retry waiters per canonical socket client IP address
+    /// (default `0` = disabled / bounded by `transaction_retry_max_waiters`; leave `0` behind a
+    /// reverse proxy and set a positive cap only for direct client connections).
+    pub transaction_retry_max_waiters_per_ip: Option<usize>,
 }
 
 impl fmt::Debug for HttpConfigSection {
@@ -509,6 +531,30 @@ impl fmt::Debug for HttpConfigSection {
             .field("read_mode", &self.read_mode)
             .field("read_view_concurrency", &self.read_view_concurrency)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field(
+                "transaction_retry_max_storage_size_gb",
+                &self.transaction_retry_max_storage_size_gb,
+            )
+            .field(
+                "transaction_retry_interval_sec",
+                &self.transaction_retry_interval_sec,
+            )
+            .field(
+                "transaction_retry_max_expiration_sec",
+                &self.transaction_retry_max_expiration_sec,
+            )
+            .field(
+                "transaction_retry_included_stall_timeout_sec",
+                &self.transaction_retry_included_stall_timeout_sec,
+            )
+            .field(
+                "transaction_retry_max_waiters",
+                &self.transaction_retry_max_waiters,
+            )
+            .field(
+                "transaction_retry_max_waiters_per_ip",
+                &self.transaction_retry_max_waiters_per_ip,
+            )
             .finish()
     }
 }
@@ -1945,6 +1991,12 @@ pub struct RunCliOverrides {
     pub http_max_scanned_rows: Option<u64>,
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
     pub light_proof_cache_blocks: Option<usize>,
+    pub transaction_retry_max_storage_size_gb: Option<u64>,
+    pub transaction_retry_interval_sec: Option<u32>,
+    pub transaction_retry_max_expiration_sec: Option<u32>,
+    pub transaction_retry_included_stall_timeout_sec: Option<u32>,
+    pub transaction_retry_max_waiters: Option<usize>,
+    pub transaction_retry_max_waiters_per_ip: Option<usize>,
     pub allocator_trim_enabled: Option<bool>,
     pub log_format: Option<LogFormat>,
     pub log_filter: Option<String>,
@@ -2113,6 +2165,30 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field(
+                "transaction_retry_max_storage_size_gb",
+                &self.transaction_retry_max_storage_size_gb,
+            )
+            .field(
+                "transaction_retry_interval_sec",
+                &self.transaction_retry_interval_sec,
+            )
+            .field(
+                "transaction_retry_max_expiration_sec",
+                &self.transaction_retry_max_expiration_sec,
+            )
+            .field(
+                "transaction_retry_included_stall_timeout_sec",
+                &self.transaction_retry_included_stall_timeout_sec,
+            )
+            .field(
+                "transaction_retry_max_waiters",
+                &self.transaction_retry_max_waiters,
+            )
+            .field(
+                "transaction_retry_max_waiters_per_ip",
+                &self.transaction_retry_max_waiters_per_ip,
+            )
             .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
@@ -2274,6 +2350,8 @@ pub struct ResolvedRunOptions {
     pub light_stream_allowed_origin: Option<String>,
     /// `[http] light_proof_cache_blocks` (`0..=100000`, default `18000`; `0` disables caching).
     pub light_proof_cache_blocks: usize,
+    /// Resolved `[http]` transaction retry settings (`send_transaction2` `retry_trx = true`).
+    pub trx_retry: crate::trx_retry::TrxRetryConfig,
     /// `[node] allocator_trim_enabled` (default `false`; opt-in off-writer Linux/glibc arena trim).
     pub allocator_trim_enabled: bool,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
@@ -2526,6 +2604,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.http_read_view_concurrency,
             )
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field("trx_retry", &self.trx_retry)
             .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("cli_log_filter", &self.cli_log_filter)
@@ -3230,6 +3309,29 @@ pub fn resolve_run_options_with_registry(
         !(light_proof_cache_blocks == 0 && cfg.light_webtransport.is_some()),
         "[light_webtransport] cannot be enabled when [http] light_proof_cache_blocks = 0"
     );
+    let trx_retry = crate::trx_retry::TrxRetryConfig::resolve(
+        cli.transaction_retry_max_storage_size_gb
+            .or(cfg.http.transaction_retry_max_storage_size_gb)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_STORAGE_SIZE_GB),
+        cli.transaction_retry_interval_sec
+            .or(cfg.http.transaction_retry_interval_sec)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_INTERVAL_SEC),
+        cli.transaction_retry_max_expiration_sec
+            .or(cfg.http.transaction_retry_max_expiration_sec)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_EXPIRATION_SEC),
+        cli.transaction_retry_included_stall_timeout_sec
+            .or(cfg.http.transaction_retry_included_stall_timeout_sec)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC),
+        cli.transaction_retry_max_waiters
+            .or(cfg.http.transaction_retry_max_waiters)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS),
+        cli.transaction_retry_max_waiters_per_ip
+            .or(cfg.http.transaction_retry_max_waiters_per_ip)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP),
+        !producer_names.is_empty(),
+        http_read_mode,
+    )
+    .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
     let allocator_trim_enabled = cli
         .allocator_trim_enabled
         .or(cfg.node.allocator_trim_enabled)
@@ -3544,6 +3646,7 @@ pub fn resolve_run_options_with_registry(
         light_webtransport: cfg.light_webtransport,
         light_stream_allowed_origin: cfg.http.light_stream_allowed_origin,
         light_proof_cache_blocks,
+        trx_retry,
         allocator_trim_enabled,
         log_format: {
             cli.log_format
@@ -5141,6 +5244,144 @@ finality_data_history = false
         assert!(
             format!("{wt_err:#}").contains("light_proof_cache_blocks"),
             "{wt_err:#}"
+        );
+    }
+
+    #[test]
+    fn transaction_retry_config_resolution_and_validation() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!defaults.trx_retry.is_enabled());
+        assert_eq!(defaults.trx_retry.max_storage_bytes, 0);
+        assert_eq!(defaults.trx_retry.retry_interval, Duration::from_secs(20));
+        assert_eq!(defaults.trx_retry.max_expiration, Duration::from_secs(120));
+        assert_eq!(
+            defaults.trx_retry.included_stall_timeout,
+            Duration::from_secs(300)
+        );
+        assert_eq!(defaults.trx_retry.max_tracked_transactions, 1_024);
+        assert_eq!(defaults.trx_retry.max_waiters_per_ip, 0);
+
+        // Disabled (storage = 0) ignores companion bounds (matching Spring) and allows producer/irreversible.
+        let disabled_loose = resolve_toml(
+            "[http]\nread_mode = \"irreversible\"\n\
+             transaction_retry_max_storage_size_gb = 0\n\
+             transaction_retry_interval_sec = 10\n\
+             transaction_retry_included_stall_timeout_sec = 5\n\
+             transaction_retry_max_waiters = 0\n\
+             [producer]\nnames = [\"proda\"]\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(!disabled_loose.trx_retry.is_enabled());
+
+        // TOML enables retry on non-producer head/speculative node.
+        let toml = "[http]\ntransaction_retry_max_storage_size_gb = 2\n\
+                    transaction_retry_interval_sec = 25\n\
+                    transaction_retry_max_expiration_sec = 180\n\
+                    transaction_retry_included_stall_timeout_sec = 420\n\
+                    transaction_retry_max_waiters = 2048\n\
+                    transaction_retry_max_waiters_per_ip = 32\n";
+        let from_toml = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert!(from_toml.trx_retry.is_enabled());
+        assert_eq!(
+            from_toml.trx_retry.max_storage_bytes,
+            2 * 1024 * 1024 * 1024
+        );
+        assert_eq!(from_toml.trx_retry.retry_interval, Duration::from_secs(25));
+        assert_eq!(from_toml.trx_retry.max_expiration, Duration::from_secs(180));
+        assert_eq!(
+            from_toml.trx_retry.included_stall_timeout,
+            Duration::from_secs(420)
+        );
+        assert_eq!(from_toml.trx_retry.max_tracked_transactions, 2_048);
+        assert_eq!(from_toml.trx_retry.max_waiters_per_ip, 32);
+
+        // CLI overrides TOML (including max_waiters_per_ip = 0 for unlimited).
+        let from_cli = resolve_toml(
+            toml,
+            RunCliOverrides {
+                transaction_retry_max_storage_size_gb: Some(1),
+                transaction_retry_interval_sec: Some(30),
+                transaction_retry_max_expiration_sec: Some(90),
+                transaction_retry_included_stall_timeout_sec: Some(60),
+                transaction_retry_max_waiters: Some(512),
+                transaction_retry_max_waiters_per_ip: Some(0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.trx_retry.max_storage_bytes, 1024 * 1024 * 1024);
+        assert_eq!(from_cli.trx_retry.retry_interval, Duration::from_secs(30));
+        assert_eq!(from_cli.trx_retry.max_expiration, Duration::from_secs(90));
+        assert_eq!(
+            from_cli.trx_retry.included_stall_timeout,
+            Duration::from_secs(60)
+        );
+        assert_eq!(from_cli.trx_retry.max_tracked_transactions, 512);
+        assert_eq!(from_cli.trx_retry.max_waiters_per_ip, 0);
+
+        // Producer + storage > 0 rejected.
+        let prod_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             [producer]\nnames = [\"proda\"]\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{prod_err:#}").contains("producer"), "{prod_err:#}");
+
+        // Irreversible read_mode + storage > 0 rejected.
+        let irr_err = resolve_toml(
+            "[http]\nread_mode = \"irreversible\"\ntransaction_retry_max_storage_size_gb = 1\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{irr_err:#}").contains("read_mode"), "{irr_err:#}");
+
+        // Interval < 20 rejected when storage > 0.
+        let int_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\ntransaction_retry_interval_sec = 10\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{int_err:#}").contains("transaction_retry_interval_sec"),
+            "{int_err:#}"
+        );
+
+        // Max expiration <= interval rejected when storage > 0.
+        let exp_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             transaction_retry_interval_sec = 30\ntransaction_retry_max_expiration_sec = 30\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{exp_err:#}").contains("transaction_retry_max_expiration_sec"),
+            "{exp_err:#}"
+        );
+
+        // Included stall timeout < 30 rejected when storage > 0.
+        let stall_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             transaction_retry_included_stall_timeout_sec = 29\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{stall_err:#}").contains("transaction_retry_included_stall_timeout_sec"),
+            "{stall_err:#}"
+        );
+
+        // max_waiters == 0 rejected when storage > 0.
+        let waiters_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             transaction_retry_max_waiters = 0\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{waiters_err:#}").contains("transaction_retry_max_waiters"),
+            "{waiters_err:#}"
         );
     }
 

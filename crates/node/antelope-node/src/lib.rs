@@ -65,6 +65,7 @@ mod snapshot_staging;
 pub mod store_identity;
 pub mod tail_recovery;
 pub mod topology;
+pub mod trx_retry;
 pub mod trx_time_limits;
 mod vote_processor;
 pub mod wormwire;

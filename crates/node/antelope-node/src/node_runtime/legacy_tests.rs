@@ -6592,3 +6592,262 @@ fn issue_255_speculative_rebuild_cursor_state_independent_eviction_and_precheck_
 
     Ok(())
 }
+
+/// End-to-end `LegacyWriter` transaction retry coverage:
+/// 1. Slow-LIB path: tx included in a reversible legacy block does NOT emit `3040005`
+///    `expired_tx_exception` when wall clock advances past `expiration + 30s`, and resolves
+///    `202` with the in-block trace once LIB catches up.
+/// 2. P2P re-broadcast: an unseen tracked tx is re-broadcast over P2P after `retry_interval`
+///    on accepted canonical blocks and increments `antelope_trx_retry_rebroadcasts_total`.
+/// 3. Fork-rollback hook: rolling back the block that included a `retry_trx_num_blocks = 2`
+///    tx clears `included_block_num` + `included_at` so the old fork height never acks, and
+///    re-inclusion on the new canonical branch resolves `202` with the new block height.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_writer_send_transaction2_retry_trx_slow_lib_fork_rollback_and_rebroadcast()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut chain = OwnChain::new()?;
+    let timing = chain.spec.timing;
+    let initial_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+    let clock_us = Arc::new(std::sync::atomic::AtomicI64::new(initial_us));
+    let clock_reader = Arc::clone(&clock_us);
+    let wall_clock: WallClock =
+        Arc::new(move || clock_reader.load(std::sync::atomic::Ordering::SeqCst));
+
+    let retry_cfg = crate::trx_retry::TrxRetryConfig {
+        max_storage_bytes: 64 * 1024 * 1024,
+        retry_interval: Duration::from_millis(40),
+        max_expiration: Duration::from_secs(120),
+        max_tracked_transactions: 16,
+        max_waiters_per_ip: 16,
+        wall_clock_expiry_grace: Duration::from_secs(2),
+        included_stall_timeout: Duration::from_secs(300),
+    };
+
+    let node = chain
+        .start_node_with(tmp.path(), |cfg, producer_cfg, _| {
+            cfg.monitor_listen = Some("127.0.0.1:0".parse().unwrap());
+            producer_cfg.wall_clock = wall_clock;
+            producer_cfg.trx_retry = retry_cfg;
+        })
+        .await?;
+    chain.advance(&[&node], 4).await?;
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+
+    let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+    let monitor_addr = node.monitor_local_addr().unwrap();
+    let client = reqwest::Client::new();
+    let (mut peer, _) = connect_peer(node.p2p_local_addr().unwrap(), chain.chain_id(), 0x77).await;
+
+    let compute_header = |client: &reqwest::Client, base: &str, trx: &PackedTransaction| {
+        let client = client.clone();
+        let base = base.to_owned();
+        let body_json = packed_json(trx);
+        async move {
+            let (st, body) = post_chain_api(
+                &client,
+                &base,
+                "compute_transaction",
+                serde_json::json!({ "transaction": body_json? }),
+            )
+            .await?;
+            anyhow::ensure!(st == 200, "compute_transaction failed ({st}): {body}");
+            let receipt = &body["processed"]["receipt"];
+            Ok::<antelope_primitives::TransactionReceiptHeader, anyhow::Error>(
+                antelope_primitives::TransactionReceiptHeader {
+                    status: antelope_primitives::TransactionStatus::Executed,
+                    cpu_usage_us: u32::try_from(receipt["cpu_usage_us"].as_u64().context("cpu")?)?,
+                    net_usage_words: antelope_primitives::VarUint32(u32::try_from(
+                        receipt["net_usage_words"].as_u64().context("net")?,
+                    )?),
+                },
+            )
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. Slow-LIB LegacyWriter path: included tx must NOT emit 3040005 past expiration + 30s.
+    // ------------------------------------------------------------------------
+    let head_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+    clock_us.store(head_us, std::sync::atomic::Ordering::SeqCst);
+
+    let tx_lib = chain.trx(&["rliba"])?;
+    let header_lib = compute_header(&client, &base, &tx_lib).await?;
+    let c_lib = client.clone();
+    let b_lib = base.clone();
+    let payload_lib = serde_json::json!({
+        "retry_trx": true,
+        "transaction": packed_json(&tx_lib)?,
+    });
+    let req_lib = tokio::spawn(async move {
+        post_chain_api(&c_lib, &b_lib, "send_transaction2", payload_lib).await
+    });
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(tx_lib.to_fc_bytes()?.len()),
+        "initial P2P broadcast of tx_lib"
+    );
+
+    // Include tx_lib in reversible legacy block B (LIB < B).
+    let blk_lib = chain.block_with(1, &[(&tx_lib, header_lib)])?;
+    let blk_lib_num = blk_lib.block_num();
+    node.apply_raw_block(blk_lib.to_fc_bytes()?).await?;
+    assert!(
+        node.head_state().await?.last_irreversible_block_num < blk_lib_num,
+        "block {blk_lib_num} must still be reversible"
+    );
+
+    // Advance wall clock by +90s (far past 30s expiration + 30s default grace) and let sweep run.
+    clock_us.store(head_us + 90_000_000, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !req_lib.is_finished(),
+        "already-included tx must NOT expire with 3040005 while waiting on slow Legacy LIB"
+    );
+
+    // Advance empty legacy blocks until LIB reaches blk_lib_num -> resolves 202!
+    let mut steps = 0u32;
+    while node.head_state().await?.last_irreversible_block_num < blk_lib_num {
+        assert!(steps < 10, "Legacy LIB did not reach {blk_lib_num}");
+        chain.advance(&[&node], 1).await?;
+        steps += 1;
+    }
+    let (st_lib, body_lib) = tokio::time::timeout(Duration::from_secs(5), req_lib)
+        .await
+        .context("tx_lib waiter timed out")???;
+    assert_eq!(st_lib, 202, "{body_lib}");
+    assert_eq!(
+        body_lib["processed"]["block_num"].as_u64(),
+        Some(u64::from(blk_lib_num)),
+        "{body_lib}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 2. Unseen tx re-broadcast reaches P2P gossip after retry_interval.
+    // ------------------------------------------------------------------------
+    let head_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+    clock_us.store(head_us, std::sync::atomic::Ordering::SeqCst);
+
+    let tx_reb = chain.trx(&["rrebc"])?;
+    let raw_reb_len = tx_reb.to_fc_bytes()?.len();
+    let header_reb = compute_header(&client, &base, &tx_reb).await?;
+    let c_reb = client.clone();
+    let b_reb = base.clone();
+    let payload_reb = serde_json::json!({
+        "retry_trx": true,
+        "retry_trx_num_blocks": 0,
+        "transaction": packed_json(&tx_reb)?,
+    });
+    let req_reb = tokio::spawn(async move {
+        post_chain_api(&c_reb, &b_reb, "send_transaction2", payload_reb).await
+    });
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(raw_reb_len),
+        "initial broadcast of tx_reb"
+    );
+
+    // Wait past retry_interval (40ms) and apply an empty block -> triggers P2P re-broadcast!
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    chain.advance(&[&node], 1).await?;
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(raw_reb_len),
+        "re-broadcast of unseen tx_reb must reach P2P gossip"
+    );
+
+    // Include tx_reb so it resolves 202 cleanly.
+    let blk_reb = chain.block_with(1, &[(&tx_reb, header_reb)])?;
+    let blk_reb_num = blk_reb.block_num();
+    node.apply_raw_block(blk_reb.to_fc_bytes()?).await?;
+    let (st_reb, body_reb) = tokio::time::timeout(Duration::from_secs(5), req_reb)
+        .await
+        .context("tx_reb waiter timed out")???;
+    assert_eq!(st_reb, 202, "{body_reb}");
+    assert_eq!(
+        body_reb["processed"]["block_num"].as_u64(),
+        Some(u64::from(blk_reb_num)),
+        "{body_reb}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Fork-rollback clears included_block_num + included_at in LegacyWriter.
+    // ------------------------------------------------------------------------
+    let head_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+    clock_us.store(head_us, std::sync::atomic::Ordering::SeqCst);
+
+    let tx_fork = chain.trx(&["rfrkb"])?;
+    let header_fork = compute_header(&client, &base, &tx_fork).await?;
+    let c_fork = client.clone();
+    let b_fork = base.clone();
+    let payload_fork = serde_json::json!({
+        "retry_trx": true,
+        "retry_trx_num_blocks": 2,
+        "transaction": packed_json(&tx_fork)?,
+    });
+    let req_fork = tokio::spawn(async move {
+        post_chain_api(&c_fork, &b_fork, "send_transaction2", payload_fork).await
+    });
+    assert_eq!(
+        next_relayed_trx(&mut peer, FAKE_IO).await,
+        Some(tx_fork.to_fc_bytes()?.len()),
+        "initial broadcast of tx_fork"
+    );
+
+    // Fork BEFORE applying old branch block containing tx_fork.
+    let mut alt = chain.fork()?;
+    let blk_old = chain.block_with(1, &[(&tx_fork, header_fork)])?;
+    let blk_old_num = blk_old.block_num();
+    node.apply_raw_block(blk_old.to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_num, blk_old_num);
+
+    // Grow alt branch to height blk_old_num + 2 (empty blocks): triggers fork switch rollback!
+    let alt_1 = alt.block_with(2, &[])?;
+    node.apply_raw_block(alt_1.to_fc_bytes()?).await?;
+    let alt_2 = alt.block()?;
+    node.apply_raw_block(alt_2.to_fc_bytes()?).await?;
+    let alt_3 = alt.block()?;
+    node.apply_raw_block(alt_3.to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_num, blk_old_num + 2);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !req_fork.is_finished(),
+        "fork rollback must clear included_block_num so old height + 2 does NOT ack"
+    );
+
+    // Now include tx_fork on the new canonical branch `alt` and advance 2 confirmations -> 202!
+    let blk_new = alt.block_with(1, &[(&tx_fork, header_fork)])?;
+    let blk_new_num = blk_new.block_num();
+    node.apply_raw_block(blk_new.to_fc_bytes()?).await?;
+    alt.advance(&[&node], 2).await?;
+    let (st_fork, body_fork) = tokio::time::timeout(Duration::from_secs(5), req_fork)
+        .await
+        .context("tx_fork waiter timed out")???;
+    assert_eq!(st_fork, 202, "{body_fork}");
+    assert_eq!(
+        body_fork["processed"]["block_num"].as_u64(),
+        Some(u64::from(blk_new_num)),
+        "must return the new canonical branch block_num: {body_fork}"
+    );
+
+    // Verify re-broadcast Prometheus counter incremented.
+    let metrics_text = client
+        .get(format!("http://{monitor_addr}/metrics"))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        metrics_text.contains("antelope_trx_retry_acked_total 3"),
+        "{metrics_text}"
+    );
+    assert!(
+        !metrics_text.contains("antelope_trx_retry_rebroadcasts_total 0"),
+        "expected >= 1 rebroadcast in metrics: {metrics_text}"
+    );
+
+    drop(peer);
+    node.shutdown();
+    node.wait_stopped().await?;
+    Ok(())
+}
