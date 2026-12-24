@@ -212,6 +212,78 @@ pub struct HostRuntime<B: HostBackend> {
     exit_code: Option<i32>,
     modern_crypto_v1_override: Option<bool>,
     dispatch_table: Option<Arc<HostDispatchTable>>,
+    /// Cheap calls made so far, see [`CHEAP_CALLS_PER_DEADLINE_CHECK`].
+    cheap_calls: u8,
+}
+
+/// Cheap calls share one deadline check: contracts make them by the hundred, and the engine
+/// already interrupts the contract's own code at the deadline.
+const CHEAP_CALLS_PER_DEADLINE_CHECK: u8 = 16;
+
+/// Table reads, action data, time, assertions and authorization checks.
+///
+/// Listed by name on purpose: a call that writes state or notifies an account does more work and
+/// checks the deadline every time, and so does any host function added later.
+#[inline(always)]
+const fn is_cheap_call(id: IntrinsicId) -> bool {
+    use IntrinsicId as I;
+    matches!(
+        id,
+        I::DbGetI64
+            | I::DbNextI64
+            | I::DbPreviousI64
+            | I::DbFindI64
+            | I::DbLowerboundI64
+            | I::DbUpperboundI64
+            | I::DbEndI64
+            | I::DbIdx64FindPrimary
+            | I::DbIdx64FindSecondary
+            | I::DbIdx64Lowerbound
+            | I::DbIdx64Upperbound
+            | I::DbIdx64End
+            | I::DbIdx64Next
+            | I::DbIdx64Previous
+            | I::DbIdx128FindPrimary
+            | I::DbIdx128FindSecondary
+            | I::DbIdx128Lowerbound
+            | I::DbIdx128Upperbound
+            | I::DbIdx128End
+            | I::DbIdx128Next
+            | I::DbIdx128Previous
+            | I::DbIdx256FindPrimary
+            | I::DbIdx256FindSecondary
+            | I::DbIdx256Lowerbound
+            | I::DbIdx256Upperbound
+            | I::DbIdx256End
+            | I::DbIdx256Next
+            | I::DbIdx256Previous
+            | I::DbIdxDoubleFindPrimary
+            | I::DbIdxDoubleFindSecondary
+            | I::DbIdxDoubleLowerbound
+            | I::DbIdxDoubleUpperbound
+            | I::DbIdxDoubleEnd
+            | I::DbIdxDoubleNext
+            | I::DbIdxDoublePrevious
+            | I::DbIdxLongDoubleFindPrimary
+            | I::DbIdxLongDoubleFindSecondary
+            | I::DbIdxLongDoubleLowerbound
+            | I::DbIdxLongDoubleUpperbound
+            | I::DbIdxLongDoubleEnd
+            | I::DbIdxLongDoubleNext
+            | I::DbIdxLongDoublePrevious
+            | I::ReadActionData
+            | I::ActionDataSize
+            | I::CurrentReceiver
+            | I::CurrentTime
+            | I::PublicationTime
+            | I::EosioAssert
+            | I::EosioAssertMessage
+            | I::EosioAssertCode
+            | I::RequireAuth
+            | I::RequireAuth2
+            | I::HasAuth
+            | I::IsAccount
+    )
 }
 
 impl<B: HostBackend> HostRuntime<B> {
@@ -223,6 +295,7 @@ impl<B: HostBackend> HostRuntime<B> {
             exit_code: None,
             modern_crypto_v1_override: None,
             dispatch_table: None,
+            cheap_calls: 0,
         }
     }
 
@@ -524,9 +597,20 @@ impl<B: HostBackend> HostRuntime<B> {
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
         // Precondition 1: check wall-clock transaction deadline
-        self.backend
-            .check_deadline()
-            .map_err(|_| HostError::DeadlineExceeded)?;
+        let check_deadline = if is_cheap_call(id) {
+            let due = self
+                .cheap_calls
+                .is_multiple_of(CHEAP_CALLS_PER_DEADLINE_CHECK);
+            self.cheap_calls = self.cheap_calls.wrapping_add(1);
+            due
+        } else {
+            true
+        };
+        if check_deadline {
+            self.backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
 
         let flags = INTRINSIC_FLAGS[id.as_usize()];
 
@@ -2115,6 +2199,53 @@ mod tests {
 
     use super::*;
     use crate::backend::InMemoryHostBackend;
+
+    #[test]
+    fn cheap_calls_share_a_deadline_check_and_other_calls_do_not() {
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(Name::from_str("alice").unwrap()));
+        rt.backend_mut().deadline_exceeded = true;
+        // The first call of an action always checks.
+        assert_eq!(
+            rt.dispatch("current_receiver", &[], None),
+            Err(HostError::DeadlineExceeded)
+        );
+        for _ in 1..CHEAP_CALLS_PER_DEADLINE_CHECK {
+            assert!(rt.dispatch("current_receiver", &[], None).is_ok());
+        }
+        assert_eq!(
+            rt.dispatch("current_receiver", &[], None),
+            Err(HostError::DeadlineExceeded)
+        );
+        // The next cheap call would skip the check; everything else still makes it.
+        let mut mem = vec![0u8; 256];
+        for _ in 0..3 {
+            assert_eq!(
+                rt.dispatch("sha256", &[0, 8, 64], Some(&mut mem)),
+                Err(HostError::DeadlineExceeded)
+            );
+        }
+    }
+
+    #[test]
+    fn calls_that_write_or_notify_are_not_cheap() {
+        for id in crate::registry::ALL_INTRINSIC_IDS {
+            let name = id.name();
+            let writes = ["_store", "_update", "_remove"]
+                .iter()
+                .any(|verb| name.contains(verb));
+            if writes || name == "require_recipient" {
+                assert!(!is_cheap_call(id), "{name}");
+            }
+        }
+        for id in [
+            IntrinsicId::DbFindI64,
+            IntrinsicId::DbIdx128Lowerbound,
+            IntrinsicId::ReadActionData,
+            IntrinsicId::RequireAuth,
+        ] {
+            assert!(is_cheap_call(id), "{}", id.name());
+        }
+    }
 
     #[test]
     fn memory_ops_and_guard_page_edge_cases() {

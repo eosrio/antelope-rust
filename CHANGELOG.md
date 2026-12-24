@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Performance
+
+- Host functions that read tables, action data or the time, assert, or check authorization now read the deadline clock on the first call of an action and then on every 16th; host functions that write state or notify accounts still read it on every call. `memcpy`, `memmove`, `memset` and `memcmp` calls of up to 4 KiB leave the deadline to the engine's epoch interruption. Local block production and speculative execution only: block validation is unchanged.
+
 ## [0.2.0-beta.9] - 2026-12-24
 
 This release adds Spring-compatible opt-in `POST /v1/chain/send_transaction2` transaction retry (`retry_trx` / `retry_trx_num_blocks`) across both Savanna and legacy DPoS writers, ends full blocks early during block production once remaining CPU or NET drops below Spring's default thresholds, adds per-chain opt-in Tron `TR` wallet keys (`PUB_TR_` / `SIG_TR_`), and introduces an experimental opt-in pure-Rust `fast-mldsa` verification backend (`fast-ml-dsa 0.1.1`, compiled off by default). Block-exhaustion early termination applies to every producing node by default; transaction retry, `TR` keys, and `fast-mldsa` default to off.
