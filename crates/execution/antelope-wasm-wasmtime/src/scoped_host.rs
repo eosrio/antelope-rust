@@ -50,6 +50,12 @@ impl ScopedHostSlot {
         self.ptr.is_none() && !self.in_host_call
     }
 
+    /// Returns `true` when a host is installed and no host call is in progress.
+    #[inline]
+    pub(crate) fn is_callable(&self) -> bool {
+        self.ptr.is_some() && !self.in_host_call
+    }
+
     #[inline]
     fn install(&mut self, host: &mut dyn HostContext) {
         assert!(
