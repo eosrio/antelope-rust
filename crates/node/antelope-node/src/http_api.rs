@@ -15,7 +15,7 @@
 //! worker pool via `tokio::task::spawn_blocking` — **never** on the single-threaded
 //! consensus/state-writer thread.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Deref;
@@ -148,6 +148,13 @@ pub struct HttpApiConfig {
     pub keep_alive_timeout: Duration,
     /// Bounded concurrency ceiling enforced via [`Semaphore`].
     pub max_concurrent_requests: usize,
+    /// Dedicated bounded concurrency ceiling for asynchronously held
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`) connections (separate from
+    /// [`Self::max_concurrent_requests`] so held retry waiters never starve normal RPCs).
+    pub max_retry_waiters: usize,
+    /// Per-canonical-IP concurrency ceiling for asynchronously held
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`) connections (`0` = unlimited).
+    pub max_retry_waiters_per_ip: usize,
     /// Server-side upper bound on `/v1/chain/get_table_rows` `limit` (clamped to [`MAX_TABLE_ROWS_LIMIT`]).
     pub max_table_rows_limit: u32,
     /// Enables `POST /v1/producer/create_snapshot` (`201 Created`). Disabled (`false` -> `403`) by default.
@@ -233,6 +240,8 @@ impl HttpApiConfig {
             request_timeout: Duration::from_millis(DEFAULT_HTTP_REQUEST_TIMEOUT_MS),
             keep_alive_timeout: Duration::from_secs(DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS),
             max_concurrent_requests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+            max_retry_waiters: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS,
+            max_retry_waiters_per_ip: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP,
             max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
             enable_admin_snapshot_api: false,
             enable_producer_api: false,
@@ -279,6 +288,11 @@ impl HttpApiConfig {
         if self.max_concurrent_requests == 0 {
             return Err(HttpApiError::InvalidConfig(
                 "max_concurrent_requests must be > 0".into(),
+            ));
+        }
+        if self.max_retry_waiters == 0 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_retry_waiters must be > 0".into(),
             ));
         }
         if self.max_table_rows_limit == 0 {
@@ -332,6 +346,8 @@ impl fmt::Debug for HttpApiConfig {
             .field("request_timeout", &self.request_timeout)
             .field("keep_alive_timeout", &self.keep_alive_timeout)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_retry_waiters", &self.max_retry_waiters)
+            .field("max_retry_waiters_per_ip", &self.max_retry_waiters_per_ip)
             .field("max_table_rows_limit", &self.max_table_rows_limit)
             .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
             .field("enable_producer_api", &self.enable_producer_api)
@@ -592,6 +608,9 @@ pub enum SpringRpcError {
     ContractTableQueryException(String),
     /// `3070000` (`wasm_exception`, HTTP `500`) — WASM validation, compilation, instantiation, or runtime trap.
     WasmException(String),
+    /// `3080000` (`tx_resource_exhaustion`, HTTP `500`) — node transaction retry storage or
+    /// tracked-count resource limit reached.
+    TxResourceExhaustion(String),
     /// `3080001` (`ram_usage_exceeded`, HTTP `500`) — account exceeded allotted RAM usage quota.
     RamUsageExceeded(String),
     /// `3080002` (`tx_net_usage_exceeded`, HTTP `500`) — transaction exceeded current NET usage limit.
@@ -685,6 +704,7 @@ impl SpringRpcError {
             Self::AccountQueryException(_) => 3_060_002,
             Self::ContractTableQueryException(_) => 3_060_003,
             Self::WasmException(_) => 3_070_000,
+            Self::TxResourceExhaustion(_) => 3_080_000,
             Self::RamUsageExceeded(_) => 3_080_001,
             Self::TxNetUsageExceeded(_) => 3_080_002,
             Self::TxCpuUsageExceeded(_) => 3_080_004,
@@ -747,6 +767,7 @@ impl SpringRpcError {
             Self::AccountQueryException(_) => "account_query_exception",
             Self::ContractTableQueryException(_) => "contract_table_query_exception",
             Self::WasmException(_) => "wasm_exception",
+            Self::TxResourceExhaustion(_) => "tx_resource_exhaustion",
             Self::RamUsageExceeded(_) => "ram_usage_exceeded",
             Self::TxNetUsageExceeded(_) => "tx_net_usage_exceeded",
             Self::TxCpuUsageExceeded(_) => "tx_cpu_usage_exceeded",
@@ -813,6 +834,7 @@ impl SpringRpcError {
             Self::AccountQueryException(_) => "Account Query Exception",
             Self::ContractTableQueryException(_) => "Contract Table Query Exception",
             Self::WasmException(_) => "WASM Exception",
+            Self::TxResourceExhaustion(_) => "Resource exhausted exception",
             Self::RamUsageExceeded(_) => "Account using more than allotted RAM usage",
             Self::TxNetUsageExceeded(_) => {
                 "Transaction exceeded the current network usage limit imposed on the transaction"
@@ -899,6 +921,7 @@ impl SpringRpcError {
             | Self::UnauthorizedRamUsageIncrease(_)
             | Self::ContractTableQueryException(_)
             | Self::WasmException(_)
+            | Self::TxResourceExhaustion(_)
             | Self::RamUsageExceeded(_)
             | Self::TxNetUsageExceeded(_)
             | Self::TxCpuUsageExceeded(_)
@@ -962,6 +985,7 @@ impl SpringRpcError {
             | Self::AccountQueryException(m)
             | Self::ContractTableQueryException(m)
             | Self::WasmException(m)
+            | Self::TxResourceExhaustion(m)
             | Self::RamUsageExceeded(m)
             | Self::TxNetUsageExceeded(m)
             | Self::TxCpuUsageExceeded(m)
@@ -2020,6 +2044,22 @@ pub trait ChainApiService: Send + Sync + 'static {
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError>;
 
+    /// Executes `packed_trx` speculatively and atomically registers it for block/LIB retry
+    /// confirmation (`POST /v1/chain/send_transaction2` with `retry_trx = true`).
+    ///
+    /// Default implementation returns `unsupported_feature` (`3100008`), matching a node with
+    /// `transaction_retry_max_storage_size_gb = 0`.
+    fn push_transaction_with_retry(
+        &self,
+        _packed_trx: &PackedTransaction,
+        _retry_trx_num_blocks: Option<u16>,
+    ) -> Result<PendingRetryTransaction, ApiError> {
+        Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
+                .into(),
+        )))
+    }
+
     /// Executes `packed_trx` as a Spring `compute_transaction` dry run
     /// (`/v1/chain/compute_transaction`): authorization is checked without failing on missing
     /// signatures, every state change is rolled back, and the transaction is neither queued
@@ -2216,11 +2256,14 @@ impl HttpApiServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests));
+        let retry_waiters =
+            RetryWaiterPool::new(config.max_retry_waiters, config.max_retry_waiters_per_ip);
         let state = SharedServerState::new(ServerState {
             stream_slots: Semaphore::new(config.max_concurrent_requests.min(32)),
             config,
             service,
             semaphore,
+            retry_waiters,
             in_flight: Arc::clone(&in_flight),
             holders: AtomicUsize::new(1),
             released: Notify::new(),
@@ -2297,6 +2340,7 @@ struct ServerState {
     config: HttpApiConfig,
     service: Arc<dyn ChainApiService>,
     semaphore: Arc<Semaphore>,
+    retry_waiters: Arc<RetryWaiterPool>,
     in_flight: Arc<AtomicUsize>,
     /// Live [`SharedServerState`] clones, including the accept loop.
     holders: AtomicUsize,
@@ -3301,6 +3345,7 @@ async fn handle_connection(
         // Set once the request times out, so a worker still decoding stops early (PRR-064).
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let worker_shutdown = shutdown_rx.clone();
         let blocking_fut = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _in_flight_guard = in_flight_guard;
@@ -3319,29 +3364,108 @@ async fn handle_connection(
                 &path,
                 &body,
                 &worker_cancel,
+                Some(AsyncRetryContext {
+                    peer_ip: peer_addr.ip(),
+                    pool: &dispatch_state.retry_waiters,
+                    shutdown_rx: &worker_shutdown,
+                }),
             )
         });
 
-        let (status, resp_bytes, force_close) =
-            match tokio::time::timeout(rem_exec, blocking_fut).await {
-                Ok(Ok((status, bytes))) => (status, bytes, false),
-                Ok(Err(join_err)) => {
-                    let (status, err) = SpringRpcError::ChainException(format!(
-                        "HTTP worker task panicked: {join_err}"
-                    ))
-                    .to_spring_response(&path_for_err);
-                    (status, encode_json_bytes(&err), true)
+        let (status, resp_bytes, force_close) = match tokio::time::timeout(rem_exec, blocking_fut)
+            .await
+        {
+            Ok(Ok(DispatchOutcome::Ready { status, body })) => (status, body, false),
+            Ok(Ok(DispatchOutcome::PendingRetry {
+                path,
+                mut pending,
+                _retry_guard,
+            })) => {
+                // Blocking worker, `max_concurrent_requests` permit, and `in_flight_guard`
+                // have already been released; `_retry_guard` already holds the global + per-IP
+                // retry waiter slots acquired BEFORE speculative execution.
+                let sleep = tokio::time::sleep(pending.wait_timeout);
+                tokio::pin!(sleep);
+                let mut detect_disconnect = true;
+                let mut peek_buf = [0u8; 1];
+                let outcome = loop {
+                    tokio::select! {
+                        res = &mut pending.receiver => {
+                            pending.disarm_abandon();
+                            break match res {
+                                Ok(Ok(val)) => Some((202, encode_json_bytes(&val), false)),
+                                Ok(Err(api_err)) => {
+                                    let (st, spring_err) = api_err.to_spring_response(&path);
+                                    Some((st, encode_json_bytes(&spring_err), false))
+                                }
+                                Err(_) => {
+                                    let (st, spring_err) = SpringRpcError::ServiceUnavailable(
+                                        "transaction retry waiter closed before completion".into(),
+                                    )
+                                    .to_spring_response(&path);
+                                    Some((st, encode_json_bytes(&spring_err), true))
+                                }
+                            };
+                        }
+                        _ = &mut sleep => {
+                            // Last-resort HTTP safety ceiling: emit HTTP 408 deadline_exception
+                            // (never 3040005 expired_tx_exception, which belongs exclusively to
+                            // TrxRetryDb for unseen expired transactions). Dropping `pending`
+                            // invokes `on_abandon` to untrack the entry immediately.
+                            let (st, spring_err) = SpringRpcError::DeadlineException(
+                                "Timed out waiting for transaction retry confirmation".into(),
+                            )
+                            .to_spring_response(&path);
+                            break Some((st, encode_json_bytes(&spring_err), false));
+                        }
+                        changed = shutdown_rx.changed() => {
+                            let _ = changed;
+                            let (st, spring_err) = SpringRpcError::ServiceUnavailable(
+                                "HTTP API server is shutting down".into(),
+                            )
+                            .to_spring_response(&path);
+                            break Some((st, encode_json_bytes(&spring_err), true));
+                        }
+                        peek_res = conn.stream.peek(&mut peek_buf), if detect_disconnect => {
+                            match peek_res {
+                                Ok(0) | Err(_) => {
+                                    // Client disconnected mid-wait: drop `pending` (untracking
+                                    // the entry) and `_retry_guard` (freeing global + per-IP
+                                    // slots), then close the connection cleanly.
+                                    break None;
+                                }
+                                Ok(_) => {
+                                    // Pipelined bytes are buffered; disable peek to avoid spinning.
+                                    detect_disconnect = false;
+                                }
+                            }
+                        }
+                    }
+                };
+                drop(pending);
+                drop(_retry_guard);
+                match outcome {
+                    Some(triple) => triple,
+                    None => break,
                 }
-                Err(_) => {
-                    cancel.store(true, Ordering::Relaxed);
-                    let (status, err) = SpringRpcError::DeadlineException(format!(
-                        "request {} exceeded deadline of {:?}",
-                        path_for_err, state.config.request_timeout
-                    ))
-                    .to_spring_response(&path_for_err);
-                    (status, encode_json_bytes(&err), true)
-                }
-            };
+            }
+            Ok(Err(join_err)) => {
+                let (status, err) = SpringRpcError::ChainException(format!(
+                    "HTTP worker task panicked: {join_err}"
+                ))
+                .to_spring_response(&path_for_err);
+                (status, encode_json_bytes(&err), true)
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Relaxed);
+                let (status, err) = SpringRpcError::DeadlineException(format!(
+                    "request {} exceeded deadline of {:?}",
+                    path_for_err, state.config.request_timeout
+                ))
+                .to_spring_response(&path_for_err);
+                (status, encode_json_bytes(&err), true)
+            }
+        };
 
         let keep = keep_alive && !force_close;
         let ok = write_http_response(
@@ -3363,6 +3487,164 @@ async fn handle_connection(
 // Route dispatch & Spring endpoint implementations (blocking worker pool)
 // ============================================================================
 
+/// Bounded global + per-canonical-IP admission pool for asynchronously held
+/// `POST /v1/chain/send_transaction2` (`retry_trx = true`) requests.
+struct RetryWaiterPool {
+    global: Arc<Semaphore>,
+    max_global: usize,
+    max_per_ip: usize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl RetryWaiterPool {
+    fn new(max_global: usize, max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            global: Arc::new(Semaphore::new(max_global)),
+            max_global,
+            max_per_ip,
+            per_ip: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Result<RetryWaiterGuard, ApiError> {
+        let global_permit = Arc::clone(&self.global).try_acquire_owned().map_err(|_| {
+            ApiError::Spring(SpringRpcError::TxResourceExhaustion(format!(
+                "HTTP retry waiter limit ({}) reached",
+                self.max_global
+            )))
+        })?;
+        let ip = if self.max_per_ip > 0 {
+            let canonical = peer_ip.to_canonical();
+            let mut counts = self
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = counts.entry(canonical).or_insert(0);
+            if *entry >= self.max_per_ip {
+                return Err(ApiError::Spring(SpringRpcError::TxResourceExhaustion(
+                    format!(
+                        "HTTP per-IP retry waiter limit ({}) reached",
+                        self.max_per_ip
+                    ),
+                )));
+            }
+            *entry += 1;
+            Some(canonical)
+        } else {
+            None
+        };
+        Ok(RetryWaiterGuard {
+            _global_permit: global_permit,
+            pool: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// RAII guard holding both the global semaphore permit and the per-canonical-IP slot for an
+/// active async retry waiter.
+struct RetryWaiterGuard {
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
+    pool: Arc<RetryWaiterPool>,
+    ip: Option<IpAddr>,
+}
+
+impl Drop for RetryWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(ip) = self.ip {
+            let mut counts = self
+                .pool
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = counts.get_mut(&ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Context passed from the async HTTP connection handler to `handle_send_transaction2` so
+/// shutdown and global/per-IP retry waiter limits are checked BEFORE calling
+/// [`ChainApiService::push_transaction_with_retry`].
+struct AsyncRetryContext<'a> {
+    peer_ip: IpAddr,
+    pool: &'a Arc<RetryWaiterPool>,
+    shutdown_rx: &'a watch::Receiver<bool>,
+}
+
+/// Pending asynchronous `POST /v1/chain/send_transaction2` (`retry_trx = true`) completion
+/// returned by [`ChainApiService::push_transaction_with_retry`].
+pub struct PendingRetryTransaction {
+    /// Resolves with `{transaction_id, processed}` once confirmed, or with an [`ApiError`] on
+    /// expiration, finality stall, or shutdown.
+    pub receiver: tokio::sync::oneshot::Receiver<Result<Value, ApiError>>,
+    /// Safety wait ceiling enforced on the async HTTP connection task.
+    pub wait_timeout: Duration,
+    on_abandon: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PendingRetryTransaction {
+    /// Builds a [`PendingRetryTransaction`] without an abandon callback.
+    #[must_use]
+    pub fn new(
+        receiver: tokio::sync::oneshot::Receiver<Result<Value, ApiError>>,
+        wait_timeout: Duration,
+    ) -> Self {
+        Self {
+            receiver,
+            wait_timeout,
+            on_abandon: None,
+        }
+    }
+
+    /// Registers a non-blocking callback invoked when this handle is dropped without first
+    /// receiving a terminal result from `TrxRetryDb` (client disconnect, HTTP wait timeout,
+    /// shutdown, or late-reply abandonment).
+    pub fn set_on_abandon(&mut self, on_abandon: impl FnOnce() + Send + 'static) {
+        self.on_abandon = Some(Box::new(on_abandon));
+    }
+
+    /// Disarms the abandon callback once `receiver` has already yielded a terminal outcome.
+    pub fn disarm_abandon(&mut self) {
+        self.on_abandon = None;
+    }
+}
+
+impl Drop for PendingRetryTransaction {
+    fn drop(&mut self) {
+        // Mark the receiver closed BEFORE running `on_abandon` so `TrxRetryDb::untrack` on
+        // the writer thread always observes `waiter.is_closed() == true`.
+        self.receiver.close();
+        if let Some(cb) = self.on_abandon.take() {
+            cb();
+        }
+    }
+}
+
+enum DispatchOutcome {
+    Ready {
+        status: u16,
+        body: Vec<u8>,
+    },
+    PendingRetry {
+        path: String,
+        pending: PendingRetryTransaction,
+        _retry_guard: RetryWaiterGuard,
+    },
+}
+
+enum CoreRouteOutcome {
+    Ready(u16, Value),
+    PendingRetry {
+        pending: PendingRetryTransaction,
+        guard: RetryWaiterGuard,
+    },
+}
+
 #[cfg(test)]
 fn dispatch_http_request(
     config: &HttpApiConfig,
@@ -3383,7 +3665,7 @@ fn dispatch_http_request_with_cancel(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> (u16, Vec<u8>) {
-    dispatch_http_request_with_context(
+    match dispatch_http_request_with_context(
         config,
         service,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -3392,7 +3674,13 @@ fn dispatch_http_request_with_cancel(
         path,
         body,
         cancel,
-    )
+        None,
+    ) {
+        DispatchOutcome::Ready { status, body } => (status, body),
+        DispatchOutcome::PendingRetry { path, .. } => {
+            panic!("unexpected PendingRetry outcome for synchronous test dispatch on {path}")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3405,7 +3693,7 @@ fn dispatch_http_request_with_peer(
     path: &str,
     body: &[u8],
 ) -> (u16, Vec<u8>) {
-    dispatch_http_request_with_context(
+    match dispatch_http_request_with_context(
         config,
         service,
         peer_addr,
@@ -3414,7 +3702,13 @@ fn dispatch_http_request_with_peer(
         path,
         body,
         &AtomicBool::new(false),
-    )
+        None,
+    ) {
+        DispatchOutcome::Ready { status, body } => (status, body),
+        DispatchOutcome::PendingRetry { path, .. } => {
+            panic!("unexpected PendingRetry outcome for synchronous test dispatch on {path}")
+        }
+    }
 }
 
 /// Returns `true` for privileged control-plane routes gated behind loopback / Bearer auth.
@@ -3486,7 +3780,8 @@ fn dispatch_http_request_with_context(
     path: &str,
     body: &[u8],
     cancel: &AtomicBool,
-) -> (u16, Vec<u8>) {
+    async_retry: Option<AsyncRetryContext<'_>>,
+) -> DispatchOutcome {
     let normalized = path.trim_end_matches('/');
     let method_tag = if normalized.is_empty() {
         "/"
@@ -3502,14 +3797,20 @@ fn dispatch_http_request_with_context(
             detail: format!("HTTP method '{method}' is not supported for '{method_tag}'"),
         }
         .to_spring_response(method_tag);
-        return (status, encode_json_bytes(&err));
+        return DispatchOutcome::Ready {
+            status,
+            body: encode_json_bytes(&err),
+        };
     }
 
     if is_producer_or_ha_route(normalized)
         && let Err(err) = enforce_producer_api_access(config, peer_addr, authorization, normalized)
     {
         let (status, spring_err) = err.to_spring_response(method_tag);
-        return (status, encode_json_bytes(&spring_err));
+        return DispatchOutcome::Ready {
+            status,
+            body: encode_json_bytes(&spring_err),
+        };
     }
 
     // Core access checks above (verb validation, producer/HA loopback and Bearer checks) and
@@ -3526,10 +3827,10 @@ fn dispatch_http_request_with_context(
         body,
         cancel,
     };
-    let result: Result<(u16, Value), ApiError> = match routes.lookup(normalized) {
-        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route(spec, &ctx),
+    let result: Result<CoreRouteOutcome, ApiError> = match routes.lookup(normalized) {
+        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route_outcome(spec, &ctx, async_retry),
         Some(RouteTarget::Module(entry)) => {
-            return match crate::http_routes::run_module_route(entry, &ctx) {
+            let (status, body) = match crate::http_routes::run_module_route(entry, &ctx) {
                 Ok((status, val)) => encode_bounded_module_response(
                     status,
                     &val,
@@ -3543,6 +3844,7 @@ fn dispatch_http_request_with_context(
                     (status, encode_json_bytes(&spring_err))
                 }
             };
+            return DispatchOutcome::Ready { status, body };
         }
         None => match normalized {
             "/v1/producer/create_snapshot" => {
@@ -3552,9 +3854,10 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    handle_create_snapshot(service)
+                    handle_create_snapshot(service).map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/pause" => {
@@ -3563,11 +3866,12 @@ fn dispatch_http_request_with_context(
                         "/v1/producer/pause is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     service
                         .producer_pause()
-                        .map(|()| (201, json!({ "result": "ok" })))
+                        .map(|()| CoreRouteOutcome::Ready(201, json!({ "result": "ok" })))
                 }
             }
             "/v1/producer/resume" => {
@@ -3576,11 +3880,12 @@ fn dispatch_http_request_with_context(
                         "/v1/producer/resume is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     service
                         .producer_resume()
-                        .map(|()| (201, json!({ "result": "ok" })))
+                        .map(|()| CoreRouteOutcome::Ready(201, json!({ "result": "ok" })))
                 }
             }
             "/v1/producer/paused" => {
@@ -3591,7 +3896,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service
                         .producer_paused()
-                        .map(|paused| (200, Value::Bool(paused)))
+                        .map(|paused| CoreRouteOutcome::Ready(200, Value::Bool(paused)))
                 }
             }
             "/v1/producer/get_runtime_options" => {
@@ -3603,7 +3908,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service.producer_get_runtime_options().and_then(|opts| {
                         serde_json::to_value(opts)
-                            .map(|v| (200, v))
+                            .map(|v| CoreRouteOutcome::Ready(200, v))
                             .map_err(|e| ApiError::Internal(e.to_string()))
                     })
                 }
@@ -3615,9 +3920,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_update_runtime_options(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/schedule_protocol_feature_activations" => {
@@ -3627,9 +3934,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_schedule_protocol_feature_activations(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/pause_finalizer" => {
@@ -3639,11 +3948,15 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    service
-                        .producer_pause_finalizer()
-                        .map(|()| (201, json!({ "result": "ok", "finalizer_paused": true })))
+                    service.producer_pause_finalizer().map(|()| {
+                        CoreRouteOutcome::Ready(
+                            201,
+                            json!({ "result": "ok", "finalizer_paused": true }),
+                        )
+                    })
                 }
             }
             "/v1/producer/resume_finalizer" => {
@@ -3653,11 +3966,15 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    service
-                        .producer_resume_finalizer()
-                        .map(|()| (201, json!({ "result": "ok", "finalizer_paused": false })))
+                    service.producer_resume_finalizer().map(|()| {
+                        CoreRouteOutcome::Ready(
+                            201,
+                            json!({ "result": "ok", "finalizer_paused": false }),
+                        )
+                    })
                 }
             }
             "/v1/producer/drain" => {
@@ -3666,9 +3983,10 @@ fn dispatch_http_request_with_context(
                         "/v1/producer/drain is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    handle_producer_drain(service, body)
+                    handle_producer_drain(service, body).map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/drain_status" => {
@@ -3680,7 +3998,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service.producer_drain_status().and_then(|st| {
                         serde_json::to_value(st)
-                            .map(|v| (200, v))
+                            .map(|v| CoreRouteOutcome::Ready(200, v))
                             .map_err(|e| ApiError::Internal(e.to_string()))
                     })
                 }
@@ -3693,6 +4011,7 @@ fn dispatch_http_request_with_context(
                     ))
                 } else {
                     handle_get_whitelist_blacklist(service)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/set_whitelist_blacklist" => {
@@ -3702,9 +4021,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_set_whitelist_blacklist(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/get_greylist" => {
@@ -3714,7 +4035,7 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else {
-                    handle_get_greylist(service)
+                    handle_get_greylist(service).map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/add_greylist_accounts" => {
@@ -3724,9 +4045,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_add_greylist_accounts(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/remove_greylist_accounts" => {
@@ -3736,9 +4059,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_remove_greylist_accounts(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/get_subjective_billing" => {
@@ -3749,6 +4074,7 @@ fn dispatch_http_request_with_context(
                     ))
                 } else {
                     handle_get_subjective_billing(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/set_subjective_billing" => {
@@ -3758,9 +4084,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_set_subjective_billing(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/ha/status" => {
@@ -3771,7 +4099,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service.ha_status().and_then(|st| {
                         serde_json::to_value(st)
-                            .map(|v| (200, v))
+                            .map(|v| CoreRouteOutcome::Ready(200, v))
                             .map_err(|e| ApiError::Internal(e.to_string()))
                     })
                 }
@@ -3782,7 +4110,8 @@ fn dispatch_http_request_with_context(
                         "/v1/ha/handoff is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     serde_json::from_slice::<HaHandoffRequest>(body)
                         .map_err(|e| {
@@ -3791,7 +4120,7 @@ fn dispatch_http_request_with_context(
                         .and_then(|req| service.ha_handoff(&req))
                         .and_then(|resp| {
                             serde_json::to_value(resp)
-                                .map(|v| (200, v))
+                                .map(|v| CoreRouteOutcome::Ready(200, v))
                                 .map_err(|e| ApiError::Internal(e.to_string()))
                         })
                 }
@@ -3801,20 +4130,47 @@ fn dispatch_http_request_with_context(
     };
 
     match result {
-        Ok((status, val)) => (status, encode_json_bytes(&val)),
+        Ok(CoreRouteOutcome::Ready(status, val)) => DispatchOutcome::Ready {
+            status,
+            body: encode_json_bytes(&val),
+        },
+        Ok(CoreRouteOutcome::PendingRetry { pending, guard }) => DispatchOutcome::PendingRetry {
+            path: method_tag.to_owned(),
+            pending,
+            _retry_guard: guard,
+        },
         Err(err) => {
             let (status, spring_err) = err.to_spring_response(method_tag);
-            (status, encode_json_bytes(&spring_err))
+            DispatchOutcome::Ready {
+                status,
+                body: encode_json_bytes(&spring_err),
+            }
         }
     }
 }
 
-/// Runs one core chain route exactly as the former hard-coded router did: config gates first
-/// (unknown route `404`), then the method check (`405`), then the core handler.
+/// Synchronous core chain route dispatch used by module route delegation (`http_routes.rs`).
 pub(crate) fn dispatch_core_chain_route(
     spec: &CoreChainRouteSpec,
     ctx: &CoreDispatch<'_>,
 ) -> Result<(u16, Value), ApiError> {
+    match dispatch_core_chain_route_outcome(spec, ctx, None)? {
+        CoreRouteOutcome::Ready(status, val) => Ok((status, val)),
+        CoreRouteOutcome::PendingRetry { .. } => {
+            Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                "retry_trx is not supported via delegated module routes".into(),
+            )))
+        }
+    }
+}
+
+/// Runs one core chain route, returning either a synchronous JSON response or a non-blocking
+/// [`PendingRetryTransaction`] hold for `send_transaction2` (`retry_trx = true`).
+fn dispatch_core_chain_route_outcome(
+    spec: &CoreChainRouteSpec,
+    ctx: &CoreDispatch<'_>,
+    async_retry: Option<AsyncRetryContext<'_>>,
+) -> Result<CoreRouteOutcome, ApiError> {
     let CoreDispatch {
         config,
         service,
@@ -3836,7 +4192,10 @@ pub(crate) fn dispatch_core_chain_route(
     if !spec.methods.allows(is_post) {
         require_post(is_post, method, method_tag)?;
     }
-    match spec.route {
+    if spec.route == CoreChainRoute::SendTransaction2 {
+        return handle_send_transaction2(config, service, body, cancel, async_retry);
+    }
+    let ready = match spec.route {
         CoreChainRoute::GetInfo => handle_get_info(config, service).map(|v| (200, v)),
         CoreChainRoute::NodeGetSupportedApis => Ok((
             200,
@@ -3895,7 +4254,7 @@ pub(crate) fn dispatch_core_chain_route(
             handle_push_transaction(config, service, body, false, 202, cancel)
         }
         CoreChainRoute::PushTransactions => handle_push_transactions(config, service, body, cancel),
-        CoreChainRoute::SendTransaction2 => handle_send_transaction2(config, service, body, cancel),
+        CoreChainRoute::SendTransaction2 => unreachable!("handled above"),
         // Spring registers it unconditionally and runs it as a `dry_run` transaction
         // (`chain_plugin.cpp:2602`, PRR-012).
         CoreChainRoute::ComputeTransaction => {
@@ -3906,7 +4265,8 @@ pub(crate) fn dispatch_core_chain_route(
             require_params_body(body)?;
             handle_push_transaction(config, service, body, true, 200, cancel)
         }
-    }
+    }?;
+    Ok(CoreRouteOutcome::Ready(ready.0, ready.1))
 }
 
 fn require_post(is_post: bool, method: &str, route: &str) -> Result<(), ApiError> {
@@ -5910,17 +6270,55 @@ fn handle_push_transactions(
     Ok((202, Value::Array(results)))
 }
 
+/// Parses optional `retry_trx_num_blocks` (`uint16_t` in `0..=65535`, or `null`/omitted = LIB).
+fn parse_retry_trx_num_blocks(val: Option<&RawValue>) -> Result<Option<u16>, ApiError> {
+    let Some(raw) = val.map(RawValue::get) else {
+        return Ok(None);
+    };
+    if raw == "null" {
+        return Ok(None);
+    }
+    if raw.starts_with('"') {
+        let parsed: String = serde_json::from_str(raw).map_err(|_| {
+            ApiError::BadRequest("'retry_trx_num_blocks' must be an integer in 0..=65535".into())
+        })?;
+        let trimmed = parsed.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::BadRequest(
+                "'retry_trx_num_blocks' must be an integer in 0..=65535".into(),
+            ));
+        }
+        let n = trimmed.parse::<u16>().map_err(|_| {
+            ApiError::BadRequest("'retry_trx_num_blocks' must be an integer in 0..=65535".into())
+        })?;
+        return Ok(Some(n));
+    }
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::BadRequest(
+            "'retry_trx_num_blocks' must be an integer in 0..=65535".into(),
+        ));
+    }
+    let n = raw.parse::<u16>().map_err(|_| {
+        ApiError::BadRequest("'retry_trx_num_blocks' must be an integer in 0..=65535".into())
+    })?;
+    Ok(Some(n))
+}
+
 /// `/v1/chain/send_transaction2` (Spring `read_write::send_transaction2`):
-/// `{return_failure_trace, retry_trx, retry_trx_num_blocks, transaction}`. This node keeps no
-/// transaction retry queue, so `retry_trx = true` fails as on a Spring node with
-/// `transaction-retry-max-storage-size-gb = 0`. As with `compute_transaction`, a failed
-/// transaction answers the error rather than a failure trace.
+/// `{return_failure_trace, retry_trx, retry_trx_num_blocks, transaction}`.
+///
+/// When `retry_trx = true`, executes speculatively and atomically registers the transaction in
+/// the node's [`crate::trx_retry::TrxRetryDb`] (returning a non-blocking async hold until
+/// confirmed or expired; returns `unsupported_feature` when `transaction_retry_max_storage_size_gb`
+/// is `0`). As with `compute_transaction`, a failed transaction answers an HTTP error rather than
+/// a failure trace.
 fn handle_send_transaction2(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
     cancel: &AtomicBool,
-) -> Result<(u16, Value), ApiError> {
+    async_retry: Option<AsyncRetryContext<'_>>,
+) -> Result<CoreRouteOutcome, ApiError> {
     require_params_body(body)?;
     let params = parse_transaction_params(body)?;
     for flag in ["return_failure_trace", "retry_trx"] {
@@ -5931,18 +6329,38 @@ fn handle_send_transaction2(
             return Err(ApiError::BadRequest(format!("'{flag}' must be a boolean")));
         }
     }
-    if params.get("retry_trx").is_some_and(|v| v.get() == "true") {
-        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
-            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
-                .into(),
-        )));
-    }
+    let retry_trx = params.get("retry_trx").is_some_and(|v| v.get() == "true");
+    let retry_trx_num_blocks =
+        parse_retry_trx_num_blocks(params.get("retry_trx_num_blocks").copied())?;
     let transaction = params
         .get("transaction")
         .and_then(|v| serde_json::from_str(v.get()).ok())
         .ok_or_else(|| packed_transaction_error("missing object field 'transaction'"))?;
-    let result = push_transaction_result(config, service, transaction, false, cancel)?;
-    Ok((202, result))
+    if !retry_trx {
+        let result = push_transaction_result(config, service, transaction, false, cancel)?;
+        return Ok(CoreRouteOutcome::Ready(202, result));
+    }
+    let Some(retry_ctx) = async_retry else {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "retry_trx is not supported on synchronous or delegated module routes".into(),
+        )));
+    };
+    if *retry_ctx.shutdown_rx.borrow() {
+        return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
+            "HTTP API server is shutting down".into(),
+        )));
+    }
+    // Acquire both global and per-IP retry waiter permits BEFORE ABI parsing, speculative
+    // execution, tracking, or P2P gossip so saturated nodes reject cleanly with zero side effects.
+    let guard = retry_ctx.pool.try_acquire(retry_ctx.peer_ip)?;
+    ensure_submission_active(cancel)?;
+    let mut abi_cache = AbiCache::new(service, config, cancel);
+    let packed = parse_packed_transaction_params(transaction, &mut abi_cache)?;
+    ensure_submission_active(cancel)?;
+    let pending = service
+        .push_transaction_with_retry(&packed, retry_trx_num_blocks)
+        .map_err(ApiError::into_transaction_failure)?;
+    Ok(CoreRouteOutcome::PendingRetry { pending, guard })
 }
 
 /// `/v1/chain/get_transaction_id` (Spring `read_only::get_transaction_id`): the body is a
@@ -7022,10 +7440,15 @@ fn deferred_transaction_generation_json(exts: &[Extension]) -> Option<Value> {
 }
 
 fn format_action_json(act: &Action, abi_cache: &mut AbiCache<'_>) -> Value {
+    format_action_json_with_decoder(act, &mut |a| abi_cache.decode_action_data(a))
+}
+
+fn format_action_json_with_decoder(
+    act: &Action,
+    decode_action: &mut impl FnMut(&Action) -> Option<Value>,
+) -> Value {
     let hex_data = hex::encode(&act.data);
-    let data_val = abi_cache
-        .decode_action_data(act)
-        .unwrap_or_else(|| Value::String(hex_data.clone()));
+    let data_val = decode_action(act).unwrap_or_else(|| Value::String(hex_data.clone()));
     let auth: Vec<Value> = act
         .authorization
         .iter()
@@ -7050,6 +7473,44 @@ fn format_transaction_trace(
     timing: &TimingSpec,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Value, ApiError> {
+    format_transaction_trace_with_decoder(trace, timing, &mut |act| {
+        abi_cache.decode_action_data(act)
+    })
+}
+
+/// Formats `{transaction_id, processed}` for `trace` using a caller-supplied ABI lookup closure
+/// (used by [`crate::trx_retry::TrxRetryDb`] at block-apply time while the block's live ABI state
+/// is current).
+pub(crate) fn format_transaction_response_with_abi_lookup<F>(
+    trace: &TransactionTrace,
+    timing: &TimingSpec,
+    abi_serializer_max_time_ms: Option<u64>,
+    mut get_abi: F,
+) -> Result<Value, ApiError>
+where
+    F: FnMut(Name) -> Option<Vec<u8>>,
+{
+    let never_cancel = AtomicBool::new(false);
+    let mut abis = RequestAbis::new(abi_serializer_max_time_ms, *timing, &never_cancel);
+    let processed = format_transaction_trace_with_decoder(trace, timing, &mut |act| {
+        let entry = abis
+            .handle(act.account, || get_abi(act.account))
+            .ok()
+            .flatten()?;
+        let ty = entry.type_for_action(act.name.as_u64())?.to_owned();
+        abi_codec::bin_to_json_value(entry, &ty, &act.data, &never_cancel).ok()
+    })?;
+    Ok(json!({
+        "transaction_id": trace.id.to_string(),
+        "processed": processed,
+    }))
+}
+
+fn format_transaction_trace_with_decoder(
+    trace: &TransactionTrace,
+    timing: &TimingSpec,
+    decode_action: &mut impl FnMut(&Action) -> Option<Value>,
+) -> Result<Value, ApiError> {
     let block_time_us = timing.slot_to_timestamp_us(trace.block_time).unwrap_or(0);
     let receipt_val = match &trace.receipt {
         Some(r) => json!({
@@ -7061,7 +7522,7 @@ fn format_transaction_trace(
     };
     let mut actions = Vec::with_capacity(trace.action_traces.len());
     for at in &trace.action_traces {
-        actions.push(format_action_trace(at, timing, abi_cache));
+        actions.push(format_action_trace_with_decoder(at, timing, decode_action));
     }
     Ok(json!({
         "id": trace.id.to_string(),
@@ -7079,10 +7540,10 @@ fn format_transaction_trace(
     }))
 }
 
-fn format_action_trace(
+fn format_action_trace_with_decoder(
     at: &ActionTrace,
     timing: &TimingSpec,
-    abi_cache: &mut AbiCache<'_>,
+    decode_action: &mut impl FnMut(&Action) -> Option<Value>,
 ) -> Value {
     let block_time_us = timing.slot_to_timestamp_us(at.block_time).unwrap_or(0);
     let receipt_val = match &at.receipt {
@@ -7127,7 +7588,10 @@ fn format_action_trace(
     );
     obj.insert("receipt".into(), receipt_val);
     obj.insert("receiver".into(), json!(at.receiver.to_string()));
-    obj.insert("act".into(), format_action_json(&at.act, abi_cache));
+    obj.insert(
+        "act".into(),
+        format_action_json_with_decoder(&at.act, decode_action),
+    );
     obj.insert("context_free".into(), json!(at.context_free));
     obj.insert("elapsed".into(), json!(0));
     obj.insert("console".into(), json!(at.console));
@@ -10081,6 +10545,496 @@ mod tests {
     }
 
     #[test]
+    fn send_transaction2_validates_retry_trx_num_blocks() {
+        let svc = MockChainService::new();
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        for bad in [
+            json!(-1),
+            json!(65_536),
+            json!(1.5),
+            json!("abc"),
+            json!("-1"),
+            json!("65536"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let (status, body) = post_json(
+                &svc,
+                "/v1/chain/send_transaction2",
+                &json!({"retry_trx": false, "retry_trx_num_blocks": bad, "transaction": trx}),
+            );
+            assert_eq!(status, 400, "bad retry_trx_num_blocks={bad}: {body}");
+        }
+        for good in [json!(null), json!(0), json!(2), json!("2"), json!(65_535)] {
+            let (status, body) = post_json(
+                &svc,
+                "/v1/chain/send_transaction2",
+                &json!({"retry_trx": false, "retry_trx_num_blocks": good, "transaction": trx}),
+            );
+            assert_eq!(status, 202, "good retry_trx_num_blocks={good}: {body}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_hold_is_non_blocking_and_bounded() {
+        use std::collections::VecDeque;
+        use tokio::sync::oneshot;
+
+        struct RetryMockService {
+            inner: MockChainService,
+            waiters: Mutex<VecDeque<oneshot::Sender<Result<Value, ApiError>>>>,
+            recorded_num_blocks: Mutex<Vec<Option<u16>>>,
+        }
+
+        impl ChainApiService for RetryMockService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn push_transaction_with_retry(
+                &self,
+                _packed_trx: &PackedTransaction,
+                retry_trx_num_blocks: Option<u16>,
+            ) -> Result<PendingRetryTransaction, ApiError> {
+                self.recorded_num_blocks
+                    .lock()
+                    .unwrap()
+                    .push(retry_trx_num_blocks);
+                let (tx, rx) = oneshot::channel();
+                self.waiters.lock().unwrap().push_back(tx);
+                Ok(PendingRetryTransaction::new(rx, Duration::from_secs(10)))
+            }
+        }
+
+        let svc = Arc::new(RetryMockService {
+            inner: MockChainService::new(),
+            waiters: Mutex::new(VecDeque::new()),
+            recorded_num_blocks: Mutex::new(Vec::new()),
+        });
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        // Strict 1-slot regular concurrency cap proves held retry requests release their permit!
+        cfg.max_concurrent_requests = 1;
+        cfg.max_retry_waiters = 2;
+        cfg.max_retry_waiters_per_ip = 2;
+        cfg.request_timeout = Duration::from_secs(2);
+        let server = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let client = reqwest::Client::new();
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+
+        // Launch two concurrent retry_trx: true requests (exceeding max_concurrent_requests=1).
+        let c1 = client.clone();
+        let b1 = json!({"retry_trx": true, "retry_trx_num_blocks": 0, "transaction": trx});
+        let h1 = tokio::spawn(async move {
+            c1.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b1)
+                .send()
+                .await
+                .unwrap()
+        });
+        let c2 = client.clone();
+        let b2 = json!({"retry_trx": true, "retry_trx_num_blocks": 2, "transaction": trx});
+        let h2 = tokio::spawn(async move {
+            c2.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b2)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Wait until both requests are parked in async retry wait.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.waiters.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "retry waiters did not park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Regular concurrency slot must be free: `get_info` completes immediately!
+        assert_eq!(server.in_flight_requests(), 0);
+        let info_resp = client
+            .get(format!("http://{addr}/v1/chain/get_info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(info_resp.status().as_u16(), 200);
+
+        // A third retry_trx request exceeds `max_retry_waiters = 2` -> 500 tx_resource_exhaustion
+        // BEFORE invoking `push_transaction_with_retry` (zero execution/gossip side effects).
+        assert_eq!(svc.recorded_num_blocks.lock().unwrap().len(), 2);
+        let over_resp = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_resp.status().as_u16(), 500);
+        let over_body: Value = over_resp.json().await.unwrap();
+        assert_eq!(over_body["error"]["code"], 3_080_000);
+        assert_eq!(over_body["error"]["name"], "tx_resource_exhaustion");
+        assert_eq!(
+            svc.recorded_num_blocks.lock().unwrap().len(),
+            2,
+            "capacity rejection must happen before push_transaction_with_retry"
+        );
+
+        // Resolve waiter 1 with 202 in-block trace and waiter 2 with ExpiredTxException.
+        let tx1 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let tx2 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let _ = tx1.send(Ok(json!({
+            "transaction_id": Checksum256::ZERO.to_string(),
+            "processed": { "block_num": 500 }
+        })));
+        let _ = tx2.send(Err(ApiError::Spring(SpringRpcError::ExpiredTxException(
+            "expired".into(),
+        ))));
+
+        let r1 = h1.await.unwrap();
+        let r2 = h2.await.unwrap();
+        let s1 = r1.status().as_u16();
+        let v1: Value = r1.json().await.unwrap();
+        let s2 = r2.status().as_u16();
+        let v2: Value = r2.json().await.unwrap();
+        let mut pairs = [(s1, v1), (s2, v2)];
+        pairs.sort_by_key(|(s, _)| *s);
+        assert_eq!(pairs[0].0, 202, "{:?}", pairs[0].1);
+        assert_eq!(pairs[0].1["processed"]["block_num"], 500);
+        assert_eq!(pairs[1].0, 500, "{:?}", pairs[1].1);
+        assert_eq!(pairs[1].1["error"]["code"], 3_040_005);
+        assert_eq!(pairs[1].1["error"]["name"], "expired_tx_exception");
+
+        // Verify server shutdown cleanly unblocks a held retry request with HTTP 503.
+        let c3 = client.clone();
+        let b3 = json!({"retry_trx": true, "transaction": trx});
+        let h3 = tokio::spawn(async move {
+            c3.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b3)
+                .send()
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.waiters.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.wait_stopped().await.unwrap();
+        let resp3 = h3
+            .await
+            .unwrap()
+            .expect("shutdown must write clean 503 response to held retry waiter");
+        assert_eq!(resp3.status().as_u16(), 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_per_ip_cap_timeout_and_abandon_callbacks() {
+        use std::collections::VecDeque;
+        use std::net::Ipv6Addr;
+        use tokio::sync::oneshot;
+
+        struct CountingRetryService {
+            inner: MockChainService,
+            calls: AtomicUsize,
+            abandoned: Arc<AtomicUsize>,
+            wait_timeout_ms: AtomicU64,
+            waiters: Mutex<VecDeque<oneshot::Sender<Result<Value, ApiError>>>>,
+        }
+
+        impl ChainApiService for CountingRetryService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn push_transaction_with_retry(
+                &self,
+                _packed_trx: &PackedTransaction,
+                _retry_trx_num_blocks: Option<u16>,
+            ) -> Result<PendingRetryTransaction, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = oneshot::channel();
+                self.waiters.lock().unwrap().push_back(tx);
+                let mut pending = PendingRetryTransaction::new(
+                    rx,
+                    Duration::from_millis(self.wait_timeout_ms.load(Ordering::SeqCst)),
+                );
+                let abandoned = Arc::clone(&self.abandoned);
+                pending.set_on_abandon(move || {
+                    abandoned.fetch_add(1, Ordering::SeqCst);
+                });
+                Ok(pending)
+            }
+        }
+
+        // 1. Direct RetryWaiterPool check: per-IP canonicalization (IPv4 + IPv4-mapped IPv6),
+        //    independent second IP allowed, and map entry removed on guard Drop.
+        let pool = RetryWaiterPool::new(4, 1);
+        let ip1_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip1_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201));
+        let ip2_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let g1 = pool.try_acquire(ip1_v4).unwrap();
+        let err_same = pool.try_acquire(ip1_mapped).err().unwrap();
+        assert_eq!(err_same.to_spring_rpc_error().fc_code(), 3_080_000);
+        let g2 = pool.try_acquire(ip2_v4).unwrap();
+        assert_eq!(pool.per_ip.lock().unwrap().len(), 2);
+        drop(g1);
+        assert_eq!(pool.per_ip.lock().unwrap().len(), 1);
+        drop(g2);
+        assert!(pool.per_ip.lock().unwrap().is_empty());
+
+        // 2. Delegated module route `dispatch_core_chain_route` refuses retry_trx: true BEFORE
+        //    calling `push_transaction_with_retry` (0 backend calls).
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let svc = Arc::new(CountingRetryService {
+            inner: MockChainService::new(),
+            calls: AtomicUsize::new(0),
+            abandoned: Arc::clone(&abandoned),
+            wait_timeout_ms: AtomicU64::new(30_000),
+            waiters: Mutex::new(VecDeque::new()),
+        });
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        let delegated_body =
+            serde_json::to_vec(&json!({"retry_trx": true, "transaction": trx})).unwrap();
+        let delegated_cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let spec = match delegated_cfg
+            .route_registry
+            .lookup("/v1/chain/send_transaction2")
+            .unwrap()
+        {
+            RouteTarget::Core(spec) => spec,
+            RouteTarget::Module(_) => panic!("expected core route"),
+        };
+        let cancel = AtomicBool::new(false);
+        let delegated_ctx = CoreDispatch {
+            config: &delegated_cfg,
+            service: svc.as_ref(),
+            is_post: true,
+            method: "POST",
+            method_tag: "/v1/chain/send_transaction2",
+            path: "/v1/chain/send_transaction2",
+            body: &delegated_body,
+            cancel: &cancel,
+        };
+        let err = dispatch_core_chain_route(spec, &delegated_ctx).unwrap_err();
+        assert_eq!(err.to_spring_rpc_error().fc_code(), 3_100_008);
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            0,
+            "delegated route must refuse retry_trx before backend call"
+        );
+
+        // 3a. HTTP server with max_retry_waiters = 4, max_retry_waiters_per_ip = 1:
+        //     request 1 holds with a generous 30s timeout (race-free under loaded CI) while
+        //     request 2 from 127.0.0.1 hits the per-IP cap with 0 backend calls.
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.max_retry_waiters = 4;
+        cfg.max_retry_waiters_per_ip = 1;
+        let server = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let client = reqwest::Client::new();
+
+        let c1 = client.clone();
+        let b1 = json!({"retry_trx": true, "transaction": trx});
+        let h1 = tokio::spawn(async move {
+            c1.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b1)
+                .send()
+                .await
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.calls.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Second request from same IP rejected BEFORE backend call!
+        let over_ip = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_ip.status().as_u16(), 500);
+        let over_ip_body: Value = over_ip.json().await.unwrap();
+        assert_eq!(over_ip_body["error"]["code"], 3_080_000);
+        assert_eq!(over_ip_body["error"]["name"], "tx_resource_exhaustion");
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            1,
+            "per-IP cap must reject before push_transaction_with_retry"
+        );
+
+        // Complete request 1 cleanly -> 202 and `on_abandon` is disarmed (0 abandon calls).
+        let tx1 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let _ = tx1.send(Ok(json!({
+            "transaction_id": Checksum256::ZERO.to_string(),
+            "processed": { "block_num": 600 }
+        })));
+        let r1 = h1.await.unwrap();
+        assert_eq!(r1.status().as_u16(), 202);
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+
+        // 3b. Dedicated short-timeout subcase: HTTP wait_timeout safety net -> HTTP 408
+        //     deadline_exception (never 3040005) AND triggers `on_abandon` callback.
+        svc.wait_timeout_ms.store(80, Ordering::SeqCst);
+        let r_timeout = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_timeout.status().as_u16(), 408);
+        let r_timeout_body: Value = r_timeout.json().await.unwrap();
+        assert_eq!(r_timeout_body["error"]["code"], 3_080_006);
+        assert_eq!(r_timeout_body["error"]["name"], "deadline_exception");
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+
+        server.wait_stopped().await.unwrap();
+
+        // 4. Direct drop vs disarmed drop check on PendingRetryTransaction.
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let (_tx, rx) = oneshot::channel();
+            let mut p = PendingRetryTransaction::new(rx, Duration::from_secs(1));
+            let hits = Arc::clone(&drop_hits);
+            p.set_on_abandon(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        {
+            let (_tx, rx) = oneshot::channel();
+            let mut p = PendingRetryTransaction::new(rx, Duration::from_secs(1));
+            let hits = Arc::clone(&drop_hits);
+            p.set_on_abandon(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+            p.disarm_abandon();
+        }
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn prr012_read_only_trx_disabled_returns_unsupported_feature_and_stays_listed() {
         const ROUTE: &str = "/v1/chain/send_read_only_transaction";
         let svc = MockChainService::new();
@@ -12473,15 +13427,13 @@ mod prr012_prr045_request_context_tests {
 
         // 1. PR #95 security gate: non-loopback peer receives 403 on both new endpoints.
         let remote: SocketAddr = "203.0.113.42:55555".parse().unwrap();
-        let no_cancel = std::sync::atomic::AtomicBool::new(false);
         for (method, path) in [
             ("GET", "/v1/producer/get_subjective_billing"),
             ("POST", "/v1/producer/get_subjective_billing"),
             ("POST", "/v1/producer/set_subjective_billing"),
         ] {
-            let (st, _) = dispatch_http_request_with_context(
-                &cfg, &svc, remote, None, method, path, b"{}", &no_cancel,
-            );
+            let (st, _) =
+                dispatch_http_request_with_peer(&cfg, &svc, remote, None, method, path, b"{}");
             assert_eq!(st, 403, "remote peer must get 403 on {method} {path}");
         }
 
@@ -12501,11 +13453,10 @@ mod prr012_prr045_request_context_tests {
                 br#"{"disable_subjective_api_billing":false}"#.as_slice(),
             ),
         ] {
-            let (st, _) = dispatch_http_request_with_context(
-                &auth_cfg, &svc, local, None, method, path, body, &no_cancel,
-            );
+            let (st, _) =
+                dispatch_http_request_with_peer(&auth_cfg, &svc, local, None, method, path, body);
             assert_eq!(st, 401, "missing token must return 401 on {path}");
-            let (st, _) = dispatch_http_request_with_context(
+            let (st, _) = dispatch_http_request_with_peer(
                 &auth_cfg,
                 &svc,
                 local,
@@ -12513,7 +13464,6 @@ mod prr012_prr045_request_context_tests {
                 method,
                 path,
                 body,
-                &no_cancel,
             );
             assert_eq!(st, 403, "wrong token must return 403 on {path}");
         }
