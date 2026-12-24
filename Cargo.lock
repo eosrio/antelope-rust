@@ -480,6 +480,7 @@ dependencies = [
  "thiserror",
  "wasm-encoder",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]

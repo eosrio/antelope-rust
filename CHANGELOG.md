@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Performance
+
+- Short `memcpy`, `memmove` and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import. Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.
+
 ## [0.2.0-beta.9] - 2026-12-24
 
 This release adds Spring-compatible opt-in `POST /v1/chain/send_transaction2` transaction retry (`retry_trx` / `retry_trx_num_blocks`) across both Savanna and legacy DPoS writers, ends full blocks early during block production once remaining CPU or NET drops below Spring's default thresholds, adds per-chain opt-in Tron `TR` wallet keys (`PUB_TR_` / `SIG_TR_`), and introduces an experimental opt-in pure-Rust `fast-mldsa` verification backend (`fast-ml-dsa 0.1.1`, compiled off by default). Block-exhaustion early termination applies to every producing node by default; transaction retry, `TR` keys, and `fast-mldsa` default to off.
