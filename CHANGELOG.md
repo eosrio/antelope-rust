@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+
+- A chain that lost finality for so long that every producer paused (`max_reversible_blocks`, `production_pause_vote_timeout_ms`) now starts again by itself once enough finalizers are back (`#293`). A producer paused by either gate still makes a block without mempool transactions when more than a whole turn has passed without a block on its chain, or when the block would carry a newer QC than the head, so finalizers have a recent block to vote on. `POST /v1/producer/pause`, `max_irreversible_block_age`, the `enable_stale_production` latch, and explicit-slot production are unchanged.
+
 ## [0.2.0-beta.11] - 2026-12-31
 
 This release enables `[http].enable_account_queries = true` (`POST /v1/chain/get_accounts_by_authorizers`) on legacy DPoS followers with seamless handoff into Savanna and clearer legacy startup config errors (`#296`, closes `#294`), adds Spring-compatible opt-in `POST /v1/chain/get_transaction_status` finality tracking across both Savanna and legacy DPoS with estimated storage-budget accounting (`#297`, `#298`, closes `#295`), and shrinks `HostError` and host-dispatch `Result` to `<= 32` bytes with a compile-time layout guard (`#186`).

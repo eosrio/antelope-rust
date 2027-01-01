@@ -19171,6 +19171,24 @@ fn record_produced_block_timing<B: FinalizedBackend>(
     }
 }
 
+/// Production is paused because finality is missing (`max_reversible_blocks` reached, or no recent
+/// votes). Should the scheduled producer still make one block, without transactions?
+///
+/// Finalizers vote only on recent blocks. Once every producer pauses there is no recent block any
+/// more, so nobody votes even when all finalizers are back, and the chain stays stopped until an
+/// operator restarts a producer. Therefore a paused producer still makes a block
+/// - when a whole turn has passed without a block on this chain: something recent to vote on;
+/// - when it would carry a newer QC than the head: a quorum votes again, finality is coming back.
+fn restart_block_due<B: FinalizedBackend>(ctx: &WriterContext<B>, now_us: i64) -> bool {
+    let head = ctx.ctrl.head();
+    let pending = calculate_pending_block_slot(now_us, head.slot, &ctx.timing);
+    pending.as_u32().saturating_sub(head.slot.as_u32()) > ctx.timing.blocks_per_round
+        || ctx
+            .fork_tree
+            .best_qc_for_parent_with_proof(&head.block_id)
+            .is_some()
+}
+
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
@@ -19201,8 +19219,15 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     // unfinalized window `head - LIB` exceeds the cap, so a producer does not keep extending a
     // chain that cannot finalize. Incoming blocks, including the QC that restores finality,
     // are still applied.
-    if update_max_reversible_production_gate(ctx, head.block_num, head.last_irreversible_block_num)
-    {
+    let at_reversible_limit = update_max_reversible_production_gate(
+        ctx,
+        head.block_num,
+        head.last_irreversible_block_num,
+    );
+    let plan_now_us = ctx.clock_now();
+    let mut restart_block =
+        at_reversible_limit && explicit_slot.is_none() && restart_block_due(ctx, plan_now_us);
+    if at_reversible_limit && !restart_block {
         if explicit_slot.is_none() {
             publish_production_gate(ctx, Some("max_reversible"));
         }
@@ -19212,11 +19237,22 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     // Wall-clock gates (PRR-042): Spring stale production and `max-irreversible-block-age`.
     // Evaluated before slot selection so the gauge also holds between our slots; logged only
     // when one of our slots is due, as in Spring. Explicit-slot production bypasses them.
-    let plan_now_us = ctx.clock_now();
     let wall_clock_gate = if explicit_slot.is_none() {
         let gate = wall_clock_production_gate(ctx, head.slot, plan_now_us);
-        publish_production_gate(ctx, gate.map(ProductionGateReason::metric_label));
-        gate
+        let label = gate.map(ProductionGateReason::metric_label);
+        publish_production_gate(
+            ctx,
+            label.or(at_reversible_limit.then_some("max_reversible")),
+        );
+        match gate {
+            Some(ProductionGateReason::NoRecentVotes(_))
+                if restart_block || restart_block_due(ctx, plan_now_us) =>
+            {
+                restart_block = true;
+                None
+            }
+            gate => gate,
+        }
     } else {
         None
     };
@@ -19283,6 +19319,17 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         ctx.startup_signed_slot_ceiling = None;
     }
 
+    if restart_block {
+        let msg = format!(
+            "production is paused, making one block without transactions at slot {}: finalizers need a recent block to vote on (head #{}, lib #{})",
+            target_slot.as_u32(),
+            head.block_num,
+            head.last_irreversible_block_num
+        );
+        tracing::info!("PROD   {msg}");
+        ctx.telemetry.record_event("info", "producer", msg);
+    }
+
     // Spring `async_voting`: the votes on the committed blocks run on the finalizer worker.
     // Give the latest round a moment so this block's QC can include this node's own votes.
     await_local_votes_before_produce(ctx, explicit_slot);
@@ -19312,14 +19359,18 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     if lane_on {
         abort_speculative_before_production(ctx)?;
     }
-    let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) =
+    let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) = if restart_block {
+        // Only for the finalizers to vote on: the mempool waits until finality is back.
+        (BlockCandidates::default(), None)
+    } else {
         match snapshot_block_candidates(ctx, slot_sec, head.block_num.saturating_add(1)) {
             Ok(snapshot) => snapshot,
             Err(err) if err.is_local_fault() => {
                 return Err(mark_writer_fatal(ctx, err.into()));
             }
             Err(err) => return Err(err.into()),
-        };
+        }
+    };
     if !pre_recovered_txs.is_empty() {
         ctx.fast_path_counters
             .prerecover_mempool_hints_supplied

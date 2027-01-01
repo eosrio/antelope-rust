@@ -49,10 +49,12 @@ use antelope_node::producer::{
 use antelope_node::replay::ReplayBackendKind;
 use antelope_primitives::codec::{FcDecode, FcEncode, FcWriter};
 use antelope_primitives::{
-    BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec, Checksum256,
-    FinalityExtension, FinalityLeafNode, ForkExtensions, HeaderExtension, IdentitySpec,
-    IncrementalMerkleTree, KeyWeight, Name, NetworkSpec, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SignedBlock, TimingSpec, WirePublicKey,
+    Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
+    Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, ForkExtensions,
+    HeaderExtension, IdentitySpec, IncrementalMerkleTree, KeyWeight, Name, NetworkSpec,
+    PackedTransaction, PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule,
+    ProposerPolicy, QcClaim, SignedBlock, SignedTransaction, TimingSpec, Transaction,
+    TransactionHeader, VarUint32, WirePublicKey,
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, ChainConfig,
@@ -90,6 +92,12 @@ impl ManualClock {
     fn wall_clock(&self) -> WallClock {
         let inner = Arc::clone(&self.0);
         Arc::new(move || inner.load(Ordering::SeqCst))
+    }
+
+    /// Moves on by 1 us with every reading, so a later reading is never equal to an earlier one.
+    fn ticking_wall_clock(&self) -> WallClock {
+        let inner = Arc::clone(&self.0);
+        Arc::new(move || inner.fetch_add(1, Ordering::SeqCst))
     }
 }
 
@@ -645,6 +653,43 @@ fn metric_value(metrics: &str, name: &str) -> Option<i64> {
     })
 }
 
+/// A transaction of `proda` that always succeeds: an action on an account without a contract.
+fn proda_transaction(fx: &Fixture, head: &HeadState) -> PackedTransaction {
+    let head_ms = fx.spec.timing.slot_to_timestamp_ms(head.slot).unwrap();
+    let mut header = TransactionHeader {
+        expiration: u32::try_from(head_ms / 1_000).unwrap() + 300,
+        ref_block_num: 0,
+        ref_block_prefix: 0,
+        max_net_usage_words: VarUint32(0),
+        max_cpu_usage_ms: 0,
+        delay_sec: VarUint32(0),
+    };
+    header.set_reference_block(&head.block_id);
+    let transaction = Transaction {
+        header,
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: n("proda"),
+            name: n("noop"),
+            authorization: vec![PermissionLevel {
+                actor: n("proda"),
+                permission: well_known_name("active"),
+            }],
+            data: vec![],
+        }],
+        transaction_extensions: vec![],
+    };
+    let digest = transaction
+        .sig_digest(&fx.spec.network.chain_id, &[])
+        .unwrap();
+    let signed = SignedTransaction {
+        transaction,
+        signatures: vec![fx.prod_sk.sign_digest(&digest).unwrap()],
+        context_free_data: vec![],
+    };
+    PackedTransaction::from_signed_transaction(&signed, CompressionType::None).unwrap()
+}
+
 async fn produce_at(node: &NodeRuntimeHandle, slot: BlockSlot) -> Vec<u8> {
     node.produce_block_for_slot(Some(slot))
         .await
@@ -1069,21 +1114,27 @@ async fn prr043_produce_block_offset_ms_is_a_spring_runtime_option_that_drives_t
 // ---------------------------------------------------------------------------------------------
 
 const VOTE_TIMEOUT_GATE: &str = "antelope_production_gate{reason=\"vote_timeout\"}";
+const MAX_REVERSIBLE_GATE: &str = "antelope_production_gate{reason=\"max_reversible\"}";
 
-/// Waits until the monitor reports the `vote_timeout` production gate as `want`.
-async fn wait_vote_timeout_gate(monitor: SocketAddr, want: i64) {
+/// Waits until the monitor reports the production gate `gate` as `want`.
+async fn wait_production_gate(monitor: SocketAddr, gate: &str, want: i64) {
     let deadline = Instant::now() + STEP_WAIT;
     loop {
         let metrics = fetch_metrics(monitor).await;
-        if metric_value(&metrics, VOTE_TIMEOUT_GATE) == Some(want) {
+        if metric_value(&metrics, gate) == Some(want) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "vote_timeout gate never became {want}:\n{metrics}"
+            "{gate} never became {want}:\n{metrics}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Waits until the monitor reports the `vote_timeout` production gate as `want`.
+async fn wait_vote_timeout_gate(monitor: SocketAddr, want: i64) {
+    wait_production_gate(monitor, VOTE_TIMEOUT_GATE, want).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1148,17 +1199,20 @@ async fn prr043_production_pauses_without_recent_votes_until_a_vote_or_resume() 
     assert!(!node.is_production_paused().await.unwrap());
 
     // Our next round: R + 24 is the first block after the vote, and nobody votes on it, so
-    // production pauses again one round later. An explicit resume lifts it (Spring `resume`).
+    // production pauses again one round later. By then a whole turn has passed without a block,
+    // so one block is still made, for finalizers to vote on, but not a second one.
     produce_on_clock(&node, &fx, &clock, r + 24).await;
-    clock.set(start_of(&fx, r + 48));
+    produce_on_clock(&node, &fx, &clock, r + 48).await;
+    clock.set(start_of(&fx, r + 49));
     wait_vote_timeout_gate(monitor, 1).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(node.head_state().await.unwrap().slot.as_u32(), r + 24);
+    assert_eq!(node.head_state().await.unwrap().slot.as_u32(), r + 48);
     assert!(node.is_production_paused().await.unwrap());
+    // An explicit resume lifts the pause (Spring `resume`).
     node.resume_production().await.expect("resume");
     assert!(!node.is_production_paused().await.unwrap());
-    let head = wait_head_slot(&node, r + 48).await;
-    assert_eq!(head.slot.as_u32(), r + 48);
+    let head = wait_head_slot(&node, r + 49).await;
+    assert_eq!(head.slot.as_u32(), r + 49);
     stop(node).await;
 }
 
@@ -1216,5 +1270,103 @@ async fn prr043_disabled_vote_timeout_keeps_producing_without_votes() {
     produce_at(&node, slot(r)).await;
     produce_on_clock(&node, &fx, &clock, r + 24).await;
     produce_on_clock(&node, &fx, &clock, r + 48).await;
+    stop(node).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// max_reversible_blocks: a paused producer still gives the finalizers a recent block
+// ---------------------------------------------------------------------------------------------
+
+/// Pauses the local finalizer, retrying while a vote round that started before is still running.
+async fn pause_finalizer(node: &NodeRuntimeHandle) {
+    let deadline = Instant::now() + STEP_WAIT;
+    while let Err(e) = node.producer_pause_finalizer().await {
+        assert!(Instant::now() < deadline, "the finalizer never paused: {e}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prr052_max_reversible_pause_makes_one_block_a_turn_until_finality_returns() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0xC5);
+    let r = proda_round_after(&fx, 30);
+
+    // proda holds the only finalizer key. With the finalizer paused nothing becomes final, as
+    // when too many finalizers are away.
+    let clock = ManualClock::new(ts(&fx, fx.genesis_slot.as_u32()) + 1_000);
+    let mut pcfg = producer_cfg(&fx, &fx.prod_sk, "proda", true, true, true, Some(&clock));
+    pcfg.wall_clock = clock.ticking_wall_clock();
+    pcfg.max_reversible_blocks = 4;
+    let node = NodeRuntime::start_with_producer(
+        runtime_cfg(&fx, tmp.path().join("proda"), true, Vec::new()),
+        pcfg,
+    )
+    .await
+    .expect("start proda");
+    let monitor = node.monitor_local_addr().expect("monitor addr");
+    pause_finalizer(&node).await;
+    let lib = node.head_state().await.unwrap().last_irreversible_block_num;
+
+    // Five blocks without finality: head - LIB = 5 > 4, so production stops.
+    for n in r..r + 5 {
+        produce_on_clock(&node, &fx, &clock, n).await;
+    }
+    clock.set(start_of(&fx, r + 5));
+    wait_production_gate(monitor, MAX_REVERSIBLE_GATE, 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let head = node.head_state().await.unwrap();
+    assert_eq!(head.slot.as_u32(), r + 4);
+    let trx = proda_transaction(&fx, &head);
+    node.push_transaction(trx.clone(), false)
+        .await
+        .expect("a paused producer still takes transactions");
+
+    // Our next round starts more than a whole turn after the head: one block is still made, so
+    // that returning finalizers have a recent block to vote on, but not a second one. It leaves
+    // the transaction in the mempool.
+    produce_on_clock(&node, &fx, &clock, r + 24).await;
+    clock.set(start_of(&fx, r + 25));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let head = node.head_state().await.unwrap();
+    assert_eq!(
+        head.slot.as_u32(),
+        r + 24,
+        "a second block in the same turn"
+    );
+    assert_eq!(head.last_irreversible_block_num, lib);
+    assert_eq!(node.mempool_len().await.unwrap(), 1);
+
+    // The finalizer is back. Its QC on the head is newer than the head's claim, so a block
+    // follows in every slot until finality catches up; then the pause is over.
+    node.producer_resume_finalizer()
+        .await
+        .expect("resume finalizer");
+    for n in r + 48..r + 53 {
+        produce_on_clock(&node, &fx, &clock, n).await;
+    }
+    wait_production_gate(monitor, MAX_REVERSIBLE_GATE, 0).await;
+    let head = node.head_state().await.unwrap();
+    assert!(
+        head.last_irreversible_block_num > lib,
+        "finality did not come back (LIB #{}, head #{})",
+        head.last_irreversible_block_num,
+        head.block_num
+    );
+
+    // The pause is over, so the transaction is in a block. No block started past its deadline.
+    produce_on_clock(&node, &fx, &clock, r + 53).await;
+    assert_eq!(node.mempool_len().await.unwrap(), 0);
+    let again = node.push_transaction(trx, false).await;
+    assert!(
+        matches!(&again, Err(e) if e.to_string().contains("duplicate transaction")),
+        "the transaction is in no block: {again:?}"
+    );
+    let metrics = fetch_metrics(monitor).await;
+    assert_eq!(
+        metric_value(&metrics, "antelope_produced_blocks_past_deadline_total"),
+        Some(0),
+        "{metrics}"
+    );
     stop(node).await;
 }
